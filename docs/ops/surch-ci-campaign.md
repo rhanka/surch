@@ -110,13 +110,46 @@ campaign commit by dispatching `docker-build.yml`
 Note: `fair-ab.sh` sets the ES heap to half the cap (2.25 GiB at 4.5 GiB)
 unless matchID production uses another value.
 
+## Running it
+
+On the VM (Ubuntu, Docker, Node 22 + `npm i -g tsx@4.22.4`, jq, zstd):
+
+```sh
+git clone https://github.com/rhanka/surch && git clone https://github.com/matchID-project/matchID
+zstd -d deces-28M.ndjson.zst -o deces-28M.ndjson        # bulk format, from matchid
+CORPUS=$PWD/deces-28M.ndjson MATCHID_SRC=$PWD/matchID \
+SURCH_IMAGE=ghcr.io/rhanka/surch:sha-<sha> \
+S3_BUCKET=<bucket> S3_ENDPOINT=s3.gra.io.cloud.ovh.net S3_ENV_FILE=$HOME/.s3.env \
+  nohup surch/deploy/bench-local/vm-surch-ci.sh > surch-ci.log 2>&1 &
+```
+
+`$HOME/.s3.env` (mode 600) holds `SURCH_S3_CLIENT_DEFAULT_ACCESS_KEY=` and
+`SURCH_S3_CLIENT_DEFAULT_SECRET_KEY=`; the wrapper passes it to the Surch
+container with `docker --env-file` only. Without `S3_BUCKET` the snapshot /
+restore step is skipped.
+
+Steps, per engine (ES 8.6.1 then Surch): `fair-ab.sh` with the caps
+above and `HOLD_SECONDS`; during the hold,
+`scripts/bench/deces-backend-load.ts` replays the load corpus
+(`scripts/matchid/gen-deces-backend-load.ts`: `SETS` sets of the 17
+deces-backend forms, inputs sampled from the indexed corpus, seed 42) —
+latency p50 / p95 / p99 / max per form, bulk-link rows/s from 50-row
+`_msearch` chunks; Surch only: snapshot to S3, then restore into a fresh
+container under the same caps (restore time, time to first query,
+restored count, cgroup `memory.peak`) and one more load round on the
+restored index. Output: `$OUT/summary.md` and the raw reports.
+
 ## Not yet ready on the Surch side
 
-- [ ] Wrapper `deploy/bench-local/vm-surch-ci.sh` around `fair-ab.sh`
-  with the caps above, plus the three steps `fair-ab.sh` lacks:
-  deces-backend query shapes, bulk-link replay, S3 snapshot / restore.
+- [x] Wrapper `deploy/bench-local/vm-surch-ci.sh` around `fair-ab.sh`
+  (`SURCH_ENV_FILE` passthrough added to `fair-ab.sh`). Not run yet: it
+  needs Docker and the VM. The load generator and the load driver were
+  run locally against Surch (10 k slice, debug build: 80 searches + 5 link
+  chunks, 0 error).
 - [x] `deces_v2` query corpus generated from deces-backend `buildRequest.ts`:
   `tests/matchid_compat/replays/deces_backend.json`
   (also needed for exit criterion 2).
-- [ ] Bulk-link replay shape (rows per request, concurrency) confirmed
-  with matchid.
+- [ ] Bulk-link replay shape confirmed with matchid (default here: 50
+  rows per `_msearch`, deces-backend `chunkSize` default, 2 in flight).
+- [ ] Artefact size in S3 (the wrapper records the restored data dir
+  size as a proxy; an object listing needs credentials on the host).

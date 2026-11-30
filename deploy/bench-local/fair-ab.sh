@@ -145,6 +145,10 @@ SURCH_C1_METRICS_OPTIONAL="${SURCH_C1_METRICS_OPTIONAL:-surch_dbg_c1_maxscore_bl
 # composants doit retrouver le `du` du volume, à la tolérance de bloc/arrondi près.
 DISK_VENTILATION_TOLERANCE_MIB="${DISK_VENTILATION_TOLERANCE_MIB:-16}"
 DISK_VENTILATION_TOLERANCE_PERCENT="${DISK_VENTILATION_TOLERANCE_PERCENT:-1}"
+# SURCH_ENV_FILE : fichier `docker --env-file` passé au seul conteneur Surch (ex. SURCH_DATA_DIR,
+# clés S3 SURCH_S3_CLIENT_DEFAULT_*), pour que les secrets ne figurent jamais sur la ligne de
+# commande. Vide = comportement historique.
+SURCH_ENV_FILE="${SURCH_ENV_FILE:-}"
 HOLD_SECONDS="${HOLD_SECONDS:-0}"   # après mesures, tient le conteneur N s avant teardown (permet
                                      # à artillery-replay.sh de se brancher sur le réseau fair-ab, 1d)
 # BULK_FILE   : NDJSON pré-construit (lignes alternées action/doc) indexé TEL QUEL (bypass builder awk interne).
@@ -3464,6 +3468,7 @@ run_engine(){
       --cpuset-cpus="$CPUSET" --memory="$MEM_LIMIT" --memory-swap="$MEM_LIMIT" \
       -v "$VOL:/tmp" \
       -e SURCH_PORT=9200 -e SURCH_ELASTIC_PRODUCT_COMPAT=1 \
+      ${SURCH_ENV_FILE:+--env-file "$SURCH_ENV_FILE"} \
       -e SURCH_POSTINGS_DISK="$POSTINGS_DISK" \
       ${SURCH_FLUSH_BUDGET_BYTES:+-e SURCH_FLUSH_BUDGET_BYTES="$SURCH_FLUSH_BUDGET_BYTES"} \
       ${SURCH_MERGE_FANIN:+-e SURCH_MERGE_FANIN="$SURCH_MERGE_FANIN"} \
