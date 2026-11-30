@@ -111,9 +111,12 @@ async fn search_router_term_returns_exact_text_match_indexed_by_doc_api() {
 
     let search_body = response_json(search_response).await;
     assert_eq!(search_body["hits"]["total"]["value"], 1);
-    // L2b: `_score` is always written (SearchHit.java:664-668). Surch does
-    // not score a root `term` query yet (ES: BM25), so it is `null` here —
-    // a known L7 residual, not the ES value.
+    // L2b: `_score` is always written (SearchHit.java:664-668). A root
+    // `term` is a BM25 `TermQuery` in ES 8.6.1 (es-oracle run 46537078858,
+    // `term_nom_keyword`): N = 2, df = 1, dl = avgdl = 1 gives
+    // idf = ln 2 and `weight - weight / (1f + freq * normInverse)` in f32 =
+    // 0.6931471 (one ulp under (float) ln 2; lucene-source-derived, same
+    // kernel as the deces_v2 gate).
     assert_eq!(
         search_body["hits"]["hits"]
             .as_array()
@@ -121,7 +124,7 @@ async fn search_router_term_returns_exact_text_match_indexed_by_doc_api() {
         &[serde_json::json!({
             "_index": "products",
             "_id": "sku-1",
-            "_score": null,
+            "_score": 0.6931471,
             "_source": {"name": "desk"},
         })]
     );

@@ -361,3 +361,116 @@ async fn ignore_above_is_rejected_outside_keyword_fields() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+/// es-oracle run 46537078858, `exists_long_note_keyword`: ES 8.6.1 finds
+/// the three documents whose `LONG_NOTE` is indexed by `LONG_NOTE.keyword`
+/// (256 chars, 256 x "é", 10 chars) and not the 257 / 300 chars ones nor
+/// 129 x U+1F600 (258 UTF-16 units); the `text` parent exists for all six.
+#[tokio::test]
+async fn exists_on_keyword_subfield_follows_ignore_above() {
+    let router = app_router();
+    let note = |k: &str, len: usize| format!("{:x<len$}", format!("NOTE{k}-"));
+    let docs = [
+        ("long_257", note("A", 257)),
+        ("long_300", note("B", 300)),
+        ("exact_256", note("C", 256)),
+        ("short_10", note("D", 10)),
+        ("accent_256", "é".repeat(256)),
+        ("emoji_129", "\u{1F600}".repeat(129)),
+    ];
+    for (i, (id, value)) in docs.iter().enumerate() {
+        put_doc(&router, "notes", id, json!({"LONG_NOTE": value, "N": i})).await;
+    }
+    put_doc(&router, "notes", "none", json!({"N": 99})).await;
+    let exists = |field: &str| json!({"query": {"exists": {"field": field}}, "sort": [{"N": "asc"}], "size": 10});
+    let (status, body) = call(
+        &router,
+        Method::POST,
+        "/notes/_search",
+        exists("LONG_NOTE.keyword"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(hit_ids(&body), ["exact_256", "short_10", "accent_256"]);
+    let (_, body) = call(&router, Method::POST, "/notes/_search", exists("LONG_NOTE")).await;
+    assert_eq!(hit_ids(&body).len(), 6);
+    let (_, body) = call(
+        &router,
+        Method::POST,
+        "/notes/_count",
+        json!({"query": {"exists": {"field": "LONG_NOTE.keyword"}}}),
+    )
+    .await;
+    assert_eq!(body["count"], 3);
+}
+
+/// es-oracle run 46537078858 (`dynamic_strings.json`, `slice-dynamic`):
+/// a root `term` on a keyword sub-field is a BM25 `TermQuery` in ES 8.6.1,
+/// not a constant-score filter: `term_nom_keyword` scored 3.5867815 and
+/// `term_long_note_256_kept` 0.9808291 (`_score` and `max_score`).
+#[tokio::test]
+async fn root_term_on_keyword_is_bm25_scored_like_es() {
+    const MAPPING: &str = include_str!("../../../tests/matchid_compat/dynamic/mapping_empty.json");
+    const SLICE_GZ: &[u8] =
+        include_bytes!("../../../tests/matchid_compat/dynamic/slice-dynamic.ndjson.gz");
+    let router = app_router();
+    let (status, _) = call(
+        &router,
+        Method::PUT,
+        "/deces",
+        serde_json::from_str(MAPPING).unwrap(),
+    )
+    .await;
+    assert!(status.is_success());
+    let mut ndjson = String::new();
+    std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(SLICE_GZ), &mut ndjson)
+        .unwrap();
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/_bulk?refresh=true")
+                .header("content-type", "application/x-ndjson")
+                .body(Body::from(ndjson))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    let note_c = format!("{:x<256}", "NOTEC-");
+    for (field, value, id, score) in [
+        ("NOM.keyword", "MARTIN".to_owned(), None, 3.586_781_5_f32),
+        (
+            "LONG_NOTE.keyword",
+            note_c,
+            Some("exact_256"),
+            0.980_829_1_f32,
+        ),
+    ] {
+        let (status, body) = call(
+            &router,
+            Method::POST,
+            "/deces/_search",
+            json!({"query": {"term": {field: value}}, "size": 5}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["hits"]["max_score"]
+                .as_f64()
+                .map(|s| (s as f32).to_bits()),
+            Some(score.to_bits()),
+            "{field}"
+        );
+        assert_eq!(
+            body["hits"]["hits"][0]["_score"]
+                .as_f64()
+                .map(|s| (s as f32).to_bits()),
+            Some(score.to_bits())
+        );
+        if let Some(id) = id {
+            assert_eq!(hit_ids(&body), [id]);
+        }
+    }
+}
