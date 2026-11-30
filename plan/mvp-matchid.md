@@ -385,10 +385,13 @@ Owner decisions relayed by matchid (2026-11-16):
     (1 core, 4 GiB, deces-backend load, 2 runs each): search p50 7.9 -> 6.0
     ms, p95 58 -> 54 ms, link 366 -> 374 rows/s, peak memory unchanged
     (~535 MB). SciFact NDCG@10 0.6537 / Recall@10 0.8033 before and after.
-  - [ ] `adv_name_birthcity_sex`: ES counts documents whose keyword value is
+  - [x] `adv_name_birthcity_sex`: ES counts documents whose keyword value is
     the empty string in `docCount` (`COMMUNE_NAISSANCE.raw` N=10000 vs
     Surch 9986); Surch rejects the empty term (`postings.rs`
-    `PostingsError::EmptyTerm`). Index the empty keyword term.
+    `PostingsError::EmptyTerm`). Fixed for the statistics
+    (`keyword_value_count`, surch-index): 6/6 top hits bit-identical in
+    `tests/l7_es_explain_parity.rs`. Residual: a `term` query on `""` still
+    matches nothing (the empty term is not in the postings).
   - [ ] Rerun es-oracle pass 3 on the merged scoring plan (all hits, not
     only the top one).
 - [ ] L3 — 29.3 M campaign under caps 4.5 GiB / 1 core, ES vs Surch.

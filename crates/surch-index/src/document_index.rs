@@ -3695,10 +3695,13 @@ fn analyze_document(
         let index_prefixes = field_mapping.and_then(|m| m.index_prefixes);
 
         let analyzed = analyzed_terms(&analyzer, value);
-        let token_count = analyzed
-            .values()
-            .map(|positions| positions.len() as u64)
-            .sum::<u64>();
+        let token_count = keyword_value_count(
+            field_mapping.map(|m| m.field_type),
+            analyzed
+                .values()
+                .map(|positions| positions.len() as u64)
+                .sum::<u64>(),
+        );
         if token_count > 0 {
             let (doc_len, field_norms_enabled) = field_lengths
                 .entry(field.clone())
@@ -3735,10 +3738,13 @@ fn analyze_document(
                     // Lucene field with its own `CollectionStatistics`
                     // (`docCount`, `sumTotalTermFreq`): record its length
                     // like any top-level field so BM25 can score it.
-                    let sub_token_count = analyzed_sub
-                        .values()
-                        .map(|positions| positions.len() as u64)
-                        .sum::<u64>();
+                    let sub_token_count = keyword_value_count(
+                        Some(sub_mapping.field_type),
+                        analyzed_sub
+                            .values()
+                            .map(|positions| positions.len() as u64)
+                            .sum::<u64>(),
+                    );
                     if sub_token_count > 0 {
                         let sub_norms = sub_mapping.norms_enabled();
                         let (doc_len, field_norms_enabled) =
@@ -3790,6 +3796,21 @@ fn lowest_position_term(analyzed: &BTreeMap<String, Vec<u32>>) -> Option<String>
 ///
 /// Positions follow the token position increments (stacked tokens such as
 /// `asciifolding.preserve_original` share a position).
+/// L7: number of indexed values a field contributes to its
+/// `CollectionStatistics` (`docCount`, `sumTotalTermFreq`). Lucene indexes
+/// the empty string of a `keyword` field as one term (`KeywordFieldMapper`
+/// keeps `""`), so a keyword value whose analysis yields no token still
+/// counts once; a `text` value with no token does not. The empty term itself
+/// is not added to the postings (`PostingsBuilder` rejects it), so only the
+/// statistics follow Lucene here.
+fn keyword_value_count(field_type: Option<crate::mapping::FieldType>, token_count: u64) -> u64 {
+    if token_count == 0 && field_type == Some(crate::mapping::FieldType::Keyword) {
+        1
+    } else {
+        token_count
+    }
+}
+
 fn analyzed_terms(analyzer: &ResolvedAnalyzer, value: &str) -> BTreeMap<String, Vec<u32>> {
     let mut terms = BTreeMap::<String, Vec<u32>>::new();
     let mut position = 0_u32;
@@ -5142,5 +5163,37 @@ mod tests {
         );
         assert!(disk.subfield_segment_bytes() > 0);
         assert_eq!(ram.subfield_segment_bytes(), 0);
+    }
+
+    /// L7: Lucene indexes the empty string of a `keyword` field as a term,
+    /// so such a document counts in the field's `docCount` and
+    /// `sumTotalTermFreq` (ES 8.6.1 explain, run 46489311724:
+    /// `COMMUNE_NAISSANCE.raw` N=10000 with 14 empty values). A `text`
+    /// field with no token does not count.
+    #[test]
+    fn empty_keyword_value_counts_in_field_doc_count_like_lucene() {
+        let mapping = IndexMapping::from_properties_value(&serde_json::json!({
+            "COMMUNE": { "type": "text", "fields": { "raw": { "type": "keyword" } } },
+            "CODE": { "type": "keyword" }
+        }))
+        .expect("mapping parses");
+        let mut index = DocumentIndex::new();
+        index
+            .add_documents_with_mapping(
+                [
+                    (0, vec![("COMMUNE", "PARIS"), ("CODE", "75056")]),
+                    (1, vec![("COMMUNE", ""), ("CODE", "")]),
+                ],
+                &mapping,
+            )
+            .expect("both documents index");
+        let count = |field: &str| {
+            index
+                .field_stats_aggregated(field)
+                .map(|s| (s.doc_count, s.total_terms))
+        };
+        assert_eq!(count("COMMUNE.raw"), Some((2, 2)));
+        assert_eq!(count("CODE"), Some((2, 2)));
+        assert_eq!(count("COMMUNE"), Some((1, 1)));
     }
 }
