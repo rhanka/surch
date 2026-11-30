@@ -39,6 +39,10 @@ estimated by matchid (unverified until k8s measures allocatable):
 - [ ] Search p95 and bulk-link throughput (rows/s) measured against ES 8.6.1
   under the same caps, real deces-backend query shapes.
 - [ ] Restore time from S3 and artefact size measured at 29.3 M.
+- [x] VM request for criteria 1, 3 and 4 drafted (OVH GRA11 b3-8 + d2-8,
+  phase `surch-ci`): `docs/ops/surch-ci-campaign.md`.
+- [ ] VM request sent to matchid (session offline on 2026-11-30).
+- [ ] Campaign script `scripts/bench/surch-ci-29m.sh`.
 
 Owner decisions relayed by matchid (2026-11-16):
 
