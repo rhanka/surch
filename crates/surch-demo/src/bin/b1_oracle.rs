@@ -16,6 +16,17 @@
 //!   * `aggregations.<name>` — full sub-tree per agg name when the
 //!     request body declares `aggs` / `aggregations`.
 //!
+//! `--strict-hits` (MVP L7 score gate, `docs/wp-d-matchid/l7-score-parity-gate.md`)
+//! adds, on every 2xx `_search`:
+//!   * `hits.hits[*]._id` — the whole returned id sequence (order);
+//!   * `scores._score.bits` / `scores.max_score.bits` — `f32` bits of every
+//!     `_score` / `max_score` token, read from the raw response text;
+//!   * `scores._score.text` / `scores.max_score.text` — the JSON token text
+//!     itself (Java `Float.toString` on the ES side);
+//!
+//! and compares `_msearch` responses one by one (`responses[i].…`, same
+//! axes) instead of skipping them.
+//!
 //! Pipeline:
 //!   1. Bootstrap each engine (DELETE /<index>, PUT mapping, cluster
 //!      health, bulk-load the gunzipped slice, refresh). Skippable via
@@ -38,7 +49,7 @@
 //! ```text
 //! b1_oracle --url-surch <URL> --url-es <URL>
 //!           [--mapping <PATH>] [--slice <PATH>] [--replay <PATH>]
-//!           [--out <PATH>] [--skip-bootstrap]
+//!           [--out <PATH>] [--skip-bootstrap] [--strict-hits]
 //! ```
 //!
 //! The K8s manifest that actually wires up the two endpoints is a
@@ -117,6 +128,9 @@ struct Cli {
     replay: PathBuf,
     out: PathBuf,
     skip_bootstrap: bool,
+    /// MVP L7: compare hit order, `_score` / `max_score` bits and text,
+    /// and `_msearch` responses one by one.
+    strict_hits: bool,
 }
 
 impl Cli {
@@ -128,6 +142,7 @@ impl Cli {
         let mut replay = PathBuf::from(DEFAULT_REPLAY);
         let mut out = PathBuf::from(DEFAULT_OUT);
         let mut skip_bootstrap = false;
+        let mut strict_hits = false;
 
         let mut args = env::args().skip(1);
         while let Some(arg) = args.next() {
@@ -151,6 +166,7 @@ impl Cli {
                     out = PathBuf::from(args.next().ok_or("--out expects a value")?);
                 }
                 "--skip-bootstrap" => skip_bootstrap = true,
+                "--strict-hits" => strict_hits = true,
                 "-h" | "--help" => {
                     print_usage();
                     std::process::exit(0);
@@ -167,6 +183,7 @@ impl Cli {
             replay,
             out,
             skip_bootstrap,
+            strict_hits,
         })
     }
 }
@@ -175,7 +192,7 @@ fn print_usage() {
     eprintln!(
         "usage: b1_oracle --url-surch <URL> --url-es <URL> \
          [--mapping <PATH>] [--slice <PATH>] [--replay <PATH>] \
-         [--out <PATH>] [--skip-bootstrap]"
+         [--out <PATH>] [--skip-bootstrap] [--strict-hits]"
     );
 }
 
@@ -219,6 +236,8 @@ struct SearchProjection {
     total_value: Option<Value>,
     total_relation: Option<Value>,
     top_id: Option<Value>,
+    /// Every returned `_id`, in response order (`--strict-hits`).
+    ids: Vec<Value>,
     /// `aggregations` sub-tree keyed by agg name. `BTreeMap` keeps the
     /// JSON order deterministic on disk.
     aggregations: BTreeMap<String, Value>,
@@ -230,12 +249,18 @@ impl SearchProjection {
         let total = hits.and_then(|h| h.get("total"));
         let total_value = total.and_then(|t| t.get("value")).cloned();
         let total_relation = total.and_then(|t| t.get("relation")).cloned();
-        let top_id = hits
-            .and_then(|h| h.get("hits"))
-            .and_then(|h| h.as_array())
+        let hit_array = hits.and_then(|h| h.get("hits")).and_then(|h| h.as_array());
+        let top_id = hit_array
             .and_then(|arr| arr.first())
             .and_then(|hit| hit.get("_id"))
             .cloned();
+        let ids = hit_array
+            .map(|arr| {
+                arr.iter()
+                    .map(|hit| hit.get("_id").cloned().unwrap_or(Value::Null))
+                    .collect()
+            })
+            .unwrap_or_default();
 
         let mut aggregations = BTreeMap::new();
         if let Some(aggs) = body.get("aggregations").and_then(|v| v.as_object()) {
@@ -248,9 +273,77 @@ impl SearchProjection {
             total_value,
             total_relation,
             top_id,
+            ids,
             aggregations,
         }
     }
+}
+
+/// JSON token texts of every `"<key>":` value in a raw response body, in
+/// text order (`--strict-hits`). Reading the raw text keeps the exact
+/// token the engine wrote (`1.0E-4`, `0.33333334`, `null`), which a parse
+/// through `serde_json::Value` would normalise away. `"_score":` does not
+/// match inside `"max_score":` because the key's opening quote is part of
+/// the pattern.
+fn raw_value_tokens(raw: &str, key: &str) -> Vec<String> {
+    let pattern = format!("\"{key}\":");
+    let mut tokens = Vec::new();
+    let mut rest = raw;
+    while let Some(at) = rest.find(&pattern) {
+        let after = rest[at + pattern.len()..].trim_start();
+        let end = after
+            .find(|c: char| c == ',' || c == '}' || c == ']' || c.is_whitespace())
+            .unwrap_or(after.len());
+        tokens.push(after[..end].to_string());
+        rest = &after[end..];
+    }
+    tokens
+}
+
+/// `f32` bits of a score token; `None` for `null` or a non-numeric token.
+fn token_f32_bits(token: &str) -> Option<u32> {
+    token.parse::<f32>().ok().map(f32::to_bits)
+}
+
+/// `--strict-hits` score axes over the raw texts of both engines: one
+/// divergence per key and kind at the first differing position, plus a
+/// count mismatch when the token lists differ in length.
+fn diff_score_tokens(name: &str, prefix: &str, surch_raw: &str, es_raw: &str) -> Vec<Divergence> {
+    let mut out = Vec::new();
+    for key in ["max_score", "_score"] {
+        let surch = raw_value_tokens(surch_raw, key);
+        let es = raw_value_tokens(es_raw, key);
+        if surch.len() != es.len() {
+            out.push(Divergence {
+                request_name: name.to_string(),
+                axis: format!("{prefix}scores.{key}.count"),
+                surch_value: json!(surch.len()),
+                es_value: json!(es.len()),
+            });
+        }
+        let bits = surch
+            .iter()
+            .zip(&es)
+            .position(|(s, e)| token_f32_bits(s) != token_f32_bits(e));
+        if let Some(i) = bits {
+            out.push(Divergence {
+                request_name: name.to_string(),
+                axis: format!("{prefix}scores.{key}.bits"),
+                surch_value: json!({ "index": i, "token": surch[i] }),
+                es_value: json!({ "index": i, "token": es[i] }),
+            });
+        }
+        let text = surch.iter().zip(&es).position(|(s, e)| s != e);
+        if let (Some(i), None) = (text, bits) {
+            out.push(Divergence {
+                request_name: name.to_string(),
+                axis: format!("{prefix}scores.{key}.text"),
+                surch_value: json!({ "index": i, "token": surch[i] }),
+                es_value: json!({ "index": i, "token": es[i] }),
+            });
+        }
+    }
+    out
 }
 
 /// Single divergence record — one per (request_name, axis) pair.
@@ -310,8 +403,14 @@ async fn run() -> Result<ExitCode, String> {
     )
     .map_err(|e| format!("load replay {:?}: {e}", cli.replay))?;
 
-    let (total, skipped, divergences) =
-        run_replay(&search_client, &cli.url_surch, &cli.url_es, &replay).await?;
+    let (total, skipped, divergences) = run_replay(
+        &search_client,
+        &cli.url_surch,
+        &cli.url_es,
+        &replay,
+        cli.strict_hits,
+    )
+    .await?;
 
     // The report is always emitted: gate verdict aside, downstream
     // tooling (K8s artefact collector, dashboard ingest) relies on the
@@ -466,6 +565,7 @@ async fn run_replay(
     surch_url: &str,
     es_url: &str,
     replay: &Replay,
+    strict: bool,
 ) -> Result<(usize, usize, Vec<Divergence>), String> {
     let mut skipped = 0usize;
     let mut divergences = Vec::new();
@@ -475,7 +575,7 @@ async fn run_replay(
             skipped += 1;
             continue;
         }
-        let entry_divs = compare_entry(client, surch_url, es_url, entry).await?;
+        let entry_divs = compare_entry(client, surch_url, es_url, entry, strict).await?;
         divergences.extend(entry_divs);
     }
 
@@ -490,6 +590,7 @@ async fn compare_entry(
     surch_url: &str,
     es_url: &str,
     entry: &ReplayRequest,
+    strict: bool,
 ) -> Result<Vec<Divergence>, String> {
     let path = &entry.request.path;
     let surch_target = format!("{}{}", surch_url.trim_end_matches('/'), path);
@@ -498,25 +599,29 @@ async fn compare_entry(
     let surch = post_search(client, &surch_target, &entry.request).await?;
     let es = post_search(client, &es_target, &entry.request).await?;
 
-    Ok(diff_responses(entry, &surch, &es))
+    Ok(diff_responses(entry, &surch, &es, strict))
 }
 
 /// Pure projection + diff routine. Returns the divergence records for
 /// one replay entry against the two engine responses. Behaviour:
-///   * `_msearch` paths are always treated as a no-op (the matchid
-///     compat harness owns msearch assertions); the engines are still
-///     hit upstream so state stays consistent.
+///   * `_msearch` paths are a no-op unless `strict` (`--strict-hits`):
+///     then every `responses[i]` is projected and compared with the
+///     same axes, prefixed `responses[i].`.
 ///   * If either response is non-2xx, projection is skipped and the
 ///     divergence list captures `http.status` (+ `http.body` when the
 ///     status mismatch is one-sided OR the bodies differ).
 ///   * Entries listed in `KNOWN_PARTIAL_NAMES` always return an empty
 ///     Vec — divergences are suppressed from the gate.
+///   * `strict` adds the hit order and the `_score` / `max_score` bits
+///     and text axes.
 fn diff_responses(
     entry: &ReplayRequest,
     surch: &EngineResponse,
     es: &EngineResponse,
+    strict: bool,
 ) -> Vec<Divergence> {
-    if entry.request.path.starts_with("/_msearch") {
+    let msearch = entry.request.path.starts_with("/_msearch");
+    if msearch && !strict {
         return Vec::new();
     }
 
@@ -550,39 +655,125 @@ fn diff_responses(
         return out;
     }
 
-    let surch_proj = SearchProjection::from_response(&surch.body);
-    let es_proj = SearchProjection::from_response(&es.body);
-
-    let mut out = Vec::new();
     let want_top_id = entry
         .expected
         .as_ref()
         .map(|e| e.top_id.is_some())
         .unwrap_or(false);
 
-    if surch_proj.total_value != es_proj.total_value {
+    if !msearch {
+        let mut out = diff_projection(
+            &entry.name,
+            "",
+            &SearchProjection::from_response(&surch.body),
+            &SearchProjection::from_response(&es.body),
+            want_top_id,
+            strict,
+        );
+        if strict {
+            out.extend(diff_score_tokens(
+                &entry.name,
+                "",
+                &surch.raw_text,
+                &es.raw_text,
+            ));
+        }
+        return out;
+    }
+
+    // `_msearch` under `--strict-hits`: one projection per response. The
+    // raw score tokens are compared over the whole body, since responses
+    // come back in request order on both engines.
+    let empty = Vec::new();
+    let surch_responses = surch.body["responses"].as_array().unwrap_or(&empty);
+    let es_responses = es.body["responses"].as_array().unwrap_or(&empty);
+    let mut out = Vec::new();
+    if surch_responses.len() != es_responses.len() {
         out.push(Divergence {
             request_name: entry.name.clone(),
-            axis: "hits.total.value".into(),
-            surch_value: surch_proj.total_value.clone().unwrap_or(Value::Null),
-            es_value: es_proj.total_value.clone().unwrap_or(Value::Null),
+            axis: "responses.len".into(),
+            surch_value: json!(surch_responses.len()),
+            es_value: json!(es_responses.len()),
         });
+    }
+    for (i, (s, e)) in surch_responses.iter().zip(es_responses).enumerate() {
+        let prefix = format!("responses[{i}].");
+        if s.get("error").is_some() || e.get("error").is_some() {
+            if s.get("error") != e.get("error") {
+                out.push(Divergence {
+                    request_name: entry.name.clone(),
+                    axis: format!("{prefix}error"),
+                    surch_value: s.get("error").cloned().unwrap_or(Value::Null),
+                    es_value: e.get("error").cloned().unwrap_or(Value::Null),
+                });
+            }
+            continue;
+        }
+        out.extend(diff_projection(
+            &entry.name,
+            &prefix,
+            &SearchProjection::from_response(s),
+            &SearchProjection::from_response(e),
+            true,
+            true,
+        ));
+    }
+    out.extend(diff_score_tokens(
+        &entry.name,
+        "responses.",
+        &surch.raw_text,
+        &es.raw_text,
+    ));
+    out
+}
+
+/// Projection axes shared by `_search` and each `_msearch` response.
+fn diff_projection(
+    name: &str,
+    prefix: &str,
+    surch_proj: &SearchProjection,
+    es_proj: &SearchProjection,
+    want_top_id: bool,
+    strict: bool,
+) -> Vec<Divergence> {
+    let mut out = Vec::new();
+    let mut push = |axis: &str, surch_value: Value, es_value: Value| {
+        out.push(Divergence {
+            request_name: name.to_string(),
+            axis: format!("{prefix}{axis}"),
+            surch_value,
+            es_value,
+        });
+    };
+
+    if surch_proj.total_value != es_proj.total_value {
+        push(
+            "hits.total.value",
+            surch_proj.total_value.clone().unwrap_or(Value::Null),
+            es_proj.total_value.clone().unwrap_or(Value::Null),
+        );
     }
     if surch_proj.total_relation != es_proj.total_relation {
-        out.push(Divergence {
-            request_name: entry.name.clone(),
-            axis: "hits.total.relation".into(),
-            surch_value: surch_proj.total_relation.clone().unwrap_or(Value::Null),
-            es_value: es_proj.total_relation.clone().unwrap_or(Value::Null),
-        });
+        push(
+            "hits.total.relation",
+            surch_proj.total_relation.clone().unwrap_or(Value::Null),
+            es_proj.total_relation.clone().unwrap_or(Value::Null),
+        );
     }
-    if want_top_id && surch_proj.top_id != es_proj.top_id {
-        out.push(Divergence {
-            request_name: entry.name.clone(),
-            axis: "hits.hits[0]._id".into(),
-            surch_value: surch_proj.top_id.clone().unwrap_or(Value::Null),
-            es_value: es_proj.top_id.clone().unwrap_or(Value::Null),
-        });
+    if strict {
+        if surch_proj.ids != es_proj.ids {
+            push(
+                "hits.hits[*]._id",
+                Value::Array(surch_proj.ids.clone()),
+                Value::Array(es_proj.ids.clone()),
+            );
+        }
+    } else if want_top_id && surch_proj.top_id != es_proj.top_id {
+        push(
+            "hits.hits[0]._id",
+            surch_proj.top_id.clone().unwrap_or(Value::Null),
+            es_proj.top_id.clone().unwrap_or(Value::Null),
+        );
     }
 
     // aggregations — keyed comparison. Missing on one side counts as
@@ -594,24 +785,19 @@ fn diff_responses(
         .collect();
     agg_names.sort();
     agg_names.dedup();
-    for name in agg_names {
+    for agg in agg_names {
         let s_val = surch_proj
             .aggregations
-            .get(name)
+            .get(agg)
             .cloned()
             .unwrap_or(Value::Null);
         let e_val = es_proj
             .aggregations
-            .get(name)
+            .get(agg)
             .cloned()
             .unwrap_or(Value::Null);
         if s_val != e_val {
-            out.push(Divergence {
-                request_name: entry.name.clone(),
-                axis: format!("aggregations.{name}"),
-                surch_value: s_val,
-                es_value: e_val,
-            });
+            push(&format!("aggregations.{agg}"), s_val, e_val);
         }
     }
 
@@ -718,6 +904,7 @@ mod tests {
             replay: PathBuf::from(DEFAULT_REPLAY),
             out: PathBuf::from(DEFAULT_OUT),
             skip_bootstrap: true,
+            strict_hits: false,
         };
         let divs = vec![Divergence {
             request_name: "adv_nom_prenoms_date".into(),
@@ -820,7 +1007,7 @@ mod tests {
 
         // Path 1: entry NOT in KNOWN_PARTIAL_NAMES — expect two
         // divergences (`http.status` + `http.body`).
-        let divs = diff_responses(&entry, &surch_ok, &es_err);
+        let divs = diff_responses(&entry, &surch_ok, &es_err, false);
         assert_eq!(divs.len(), 2, "expected status + body divergences");
         let axes: Vec<&str> = divs.iter().map(|d| d.axis.as_str()).collect();
         assert!(axes.contains(&"http.status"));
@@ -837,7 +1024,7 @@ mod tests {
             KNOWN_PARTIAL_NAMES.contains(&"sort_nom_desc"),
             "fixture relies on sort_nom_desc being in KNOWN_PARTIAL_NAMES"
         );
-        let suppressed = diff_responses(&known_entry, &surch_ok, &es_err);
+        let suppressed = diff_responses(&known_entry, &surch_ok, &es_err, false);
         assert!(
             suppressed.is_empty(),
             "KNOWN_PARTIAL_NAMES entry must suppress divergences, got {suppressed:?}"
@@ -854,6 +1041,7 @@ mod tests {
             replay: PathBuf::from(DEFAULT_REPLAY),
             out: PathBuf::from(DEFAULT_OUT),
             skip_bootstrap: true,
+            strict_hits: false,
         };
         let report = build_report(&cli, 30, 0, &divs);
         assert_eq!(report["divergence_count"], 2);
@@ -870,5 +1058,79 @@ mod tests {
         let parsed: Value = serde_json::from_str(&on_disk).expect("report must be valid JSON");
         assert_eq!(parsed["divergence_count"], 2);
         let _ = fs::remove_file(&tmp);
+    }
+
+    fn ok_response(raw: &str) -> EngineResponse {
+        EngineResponse {
+            status: 200,
+            body: serde_json::from_str(raw).expect("test body must be JSON"),
+            raw_text: raw.to_string(),
+        }
+    }
+
+    #[test]
+    fn raw_value_tokens_keep_engine_text_and_separate_keys() {
+        let raw = r#"{"hits":{"max_score":1.0E-4,"hits":[{"_id":"a","_score":1.0E-4},{"_id":"b","_score": null}]}}"#;
+        assert_eq!(raw_value_tokens(raw, "max_score"), vec!["1.0E-4"]);
+        assert_eq!(raw_value_tokens(raw, "_score"), vec!["1.0E-4", "null"]);
+        assert_eq!(token_f32_bits("1.0E-4"), Some(1.0e-4f32.to_bits()));
+        assert_eq!(token_f32_bits("null"), None);
+    }
+
+    #[test]
+    fn strict_hits_reports_order_bits_and_text() {
+        let entry = synth_entry("strict_probe");
+        let es = ok_response(
+            r#"{"hits":{"total":{"value":2,"relation":"eq"},"max_score":0.33333334,"hits":[{"_id":"a","_score":0.33333334},{"_id":"b","_score":1.0E-4}]}}"#,
+        );
+        // Same totals, swapped order, one score one ulp off, one score
+        // written with another text for the same float.
+        let surch = ok_response(
+            r#"{"hits":{"total":{"value":2,"relation":"eq"},"max_score":0.33333334,"hits":[{"_id":"b","_score":0.33333337},{"_id":"a","_score":0.0001}]}}"#,
+        );
+        assert!(diff_responses(&entry, &surch, &es, false).is_empty());
+        let axes: Vec<String> = diff_responses(&entry, &surch, &es, true)
+            .into_iter()
+            .map(|d| d.axis)
+            .collect();
+        assert_eq!(axes, vec!["hits.hits[*]._id", "scores._score.bits"]);
+
+        let surch_text_only = ok_response(
+            r#"{"hits":{"total":{"value":2,"relation":"eq"},"max_score":0.33333334,"hits":[{"_id":"a","_score":0.33333334},{"_id":"b","_score":0.0001}]}}"#,
+        );
+        let axes: Vec<String> = diff_responses(&entry, &surch_text_only, &es, true)
+            .into_iter()
+            .map(|d| d.axis)
+            .collect();
+        assert_eq!(axes, vec!["scores._score.text"]);
+        assert!(diff_responses(&entry, &es, &es, true).is_empty());
+    }
+
+    #[test]
+    fn strict_hits_compares_msearch_responses_one_by_one() {
+        let entry: ReplayRequest = serde_json::from_str(
+            r#"{"name":"msearch_probe","request":{"method":"POST","path":"/_msearch","body_ndjson":[]}}"#,
+        )
+        .expect("synthetic msearch entry must parse");
+        let es = ok_response(
+            r#"{"responses":[{"hits":{"total":{"value":1,"relation":"eq"},"max_score":2.0,"hits":[{"_id":"a","_score":2.0}]}},{"hits":{"total":{"value":0,"relation":"eq"},"max_score":null,"hits":[]}}]}"#,
+        );
+        let surch = ok_response(
+            r#"{"responses":[{"hits":{"total":{"value":1,"relation":"eq"},"max_score":2.0,"hits":[{"_id":"a","_score":2.0}]}},{"hits":{"total":{"value":1,"relation":"eq"},"max_score":1.5,"hits":[{"_id":"c","_score":1.5}]}}]}"#,
+        );
+        assert!(diff_responses(&entry, &surch, &es, false).is_empty());
+        let axes: Vec<String> = diff_responses(&entry, &surch, &es, true)
+            .into_iter()
+            .map(|d| d.axis)
+            .collect();
+        assert_eq!(
+            axes,
+            vec![
+                "responses[1].hits.total.value",
+                "responses[1].hits.hits[*]._id",
+                "responses.scores.max_score.bits",
+                "responses.scores._score.count",
+            ]
+        );
     }
 }
