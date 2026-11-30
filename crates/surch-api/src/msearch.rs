@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use crate::{
     index::validate_index_name,
-    search::{parse_search_request, run_search},
+    search::{parse_search_request, run_search, validate_sort_fields},
     state::AppState,
     OpenSearchError,
 };
@@ -164,6 +164,9 @@ fn build_pair_response(state: &AppState, pair: PairResolution) -> Value {
             }
             match parse_search_request(&query_body) {
                 Ok(request) => {
+                    if let Err(error) = validate_sort_fields(state, &resolved, &request) {
+                        return error_to_value(&error);
+                    }
                     let response = run_search(state, &resolved, &request);
                     let mut value =
                         serde_json::to_value(response).expect("search response should serialize");

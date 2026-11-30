@@ -1,0 +1,207 @@
+//! MVP L2b: error answers identical to Elasticsearch 8.6.1 for a sort on a
+//! `text` field (es-oracle run 46498178536, `sort_date_naissance_asc` and
+//! `sort_match_date_deces_desc` on the real deces mapping): HTTP 400,
+//! `search_phase_execution_exception` with ES's `root_cause` /
+//! `failed_shards` / `caused_by` layout; inside `_msearch` the same envelope
+//! is the failing response. `fielddata: true` is refused at mapping time.
+
+use axum::{
+    body::{to_bytes, Body},
+    http::{Method, Request, StatusCode},
+    Router,
+};
+use serde_json::{json, Value};
+use surch_api::app_router;
+use tower::ServiceExt;
+
+async fn call(
+    router: &Router,
+    method: Method,
+    path: &str,
+    content_type: &str,
+    body: String,
+) -> (StatusCode, Value) {
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .header("content-type", content_type)
+                .body(Body::from(body))
+                .expect("request builds"),
+        )
+        .await
+        .expect("router responds");
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body collects");
+    (
+        status,
+        serde_json::from_slice(&bytes).expect("body is JSON"),
+    )
+}
+
+async fn deces_router() -> Router {
+    let router = app_router();
+    let mapping = json!({"mappings": {"properties": {
+        "NOM": {"type": "text", "fields": {"raw": {"type": "keyword"}}},
+        "DATE_NAISSANCE": {"type": "text", "fields": {"raw": {"type": "keyword"}}}
+    }}});
+    let (status, _) = call(
+        &router,
+        Method::PUT,
+        "/deces",
+        "application/json",
+        mapping.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let bulk = concat!(
+        "{\"index\":{\"_index\":\"deces\",\"_id\":\"1\"}}\n",
+        "{\"NOM\":\"MARTIN\",\"DATE_NAISSANCE\":\"19300101\"}\n",
+        "{\"index\":{\"_index\":\"deces\",\"_id\":\"2\"}}\n",
+        "{\"NOM\":\"DURAND\",\"DATE_NAISSANCE\":\"19200101\"}\n",
+    );
+    let (status, _) = call(
+        &router,
+        Method::POST,
+        "/_bulk?refresh=true",
+        "application/x-ndjson",
+        bulk.to_owned(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    router
+}
+
+fn fielddata_reason(field: &str) -> String {
+    format!(
+        "Fielddata is disabled on [{field}] in [deces]. Text fields are not optimised for \
+         operations that require per-document field data like aggregations and sorting, so \
+         these operations are disabled by default. Please use a keyword field instead. \
+         Alternatively, set fielddata=true on [{field}] in order to load field data by \
+         uninverting the inverted index. Note that this can use significant memory."
+    )
+}
+
+/// ES 8.6.1 body (es-oracle run 46498178536), node id aside.
+fn es_text_sort_error(field: &str) -> Value {
+    let cause = json!({"type": "illegal_argument_exception", "reason": fielddata_reason(field)});
+    json!({
+        "error": {
+            "root_cause": [cause],
+            "type": "search_phase_execution_exception",
+            "reason": "all shards failed",
+            "phase": "query",
+            "grouped": true,
+            "failed_shards": [{"shard": 0, "index": "deces", "node": "surch-node-0", "reason": cause}],
+            "caused_by": {"type": "illegal_argument_exception", "reason": fielddata_reason(field), "caused_by": cause}
+        },
+        "status": 400
+    })
+}
+
+#[tokio::test]
+async fn sort_on_text_field_answers_es_400() {
+    let router = deces_router().await;
+    let (status, body) = call(
+        &router,
+        Method::POST,
+        "/deces/_search",
+        "application/json",
+        json!({"query": {"match_all": {}}, "sort": [{"DATE_NAISSANCE": "asc"}], "size": 5})
+            .to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body, es_text_sort_error("DATE_NAISSANCE"));
+    // Key order is part of the contract (byte-level comparisons).
+    let keys: Vec<&str> = body["error"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "root_cause",
+            "type",
+            "reason",
+            "phase",
+            "grouped",
+            "failed_shards",
+            "caused_by"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn sort_on_keyword_subfield_and_score_still_work() {
+    let router = deces_router().await;
+    for sort in [
+        json!([{"NOM.raw": "asc"}]),
+        json!(["_score"]),
+        json!([{"_doc": "asc"}]),
+    ] {
+        let (status, body) = call(
+            &router,
+            Method::POST,
+            "/deces/_search",
+            "application/json",
+            json!({"query": {"match_all": {}}, "sort": sort}).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{sort}: {body}");
+        assert_eq!(body["hits"]["total"]["value"], 2);
+    }
+}
+
+#[tokio::test]
+async fn msearch_returns_the_text_sort_error_in_place() {
+    let router = deces_router().await;
+    let ndjson = concat!(
+        "{\"index\":\"deces\"}\n",
+        "{\"query\":{\"match\":{\"NOM\":\"MARTIN\"}},\"sort\":[{\"NOM\":\"desc\"}]}\n",
+        "{\"index\":\"deces\"}\n",
+        "{\"query\":{\"match\":{\"NOM\":\"MARTIN\"}}}\n",
+    );
+    let (status, body) = call(
+        &router,
+        Method::POST,
+        "/_msearch",
+        "application/x-ndjson",
+        ndjson.to_owned(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["responses"][0], es_text_sort_error("NOM"));
+    assert_eq!(body["responses"][1]["hits"]["total"]["value"], 1);
+}
+
+#[tokio::test]
+async fn fielddata_true_is_refused_at_mapping_time() {
+    let router = app_router();
+    let (status, body) = call(
+        &router,
+        Method::PUT,
+        "/other",
+        "application/json",
+        json!({"mappings": {"properties": {"NOM": {"type": "text", "fielddata": true}}}})
+            .to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, _) = call(
+        &router,
+        Method::PUT,
+        "/other",
+        "application/json",
+        json!({"mappings": {"properties": {"NOM": {"type": "text", "fielddata": false}}}})
+            .to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}

@@ -385,7 +385,14 @@ async fn reopen_serves_byte_identical_responses() {
     let failed: Vec<String> = calls
         .iter()
         .zip(&before)
-        .filter(|(_, (status, _))| *status != 200)
+        // A sort on the text field `NOM` (replay `sort_nom_desc`) is the
+        // ES 8.6.1 400 (fielddata disabled); it is still compared below.
+        .filter(|(request, (status, body))| {
+            *status != 200
+                && !(*status == 400
+                    && request.body.contains("\"sort\":[{\"NOM\":")
+                    && String::from_utf8_lossy(body).contains("Fielddata is disabled on [NOM]"))
+        })
         .map(|(request, (status, body))| {
             format!(
                 "{status} {} {} -> {}",
