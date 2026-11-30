@@ -289,6 +289,20 @@ Owner decisions relayed by matchid (2026-11-16):
     - [ ] Residual deviations (doc §"Deviations kept"): exact `cardinality`
       vs HLL++ above 3000, `_score: null` on root `term`-like queries (L7),
       error envelopes without `root_cause`, `_cat` placeholders and `s`.
+    - [ ] ES errors on the oracle corpus (es-oracle pass 2, real mapping):
+      sort on a `text` field = ES 400 `search_phase_execution_exception`
+      (fielddata disabled). Implemented on branch `wip/es-text-sort-400`
+      (`9c4d946`: ES envelope with `root_cause` / `failed_shards` /
+      `caused_by`, `_search` + `_msearch`, `fielddata: true` refused,
+      oracle normalises the node id), NOT merged: blocked by dynamic
+      mapping, Surch infers a string as plain `text` where ES maps `text` +
+      `.keyword` (ignore_above 256), so 10 tests sorting dynamic strings
+      would have no sortable path. Prerequisite: ES dynamic string mapping.
+      Not used by deces-backend (its sorts hit `.raw` / NORM fields).
+    - [x] `prefix` of 3 chars on `DATE_NAISSANCE` (text + `index_prefixes`):
+      ES 8.6.1 answers HTTP 500 `null_pointer_exception` (ES defect in
+      `MultiTermQuery.rewriteMethod`); Surch answers the hits. Not
+      reproduced on purpose; deces-backend sends 4 chars, where both agree.
   - [ ] Analysis parity: `pattern_replace` char_filter (`alphanum`),
     configurable normalizer chain, real `deces_index.yml` mapping
     (DATE_* are `text` + `index_prefixes{4,6}`, `PRENOMS_NOM`, `PRENOM_NOM`,
