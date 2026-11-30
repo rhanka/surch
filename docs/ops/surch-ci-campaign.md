@@ -62,12 +62,15 @@ OVH price list (not verified here).
 
 ## Caps
 
-- Surch: `systemd-run --scope -p MemoryMax=4.5G -p MemorySwapMax=0
-  -p CPUQuota=100%`. The memory cap includes page cache, as in the
-  target pod.
-- ES 8.6.1: Docker `--memory 4.5g --memory-swap 4.5g --cpus 1`. Heap
-  setting to be copied from matchID production `deces` (requested from
-  matchid; default `-Xms2g -Xmx2g` if not given).
+Both engines run in Docker under `fair-ab.sh`, one after the other, with
+the same caps:
+
+- `--cpuset-cpus 0` (one core; the other vCPUs serve the host and the
+  bulk feeder);
+- `--memory 4608m --memory-swap 4608m` (page cache counted in the cap, as
+  in the target pod; an overrun kills the container, not the host);
+- ES 8.6.1 heap `-Xms`=`-Xmx` = half the cap, unless matchid gives the
+  production `deces` heap value.
 
 ## Inputs needed from matchid
 
@@ -90,10 +93,28 @@ Per VM, under `bench-reports/surch-ci-<class>-<sha>/`:
 - snapshot artefact size, restore duration, first-query time after restore;
 - disk usage of each index.
 
+## Harness
+
+The campaign reuses `deploy/bench-local/fair-ab.sh`, the cgroup v2 A/B
+harness already run at 28 M on Scaleway and OVH (2026-07): both engines
+in Docker, in sequence, same `--cpuset-cpus`, same `--memory` =
+`--memory-swap`, ES heap = half the cap, same raw corpus indexed from
+scratch. It already measures indexing, disk, RSS / cgroup peak and warm /
+cold probe latency. A thin VM wrapper (as `vm-l2-ovh.sh`) sets
+`CPUSET=0 MEM_LIMIT=4608m BULK_FILE=deces-28M.ndjson
+MAPPING_FILE=deces-mapping.json PROBE_FIELD_NOM=NOM
+PROBE_FIELD_PRENOMS=PRENOMS`. The Surch image is published for the
+campaign commit by dispatching `docker-build.yml`
+(`ghcr.io/rhanka/surch:sha-<sha>`).
+
+Note: `fair-ab.sh` sets the ES heap to half the cap (2.25 GiB at 4.5 GiB)
+unless matchID production uses another value.
+
 ## Not yet ready on the Surch side
 
-- [ ] Campaign script `scripts/bench/surch-ci-29m.sh` (build, caps, query
-  bench, bulk-link replay, snapshot/restore, summary).
+- [ ] Wrapper `deploy/bench-local/vm-surch-ci.sh` around `fair-ab.sh`
+  with the caps above, plus the three steps `fair-ab.sh` lacks:
+  deces-backend query shapes, bulk-link replay, S3 snapshot / restore.
 - [ ] `deces_v2` query corpus generated from deces-backend `buildRequest.ts`
   (also needed for exit criterion 2).
 - [ ] Bulk-link replay shape (rows per request, concurrency) confirmed

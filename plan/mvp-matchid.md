@@ -42,7 +42,7 @@ estimated by matchid (unverified until k8s measures allocatable):
 - [x] VM request for criteria 1, 3 and 4 drafted (OVH GRA11 b3-8 + d2-8,
   phase `surch-ci`): `docs/ops/surch-ci-campaign.md`.
 - [ ] VM request sent to matchid (session offline on 2026-11-30).
-- [ ] Campaign script `scripts/bench/surch-ci-29m.sh`.
+- [ ] Campaign wrapper `deploy/bench-local/vm-surch-ci.sh` over `fair-ab.sh`.
 
 Owner decisions relayed by matchid (2026-11-16):
 
