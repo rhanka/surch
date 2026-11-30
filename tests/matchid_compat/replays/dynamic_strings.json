@@ -1,0 +1,278 @@
+{
+  "name": "dynamic_strings",
+  "dataset": "deces",
+  "description": "ES 8.6.1 dynamic mapping differential: index created with an empty body, documents from slice-1000 plus 6 LONG_NOTE edge cases (257, 300, 256 chars; 256 x \"é\" = 256 UTF-16 units, kept; 129 x U+1F600 = 258 UTF-16 units, ignored). Strings are text + keyword .keyword ignore_above 256 in ES (DynamicFieldsBuilder.java:314-320). Live comparison only, no frozen expectations.",
+  "requests": [
+    {
+      "name": "sort_nom_keyword_asc",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "match_all": {}
+          },
+          "sort": [
+            {
+              "NOM.keyword": "asc"
+            },
+            {
+              "SOURCE_LINE": "asc"
+            }
+          ],
+          "size": 10
+        }
+      }
+    },
+    {
+      "name": "sort_nom_text_400",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "match_all": {}
+          },
+          "sort": [
+            {
+              "NOM": "asc"
+            }
+          ],
+          "size": 5
+        }
+      }
+    },
+    {
+      "name": "terms_sexe_keyword",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 0,
+          "aggs": {
+            "s": {
+              "terms": {
+                "field": "SEXE.keyword"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "terms_commune_keyword",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 0,
+          "aggs": {
+            "c": {
+              "terms": {
+                "field": "COMMUNE_NAISSANCE.keyword",
+                "size": 5
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "term_nom_keyword",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "term": {
+              "NOM.keyword": "MARTIN"
+            }
+          },
+          "size": 5
+        }
+      }
+    },
+    {
+      "name": "match_nom_text",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "match": {
+              "NOM": "martin"
+            }
+          },
+          "size": 5
+        }
+      }
+    },
+    {
+      "name": "sort_code_insee_keyword_desc",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "match_all": {}
+          },
+          "sort": [
+            {
+              "CODE_INSEE_NAISSANCE.keyword": "desc"
+            }
+          ],
+          "size": 5
+        }
+      }
+    },
+    {
+      "name": "range_source_line",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "range": {
+              "SOURCE_LINE": {
+                "gte": 100,
+                "lte": 120
+              }
+            }
+          },
+          "size": 0
+        }
+      }
+    },
+    {
+      "name": "sort_source_line_desc",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "match_all": {}
+          },
+          "sort": [
+            {
+              "SOURCE_LINE": "desc"
+            }
+          ],
+          "size": 3
+        }
+      }
+    },
+    {
+      "name": "term_long_note_300_ignored",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "term": {
+              "LONG_NOTE.keyword": "NOTEB-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+            }
+          },
+          "size": 5
+        }
+      }
+    },
+    {
+      "name": "term_long_note_256_kept",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "term": {
+              "LONG_NOTE.keyword": "NOTEC-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+            }
+          },
+          "size": 5
+        }
+      }
+    },
+    {
+      "name": "term_long_note_accent_256_kept",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "term": {
+              "LONG_NOTE.keyword": "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
+            }
+          },
+          "size": 5
+        }
+      }
+    },
+    {
+      "name": "term_long_note_emoji_ignored",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "term": {
+              "LONG_NOTE.keyword": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀"
+            }
+          },
+          "size": 5
+        }
+      }
+    },
+    {
+      "name": "exists_long_note_keyword",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "exists": {
+              "field": "LONG_NOTE.keyword"
+            }
+          },
+          "size": 10,
+          "sort": [
+            {
+              "SOURCE_LINE": "asc"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "terms_long_note_keyword",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 0,
+          "aggs": {
+            "n": {
+              "terms": {
+                "field": "LONG_NOTE.keyword",
+                "size": 10
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "match_long_note_text",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "match": {
+              "LONG_NOTE": "noteb"
+            }
+          },
+          "size": 5
+        }
+      }
+    }
+  ]
+}

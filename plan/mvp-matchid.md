@@ -311,8 +311,11 @@ Owner decisions relayed by matchid (2026-11-16):
       expectations are es-source-derived (`DynamicFieldsBuilder`,
       `KeywordFieldMapper`, tag v8.6.1).
     - [ ] ES 8.6.1 differential run of the dynamic string mapping and
-      `ignore_above` cases (no live ES was available: es-source-derived
-      only).
+      `ignore_above` cases: es-oracle pass 4 (non-blocking), empty mapping,
+      `tests/matchid_compat/dynamic/slice-dynamic.ndjson.gz` (slice-1000
+      subset + 6 LONG_NOTE edge cases incl. UTF-16 length),
+      `replays/dynamic_strings.json` (16 requests, `--strict-hits`). Local
+      Surch smoke: 16/16 answered; first ES run pending.
     - [ ] Residual deviations of the dynamic mapping (doc §"Deviations
       kept"): no `date_detection` (a date-shaped string is `text` +
       `.keyword`, ES maps `date`), no `_ignored` hit metadata,

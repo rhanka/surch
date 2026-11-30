@@ -150,6 +150,32 @@ jobs:
           kill "$(cat surch3.pid)" || true
           cat reports/b1-oracle-deces-backend.json || echo '{"error":"report missing"}'
           exit "$rc"
+      - name: Reset Elasticsearch indices (pass 4)
+        if: always()
+        run: curl -fsS -XDELETE 'http://127.0.0.1:9200/_all?expand_wildcards=all' || true
+      - name: Oracle pass 4 — dynamic string mapping and ignore_above (non-blocking)
+        if: always()
+        continue-on-error: true
+        run: |
+          set -u
+          SURCH_HOST=127.0.0.1 SURCH_PORT=7703 SURCH_ELASTIC_PRODUCT_COMPAT=1 \
+            ./target/release/surch-api > reports/surch-pass4.log 2>&1 &
+          echo $! > surch4.pid
+          until curl -fsS http://127.0.0.1:7703/ >/dev/null 2>&1; do sleep 0.5; done
+          rc=0
+          ./target/release/b1_oracle \
+            --url-surch http://127.0.0.1:7703 \
+            --url-es http://127.0.0.1:9200 \
+            --mapping tests/matchid_compat/dynamic/mapping_empty.json \
+            --slice tests/matchid_compat/dynamic/slice-dynamic.ndjson.gz \
+            --replay tests/matchid_compat/replays/dynamic_strings.json \
+            --strict-hits \
+            --out reports/b1-oracle-dynamic-strings.json || rc=$?
+          curl -fsS http://127.0.0.1:9200/deces/_mapping > reports/es-dynamic-mapping.json || true
+          curl -fsS http://127.0.0.1:7703/deces/_mapping > reports/surch-dynamic-mapping.json || true
+          kill "$(cat surch4.pid)" || true
+          cat reports/b1-oracle-dynamic-strings.json || echo '{"error":"report missing"}'
+          exit "$rc"
       - name: Step summary
         if: always()
         run: |
@@ -157,7 +183,7 @@ jobs:
             echo "## es-oracle (${GITHUB_SHA})"
             echo
             echo "Elasticsearch: $(jq -r '.version.number' es-version.json 2>/dev/null || echo unknown)"
-            for f in reports/b1-oracle-mapping.json reports/b1-oracle-mapping-real.json reports/b1-oracle-deces-backend.json; do
+            for f in reports/b1-oracle-mapping.json reports/b1-oracle-mapping-real.json reports/b1-oracle-deces-backend.json reports/b1-oracle-dynamic-strings.json; do
               echo
               echo "### $(basename "$f")"
               echo '```json'
