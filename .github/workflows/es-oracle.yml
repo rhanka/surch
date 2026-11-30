@@ -132,6 +132,21 @@ jobs:
             --replay tests/matchid_compat/replays/deces_backend.json \
             --strict-hits \
             --out reports/b1-oracle-deces-backend.json || rc=$?
+          # L7 localisation: ES `explain` of the top hit of every corpus
+          # request (msearch: each search of the link chunk), so per-leaf
+          # score gaps can be traced without an ES instance at hand.
+          mkdir -p reports/explain
+          R=tests/matchid_compat/replays/deces_backend.json
+          for name in $(jq -r '.requests[] | select(.request.body) | .name' "$R"); do
+            jq -c --arg n "$name" '.requests[] | select(.name == $n) | .request.body | .explain = true | .size = 1 | del(.aggs)' "$R" \
+              | curl -sS -XPOST 'http://127.0.0.1:9200/deces/_search' -H 'content-type: application/json' -d @- \
+              > "reports/explain/$name.json" || true
+          done
+          jq -c '.requests[] | select(.request.body_ndjson) | .request.body_ndjson | to_entries[] | select(.key % 2 == 1) | .value | .explain = true | .size = 1' "$R" \
+            | while read -r body; do
+                printf '%s' "$body" | curl -sS -XPOST 'http://127.0.0.1:9200/deces/_search' -H 'content-type: application/json' -d @-
+                echo
+              done > reports/explain/bulk_link_chunk_50.ndjson || true
           kill "$(cat surch3.pid)" || true
           cat reports/b1-oracle-deces-backend.json || echo '{"error":"report missing"}'
           exit "$rc"
