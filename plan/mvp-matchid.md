@@ -364,7 +364,16 @@ Owner decisions relayed by matchid (2026-11-16):
     link chunk). Data: `slice-10000-backend.ndjson.gz`, the INSEE slice with
     the dataprep-derived fields (`scripts/matchid/enrich-deces-slice.ts`).
   - [ ] ES 8.6.1 oracle gate on `deces_v2`: `es-oracle` pass 3
-    (`--strict-hits`, non-blocking) wired; first run pending.
+    (`--strict-hits`, non-blocking). First run 46487836465 (`0b3d69f`):
+    17 requests, totals / hit order / aggregations identical to ES on all
+    17 (50 `_msearch` responses included); `_score` bit-identical on 11.
+    Score-only divergences on 6 (top hit): `q_name` 66.8868 vs 67.00348,
+    `q_name_birthdate` 83.63121 vs 84.06389, `q_name_typo` 63.539127 vs
+    63.54269, `q_last_name_only` 22.229494 vs 24.206966 (simple form:
+    multi-token fuzzy `match` on PRENOMS_NOM / NOM / PRENOMS / PRENOM_NOM),
+    `adv_name_birthcity_sex` 123.23574 vs 123.237144, `bulk_link_chunk_50`
+    response 9: 25.860886 vs 25.860884 (2 ulp).
+  - [ ] Localise the 6 score gaps with ES `explain` (per-leaf), fix, rerun.
 - [ ] L3 — 29.3 M campaign under caps 4.5 GiB / 1 core, ES vs Surch.
   - [ ] Real query mix per form (search, link, aggs), no aggregate ratio.
   - [ ] Memory breakdown (anon, file cache) and reduction if over budget.
