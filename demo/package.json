@@ -24,7 +24,7 @@
     "vitest": "^4.1.5"
   },
   "dependencies": {
-    "csv-parse": "^6.2.1",
+    "csv-parse": "^7.0.2",
     "leaflet": "^1.9.4"
   },
   "overrides": {
