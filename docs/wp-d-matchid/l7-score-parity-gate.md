@@ -5,6 +5,14 @@ is `lucene-source-derived` (re-derived from the Lucene 9.4.2 / ES 8.6.1 /
 Jackson 2.13.3 / JDK 19 sources), none comes from an Elasticsearch run.
 This gate is the step that turns them into ES-verified facts.
 
+Partial run: the deces-backend corpus (17 requests) was replayed against
+ES 8.6.1 with `b1_oracle --strict-hits` (es-oracle run 46487836465: totals,
+order and aggregations 17/17, `_score` bits 11/17) and explained (run
+46489311724). The six score gaps and their causes are in 2.1; five are
+closed locally by the rewrite model, one is an index statistics gap. The
+expectations taken from that run are marked `es-8.6.1-explain`. The request
+list of section 4 has not been run.
+
 Track: D (matchID). Plan: `plan/mvp-matchid.md`, lot L7.
 
 ## 1. What the gate must prove
@@ -32,10 +40,11 @@ For every request of section 4, Surch and ES 8.6.1 return:
 | No norms => encoded norm `1` | Lucene 9.4.2 `LeafSimScorer.java` | `search.rs` `term_bm25_score` |
 | Double accumulation then `(float)` | `DisjunctionSumScorer.java:38-43`, `ConjunctionScorer.java:58-63`, `BlockMaxConjunctionScorer.java:206-211`, `WANDScorer.java:522-529`, `BooleanScorer.java:40,138,187` | `scoring.rs` `lucene_double_sum` |
 | MUST + SHOULD: float addition | `ReqOptSumScorer.java:260-276` | `scoring.rs` `lucene_req_opt_sum` |
-| Scorer selection (pure conjunction / pure disjunction / mix, FILTER-only = `0f`) | `Boolean2ScorerSupplier.java:95-260` | `search.rs` `lucene_score` (`Bool` arm) |
-| Clause rewrites (single clause, FILTER-only => boost 0, duplicate SHOULD/MUST merged by boost sum) | `BooleanQuery.java:241-...` | `search.rs` `lucene_score`, `dedup_tokens`, `maxscore_match` |
-| Boost threading | `BoostQuery.createWeight` (boost * incoming), ES `AbstractQueryBuilder.toQuery:114-121` | `search.rs` `lucene_score` (`boost` parameter) |
-| Fuzzy rewrite, per-term boost, top-terms selection, blended df | `FuzzyQuery.java:60-62, 202-207`, `FuzzyTermsEnum.java:248-255`, `FuzzyAutomatonBuilder.java:50-51`, `TopTermsRewrite.java:64-175, 200-214`, `MultiTermQuery.java:163-202`, `BlendedTermQuery.rewrite` | `surch-search/src/fuzzy.rs`, `search.rs` `fuzzy_query_score` |
+| Scorer selection (pure conjunction / pure disjunction / mix, FILTER-only = `0f`) | `Boolean2ScorerSupplier.java:161-205, 210-264` | `search.rs` `bool_node_score` |
+| Query rewrite to the fixpoint (single clause, `MatchNoDocsQuery` clauses, duplicate SHOULD/MUST merged by boost sum, nested disjunctions flattened, SHOULD count vs `minimumNumberShouldMatch`, nested `BoostQuery`, boost 0) — see 2.1 | `IndexSearcher.java:765-774`, `BooleanQuery.java:241-561`, `BoostQuery.java:76-101`, `DisjunctionMaxQuery.java:209-216`, `TermQuery.java:266-268` (`equals`), `Multiset.java:80-84` | `surch-search/src/lucene_rewrite.rs` (`rewrite`), `search.rs` `lucene_query` (query as ES builds it); root `match` fast path: `maxscore_match` |
+| Per-segment scorer simplification (SHOULD clause without a scorer skipped; SHOULD scorers == `minimumNumberShouldMatch` => MUST) | `BooleanWeight.java:522-572`, `TermQuery.java:107-110, 133-143` | `search.rs` `PlanBuilder::weigh_bool`, `has_scorer` |
+| Boost threading | `BoostQuery.createWeight` (`BoostQuery.java:122-125`, boost * incoming), ES `AbstractQueryBuilder.toQuery:114-121` | `search.rs` `PlanBuilder::weigh` |
+| Fuzzy rewrite, per-term boost, top-terms selection, blended df | `FuzzyQuery.java:60-62, 202-207`, `FuzzyTermsEnum.java:248-255`, `FuzzyAutomatonBuilder.java:50-51`, `TopTermsRewrite.java:64-175, 200-214`, `MultiTermQuery.java:163-202`, `BlendedTermQuery.java:138-148, 271-301` | `surch-search/src/fuzzy.rs`, `search.rs` `fuzzy_lucene_query` |
 | `function_score` | ES `FunctionScoreQuery.java:223-246, 400-480`, `CombineFunction.java`, `WeightFactorFunction.java:45`, `FieldValueFactorFunction.java:67-199` | `search.rs` `combine_scoring_functions`, `combine_with_boost_mode` |
 | `min_score` | ES `MinimumScoreCollector.java:45` (`float >=`) | `search.rs` `below_min_score` |
 | Tie order | Lucene `HitQueue.lessThan` (equal score => lower doc id first), `TopScoreDocCollector` | `surch-search/src/topk.rs` `scored_pair_ordering` |
@@ -44,6 +53,71 @@ For every request of section 4, Surch and ES 8.6.1 return:
 Sources were read from `raw.githubusercontent.com` at tags
 `apache/lucene releases/lucene/9.4.2`, `elastic/elasticsearch v8.6.1`,
 `FasterXML/jackson-core jackson-core-2.13.3`.
+
+### 2.1 `BooleanQuery.rewrite` model (scoring plan)
+
+Every score is computed from one plan per request
+(`search.rs` `ScorePlan`): the Lucene query ES builds (`lucene_query`), its
+rewrite to the fixpoint (`surch_search::lucene_rewrite::rewrite`), then the
+weights with the boosts multiplied top-down (`PlanBuilder`). The reference,
+`_source`-backed and merged (batched) paths all evaluate that plan
+(`score_for_query` => `plan_score`); the merged pass sums the term leaves of
+each disjunction for a whole candidate batch (`batch_term_group`). The root
+`match` fast paths (`maxscore_match`, streamed) and the fused conjunction
+(`reduce_deces_conjunction`, declined when two leaves are identical) score
+shapes the rewrite leaves unchanged.
+
+Rules that change score bits, in the order `BooleanQuery.rewrite` applies
+them once the clauses are at their own fixpoint:
+
+1. One clause: the clause itself (`BooleanQuery.java:246-266`).
+2. Deduplicate SHOULD clauses by summing their boosts, only when
+   `minimumNumberShouldMatch <= 1` (`:397-427`); same for MUST (`:429-459`).
+   The `BoostQuery` wrappers are removed, the boosts summed in `double`,
+   cast to `float`.
+3. Flatten nested disjunctions (`:511-534`): a SHOULD clause that is a
+   `BooleanQuery` with only SHOULD clauses and
+   `minimumNumberShouldMatch <= 1` is replaced by its clauses. A boosted
+   disjunction is a `BoostQuery`: never flattened. The expansion of a
+   `FuzzyQuery` (`BlendedTermQuery.BOOLEAN_REWRITE`) is such a disjunction,
+   so are a multi-token `match` and the per-token queries of a fuzzy
+   `match`.
+4. SHOULD count below `minimumNumberShouldMatch`: no match; equal: every
+   SHOULD becomes MUST (`:536-558`).
+
+Which `TermQuery` instance survives rule 2 decides the `idf`
+(`TermQuery.equals` ignores the `TermStates`, so the exact term and the
+same term of a fuzzy expansion, which carries the blended document
+frequency, are equal):
+
+- clauses equal as written (same `BoostQuery` wrapper or none): the first
+  one in clause order (`Multiset.add` on a `HashMap`, the first key is
+  kept). Reproduced. `should: [match F "x", match F fuzzy "x"]` keeps the
+  exact frequency; `should: [match F fuzzy "x", match F "x"]` keeps the
+  blended one.
+- clauses equal only once unwrapped (different boosts, e.g. a term reached
+  from two fuzzy tokens with different similarities): the first one met in
+  `HashMap` iteration order, which depends on `BytesRef.hashCode`, seeded
+  per JVM (`StringHelper.java:139-150`). Not reproducible, ES itself
+  varies across restarts; Surch keeps the first in clause order.
+
+ES 8.6.1 evidence (es-oracle run 46489311724, `explain: true` on the top
+hit; totals first seen in run 46487836465), `mapping_real.json` +
+`slice-10000-backend.ndjson.gz`, `replays/deces_backend.json`:
+
+| Request | ES `_score` | Surch before | Surch now | Cause |
+| --- | --- | --- | --- | --- |
+| `q_name` | 67.00348 | 66.8868 | 67.00348 | rules 2 + 3 (`PRENOM_NOM:gerard` boost 4.4 n=95, `PRENOM:gerard` boost 4.4 n=117) |
+| `q_name_birthdate` | 84.06389 | 83.63121 | 84.06389 | rules 2 + 3 |
+| `q_name_typo` | 63.54269 | 63.539127 | 63.54269 | rules 2 + 3 |
+| `q_last_name_only` | 24.206966 | 22.229494 | 24.206966 | rules 2 + 3 (`PRENOM_NOM:solques` boost 4.4 n=1) |
+| `bulk_link_chunk_50` search 9 | 25.860884 | 25.860886 | 25.860884 | `BooleanWeight.scorerSupplier`: `match NOM "CORUZET"` has no scorer, the remaining SHOULD equals `minimum_should_match: 1` and joins the conjunction sum |
+| `adv_name_birthcity_sex` | 123.237144 | 123.23574 | 123.23574 | not a rewrite gap: `weight(COMMUNE_NAISSANCE.raw:...)` has N=10000 in ES (the 14 empty-string keyword values count in the field's `docCount`), N=9986 in Surch. Its rewrite-dependent nodes match (99.80296, 15.43001) |
+
+"Surch now" is a local run (dev build, same mapping, corpus and bodies);
+only the top hit of each request is ES-verified, through the explain run.
+Regression test: `crates/surch-api/tests/l7_es_explain_parity.rs`
+(expectations marked `es-8.6.1-explain`).
 
 ## 3. Environment (both engines)
 
@@ -165,11 +239,32 @@ Outputs:
 - `Math.log` (HotSpot intrinsic) vs Rust `f64::ln` (glibc) may differ by
   one `f64` ulp; visible only when the idf sits on an `f32` rounding
   boundary (~2^-29 per term).
-- Boost products of three or more non-power-of-two factors: Lucene merges
-  nested `BoostQuery` objects at rewrite time (`(a * b) * incoming`)
-  where Surch multiplies top-down (`a * (b * incoming)`); bits can differ
-  in the last place. All deces-backend boosts (2, 0.5, 4, 2) are powers
-  of two, so the products are exact.
+- Boost products: directly nested `BoostQuery` objects are merged at
+  rewrite time like Lucene (`(a * b) * incoming`, `BoostQuery.java:84-87`);
+  boosts separated by a `BooleanQuery` multiply top-down in both engines.
+  All deces-backend boosts (2, 0.5, 4, 2) are powers of two.
+- SHOULD/MUST deduplication across different boosts (a term reached from
+  two fuzzy tokens with different similarities): the surviving `TermQuery`
+  instance, hence the document frequency, follows a JVM-seeded `HashMap`
+  order in ES (see 2.1); Surch keeps the first in clause order. Not seen in
+  the deces-backend corpus.
+- Clause order after a rewrite follows first occurrences in Surch, hash
+  order in Lucene; it only feeds `double` sums of `float` scores (exact
+  unless the scores span more than ~2^29).
+- `BooleanQuery.rewrite` rules not modelled (no effect on the score of a
+  matching document, they can only change which clause is "single" in
+  corner cases): duplicate FILTER / MUST_NOT, FILTER also MUST or match-all,
+  FILTER also SHOULD, single MUST `match_all` with filters.
+- Scorer presence is known for term clauses only (term in the dictionary);
+  a constant-score SHOULD clause (prefix, range, geo, numeric `match`) is
+  assumed to have a scorer. ES skips e.g. a `prefix` without any matching
+  term, which can turn the other SHOULD clauses into MUST. Term presence is
+  index-wide, per segment in Lucene (the gate force-merges to one segment).
+- Keyword field `docCount`: ES counts a document whose keyword value is the
+  empty string (after the normalizer), Surch does not index the empty term
+  (`COMMUNE_NAISSANCE.raw`: N=10000 vs 9986 on the 10k slice). Explains
+  `adv_name_birthcity_sex` (123.237144 vs 123.23574). Index statistics, to
+  be fixed in the indexer (not a scoring-plan matter).
 - `match_phrase` is scored bag-of-words (not a Lucene `PhraseQuery`); not
   emitted by deces-backend.
 - A root `match_all` hit carries no `_score` in Surch (ES: `1.0`); the
