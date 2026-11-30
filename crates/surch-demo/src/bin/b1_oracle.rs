@@ -225,7 +225,24 @@ impl EngineResponse {
         if self.body.is_null() && !self.raw_text.is_empty() {
             json!({ "_raw": self.raw_text })
         } else {
-            self.body.clone()
+            let mut body = self.body.clone();
+            if let Some(error) = body.get_mut("error") {
+                normalize_node_ids(error);
+            }
+            body
+        }
+    }
+}
+
+/// ES writes its random node id in `failed_shards[*].node`; Surch writes a
+/// fixed one. Both are replaced by `<node>` before error bodies are
+/// compared, so the rest of the envelope is compared byte for byte.
+fn normalize_node_ids(error: &mut Value) {
+    if let Some(shards) = error.get_mut("failed_shards").and_then(Value::as_array_mut) {
+        for shard in shards {
+            if let Some(node) = shard.get_mut("node") {
+                *node = json!("<node>");
+            }
         }
     }
 }
@@ -699,12 +716,18 @@ fn diff_responses(
     for (i, (s, e)) in surch_responses.iter().zip(es_responses).enumerate() {
         let prefix = format!("responses[{i}].");
         if s.get("error").is_some() || e.get("error").is_some() {
-            if s.get("error") != e.get("error") {
+            let normalized = |side: &Value| {
+                let mut error = side.get("error").cloned().unwrap_or(Value::Null);
+                normalize_node_ids(&mut error);
+                error
+            };
+            let (s_error, e_error) = (normalized(s), normalized(e));
+            if s_error != e_error {
                 out.push(Divergence {
                     request_name: entry.name.clone(),
                     axis: format!("{prefix}error"),
-                    surch_value: s.get("error").cloned().unwrap_or(Value::Null),
-                    es_value: e.get("error").cloned().unwrap_or(Value::Null),
+                    surch_value: s_error,
+                    es_value: e_error,
                 });
             }
             continue;

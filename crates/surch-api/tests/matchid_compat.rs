@@ -25,6 +25,9 @@ const MAPPING_BODY: &str = include_str!("../../../tests/matchid_compat/deces/map
 const SLICE_NDJSON: &str = include_str!("../../../tests/matchid_compat/deces/slice-1000.ndjson");
 
 const INDEX_NAME: &str = "deces";
+/// Replay entries Elasticsearch 8.6.1 rejects with HTTP 400 on this
+/// mapping (sort on the `text` field `NOM`: fielddata disabled).
+const ES_REJECTED: &[&str] = &["sort_nom_desc"];
 const DECES_V1_REPLAY: &str = "../../tests/matchid_compat/replays/deces_v1.json";
 const DECES_V1_ORACLE_RUNBOOK: &str = "../../tests/matchid_compat/oracle/deces_v1.md";
 const DECES_V1_ORACLE_SCRIPT: &str = "../../scripts/matchid/deces_v1_elasticsearch_oracle.py";
@@ -142,6 +145,27 @@ fn matchid_replay_deces_v1_executes_all_non_skipped_requests() {
         };
         let (status, response_body) =
             runtime.block_on(execute(router.clone(), method, &entry.request.path, body));
+
+        // Entries Elasticsearch 8.6.1 itself rejects: Surch must answer the
+        // same error (body compared to ES by b1_oracle / es-oracle and in
+        // tests/es_sort_errors.rs), not hits.
+        if ES_REJECTED.contains(&entry.name.as_str()) {
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST.as_u16(),
+                "`{}` must be ES 400",
+                entry.name
+            );
+            let error_type = response_body
+                .as_ref()
+                .and_then(|body| body["error"]["type"].as_str().map(str::to_owned));
+            assert_eq!(
+                error_type.as_deref(),
+                Some("search_phase_execution_exception")
+            );
+            executed += 1;
+            continue;
+        }
 
         assert_eq!(
             status,

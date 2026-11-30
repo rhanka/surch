@@ -1416,6 +1416,15 @@ fn parse_field_definition(
         None => None,
     };
 
+    // ES text fields have fielddata disabled by default; Surch has no
+    // fielddata (uninverted) path, so sorting on a text field answers the
+    // ES 400 and enabling fielddata is refused here rather than ignored.
+    if object.get("fielddata").and_then(Value::as_bool) == Some(true) {
+        return Err(MappingError::FielddataNotSupported {
+            field: field.to_owned(),
+        });
+    }
+
     if index_prefixes.is_some() && field_type != FieldType::Text {
         return Err(MappingError::IndexPrefixesNotSupported {
             field: field.to_owned(),
@@ -1596,6 +1605,10 @@ pub enum MappingError {
         "field `{field}` index_prefixes is only supported on text fields (got `{field_type}`)"
     )]
     IndexPrefixesNotSupported { field: String, field_type: String },
+    #[error(
+        "field `{field}` sets fielddata=true, which Surch does not support (sort and aggregate on a keyword sub-field instead)"
+    )]
+    FielddataNotSupported { field: String },
     #[error("field `{field}` fields must be an object")]
     SubfieldsNotObject { field: String },
     #[error("field `{field}` declares an empty sub-field name")]

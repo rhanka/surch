@@ -1425,6 +1425,9 @@ pub async fn search_handler(
     metrics::histogram!("surch_dbg_parse_us").record(t_parse.elapsed().as_micros() as f64);
     match parsed {
         Ok(request) => {
+            if let Err(error) = validate_sort_fields(&state, &indices, &request) {
+                return error.into_response();
+            }
             let query_type = classify_query(request.query.as_ref());
             let t_run = std::time::Instant::now();
             let mut response = run_search(&state, &indices, &request);
@@ -1929,6 +1932,48 @@ mod p2_erreur_tardive_tests {
 struct ScoredDocument {
     doc: StoredDocument,
     score: f64,
+}
+
+/// ES 8.6.1 refuses to sort on a `text` field: fielddata is disabled by
+/// default and Surch does not support enabling it (`fielddata: true` is
+/// rejected at mapping time). The answer is ES's query-phase shard failure,
+/// HTTP 400, naming the first concrete index whose mapping declares the
+/// sort path as `text` (`TextFieldMapper.fielddataBuilder`).
+pub fn validate_sort_fields(
+    state: &AppState,
+    indices: &[String],
+    request: &SearchRequest,
+) -> Result<(), OpenSearchError> {
+    for clause in &request.sort {
+        if clause.field == "_score" || clause.field == "_doc" {
+            continue;
+        }
+        for index in indices {
+            let Some(mapping) = state.index_mapping(index) else {
+                continue;
+            };
+            let is_text = mapping
+                .resolve_field(&clause.field)
+                .is_some_and(|field| field.field_type == FieldType::Text);
+            if is_text {
+                let field = &clause.field;
+                return Err(OpenSearchError::query_shard_failure(
+                    StatusCode::BAD_REQUEST,
+                    index,
+                    "illegal_argument_exception",
+                    &format!(
+                        "Fielddata is disabled on [{field}] in [{index}]. Text fields are not \
+                         optimised for operations that require per-document field data like \
+                         aggregations and sorting, so these operations are disabled by default. \
+                         Please use a keyword field instead. Alternatively, set fielddata=true on \
+                         [{field}] in order to load field data by uninverting the inverted index. \
+                         Note that this can use significant memory."
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Execute a parsed search request against a set of physical indices and build the response.

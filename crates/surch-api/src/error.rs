@@ -4,6 +4,11 @@ use axum::{
     Json,
 };
 use serde::Serialize;
+use serde_json::{json, Value};
+
+/// Node id written in `failed_shards[*].node` (ES writes its random node
+/// id there; the oracle normalises that field on both engines).
+pub const NODE_ID: &str = "surch-node-0";
 
 /// Reusable OpenSearch-compatible error response envelope.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -21,8 +26,47 @@ impl OpenSearchError {
     ) -> Self {
         Self {
             error: OpenSearchErrorBody {
+                root_cause: None,
                 error_type: error_type.into(),
                 reason: reason.into(),
+                details: None,
+            },
+            status: status_code.as_u16(),
+        }
+    }
+
+    /// ES 8.6.1 envelope of a query-phase failure on the single shard of
+    /// `index` (`SearchPhaseExecutionException`, "all shards failed"):
+    /// `root_cause`, `failed_shards[0].reason` and a two-level `caused_by`
+    /// all carry the shard's cause, exactly as ES writes them, e.g. for a
+    /// sort on a `text` field without fielddata.
+    pub fn query_shard_failure(
+        status_code: StatusCode,
+        index: &str,
+        cause_type: &str,
+        cause_reason: &str,
+    ) -> Self {
+        let cause = json!({ "type": cause_type, "reason": cause_reason });
+        Self {
+            error: OpenSearchErrorBody {
+                root_cause: Some(Box::new(json!([cause.clone()]))),
+                error_type: "search_phase_execution_exception".to_owned(),
+                reason: "all shards failed".to_owned(),
+                details: Some(Box::new(OpenSearchErrorDetails {
+                    phase: "query".to_owned(),
+                    grouped: true,
+                    failed_shards: json!([{
+                        "shard": 0,
+                        "index": index,
+                        "node": NODE_ID,
+                        "reason": cause.clone(),
+                    }]),
+                    caused_by: json!({
+                        "type": cause_type,
+                        "reason": cause_reason,
+                        "caused_by": cause,
+                    }),
+                })),
             },
             status: status_code.as_u16(),
         }
@@ -36,10 +80,64 @@ impl IntoResponse for OpenSearchError {
     }
 }
 
-/// Inner OpenSearch-compatible error object.
+/// Inner OpenSearch-compatible error object. Field order is ES's
+/// (`ElasticsearchException.generateThrowableXContent`): `root_cause`,
+/// `type`, `reason`, then the exception's own fields, then `caused_by`.
+/// The optional fields are absent unless an ES-shaped constructor sets them.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct OpenSearchErrorBody {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_cause: Option<Box<Value>>,
     #[serde(rename = "type")]
     pub error_type: String,
     pub reason: String,
+    /// Boxed so the common two-field error stays small (`result_large_err`).
+    #[serde(flatten)]
+    pub details: Option<Box<OpenSearchErrorDetails>>,
+}
+
+/// Fields ES writes after `reason` for a search phase failure.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct OpenSearchErrorDetails {
+    pub phase: String,
+    pub grouped: bool,
+    pub failed_shards: Value,
+    pub caused_by: Value,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_error_keeps_its_two_fields() {
+        let error = OpenSearchError::new(StatusCode::BAD_REQUEST, "parsing_exception", "bad");
+        assert_eq!(
+            serde_json::to_string(&error).unwrap(),
+            r#"{"error":{"type":"parsing_exception","reason":"bad"},"status":400}"#
+        );
+    }
+
+    /// Shape and key order of ES 8.6.1's answer to a sort on a `text` field
+    /// (es-oracle run 46498178536, `sort_date_naissance_asc`), node id aside.
+    #[test]
+    fn query_shard_failure_matches_es_envelope() {
+        let error = OpenSearchError::query_shard_failure(
+            StatusCode::BAD_REQUEST,
+            "deces",
+            "illegal_argument_exception",
+            "R",
+        );
+        assert_eq!(
+            serde_json::to_string(&error).unwrap(),
+            concat!(
+                r#"{"error":{"root_cause":[{"type":"illegal_argument_exception","reason":"R"}],"#,
+                r#""type":"search_phase_execution_exception","reason":"all shards failed","#,
+                r#""phase":"query","grouped":true,"failed_shards":[{"shard":0,"index":"deces","#,
+                r#""node":"surch-node-0","reason":{"type":"illegal_argument_exception","reason":"R"}}],"#,
+                r#""caused_by":{"type":"illegal_argument_exception","reason":"R","#,
+                r#""caused_by":{"type":"illegal_argument_exception","reason":"R"}}},"status":400}"#
+            )
+        );
+    }
 }
