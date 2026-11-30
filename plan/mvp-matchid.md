@@ -379,7 +379,11 @@ Owner decisions relayed by matchid (2026-11-16):
     advanced, ranges, sort, page, scroll, `/agg`, one 50-row `_msearch`
     link chunk). Data: `slice-10000-backend.ndjson.gz`, the INSEE slice with
     the dataprep-derived fields (`scripts/matchid/enrich-deces-slice.ts`).
-  - [ ] ES 8.6.1 oracle gate on `deces_v2`: `es-oracle` pass 3
+  - [x] ES 8.6.1 oracle gate on `deces_v2`: `es-oracle` pass 3 green on
+    run 46526650529 (`3193c5e`): 17/17 requests, 0 divergence with
+    `--strict-hits` (totals, every hit id in order, `_score` / `max_score`
+    f32 bits and token text, aggregations, the 50 `_msearch` link
+    responses). Pass 3 made blocking. History:
     (`--strict-hits`, non-blocking). First run 46487836465 (`0b3d69f`):
     17 requests, totals / hit order / aggregations identical to ES on all
     17 (50 `_msearch` responses included); `_score` bit-identical on 11.
@@ -406,8 +410,8 @@ Owner decisions relayed by matchid (2026-11-16):
     (`keyword_value_count`, surch-index): 6/6 top hits bit-identical in
     `tests/l7_es_explain_parity.rs`. Residual: a `term` query on `""` still
     matches nothing (the empty term is not in the postings).
-  - [ ] Rerun es-oracle pass 3 on the merged scoring plan (all hits, not
-    only the top one).
+  - [x] Rerun es-oracle pass 3 on the merged scoring plan: 46498178536
+    (`26e5b27`) 16/17, then 46526650529 (`3193c5e`) 17/17.
 - [ ] L3 — 29.3 M campaign under caps 4.5 GiB / 1 core, ES vs Surch.
   - [ ] Real query mix per form (search, link, aggs), no aggregate ratio.
   - [ ] Memory breakdown (anon, file cache) and reduction if over budget.
