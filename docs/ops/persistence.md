@@ -68,7 +68,9 @@ payload length u64 LE | blake3-256 of the payload (32)
 
 The reader checks magic, kind, version and exact length before decoding,
 hashes the payload while decoding, and refuses a trailing byte. Format
-versions: `MANI`/`META`/`IDMP`/`ALIA` = 1 (`surch-api::persist`),
+versions: `MANI`/`IDMP`/`ALIA` = 1, `META` = 4 (`surch-api::persist`;
+`META` 2 and 3 still open: 2 has no aggregation value kinds, 2 and 3 have
+no field `ignore_above`, and the next commit rewrites the file as 4),
 `SEGM` = 1 (`surch-index::document_index::SEGMENT_FORMAT_VERSION`).
 
 ### What each file holds

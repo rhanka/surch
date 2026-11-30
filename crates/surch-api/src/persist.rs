@@ -38,9 +38,39 @@ pub(crate) const FORMAT_VERSION: u32 = 1;
 /// aggregation doc-values path relies on are appended after the index
 /// state. A version-2 file still opens (its kinds are `unknown`, so
 /// aggregations keep the `_source` path until the next full rebuild).
-pub(crate) const META_FORMAT_VERSION: u32 = 3;
-/// The previous `META` version, still readable (no value kinds).
+///
+/// Bumped to 4 by the ES dynamic string mapping lot: every field mapping
+/// carries its `ignore_above`. Version-3 and version-2 files still open:
+/// their fields have no `ignore_above` (the parameter did not exist, no
+/// value was ever dropped), and the next commit rewrites the file as
+/// version 4.
+pub(crate) const META_FORMAT_VERSION: u32 = 4;
+/// A previous `META` version, still readable (no `ignore_above`).
+pub(crate) const META_FORMAT_VERSION_V3: u32 = 3;
+/// A previous `META` version, still readable (no value kinds, no
+/// `ignore_above`).
 pub(crate) const META_FORMAT_VERSION_V2: u32 = 2;
+
+#[cfg(test)]
+thread_local! {
+    /// Test seam: the `META` version the current thread writes, to produce
+    /// a directory in a previous format.
+    pub(crate) static META_WRITE_VERSION_FOR_TEST: std::cell::Cell<u32> =
+        const { std::cell::Cell::new(META_FORMAT_VERSION) };
+}
+
+/// The `META` version written by a commit: always
+/// [`META_FORMAT_VERSION`] outside tests.
+pub(crate) fn meta_write_version() -> u32 {
+    #[cfg(test)]
+    {
+        META_WRITE_VERSION_FOR_TEST.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        META_FORMAT_VERSION
+    }
+}
 pub(crate) const MANIFEST_KIND: [u8; 4] = *b"MANI";
 pub(crate) const META_KIND: [u8; 4] = *b"META";
 pub(crate) const IDMAP_KIND: [u8; 4] = *b"IDMP";
@@ -358,7 +388,7 @@ fn analyzer_from_tag(input: &FramedReader, tag: u8) -> Result<Option<AnalyzerNam
     })
 }
 
-fn put_field_mapping(out: &mut FramedWriter, field: &FieldMapping) -> Result<()> {
+fn put_field_mapping(out: &mut FramedWriter, field: &FieldMapping, version: u32) -> Result<()> {
     out.put_u8(field_type_tag(field.field_type))?;
     out.put_u8(analyzer_tag(field.analyzer))?;
     out.put_opt_str(field.custom_analyzer.as_deref())?;
@@ -380,15 +410,24 @@ fn put_field_mapping(out: &mut FramedWriter, field: &FieldMapping) -> Result<()>
         None => out.put_u8(0)?,
     }
     out.put_opt_str(field.date_format.as_deref())?;
+    if version >= META_FORMAT_VERSION {
+        match field.ignore_above {
+            Some(limit) => {
+                out.put_u8(1)?;
+                out.put_u32(limit as u32)?;
+            }
+            None => out.put_u8(0)?,
+        }
+    }
     out.put_u64(field.fields.len() as u64)?;
     for (name, sub) in &field.fields {
         out.put_str(name)?;
-        put_field_mapping(out, sub)?;
+        put_field_mapping(out, sub, version)?;
     }
     Ok(())
 }
 
-fn get_field_mapping(input: &mut FramedReader, depth: u32) -> Result<FieldMapping> {
+fn get_field_mapping(input: &mut FramedReader, depth: u32, version: u32) -> Result<FieldMapping> {
     if depth > 16 {
         return Err(input.corrupt("mapping nesting too deep"));
     }
@@ -418,11 +457,20 @@ fn get_field_mapping(input: &mut FramedReader, depth: u32) -> Result<FieldMappin
         other => return Err(input.corrupt(format!("invalid option tag {other}"))),
     };
     let date_format = input.get_opt_str()?;
+    let ignore_above = if version >= META_FORMAT_VERSION {
+        match input.get_u8()? {
+            0 => None,
+            1 => Some(input.get_u32()? as i32),
+            other => return Err(input.corrupt(format!("invalid option tag {other}"))),
+        }
+    } else {
+        None
+    };
     let count = input.get_count(8)?;
     let mut fields = BTreeMap::new();
     for _ in 0..count {
         let name = input.get_str()?;
-        fields.insert(name, get_field_mapping(input, depth + 1)?);
+        fields.insert(name, get_field_mapping(input, depth + 1, version)?);
     }
     Ok(FieldMapping {
         field_type,
@@ -435,6 +483,7 @@ fn get_field_mapping(input: &mut FramedReader, depth: u32) -> Result<FieldMappin
         custom_normalizer,
         index_prefixes,
         date_format,
+        ignore_above,
         fields,
     })
 }
@@ -442,22 +491,29 @@ fn get_field_mapping(input: &mut FramedReader, depth: u32) -> Result<FieldMappin
 /// Field mappings, then the declared `settings.analysis` object verbatim
 /// (JSON). The analysis chains are recompiled from it at load, so what is
 /// persisted is exactly what `PUT /:index` accepted.
-pub(crate) fn put_mapping(out: &mut FramedWriter, mapping: &IndexMapping) -> Result<()> {
+///
+/// `version` is the `META` format being written or read (see
+/// [`META_FORMAT_VERSION`]).
+pub(crate) fn put_mapping(
+    out: &mut FramedWriter,
+    mapping: &IndexMapping,
+    version: u32,
+) -> Result<()> {
     let fields: Vec<(&str, &FieldMapping)> = mapping.fields().collect();
     out.put_u64(fields.len() as u64)?;
     for (name, field) in fields {
         out.put_str(name)?;
-        put_field_mapping(out, field)?;
+        put_field_mapping(out, field, version)?;
     }
     put_json(out, &mapping.analysis().to_value())
 }
 
-pub(crate) fn get_mapping(input: &mut FramedReader) -> Result<IndexMapping> {
+pub(crate) fn get_mapping(input: &mut FramedReader, version: u32) -> Result<IndexMapping> {
     let mut mapping = IndexMapping::new();
     let count = input.get_count(8)?;
     for _ in 0..count {
         let name = input.get_str()?;
-        let field = get_field_mapping(input, 0)?;
+        let field = get_field_mapping(input, 0, version)?;
         mapping.set_field_mapping(name, field);
     }
     let analysis = get_json(input)?;
@@ -688,5 +744,103 @@ mod tests {
         assert_eq!(encode_index_dir_name("a/b"), "i-a%2Fb");
         assert_eq!(encode_index_dir_name("A%"), "i-%41%25");
         assert_ne!(encode_index_dir_name("a%2Fb"), encode_index_dir_name("a/b"));
+    }
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("surch-meta-{tag}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    fn meta_version_on_disk(root: &Path, index: &str) -> u32 {
+        let dir = root.join(INDICES_DIR).join(encode_index_dir_name(index));
+        let meta = read_dir(&dir)
+            .expect("index dir lists")
+            .into_iter()
+            .map(|entry| entry.path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "meta"))
+            .expect("a META file");
+        let bytes = fs::read(&meta).expect("META reads");
+        assert_eq!(&bytes[4..8], &META_KIND);
+        u32::from_le_bytes(bytes[8..12].try_into().expect("version bytes"))
+    }
+
+    /// `META` format 4 adds `ignore_above`. A format-3 directory (written
+    /// before the parameter existed) reopens with `ignore_above = None` on
+    /// every field, serves its documents, and is rewritten as format 4 by
+    /// the next commit, after which `ignore_above` round-trips.
+    #[test]
+    fn meta_v3_directory_reopens_and_upgrades_to_v4() {
+        use crate::state::AppState;
+        use serde_json::json;
+
+        let root = scratch_dir("v3");
+        let mapping = IndexMapping::from_properties_value(&json!({
+            "CODE": { "type": "keyword" },
+            "NOM": { "type": "text", "fields": { "raw": { "type": "keyword" } } }
+        }))
+        .expect("mapping parses");
+
+        // 1. A directory committed in format 3 (no `ignore_above` slot).
+        {
+            META_WRITE_VERSION_FOR_TEST.with(|version| version.set(META_FORMAT_VERSION_V3));
+            let app = AppState::open_with_data_dir(&root).expect("data dir opens");
+            app.create_index("old", Some(mapping.clone()), json!({}), BTreeMap::new());
+            app.index_document("old", "1", json!({"CODE": "A1", "NOM": "MARTIN"}));
+            app.refresh_index("old");
+            META_WRITE_VERSION_FOR_TEST.with(|version| version.set(META_FORMAT_VERSION));
+        }
+        assert_eq!(meta_version_on_disk(&root, "old"), META_FORMAT_VERSION_V3);
+
+        // 2. It reopens under the current code: same mapping, no limit.
+        {
+            let app = AppState::open_with_data_dir(&root).expect("v3 directory reopens");
+            assert_eq!(app.count("old"), 1);
+            let reopened = app.index_mapping("old").expect("mapping survives");
+            assert_eq!(reopened, mapping);
+            assert_eq!(reopened.field("CODE").expect("CODE").ignore_above, None);
+            assert_eq!(
+                reopened
+                    .resolve_field("NOM.raw")
+                    .expect("NOM.raw")
+                    .ignore_above,
+                None
+            );
+
+            // 3. The next commit writes format 4; a dynamic string field
+            // brings its `ignore_above: 256` keyword sub-field.
+            app.index_document(
+                "old",
+                "2",
+                json!({"CODE": "B2", "NOM": "DURAND", "note": "x"}),
+            );
+            app.refresh_index("old");
+        }
+        assert_eq!(meta_version_on_disk(&root, "old"), META_FORMAT_VERSION);
+
+        // 4. Format 4 round-trips `ignore_above`.
+        {
+            let app = AppState::open_with_data_dir(&root).expect("v4 directory reopens");
+            assert_eq!(app.count("old"), 2);
+            let reopened = app.index_mapping("old").expect("mapping survives");
+            assert_eq!(
+                reopened.field("note").expect("note"),
+                &FieldMapping::dynamic_string()
+            );
+            assert_eq!(
+                reopened
+                    .resolve_field("note.keyword")
+                    .expect("note.keyword")
+                    .ignore_above,
+                Some(256)
+            );
+            assert_eq!(reopened.field("CODE").expect("CODE").ignore_above, None);
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }

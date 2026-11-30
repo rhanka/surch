@@ -1316,7 +1316,7 @@ async fn search_router_sorts_documents_by_field_descending() {
 
     let body = search_with_body(
         &router,
-        r#"{"query":{"match_all":{}},"sort":[{"name":{"order":"desc"}}],"_source":["name"]}"#,
+        r#"{"query":{"match_all":{}},"sort":[{"name.keyword":{"order":"desc"}}],"_source":["name"]}"#,
     )
     .await;
 
@@ -1342,7 +1342,7 @@ async fn search_router_sorts_with_secondary_clause_breaking_ties() {
 
     let body = search_with_body(
         &router,
-        r#"{"query":{"match_all":{}},"sort":[{"category":"asc"},{"price":"desc"}],"_source":["category","price"]}"#,
+        r#"{"query":{"match_all":{}},"sort":[{"category.keyword":"asc"},{"price":"desc"}],"_source":["category","price"]}"#,
     )
     .await;
 
@@ -1578,7 +1578,7 @@ async fn search_router_terms_query_matches_any_listed_value() {
 
     let body = search_with_body(
         &router,
-        r#"{"query":{"terms":{"name":["desk","lamp"]}},"sort":[{"name":"asc"}],"_source":false}"#,
+        r#"{"query":{"terms":{"name":["desk","lamp"]}},"sort":[{"name.keyword":"asc"}],"_source":false}"#,
     )
     .await;
 
@@ -1966,7 +1966,7 @@ async fn search_router_wildcard_query_matches_star_and_question_patterns() {
 
     let body = search_with_body(
         &router,
-        r#"{"query":{"wildcard":{"name":"d?s*"}},"sort":[{"name":"asc"}],"_source":false}"#,
+        r#"{"query":{"wildcard":{"name":"d?s*"}},"sort":[{"name.keyword":"asc"}],"_source":false}"#,
     )
     .await;
 
@@ -2065,7 +2065,7 @@ async fn search_router_multi_match_matches_query_in_any_listed_field() {
 
     let body = search_with_body(
         &router,
-        r#"{"query":{"multi_match":{"query":"rust","fields":["name","description"]}},"sort":[{"name":"asc"}],"_source":false}"#,
+        r#"{"query":{"multi_match":{"query":"rust","fields":["name","description"]}},"sort":[{"name.keyword":"asc"}],"_source":false}"#,
     )
     .await;
 
@@ -2408,7 +2408,7 @@ async fn sort_clause_overrides_default_score_order() {
 
     let body = search_with_body(
         &router,
-        r#"{"query":{"match":{"name":"rust"}},"sort":[{"name":"asc"}],"_source":false}"#,
+        r#"{"query":{"match":{"name":"rust"}},"sort":[{"name.keyword":"asc"}],"_source":false}"#,
     )
     .await;
 
@@ -3540,7 +3540,7 @@ async fn search_router_a10_sort_string_field_ascending() {
 
     let body = search_with_body(
         &router,
-        r#"{"query":{"match_all":{}},"sort":[{"name":"asc"}]}"#,
+        r#"{"query":{"match_all":{}},"sort":[{"name.keyword":"asc"}]}"#,
     )
     .await;
 
@@ -3562,7 +3562,7 @@ async fn search_router_a10_sort_string_field_descending() {
 
     let body = search_with_body(
         &router,
-        r#"{"query":{"match_all":{}},"sort":[{"name":"desc"}]}"#,
+        r#"{"query":{"match_all":{}},"sort":[{"name.keyword":"desc"}]}"#,
     )
     .await;
 
@@ -3609,7 +3609,7 @@ async fn search_router_a10_sort_missing_field_goes_last() {
 
     let body = search_with_body(
         &router,
-        r#"{"query":{"match_all":{}},"sort":[{"name":"asc"}]}"#,
+        r#"{"query":{"match_all":{}},"sort":[{"name.keyword":"asc"}]}"#,
     )
     .await;
 
@@ -3711,33 +3711,97 @@ async fn search_router_a10_phase2_sort_subfield_applies_normalizer() {
 }
 
 #[tokio::test]
-async fn search_router_a10_phase2_sort_parent_text_uses_first_analyzed_term() {
-    // Sorting on the parent `NOM` (a text field with `analyzer: norm`)
-    // must keep its existing behaviour: comparison happens on the
-    // stored `_source` string verbatim, which is *not* the same as
-    // sorting on `NOM.raw`. We pin the contract so phase 3 (write-time
-    // fan-out) doesn't silently divert parent-field sorts.
+async fn search_router_a10_phase2_sort_parent_text_answers_es_400() {
+    // Sorting on the parent `NOM` (a `text` field) is not the same as
+    // sorting on `NOM.raw`: ES 8.6.1 refuses it (fielddata is disabled on
+    // text fields) with a 400 query shard failure, and so does Surch.
     let router = app_router();
     create_index_with_nom_multi_field(&router).await;
     index_product(&router, "sku-elise", r#"{"NOM":"Élise"}"#).await;
     index_product(&router, "sku-alice", r#"{"NOM":"alice"}"#).await;
     index_product(&router, "sku-bob", r#"{"NOM":"Bob"}"#).await;
 
-    let body = search_with_body(
+    let (status, body) = search_status_with_body(
         &router,
         r#"{"query":{"match_all":{}},"sort":[{"NOM":"asc"}],"_source":false}"#,
     )
     .await;
 
-    // Raw `_source` ordering: "Bob" < "alice" < "Élise" in Rust's
-    // string Ord (uppercase < lowercase < non-ASCII).
-    let ids: Vec<String> = body["hits"]["hits"]
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_text_sort_error(&body, "NOM");
+}
+
+#[tokio::test]
+async fn search_router_sort_on_dynamic_text_field_answers_es_400() {
+    // ES 8.6.1 maps a dynamic string as `text` + `.keyword`
+    // (`DynamicFieldsBuilder.java:314-320`): the `text` field has no
+    // fielddata, so only `name.keyword` sorts.
+    let router = app_router();
+    index_product(&router, "sku-1", r#"{"name":"banana"}"#).await;
+    index_product(&router, "sku-2", r#"{"name":"apple"}"#).await;
+
+    for body in [
+        r#"{"query":{"match_all":{}},"sort":[{"name":"asc"}]}"#,
+        r#"{"query":{"match":{"name":"apple"}},"sort":[{"name":{"order":"desc"}}]}"#,
+    ] {
+        let (status, error) = search_status_with_body(&router, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_text_sort_error(&error, "name");
+    }
+
+    let (status, body) = search_status_with_body(
+        &router,
+        r#"{"query":{"match_all":{}},"sort":[{"name.keyword":"asc"}]}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let ids: Vec<&str> = body["hits"]["hits"]
         .as_array()
         .expect("hits array")
         .iter()
-        .map(|h| h["_id"].as_str().unwrap().to_string())
+        .map(|hit| hit["_id"].as_str().expect("_id"))
         .collect();
-    assert_eq!(ids, vec!["sku-bob", "sku-alice", "sku-elise"]);
+    assert_eq!(ids, vec!["sku-2", "sku-1"]);
+}
+
+async fn search_status_with_body(
+    router: &axum::Router,
+    body: &'static str,
+) -> (StatusCode, serde_json::Value) {
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/products/_search")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .expect("request should build"),
+        )
+        .await
+        .expect("router should respond");
+    let status = response.status();
+    (status, response_json(response).await)
+}
+
+/// The ES 8.6.1 answer to a sort on the `text` field `field` of
+/// `products` (body checked against ES on es-oracle run 46498178536).
+fn assert_text_sort_error(body: &serde_json::Value, field: &str) {
+    let reason = format!(
+        "Fielddata is disabled on [{field}] in [products]. Text fields are not optimised for \
+         operations that require per-document field data like aggregations and sorting, so \
+         these operations are disabled by default. Please use a keyword field instead. \
+         Alternatively, set fielddata=true on [{field}] in order to load field data by \
+         uninverting the inverted index. Note that this can use significant memory."
+    );
+    let cause = serde_json::json!({"type": "illegal_argument_exception", "reason": reason});
+    assert_eq!(body["status"], 400);
+    assert_eq!(body["error"]["type"], "search_phase_execution_exception");
+    assert_eq!(body["error"]["reason"], "all shards failed");
+    assert_eq!(body["error"]["phase"], "query");
+    assert_eq!(body["error"]["root_cause"], serde_json::json!([cause]));
+    assert_eq!(body["error"]["failed_shards"][0]["index"], "products");
+    assert_eq!(body["error"]["failed_shards"][0]["reason"], cause);
 }
 
 #[tokio::test]

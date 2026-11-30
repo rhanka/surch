@@ -8,7 +8,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Instant;
-use surch_index::mapping::{FieldType, IndexMapping, ResolvedAnalyzer};
+use surch_index::mapping::{exceeds_ignore_above, FieldType, IndexMapping, ResolvedAnalyzer};
 use surch_index::postings::{BlockMeta, BLOCK_SIZE};
 use surch_search::fuzzy::{
     bounded_damerau_levenshtein, edits_for_term_len, fuzzy_token_plan, parse_fuzziness, Fuzziness,
@@ -2304,6 +2304,9 @@ struct FieldValueView<'a> {
     field: &'a str,
     projections: &'a SubfieldProjections,
     normalizer: Option<ResolvedAnalyzer>,
+    /// `ignore_above` of the resolved `keyword` field: a longer value has
+    /// no doc value in ES, so it is not read from `_source` either.
+    ignore_above: Option<i32>,
     field_type: Option<FieldType>,
     /// Declared `format` of a `date` field (ES default
     /// `strict_date_optional_time||epoch_millis` when absent).
@@ -2322,6 +2325,7 @@ impl<'a> FieldValueView<'a> {
             field,
             projections,
             normalizer,
+            ignore_above: mapping.and_then(|m| keyword_ignore_above(m, field)),
             field_type: resolved.map(|f| f.field_type),
             date_format: resolved.and_then(|f| f.date_format().map(str::to_owned)),
         }
@@ -2334,6 +2338,14 @@ impl<'a> FieldValueView<'a> {
             return self.projections.value(self.field, &scored.doc.id);
         }
         let raw = lookup_sort_value(&scored.doc.source, self.field)?;
+        let kept;
+        let raw = match self.ignore_above {
+            Some(limit) => {
+                kept = drop_ignored_values(raw, limit)?;
+                &kept
+            }
+            None => raw,
+        };
         Some(match &self.normalizer {
             Some(analyzer) => match raw {
                 Value::Array(items) => Value::Array(
@@ -2371,6 +2383,40 @@ fn keyword_normalizer(mapping: &IndexMapping, path: &str) -> Option<ResolvedAnal
     }
     field.normalizer_name()?;
     Some(field.index_analyzer(mapping.analysis()))
+}
+
+/// The `ignore_above` of a `keyword` field (top-level or multi-field
+/// sub-field) when it declares one.
+fn keyword_ignore_above(mapping: &IndexMapping, path: &str) -> Option<i32> {
+    let field = mapping.resolve_field(path)?;
+    if field.field_type != FieldType::Keyword {
+        return None;
+    }
+    field.ignore_above
+}
+
+/// The doc values a `keyword` field with `ignore_above: limit` holds for
+/// the `_source` value `raw`: every scalar longer than the limit is
+/// dropped (ES `KeywordFieldMapper.java:988` never indexes it). `None` when
+/// nothing is left, i.e. the document has no value for the field.
+fn drop_ignored_values(raw: &Value, limit: i32) -> Option<Value> {
+    let ignored = |item: &Value| match item {
+        Value::String(text) => exceeds_ignore_above(text, limit),
+        Value::Number(number) => exceeds_ignore_above(&number.to_string(), limit),
+        Value::Bool(flag) => exceeds_ignore_above(&flag.to_string(), limit),
+        _ => false,
+    };
+    match raw {
+        Value::Array(items) => {
+            let kept: Vec<Value> = items
+                .iter()
+                .filter(|item| !ignored(item))
+                .cloned()
+                .collect();
+            (!kept.is_empty() || items.is_empty()).then_some(Value::Array(kept))
+        }
+        other => (!ignored(other)).then(|| other.clone()),
+    }
 }
 
 /// A12.1: `terms` aggregation executor. Counts the distinct values of the
@@ -9675,18 +9721,24 @@ fn sort_scored_documents(
     // a write-time stored projection — when A10 storage is present (the
     // common matchID path), `compare_sort_clause` reads the pre-analysed
     // value directly and never touches the normalizer.
-    let normalizers: Vec<Option<ResolvedAnalyzer>> = clauses
+    let normalizers: Vec<(Option<ResolvedAnalyzer>, Option<i32>)> = clauses
         .iter()
-        .map(|clause| mapping.and_then(|m| keyword_normalizer(m, &clause.field)))
+        .map(|clause| {
+            (
+                mapping.and_then(|m| keyword_normalizer(m, &clause.field)),
+                mapping.and_then(|m| keyword_ignore_above(m, &clause.field)),
+            )
+        })
         .collect();
 
     documents.sort_by(|left, right| {
-        for (clause, normalizer) in clauses.iter().zip(normalizers.iter()) {
+        for (clause, (normalizer, ignore_above)) in clauses.iter().zip(normalizers.iter()) {
             let ordering = compare_sort_clause(
                 left,
                 right,
                 clause,
                 normalizer.as_ref(),
+                *ignore_above,
                 subfield_projections,
             );
             if ordering != std::cmp::Ordering::Equal {
@@ -9702,6 +9754,7 @@ fn compare_sort_clause(
     right: &ScoredDocument,
     clause: &SortClause,
     normalizer: Option<&ResolvedAnalyzer>,
+    ignore_above: Option<i32>,
     subfield_projections: &SubfieldProjections,
 ) -> std::cmp::Ordering {
     if clause.field == "_score" {
@@ -9723,6 +9776,18 @@ fn compare_sort_clause(
 
     let left_value = lookup_sort_value(&left.doc.source, &clause.field);
     let right_value = lookup_sort_value(&right.doc.source, &clause.field);
+    // A keyword value above `ignore_above` has no doc value: the document
+    // sorts as missing.
+    let kept = ignore_above.map(|limit| {
+        (
+            left_value.and_then(|value| drop_ignored_values(value, limit)),
+            right_value.and_then(|value| drop_ignored_values(value, limit)),
+        )
+    });
+    let (left_value, right_value) = match &kept {
+        Some((left_kept, right_kept)) => (left_kept.as_ref(), right_kept.as_ref()),
+        None => (left_value, right_value),
+    };
     // A10 phase 2 fallback: when the sub-field declares a `normalizer`
     // but has no write-time stored projection (e.g. an index without an
     // explicit multi-field mapping), apply the normalizer to the parent's

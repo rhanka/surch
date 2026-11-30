@@ -100,6 +100,43 @@ depend on the feature.
   a query other than `match_all`, a non-keyword sort field, a `_score`
   clause, `min_score`, aggregations or a window above 1 000.
 
+## Sort on a `text` field and dynamic string mapping
+
+Source references are ES 8.6.1
+(`server/src/main/java/org/elasticsearch/index/mapper/`, tag `v8.6.1`).
+
+- A sort clause on a field mapped `text` answers HTTP 400
+  `search_phase_execution_exception` with the ES query shard failure
+  envelope (`root_cause`, `failed_shards[0]` with `shard`, `index`, `node`,
+  `reason`, and `caused_by`), reason `illegal_argument_exception`
+  "Fielddata is disabled on [f] in [index]. ..."
+  (`TextFieldMapper.fielddataBuilder`). `_search` and `_msearch` (per-item
+  error). Body checked against ES 8.6.1 on es-oracle run 46498178536
+  (`sort_date_naissance_asc`); `failed_shards[*].node` is a per-cluster
+  id, normalised by the oracle.
+- `fielddata: true` is refused at mapping time (Surch has no uninverting
+  path); ES accepts it and then sorts on the analysed terms.
+- A dynamically mapped string is `text` with a `keyword` sub-field,
+  `{"type":"text","fields":{"keyword":{"type":"keyword",
+  "ignore_above":256}}}` (`DynamicFieldsBuilder.java:314-320`). It sorts
+  and aggregates on `<field>.keyword`; `<field>` itself answers the 400
+  above. A string that parses as a number is mapped the same way:
+  `numeric_detection` is off by default (`RootObjectMapper.java:64`,
+  `DynamicFieldsBuilder.java:67-80`). Surch formerly mapped a digits-only
+  string as `keyword`.
+- `ignore_above` on `keyword` fields, top-level and sub-fields
+  (`KeywordFieldMapper.java:153-158`, default `Integer.MAX_VALUE` at
+  line 110, not serialised when default). A value with
+  `value.length() > ignore_above` (`KeywordFieldMapper.java:988`, Java
+  `String.length()`: UTF-16 code units, tested before the normalizer at
+  line 997) is not indexed: no postings, not counted in the field
+  statistics (`docCount` / `sumTotalTermFreq`), no value for sorts and
+  aggregations (the document sorts as missing). It stays in `_source`.
+  `GET _mapping` prints the parameter; it is persisted in `META` format 4
+  (a format 3 directory reopens with no `ignore_above`).
+- Indices with an explicit mapping are unchanged unless they declare
+  `ignore_above` (the deces mappings do not).
+
 ## deces-backend usage checks
 
 - `match_phrase`: not emitted by `packages/deces-backend/src` (grep at
@@ -124,7 +161,36 @@ depend on the feature.
 - An unfiltered `_source` is the compact re-serialisation of the indexed
   document: identical to ES only when the indexer sent compact JSON (the
   ES bulk helpers do), not for pretty-printed input.
-- Error envelopes (msearch error items, 4xx) lack ES `root_cause`.
+- Error envelopes (msearch error items, 4xx) lack ES `root_cause`, except
+  the sort-on-`text` query shard failure, which is ES-shaped.
+- No `date_detection`. ES tries the dynamic date formats on a string that
+  is not parseable as a number (`DynamicFieldsBuilder.java:81-99`):
+  `strict_date_optional_time||epoch_millis`, then
+  `yyyy/MM/dd HH:mm:ss||yyyy/MM/dd||epoch_millis`
+  (`RootObjectMapper.java:57-63`), and maps a match as `date`
+  (`{"type":"date"}` for the first format, with `format` for the second).
+  Surch maps such a string (`2024-01-15`, `2024-01-15T10:00:00Z`,
+  `2024/01/15`) as `text` + `.keyword`. Consequences: a sort on the field
+  is a 400 in Surch and a long (epoch ms) sort in ES; `range` compares
+  terms, not instants; ES rejects a later non-date value of the field with
+  a 400, Surch indexes it. Reason: Surch `date` fields are day-granular
+  and their range path only parses `yyyyMMdd` / epoch formats. Declare the
+  field explicitly to avoid the gap.
+- No `_ignored` metadata: ES adds the field name to `_ignored` when
+  `ignore_above` drops a value (`KeywordFieldMapper.java:989`) and prints
+  `"_ignored":["f.keyword"]` in the hit; Surch does not.
+- Aggregations on a `text` field are not refused (ES: the same fielddata
+  400); only sorts are.
+- `ignore_above` is applied by the postings, the statistics, sort,
+  aggregations and the `_source`-scan matchers of `match` / `term` /
+  `range`. The `_source`-scan fallbacks of `prefix`, `wildcard` and
+  `exists` do not look at it.
+- A multi-valued string under a stored sub-field projection (`f.keyword`
+  on an array) exposes one value per document to sorts and aggregations
+  (pre-existing limit of the sub-field projection; ES reads every value).
+- `ignore_above` on a type other than `keyword` is rejected with the ES
+  message but a Surch error type; ES accepts it on `wildcard` and
+  `flattened` fields, which Surch does not have.
 - `_cat/indices`: no `s` row sort (rows by index name), `uuid`, `health`,
   sizes are placeholders; a request with neither `format` nor `Accept`
   gets JSON (ES: text); row order for multi-index answers follows index
@@ -139,6 +205,17 @@ depend on the feature.
   `took` / `_scroll_id` masked; 11 of the 12 tests carry an
   `es-source-derived` expectation (the twelfth checks that the creation
   date survives a restart).
+- `crates/surch-api/tests/es_sort_errors.rs`: the 400 body of a sort on a
+  `text` field (`_search`, `_msearch`), expectation from es-oracle run
+  46498178536; `fielddata: true` refused.
+- `crates/surch-api/tests/es_dynamic_string_mapping.rs`
+  (es-source-derived, no live ES): dynamic string mapping in
+  `GET _mapping`, sort on `<field>.keyword` and 400 on `<field>`,
+  `ignore_above` at 256 / 257 characters and in UTF-16 units on a
+  top-level keyword and a sub-field (term, sort, terms aggregation).
+- `crates/surch-index` (`document_index.rs`, `tests/mapping.rs`):
+  `ignore_above` parse / print / statistics; `crates/surch-api/src/
+  persist.rs`: a `META` format 3 directory reopens and upgrades to 4.
 - `crates/surch-api/src/search_l2b_tests.rs`: the sorted `match_all` walk
   equals the general path byte for byte on the single-RAM, multi-segment
   and disk-backed layouts, with deleted documents and documents missing a
