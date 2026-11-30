@@ -355,9 +355,16 @@ Owner decisions relayed by matchid (2026-11-16):
       (whole-index projection map, `_source` hydration).
   - [ ] `@elastic` client 8.18.2: ship with `SURCH_ELASTIC_PRODUCT_COMPAT=1`
     in the matchID deployment (header required on every 2xx).
-  - [ ] Query corpus generator from `buildRequest.ts` + synthetic inputs,
-    covering P1/P3/P4 link shapes (B1 used a simplified mapping).
-  - [ ] ES 8.6.1 oracle gate on `deces_v2`.
+  - [x] Query corpus generator from `buildRequest.ts` + synthetic inputs,
+    covering P1/P3/P4 link shapes (B1 used a simplified mapping):
+    `scripts/matchid/gen-deces-backend-replay.ts` runs deces-backend's own
+    `buildRequest` (tsx, no matchID node_modules) and freezes
+    `tests/matchid_compat/replays/deces_backend.json` (17 requests: `q`,
+    advanced, ranges, sort, page, scroll, `/agg`, one 50-row `_msearch`
+    link chunk). Data: `slice-10000-backend.ndjson.gz`, the INSEE slice with
+    the dataprep-derived fields (`scripts/matchid/enrich-deces-slice.ts`).
+  - [ ] ES 8.6.1 oracle gate on `deces_v2`: `es-oracle` pass 3
+    (`--strict-hits`, non-blocking) wired; first run pending.
 - [ ] L3 — 29.3 M campaign under caps 4.5 GiB / 1 core, ES vs Surch.
   - [ ] Real query mix per form (search, link, aggs), no aggregate ratio.
   - [ ] Memory breakdown (anon, file cache) and reduction if over budget.
@@ -462,6 +469,8 @@ Owner decisions relayed by matchid (2026-11-16):
   - [x] Differential gate specified (request list, comparator spec in Rust
     `b1_oracle`, explain-leaf localisation):
     `docs/wp-d-matchid/l7-score-parity-gate.md`.
+  - [x] `b1_oracle --strict-hits`: hit order, `_score` / `max_score` bits
+    and token text, `_msearch` per response (unit tests, no network).
   - [ ] Differential gate RUN vs ES 8.6.1 (per-hit `_score` bits + token
     text + `explain`), then flip the `lucene-source-derived` marks.
   - [ ] Residuals (gate doc §6): 3+ non-power-of-two boost products,

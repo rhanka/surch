@@ -115,7 +115,8 @@ unless matchID production uses another value.
 - [ ] Wrapper `deploy/bench-local/vm-surch-ci.sh` around `fair-ab.sh`
   with the caps above, plus the three steps `fair-ab.sh` lacks:
   deces-backend query shapes, bulk-link replay, S3 snapshot / restore.
-- [ ] `deces_v2` query corpus generated from deces-backend `buildRequest.ts`
+- [x] `deces_v2` query corpus generated from deces-backend `buildRequest.ts`:
+  `tests/matchid_compat/replays/deces_backend.json`
   (also needed for exit criterion 2).
 - [ ] Bulk-link replay shape (rows per request, concurrency) confirmed
   with matchid.
