@@ -316,3 +316,86 @@ fn min_score_compares_float_values() {
     );
     assert!(hits.iter().any(|(id, _)| id == "1"));
 }
+
+/// `BooleanQuery.rewrite` (Lucene 9.4.2 l.511-534 then l.397-427): the
+/// fuzzy expansion is a nested disjunction, flattened into the enclosing
+/// SHOULD clauses; `TermQuery(NOM:dupont)` then appears twice (exact, and
+/// `BoostQuery(similarity)` from the expansion) and becomes ONE clause
+/// whose boost is `(float) (1d + similarity)`. Same shape as the
+/// deces-backend `should: [match PRENOM_NOM, match PRENOM_NOM fuzzy]`
+/// (ES-verified in `tests/l7_es_explain_parity.rs`).
+#[test]
+fn exact_and_fuzzy_should_clauses_merge_into_one_boosted_term() {
+    let state = fixture();
+    let (hits, _) = search(
+        &state,
+        json!({"query": {"bool": {"should": [
+            {"match": {"NOM": "dupont"}},
+            {"match": {"NOM": {"query": "dupond", "fuzziness": "auto"}}}
+        ]}}}),
+    );
+    // Kept terms of dupond~2: dupont (ed 1), durand (ed 2); blended df 3.
+    let merged = r(1.0 + w(fuzzy_similarity(1, 6, 6)));
+    let d0 = dupont((1, 2), merged);
+    let d1 = dupont((1, 1), merged);
+    let d2 = dupont((2, 3), merged);
+    let d3 = oracle_bm25(4, 3, 7, 1, Some(1), fuzzy_similarity(2, 6, 6));
+    let mut expected = vec![("0", d0), ("1", d1), ("2", d2), ("3", d3)];
+    expected.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(b.0)));
+    assert_eq!(hits, bits(&expected));
+}
+
+/// A boosted fuzzy `match` is a `BoostQuery`, not a `BooleanQuery`: it is
+/// neither flattened nor merged with the exact clause (ES-verified on
+/// `PRENOM:andree`, `tests/l7_es_explain_parity.rs`).
+#[test]
+fn boosted_fuzzy_should_clause_stays_a_separate_sum() {
+    let state = fixture();
+    let (hits, _) = search(
+        &state,
+        json!({"query": {"bool": {"should": [
+            {"match": {"NOM": "dupont"}},
+            {"match": {"NOM": {"query": "dupond", "fuzziness": "auto", "boost": 2}}}
+        ]}}}),
+    );
+    let fuzzy_boost = r(w(fuzzy_similarity(1, 6, 6)) * 2.0);
+    let both =
+        |tf_len: (u64, u32)| oracle_double_sum(&[dupont(tf_len, 1.0), dupont(tf_len, fuzzy_boost)]);
+    let d3 = oracle_bm25(4, 3, 7, 1, Some(1), r(w(fuzzy_similarity(2, 6, 6)) * 2.0));
+    let mut expected = vec![
+        ("0", both((1, 2))),
+        ("1", both((1, 1))),
+        ("2", both((2, 3))),
+        ("3", d3),
+    ];
+    expected.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(b.0)));
+    assert_eq!(hits, bits(&expected));
+}
+
+/// `BooleanWeight.scorerSupplier` (Lucene 9.4.2 l.530-550): a SHOULD clause
+/// whose term is not in the index has no scorer; the SHOULD scorers left
+/// equal `minimum_should_match`, so they join the MUST scorers in one
+/// `ConjunctionScorer` `double` sum (ES-verified on `bulk_link_chunk_50`,
+/// `tests/l7_es_explain_parity.rs`).
+#[test]
+fn should_clauses_left_equal_to_msm_join_the_conjunction_sum() {
+    let state = fixture();
+    let (hits, _) = search(
+        &state,
+        json!({"query": {"bool": {
+            "must": [
+                {"match": {"NOM": "dupont"}},
+                {"match": {"NOM.raw": "martin dupont dupont"}}
+            ],
+            "should": [
+                {"match": {"NOM": "absent"}},
+                {"match": {"NOM": "martin"}}
+            ],
+            "minimum_should_match": 1
+        }}}),
+    );
+    let raw = oracle_bm25(4, 1, 4, 1, None, 1.0);
+    let martin = oracle_bm25(4, 1, 7, 1, Some(3), 1.0);
+    let d2 = oracle_double_sum(&[dupont((2, 3), 1.0), raw, martin]);
+    assert_eq!(hits, bits(&[("2", d2)]));
+}

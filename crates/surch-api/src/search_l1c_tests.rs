@@ -8,7 +8,7 @@
 //!    missing values, normalised keywords, integers, dates and composite
 //!    `after` paging; fields whose values do not provably rebuild from the
 //!    index keep the general path.
-//! 2. The merged fuzzy pass ([`super::batch_fuzzy_scores`]) gives every
+//! 2. The merged fuzzy pass ([`super::batch_term_group`]) gives every
 //!    candidate the same `f32` score bits as the per-document scorer.
 
 use axum::{
@@ -514,11 +514,11 @@ fn candidate_scores(state: &AppState, query: &super::SearchQuery, batch: bool) -
         let mut arena = ScoringArena::default();
         let mut scoring = SearchScoringContext::new(&reader, query, &mut arena);
         scoring.prepare_batch(query, &ids);
-        assert_eq!(
-            scoring.fuzzy_batch.is_empty(),
-            !batch || ids.len() < super::FUZZY_BATCH_MIN_IDS,
-            "batch preparation"
-        );
+        // L7: a plan without a disjunction of two term leaves (a fuzzy
+        // token with a single expansion) has nothing to merge.
+        if !batch || ids.len() < super::FUZZY_BATCH_MIN_IDS {
+            assert!(scoring.group_batch.is_empty(), "batch preparation");
+        }
         ids.iter()
             .enumerate()
             .map(|(slot, &id)| {
