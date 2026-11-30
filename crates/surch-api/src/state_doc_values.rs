@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 
 use serde_json::Value;
-use surch_index::mapping::{FieldType, IndexMapping, ResolvedAnalyzer};
+use surch_index::mapping::{exceeds_ignore_above, FieldType, IndexMapping, ResolvedAnalyzer};
 
 /// Every value was a JSON string indexed as exactly one term equal to the
 /// value the aggregation reads (normalised for a keyword with normalizer,
@@ -79,7 +79,7 @@ impl FieldValueKinds {
 
     /// OR the per-document bits produced by `tracker` into the table.
     pub(crate) fn merge(&mut self, tracker: &KindTracker, bits: &[u8]) {
-        for ((field, _, _), &bit) in tracker.fields.iter().zip(bits) {
+        for ((field, _, _, _), &bit) in tracker.fields.iter().zip(bits) {
             if bit != 0 {
                 *self.by_field.entry((*field).to_owned()).or_insert(0) |= bit;
             }
@@ -122,8 +122,9 @@ pub(crate) fn is_doc_value_type(field_type: FieldType) -> bool {
 /// The fields of one mapping whose value kinds are tracked, with the index
 /// analyzer each one is indexed with. Built once per indexing batch.
 pub(crate) struct KindTracker<'m> {
-    /// `(field, index analyzer, keyword normalizer applies on read)`.
-    fields: Vec<(&'m str, ResolvedAnalyzer, bool)>,
+    /// `(field, index analyzer, keyword normalizer applies on read,
+    /// keyword `ignore_above`)`.
+    fields: Vec<(&'m str, ResolvedAnalyzer, bool, Option<i32>)>,
 }
 
 impl<'m> KindTracker<'m> {
@@ -134,7 +135,15 @@ impl<'m> KindTracker<'m> {
             .map(|(name, field)| {
                 let normalized =
                     field.field_type == FieldType::Keyword && field.normalizer_name().is_some();
-                (name, field.index_analyzer(mapping.analysis()), normalized)
+                let ignore_above = (field.field_type == FieldType::Keyword)
+                    .then_some(field.ignore_above)
+                    .flatten();
+                (
+                    name,
+                    field.index_analyzer(mapping.analysis()),
+                    normalized,
+                    ignore_above,
+                )
             })
             .collect();
         Self { fields }
@@ -152,43 +161,59 @@ impl<'m> KindTracker<'m> {
         };
         self.fields
             .iter()
-            .map(|(name, analyzer, normalized)| match object.get(*name) {
-                None | Some(Value::Null) => 0,
-                Some(Value::String(text)) => {
-                    let terms = analyzer.terms(text);
-                    // A blank term is never indexed (`PostingsBuilder::add`
-                    // rejects `term.trim().is_empty()`; ES indexes `""`), so a
-                    // value normalised to blanks has no term to read.
-                    let indexed = terms.len() == 1 && !terms[0].trim().is_empty();
-                    if indexed && (*normalized || terms[0] == *text) {
-                        KIND_STRING
-                    } else {
-                        KIND_OTHER
+            .map(
+                |(name, analyzer, normalized, ignore_above)| match object.get(*name) {
+                    None | Some(Value::Null) => 0,
+                    // A value above `ignore_above` is not indexed: the document
+                    // has no term, i.e. no doc value, for the field.
+                    Some(Value::String(text))
+                        if ignore_above.is_some_and(|limit| exceeds_ignore_above(text, limit)) =>
+                    {
+                        0
                     }
-                }
-                Some(Value::Number(number)) => {
-                    let exact = number
-                        .as_u64()
-                        .map(|n| n <= MAX_EXACT_INTEGER)
-                        .or_else(|| {
-                            number
-                                .as_i64()
-                                .map(|n| n.unsigned_abs() <= MAX_EXACT_INTEGER)
-                        })
-                        .unwrap_or(false);
-                    if !exact {
-                        return KIND_OTHER;
+                    Some(Value::Number(number))
+                        if ignore_above.is_some_and(|limit| {
+                            exceeds_ignore_above(&number.to_string(), limit)
+                        }) =>
+                    {
+                        0
                     }
-                    let text = number.to_string();
-                    let terms = analyzer.terms(&text);
-                    if terms.len() == 1 && terms[0] == text {
-                        KIND_INTEGER
-                    } else {
-                        KIND_OTHER
+                    Some(Value::String(text)) => {
+                        let terms = analyzer.terms(text);
+                        // A blank term is never indexed (`PostingsBuilder::add`
+                        // rejects `term.trim().is_empty()`; ES indexes `""`), so a
+                        // value normalised to blanks has no term to read.
+                        let indexed = terms.len() == 1 && !terms[0].trim().is_empty();
+                        if indexed && (*normalized || terms[0] == *text) {
+                            KIND_STRING
+                        } else {
+                            KIND_OTHER
+                        }
                     }
-                }
-                Some(_) => KIND_OTHER,
-            })
+                    Some(Value::Number(number)) => {
+                        let exact = number
+                            .as_u64()
+                            .map(|n| n <= MAX_EXACT_INTEGER)
+                            .or_else(|| {
+                                number
+                                    .as_i64()
+                                    .map(|n| n.unsigned_abs() <= MAX_EXACT_INTEGER)
+                            })
+                            .unwrap_or(false);
+                        if !exact {
+                            return KIND_OTHER;
+                        }
+                        let text = number.to_string();
+                        let terms = analyzer.terms(&text);
+                        if terms.len() == 1 && terms[0] == text {
+                            KIND_INTEGER
+                        } else {
+                            KIND_OTHER
+                        }
+                    }
+                    Some(_) => KIND_OTHER,
+                },
+            )
             .collect()
     }
 }

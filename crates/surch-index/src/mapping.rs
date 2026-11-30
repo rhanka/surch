@@ -191,6 +191,10 @@ impl FieldPrefixes {
 /// round-tripping only — no runtime `chrono::NaiveDate` parsing is wired yet.
 pub const DEFAULT_DATE_FORMAT: &str = "yyyyMMdd";
 
+/// `ignore_above` of the `keyword` sub-field ES 8.6.1 adds to a dynamically
+/// mapped string (`DynamicFieldsBuilder.java:317`).
+pub const DYNAMIC_KEYWORD_IGNORE_ABOVE: i32 = 256;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldMapping {
     pub field_type: FieldType,
@@ -229,6 +233,12 @@ pub struct FieldMapping {
     /// MVP stores the value verbatim — any string is accepted but only the
     /// lex-sortable `yyyyMMdd` shape is exercised at search time.
     pub date_format: Option<String>,
+    /// `ignore_above` of a `keyword` field (top-level or multi-field
+    /// sub-field); `None` is ES's default (`Integer.MAX_VALUE`, never
+    /// serialised). A value longer than the limit is not indexed: no
+    /// postings, no field statistics, no doc value for sort / aggregations;
+    /// it stays in `_source`. See [`FieldMapping::ignores_value`].
+    pub ignore_above: Option<i32>,
     /// A10 phase 2: parsed multi-field sub-fields declared under the
     /// ES `fields: { <sub_name>: { type: …, normalizer: …, … } }` block.
     ///
@@ -269,8 +279,42 @@ impl FieldMapping {
             custom_normalizer: None,
             index_prefixes: None,
             date_format: None,
+            ignore_above: None,
             fields: BTreeMap::new(),
         }
+    }
+
+    /// The mapping ES 8.6.1 creates for a dynamically mapped string:
+    /// `text` with a `keyword` multi-field capped at 256 characters
+    /// (`DynamicFieldsBuilder.java:314-320`,
+    /// `new TextFieldMapper.Builder(name, ...).addMultiField(new
+    /// KeywordFieldMapper.Builder("keyword", ...).ignoreAbove(256))`).
+    pub fn dynamic_string() -> Self {
+        let keyword = Self::new(FieldType::Keyword, None)
+            .with_ignore_above(Some(DYNAMIC_KEYWORD_IGNORE_ABOVE));
+        Self::new(FieldType::Text, None)
+            .with_subfields(BTreeMap::from([("keyword".to_owned(), keyword)]))
+    }
+
+    pub fn with_ignore_above(mut self, ignore_above: Option<i32>) -> Self {
+        self.ignore_above = ignore_above;
+        self
+    }
+
+    /// Whether this `keyword` field drops `value` at index time because it
+    /// is longer than `ignore_above`.
+    ///
+    /// ES 8.6.1 `KeywordFieldMapper.java:988`
+    /// (`if (value.length() > fieldType().ignoreAbove())`, checked before
+    /// the normalizer at line 997): the length is Java's `String.length()`,
+    /// i.e. UTF-16 code units, of the raw value. The same test guards the
+    /// value fetcher (`KeywordFieldMapper.java:767`).
+    pub fn ignores_value(&self, value: &str) -> bool {
+        if self.field_type != FieldType::Keyword {
+            return false;
+        }
+        self.ignore_above
+            .is_some_and(|limit| exceeds_ignore_above(value, limit))
     }
 
     /// Sets the raw custom analyzer name (a non-builtin declared in
@@ -486,6 +530,13 @@ impl FieldMapping {
                 .clone()
                 .unwrap_or_else(|| DEFAULT_DATE_FORMAT.to_owned());
             object.insert("format".to_owned(), Value::String(format));
+        }
+
+        if let Some(ignore_above) = self.ignore_above {
+            object.insert(
+                "ignore_above".to_owned(),
+                Value::Number(ignore_above.into()),
+            );
         }
 
         if !self.fields.is_empty() {
@@ -1154,7 +1205,18 @@ impl IndexMapping {
 
     /// The terms the index holds for `value` in `field`.
     pub fn index_terms(&self, field: &str, value: &str) -> Vec<String> {
+        if self.ignores_value(field, value) {
+            return Vec::new();
+        }
         self.index_analyzer(field).terms(value)
+    }
+
+    /// Whether `field` (a top-level field or a multi-field sub-field) is a
+    /// `keyword` whose `ignore_above` drops `value`, see
+    /// [`FieldMapping::ignores_value`].
+    pub fn ignores_value(&self, field: &str, value: &str) -> bool {
+        self.resolve_field(field)
+            .is_some_and(|mapping| mapping.ignores_value(value))
     }
 
     /// The terms a full-text query on `field` looks up for `value`.
@@ -1246,8 +1308,7 @@ impl IndexMapping {
 
         let mut mapping = Self::new();
         for (name, value) in object {
-            let field_type = infer_field_type(value);
-            mapping.set_field_mapping(name.as_str(), FieldMapping::new(field_type, None));
+            mapping.set_field_mapping(name.as_str(), infer_field_mapping(value));
         }
 
         mapping
@@ -1262,8 +1323,7 @@ impl IndexMapping {
             if self.has_field(field) {
                 continue;
             }
-            let field_type = infer_field_type(value);
-            self.set_field_mapping(field.as_str(), FieldMapping::new(field_type, None));
+            self.set_field_mapping(field.as_str(), infer_field_mapping(value));
         }
     }
 
@@ -1425,6 +1485,31 @@ fn parse_field_definition(
         });
     }
 
+    // ES `KeywordFieldMapper.java:153-158`: an updateable int parameter
+    // without range validation (`FieldMapper.java:851-866`,
+    // `XContentMapValues.nodeIntegerValue`), so a string-encoded integer is
+    // accepted and a negative limit ignores every value. Only `keyword`
+    // declares the parameter; ES rejects it as unknown on other types.
+    let ignore_above = match object.get("ignore_above") {
+        Some(value) => {
+            if field_type != FieldType::Keyword {
+                return Err(MappingError::IgnoreAboveNotSupported {
+                    field: field.to_owned(),
+                    field_type: field_type.as_str().to_owned(),
+                });
+            }
+            let parsed = match value {
+                Value::Number(number) => number.as_i64().and_then(|n| i32::try_from(n).ok()),
+                Value::String(text) => text.trim().parse::<i32>().ok(),
+                _ => None,
+            };
+            Some(parsed.ok_or_else(|| MappingError::IgnoreAboveNotInteger {
+                field: field.to_owned(),
+            })?)
+        }
+        None => None,
+    };
+
     if index_prefixes.is_some() && field_type != FieldType::Text {
         return Err(MappingError::IndexPrefixesNotSupported {
             field: field.to_owned(),
@@ -1486,6 +1571,7 @@ fn parse_field_definition(
         .with_custom_normalizer(custom_normalizer)
         .with_index_prefixes(index_prefixes)
         .with_date_format(date_format)
+        .with_ignore_above(ignore_above)
         .with_subfields(subfields))
 }
 
@@ -1609,6 +1695,10 @@ pub enum MappingError {
         "field `{field}` sets fielddata=true, which Surch does not support (sort and aggregate on a keyword sub-field instead)"
     )]
     FielddataNotSupported { field: String },
+    #[error("field `{field}` ignore_above must be an integer")]
+    IgnoreAboveNotInteger { field: String },
+    #[error("unknown parameter [ignore_above] on mapper [{field}] of type [{field_type}]")]
+    IgnoreAboveNotSupported { field: String, field_type: String },
     #[error("field `{field}` fields must be an object")]
     SubfieldsNotObject { field: String },
     #[error("field `{field}` declares an empty sub-field name")]
@@ -1617,9 +1707,45 @@ pub enum MappingError {
     NestedSubfieldsNotSupported { field: String },
 }
 
+/// `value.length() > ignoreAbove` as ES evaluates it: Java's
+/// `String.length()` counts UTF-16 code units, so a character outside the
+/// Basic Multilingual Plane counts twice.
+pub fn exceeds_ignore_above(value: &str, limit: i32) -> bool {
+    let length = value.encode_utf16().count();
+    i64::try_from(length).map_or(true, |length| length > i64::from(limit))
+}
+
+/// The mapping ES 8.6.1 dynamic mapping gives a new field from its first
+/// value, for the JSON kinds Surch maps (see [`infer_field_type`]). A string
+/// becomes `text` + `keyword` sub-field ([`FieldMapping::dynamic_string`]);
+/// an array takes the mapping of its first typed element.
+pub fn infer_field_mapping(value: &Value) -> FieldMapping {
+    match infer_field_type(value) {
+        FieldType::Text => FieldMapping::dynamic_string(),
+        field_type => FieldMapping::new(field_type, None),
+    }
+}
+
+/// Type of a dynamically mapped field.
+///
+/// Strings follow ES 8.6.1 `DynamicFieldsBuilder.createDynamicFieldFromValue`
+/// (`DynamicFieldsBuilder.java:47-113`) with the default root settings
+/// (`RootObjectMapper.java:63-64`: `date_detection` true,
+/// `numeric_detection` false):
+/// - a string that parses as a long or a double stays a string field, since
+///   `numeric_detection` is off (`DynamicFieldsBuilder.java:67-80`), and is
+///   never tried as a date (`DynamicFieldsBuilder.java:81-84`);
+/// - any other string is `text` (+ `keyword` sub-field).
+///
+/// Deviation: ES first tries the dynamic date formats
+/// (`strict_date_optional_time||epoch_millis`, then
+/// `yyyy/MM/dd HH:mm:ss||yyyy/MM/dd||epoch_millis`,
+/// `RootObjectMapper.java:57-62`) and maps a matching string as `date`
+/// (`DynamicFieldsBuilder.java:85-99`). Surch has no `date_detection`: such
+/// a string is mapped as `text` + `keyword` (Surch `date` fields are
+/// day-granular and do not parse those formats in range queries).
 pub fn infer_field_type(value: &Value) -> FieldType {
     match value {
-        Value::String(text) if is_numeric_string(text) => FieldType::Keyword,
         Value::String(_) => FieldType::Text,
         Value::Number(number) => {
             if number.is_f64() {
@@ -1641,10 +1767,6 @@ pub fn infer_field_type(value: &Value) -> FieldType {
         Value::Object(_) => FieldType::Object,
         Value::Null => FieldType::Unknown,
     }
-}
-
-fn is_numeric_string(text: &str) -> bool {
-    !text.is_empty() && text.chars().all(|character| character.is_ascii_digit())
 }
 
 #[cfg(test)]

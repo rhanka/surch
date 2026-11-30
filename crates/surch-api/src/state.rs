@@ -1532,7 +1532,7 @@ pub use doc_values::{DocBitSet, DocValueKind};
 use crate::persist::{
     get_json, get_mapping, put_json, put_mapping, DataDir, IndexManifest, IndexPersistState,
     FORMAT_VERSION, IDMAP_KIND, MANIFEST_NAME, META_FORMAT_VERSION, META_FORMAT_VERSION_V2,
-    META_KIND, SOURCE_NAME,
+    META_FORMAT_VERSION_V3, META_KIND, SOURCE_NAME,
 };
 use crate::scroll::ScrollTable;
 use crate::stats::{
@@ -7596,8 +7596,9 @@ impl InMemoryIndex {
 
         // 4. Mapping, settings, counters, block directory, side postings.
         let meta_name = state.file_name("meta");
-        let meta = write_framed_file(&dir, &meta_name, META_KIND, META_FORMAT_VERSION, |out| {
-            self.encode_meta(out)
+        let meta_version = crate::persist::meta_write_version();
+        let meta = write_framed_file(&dir, &meta_name, META_KIND, meta_version, |out| {
+            self.encode_meta(out, meta_version)
         })?;
         fsync_dir(&dir)?;
 
@@ -7641,8 +7642,8 @@ impl InMemoryIndex {
         out.put_u64s(&self.dense.documents)
     }
 
-    fn encode_meta(&self, out: &mut FramedWriter) -> Result<(), PersistError> {
-        put_mapping(out, &self.mapping)?;
+    fn encode_meta(&self, out: &mut FramedWriter, version: u32) -> Result<(), PersistError> {
+        put_mapping(out, &self.mapping, version)?;
         put_json(out, &self.settings)?;
         out.put_u32(self.next_doc_id)?;
         out.put_u32(self.live_count)?;
@@ -7671,20 +7672,22 @@ impl InMemoryIndex {
         manifest.verify_data_files(dir, full_verify)?;
 
         // MVP L1c: `META` format 3 appends the value kinds; a format-2
-        // file still opens with unknown kinds.
-        let (mut meta, has_kinds) =
+        // file still opens with unknown kinds. Format 4 adds the field
+        // `ignore_above`; a format-3 or format-2 file opens without one.
+        let (mut meta, meta_version) =
             match open_framed_file(dir, &manifest.meta, META_KIND, META_FORMAT_VERSION) {
                 Err(PersistError::VersionMismatch { found, .. })
-                    if found == META_FORMAT_VERSION_V2 =>
+                    if found == META_FORMAT_VERSION_V3 || found == META_FORMAT_VERSION_V2 =>
                 {
                     (
-                        open_framed_file(dir, &manifest.meta, META_KIND, META_FORMAT_VERSION_V2)?,
-                        false,
+                        open_framed_file(dir, &manifest.meta, META_KIND, found)?,
+                        found,
                     )
                 }
-                other => (other?, true),
+                other => (other?, META_FORMAT_VERSION),
             };
-        let mapping = get_mapping(&mut meta)?;
+        let has_kinds = meta_version >= META_FORMAT_VERSION_V3;
+        let mapping = get_mapping(&mut meta, meta_version)?;
         let settings = get_json(&mut meta)?;
         let next_doc_id = meta.get_u32()?;
         let live_count = meta.get_u32()?;

@@ -528,7 +528,15 @@ async fn deces_job_restores_segment_snapshot_without_reindexing() {
     let failures: Vec<_> = calls
         .iter()
         .zip(&expected)
-        .filter(|(_, (status, _))| *status != 200)
+        // A sort on the text field `NOM` (replay `sort_nom_desc`) is the
+        // ES 8.6.1 400 (fielddata disabled); it is still compared after
+        // the restore.
+        .filter(|(call, (status, body))| {
+            *status != 200
+                && !(*status == 400
+                    && call.body.contains("\"sort\":[{\"NOM\":")
+                    && String::from_utf8_lossy(body).contains("Fielddata is disabled on [NOM]"))
+        })
         .map(|(c, (s, b))| format!("{s} {} -> {}", c.path, String::from_utf8_lossy(b)))
         .collect();
     assert!(

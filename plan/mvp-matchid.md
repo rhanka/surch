@@ -291,16 +291,31 @@ Owner decisions relayed by matchid (2026-11-16):
     - [ ] Residual deviations (doc §"Deviations kept"): exact `cardinality`
       vs HLL++ above 3000, `_score: null` on root `term`-like queries (L7),
       error envelopes without `root_cause`, `_cat` placeholders and `s`.
-    - [ ] ES errors on the oracle corpus (es-oracle pass 2, real mapping):
+    - [x] ES errors on the oracle corpus (es-oracle pass 2, real mapping):
       sort on a `text` field = ES 400 `search_phase_execution_exception`
-      (fielddata disabled). Implemented on branch `wip/es-text-sort-400`
-      (`9c4d946`: ES envelope with `root_cause` / `failed_shards` /
-      `caused_by`, `_search` + `_msearch`, `fielddata: true` refused,
-      oracle normalises the node id), NOT merged: blocked by dynamic
-      mapping, Surch infers a string as plain `text` where ES maps `text` +
-      `.keyword` (ignore_above 256), so 10 tests sorting dynamic strings
-      would have no sortable path. Prerequisite: ES dynamic string mapping.
-      Not used by deces-backend (its sorts hit `.raw` / NORM fields).
+      (fielddata disabled): ES envelope with `root_cause` /
+      `failed_shards` / `caused_by`, `_search` + `_msearch`,
+      `fielddata: true` refused, oracle normalises the node id (from
+      `wip/es-text-sort-400` `9c4d946`, body checked on es-oracle run
+      46498178536). Not used by deces-backend (its sorts hit `.raw` / NORM
+      fields). Branch `worktree-agent-aa28ebf7ca3832eff`, not merged to
+      `main`.
+    - [x] Prerequisite, same branch: ES 8.6.1 dynamic string mapping
+      (`text` + `.keyword`, `ignore_above: 256`; numeric strings no
+      longer `keyword`) and `ignore_above` on `keyword` fields (parse,
+      `GET _mapping`, postings, field statistics, sort, aggregations;
+      UTF-16 length), `META` format 4 (formats 2 and 3 still open). The
+      tests sorting dynamic strings now sort on `<field>.keyword`;
+      expectations are es-source-derived (`DynamicFieldsBuilder`,
+      `KeywordFieldMapper`, tag v8.6.1).
+    - [ ] ES 8.6.1 differential run of the dynamic string mapping and
+      `ignore_above` cases (no live ES was available: es-source-derived
+      only).
+    - [ ] Residual deviations of the dynamic mapping (doc §"Deviations
+      kept"): no `date_detection` (a date-shaped string is `text` +
+      `.keyword`, ES maps `date`), no `_ignored` hit metadata,
+      aggregations on `text` not refused, one value per document for a
+      multi-valued string under a stored sub-field projection.
     - [x] `prefix` of 3 chars on `DATE_NAISSANCE` (text + `index_prefixes`):
       ES 8.6.1 answers HTTP 500 `null_pointer_exception` (ES defect in
       `MultiTermQuery.rewriteMethod`); Surch answers the hits. Not

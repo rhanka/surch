@@ -3694,14 +3694,28 @@ fn analyze_document(
         let norms_enabled = field_mapping.is_none_or(|field| field.norms_enabled());
         let index_prefixes = field_mapping.and_then(|m| m.index_prefixes);
 
-        let analyzed = analyzed_terms(&analyzer, value);
-        let token_count = keyword_value_count(
-            field_mapping.map(|m| m.field_type),
-            analyzed
-                .values()
-                .map(|positions| positions.len() as u64)
-                .sum::<u64>(),
-        );
+        // `ignore_above`: a keyword value longer than the limit is not
+        // indexed at all (ES `KeywordFieldMapper.indexValue` returns before
+        // adding the term), so it has no postings and does not count in the
+        // field statistics. Its multi-field sub-fields still parse the value
+        // on their own, each with its own limit.
+        let ignored = field_mapping.is_some_and(|m| m.ignores_value(value));
+        let analyzed = if ignored {
+            BTreeMap::new()
+        } else {
+            analyzed_terms(&analyzer, value)
+        };
+        let token_count = if ignored {
+            0
+        } else {
+            keyword_value_count(
+                field_mapping.map(|m| m.field_type),
+                analyzed
+                    .values()
+                    .map(|positions| positions.len() as u64)
+                    .sum::<u64>(),
+            )
+        };
         if token_count > 0 {
             let (doc_len, field_norms_enabled) = field_lengths
                 .entry(field.clone())
@@ -3729,6 +3743,9 @@ fn analyze_document(
         if let Some(field_mapping) = field_mapping {
             if field_mapping.has_subfields() {
                 for (sub_name, sub_mapping) in field_mapping.subfields() {
+                    if sub_mapping.ignores_value(value) {
+                        continue;
+                    }
                     let path = format!("{field}.{sub_name}");
                     let analyzed_sub = subfield_terms(sub_mapping, value, mapping.analysis());
                     if let Some(stored) = lowest_position_term(&analyzed_sub) {
@@ -5195,5 +5212,61 @@ mod tests {
         assert_eq!(count("COMMUNE.raw"), Some((2, 2)));
         assert_eq!(count("CODE"), Some((2, 2)));
         assert_eq!(count("COMMUNE"), Some((1, 1)));
+    }
+
+    /// ES 8.6.1 `KeywordFieldMapper.java:988`: a keyword value longer than
+    /// `ignore_above` (UTF-16 code units) is not indexed. It has no
+    /// postings, no stored sub-field projection, and does not count in the
+    /// field's `docCount` / `sumTotalTermFreq`; the parent `text` field and
+    /// the other sub-fields are unaffected.
+    #[test]
+    fn keyword_value_above_ignore_above_is_not_indexed_nor_counted() {
+        let mapping = IndexMapping::from_properties_value(&serde_json::json!({
+            "NOM": { "type": "text", "fields": {
+                "raw": { "type": "keyword", "ignore_above": 5 },
+                "full": { "type": "keyword" }
+            } },
+            "CODE": { "type": "keyword", "ignore_above": 5 }
+        }))
+        .expect("mapping parses");
+        let mut index = DocumentIndex::new();
+        index
+            .add_documents_with_mapping(
+                [
+                    (0, vec![("NOM", "abcde"), ("CODE", "12345")]),
+                    (1, vec![("NOM", "abcdef"), ("CODE", "123456")]),
+                    // Two characters outside the BMP: 4 UTF-16 units each
+                    // pair, 6 units in total for three of them.
+                    (
+                        2,
+                        vec![("NOM", "\u{1F600}\u{1F600}\u{1F600}"), ("CODE", "")],
+                    ),
+                ],
+                &mapping,
+            )
+            .expect("documents index");
+        let count = |field: &str| {
+            index
+                .field_stats_aggregated(field)
+                .map(|s| (s.doc_count, s.total_terms))
+        };
+        assert_eq!(count("NOM.raw"), Some((1, 1)));
+        assert_eq!(count("NOM.full"), Some((3, 3)));
+        // The empty value still counts (it is not above the limit).
+        assert_eq!(count("CODE"), Some((2, 2)));
+
+        assert!(index.postings("NOM.raw", "abcde").is_some());
+        assert!(index.postings("NOM.raw", "abcdef").is_none());
+        assert!(index.postings("NOM.full", "abcdef").is_some());
+        assert!(index.postings("CODE", "12345").is_some());
+        assert!(index.postings("CODE", "123456").is_none());
+
+        assert_eq!(index.subfield_value("NOM.raw", 0).as_deref(), Some("abcde"));
+        assert_eq!(index.subfield_value("NOM.raw", 1), None);
+        assert_eq!(index.subfield_value("NOM.raw", 2), None);
+        assert_eq!(
+            index.subfield_value("NOM.full", 1).as_deref(),
+            Some("abcdef")
+        );
     }
 }
