@@ -464,7 +464,7 @@ fn query_matches(query: &CountQuery, source: &Value, mapping: &IndexMapping) -> 
             .iter()
             .all(|clause| query_matches(clause, source, mapping)),
         CountQuery::Range { field, bounds } => range_field_matches(source, field, bounds, mapping),
-        CountQuery::Exists { field } => exists_field_matches(source, field),
+        CountQuery::Exists { field } => exists_field_matches(source, field, mapping),
         CountQuery::Terms { field, values } => values
             .iter()
             .any(|value| term_field_matches(source, field, value)),

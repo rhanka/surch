@@ -314,8 +314,19 @@ Owner decisions relayed by matchid (2026-11-16):
       `ignore_above` cases: es-oracle pass 4 (non-blocking), empty mapping,
       `tests/matchid_compat/dynamic/slice-dynamic.ndjson.gz` (slice-1000
       subset + 6 LONG_NOTE edge cases incl. UTF-16 length),
-      `replays/dynamic_strings.json` (16 requests, `--strict-hits`). Local
-      Surch smoke: 16/16 answered; first ES run pending.
+      `replays/dynamic_strings.json` (16 requests, `--strict-hits`). First run
+      46537078858: 12/16 identical (`.keyword` sorts and terms, text-sort
+      400, ignore_above 256 / 257 / UTF-16 boundary, ranges); ES maps the
+      dynamic number as `long` (Surch `integer`, no query impact). Fixed
+      after it: `exists` on a multi-field sub-field (was always false,
+      ignore_above now respected) and root `term` BM25-scored like ES
+      (3.5867815 / 0.9808291 reproduced bit for bit). Left: `match` score on
+      the field holding 129 emojis, most likely Lucene `<EMOJI>` tokens
+      (Surch drops emojis, see next item; not verified against ES).
+    - [ ] `standard` tokenizer `<EMOJI>` tokens as Lucene 9.4.2
+      `StandardTokenizerImpl.jflex` (Unicode 12.1 `Emoji`,
+      `Extended_Pictographic`, modifier, ZWJ, keycap, flag and tag
+      sequences). Not hit by deces (Latin text).
     - [ ] Residual deviations of the dynamic mapping (doc §"Deviations
       kept"): no `date_detection` (a date-shaped string is `text` +
       `.keyword`, ES maps `date`), no `_ignored` hit metadata,

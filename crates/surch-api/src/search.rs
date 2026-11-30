@@ -4172,10 +4172,15 @@ fn maxscore_match(
 
 fn is_scoring_query(query: &SearchQuery) -> bool {
     match query {
+        // ES 8.6.1 `TermQueryBuilder` builds a BM25-scored Lucene `TermQuery`
+        // (es-oracle run 46537078858: root `term` on `NOM.keyword` scores
+        // 3.5867815); `terms` / `range` / `exists` / `prefix` / `wildcard`
+        // are constant-score in ES and stay out of this list.
         SearchQuery::Match { .. }
         | SearchQuery::MatchPhrase { .. }
         | SearchQuery::MultiMatch { .. }
         | SearchQuery::Fuzzy { .. }
+        | SearchQuery::Term { .. }
         | SearchQuery::Bool { .. } => true,
         SearchQuery::FunctionScore { inner, .. } => is_scoring_query(inner),
         // `geo_distance` is a constant-score filter — never the scoring driver.
@@ -8962,7 +8967,7 @@ fn query_matches(query: &SearchQuery, source: &Value, mapping: &IndexMapping) ->
             mapping,
         ),
         SearchQuery::Range { field, bounds } => range_field_matches(source, field, bounds, mapping),
-        SearchQuery::Exists { field } => exists_field_matches(source, field),
+        SearchQuery::Exists { field } => exists_field_matches(source, field, mapping),
         SearchQuery::Terms { field, values } => values
             .iter()
             .any(|value| term_field_matches_with_mapping(source, field, value, mapping)),
@@ -9173,11 +9178,31 @@ fn wildcard_pattern_matches(pattern: &[char], text: &[char]) -> bool {
     pi >= pattern.len()
 }
 
-pub fn exists_field_matches(source: &Value, field: &str) -> bool {
-    match source.get(field) {
+pub fn exists_field_matches(source: &Value, field: &str, mapping: &IndexMapping) -> bool {
+    // A multi-field sub-field (`NAME.keyword`) is not a `_source` key: it
+    // exists when its parent's value does and the sub-field indexes it.
+    let (value, field_mapping) = match source.get(field) {
+        Some(value) => (Some(value), mapping.resolve_field(field)),
+        None => match field.rsplit_once('.') {
+            Some((parent, _)) => match mapping.resolve_field(field) {
+                Some(sub) if mapping.field(parent).is_some() => (source.get(parent), Some(sub)),
+                _ => (None, None),
+            },
+            None => (None, None),
+        },
+    };
+    // ES 8.6.1 `exists` docs: a keyword value longer than `ignore_above` is
+    // not indexed, so it does not make the field exist
+    // (`KeywordFieldMapper.java:988`).
+    let indexed = |text: &str| field_mapping.is_none_or(|m| !m.ignores_value(text));
+    match value {
         None | Some(Value::Null) => false,
-        Some(Value::String(text)) => !text.is_empty(),
-        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::String(text)) => !text.is_empty() && indexed(text),
+        Some(Value::Array(items)) => items.iter().any(|item| match item {
+            Value::Null => false,
+            Value::String(text) => indexed(text),
+            _ => true,
+        }),
         Some(_) => true,
     }
 }
