@@ -299,6 +299,9 @@ Owner decisions relayed by matchid (2026-11-16):
       `wip/es-text-sort-400` `9c4d946`, body checked on es-oracle run
       46498178536). Not used by deces-backend (its sorts hit `.raw` / NORM
       fields). Merged to `main`: `0066458` + `bb9a812` (1124 tests green).
+      es-oracle 46531600789 (`bb9a812`): real-mapping pass 28/30 identical,
+      the two text sorts now byte-identical to ES (node id masked); the
+      last divergence is the ES NPE below. deces_v2 still 17/17.
     - [x] Prerequisite (`bb9a812`): ES 8.6.1 dynamic string mapping
       (`text` + `.keyword`, `ignore_above: 256`; numeric strings no
       longer `keyword`) and `ignore_above` on `keyword` fields (parse,
