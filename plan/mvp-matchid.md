@@ -35,7 +35,9 @@ estimated by matchid (unverified until k8s measures allocatable):
 ~4.5 GiB memory including page cache, ~1 CPU core.
 
 - [ ] 29.3 M docs served under cgroup caps memory 4.5 GiB AND CPU 1 core.
-- [ ] `deces_v2` query corpus passes the parity gate against ES 8.6.1.
+- [x] `deces_v2` query corpus passes the parity gate against ES 8.6.1
+  (es-oracle 46526650529, 10 k enriched slice; to repeat at 29.3 M during
+  the surch-ci campaign).
 - [ ] Search p95 and bulk-link throughput (rows/s) measured against ES 8.6.1
   under the same caps, real deces-backend query shapes.
 - [ ] Restore time from S3 and artefact size measured at 29.3 M.
