@@ -222,9 +222,21 @@ async fn deces_backend_scores_follow_the_lucene_boolean_rewrite() {
         .await,
         15.430_01_f32.to_bits()
     );
-    // Not covered: the whole adv_name_birthcity_sex request (ES 123.237144)
-    // still differs on `weight(COMMUNE_NAISSANCE.raw:...)` — ES counts the
-    // 14 documents whose keyword value is the empty string in the field's
-    // document count (N = 10000, idf 7.3386383), Surch does not (N = 9986).
-    // An index statistics gap, unrelated to the rewrite.
+    // Whole request: `weight(COMMUNE_NAISSANCE.raw:port)` uses N = 10000
+    // (idf 7.3386383) because Lucene counts the 14 documents whose keyword
+    // value is the empty string in the field's document count; Surch counts
+    // them since `keyword_value_count` (surch-index document_index.rs).
+    assert_eq!(
+        top_hit(&router, &corpus_body(&replay, "adv_name_birthcity_sex")).await,
+        es("ins_0006506", 123.237_144)
+    );
+    assert_eq!(
+        score_of(
+            &router,
+            "ins_0006506",
+            json!({"match": {"COMMUNE_NAISSANCE.raw": "PORT-SAINT-LOUIS-DU-RHONE"}})
+        )
+        .await,
+        7.338_638_3_f32.to_bits()
+    );
 }
