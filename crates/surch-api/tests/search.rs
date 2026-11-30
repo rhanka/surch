@@ -62,6 +62,9 @@ async fn search_router_match_all_returns_document_indexed_by_doc_api() {
 }
 
 #[tokio::test]
+// 0.6931471 is the Lucene BM25 result, one ulp under (float) ln 2, not an
+// approximation of `LN_2`.
+#[allow(clippy::approx_constant)]
 async fn search_router_term_returns_exact_text_match_indexed_by_doc_api() {
     let router = app_router();
 
