@@ -128,8 +128,10 @@ while read -r qid; do
     # DCG@10 over the hit list
     dcg = 0
     rank = 0
-    split(top, hits, "\n")
-    for (i in hits) {
+    n = split(top, hits, "\n")
+    # Rank order: `for (i in hits)` iterates in unspecified order (mawk),
+    # which scrambles the DCG positions.
+    for (i = 1; i <= n; i++) {
       if (hits[i] == "") continue
       rank++
       if (rank > 10) break
