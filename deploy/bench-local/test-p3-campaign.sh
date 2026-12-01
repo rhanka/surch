@@ -409,7 +409,7 @@ for variant in A B C; do
 done
 jq -e '.verdict == "PASS SMOKE P3" and (.variants | keys == ["A","B","C"])' "$SMOKE_DIR/smoke-proof.json" >/dev/null \
   || fail 'preuve smoke non rejouable'
-assert_log "$SMOKE_LOG" $'build:surch-p2-a:961ade10ffb7\nbuild:surch-p2-b:6ce390e55da3\nbuild:surch-p2-c:d0accd6e4809\nrun:A:smoke-A\nsleep:300\nrun:B:smoke-B\nsleep:300\nrun:C:smoke-C\npair:smoke-A:smoke-B\npair:smoke-B:smoke-C\npair:smoke-A:smoke-C\nsleep:300'
+assert_log "$SMOKE_LOG" $'build:surch-p2-a:4af08c76161a\nbuild:surch-p2-b:3036a3566a9e\nbuild:surch-p2-c:9c4257d13437\nrun:A:smoke-A\nsleep:300\nrun:B:smoke-B\nsleep:300\nrun:C:smoke-C\npair:smoke-A:smoke-B\npair:smoke-B:smoke-C\npair:smoke-A:smoke-C\nsleep:300'
 
 # ---- lot « harnais 4 axes » : les deux déclarations obligatoires du pilote ----
 # fair-ab.sh refuse de démarrer sous P2_MEASURE=1 sans SURCH_C2_STREAM_EXPECT ni
@@ -498,7 +498,7 @@ assert_file "$FULL_DIR/README.md"
   || fail 'la campagne full n a pas produit les neuf runs'
 jq -e '.hard_stop == "passed" and .integrity_target_bytes == 17825792' "$FULL_DIR/preselection-c1.json" >/dev/null \
   || fail 'hard-stop C1 non atteint'
-assert_log "$FULL_LOG" $'build:surch-p2-a:961ade10ffb7\nbuild:surch-p2-b:6ce390e55da3\nbuild:surch-p2-c:d0accd6e4809\nrun:C:C1\nsleep:300\nrun:A:A1\nsleep:300\nrun:B:B1\npair:A1:B1\npair:B1:C1\npair:A1:C1\nsleep:300\nrun:A:A2\nsleep:300\nrun:B:B2\nsleep:300\nrun:C:C2\npair:A2:B2\npair:B2:C2\npair:A2:C2\nsleep:300\nrun:B:B3\nsleep:300\nrun:C:C3\nsleep:300\nrun:A:A3\npair:A3:B3\npair:B3:C3\npair:A3:C3\nsleep:300\ngate'
+assert_log "$FULL_LOG" $'build:surch-p2-a:4af08c76161a\nbuild:surch-p2-b:3036a3566a9e\nbuild:surch-p2-c:9c4257d13437\nrun:C:C1\nsleep:300\nrun:A:A1\nsleep:300\nrun:B:B1\npair:A1:B1\npair:B1:C1\npair:A1:C1\nsleep:300\nrun:A:A2\nsleep:300\nrun:B:B2\nsleep:300\nrun:C:C2\npair:A2:B2\npair:B2:C2\npair:A2:C2\nsleep:300\nrun:B:B3\nsleep:300\nrun:C:C3\nsleep:300\nrun:A:A3\npair:A3:B3\npair:B3:C3\npair:A3:C3\nsleep:300\ngate'
 
 FAIL_DIR="$TMP_DIR/fair-ab-echec"
 FAIL_LOG="$TMP_DIR/fair-ab-echec.log"
