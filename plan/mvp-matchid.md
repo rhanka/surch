@@ -43,7 +43,8 @@ estimated by matchid (unverified until k8s measures allocatable):
 - [ ] Restore time from S3 and artefact size measured at 29.3 M.
 - [x] VM request for criteria 1, 3 and 4 drafted (OVH GRA11 b3-8 + d2-8,
   phase `surch-ci`): `docs/ops/surch-ci-campaign.md`.
-- [ ] VM request sent to matchid (session offline on 2026-11-30).
+- [x] VM request sent to matchid on 2026-12-01 (session back online);
+  awaiting VMs, corpus access, S3 bucket + keys, ES heap, link shape.
 - [x] Campaign wrapper `deploy/bench-local/vm-surch-ci.sh` over `fair-ab.sh`
   (load corpus + driver: `scripts/matchid/gen-deces-backend-load.ts`,
   `scripts/bench/deces-backend-load.ts`). Not run: needs the VM.
