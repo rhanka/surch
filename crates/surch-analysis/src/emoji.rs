@@ -1,19 +1,18 @@
-//! Emoji sequences of Lucene 9.4.2 `StandardTokenizer` (`<EMOJI>` tokens,
-//! `StandardTokenizerImpl.jflex`, UTS #51 emoji core / ZWJ / flag
-//! sequences). The standard tokenizer keeps a UAX#29 word segment that holds
-//! no letter or digit as one token when it is an emoji sequence.
+//! Emoji sequences of Lucene 9.4.2 `StandardTokenizer` (`<EMOJI>` tokens).
 //!
-//! What counts as an emoji sequence here (conservative subset):
-//! - a pair of Regional Indicators (a flag);
-//! - a segment starting with an `Extended_Pictographic` character that is
-//!   presented as emoji by default (`Emoji_Presentation`), or that is
-//!   followed by U+FE0F, an emoji modifier (U+1F3FB..U+1F3FF) or a ZWJ.
+//! `StandardTokenizerImpl.jflex` (`%unicode 12.1`):
+//! `EmojiChar = \p{Extended_Pictographic} | [\p{Emoji}--RKAM]`, then
+//! `EmojiCharOrPresSeqOrModSeq (ZWJ EmojiCharOrPresSeqOrModSeq)* | ... tag
+//! sequence`, `[0-9#*] FE0F? 20E3` (keycap) and `RI RI` (flag). Every
+//! `Extended_Pictographic` character starts an emoji token whatever its
+//! default presentation (`©`, `®`, `™`, `↔` included), and so does a lone
+//! emoji modifier.
 //!
-//! Text-presentation pictographs without U+FE0F (`©`, `®`, `™`, arrows)
-//! stay dropped, as before: their Lucene treatment is not verified against
-//! ES 8.6.1, and Latin text such as the matchID `deces` corpus holds some.
-//! Supplementary-plane pictographs whose default presentation is text
-//! (e.g. U+1F321 thermometer alone) are counted as emoji: known deviation.
+//! Surch reuses the UAX#29 word segments of `unicode-segmentation` (16.0):
+//! a segment holding no letter or digit is one token when it starts like
+//! one of the rules above. Known deviations: U+FE0E (text presentation
+//! selector) stays inside the Surch token while Lucene ends the token
+//! before it; the Unicode version is 16.0, not 12.1.
 
 /// `Extended_Pictographic` ranges, Unicode 16.0 (taken from the
 /// `unicode-segmentation` 1.12 grapheme tables, MIT/Apache-2.0).
@@ -98,51 +97,12 @@ const EXTENDED_PICTOGRAPHIC: &[(u32, u32)] = &[
     (0x1FC00, 0x1FFFD),
 ];
 
-/// Basic Multilingual Plane `Emoji_Presentation` characters (emoji-data.txt).
-/// In the supplementary planes, every `Extended_Pictographic` character is
-/// taken as emoji-presented (see the module note).
-const BMP_EMOJI_PRESENTATION: &[(u32, u32)] = &[
-    (0x231A, 0x231B),
-    (0x23E9, 0x23EC),
-    (0x23F0, 0x23F0),
-    (0x23F3, 0x23F3),
-    (0x25FD, 0x25FE),
-    (0x2614, 0x2615),
-    (0x2648, 0x2653),
-    (0x267F, 0x267F),
-    (0x2693, 0x2693),
-    (0x26A1, 0x26A1),
-    (0x26AA, 0x26AB),
-    (0x26BD, 0x26BE),
-    (0x26C4, 0x26C5),
-    (0x26CE, 0x26CE),
-    (0x26D4, 0x26D4),
-    (0x26EA, 0x26EA),
-    (0x26F2, 0x26F3),
-    (0x26F5, 0x26F5),
-    (0x26FA, 0x26FA),
-    (0x26FD, 0x26FD),
-    (0x2705, 0x2705),
-    (0x270A, 0x270B),
-    (0x2728, 0x2728),
-    (0x274C, 0x274C),
-    (0x274E, 0x274E),
-    (0x2753, 0x2755),
-    (0x2757, 0x2757),
-    (0x2795, 0x2797),
-    (0x27B0, 0x27B0),
-    (0x27BF, 0x27BF),
-    (0x2B1B, 0x2B1C),
-    (0x2B50, 0x2B50),
-    (0x2B55, 0x2B55),
-];
-
-const VARIATION_SELECTOR_16: char = '\u{FE0F}';
 const ZERO_WIDTH_JOINER: char = '\u{200D}';
+const COMBINING_ENCLOSING_KEYCAP: char = '\u{20E3}';
 
-fn in_ranges(character: char, ranges: &[(u32, u32)]) -> bool {
+fn is_extended_pictographic(character: char) -> bool {
     let code = character as u32;
-    ranges
+    EXTENDED_PICTOGRAPHIC
         .binary_search_by(|&(low, high)| {
             if high < code {
                 std::cmp::Ordering::Less
@@ -153,10 +113,6 @@ fn in_ranges(character: char, ranges: &[(u32, u32)]) -> bool {
             }
         })
         .is_ok()
-}
-
-fn is_extended_pictographic(character: char) -> bool {
-    in_ranges(character, EXTENDED_PICTOGRAPHIC)
 }
 
 fn is_regional_indicator(character: char) -> bool {
@@ -170,22 +126,18 @@ fn is_emoji_modifier(character: char) -> bool {
 /// Whether a UAX#29 word segment (holding no letter or digit) is an emoji
 /// sequence that Lucene's standard tokenizer emits as one `<EMOJI>` token.
 pub(crate) fn is_emoji_segment(segment: &str) -> bool {
-    let mut characters = segment.chars();
+    let mut characters = segment.chars().skip_while(|&c| c == ZERO_WIDTH_JOINER);
     let Some(first) = characters.next() else {
         return false;
     };
+    if is_extended_pictographic(first) || is_emoji_modifier(first) {
+        return true;
+    }
     if is_regional_indicator(first) {
         return characters.next().is_some_and(is_regional_indicator);
     }
-    if !is_extended_pictographic(first) {
-        return false;
-    }
-    if first as u32 >= 0x1_0000 || in_ranges(first, BMP_EMOJI_PRESENTATION) {
-        return true;
-    }
-    characters.next().is_some_and(|next| {
-        next == VARIATION_SELECTOR_16 || next == ZERO_WIDTH_JOINER || is_emoji_modifier(next)
-    })
+    // Keycap: `#` / `*` (digits are word characters, kept by the word path).
+    matches!(first, '#' | '*') && segment.contains(COMBINING_ENCLOSING_KEYCAP)
 }
 
 #[cfg(test)]
@@ -194,25 +146,32 @@ mod tests {
 
     #[test]
     fn ranges_are_sorted_and_disjoint() {
-        for table in [EXTENDED_PICTOGRAPHIC, BMP_EMOJI_PRESENTATION] {
-            assert!(table.iter().all(|(low, high)| low <= high));
-            assert!(table.windows(2).all(|pair| pair[0].1 < pair[1].0));
-        }
+        assert!(EXTENDED_PICTOGRAPHIC.iter().all(|(low, high)| low <= high));
+        assert!(EXTENDED_PICTOGRAPHIC
+            .windows(2)
+            .all(|pair| pair[0].1 < pair[1].0));
     }
 
     #[test]
-    fn emoji_segments() {
+    fn emoji_segments_follow_the_lucene_grammar() {
         for emoji in [
             "😀",
             "👍🏽",
             "👩\u{200D}❤\u{FE0F}\u{200D}👩",
             "🇫🇷",
             "❤\u{FE0F}",
+            "❤",
             "⌚",
+            "©",
+            "®",
+            "™",
+            "↔",
+            "🏽",
+            "#\u{FE0F}\u{20E3}",
         ] {
             assert!(is_emoji_segment(emoji), "{emoji:?}");
         }
-        for text in ["©", "®", "™", "↔", "❤", "🇫", "-", " ", "€"] {
+        for text in ["🇫", "-", " ", "€", "#", "*"] {
             assert!(!is_emoji_segment(text), "{text:?}");
         }
     }
