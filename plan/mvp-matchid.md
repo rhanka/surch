@@ -63,6 +63,17 @@ estimated by matchid (unverified until k8s measures allocatable):
     allocated 3 474 MiB, active 3 675 MiB, prefix postings 228 MiB.
     Workspace tests 1 129/1 129, fmt and clippy clean.
   - [ ] Rerun the campaign (criteria 1, 3, 4) after the fix.
+    2026-12-05: folded into ONE global ES vs Surch campaign planned by matchid
+    (owner: decision by 2026-12-11, 50 EUR excl. VAT in total; nothing paid
+    launched by Surch on its own). Frozen image
+    `ghcr.io/rhanka/surch:sha-27f8adc` (the build validated at 28.9 M under the
+    caps; later main commits not measured at that scale). Open points sent to
+    matchid: owner goal "2x less memory than ES" not met (Surch anon
+    3.3-3.6 GiB after indexing vs ES RSS 2.98 GiB, run 1; disk 6.9 vs 9.8
+    GiB), memory under query load at 28.9 M never measured, concurrent `_bulk`
+    not measured (harness sends 10 k-doc bulks in series; matchid checks what
+    production does), 29.3 M vs 28.9 M corpus. Estimate per VM: ~3.5 h (ES
+    then Surch, ~35-37 min indexing each).
 - [x] `deces_v2` query corpus passes the parity gate against ES 8.6.1
   (es-oracle 46526650529, 10 k enriched slice; to repeat at 29.3 M during
   the surch-ci campaign).
