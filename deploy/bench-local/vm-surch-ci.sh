@@ -103,8 +103,16 @@ s3_repo_body() {
 run_engine() {
   local engine=$1 fab_log="$OUT/fair-ab-$1.log"
   log "$engine: fair-ab.sh (indexing, disk, memory, probes)"
+  # Build memory budgets of the July 28.9 M runs that held 4 GiB
+  # (vm-l2-ovh.sh): without them Surch keeps the whole index build in
+  # anonymous memory and thrashes at the cap (surch-ci 2026-12-05, VM 2:
+  # anon 4587 MiB / 4608, memory.events max 1.3 M, PSI full 24 %).
   ENGINES=$engine CPUSET=$CPUSET MEM_LIMIT=$MEM_LIMIT BULK_FILE=$CORPUS MAPPING_FILE=$MAPPING \
     PROBE_FIELD_NOM=NOM PROBE_FIELD_PRENOMS=PRENOMS POSTINGS_DISK=1 SURCH_SOURCE_COMPRESS=1 \
+    SURCH_FLUSH_BUDGET_BYTES=${SURCH_FLUSH_BUDGET_BYTES:-268435456} \
+    SURCH_MERGE_FANIN=${SURCH_MERGE_FANIN:-8} \
+    SURCH_DENSIFY_BUDGET_DOCS=${SURCH_DENSIFY_BUDGET_DOCS:-1000000} \
+    SURCH_MERGE_MAX_DOCS=${SURCH_MERGE_MAX_DOCS:-7000000} \
     SURCH_IMAGE=$SURCH_IMAGE SURCH_ENV_FILE=$SURCH_ENV HOLD_SECONDS=$HOLD OUT_DIR="$OUT/fair-ab" \
     "$REPO/deploy/bench-local/fair-ab.sh" > "$fab_log" 2>&1 &
   local fab=$!
