@@ -43,18 +43,25 @@ pub async fn list_all_aliases_handler(State(state): State<AppState>) -> impl Int
     (StatusCode::OK, Json(response)).into_response()
 }
 
+/// ES 8.6.1 answer of `GET /_alias/{name}` and `GET /{index}/_alias/{name}`
+/// when the alias is missing: `RestGetAliasesAction.buildRestResponse` writes
+/// `error` as a plain string then `status` (404), not an exception object
+/// (matchID API replay, divergence B).
+fn missing_alias_response(alias: &str) -> axum::response::Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "error": format!("alias [{alias}] missing"), "status": 404 })),
+    )
+        .into_response()
+}
+
 /// Axum handler for `GET /_alias/{name}`.
 pub async fn list_alias_by_name_handler(
     State(state): State<AppState>,
     Path(alias): Path<String>,
 ) -> impl IntoResponse {
     if !state.alias_exists(&alias) {
-        return OpenSearchError::new(
-            StatusCode::NOT_FOUND,
-            "aliases_not_found_exception",
-            format!("alias [{alias}] missing"),
-        )
-        .into_response();
+        return missing_alias_response(&alias);
     }
     let indices = state.indices_for_alias(&alias);
     let response = build_indices_alias_map(&state, &indices, Some(alias.as_str()));
@@ -98,12 +105,7 @@ pub async fn get_index_alias_handler(
         .into_response();
     }
     if !state.aliases_for_index(&index).iter().any(|a| a == &alias) {
-        return OpenSearchError::new(
-            StatusCode::NOT_FOUND,
-            "aliases_not_found_exception",
-            format!("alias [{alias}] missing"),
-        )
-        .into_response();
+        return missing_alias_response(&alias);
     }
     let response = build_indices_alias_map(&state, &[index], Some(alias.as_str()));
     (StatusCode::OK, Json(response)).into_response()

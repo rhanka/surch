@@ -205,3 +205,43 @@ async fn fielddata_true_is_refused_at_mapping_time() {
     .await;
     assert_eq!(status, StatusCode::OK);
 }
+
+/// matchID API replay (divergence C): `terms` on the `text` field `NOM`
+/// is ES 8.6.1's 400 fielddata error; the same aggregation on the keyword
+/// sub-field `NOM.raw` answers buckets. `cardinality`, `date_histogram`
+/// and `composite` sources go through the same fielddata check.
+#[tokio::test]
+async fn aggregation_on_text_field_answers_es_400() {
+    let router = deces_router().await;
+    for aggs in [
+        json!({"noms": {"terms": {"field": "NOM", "size": 20000}}}),
+        json!({"n": {"cardinality": {"field": "NOM"}}}),
+        json!({"c": {"composite": {"sources": [{"nom": {"terms": {"field": "NOM"}}}]}}}),
+    ] {
+        let (status, body) = call(
+            &router,
+            Method::POST,
+            "/deces/_search",
+            "application/json",
+            json!({"size": 0, "aggs": aggs}).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{aggs}: {body}");
+        assert_eq!(body, es_text_sort_error("NOM"), "{aggs}");
+    }
+    let (status, body) = call(
+        &router,
+        Method::POST,
+        "/deces/_search",
+        "application/json",
+        json!({"size": 0, "aggs": {"noms": {"terms": {"field": "NOM.raw"}}}}).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["aggregations"]["noms"]["buckets"]
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
+}

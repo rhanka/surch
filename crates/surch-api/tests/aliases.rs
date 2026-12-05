@@ -427,9 +427,33 @@ async fn get_alias_by_name_returns_404_when_unknown() {
         .await
         .expect("router should respond");
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    // ES 8.6.1 `RestGetAliasesAction` writes the missing alias by hand:
+    // `error` is a string, not an exception object (matchID API replay,
+    // tmp/studies/es-to-rust/exec-fix-report.md, divergence B).
     assert_eq!(
-        response_json(response).await["error"]["type"],
-        "aliases_not_found_exception"
+        response_json(response).await,
+        serde_json::json!({"error": "alias [missing_alias] missing", "status": 404})
+    );
+}
+
+#[tokio::test]
+async fn get_index_alias_by_name_reports_missing_alias_as_es_string() {
+    let router = app_router();
+    create_index(&router, "deces").await;
+    let response = router
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/deces/_alias/deces")
+                .body(Body::empty())
+                .expect("request should build"),
+        )
+        .await
+        .expect("router should respond");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        response_json(response).await,
+        serde_json::json!({"error": "alias [deces] missing", "status": 404})
     );
 }
 

@@ -3640,6 +3640,28 @@ async fn search_router_a10_sort_missing_field_goes_last() {
 // (storing each parent value under `parent.subname`) remains pending —
 // see gap-analysis A10 "phase 3".
 
+/// `products` with `DATE_NAISSANCE` mapped as a `yyyyMMdd` date, as matchID
+/// maps its `DATE_*_NORM` fields. A dynamically mapped `"19620115"` string is
+/// `text` + `.keyword` in ES 8.6.1 (no date detection for this format), on
+/// which a `date_histogram` is ES's fielddata 400; other fields stay dynamic.
+async fn create_products_with_date_naissance(router: &axum::Router) {
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/products")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"mappings":{"properties":{"DATE_NAISSANCE":{"type":"date","format":"yyyyMMdd"}}}}"#,
+                ))
+                .expect("request should build"),
+        )
+        .await
+        .expect("router should respond");
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
 async fn create_index_with_nom_multi_field(router: &axum::Router) {
     let response = router
         .clone()
@@ -4297,7 +4319,7 @@ async fn search_router_a12_terms_aggregation_returns_bucket_counts() {
 
     let body = search_with_body(
         &router,
-        r#"{"query":{"match_all":{}},"size":0,"aggs":{"by_nom":{"terms":{"field":"NOM"}}}}"#,
+        r#"{"query":{"match_all":{}},"size":0,"aggs":{"by_nom":{"terms":{"field":"NOM.keyword"}}}}"#,
     )
     .await;
 
@@ -4326,7 +4348,7 @@ async fn search_router_a12_terms_aggregation_caps_buckets_to_size() {
 
     let body = search_with_body(
         &router,
-        r#"{"query":{"match_all":{}},"size":0,"aggs":{"by_nom":{"terms":{"field":"NOM","size":2}}}}"#,
+        r#"{"query":{"match_all":{}},"size":0,"aggs":{"by_nom":{"terms":{"field":"NOM.keyword","size":2}}}}"#,
     )
     .await;
 
@@ -4421,7 +4443,7 @@ async fn search_router_a12_accepts_aggregations_long_form_alias() {
 
     let body = search_with_body(
         &router,
-        r#"{"query":{"match_all":{}},"size":0,"aggregations":{"by_nom":{"terms":{"field":"NOM"}}}}"#,
+        r#"{"query":{"match_all":{}},"size":0,"aggregations":{"by_nom":{"terms":{"field":"NOM.keyword"}}}}"#,
     )
     .await;
 
@@ -4458,6 +4480,7 @@ fn epoch_millis(y: i64, m: i64, d: i64) -> i64 {
 #[tokio::test]
 async fn search_router_a12_2_date_histogram_month_buckets_documents() {
     let router = app_router();
+    create_products_with_date_naissance(&router).await;
     index_product(&router, "doc-1", r#"{"DATE_NAISSANCE":"19620115"}"#).await;
     index_product(&router, "doc-2", r#"{"DATE_NAISSANCE":"19620128"}"#).await;
     index_product(&router, "doc-3", r#"{"DATE_NAISSANCE":"19620201"}"#).await;
@@ -4486,6 +4509,7 @@ async fn search_router_a12_2_date_histogram_month_buckets_documents() {
 #[tokio::test]
 async fn search_router_a12_2_date_histogram_day_emits_one_bucket_per_day() {
     let router = app_router();
+    create_products_with_date_naissance(&router).await;
     index_product(&router, "doc-1", r#"{"DATE_NAISSANCE":"19620115"}"#).await;
     index_product(&router, "doc-2", r#"{"DATE_NAISSANCE":"19620115"}"#).await;
     index_product(&router, "doc-3", r#"{"DATE_NAISSANCE":"19620116"}"#).await;
@@ -4515,6 +4539,7 @@ async fn search_router_a12_2_date_histogram_day_emits_one_bucket_per_day() {
 #[tokio::test]
 async fn search_router_a12_2_date_histogram_year_groups_across_months() {
     let router = app_router();
+    create_products_with_date_naissance(&router).await;
     index_product(&router, "doc-1", r#"{"DATE_NAISSANCE":"19620115"}"#).await;
     index_product(&router, "doc-2", r#"{"DATE_NAISSANCE":"19620715"}"#).await;
     index_product(&router, "doc-3", r#"{"DATE_NAISSANCE":"19631115"}"#).await;
@@ -4556,7 +4581,7 @@ async fn search_router_a12_3_cardinality_counts_distinct_values() {
 
     let body = search_with_body(
         &router,
-        r#"{"query":{"match_all":{}},"size":0,"aggs":{"lastName_count":{"cardinality":{"field":"NOM"}}}}"#,
+        r#"{"query":{"match_all":{}},"size":0,"aggs":{"lastName_count":{"cardinality":{"field":"NOM.keyword"}}}}"#,
     )
     .await;
 
@@ -4644,7 +4669,7 @@ async fn search_router_a12_4_composite_emits_one_bucket_per_unique_key() {
 
     let body = search_with_body(
         &router,
-        r#"{"query":{"match_all":{}},"size":0,"aggs":{"by_pair":{"composite":{"size":100,"sources":[{"lastName":{"terms":{"field":"NOM"}}},{"birthDate":{"terms":{"field":"DATE_NAISSANCE"}}}]}}}}"#,
+        r#"{"query":{"match_all":{}},"size":0,"aggs":{"by_pair":{"composite":{"size":100,"sources":[{"lastName":{"terms":{"field":"NOM.keyword"}}},{"birthDate":{"terms":{"field":"DATE_NAISSANCE.keyword"}}}]}}}}"#,
     )
     .await;
 
@@ -4715,7 +4740,7 @@ async fn search_router_a12_4_composite_caps_at_size_and_emits_after_key() {
 
     let body = search_with_body(
         &router,
-        r#"{"query":{"match_all":{}},"size":0,"aggs":{"by_pair":{"composite":{"size":2,"sources":[{"lastName":{"terms":{"field":"NOM"}}},{"birthDate":{"terms":{"field":"DATE_NAISSANCE"}}}]}}}}"#,
+        r#"{"query":{"match_all":{}},"size":0,"aggs":{"by_pair":{"composite":{"size":2,"sources":[{"lastName":{"terms":{"field":"NOM.keyword"}}},{"birthDate":{"terms":{"field":"DATE_NAISSANCE.keyword"}}}]}}}}"#,
     )
     .await;
 
@@ -4742,7 +4767,7 @@ async fn search_router_a12_4_composite_caps_at_size_and_emits_after_key() {
     // buckets and surface the remaining (MARTIN, 19620201) entry.
     let body_next = search_with_body(
         &router,
-        r#"{"query":{"match_all":{}},"size":0,"aggs":{"by_pair":{"composite":{"size":2,"sources":[{"lastName":{"terms":{"field":"NOM"}}},{"birthDate":{"terms":{"field":"DATE_NAISSANCE"}}}],"after":{"lastName":"MARTIN","birthDate":"19620101"}}}}}"#,
+        r#"{"query":{"match_all":{}},"size":0,"aggs":{"by_pair":{"composite":{"size":2,"sources":[{"lastName":{"terms":{"field":"NOM.keyword"}}},{"birthDate":{"terms":{"field":"DATE_NAISSANCE.keyword"}}}],"after":{"lastName":"MARTIN","birthDate":"19620101"}}}}}"#,
     )
     .await;
     let buckets_next = body_next["aggregations"]["by_pair"]["buckets"]
@@ -4760,7 +4785,7 @@ async fn search_router_a12_4_composite_caps_at_size_and_emits_after_key() {
     // ... and the page after it is empty and omits it.
     let body_end = search_with_body(
         &router,
-        r#"{"query":{"match_all":{}},"size":0,"aggs":{"by_pair":{"composite":{"size":2,"sources":[{"lastName":{"terms":{"field":"NOM"}}},{"birthDate":{"terms":{"field":"DATE_NAISSANCE"}}}],"after":{"lastName":"MARTIN","birthDate":"19620201"}}}}}"#,
+        r#"{"query":{"match_all":{}},"size":0,"aggs":{"by_pair":{"composite":{"size":2,"sources":[{"lastName":{"terms":{"field":"NOM.keyword"}}},{"birthDate":{"terms":{"field":"DATE_NAISSANCE.keyword"}}}],"after":{"lastName":"MARTIN","birthDate":"19620201"}}}}}"#,
     )
     .await;
     assert!(body_end["aggregations"]["by_pair"]["buckets"]
@@ -4787,6 +4812,7 @@ async fn search_router_a12_4_composite_caps_at_size_and_emits_after_key() {
 #[tokio::test]
 async fn search_router_a12_4_phase2_composite_mixed_sources_emits_one_bucket_per_unique_key() {
     let router = app_router();
+    create_products_with_date_naissance(&router).await;
     // 5 docs / 3 distinct (NOM, MONTH(DATE_NAISSANCE)) combinations:
     //   - (MARTIN, 1962-01) x 2  (two days in January 1962)
     //   - (MARTIN, 1962-02) x 1
@@ -4824,7 +4850,7 @@ async fn search_router_a12_4_phase2_composite_mixed_sources_emits_one_bucket_per
 
     let body = search_with_body(
         &router,
-        r#"{"query":{"match_all":{}},"size":0,"aggs":{"by_pair":{"composite":{"size":100,"sources":[{"lastName":{"terms":{"field":"NOM"}}},{"birthDate":{"date_histogram":{"field":"DATE_NAISSANCE","calendar_interval":"month","format":"yyyyMMdd"}}}]}}}}"#,
+        r#"{"query":{"match_all":{}},"size":0,"aggs":{"by_pair":{"composite":{"size":100,"sources":[{"lastName":{"terms":{"field":"NOM.keyword"}}},{"birthDate":{"date_histogram":{"field":"DATE_NAISSANCE","calendar_interval":"month","format":"yyyyMMdd"}}}]}}}}"#,
     )
     .await;
 
@@ -4856,6 +4882,7 @@ async fn search_router_a12_4_phase2_composite_mixed_sources_emits_one_bucket_per
 #[tokio::test]
 async fn search_router_a12_4_phase2_composite_mixed_sources_caps_at_size_and_emits_after_key() {
     let router = app_router();
+    create_products_with_date_naissance(&router).await;
     index_product(
         &router,
         "doc-1",
@@ -4889,7 +4916,7 @@ async fn search_router_a12_4_phase2_composite_mixed_sources_caps_at_size_and_emi
 
     let body = search_with_body(
         &router,
-        r#"{"query":{"match_all":{}},"size":0,"aggs":{"by_pair":{"composite":{"size":2,"sources":[{"lastName":{"terms":{"field":"NOM"}}},{"birthDate":{"date_histogram":{"field":"DATE_NAISSANCE","calendar_interval":"month"}}}]}}}}"#,
+        r#"{"query":{"match_all":{}},"size":0,"aggs":{"by_pair":{"composite":{"size":2,"sources":[{"lastName":{"terms":{"field":"NOM.keyword"}}},{"birthDate":{"date_histogram":{"field":"DATE_NAISSANCE","calendar_interval":"month"}}}]}}}}"#,
     )
     .await;
 
@@ -4919,6 +4946,7 @@ async fn search_router_a12_4_phase2_composite_mixed_sources_caps_at_size_and_emi
 #[tokio::test]
 async fn search_router_a12_4_phase2_composite_mixed_sources_round_trips_after_cursor() {
     let router = app_router();
+    create_products_with_date_naissance(&router).await;
     index_product(
         &router,
         "doc-1",
@@ -4956,7 +4984,7 @@ async fn search_router_a12_4_phase2_composite_mixed_sources_round_trips_after_cu
     // entry.
     let body = search_with_body(
         &router,
-        r#"{"query":{"match_all":{}},"size":0,"aggs":{"by_pair":{"composite":{"size":2,"sources":[{"lastName":{"terms":{"field":"NOM"}}},{"birthDate":{"date_histogram":{"field":"DATE_NAISSANCE","calendar_interval":"month"}}}],"after":{"lastName":"MARTIN","birthDate":"19620101"}}}}}"#,
+        r#"{"query":{"match_all":{}},"size":0,"aggs":{"by_pair":{"composite":{"size":2,"sources":[{"lastName":{"terms":{"field":"NOM.keyword"}}},{"birthDate":{"date_histogram":{"field":"DATE_NAISSANCE","calendar_interval":"month"}}}],"after":{"lastName":"MARTIN","birthDate":"19620101"}}}}}"#,
     )
     .await;
 
