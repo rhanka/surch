@@ -46,9 +46,22 @@ estimated by matchid (unverified until k8s measures allocatable):
     1981649 -> 779826b: jemalloc allocated +100 MiB, index-accounted only
     +29 MiB (prefix postings 0 -> 30 MiB: `index_prefixes` now honoured), so
     ~70 MiB of allocations escape the index accounting.
-  - [ ] Heap-profile 779826b vs 1981649, then bring anon at 1.36 M back to
+  - [x] Heap-profile 779826b vs 1981649, then bring anon at 1.36 M back to
     ~150 MiB (<= 3.5 GiB at 28.9 M) keeping the ES-faithful analysis
     (deces_v2 17/17, L7 parity test, full suite).
+    Cause: the `index_prefixes` side postings (DATE_NAISSANCE / DATE_DECES,
+    4..6 chars, 6 entries per document) were a `BTreeSet<u32>` per prefix,
+    ~12-15 bytes per id while the accounting counted 4: the "unaccounted"
+    ~70 MiB was there (measured without `index_prefixes`: anon 147 MiB).
+    Fix `aff1f25`: `RoaringDocSet` (insert/iter added, sealed chunks shrunk).
+    deces 1.36 M: jemalloc allocated 267 -> 178 MiB, anon 262 -> 218 MiB
+    (residual: ~60 MiB allocator fragmentation, active - allocated).
+    Local exit-criterion run, 28 917 511 docs, MemoryMax 4608M, no swap,
+    CPUQuota 100 %, July budgets, production MALLOC_CONF: PASS, 0 OOM kill,
+    0 failed bulk, 2 210 s (13 084 docs/s), anon max 3 643 MiB (30 s
+    samples), anon end 3 255 MiB, disk 6 949 MiB; end gauges jemalloc
+    allocated 3 474 MiB, active 3 675 MiB, prefix postings 228 MiB.
+    Workspace tests 1 129/1 129, fmt and clippy clean.
   - [ ] Rerun the campaign (criteria 1, 3, 4) after the fix.
 - [x] `deces_v2` query corpus passes the parity gate against ES 8.6.1
   (es-oracle 46526650529, 10 k enriched slice; to repeat at 29.3 M during
