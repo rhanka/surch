@@ -39,7 +39,16 @@ estimated by matchid (unverified until k8s measures allocatable):
   21.99 M, 4 runs); the July image `b795b10` holds it (15 455 docs/s, peak anon
   3.51 GiB). Memory regression since 2026-07-06, see
   `docs/ops/surch-ci-campaign.md` "Results — run 1".
-  - [ ] Bisect and fix the memory regression (local, `deces-1.36M`).
+  - [x] Bisect the memory regression (local, `deces-1.36M`, 1 core, July
+    mapping and build budgets; anon after indexing: good ~140 MiB, bad ~255
+    MiB, clean split). First bad commit `779826b` (2026-11-15, "[L2] analyse
+    every field with its declared ES chain"); last good `1981649`. Gauges
+    1981649 -> 779826b: jemalloc allocated +100 MiB, index-accounted only
+    +29 MiB (prefix postings 0 -> 30 MiB: `index_prefixes` now honoured), so
+    ~70 MiB of allocations escape the index accounting.
+  - [ ] Heap-profile 779826b vs 1981649, then bring anon at 1.36 M back to
+    ~150 MiB (<= 3.5 GiB at 28.9 M) keeping the ES-faithful analysis
+    (deces_v2 17/17, L7 parity test, full suite).
   - [ ] Rerun the campaign (criteria 1, 3, 4) after the fix.
 - [x] `deces_v2` query corpus passes the parity gate against ES 8.6.1
   (es-oracle 46526650529, 10 k enriched slice; to repeat at 29.3 M during
