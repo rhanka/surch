@@ -112,7 +112,7 @@ cold probe latency. A thin VM wrapper (as `vm-l2-ovh.sh`) sets
 MAPPING_FILE=deces-mapping.json PROBE_FIELD_NOM=NOM
 PROBE_FIELD_PRENOMS=PRENOMS`. The Surch image is published for the
 campaign commit by dispatching `docker-build.yml`
-(`ghcr.io/rhanka/surch:sha-<sha>`).
+(`ghcr.io/rhanka/surch:sha-<full 40-char sha>`, long-format tag).
 
 Note: `fair-ab.sh` sets the ES heap to half the cap (2.25 GiB at 4.5 GiB)
 unless matchID production uses another value.

@@ -14,7 +14,8 @@
 #
 # Required env:
 #   CORPUS        deces bulk NDJSON (action/doc lines), decompressed
-#   SURCH_IMAGE   ghcr.io/rhanka/surch:sha-<sha> (docker-build.yml dispatch)
+#   SURCH_IMAGE   ghcr.io/rhanka/surch:sha-<full 40-char sha> (docker-build.yml dispatch,
+#                 long-format tag; pin by digest for a campaign)
 #   MATCHID_SRC   matchID checkout (public repo), for deces-backend buildRequest
 # Optional env:
 #   MAPPING (tests/matchid_compat/deces/mapping_real.json), OUT ($HOME/surch-ci-out),
@@ -73,6 +74,12 @@ SURCH_ENV="$OUT/.surch.env"
 umask 077
 {
   echo "SURCH_DATA_DIR=/tmp/data"
+  # Same read path for the indexing container (fair-ab also passes these)
+  # and the restored one: without them a restored index rebuilt its
+  # postings in RAM on the next materialize, so the restore measure was
+  # not the configuration under test.
+  echo "SURCH_POSTINGS_DISK=1"
+  echo "SURCH_SOURCE_COMPRESS=1"
   if [ $S3_ON = 1 ]; then cat "$S3_ENV_FILE"; fi
 } > "$SURCH_ENV"
 umask 022
