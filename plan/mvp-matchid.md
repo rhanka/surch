@@ -364,6 +364,13 @@ Owner decisions relayed by matchid (2026-11-16):
       Extended_Pictographic character (copyright, trademark, arrows
       included, as `EmojiChar` in the jflex), an emoji modifier, a flag pair
       or a `#` / `*` keycap. Left: U+FE0E stays in the token; Unicode 16.0.
+      Independent code review 2026-12-05 (Hydrogen, review of aff1f25 and the
+      emoji commits), fixes built by Neon: `81af078` (allocation-free
+      `RoaringDocSet::iter`, `from_sorted` on reload), `1344dd8` (ZWJ split
+      from word tokens, `max_token_length` on emoji tokens, flags with
+      Extend in between). es-oracle 47551251836: unchanged 17/17, 16/16.
+    - [ ] `oracle_runner` bootstrap replay compares `took` (0 expected):
+      fails under machine load (8 ms at load 45). Ignore `took` there.
     - [ ] Residual deviations of the dynamic mapping (doc §"Deviations
       kept"): no `date_detection` (a date-shaped string is `text` +
       `.keyword`, ES maps `date`), no `_ignored` hit metadata,
