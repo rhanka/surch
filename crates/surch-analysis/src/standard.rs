@@ -14,7 +14,9 @@
 //!
 //! Known deviations from Lucene 9.4 (ES 8.6.1), none hit by the matchID
 //! `deces` corpus (Latin script, digits, punctuation):
-//! - emoji sequences are dropped (Lucene emits `<EMOJI>` tokens);
+//! - emoji sequences: a conservative subset becomes `<EMOJI>`-like tokens
+//!   (see `emoji.rs`); text-presentation pictographs (`©`, `™`) stay
+//!   dropped;
 //! - South-East Asian scripts (Thai, Lao, Myanmar, Khmer) are split per
 //!   UAX#29 default rules (Lucene emits whole `<SOUTHEAST_ASIAN>` runs);
 //! - the Unicode version is the one of `unicode-segmentation` (16.0), not
@@ -60,6 +62,15 @@ impl StandardTokenizer {
         let max = self.max_token_length.max(1);
         for (start, segment) in text.split_word_bound_indices() {
             if !segment.chars().any(is_word_char) {
+                // Lucene `<EMOJI>`: an emoji sequence is one token.
+                if crate::emoji::is_emoji_segment(segment) {
+                    tokens.push(Token {
+                        term: segment.to_owned(),
+                        start_offset: start,
+                        end_offset: start + segment.len(),
+                        position_increment: 1,
+                    });
+                }
                 continue;
             }
             let mut chunk_start = 0_usize;
@@ -149,6 +160,24 @@ mod tests {
         assert_eq!(
             terms(StandardTokenizer::default(), "北京"),
             vec!["北", "京"]
+        );
+    }
+
+    #[test]
+    fn emoji_sequences_are_tokens_like_lucene_emoji_type() {
+        // Each emoji is its own UAX#29 segment, so 129 emojis are 129
+        // tokens (es-oracle `match_long_note_text`: ES 8.6.1 counts them in
+        // the field length statistics). ZWJ and flag sequences stay whole;
+        // text-presentation symbols stay dropped.
+        assert_eq!(
+            terms(StandardTokenizer::default(), "a 😀😀 b 🇫🇷 👩\u{200D}💻 © ™"),
+            vec!["a", "😀", "😀", "b", "🇫🇷", "👩\u{200D}💻"]
+        );
+        assert_eq!(
+            StandardTokenizer::default()
+                .tokenize(&"😀".repeat(129))
+                .len(),
+            129
         );
     }
 }

@@ -62,7 +62,7 @@
     {"id": "standard-ideographs", "request": {"analyzer": "standard"}, "text": "北京", "expected": ["北", "京"], "status": "spec-derived"},
     {"id": "standard-dotted-capital-i", "request": {"analyzer": "standard"}, "text": "İSTANBUL", "expected": ["istanbul"], "status": "spec-derived"},
     {"id": "standard-greek-sigma", "request": {"analyzer": "standard"}, "text": "ΟΔΟΣ", "expected": ["οδοσ"], "status": "spec-derived"},
-    {"id": "standard-emoji", "request": {"analyzer": "standard"}, "text": "😀 ok", "expected": ["😀", "ok"], "surch": ["ok"], "status": "known-deviation", "note": "Lucene 9 StandardTokenizer emits <EMOJI> tokens; Surch drops emoji (not in the deces data)"},
+    {"id": "standard-emoji", "request": {"analyzer": "standard"}, "text": "😀 ok", "expected": ["😀", "ok"], "status": "spec-derived", "note": "Lucene 9 StandardTokenizer emits <EMOJI> tokens; Surch emits a conservative subset (emoji.rs). Not in the deces data; es-oracle match_long_note_text checks the field statistics"},
     {"id": "standard-superscript-two", "request": {"analyzer": "standard"}, "text": "m²", "expected": ["m"], "surch": ["m", "²"], "status": "es-unverified", "note": "² (No) is Word_Break=Other in UAX#29, so it breaks from `m`; Lucene's grammar emits no token for a lone Other character while Surch keeps any alphanumeric segment. Not in the deces data (the alphanum char filter replaces ² before tokenization)"},
 
     {"id": "autocomplete-keyword-chain", "request": {"analyzer": "autocomplete_analyzer"}, "text": "Saint-Étienne", "expected": ["saint-etienne"], "status": "spec-derived", "note": "deces_index.yml declares `tokenizer` twice for autocomplete_analyzer; the YAML loader keeps the last value (`keyword`). No field uses this analyzer"},

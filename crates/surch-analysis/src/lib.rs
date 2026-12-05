@@ -6,6 +6,7 @@ use unicode_normalization::UnicodeNormalization;
 
 pub mod chain;
 pub mod char_filter;
+mod emoji;
 pub mod standard;
 
 pub use chain::{CharFilter, CustomAnalyzer, TokenChars, TokenFilter, Tokenizer};
