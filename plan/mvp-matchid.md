@@ -352,10 +352,18 @@ Owner decisions relayed by matchid (2026-11-16):
       (3.5867815 / 0.9808291 reproduced bit for bit). Left: `match` score on
       the field holding 129 emojis, most likely Lucene `<EMOJI>` tokens
       (Surch drops emojis, see next item; not verified against ES).
-    - [ ] `standard` tokenizer `<EMOJI>` tokens as Lucene 9.4.2
+      Confirmed by the BM25 statistics: ES counts 6 documents and 140 terms
+      on LONG_NOTE, Surch 5 and 11 (1.2067741 vs 2.3938298 reproduced).
+      es-oracle 47535237651 (28af553): dynamic 16/16, deces_backend 17/17,
+      B1 30/30, real mapping 28/30 (ES NPE, unchanged).
+    - [x] `standard` tokenizer `<EMOJI>` tokens as Lucene 9.4.2
       `StandardTokenizerImpl.jflex` (Unicode 12.1 `Emoji`,
       `Extended_Pictographic`, modifier, ZWJ, keycap, flag and tag
-      sequences). Not hit by deces (Latin text).
+      sequences). Not hit by deces (Latin text). `emoji.rs`: a UAX#29
+      segment without letter or digit is one token when it starts with an
+      Extended_Pictographic character (copyright, trademark, arrows
+      included, as `EmojiChar` in the jflex), an emoji modifier, a flag pair
+      or a `#` / `*` keycap. Left: U+FE0E stays in the token; Unicode 16.0.
     - [ ] Residual deviations of the dynamic mapping (doc §"Deviations
       kept"): no `date_detection` (a date-shaped string is `text` +
       `.keyword`, ES maps `date`), no `_ignored` hit metadata,
@@ -424,8 +432,8 @@ Owner decisions relayed by matchid (2026-11-16):
     - [ ] Snapshot restore re-parses `settings.analysis` (today
       `snapshot.rs` rebuilds the mapping from `properties` only, so a
       restored index falls back to the legacy builtin `norm`; Track C).
-  - ES analysis deviations accepted (L2): emoji dropped by the standard
-    tokenizer (Lucene emits `<EMOJI>`); South-East Asian scripts split per
+  - ES analysis deviations accepted (L2): emoji tokens keep a trailing
+    U+FE0E (Lucene ends the `<EMOJI>` token before it); South-East Asian scripts split per
     UAX#29 defaults; a lone `No` character (`²`) kept as a token; empty
     keyword values not indexed (ES indexes `""`); unknown analyzer /
     normalizer names in a mapping fall back to `standard` / verbatim on
