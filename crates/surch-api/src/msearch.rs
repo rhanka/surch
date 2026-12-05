@@ -5,6 +5,7 @@ use axum::{
     http::StatusCode,
     response::IntoResponse,
 };
+use rayon::prelude::*;
 use serde_json::{json, Value};
 
 use crate::{
@@ -19,7 +20,7 @@ pub async fn msearch_state_handler(
     State(state): State<AppState>,
     body: String,
 ) -> impl IntoResponse {
-    handle_msearch(&state, None, &body)
+    run_msearch_blocking(state, None, body).await
 }
 
 /// Axum handler for `POST /{index}/_msearch` with the path index as default.
@@ -31,7 +32,30 @@ pub async fn index_msearch_state_handler(
     if let Err(error) = validate_index_name(&index) {
         return error.into_response();
     }
-    handle_msearch(&state, Some(index.as_str()), &body)
+    run_msearch_blocking(state, Some(index), body).await
+}
+
+/// The searches of one `_msearch` are CPU-bound: run them on a blocking
+/// thread so a 50-row link chunk never stalls the async workers that serve
+/// the other requests.
+async fn run_msearch_blocking(
+    state: AppState,
+    default_index: Option<String>,
+    body: String,
+) -> axum::response::Response {
+    match tokio::task::spawn_blocking(move || {
+        handle_msearch(&state, default_index.as_deref(), &body)
+    })
+    .await
+    {
+        Ok(response) => response,
+        Err(error) => OpenSearchError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "exception",
+            format!("msearch worker failed: {error}"),
+        )
+        .into_response(),
+    }
 }
 
 fn handle_msearch(
@@ -42,8 +66,14 @@ fn handle_msearch(
     let started_at = std::time::Instant::now();
     match parse_msearch_pairs(body, default_index) {
         Ok(pairs) => {
+            // ES runs the searches of a multi-search concurrently
+            // (`max_concurrent_searches`); Surch spreads them over the
+            // rayon pool, whose size follows the CPUs the process may use
+            // (cgroup quota and affinity): one thread under a 1-core cap,
+            // so the capped campaign measures the same work as before.
+            // `collect` keeps the request order of `responses`.
             let responses: Vec<Value> = pairs
-                .into_iter()
+                .into_par_iter()
                 .map(|pair| build_pair_response(state, pair))
                 .collect();
             // L2b: ES 8.6.1 `MultiSearchResponse.toXContent`
