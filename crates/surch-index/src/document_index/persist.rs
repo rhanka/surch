@@ -386,11 +386,11 @@ impl DocumentIndex {
             let mut prefixes = BTreeMap::new();
             for _ in 0..prefix_count {
                 let prefix = state.get_str()?;
-                let mut ids = RoaringDocSet::default();
-                for id in state.get_u32s()? {
-                    ids.insert(id);
+                let raw_ids = state.get_u32s()?;
+                if raw_ids.windows(2).any(|pair| pair[0] >= pair[1]) {
+                    return Err(state.corrupt("prefix posting doc_ids are not strictly ascending"));
                 }
-                prefixes.insert(prefix, ids);
+                prefixes.insert(prefix, RoaringDocSet::from_sorted(&raw_ids));
             }
             prefix_postings.insert(field, prefixes);
         }
@@ -642,6 +642,33 @@ mod tests {
             reopen(&dir, &segments).is_err(),
             "short postings file fails closed"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn open_persisted_rejects_unsorted_or_duplicate_prefix_doc_ids() {
+        let dir = scratch("unsorted-prefix");
+        let index = build(false);
+        let mut next = 1;
+        let (segments, _) = persist(&index, &dir, &SegmentPersistCache::default(), &mut next);
+        drop(index);
+
+        for bad_ids in [&[5u32, 3][..], &[5u32, 5][..]] {
+            atomic_replace_framed(&dir, "STATE", STATE_KIND, 1, |out| {
+                out.put_u32(10)?;
+                out.put_u64(1)?;
+                out.put_str("PRENOM")?;
+                out.put_u64(1)?;
+                out.put_str("mari")?;
+                out.put_u32s(bad_ids)?;
+                Ok(())
+            })
+            .expect("write corrupt state");
+            assert!(
+                matches!(reopen(&dir, &segments), Err(PersistError::Corrupt { .. })),
+                "non-strictly-ascending prefix ids {bad_ids:?} must fail closed"
+            );
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
