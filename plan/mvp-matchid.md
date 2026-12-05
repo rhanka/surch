@@ -337,6 +337,16 @@ Owner decisions relayed by matchid (2026-11-16):
       ES 8.6.1 answers HTTP 500 `null_pointer_exception` (ES defect in
       `MultiTermQuery.rewriteMethod`); Surch answers the hits. Not
       reproduced on purpose; deces-backend sends 4 chars, where both agree.
+    - [x] matchID API replay at 10 k (ES 8.6.1 vs surch, matchID
+      `tmp/studies/es-to-rust/exec-fix-report.md`): 42/45. A (`/agg`
+      cardinality exact 7751 vs ES HLL++ 7787): owner accepts the exact value
+      (documented exception, 2026-12-03). B (`GET /_alias/{name}` missing):
+      ES `RestGetAliasesAction` writes `error` as a string then `status`;
+      surch now does the same on `/_alias/{name}` and `/{index}/_alias/{name}`.
+      C (`terms` on the `text` field `NOM`): the fielddata 400 now covers
+      aggregations (`terms`, `date_histogram`, `cardinality`, `composite`
+      sources) as well as sorts; 12 tests moved to `.keyword` / a `date`
+      mapping. 1128 tests green.
   - [ ] Analysis parity: `pattern_replace` char_filter (`alphanum`),
     configurable normalizer chain, real `deces_index.yml` mapping
     (DATE_* are `text` + `index_prefixes{4,6}`, `PRENOMS_NOM`, `PRENOM_NOM`,

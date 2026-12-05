@@ -1934,29 +1934,47 @@ struct ScoredDocument {
     score: f64,
 }
 
-/// ES 8.6.1 refuses to sort on a `text` field: fielddata is disabled by
-/// default and Surch does not support enabling it (`fielddata: true` is
-/// rejected at mapping time). The answer is ES's query-phase shard failure,
-/// HTTP 400, naming the first concrete index whose mapping declares the
-/// sort path as `text` (`TextFieldMapper.fielddataBuilder`).
+/// ES 8.6.1 refuses to sort or aggregate on a `text` field: fielddata is
+/// disabled by default and Surch does not support enabling it
+/// (`fielddata: true` is rejected at mapping time). The answer is ES's
+/// query-phase shard failure, HTTP 400, naming the first concrete index
+/// whose mapping declares the path as `text`
+/// (`TextFieldMapper.fielddataBuilder`). Sort fields are checked first.
 pub fn validate_sort_fields(
     state: &AppState,
     indices: &[String],
     request: &SearchRequest,
 ) -> Result<(), OpenSearchError> {
-    for clause in &request.sort {
-        if clause.field == "_score" || clause.field == "_doc" {
-            continue;
-        }
+    // Aggregations resolve their values source through the same
+    // `fielddataBuilder`, so a `terms` / `date_histogram` / `cardinality` /
+    // `composite` source on a `text` field fails the same way (matchID API
+    // replay, divergence C: `terms` on `NOM`).
+    let agg_fields = request.aggs.iter().flat_map(|(_, spec)| match spec {
+        AggSpec::Terms { field, .. }
+        | AggSpec::DateHistogram { field, .. }
+        | AggSpec::Cardinality { field } => vec![field.as_str()],
+        AggSpec::Composite { sources, .. } => sources
+            .iter()
+            .map(|source| match &source.kind {
+                CompositeSourceKind::Terms { field }
+                | CompositeSourceKind::DateHistogram { field, .. } => field.as_str(),
+            })
+            .collect(),
+    });
+    let sort_fields = request
+        .sort
+        .iter()
+        .map(|clause| clause.field.as_str())
+        .filter(|field| *field != "_score" && *field != "_doc");
+    for field in sort_fields.chain(agg_fields) {
         for index in indices {
             let Some(mapping) = state.index_mapping(index) else {
                 continue;
             };
             let is_text = mapping
-                .resolve_field(&clause.field)
-                .is_some_and(|field| field.field_type == FieldType::Text);
+                .resolve_field(field)
+                .is_some_and(|mapped| mapped.field_type == FieldType::Text);
             if is_text {
-                let field = &clause.field;
                 return Err(OpenSearchError::query_shard_failure(
                     StatusCode::BAD_REQUEST,
                     index,
