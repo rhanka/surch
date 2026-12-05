@@ -51,7 +51,7 @@ impl Container {
 }
 
 /// A high-`df` term's doc-ids as chunked containers, sorted by chunk key.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RoaringDocSet {
     /// `(chunk_key /* high 16 bits */, container)`, ascending by `chunk_key`.
     chunks: Vec<(u16, Container)>,
@@ -100,6 +100,102 @@ impl RoaringDocSet {
 
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// Adds `doc_id`; returns `false` when it was already present. Appending
+    /// in ascending order (the indexing order) only touches the last chunk;
+    /// an out-of-order id binary-searches its chunk and its slot. An array
+    /// chunk that grows past [`DENSE_THRESHOLD`] becomes a bitmap, so a
+    /// chunk never costs more than 8 KiB. Used by the `index_prefixes` side
+    /// postings, which held a `BTreeSet<u32>` per prefix (~12-15 bytes per
+    /// id) and grew the 28.9 M deces build past its 4.5 GiB cap.
+    pub fn insert(&mut self, doc_id: u32) -> bool {
+        let key = (doc_id >> CHUNK_SHIFT) as u16;
+        let low = (doc_id & (CHUNK_SIZE - 1)) as u16;
+        let index = match self.chunks.last() {
+            Some((last, _)) if *last == key => self.chunks.len() - 1,
+            Some((last, _)) if *last < key => {
+                // Ascending appends never reopen an earlier chunk: shrink the
+                // one being left to its exact size. Only the open chunk of
+                // each set keeps growing, so the allocator fragmentation of
+                // the doubling `Vec<u16>`s stays bounded by the number of
+                // sets, not by sets x chunks (deces 1.36 M: jemalloc active
+                // was 60 MiB above allocated without this).
+                if let Some((_, Container::Array(values))) = self.chunks.last_mut() {
+                    values.shrink_to_fit();
+                }
+                self.chunks.push((key, Container::Array(Vec::new())));
+                self.chunks.len() - 1
+            }
+            None => {
+                self.chunks.push((key, Container::Array(Vec::new())));
+                0
+            }
+            Some(_) => match self.chunks.binary_search_by_key(&key, |(k, _)| *k) {
+                Ok(found) => found,
+                Err(slot) => {
+                    self.chunks
+                        .insert(slot, (key, Container::Array(Vec::new())));
+                    slot
+                }
+            },
+        };
+        let inserted = match &mut self.chunks[index].1 {
+            Container::Bitmap(words) => {
+                let (word, bit) = ((low as usize) >> 6, 1u64 << (low & 63));
+                let fresh = words[word] & bit == 0;
+                words[word] |= bit;
+                fresh
+            }
+            Container::Array(values) => {
+                if values.last().is_none_or(|last| *last < low) {
+                    values.push(low);
+                    true
+                } else {
+                    match values.binary_search(&low) {
+                        Ok(_) => false,
+                        Err(slot) => {
+                            values.insert(slot, low);
+                            true
+                        }
+                    }
+                }
+            }
+        };
+        if !inserted {
+            return false;
+        }
+        self.len += 1;
+        let promote = matches!(&self.chunks[index].1, Container::Array(values) if values.len() > DENSE_THRESHOLD);
+        if promote {
+            let Container::Array(values) = &self.chunks[index].1 else {
+                unreachable!("checked above");
+            };
+            let mut words = Box::new([0u64; WORDS_PER_CHUNK]);
+            for &value in values {
+                words[(value as usize) >> 6] |= 1u64 << (value & 63);
+            }
+            self.chunks[index].1 = Container::Bitmap(words);
+        }
+        true
+    }
+
+    /// Doc ids in ascending order.
+    pub fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        self.chunks.iter().flat_map(|(key, container)| {
+            let base = u32::from(*key) << CHUNK_SHIFT;
+            let values: Box<dyn Iterator<Item = u16> + '_> = match container {
+                Container::Array(values) => Box::new(values.iter().copied()),
+                Container::Bitmap(words) => {
+                    Box::new(words.iter().enumerate().flat_map(|(index, &word)| {
+                        (0..64u16)
+                            .filter(move |bit| (word >> bit) & 1 == 1)
+                            .map(move |bit| ((index as u16) << 6) | bit)
+                    }))
+                }
+            };
+            values.map(move |low| base | u32::from(low))
+        })
     }
 
     /// Approximate resident bytes held by this roaring set (memory accounting
@@ -394,5 +490,42 @@ mod tests {
             roaring_intersection(&a, &b),
             vec![CHUNK_SIZE - 1, CHUNK_SIZE + 1]
         );
+    }
+
+    /// `insert` + `iter` against a `BTreeSet` oracle: ascending appends,
+    /// out-of-order ids (new chunk before the last one, slot inside an
+    /// array), duplicates, several chunks, and a chunk promoted to a bitmap
+    /// once it holds more than `DENSE_THRESHOLD` ids.
+    #[test]
+    fn insert_and_iter_match_a_btreeset_oracle() {
+        let mut set = RoaringDocSet::default();
+        let mut oracle = BTreeSet::new();
+        let mut push = |set: &mut RoaringDocSet, id: u32| {
+            assert_eq!(set.insert(id), oracle.insert(id), "insert({id})");
+        };
+        for id in (0..(DENSE_THRESHOLD as u32 + 500)).map(|i| i * 3) {
+            push(&mut set, id); // chunk 0 grows past the threshold: bitmap
+        }
+        for id in [200_000, 200_001, 70_000, 70_000, 5, 6, 131_072, 1, 200_001] {
+            push(&mut set, id); // new chunks, out of order, duplicates
+        }
+        for id in (300_000..300_100).rev() {
+            push(&mut set, id); // descending inside one array chunk
+        }
+        assert_eq!(set.len(), oracle.len());
+        assert_eq!(
+            set.iter().collect::<Vec<_>>(),
+            oracle.iter().copied().collect::<Vec<_>>()
+        );
+        assert!(set
+            .chunks
+            .iter()
+            .any(|(key, c)| *key == 0 && matches!(c, Container::Bitmap(_))));
+        // The structure stays what `from_sorted` builds for the same ids.
+        let rebuilt = RoaringDocSet::from_sorted(&oracle.iter().copied().collect::<Vec<_>>());
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        set.encode_into(&mut a);
+        rebuilt.encode_into(&mut b);
+        assert_eq!(a, b);
     }
 }

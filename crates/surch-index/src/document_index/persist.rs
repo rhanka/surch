@@ -21,7 +21,7 @@
 //! already on disk (and the held `Weak` keeps the old allocation from being
 //! reused by another segment).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Weak};
 
@@ -35,6 +35,7 @@ use super::{
     SubfieldSegment,
 };
 use crate::postings::{decode_term_dictionary, encode_term_dictionary, postings_file_for_persist};
+use crate::roaring::RoaringDocSet;
 
 /// Version of the `SEGM` framed file (and of the `.pst`/`.sub` layouts it
 /// addresses). Bump on any incompatible change: an older or newer file then
@@ -360,7 +361,7 @@ impl DocumentIndex {
             out.put_u64(prefixes.len() as u64)?;
             for (prefix, doc_ids) in prefixes {
                 out.put_str(prefix)?;
-                let ids: Vec<u32> = doc_ids.iter().copied().collect();
+                let ids: Vec<u32> = doc_ids.iter().collect();
                 out.put_u32s(&ids)?;
             }
         }
@@ -385,7 +386,10 @@ impl DocumentIndex {
             let mut prefixes = BTreeMap::new();
             for _ in 0..prefix_count {
                 let prefix = state.get_str()?;
-                let ids: BTreeSet<u32> = state.get_u32s()?.into_iter().collect();
+                let mut ids = RoaringDocSet::default();
+                for id in state.get_u32s()? {
+                    ids.insert(id);
+                }
                 prefixes.insert(prefix, ids);
             }
             prefix_postings.insert(field, prefixes);
