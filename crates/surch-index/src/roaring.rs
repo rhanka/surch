@@ -104,11 +104,14 @@ impl RoaringDocSet {
 
     /// Adds `doc_id`; returns `false` when it was already present. Appending
     /// in ascending order (the indexing order) only touches the last chunk;
-    /// an out-of-order id binary-searches its chunk and its slot. An array
-    /// chunk that grows past [`DENSE_THRESHOLD`] becomes a bitmap, so a
-    /// chunk never costs more than 8 KiB. Used by the `index_prefixes` side
-    /// postings, which held a `BTreeSet<u32>` per prefix (~12-15 bytes per
-    /// id) and grew the 28.9 M deces build past its 4.5 GiB cap.
+    /// an out-of-order id binary-searches its chunk and its slot. Advancing to
+    /// a higher chunk shrinks the chunk being left, whereas a chunk reopened
+    /// by an out-of-order insert is not re-shrunk (ascending doc ids never
+    /// reopen one). An array chunk that grows past [`DENSE_THRESHOLD`] becomes
+    /// a bitmap, so a chunk never costs more than 8 KiB. Used by the
+    /// `index_prefixes` side postings, which held a `BTreeSet<u32>` per prefix
+    /// (~12-15 bytes per id) and grew the 28.9 M deces build past its 4.5 GiB
+    /// cap.
     pub fn insert(&mut self, doc_id: u32) -> bool {
         let key = (doc_id >> CHUNK_SHIFT) as u16;
         let low = (doc_id & (CHUNK_SIZE - 1)) as u16;
@@ -184,15 +187,13 @@ impl RoaringDocSet {
     pub fn iter(&self) -> impl Iterator<Item = u32> + '_ {
         self.chunks.iter().flat_map(|(key, container)| {
             let base = u32::from(*key) << CHUNK_SHIFT;
-            let values: Box<dyn Iterator<Item = u16> + '_> = match container {
-                Container::Array(values) => Box::new(values.iter().copied()),
-                Container::Bitmap(words) => {
-                    Box::new(words.iter().enumerate().flat_map(|(index, &word)| {
-                        (0..64u16)
-                            .filter(move |bit| (word >> bit) & 1 == 1)
-                            .map(move |bit| ((index as u16) << 6) | bit)
-                    }))
-                }
+            let values = match container {
+                Container::Array(values) => ContainerIter::Array(values.iter()),
+                Container::Bitmap(words) => ContainerIter::Bitmap {
+                    words,
+                    word_index: 0,
+                    current_word: 0,
+                },
             };
             values.map(move |low| base | u32::from(low))
         })
@@ -322,6 +323,44 @@ impl RoaringDocSet {
                     i += 1;
                     j += 1;
                 }
+            }
+        }
+    }
+}
+
+/// Allocation-free per-chunk iterator yielding low-16-bit doc ids ascending.
+enum ContainerIter<'a> {
+    Array(std::slice::Iter<'a, u16>),
+    Bitmap {
+        words: &'a [u64; WORDS_PER_CHUNK],
+        word_index: usize,
+        current_word: u64,
+    },
+}
+
+impl Iterator for ContainerIter<'_> {
+    type Item = u16;
+
+    #[inline]
+    fn next(&mut self) -> Option<u16> {
+        match self {
+            ContainerIter::Array(iter) => iter.next().copied(),
+            ContainerIter::Bitmap {
+                words,
+                word_index,
+                current_word,
+            } => {
+                while *current_word == 0 {
+                    if *word_index >= WORDS_PER_CHUNK {
+                        return None;
+                    }
+                    *current_word = words[*word_index];
+                    *word_index += 1;
+                }
+                let bit = current_word.trailing_zeros() as u16;
+                *current_word &= *current_word - 1;
+                let base = ((*word_index - 1) as u16) << 6;
+                Some(base | bit)
             }
         }
     }
@@ -527,5 +566,20 @@ mod tests {
         set.encode_into(&mut a);
         rebuilt.encode_into(&mut b);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn iter_handles_empty_and_bitmap_word_boundaries() {
+        assert_eq!(RoaringDocSet::default().iter().next(), None);
+
+        // Build a bitmap chunk spanning word 0 bit 0, word 0 bit 63, word 1 bit 0,
+        // sparse intermediate words, and word 1023 bit 63 (low = 65535).
+        let mut ids: Vec<u32> = (0..=DENSE_THRESHOLD as u32).map(|i| i * 2).collect();
+        ids.extend([63, 64, 65, 65_534, 65_535, CHUNK_SIZE, CHUNK_SIZE + 65_535]);
+        ids.sort_unstable();
+        ids.dedup();
+        let set = RoaringDocSet::from_sorted(&ids);
+        assert!(matches!(set.chunks[0].1, Container::Bitmap(_)));
+        assert_eq!(set.iter().collect::<Vec<_>>(), ids);
     }
 }
