@@ -3680,7 +3680,7 @@ impl InMemoryIndex {
                 .prefix_postings(field, &normalized)
                 .map(|set| {
                     set.iter()
-                        .filter_map(|&doc_id| self.uid_for_doc_id(doc_id).map(str::to_string))
+                        .filter_map(|doc_id| self.uid_for_doc_id(doc_id).map(str::to_string))
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
@@ -3732,7 +3732,7 @@ impl InMemoryIndex {
             let hits = self
                 .index
                 .prefix_postings(field, &normalized)
-                .map(|set| set.iter().copied().collect::<Vec<u32>>())
+                .map(|set| set.iter().collect::<Vec<u32>>())
                 .unwrap_or_default();
             return Some(hits);
         }

@@ -237,7 +237,7 @@ fn prefix_postings_bytes(doc_index: &DocumentIndex) -> u64 {
         for (prefix, doc_ids) in by_prefix.iter() {
             total += prefix.len() as u64;
             total += entry_overhead;
-            total += (doc_ids.len() as u64).saturating_mul(size_of::<u32>() as u64);
+            total += doc_ids.memory_bytes() as u64;
         }
     }
     total

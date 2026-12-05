@@ -15,6 +15,7 @@ use crate::postings::{
     PostingsBuilder, PostingsEnum, PostingsError, PostingsList, PostingsReadError, TermDictionary,
     TermsEnum, P2_INTEGRITY_MAX_BYTES,
 };
+use crate::roaring::RoaringDocSet;
 use crate::stored_fields::{StoredDocument, StoredFieldsError};
 
 pub type Result<T> = std::result::Result<T, DocumentIndexError>;
@@ -377,7 +378,7 @@ pub struct DocumentIndex {
     /// live-docs — prefix postings stay a plain `DocumentIndex` field,
     /// same as before this refactor (a documented, deliberately narrow
     /// scope decision — see the S1 write-up).
-    prefix_postings: BTreeMap<String, BTreeMap<String, BTreeSet<u32>>>,
+    prefix_postings: BTreeMap<String, BTreeMap<String, RoaringDocSet>>,
     /// Track A `wp-a-perf-followups.md` Lot 1.6: deferred-FST-build flag.
     /// `true` when `postings_builder` has accumulated writes that the
     /// `terms` FST does not yet reflect. A subsequent
@@ -2849,17 +2850,17 @@ impl DocumentIndex {
     /// Returns the in-memory prefix-postings side table. Empty for fields
     /// that did not declare `index_prefixes`. Used by the memory
     /// accounting helper.
-    pub fn prefix_postings_map(&self) -> &BTreeMap<String, BTreeMap<String, BTreeSet<u32>>> {
+    pub fn prefix_postings_map(&self) -> &BTreeMap<String, BTreeMap<String, RoaringDocSet>> {
         &self.prefix_postings
     }
 
     /// A6 phase 2: lookup the write-time prefix postings for `(field, prefix)`.
     ///
-    /// Returns `Some(&BTreeSet<u32>)` iff `field` was indexed with
+    /// Returns `Some(&RoaringDocSet)` iff `field` was indexed with
     /// `index_prefixes` AND `prefix` has a length (in chars) within
     /// `[min_chars..=max_chars]` of that mapping. Callers that fall outside
     /// the bounds must fall back to the source-scan path.
-    pub fn prefix_postings(&self, field: &str, prefix: &str) -> Option<&BTreeSet<u32>> {
+    pub fn prefix_postings(&self, field: &str, prefix: &str) -> Option<&RoaringDocSet> {
         self.prefix_postings.get(field)?.get(prefix)
     }
 
@@ -3897,13 +3898,13 @@ mod tests {
         let hits = index
             .prefix_postings("name", "dup")
             .expect("prefix postings present for dup");
-        assert_eq!(hits.iter().copied().collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(hits.iter().collect::<Vec<_>>(), vec![1, 2]);
 
         // "MAR" (3 chars, in [2..=5]): doc 3.
         let hits = index
             .prefix_postings("name", "mar")
             .expect("prefix postings present for mar");
-        assert_eq!(hits.iter().copied().collect::<Vec<_>>(), vec![3]);
+        assert_eq!(hits.iter().collect::<Vec<_>>(), vec![3]);
     }
 
     #[test]
