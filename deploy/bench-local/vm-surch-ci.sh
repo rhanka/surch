@@ -20,7 +20,7 @@
 #   MAPPING (tests/matchid_compat/deces/mapping_real.json), OUT ($HOME/surch-ci-out),
 #   CPUSET (0), MEM_LIMIT (4608m), SETS (50), ROUNDS (1), CONCURRENCY (4),
 #   LINK_CONCURRENCY (2), ENGINES ("es surch"), HOLD (7201, unique sleep token)
-#   S3_BUCKET, S3_ENDPOINT, S3_REGION (gra), S3_BASE_PATH (surch-ci/<sha>),
+#   S3_BUCKET, S3_ENDPOINT (s3.fr-par.scw.cloud), S3_REGION (fr-par), S3_BASE_PATH (surch-ci/<sha>),
 #   S3_ENV_FILE  file with SURCH_S3_CLIENT_DEFAULT_ACCESS_KEY / _SECRET_KEY
 #                (never passed on a command line; mode 600 expected)
 # Exit: 0 when every step ran; non-zero on the first failed step.
@@ -43,7 +43,7 @@ ENGINES=${ENGINES:-es surch}
 HOLD=${HOLD:-7201}
 S3_BUCKET=${S3_BUCKET:-}
 S3_ENDPOINT=${S3_ENDPOINT:-}
-S3_REGION=${S3_REGION:-gra}
+S3_REGION=${S3_REGION:-fr-par}
 S3_ENV_FILE=${S3_ENV_FILE:-}
 INDEX=deces_bench
 NET=fair-ab-net

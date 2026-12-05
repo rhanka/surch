@@ -1,8 +1,10 @@
 # surch-ci campaign — 29.3 M deces under 4.5 GiB / 1 core (VM request)
 
-Status: request drafted 2026-11-30, not yet provisioned. Provisioning is
-carried by the matchid session on the OVH GRA11 engine-bench project
-(owner decision 2026-11-16: no Kubernetes cluster for Surch).
+Status: request drafted 2026-11-30, approved by the owner on 2026-12-03 on
+Scaleway (not OVH): 2 x BASIC3-X4C-16G in fr-par-2, the production node
+type, and an S3 bucket in fr-par. Creation is carried by matchid and k8s;
+not yet provisioned. No Kubernetes cluster for Surch (owner decision
+2026-11-16).
 
 Plan of record: `plan/mvp-matchid.md`, exit criteria 1, 3 and 4.
 
@@ -25,11 +27,13 @@ Envelope: at most 3 VMs and 145 EUR in total (owner decision 2026-11-16).
 
 | VM                                   | Class | vCPU / RAM       | Block volume | Duration (est.) |
 |--------------------------------------|-------|------------------|--------------|-----------------|
-| `bench-engine-2026-11-surch-b3-8`    | b3-8  | 2 / 8 GB         | 100 GB       | 10 h            |
-| `bench-engine-2026-11-surch-d2-8`    | d2-8  | 4 shared / 8 GB  | 100 GB       | 10 h            |
+| `bench-engine-2026-12-surch-1`       | BASIC3-X4C-16G (fr-par-2) | 4 / 16 GB | 100 GB | 10 h |
+| `bench-engine-2026-12-surch-2`       | BASIC3-X4C-16G (fr-par-2) | 4 / 16 GB | 100 GB | 10 h |
 
-The third allowed VM is kept in reserve for a rerun; it is not requested.
-Both VMs can run in parallel. Image: Ubuntu 22.04 or 24.04.
+The class is the production node type, so the 1-core / 4.5 GiB cgroup cap
+is what is measured, not the VM size. Two identical VMs give a repeat of
+the same measure (VM 1: ES then Surch; VM 2: Surch then ES, to expose order
+effects). Both VMs can run in parallel. Image: Ubuntu 22.04 or 24.04.
 
 ### Volume sizing (per VM)
 
@@ -58,7 +62,7 @@ without deleting the first one.
 | Collect artefacts, tear down                   | 0.5 h    | |
 
 Total 8–10 h; requested 10 h per VM. Cost is computed by matchid from the
-OVH price list (not verified here).
+Scaleway price list (not verified here).
 
 ## Caps
 
@@ -74,9 +78,12 @@ the same caps:
 
 ## Inputs needed from matchid
 
-- Location of the `deces` source NDJSON (public INSEE data) reachable
-  from GRA11, or a public download URL.
-- An S3 bucket (OVH Object Storage, GRA) with a scoped key pair for the
+- The corpus: `deces-28M.ndjson.zst` (2.04 GiB, dataprep-shaped bulk
+  NDJSON: `PRENOMS_NOM`, `UID`, `*_NORM`...) is on the conductor host at
+  `~/surch-bench-data/`, rebuilt from the public INSEE annual files
+  (`deces-annual-urls.txt`, `gen_ndjson.pl`, `build-28M.sh`). Copy it to
+  each VM (scp) or upload it once to the bench bucket.
+- An S3 bucket (Scaleway Object Storage, fr-par) with a scoped key pair for the
   snapshot and restore step, passed as `SURCH_S3_CLIENT_DEFAULT_*` in the
   VM environment, never committed.
 - SSH access for the Surch session, or a runner that executes the
@@ -119,7 +126,7 @@ git clone https://github.com/rhanka/surch && git clone https://github.com/matchI
 zstd -d deces-28M.ndjson.zst -o deces-28M.ndjson        # bulk format, from matchid
 CORPUS=$PWD/deces-28M.ndjson MATCHID_SRC=$PWD/matchID \
 SURCH_IMAGE=ghcr.io/rhanka/surch:sha-<sha> \
-S3_BUCKET=<bucket> S3_ENDPOINT=s3.gra.io.cloud.ovh.net S3_ENV_FILE=$HOME/.s3.env \
+S3_BUCKET=<bucket> S3_ENDPOINT=s3.fr-par.scw.cloud S3_REGION=fr-par S3_ENV_FILE=$HOME/.s3.env \
   nohup surch/deploy/bench-local/vm-surch-ci.sh > surch-ci.log 2>&1 &
 ```
 
