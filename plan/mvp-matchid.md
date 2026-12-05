@@ -74,6 +74,13 @@ estimated by matchid (unverified until k8s measures allocatable):
     not measured (harness sends 10 k-doc bulks in series; matchid checks what
     production does), 29.3 M vs 28.9 M corpus. Estimate per VM: ~3.5 h (ES
     then Surch, ~35-37 min indexing each).
+  - [ ] Bulk request overhead (found 2026-12-05 for the global campaign):
+    matchID production dataprep sends `ES_THREADS=30`, `ES_CHUNK=500`. Surch
+    `27f8adc`, 1.36 M deces docs, 1 core, cap 4608M: 30 x 10 000-doc bulks
+    14 020 docs/s, 1 x 500 4 755 docs/s, 30 x 500 5 938 docs/s (no loss,
+    exact `_count` before any refresh, 0 OOM). About 70 ms fixed cost per
+    `_bulk` request: 28.9 M at 500 docs per bulk takes ~80 min instead of ~37.
+    Find the per-request cost, then fix it (build lane, Track A).
 - [x] `deces_v2` query corpus passes the parity gate against ES 8.6.1
   (es-oracle 46526650529, 10 k enriched slice; to repeat at 29.3 M during
   the surch-ci campaign).
