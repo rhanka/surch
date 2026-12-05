@@ -347,6 +347,15 @@ Owner decisions relayed by matchid (2026-11-16):
       aggregations (`terms`, `date_histogram`, `cardinality`, `composite`
       sources) as well as sorts; 12 tests moved to `.keyword` / a `date`
       mapping. 1128 tests green.
+    - [x] `_msearch` 3x slower than ES on a workstation (matchID replay, single
+      measure): the searches ran one after the other on an async worker.
+      Now on a blocking thread, spread over the rayon pool (size follows
+      the cgroup quota and affinity, order kept). 200 k, deces-backend load,
+      link chunk of 50 rows, 2 alternated runs: uncapped (32 CPUs) 216 / 219
+      -> 2419 / 2487 rows/s; 1 core 216 / 218 -> 199 / 215 (neutral within
+      noise), search p95 unchanged. A/B 26e5b27 vs 8cd9959 at 1 core:
+      215 / 216 vs 217 / 217 rows/s, no regression since L7 (the lower
+      absolute rate than on 2026-11-30 is host load).
   - [ ] Analysis parity: `pattern_replace` char_filter (`alphanum`),
     configurable normalizer chain, real `deces_index.yml` mapping
     (DATE_* are `text` + `index_prefixes{4,6}`, `PRENOMS_NOM`, `PRENOM_NOM`,
