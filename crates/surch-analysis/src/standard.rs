@@ -14,9 +14,8 @@
 //!
 //! Known deviations from Lucene 9.4 (ES 8.6.1), none hit by the matchID
 //! `deces` corpus (Latin script, digits, punctuation):
-//! - emoji sequences: a conservative subset becomes `<EMOJI>`-like tokens
-//!   (see `emoji.rs`); text-presentation pictographs (`©`, `™`) stay
-//!   dropped;
+//! - emoji sequences become one token each like Lucene `<EMOJI>` (see
+//!   `emoji.rs` for the U+FE0E and Unicode-version deviations);
 //! - South-East Asian scripts (Thai, Lao, Myanmar, Khmer) are split per
 //!   UAX#29 default rules (Lucene emits whole `<SOUTHEAST_ASIAN>` runs);
 //! - the Unicode version is the one of `unicode-segmentation` (16.0), not
@@ -168,10 +167,10 @@ mod tests {
         // Each emoji is its own UAX#29 segment, so 129 emojis are 129
         // tokens (es-oracle `match_long_note_text`: ES 8.6.1 counts them in
         // the field length statistics). ZWJ and flag sequences stay whole;
-        // text-presentation symbols stay dropped.
+        // every Extended_Pictographic symbol is one, like `©` and `™`.
         assert_eq!(
             terms(StandardTokenizer::default(), "a 😀😀 b 🇫🇷 👩\u{200D}💻 © ™"),
-            vec!["a", "😀", "😀", "b", "🇫🇷", "👩\u{200D}💻"]
+            vec!["a", "😀", "😀", "b", "🇫🇷", "👩\u{200D}💻", "©", "™"]
         );
         assert_eq!(
             StandardTokenizer::default()
