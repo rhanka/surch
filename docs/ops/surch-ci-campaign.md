@@ -160,3 +160,35 @@ restored index. Output: `$OUT/summary.md` and the raw reports.
   rows per `_msearch`, deces-backend `chunkSize` default, 2 in flight).
 - [ ] Artefact size in S3 (the wrapper records the restored data dir
   size as a proxy; an object listing needs credentials on the host).
+
+## Results — run 1, 2026-12-05 (Scaleway fr-par-2, 2 x BASIC3-X4C-16G)
+
+Corpus: `deces-28M.ndjson`, 28 917 511 documents (the July corpus, not
+29.3 M). Caps: cpuset 0, 4608m including page cache. Surch image
+`sha-26c14d7`, ES 8.6.1 heap 2304m. Raw reports kept on the conductor host
+under `~/.cache-tmp/h2a-lanes/surch-cond/surch-ci-2026-12-05/`.
+
+| Run | Engine / config | Outcome | Index docs/s | Disk | RSS / peak anon |
+|---|---|---|---|---|---|
+| VM1 | ES 8.6.1 | indexed 28.9 M | 14 728 | 9 763 MiB | RSS 2.98 GiB |
+| VM2 run 1 | surch 26c14d7, no build budgets | thrash at cap (anon 4587 MiB, PSI full 24 %), stopped | — | — | — |
+| VM2 run 2 | surch 26c14d7, budgets, data dir, real mapping | OOM at 21 990 000 docs | — | — | — |
+| VM1 | surch 26c14d7, budgets, data dir, real mapping | OOM at 21 990 000 docs (same chunk) | — | — | — |
+| VM2 diag | surch 26c14d7, budgets, no data dir, real mapping | OOM at 21 990 000 docs | — | — | anon 4.36 GiB at OOM |
+| VM1 diag | surch 26c14d7, budgets, no data dir, July mapping | thrash at cap from ~22 M | — | — | anon 4.58 GiB |
+| VM2 diag | surch July `b795b10`, budgets, no data dir, July mapping | indexed 28.9 M | 15 455 | 18 568 MiB | RSS 3.02 GiB / peak anon 3.51 GiB |
+
+ES deces-backend load (50 sets, concurrency 4, link 50 rows x 2 in
+flight): search p95 2 164 ms, bulk-link 30.5 rows/s, 0 error. No Surch
+load or S3 restore result: the current Surch build never finished
+indexing.
+
+Verdict: exit criterion 1 fails with the current code. The cause is a
+memory regression in Surch since `b795b10` (2026-07-06): about +1 GiB of
+anonymous memory at ~18 M documents (current 3.3–3.4 GiB at ~17 M, July
+2.35 GiB at 18.4 M), growing with the document count. Not the 1-core cap,
+not the mapping, not persistence (each ruled out by a run above).
+
+Next: bisect the regression locally on `deces-1.36M.ndjson` (anonymous
+bytes per document, current vs `b795b10`), fix it, then rerun this
+campaign for criteria 1, 3 and 4.
