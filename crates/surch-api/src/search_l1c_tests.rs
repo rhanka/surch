@@ -23,8 +23,9 @@ use super::doc_values_aggs::{
 };
 use super::{
     parse_search_request, posting_candidates, run_search, score_for_query,
-    set_field_sort_topk_disabled_for_test, set_fuzzy_batch_disabled_for_test,
-    take_field_sort_topk_served_for_test, CandidateCtx, ScoringArena, SearchScoringContext,
+    set_field_sort_key_chunk_for_test, set_field_sort_topk_disabled_for_test,
+    set_fuzzy_batch_disabled_for_test, take_field_sort_topk_served_for_test, CandidateCtx,
+    ScoringArena, SearchScoringContext,
 };
 use crate::{app_router_with_state, state::AppState, AppRouterState};
 
@@ -627,7 +628,8 @@ async fn a_blank_term_document_is_indexed_with_the_rest_of_its_batch() {
 /// path returns (every match hydrated, then sorted): ascending and
 /// descending dates with missing values, ties on equal dates and names,
 /// a `_score` tie-break clause, a stored sub-field, a short, `from` paging,
-/// a window larger than the match set, `size: 0` and `min_score`.
+/// a window larger than the match set, `size: 0` and `min_score`; sort keys
+/// read in chunks of 7 (many chunk boundaries) and of the default size.
 #[tokio::test]
 async fn field_sorted_topk_equals_the_general_path() {
     let docs = corpus(700);
@@ -645,7 +647,11 @@ async fn field_sorted_topk_equals_the_general_path() {
         json!([{"AGE_DECES": "asc"}]),
     ];
     let windows = [(0, 10), (7, 20), (0, 1000), (0, 0)];
-    for layout in LAYOUTS {
+    for (layout, chunk) in LAYOUTS
+        .into_iter()
+        .flat_map(|layout| [(layout, Some(7)), (layout, None)])
+    {
+        set_field_sort_key_chunk_for_test(chunk);
         let state = build(layout, &docs, &[]).await;
         let indices = vec![INDEX.to_owned()];
         for query in &queries {
@@ -672,5 +678,38 @@ async fn field_sorted_topk_equals_the_general_path() {
                 }
             }
         }
+    }
+    set_field_sort_key_chunk_for_test(None);
+}
+
+/// A sort field whose values are not all scalars of one kind (an array, or
+/// numbers mixed with strings) has no total order under `compare_values`:
+/// the field-sort top-K declines it and the general path answers.
+#[tokio::test]
+async fn field_sorted_topk_declines_keys_without_a_total_order() {
+    let docs = corpus(200);
+    let extras = [
+        vec![(
+            "multi".to_owned(),
+            json!({"UID": "m1", "NOM": "DUPONT", "AGE_DECES": [41, 39]}),
+        )],
+        vec![(
+            "mixed".to_owned(),
+            json!({"UID": "m2", "NOM": "DUPONT", "AGE_DECES": "40"}),
+        )],
+    ];
+    for extra in &extras {
+        let state = build(Layout::SingleRamWithDeletes, &docs, extra).await;
+        let indices = vec![INDEX.to_owned()];
+        let body = json!({"query": fuzzy_should("NOM", "DUPONT"),
+                          "sort": [{"AGE_DECES": "asc"}], "size": 5});
+        let request = parse_search_request(&body.to_string()).expect("valid");
+        set_field_sort_topk_disabled_for_test(true);
+        let reference = serialized(run_search(&state, &indices, &request));
+        set_field_sort_topk_disabled_for_test(false);
+        take_field_sort_topk_served_for_test();
+        let fast = serialized(run_search(&state, &indices, &request));
+        assert_eq!(fast, reference, "{body}");
+        assert_eq!(take_field_sort_topk_served_for_test(), 0, "{extra:?}");
     }
 }
