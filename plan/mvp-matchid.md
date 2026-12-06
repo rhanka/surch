@@ -544,6 +544,28 @@ Owner decisions relayed by matchid (2026-11-16):
   - [x] Rerun es-oracle pass 3 on the merged scoring plan: 46498178536
     (`26e5b27`) 16/17, then 46526650529 (`3193c5e`) 17/17.
 - [ ] L3 — 29.3 M campaign under caps 4.5 GiB / 1 core, ES vs Surch.
+  - [x] Field-sort OOM fixed (`sort-topk`, `ff64f63` + review fixes
+    `3b0f292`): a field-sorted search (deces `adv_last_sort_birthdate`)
+    no longer hydrates every match; sort keys read 4096 sources at a
+    time, top-K of from + size, window hydrated. Equivalence test vs the
+    general path (4 layouts, chunk boundaries), keys without a total
+    order decline. es-oracle 47686488344 unchanged (deces_backend 17/17,
+    mapping_real 28/30 = known ES NPE). Local 28.9 M cap search (Docker,
+    1 CPU, mem = swap = cap, persisted volume reopened, deces-backend-load
+    c4/l2): 25eca75 OOM at 4608; ff64f63 PASS 4608 and 3584, FAIL 3328,
+    3072 (OOM in the replay), 2560 (OOM at open); 3b0f292 PASS 4608
+    (anon max 3256 MiB). A/B of the costly sort request: no regression
+    3b0f292 vs ff64f63.
+  - [ ] Bulk-link 22x below ES (1.36-2.16 rows/s vs 30.5 on vm1).
+    Diagnosis `.remote/link-diag.md`: ~170 ms CPU per row in the fuzzy
+    name/date query itself (not _source, function_score or _msearch),
+    0.4-8 s cold; anon ~3.1 GiB leaves ~1.2 GiB page cache at 4608.
+    Levers: fuzzy query CPU, resident memory (design M1/M2).
+  - [ ] Search latency: p95 4.5-12.5 s vs 2.2 s on vm1 (host loaded);
+    field-sort latency design `.remote/sort-latency-design.md` (ordered
+    postings intersection, lots 0-3).
+  - [ ] Broad non-top-K queries (non-fuzzy multi-term match, date prefix
+    alone) OOM at 4608: the general path hydrates every match.
   - [ ] Real query mix per form (search, link, aggs), no aggregate ratio.
   - [ ] Memory breakdown (anon, file cache) and reduction if over budget.
   - [ ] Infra: ephemeral VM (owner decision), destroyed after each run.
