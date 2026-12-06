@@ -1046,7 +1046,16 @@ fn build_block_metas(postings: &[Posting]) -> Vec<BlockMeta> {
         .collect()
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+const POSTING_SIZE_BYTES: u64 = std::mem::size_of::<Posting>() as u64;
+const STRING_OVERHEAD_BYTES: u64 = std::mem::size_of::<String>() as u64;
+// BTreeMap node overhead approximated: ~11 entries per node in Rust std,
+// so inflate the flat estimate by 1.5x for typical node slack.
+const INNER_KV_BYTES: u64 =
+    (STRING_OVERHEAD_BYTES + std::mem::size_of::<Vec<Posting>>() as u64) * 3 / 2;
+const OUTER_KV_BYTES: u64 =
+    (STRING_OVERHEAD_BYTES + std::mem::size_of::<BTreeMap<String, Vec<Posting>>>() as u64) * 3 / 2;
+
+#[derive(Debug, Default)]
 pub struct PostingsBuilder {
     /// The outer layer stays a `BTreeMap<field_name, …>` because real
     /// indices only have a handful of fields. Inside each field we
@@ -1054,6 +1063,31 @@ pub struct PostingsBuilder {
     /// order) so that `build()` can feed `fst::MapBuilder` directly
     /// without an extra sort pass.
     fields: BTreeMap<String, BTreeMap<String, Vec<Posting>>>,
+    /// Incrementally maintained heap byte estimate matching
+    /// [`Self::compute_memory_bytes`] so [`Self::memory_bytes`] runs in O(1)
+    /// on the `_bulk` hot path instead of walking every active term per
+    /// request.
+    memory_bytes: u64,
+}
+
+impl PartialEq for PostingsBuilder {
+    fn eq(&self, other: &Self) -> bool {
+        self.fields == other.fields
+    }
+}
+
+impl Eq for PostingsBuilder {}
+
+impl Clone for PostingsBuilder {
+    fn clone(&self) -> Self {
+        let fields = self.fields.clone();
+        let mut cloned = Self {
+            fields,
+            memory_bytes: 0,
+        };
+        cloned.memory_bytes = cloned.compute_memory_bytes();
+        cloned
+    }
 }
 
 impl PostingsBuilder {
@@ -1061,29 +1095,24 @@ impl PostingsBuilder {
         Self::default()
     }
 
-    /// #17c memory accounting : taille on-heap effective du builder retenu
-    /// (Lot 1.5 le garde live entre rebuilds incrémentaux). Walk les
-    /// BTreeMap imbriqués + somme `Vec<Posting>` capacities. Le but est
-    /// de chiffrer enfin la part de RAM heap (#17b gap ~4 GiB) qui vient
-    /// de la version "build snapshot" en attente d'`finalize_postings`.
-    /// Read-only, O(field × terms × postings.capacity).
+    /// Estimated on-heap size of the retained builder (nested `BTreeMap`
+    /// entries plus `Vec<Posting>` capacities), maintained incrementally in
+    /// [`Self::add`] so budget checks run in O(1).
     pub fn memory_bytes(&self) -> u64 {
-        use std::mem::size_of;
-        let posting_size = size_of::<Posting>() as u64;
-        let str_overhead = size_of::<String>() as u64;
-        // BTreeMap node overhead approximé : 11 entrées par nœud côté Rust,
-        // donc on majore l'estimate plate avec 1.5× pour le slack typique.
-        let inner_kv = (str_overhead + size_of::<Vec<Posting>>() as u64) * 3 / 2;
-        let outer_kv = (str_overhead + size_of::<BTreeMap<String, Vec<Posting>>>() as u64) * 3 / 2;
+        self.memory_bytes
+    }
+
+    fn compute_memory_bytes(&self) -> u64 {
         let mut total: u64 = 0;
         for (field, terms) in &self.fields {
-            total = total.saturating_add(outer_kv);
+            total = total.saturating_add(OUTER_KV_BYTES);
             total = total.saturating_add(field.len() as u64);
             for (term, postings) in terms {
-                total = total.saturating_add(inner_kv);
+                total = total.saturating_add(INNER_KV_BYTES);
                 total = total.saturating_add(term.len() as u64);
-                total =
-                    total.saturating_add((postings.capacity() as u64).saturating_mul(posting_size));
+                total = total.saturating_add(
+                    (postings.capacity() as u64).saturating_mul(POSTING_SIZE_BYTES),
+                );
             }
         }
         total
@@ -1110,12 +1139,29 @@ impl PostingsBuilder {
         }
 
         let freq = Posting::freq_from_positions(&positions);
-        self.fields
-            .entry(field)
-            .or_default()
-            .entry(term)
-            .or_default()
-            .push(Posting::new(doc_id, freq));
+        let field_len = field.len() as u64;
+        let term_len = term.len() as u64;
+        let mut added_bytes: u64 = 0;
+        let terms = self.fields.entry(field).or_insert_with(|| {
+            added_bytes = added_bytes
+                .saturating_add(OUTER_KV_BYTES)
+                .saturating_add(field_len);
+            BTreeMap::new()
+        });
+        let postings = terms.entry(term).or_insert_with(|| {
+            added_bytes = added_bytes
+                .saturating_add(INNER_KV_BYTES)
+                .saturating_add(term_len);
+            Vec::new()
+        });
+        let cap_before = postings.capacity();
+        postings.push(Posting::new(doc_id, freq));
+        let cap_after = postings.capacity();
+        if cap_after > cap_before {
+            let cap_delta = (cap_after - cap_before) as u64;
+            added_bytes = added_bytes.saturating_add(cap_delta.saturating_mul(POSTING_SIZE_BYTES));
+        }
+        self.memory_bytes = self.memory_bytes.saturating_add(added_bytes);
 
         Ok(())
     }
@@ -5623,5 +5669,29 @@ mod tests {
             cursor.advance_to_with_status(late_target),
             DiskPostingsAdvance::Error
         );
+    }
+
+    #[test]
+    fn postings_builder_incremental_memory_bytes_matches_full_walk() {
+        let mut builder = PostingsBuilder::new();
+        assert_eq!(builder.memory_bytes(), 0);
+        assert_eq!(builder.memory_bytes(), builder.compute_memory_bytes());
+
+        for doc_id in 0..40u32 {
+            builder.add("title", "common", doc_id, vec![0]).unwrap();
+            builder
+                .add("body", format!("term_{}", doc_id % 13), doc_id, vec![0, 1])
+                .unwrap();
+            if doc_id % 7 == 0 {
+                builder
+                    .add(format!("extra_{}", doc_id / 7), "only", doc_id, vec![0])
+                    .unwrap();
+            }
+            assert_eq!(builder.memory_bytes(), builder.compute_memory_bytes());
+        }
+
+        let cloned = builder.clone();
+        assert_eq!(builder, cloned);
+        assert_eq!(cloned.memory_bytes(), cloned.compute_memory_bytes());
     }
 }
