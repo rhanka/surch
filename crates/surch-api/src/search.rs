@@ -2077,6 +2077,14 @@ fn run_search_paths(
         {
             return response;
         }
+        // Field-sorted search on an exact candidate set: sort keys read in
+        // bounded chunks, only the window hydrated (falls through when its
+        // gates do not hold).
+        if let Some(response) =
+            run_topk_field_sort(state, indices, request, scoring_enabled, started_at)
+        {
+            return response;
+        }
     }
 
     // #20: the general full-scan fallback (both top-K paths declined). The
@@ -3452,6 +3460,323 @@ fn run_topk_exact_bool(
             .record(t_gscore.elapsed().as_micros() as f64);
         Some(response)
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only switches of [`run_topk_field_sort`]: disable it (to get the
+    /// general-path reference) and count the requests it served.
+    static FIELD_SORT_TOPK_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FIELD_SORT_TOPK_SERVED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static FIELD_SORT_KEY_CHUNK_OVERRIDE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_field_sort_topk_disabled_for_test(disabled: bool) {
+    FIELD_SORT_TOPK_DISABLED.with(|cell| cell.set(disabled));
+}
+
+#[cfg(test)]
+pub(crate) fn set_field_sort_key_chunk_for_test(chunk: Option<usize>) {
+    FIELD_SORT_KEY_CHUNK_OVERRIDE.with(|cell| cell.set(chunk));
+}
+
+#[cfg(test)]
+pub(crate) fn take_field_sort_topk_served_for_test() -> u64 {
+    FIELD_SORT_TOPK_SERVED.with(|cell| cell.replace(0))
+}
+
+/// Number of matches whose `_source` is read at a time by
+/// [`run_topk_field_sort`] to extract sort keys; bounds the transient memory
+/// of a field-sorted search to one chunk of sources plus the `from + size`
+/// window, whatever the match count.
+const FIELD_SORT_KEY_CHUNK: usize = 4096;
+
+fn field_sort_key_chunk() -> usize {
+    #[cfg(test)]
+    if let Some(chunk) = FIELD_SORT_KEY_CHUNK_OVERRIDE.with(std::cell::Cell::get) {
+        return chunk;
+    }
+    FIELD_SORT_KEY_CHUNK
+}
+
+/// The sort key of one document for one `sort` clause, extracted exactly as
+/// [`compare_sort_clause`] reads it, so that comparing keys with
+/// [`compare_sort_keys`] orders documents as `compare_sort_clause` does.
+#[derive(Clone, Debug)]
+enum SortKey {
+    Score(f64),
+    Field(Option<Value>),
+}
+
+fn sort_key_for_clause(
+    document: &ScoredDocument,
+    clause: &SortClause,
+    normalizer: Option<&ResolvedAnalyzer>,
+    ignore_above: Option<i32>,
+    subfield_projections: &SubfieldProjections,
+) -> SortKey {
+    if clause.field == "_score" {
+        return SortKey::Score(document.score);
+    }
+    if subfield_projections.is_stored_subfield(&clause.field) {
+        return SortKey::Field(subfield_projections.value(&clause.field, &document.doc.id));
+    }
+    let value = lookup_sort_value(&document.doc.source, &clause.field);
+    let kept = ignore_above.map(|limit| value.and_then(|value| drop_ignored_values(value, limit)));
+    let value = match &kept {
+        Some(kept) => kept.as_ref(),
+        None => value,
+    };
+    let normalized = normalizer.and_then(|name| value.map(|v| normalize_sort_value(v, name)));
+    SortKey::Field(normalized.or_else(|| value.cloned()))
+}
+
+fn compare_sort_keys(left: &SortKey, right: &SortKey, order: SortOrder) -> std::cmp::Ordering {
+    match (left, right) {
+        (SortKey::Score(left), SortKey::Score(right)) => compare_score(*left, *right, order),
+        (SortKey::Field(left), SortKey::Field(right)) => {
+            compare_field(left.as_ref(), right.as_ref(), order)
+        }
+        // One clause always yields keys of one kind.
+        _ => std::cmp::Ordering::Equal,
+    }
+}
+
+/// One match kept by [`run_topk_field_sort`]: its sort keys (one per clause),
+/// internal id and score; the `_source` it was read from is already dropped.
+struct FieldSortRanked {
+    keys: Vec<SortKey>,
+    id: u32,
+    score: f64,
+}
+
+/// Field-sorted search on an exact candidate set (deces-backend
+/// `adv_last_sort_birthdate`: a fuzzy name search sorted by
+/// `DATE_NAISSANCE_NORM`). The general path hydrates the whole `_source` of
+/// EVERY match, keeps them all, then sorts: on the 28.9 M deces index one
+/// such request held +1.5 GiB of anon for 30-100 s and two of them OOM-killed
+/// the engine at a 4608 MiB cap under the deces-backend load.
+///
+/// This path scores from internal ids (source-independent scoring, as
+/// [`run_topk_exact_bool`]), applies `min_score`, then reads the `_source` of
+/// the matches FIELD_SORT_KEY_CHUNK at a time only to extract their sort keys
+/// (same extraction as `compare_sort_clause`), keeps the `from + size` best
+/// in a [`TopN`] and hydrates only the window. Parity with the general path:
+/// same candidate set and scores, same `total` (after `min_score`), same key
+/// comparison, and ties broken on ascending internal id — the order the
+/// general path's stable sort keeps, its exact candidates being
+/// id-ascending. `max_score` is `null`, `_score` and `sort` are written by
+/// the same rules as `paginate_hits`.
+fn run_topk_field_sort(
+    state: &AppState,
+    indices: &[String],
+    request: &SearchRequest,
+    scoring_enabled: bool,
+    started_at: Instant,
+) -> Option<SearchResponse> {
+    #[cfg(test)]
+    if FIELD_SORT_TOPK_DISABLED.with(std::cell::Cell::get) {
+        return None;
+    }
+    if indices.len() != 1
+        || request.sort.is_empty()
+        || is_default_score_sort(&request.sort)
+        || request.highlight.is_some()
+        || !scoring_enabled
+    {
+        return None;
+    }
+    let query = request.query.as_ref()?;
+    if !matches!(
+        query,
+        SearchQuery::Bool { .. } | SearchQuery::FunctionScore { .. } | SearchQuery::Fuzzy { .. }
+    ) || !candidate_set_is_exact(query)
+        || scoring_needs_source(query)
+        || !is_scoring_query(query)
+    {
+        return None;
+    }
+    let index = &indices[0];
+    let from = usize::try_from(request.from.unwrap_or(0)).unwrap_or(usize::MAX);
+    let size = usize::try_from(request.size.unwrap_or(10)).unwrap_or(usize::MAX);
+    let limit = requested_hit_window_limit(from, size);
+
+    let ctx = CandidateCtx::new(state, index);
+    let candidates = posting_candidates(&ctx, query, None)?;
+    if !candidates.exact {
+        return None;
+    }
+    let ids: Vec<u32> = candidates.ids.into_iter().collect();
+
+    // Scores of every match, aligned with `ids` (ascending internal id).
+    // Two parallel vectors, 12 bytes per match, instead of `(u32, f64)`
+    // pairs (16 bytes with padding) next to `ids`.
+    let mut ids = ids;
+    let mut scores: Vec<f64> = state.with_search_reader(index, |reader| -> Option<Vec<f64>> {
+        let reader = reader?;
+        let mut arena = ScoringArena::default();
+        let mut scoring_context = SearchScoringContext::new(&reader, query, &mut arena);
+        scoring_context.prepare_batch(query, &ids);
+        let mut scores = Vec::with_capacity(ids.len());
+        for (slot, &id) in ids.iter().enumerate() {
+            scoring_context.set_batch_slot(slot);
+            scores.push(score_for_query(query, id, &scoring_context, None));
+        }
+        Some(scores)
+    })?;
+    // `min_score`, applied in place (the general path retains after scoring,
+    // before sorting).
+    if let Some(min) = request.min_score {
+        let mut kept = 0;
+        for position in 0..ids.len() {
+            if !below_min_score(scores[position], min) {
+                ids[kept] = ids[position];
+                scores[kept] = scores[position];
+                kept += 1;
+            }
+        }
+        ids.truncate(kept);
+        scores.truncate(kept);
+        ids.shrink_to_fit();
+        scores.shrink_to_fit();
+    }
+
+    let mapping = state.index_mapping(index);
+    let projections = collect_subfield_projections(state, Some(index.as_str()), request);
+    let normalizers: Vec<(Option<ResolvedAnalyzer>, Option<i32>)> = request
+        .sort
+        .iter()
+        .map(|clause| {
+            (
+                mapping
+                    .as_ref()
+                    .and_then(|m| keyword_normalizer(m, &clause.field)),
+                mapping
+                    .as_ref()
+                    .and_then(|m| keyword_ignore_above(m, &clause.field)),
+            )
+        })
+        .collect();
+    let clauses = &request.sort;
+    let ordering = |left: &FieldSortRanked, right: &FieldSortRanked| {
+        for ((clause, left), right) in clauses.iter().zip(&left.keys).zip(&right.keys) {
+            let ordering = compare_sort_keys(left, right, clause.order);
+            if ordering != std::cmp::Ordering::Equal {
+                return ordering;
+            }
+        }
+        left.id.cmp(&right.id)
+    };
+    let mut topn = TopN::new(limit, ordering);
+    // A match whose document can no longer be read is dropped, as the
+    // general path drops it at hydration; it then does not count either.
+    let mut total: u64 = 0;
+    // `compare_values` is a total order only between scalars of one kind
+    // (numbers, strings or booleans); between an array and a scalar, or two
+    // scalar kinds, it answers `Equal`, which with the id tie-break is not
+    // transitive. The general path's stable sort and this `TopN` can then
+    // disagree, so such a field declines this path (per clause: the scalar
+    // kind seen first).
+    let mut clause_kinds: Vec<Option<u8>> = vec![None; clauses.len()];
+    let chunk_len = field_sort_key_chunk();
+    for (chunk_ids, chunk_scores) in ids.chunks(chunk_len).zip(scores.chunks(chunk_len)) {
+        for (id, doc) in state.documents_with_internal_ids(index, chunk_ids) {
+            let Ok(position) = chunk_ids.binary_search(&id) else {
+                continue;
+            };
+            let document = ScoredDocument {
+                doc,
+                score: chunk_scores[position],
+            };
+            let mut keys = Vec::with_capacity(clauses.len());
+            for ((clause, (normalizer, ignore_above)), seen) in
+                clauses.iter().zip(&normalizers).zip(&mut clause_kinds)
+            {
+                let key = sort_key_for_clause(
+                    &document,
+                    clause,
+                    normalizer.as_ref(),
+                    *ignore_above,
+                    &projections,
+                );
+                if let SortKey::Field(Some(value)) = &key {
+                    let kind = match value {
+                        Value::Number(_) => 0,
+                        Value::String(_) => 1,
+                        Value::Bool(_) => 2,
+                        _ => return None,
+                    };
+                    if *seen.get_or_insert(kind) != kind {
+                        return None;
+                    }
+                }
+                keys.push(key);
+            }
+            total += 1;
+            topn.push(FieldSortRanked {
+                keys,
+                id,
+                score: document.score,
+            });
+        }
+    }
+    drop(ids);
+    drop(scores);
+
+    let window: Vec<FieldSortRanked> = topn
+        .into_sorted_vec()
+        .into_iter()
+        .skip(from)
+        .take(size)
+        .collect();
+    let window_ids: Vec<u32> = window.iter().map(|ranked| ranked.id).collect();
+    let mut documents: HashMap<u32, StoredDocument> = if window_ids.is_empty() {
+        HashMap::new()
+    } else {
+        state
+            .documents_with_internal_ids(index, &window_ids)
+            .into_iter()
+            .collect()
+    };
+    // A window document deleted since its sort key was read: the ranking no
+    // longer reflects one state of the index; let the general path answer
+    // from a single read instead.
+    if documents.len() != window_ids.len() {
+        return None;
+    }
+    let show_score = request.sort.iter().any(|clause| clause.field == "_score");
+    let sort_values = SortValueContext::new(&request.sort, mapping.as_ref(), &projections);
+    let hits: Vec<Value> = window
+        .iter()
+        .filter_map(|ranked| {
+            let scored = ScoredDocument {
+                doc: documents.remove(&ranked.id)?,
+                score: ranked.score,
+            };
+            let mut hit = build_hit(
+                &scored.doc,
+                request.source.as_ref(),
+                show_score.then_some(scored.score),
+                request.highlight.as_ref(),
+                request.query.as_ref(),
+            );
+            append_sort_values(&mut hit, sort_values.values(&scored));
+            Some(hit)
+        })
+        .collect();
+    metrics::counter!("surch_field_sort_topk_total").increment(1);
+    #[cfg(test)]
+    FIELD_SORT_TOPK_SERVED.with(|cell| cell.set(cell.get().saturating_add(1)));
+    let total_summary = resolve_total_hits(total, request.track_total_hits.as_ref());
+    let mut response = build_search_response_with_total(
+        hits,
+        total_summary,
+        started_at.elapsed().as_millis() as u64,
+    );
+    response.hits.max_score = None;
+    Some(response)
 }
 
 /// Réduit seulement une racine `bool.must` de deux `match` sans autre clause;
