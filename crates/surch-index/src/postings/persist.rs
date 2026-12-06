@@ -105,7 +105,12 @@ fn put_field(out: &mut FramedWriter, field: &FieldPostings) -> Result<()> {
     }
 }
 
-fn get_field(input: &mut FramedReader, digests: usize, segment_len: u64) -> Result<FieldPostings> {
+fn get_field(
+    input: &mut FramedReader,
+    digests: usize,
+    segment_len: u64,
+    disk_enabled: bool,
+) -> Result<FieldPostings> {
     let fst_bytes = input.get_bytes()?;
     let fst =
         Map::new(fst_bytes).map_err(|error| input.corrupt(format!("invalid FST: {error}")))?;
@@ -124,7 +129,7 @@ fn get_field(input: &mut FramedReader, digests: usize, segment_len: u64) -> Resu
     }
 
     let roaring_count = input.get_count(4)?;
-    let mut roaring = Vec::with_capacity(roaring_count);
+    let mut roaring = Vec::with_capacity(if disk_enabled { 0 } else { roaring_count });
     let mut previous: Option<u32> = None;
     for _ in 0..roaring_count {
         let term_idx = input.get_u32()?;
@@ -137,7 +142,12 @@ fn get_field(input: &mut FramedReader, digests: usize, segment_len: u64) -> Resu
         let bytes = input.get_bytes()?;
         let set = RoaringDocSet::decode_from(&bytes)
             .ok_or_else(|| input.corrupt("invalid roaring container encoding"))?;
-        roaring.push((term_idx, set));
+        // MVP M1: a disk-mode segment persisted before M1 still carries
+        // the side table; it is validated (above) and dropped, never kept
+        // resident: no reader uses it in disk mode.
+        if !disk_enabled {
+            roaring.push((term_idx, set));
+        }
     }
 
     let descriptor_count = input.get_count(12)?;
@@ -310,7 +320,7 @@ pub(crate) fn decode_term_dictionary(
     let mut fields = std::collections::BTreeMap::new();
     for _ in 0..field_count {
         let name = input.get_str()?;
-        let field = get_field(input, p2_integrity.digests.len(), segment_len)?;
+        let field = get_field(input, p2_integrity.digests.len(), segment_len, disk_enabled)?;
         fields.insert(name, field);
     }
     Ok(TermDictionary {
@@ -322,4 +332,77 @@ pub(crate) fn decode_term_dictionary(
         p2_runtime_metrics: Arc::default(),
         postings_codec_stats,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::postings::PostingsBuilder;
+
+    /// One term above `TERM_ROARING_THRESHOLD` (4 096) and one below.
+    fn dictionary(disk_enabled: bool) -> TermDictionary {
+        let mut builder = PostingsBuilder::new();
+        builder.add("body", "rare", 1, vec![0]).expect("rare");
+        for doc_id in 0..5_000u32 {
+            builder.add("body", "wide", doc_id, vec![0]).expect("wide");
+        }
+        builder.build_with_disk_flag(disk_enabled)
+    }
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "surch-m1-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    /// MVP M1: the high-`df` roaring side table is built in RAM mode only;
+    /// disk mode never builds it (its readers take the disk variants).
+    #[test]
+    fn roaring_side_table_is_built_in_ram_mode_only() {
+        assert!(dictionary(false).roaring_bytes() > 0);
+        assert_eq!(dictionary(true).roaring_bytes(), 0);
+    }
+
+    /// MVP M1: a disk-mode dictionary persisted before M1 still carries the
+    /// side table; reopening validates it and keeps none resident, and the
+    /// postings it describes read back unchanged.
+    #[test]
+    fn disk_mode_reopen_drops_a_persisted_roaring_table() {
+        let mut dict = dictionary(true);
+        let wide: Vec<u32> = (0..5_000).collect();
+        // "rare" < "wide" in FST order: "wide" is term index 1.
+        dict.fields
+            .get_mut("body")
+            .expect("body")
+            .roaring
+            .push((1, RoaringDocSet::from_sorted(&wide)));
+        assert!(dict.roaring_bytes() > 0, "pre-M1 shape injected");
+
+        let dir = scratch("reopen");
+        let path = dir.join("TERMS");
+        let mut out = FramedWriter::create(&path, *b"TEST", 1).expect("create");
+        encode_term_dictionary(&dict, &mut out).expect("encode");
+        out.finish().expect("finish");
+        let postings = postings_file_for_persist(&dict).expect("postings file");
+        let mut input = FramedReader::open(&path, *b"TEST", 1).expect("open");
+        let reopened = decode_term_dictionary(
+            &mut input,
+            postings.as_ref().map(|(path, len)| (path.as_path(), *len)),
+        )
+        .expect("decode");
+        input.finish().expect("trailer");
+
+        assert_eq!(reopened.roaring_bytes(), 0);
+        let (ids, _) = reopened
+            .decode_from_segment("body", "wide")
+            .expect("wide postings");
+        assert_eq!(ids, wide);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
