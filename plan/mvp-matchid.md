@@ -402,8 +402,10 @@ Owner decisions relayed by matchid (2026-11-16):
       `RoaringDocSet::iter`, `from_sorted` on reload), `1344dd8` (ZWJ split
       from word tokens, `max_token_length` on emoji tokens, flags with
       Extend in between). es-oracle 47551251836: unchanged 17/17, 16/16.
-    - [ ] `oracle_runner` bootstrap replay compares `took` (0 expected):
+    - [x] `oracle_runner` bootstrap replay compares `took` (0 expected):
       fails under machine load (8 ms at load 45). Ignore `took` there.
+      Fixed in the manifest (`comparison.ignored_paths`, same as the other
+      replays), tests 1 143/1 143.
     - [ ] Residual deviations of the dynamic mapping (doc §"Deviations
       kept"): no `date_detection` (a date-shaped string is `text` +
       `.keyword`, ES maps `date`), no `_ignored` hit metadata,
