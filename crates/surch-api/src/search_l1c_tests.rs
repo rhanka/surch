@@ -23,7 +23,8 @@ use super::doc_values_aggs::{
 };
 use super::{
     parse_search_request, posting_candidates, run_search, score_for_query,
-    set_fuzzy_batch_disabled_for_test, CandidateCtx, ScoringArena, SearchScoringContext,
+    set_field_sort_topk_disabled_for_test, set_fuzzy_batch_disabled_for_test,
+    take_field_sort_topk_served_for_test, CandidateCtx, ScoringArena, SearchScoringContext,
 };
 use crate::{app_router_with_state, state::AppState, AppRouterState};
 
@@ -618,5 +619,58 @@ async fn a_blank_term_document_is_indexed_with_the_rest_of_its_batch() {
         let (reference, fast, served) = both_paths(&state, &body);
         assert_eq!(fast, reference, "{body}");
         assert!(served, "doc values declined {body}");
+    }
+}
+
+/// Field-sorted searches served by `run_topk_field_sort` (sort keys read in
+/// chunks, only the window hydrated) return byte for byte what the general
+/// path returns (every match hydrated, then sorted): ascending and
+/// descending dates with missing values, ties on equal dates and names,
+/// a `_score` tie-break clause, a stored sub-field, a short, `from` paging,
+/// a window larger than the match set, `size: 0` and `min_score`.
+#[tokio::test]
+async fn field_sorted_topk_equals_the_general_path() {
+    let docs = corpus(700);
+    let queries = [
+        fuzzy_should("NOM", "Le Gall"),
+        fuzzy_should("NOM", "DUPONT"),
+        json!({"function_score": {"query": fuzzy_should("NOM", "Martin")}}),
+        name_query("Jean", "Dupont"),
+    ];
+    let sorts = [
+        json!([{"DATE_NAISSANCE_NORM": "asc"}]),
+        json!([{"DATE_NAISSANCE_NORM": "desc"}]),
+        json!([{"DATE_DECES_NORM": "desc"}, {"_score": "desc"}]),
+        json!([{"NOM.raw": "asc"}, {"DATE_NAISSANCE_NORM": "asc"}]),
+        json!([{"AGE_DECES": "asc"}]),
+    ];
+    let windows = [(0, 10), (7, 20), (0, 1000), (0, 0)];
+    for layout in LAYOUTS {
+        let state = build(layout, &docs, &[]).await;
+        let indices = vec![INDEX.to_owned()];
+        for query in &queries {
+            for sort in &sorts {
+                for (from, size) in windows {
+                    for min_score in [None, Some(0.0), Some(4.0)] {
+                        let mut body = json!({
+                            "query": query, "sort": sort, "from": from, "size": size,
+                            "track_total_hits": true,
+                        });
+                        if let Some(min) = min_score {
+                            body["min_score"] = json!(min);
+                        }
+                        let request = parse_search_request(&body.to_string()).expect("valid");
+                        set_field_sort_topk_disabled_for_test(true);
+                        let reference = serialized(run_search(&state, &indices, &request));
+                        set_field_sort_topk_disabled_for_test(false);
+                        take_field_sort_topk_served_for_test();
+                        let fast = serialized(run_search(&state, &indices, &request));
+                        let served = take_field_sort_topk_served_for_test() > 0;
+                        assert_eq!(fast, reference, "{layout:?}: {body}");
+                        assert!(served, "{layout:?}: field-sort top-K not served {body}");
+                    }
+                }
+            }
+        }
     }
 }
