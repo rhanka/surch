@@ -74,7 +74,7 @@ estimated by matchid (unverified until k8s measures allocatable):
     not measured (harness sends 10 k-doc bulks in series; matchid checks what
     production does), 29.3 M vs 28.9 M corpus. Estimate per VM: ~3.5 h (ES
     then Surch, ~35-37 min indexing each).
-  - [ ] Bulk request overhead (found 2026-12-05 for the global campaign):
+  - [x] Bulk request overhead (found 2026-12-05 for the global campaign):
     matchID production dataprep sends `ES_THREADS=30`, `ES_CHUNK=500`. Surch
     `27f8adc`, 1.36 M deces docs, 1 core, cap 4608M, curl called directly
     (a first measure spawning sh + curl per request at load 40+ was too low):
@@ -87,6 +87,15 @@ estimated by matchid (unverified until k8s measures allocatable):
     28.9 M at 500 docs per bulk: ~60 min instead of ~37. Find the per-request
     cost (instrument `append_to_index` / `apply_document_writes`), then fix it
     (build lane, Track A).
+    Cause (instrumented by an independent model lane): `maybe_flush_by_budget`
+    called `PostingsBuilder::memory_bytes()` after every request, a full walk
+    of the active segment (22.5 ms per request on average, 0 -> 38 ms as it
+    fills to the 256 MiB budget). Fix `074fb0d`: the estimate is kept up to
+    date in `add()` (unit test: equal to the full walk after every insert, so
+    flushes trigger at the same point). Conductor re-measure, 1.36 M: 30 x 500
+    7 932 -> 15 126 docs/s, 1 x 10 000 14 106 -> 15 655 docs/s, 0 loss, peak
+    1.06-1.2 GiB. Tests 1 140/1 140; es-oracle 47587367354 unchanged (17/17,
+    16/16, 30/30, 28/30 ES NPE). Not in the campaign image (27f8adc frozen).
 - [x] `deces_v2` query corpus passes the parity gate against ES 8.6.1
   (es-oracle 46526650529, 10 k enriched slice; to repeat at 29.3 M during
   the surch-ci campaign).
