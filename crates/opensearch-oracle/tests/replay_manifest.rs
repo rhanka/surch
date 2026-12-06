@@ -30,6 +30,24 @@ fn replay_fixture_products_search_manifest_is_valid() {
 }
 
 #[test]
+fn replay_fixture_api_bootstrap_manifest_ignores_took_only() {
+    let manifest = parse_manifest(include_str!(
+        "../../../tests/opensearch_compat/oracle/replays/api_bootstrap.json"
+    ));
+
+    assert_eq!(manifest.name, "api_bootstrap");
+    assert_eq!(manifest.dataset, "none");
+    assert_eq!(
+        manifest.comparison,
+        ReplayComparison {
+            ignored_paths: vec!["took".to_string()],
+            score_tolerance: 0.0,
+        }
+    );
+    assert_eq!(manifest.requests.len(), 4);
+}
+
+#[test]
 fn replay_fixture_products_bm25_manifest_declares_score_comparison_rules() {
     let manifest = parse_manifest(include_str!(
         "../../../tests/opensearch_compat/oracle/replays/products_bm25_search.json"

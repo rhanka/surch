@@ -1,4 +1,5 @@
 use opensearch_oracle::{
+    normalize::JsonCompareError,
     replay::{HttpMethod, ReplayManifest},
     runner::{run_replay, OracleResponse, ReplayRunError},
 };
@@ -170,6 +171,127 @@ fn run_replay_wraps_executor_errors_with_request_name() {
         ReplayRunError::Executor {
             request_name: "root".to_string(),
             message: "connection refused".to_string(),
+        }
+    );
+}
+
+#[test]
+fn run_replay_api_bootstrap_ignores_took_but_rejects_other_field_differences() {
+    let manifest = ReplayManifest::from_json_str(include_str!(
+        "../../../tests/opensearch_compat/oracle/replays/api_bootstrap.json"
+    ))
+    .expect("bootstrap manifest should parse");
+
+    let report = run_replay(&manifest, |request| {
+        let mut body = request
+            .expected_response
+            .clone()
+            .expect("bootstrap steps declare expected responses");
+        if request.name == "search_empty_products" {
+            body["took"] = json!(8);
+        }
+        Ok(OracleResponse {
+            status: request.expected_status,
+            body: Some(body),
+        })
+    })
+    .expect("response differing only by took should pass");
+    assert_eq!(report.steps.len(), 4);
+
+    let err = run_replay(&manifest, |request| {
+        let mut body = request
+            .expected_response
+            .clone()
+            .expect("bootstrap steps declare expected responses");
+        if request.name == "search_empty_products" {
+            body["took"] = json!(8);
+            body["timed_out"] = json!(true);
+        }
+        Ok(OracleResponse {
+            status: request.expected_status,
+            body: Some(body),
+        })
+    })
+    .expect_err("response differing by another field should fail");
+
+    assert_eq!(
+        err,
+        ReplayRunError::ResponseMismatch {
+            request_name: "search_empty_products".to_string(),
+            source: JsonCompareError::ValueMismatch {
+                path: "timed_out".to_string(),
+                expected: json!(false),
+                actual: json!(true),
+            },
+        }
+    );
+}
+
+#[test]
+fn run_replay_msearch_ignores_top_level_and_per_item_took_only() {
+    let manifest = ReplayManifest::from_json_str(
+        r#"{
+            "name": "msearch_took",
+            "dataset": "products_basic",
+            "comparison": {
+                "ignored_paths": ["took", "responses.*.took"]
+            },
+            "requests": [
+                {
+                    "name": "msearch_products",
+                    "method": "POST",
+                    "path": "/_msearch",
+                    "expected_status": 200,
+                    "expected_response": {
+                        "took": 0,
+                        "responses": [
+                            {"took": 0, "timed_out": false, "hits": {"total": {"value": 1, "relation": "eq"}}},
+                            {"took": 0, "timed_out": false, "hits": {"total": {"value": 2, "relation": "eq"}}}
+                        ]
+                    }
+                }
+            ]
+        }"#,
+    )
+    .expect("msearch manifest should parse");
+
+    run_replay(&manifest, |_| {
+        Ok(OracleResponse {
+            status: 200,
+            body: Some(json!({
+                "took": 14,
+                "responses": [
+                    {"took": 5, "timed_out": false, "hits": {"total": {"value": 1, "relation": "eq"}}},
+                    {"took": 9, "timed_out": false, "hits": {"total": {"value": 2, "relation": "eq"}}}
+                ]
+            })),
+        })
+    })
+    .expect("msearch differing only by top-level and per-item took should pass");
+
+    let err = run_replay(&manifest, |_| {
+        Ok(OracleResponse {
+            status: 200,
+            body: Some(json!({
+                "took": 14,
+                "responses": [
+                    {"took": 5, "timed_out": false, "hits": {"total": {"value": 1, "relation": "eq"}}},
+                    {"took": 9, "timed_out": false, "hits": {"total": {"value": 3, "relation": "eq"}}}
+                ]
+            })),
+        })
+    })
+    .expect_err("msearch differing by another field should fail");
+
+    assert_eq!(
+        err,
+        ReplayRunError::ResponseMismatch {
+            request_name: "msearch_products".to_string(),
+            source: JsonCompareError::ValueMismatch {
+                path: "responses.1.hits.total.value".to_string(),
+                expected: json!(2),
+                actual: json!(3),
+            },
         }
     );
 }

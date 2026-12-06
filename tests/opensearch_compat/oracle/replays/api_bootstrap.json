@@ -1,6 +1,11 @@
 {
   "name": "api_bootstrap",
   "dataset": "none",
+  "comparison": {
+    "ignored_paths": [
+      "took"
+    ]
+  },
   "requests": [
     {
       "name": "root",
