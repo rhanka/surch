@@ -84,6 +84,17 @@ pub async fn document_handler(
         }
     };
 
+    // ES 8.6.1 `RestRequest.contentOrSourceParam` on an empty body.
+    if body.trim().is_empty() {
+        return OpenSearchError::request(
+            StatusCode::BAD_REQUEST,
+            "parse_exception",
+            "request body is required",
+            None,
+        )
+        .into_response();
+    }
+
     match parse_document_source(&body) {
         Ok(source) => {
             state.index_document(&index, &id, source);
