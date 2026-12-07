@@ -420,6 +420,138 @@
           "size": 5
         }
       }
+    },
+    {
+      "name": "valid_range_epoch_gt_exact",
+      "category": "valid",
+      "description": "epoch millis: gt the exact midnight of 19570329 excludes that document",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "bool": {
+              "filter": [
+                {
+                  "range": {
+                    "DATE_NAISSANCE_NORM": {
+                      "gt": -402710400000
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "size": 10,
+          "track_total_hits": true
+        }
+      }
+    },
+    {
+      "name": "valid_range_epoch_lte_exact",
+      "category": "valid",
+      "description": "epoch millis: lte the exact midnight of 19570329 includes that document",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "bool": {
+              "filter": [
+                {
+                  "range": {
+                    "DATE_NAISSANCE_NORM": {
+                      "lte": -402710400000
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "size": 10,
+          "track_total_hits": true
+        }
+      }
+    },
+    {
+      "name": "valid_range_epoch_lte_fraction",
+      "category": "valid",
+      "description": "epoch millis: a fraction floors (-402710400000.5 is -402710400001, excluding 19570329)",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "bool": {
+              "filter": [
+                {
+                  "range": {
+                    "DATE_NAISSANCE_NORM": {
+                      "lte": -402710400000.5
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "size": 10,
+          "track_total_hits": true
+        }
+      }
+    },
+    {
+      "name": "valid_range_epoch_mixed",
+      "category": "valid",
+      "description": "a numeric bound reads the text bound as epoch millis too (ES rangeQuery)",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "bool": {
+              "filter": [
+                {
+                  "range": {
+                    "DATE_NAISSANCE_NORM": {
+                      "gte": -402710400000,
+                      "lte": "-400723200000.0"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "size": 10,
+          "track_total_hits": true
+        }
+      }
+    },
+    {
+      "name": "valid_range_number_with_format",
+      "category": "valid",
+      "description": "a query format keeps a numeric bound a yyyyMMdd date (1957-04-01)",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "bool": {
+              "filter": [
+                {
+                  "range": {
+                    "DATE_NAISSANCE_NORM": {
+                      "gte": 19570401,
+                      "format": "yyyyMMdd"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "size": 10,
+          "track_total_hits": true
+        }
+      }
     }
   ]
 }
