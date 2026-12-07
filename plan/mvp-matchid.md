@@ -365,7 +365,8 @@ Owner decisions relayed by matchid (2026-11-16):
       the two text sorts now byte-identical to ES (node id masked); the
       last divergence is the ES NPE below. deces_v2 still 17/17.
     - [x] ES error responses identical to ES 8.6.1 (branch `es-errors`,
-      es-oracle pass 6 `replays/errors.json`, 15 requests, blocking).
+      es-oracle pass 6 `replays/errors.json`, 29 requests incl. 11 valid
+      counter-examples, blocking; 29/29 on run 47913096424).
       - [x] Pass 6 added (14 error requests), first run 47880413296: 16
         divergences on 14 requests.
       - [x] `index_not_found_exception` envelope (17 call sites): `bb31238`.
@@ -385,6 +386,23 @@ Owner decisions relayed by matchid (2026-11-16):
         caused by `named_object_not_found_exception`. Queries ES knows
         but Surch does not serve keep Surch's `unsupported` refusal.
       - [x] Pass 6 blocking (0 divergence expected).
+      - [x] Review 1 (NO-GO) and review 2 (NO-GO limited to dates)
+        addressed: valid-request counter-examples in the oracle (results
+        compared, not only statuses), multi-index target never refused,
+        Jackson byte columns and CR / LF / CRLF, `from` message,
+        `min_score` as `f32`, fuzziness cause.
+      - [x] Numeric `date` range bounds as ES 8.6.1 `dateRangeQuery`:
+        a number without a query `format` forces `epoch_millis` on both
+        bounds, Java text of the number (`Double.toString` for a
+        fraction), `epoch_millis` grammar, round-up on `gt` / `lte`,
+        millisecond interval: `c5e8192`, `958aa43`, es-oracle 47913096424.
+      - [ ] Review 3 (dates) GO, then merge to main.
+      - Known open points (not blocking matchID): priority between
+        simultaneous errors, UTF-8 BOM, `fuzziness: "1F"`, causes with
+        several declared formats, query `time_zone` ignored, both `gt`
+        and `gte` given (ES keeps the last read), a query `format` not
+        applied to evaluation, date mapping without a declared format
+        (Surch default `yyyyMMdd`), nominal overhead not measured.
     - [x] Prerequisite (`bb9a812`): ES 8.6.1 dynamic string mapping
       (`text` + `.keyword`, `ignore_above: 256`; numeric strings no
       longer `keyword`) and `ignore_above` on `keyword` fields (parse,
