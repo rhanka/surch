@@ -3570,6 +3570,13 @@ thread_local! {
     /// becomes the reference) and count the requests it served.
     static ORDERED_SORT_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ORDERED_SORT_SERVED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ORDERED_SORT_MAX_POSTINGS: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_ordered_sort_max_postings_for_test(max: Option<usize>) {
+    ORDERED_SORT_MAX_POSTINGS.with(|cell| cell.set(max));
 }
 
 #[cfg(test)]
@@ -3822,16 +3829,24 @@ fn run_topk_field_sort(
     // verbatim term is ordered by walking its terms (no `_source` read
     // per match); otherwise every match's key is read from `_source`.
     let walked = ordered_sort_field(state, index, request).and_then(|(field, descending)| {
-        let max_postings = ids
+        #[allow(unused_mut)]
+        let mut max_postings = ids
             .len()
             .saturating_mul(ORDERED_SORT_POSTINGS_PER_MATCH)
             .max(1 << 20);
+        #[cfg(test)]
+        if let Some(max) = ORDERED_SORT_MAX_POSTINGS.with(std::cell::Cell::get) {
+            max_postings = max;
+        }
         state.ordered_term_window(index, field, descending, &ids, limit, max_postings)
     });
     if let Some(order) = walked {
-        let window: Vec<FieldSortRanked> = order
+        // Every walked id is one of `ids`; otherwise keep the key path.
+        let window: Option<Vec<FieldSortRanked>> = order
             .into_iter()
-            .filter_map(|id| {
+            .skip(from)
+            .take(size)
+            .map(|id| {
                 let position = ids.binary_search(&id).ok()?;
                 Some(FieldSortRanked {
                     keys: Vec::new(),
@@ -3839,17 +3854,14 @@ fn run_topk_field_sort(
                     score: scores[position],
                 })
             })
-            .skip(from)
-            .take(size)
             .collect();
+        let window = window?;
         let total = ids.len() as u64;
         drop(ids);
         drop(scores);
-        metrics::counter!("surch_field_sort_ordered_terms_total").increment(1);
-        #[cfg(test)]
-        ORDERED_SORT_SERVED.with(|cell| cell.set(cell.get().saturating_add(1)));
         metrics::histogram!("surch_dbg_fsort_keys_us").record(t_phase.elapsed().as_micros() as f64);
-        return field_sort_response(
+        let t_phase = Instant::now();
+        let response = field_sort_response(
             state,
             index,
             request,
@@ -3858,7 +3870,13 @@ fn run_topk_field_sort(
             window,
             total,
             started_at,
-        );
+        )?;
+        metrics::histogram!("surch_dbg_fsort_window_us")
+            .record(t_phase.elapsed().as_micros() as f64);
+        metrics::counter!("surch_field_sort_ordered_terms_total").increment(1);
+        #[cfg(test)]
+        ORDERED_SORT_SERVED.with(|cell| cell.set(cell.get().saturating_add(1)));
+        return Some(response);
     }
     let mut topn = TopN::new(limit, ordering);
     // A match whose document can no longer be read is dropped, as the
@@ -3958,6 +3976,13 @@ fn ordered_sort_field<'r>(
 ) -> Option<(&'r str, bool)> {
     #[cfg(test)]
     if ORDERED_SORT_DISABLED.with(std::cell::Cell::get) {
+        return None;
+    }
+    // Production switch: `SURCH_ORDERED_SORT=0` keeps the `_source` key path.
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| {
+        std::env::var("SURCH_ORDERED_SORT").map_or(true, |value| value.trim() != "0")
+    }) {
         return None;
     }
     let [clause] = request.sort.as_slice() else {

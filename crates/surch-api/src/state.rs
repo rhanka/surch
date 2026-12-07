@@ -6058,8 +6058,12 @@ impl AppState {
     /// internal ids) in the order of `field`'s index terms (bytes order,
     /// reversed when `descending`), ties by ascending id, then the
     /// candidates holding no term of the field, ascending. One read of the
-    /// index for the whole walk. `None` when the walk would read more than
-    /// `max_postings` posting entries (the caller keeps its other path).
+    /// index for the whole walk. `None` (the caller keeps its other path)
+    /// when a candidate is no longer live under this read (the total and
+    /// the window would mix two states of the index), when the term table
+    /// cannot be read, or before decoding a term that would take the walk
+    /// past `max_postings` posting entries (bounded by the term metadata's
+    /// document frequencies, read without the postings).
     ///
     /// The caller proves that each document's sort key is its single term
     /// ([`Self::doc_value_kind`]); this only orders by terms.
@@ -6082,22 +6086,26 @@ impl AppState {
         if limit == 0 || candidates.is_empty() {
             return Some(out);
         }
-        let mut terms = data.index.range_terms(
-            field,
-            std::ops::Bound::Unbounded,
-            std::ops::Bound::Unbounded,
-        );
+        // Review B1: one state of the index for the total and the window.
+        if candidates
+            .iter()
+            .any(|&id| data.uid_for_doc_id(id).is_none())
+        {
+            return None;
+        }
+        // Each term once, bytes order, across every segment (disjoint ids).
+        let mut terms = data.index.term_doc_freqs(field)?;
         if descending {
             terms.reverse();
         }
-        let mut read: usize = 0;
+        let mut read: u64 = 0;
         let mut with_term: Vec<u32> = Vec::new();
-        for term in &terms {
-            let postings = data.index.term_doc_ids(field, term);
-            read = read.saturating_add(postings.len());
-            if read > max_postings {
+        for (term, doc_freq) in &terms {
+            read = read.saturating_add(*doc_freq);
+            if read > max_postings as u64 {
                 return None;
             }
+            let postings = data.index.term_doc_ids(field, term);
             let mut group: Vec<u32> = postings
                 .into_iter()
                 .filter(|id| candidates.binary_search(id).is_ok())
