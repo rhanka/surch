@@ -141,11 +141,12 @@ pub(super) fn run_doc_values_aggregations(
     let query = request.query.as_ref();
     let min_score = request.min_score.filter(|_| scoring_enabled);
     let every_document = query.is_none_or(matches_every_document);
-    if !every_document && !query.is_some_and(candidate_set_is_exact) {
+    let ctx = CandidateCtx::new(state, index);
+    if !every_document && !query.is_some_and(|query| candidate_set_is_exact(query, &ctx)) {
         return None;
     }
     let score_each = min_score.is_some() && constant_score.is_none();
-    if score_each && query.is_some_and(scoring_needs_source) {
+    if score_each && query.is_some_and(|query| scoring_needs_source(query, &ctx)) {
         return None;
     }
     // A source-independent score is a sum of non-negative terms (boosts
@@ -173,7 +174,6 @@ pub(super) fn run_doc_values_aggregations(
     // Candidate ids (internal), `None` = every live document.
     let candidates: Option<Candidates> = match query {
         Some(query) if !every_document => {
-            let ctx = CandidateCtx::new(state, index);
             let candidates = posting_candidates(&ctx, query, None)?;
             if !candidates.exact {
                 *resolved = Some(candidates);
