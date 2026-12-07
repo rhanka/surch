@@ -2958,6 +2958,23 @@ impl DocumentIndex {
         field: &str,
         automaton: &crate::fuzzy::DamerauLevenshteinAutomaton,
     ) -> Vec<crate::fuzzy::FuzzyTermHit> {
+        // Fuzzy DFA lot: compile the query's automaton once for every
+        // segment walk; same hits, edits and order (see
+        // `CompiledFuzzyAutomaton`), the interpreted automaton otherwise.
+        match automaton.compile() {
+            Some(compiled) => self.fuzzy_terms_with(field, &compiled),
+            None => self.fuzzy_terms_with(field, automaton),
+        }
+    }
+
+    fn fuzzy_terms_with<A: crate::fuzzy::FuzzyAutomaton>(
+        &self,
+        field: &str,
+        automaton: &A,
+    ) -> Vec<crate::fuzzy::FuzzyTermHit>
+    where
+        A::State: Clone,
+    {
         if self.segments.len() == 1 {
             return self.segment().terms.fuzzy_terms(field, automaton);
         }
