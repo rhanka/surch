@@ -12,8 +12,10 @@
 //! starts with an empty cache.
 //!
 //!
-//! Activation is explicit for this experimental lot: `SURCH_FUZZY_UNION=1`
-//! (or the per-index test override). Concurrency: reads hold
+//! On by default since the 28.9 M replay (unions of 1.2-5.0 MB per name
+//! field, ~2 s each to build once after open, bulk-link 26 -> 45-50
+//! rows/s); `SURCH_FUZZY_UNION=0` turns it off (or the per-index test
+//! override). Concurrency: reads hold
 //! `&DocumentIndex` under the API store's read guard; the first reader of
 //! a field builds the union under that field's cell lock, concurrent
 //! readers of the same field wait for it, later readers reuse it. Fields
@@ -271,7 +273,8 @@ impl SegmentList {
     /// one (same hits).
     pub(crate) fn fuzzy_union(&self, field: &str) -> Option<Arc<MergedFieldTerms>> {
         let (enabled, budget) = self.union_override.unwrap_or_else(|| {
-            let enabled = std::env::var("SURCH_FUZZY_UNION").is_ok_and(|value| value.trim() == "1");
+            let enabled =
+                std::env::var("SURCH_FUZZY_UNION").map_or(true, |value| value.trim() != "0");
             (enabled, UnionBudget::from_env())
         });
         // No union (and no cache cell) unless at least two segments hold
