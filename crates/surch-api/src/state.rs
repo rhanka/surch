@@ -4043,44 +4043,52 @@ impl InMemoryIndex {
         if field.trim().is_empty() || value.is_empty() {
             return Vec::new();
         }
-        normalized_terms_for_field(value, field, &self.mapping)
-            .into_iter()
-            .map(|token| {
-                let terms = match fuzzy_token_plan(&token, config.fuzziness, config.prefix_length) {
-                    Ok(plan) if plan.max_edits == 0 => {
-                        // Lucene `SingleTermsEnum`: exact term only.
-                        if self.index.term_doc_ids(field, &token).is_empty() {
-                            Vec::new()
-                        } else {
-                            vec![ScoredFuzzyTerm {
-                                term: token.clone(),
-                                edits: 0,
-                                boost: 1.0,
-                            }]
-                        }
-                    }
-                    Ok(plan) => {
-                        let automaton = DamerauLevenshteinAutomaton::new(
-                            &token,
-                            plan.max_edits,
-                            plan.prefix_chars,
-                            config.transpositions,
-                        );
-                        let hits =
-                            self.index
-                                .fuzzy_terms(field, &automaton)
-                                .into_iter()
-                                .map(|hit| FuzzyTermMatch {
-                                    term: hit.term,
-                                    edits: hit.edits,
-                                });
-                        select_top_fuzzy_terms(&token, hits, config.max_expansions)
-                    }
-                    Err(_) => Vec::new(),
-                };
-                FuzzyTokenExpansion { token, terms }
-            })
-            .collect()
+        // Link diagnosis: per-call expansion cost (FST walk + selection).
+        let t_expand = std::time::Instant::now();
+        let expansions: Vec<FuzzyTokenExpansion> =
+            normalized_terms_for_field(value, field, &self.mapping)
+                .into_iter()
+                .map(|token| {
+                    let terms =
+                        match fuzzy_token_plan(&token, config.fuzziness, config.prefix_length) {
+                            Ok(plan) if plan.max_edits == 0 => {
+                                // Lucene `SingleTermsEnum`: exact term only.
+                                if self.index.term_doc_ids(field, &token).is_empty() {
+                                    Vec::new()
+                                } else {
+                                    vec![ScoredFuzzyTerm {
+                                        term: token.clone(),
+                                        edits: 0,
+                                        boost: 1.0,
+                                    }]
+                                }
+                            }
+                            Ok(plan) => {
+                                let automaton = DamerauLevenshteinAutomaton::new(
+                                    &token,
+                                    plan.max_edits,
+                                    plan.prefix_chars,
+                                    config.transpositions,
+                                );
+                                let hits =
+                                    self.index.fuzzy_terms(field, &automaton).into_iter().map(
+                                        |hit| FuzzyTermMatch {
+                                            term: hit.term,
+                                            edits: hit.edits,
+                                        },
+                                    );
+                                select_top_fuzzy_terms(&token, hits, config.max_expansions)
+                            }
+                            Err(_) => Vec::new(),
+                        };
+                    FuzzyTokenExpansion { token, terms }
+                })
+                .collect();
+        metrics::histogram!("surch_dbg_fuzzy_expand_us")
+            .record(t_expand.elapsed().as_micros() as f64);
+        metrics::histogram!("surch_dbg_fuzzy_expand_terms")
+            .record(expansions.iter().map(|e| e.terms.len()).sum::<usize>() as f64);
+        expansions
     }
 
     /// MVP L1: exact candidate set of a fuzzy clause from the postings of
@@ -4105,11 +4113,14 @@ impl InMemoryIndex {
         // intersected with it before any union, so nothing larger than
         // `within` is materialised. Same ascending-unique result, restricted
         // to `within` when given.
+        let t_postings = std::time::Instant::now();
+        let mut decoded_ids = 0usize;
         let mut matches: Option<Vec<u32>> = None;
         for expansion in &expansions {
             let mut current: Vec<u32> = Vec::new();
             for scored in &expansion.terms {
                 let ids = self.index.term_doc_ids(field, &scored.term);
+                decoded_ids += ids.len();
                 match within {
                     Some(within) => current.extend(sorted_intersection(&ids, within)),
                     None => current.extend_from_slice(&ids),
@@ -4126,6 +4137,9 @@ impl InMemoryIndex {
                 break;
             }
         }
+        metrics::histogram!("surch_dbg_fuzzy_recall_postings_us")
+            .record(t_postings.elapsed().as_micros() as f64);
+        metrics::histogram!("surch_dbg_fuzzy_recall_decoded_ids").record(decoded_ids as f64);
         matches.unwrap_or_default()
     }
 
