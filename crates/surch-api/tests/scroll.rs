@@ -215,3 +215,60 @@ async fn scroll_unknown_id_returns_404() {
         "OpenSearch-shaped error envelope"
     );
 }
+
+/// A scroll id Surch could not have issued is rejected as ES 8.6.1 does
+/// (es-oracle pass 6, `invalid_scroll_id`): 400 "Cannot parse scroll id",
+/// caused by the decoder or the first length check.
+#[tokio::test]
+async fn scroll_unparsable_id_returns_the_es_400() {
+    let router = app_router();
+    seed_five_docs(&router).await;
+    let cases = [
+        (
+            "abc",
+            serde_json::json!({"type": "e_o_f_exception",
+                               "reason": "tried to read: 105 bytes but only 1 remaining"}),
+        ),
+        (
+            "ab+c",
+            serde_json::json!({"type": "illegal_argument_exception",
+                               "reason": "Illegal base64 character 2b"}),
+        ),
+        (
+            "abcde",
+            serde_json::json!({"type": "illegal_argument_exception",
+                               "reason": "Last unit does not have enough valid bits"}),
+        ),
+    ];
+    for (id, cause) in cases {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/_search/scroll")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"scroll": "1m", "scroll_id": id}).to_string(),
+                    ))
+                    .expect("request should build"),
+            )
+            .await
+            .expect("router should respond");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{id}");
+        assert_eq!(
+            response_json(response).await,
+            serde_json::json!({
+                "error": {
+                    "root_cause": [{"type": "illegal_argument_exception",
+                                    "reason": "Cannot parse scroll id"}],
+                    "type": "illegal_argument_exception",
+                    "reason": "Cannot parse scroll id",
+                    "caused_by": cause
+                },
+                "status": 400
+            }),
+            "{id}"
+        );
+    }
+}

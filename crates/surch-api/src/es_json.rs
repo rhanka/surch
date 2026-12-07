@@ -494,3 +494,138 @@ mod tests {
         assert_eq!(std::mem::size_of::<serde_json::Value>(), 72);
     }
 }
+
+/// Whether ES 8.6.1 surely rejects `text` as a date of a field formatted
+/// with `format` (the declared `||` list). `None`: ES accepts it, or Surch
+/// cannot decide it (date math, a format Surch does not read like Java,
+/// digits that only a value check could refuse): never a false rejection.
+/// `Some(cause)`: every alternative fails on a non-digit or a literal;
+/// `cause` is Java's `DateTimeParseException` message for a single format
+/// (Java reports the start of the failing field), `None` for a list.
+pub(crate) fn date_bound_rejection(text: &str, format: &str) -> Option<Option<String>> {
+    if text.trim_start().starts_with("now") || text.contains("||") {
+        return None;
+    }
+    let alternatives: Vec<&str> = format.split("||").map(str::trim).collect();
+    let mut first_failure = None;
+    for name in &alternatives {
+        let pattern = match *name {
+            "basic_date" => "yyyyMMdd",
+            "strict_date" | "strict_year_month_day" => "yyyy-MM-dd",
+            "strict_year_month" => "yyyy-MM",
+            "strict_year" => "yyyy",
+            other if fixed_date_pattern(other) => other,
+            _ => return None,
+        };
+        let index = java_parse_failure_index(text, pattern)?;
+        first_failure.get_or_insert(index);
+    }
+    let index = first_failure?;
+    Some(
+        (alternatives.len() == 1)
+            .then(|| format!("Text '{text}' could not be parsed at index {index}")),
+    )
+}
+
+/// A pattern Java reads with fixed-width fields: `yyyy` / `uuuu`
+/// immediately followed by `MM` or `dd` (adjacent value parsing: no
+/// longer year), `MM`, `dd`, and non-letter literals.
+fn fixed_date_pattern(pattern: &str) -> bool {
+    let bytes = pattern.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let c = bytes[index];
+        let mut run = 1;
+        while index + run < bytes.len() && bytes[index + run] == c {
+            run += 1;
+        }
+        let ok = match c {
+            b'y' | b'u' => {
+                run == 4
+                    && bytes
+                        .get(index + run)
+                        .is_some_and(|next| matches!(next, b'M' | b'd'))
+            }
+            b'M' | b'd' => run == 2,
+            b'\'' => false,
+            other => !other.is_ascii_alphabetic(),
+        };
+        if !ok {
+            return false;
+        }
+        index += run;
+    }
+    true
+}
+
+/// Where Java's `DateTimeFormatter` stops on `text` for a fixed-width
+/// pattern: the start of the first field that does not hold its digits,
+/// or the first mismatching literal. `None` when every field reads its
+/// digits (ES may then still accept or refuse on the values).
+fn java_parse_failure_index(text: &str, pattern: &str) -> Option<usize> {
+    let text = text.as_bytes();
+    let pat = pattern.as_bytes();
+    let (mut ti, mut pi) = (0, 0);
+    while pi < pat.len() {
+        let c = pat[pi];
+        let mut run = 1;
+        while pi + run < pat.len() && pat[pi + run] == c {
+            run += 1;
+        }
+        if c.is_ascii_alphabetic() {
+            let digits = text.get(ti..ti + run);
+            if !digits.is_some_and(|d| d.iter().all(u8::is_ascii_digit)) {
+                return Some(ti);
+            }
+            ti += run;
+        } else {
+            for _ in 0..run {
+                if text.get(ti) != Some(&c) {
+                    return Some(ti);
+                }
+                ti += 1;
+            }
+        }
+        pi += run;
+    }
+    None
+}
+
+#[cfg(test)]
+mod date_bound_rejection_tests {
+    use super::date_bound_rejection;
+
+    #[test]
+    fn rejects_like_es_and_never_guesses() {
+        // es-oracle pass 6, `range_unparsable_date`.
+        assert_eq!(
+            date_bound_rejection("1930-13-45", "yyyyMMdd"),
+            Some(Some(
+                "Text '1930-13-45' could not be parsed at index 4".to_owned()
+            ))
+        );
+        assert_eq!(
+            date_bound_rejection("1930/01/01", "strict_date"),
+            Some(Some(
+                "Text '1930/01/01' could not be parsed at index 4".to_owned()
+            ))
+        );
+        assert_eq!(
+            date_bound_rejection("abc", "yyyyMMdd||strict_date"),
+            Some(None)
+        );
+        assert_eq!(date_bound_rejection("19300101", "yyyyMMdd"), None);
+        assert_eq!(
+            date_bound_rejection("1930-01-01", "yyyyMMdd||strict_date"),
+            None
+        );
+        // Digits everywhere: only a value check could refuse it.
+        assert_eq!(date_bound_rejection("19301345", "yyyyMMdd"), None);
+        // Undecidable: date math, a long year, a time pattern, epoch.
+        assert_eq!(date_bound_rejection("now-1y/d", "yyyyMMdd"), None);
+        assert_eq!(date_bound_rejection("1930-01-01||+1M", "yyyyMMdd"), None);
+        assert_eq!(date_bound_rejection("12345-01-01", "yyyy-MM-dd"), None);
+        assert_eq!(date_bound_rejection("x", "yyyy-MM-dd HH:mm"), None);
+        assert_eq!(date_bound_rejection("x", "yyyyMMdd||epoch_millis"), None);
+    }
+}
