@@ -34,7 +34,7 @@ use super::{
 };
 use crate::{
     app_router_with_state,
-    state::{prefix_is_exact, AppState},
+    state::{prefix_is_exact, take_probed_terms_for_test, AppState},
     AppRouterState,
 };
 
@@ -1540,6 +1540,7 @@ fn birth_year_prefix_is_exact_and_the_link_block_takes_the_topk_path() {
                     "{layout:?} prefix {year}"
                 );
             }
+            take_probed_terms_for_test();
             for (label, body) in &link_shapes {
                 let request = parse_search_request(&body.to_string()).expect("link parses");
                 take_exact_bool_topk_served_for_test();
@@ -1565,6 +1566,18 @@ fn birth_year_prefix_is_exact_and_the_link_block_takes_the_topk_path() {
                         .is_some_and(|hits| !hits.is_empty()),
                     "{label} ({layout:?}) matched nothing"
                 );
+            }
+            // Link lot 5: on disk-backed postings the restricted fuzzy
+            // recall reads frequent expansions block by block; a single RAM
+            // segment never takes that path (the multi-segment layout may,
+            // depending on how its sealed segments are stored).
+            let probed = take_probed_terms_for_test();
+            match layout {
+                Layout::DiskBacked => {
+                    assert!(probed > 0, "{layout:?}: no term probed block by block");
+                }
+                Layout::SingleRam => assert_eq!(probed, 0, "{layout:?}: RAM postings probed"),
+                Layout::MultiSegment => {}
             }
         });
     }
