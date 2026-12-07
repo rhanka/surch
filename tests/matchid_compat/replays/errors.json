@@ -424,7 +424,7 @@
     {
       "name": "valid_range_epoch_gt_exact",
       "category": "valid",
-      "description": "epoch millis: gt the exact midnight of 19570329 excludes that document",
+      "description": "epoch millis: gt rounds up, a negative integer one millisecond lower, so the 19570329 midnight is still included (ES observed)",
       "request": {
         "method": "POST",
         "path": "/deces/_search",
@@ -450,7 +450,7 @@
     {
       "name": "valid_range_epoch_lte_exact",
       "category": "valid",
-      "description": "epoch millis: lte the exact midnight of 19570329 includes that document",
+      "description": "epoch millis: lte rounds up, a negative integer one millisecond lower, so the 19570329 midnight is excluded (ES observed)",
       "request": {
         "method": "POST",
         "path": "/deces/_search",
@@ -474,9 +474,9 @@
       }
     },
     {
-      "name": "valid_range_epoch_lte_fraction",
-      "category": "valid",
-      "description": "epoch millis: a fraction floors (-402710400000.5 is -402710400001, excluding 19570329)",
+      "name": "range_epoch_double_exponent",
+      "category": "error",
+      "description": "a JSON double prints as -4.027104000005E11 (Double.toString), which epoch_millis refuses (ES observed)",
       "request": {
         "method": "POST",
         "path": "/deces/_search",
