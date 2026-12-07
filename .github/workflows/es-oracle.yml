@@ -209,6 +209,31 @@ jobs:
           kill "$(cat surch5.pid)" || true
           cat reports/b1-oracle-null-sort.json || echo '{"error":"report missing"}'
           exit "$rc"
+      - name: Reset Elasticsearch indices (pass 6)
+        if: always()
+        continue-on-error: true
+        run: curl -fsS -XDELETE 'http://127.0.0.1:9200/_all?expand_wildcards=all' || true
+      - name: Oracle pass 6 — error responses (non-blocking)
+        if: always()
+        continue-on-error: true
+        run: |
+          set -u
+          SURCH_HOST=127.0.0.1 SURCH_PORT=7705 SURCH_ELASTIC_PRODUCT_COMPAT=1 \
+            env $SURCH_EXTRA_ENV ./target/release/surch-api > reports/surch-pass6.log 2>&1 &
+          echo $! > surch6.pid
+          until curl -fsS http://127.0.0.1:7705/ >/dev/null 2>&1; do sleep 0.5; done
+          rc=0
+          ./target/release/b1_oracle \
+            --url-surch http://127.0.0.1:7705 \
+            --url-es http://127.0.0.1:9200 \
+            --mapping tests/matchid_compat/deces/mapping_real.json \
+            --slice tests/matchid_compat/deces/slice-null-sort.ndjson.gz \
+            --replay tests/matchid_compat/replays/errors.json \
+            --strict-hits \
+            --out reports/b1-oracle-errors.json || rc=$?
+          kill "$(cat surch6.pid)" || true
+          cat reports/b1-oracle-errors.json || echo '{"error":"report missing"}'
+          exit "$rc"
       - name: Step summary
         if: always()
         run: |
@@ -216,7 +241,7 @@ jobs:
             echo "## es-oracle (${GITHUB_SHA})"
             echo
             echo "Elasticsearch: $(jq -r '.version.number' es-version.json 2>/dev/null || echo unknown)"
-            for f in reports/b1-oracle-mapping.json reports/b1-oracle-mapping-real.json reports/b1-oracle-deces-backend.json reports/b1-oracle-dynamic-strings.json reports/b1-oracle-null-sort.json; do
+            for f in reports/b1-oracle-mapping.json reports/b1-oracle-mapping-real.json reports/b1-oracle-deces-backend.json reports/b1-oracle-dynamic-strings.json reports/b1-oracle-null-sort.json reports/b1-oracle-errors.json; do
               echo
               echo "### $(basename "$f")"
               echo '```json'
