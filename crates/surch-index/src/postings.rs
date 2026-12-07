@@ -4022,6 +4022,7 @@ impl TermDictionary {
                 });
             }
         }
+        crate::fuzzy::record_segment_walk(out.len());
         out
     }
 
