@@ -582,9 +582,29 @@ Owner decisions relayed by matchid (2026-11-16):
       restricted reads of fuzzy expansions) REJECTED, not merged: no
       disk read to save; concurrent replay (calm host, cache evicted)
       link 10.6 vs 13.9 rows/s, search p95 5.04 vs 3.20 s against main.
-    - [ ] Remaining link CPU (~80 ms per row warm: recall ~40, score
-      ~35): prepared fuzzy scoring (design lot 3), per-chunk expansion
-      cache (lot 4).
+    - [x] Link lot 3 (`c6dc66d` + review fix): each fuzzy clause is
+      expanded once per query (candidate resolution hands its expansions
+      to scoring). Diagnosis (branch `link-diag2`): expansion was ~56 of
+      ~72 ms CPU per row, computed twice. 100 rows warm 8.0 -> 4.3 s,
+      score 35 -> 5.7 ms per row. Concurrent replay A-B-A-B (4608 MiB,
+      cache evicted): link 14.37 / 21.41 / 13.32 rows/s (main / lot 3 /
+      main), search p95 3.20 / 3.40 / 3.55 s (load noise; a loaded lot 3
+      run gave 4.94 s). es-oracle unchanged. GPT-6.2 review: F2 key
+      collision and F3 borrow fixed; F1 (one snapshot for candidates and
+      scoring) tracked below.
+    - [ ] One read snapshot for candidate resolution and scoring (lot 3
+      review F1, pre-existing: separate read guards, a concurrent refresh
+      in between mixes generations).
+    - [ ] Fuzzy expansion walk (diagnosis branch `link-diag3`): 2-edit
+      name tokens cost 17.9 ms each, 238 k transitions over 8 segment
+      walks, raw hits x3.8 the unique terms; dates and 1-edit tokens are
+      negligible; per-chunk cache hit rate only 10 % (40 % over 2 500
+      rows).
+      - [ ] Compiled fuzzy automaton (branch `fuzzy-dfa`, `8ba4f41`):
+        100 rows warm 4.29 -> 3.97 s, recall 36 -> 27.7 ms per row;
+        es-oracle unchanged; replay and review pending.
+      - [ ] Merged per-field dictionary for the fuzzy walk (one walk
+        instead of 8): design queued (GPT-6.2).
     - [ ] Open-time read amplification (31-33 GB for an 11 GB volume,
       25 s calm, 114-189 s loaded): see docs/ops/volume-breakdown-29m.md.
     - [ ] Required clauses resolved in query order (lot 1 review F4):
