@@ -921,28 +921,41 @@ fn posting_candidates(
     within: Option<&BTreeSet<u32>>,
 ) -> Option<Candidates> {
     let (state, index) = (ctx.state, ctx.index);
+    // Link lot 1: a postings-backed leaf given `within` returns only its
+    // matches inside `within` (the contract term-scan clauses already
+    // follow): every caller intersects the result with a subset of `within`,
+    // so the final candidate set is unchanged, but nothing larger than
+    // `within` is materialised.
+    let within_ids: Option<Vec<u32>> = within.map(|set| set.iter().copied().collect());
+    let restrict = |ids: Vec<u32>| -> BTreeSet<u32> {
+        match &within_ids {
+            Some(within) => crate::state::sorted_intersection(&ids, within)
+                .into_iter()
+                .collect(),
+            None => ids.into_iter().collect(),
+        }
+    };
     // Optimisation #10 (beat-ES): candidate resolution + intersection works on
     // internal `u32` doc-ids (cheap integer compares, no allocation) instead of
     // public `_id` `BTreeSet<String>` (which clones a `String` per matching doc
     // — tens of thousands per clause per query on common name terms, the deces
     // 87 ms residual). Public ids are resolved only for the final top-K window.
     match query {
-        SearchQuery::Term { field, value } => Some(Candidates::exact(
-            state
-                .documents_for_term_internal(index, field, value)
-                .into_iter()
-                .collect(),
-        )),
+        SearchQuery::Term { field, value } => Some(Candidates::exact(restrict(
+            state.documents_for_term_internal(index, field, value),
+        ))),
         SearchQuery::Match {
             field,
             value,
             operator,
-        } => Some(Candidates::exact(
-            state
-                .documents_for_match_internal(index, field, value, *operator == MatchOperator::And)
-                .into_iter()
-                .collect(),
-        )),
+        } => Some(Candidates::exact(restrict(
+            state.documents_for_match_internal(
+                index,
+                field,
+                value,
+                *operator == MatchOperator::And,
+            ),
+        ))),
         // A6 phase 2: `index_prefixes` write-time prefix postings turn a
         // length-bounded `prefix` query into a direct lookup. Outside the
         // declared `[min_chars..=max_chars]` window (or absent mapping)
@@ -953,7 +966,7 @@ fn posting_candidates(
         SearchQuery::Prefix { field, value } => state
             .documents_for_prefix_internal(index, field, value)
             .map(|ids| Candidates {
-                ids: ids.into_iter().collect(),
+                ids: restrict(ids),
                 exact: false,
             }),
         SearchQuery::MultiMatch {
@@ -992,6 +1005,7 @@ fn posting_candidates(
                     value,
                     fuzzy_config(*fuzziness, *prefix_length, *max_expansions, *transpositions),
                     *operator == MatchOperator::And,
+                    within_ids.as_deref(),
                 )
                 .into_iter()
                 .collect(),
@@ -1255,33 +1269,61 @@ fn bool_generic_candidates(
             }
         };
 
-    let mut sets: Vec<BTreeSet<u32>> = Vec::new();
+    // Link lot 1: the required sets are resolved one after the other, each
+    // restricted to the intersection so far (`posting_candidates` with
+    // `within`), so a broad clause (a fuzzy frequent first name, a year
+    // prefix) only tests membership against the documents still in play
+    // instead of materialising its whole match set. A `minimum_should_match:
+    // 1` disjunction of plain `term`/`match` clauses (the deces link
+    // `should: [NOM, DATE_NAISSANCE]`, typically far smaller than the
+    // required fuzzy clauses) drives. The intersection of the same sets is
+    // unchanged; only the order and the size of the intermediates change.
+    let should_drives = should_restricts
+        && !should_scans
+        && minimum_should_match == 1
+        && should
+            .iter()
+            .all(|clause| matches!(clause, SearchQuery::Term { .. } | SearchQuery::Match { .. }));
+    let mut running: Option<BTreeSet<u32>> = None;
+    let absorb = |running: &mut Option<BTreeSet<u32>>, current: BTreeSet<u32>| -> bool {
+        *running = Some(match running.take() {
+            Some(previous) => intersect_candidates(previous, current),
+            None => current,
+        });
+        running.as_ref().is_some_and(BTreeSet::is_empty)
+    };
+    if should_drives {
+        if let Some(should_sets) = resolve_should(within, &mut exact) {
+            used_postings = true;
+            for current in should_sets {
+                if absorb(&mut running, current) {
+                    // Every required set is a superset of the matches
+                    // within `within`: an empty intersection is exact.
+                    return Some(Candidates::exact(BTreeSet::new()));
+                }
+            }
+        }
+    }
     for clause in cheap {
-        match posting_candidates(ctx, clause, within) {
+        match posting_candidates(ctx, clause, running.as_ref().or(within)) {
             Some(candidates) => {
                 exact &= candidates.exact;
-                sets.push(candidates.ids);
+                used_postings = true;
+                if absorb(&mut running, candidates.ids) {
+                    return Some(Candidates::exact(BTreeSet::new()));
+                }
             }
             None => exact = false,
         }
     }
-    if should_restricts && !should_scans {
-        if let Some(should_sets) = resolve_should(within, &mut exact) {
-            sets.extend(should_sets);
-        }
-    }
-    used_postings |= !sets.is_empty();
-    sets.sort_by_key(BTreeSet::len);
-    let mut running: Option<BTreeSet<u32>> = None;
-    for current in sets {
-        running = Some(match running {
-            Some(previous) => intersect_candidates(previous, current),
-            None => current,
-        });
-        if running.as_ref().is_some_and(BTreeSet::is_empty) {
-            // Every required set is a superset of the matches within
-            // `within`: an empty intersection is the exact answer.
-            return Some(Candidates::exact(BTreeSet::new()));
+    if should_restricts && !should_scans && !should_drives {
+        if let Some(should_sets) = resolve_should(running.as_ref().or(within), &mut exact) {
+            used_postings = true;
+            for current in should_sets {
+                if absorb(&mut running, current) {
+                    return Some(Candidates::exact(BTreeSet::new()));
+                }
+            }
         }
     }
 
