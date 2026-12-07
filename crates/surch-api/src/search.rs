@@ -2241,16 +2241,13 @@ fn validate_range_dates(
                 .into_iter()
                 .flatten()
             {
-                let text: std::borrow::Cow<'_, str> = match bound {
-                    RangeValue::Text(text) => text.as_str().into(),
-                    RangeValue::Number(number) if number.fract() == 0.0 => {
-                        range_number_text(*number).into()
-                    }
-                    RangeValue::Number(_) => continue,
+                // A number is epoch milliseconds for ES: never refused.
+                let RangeValue::Text(text) = bound else {
+                    continue;
                 };
-                if let Some(cause) = crate::es_json::date_bound_rejection(&text, format) {
+                if let Some(cause) = crate::es_json::date_bound_rejection(text, format) {
                     return Err(OpenSearchError::date_bound_failure(
-                        index, &text, format, cause,
+                        index, text, format, cause,
                     ));
                 }
             }
@@ -10806,11 +10803,24 @@ pub fn range_field_matches(
     false
 }
 
-/// Parses a `range` bound (numeric or text) to a [`NaiveDate`] using the
-/// field `format`. A textual bound starting with `now` is date-math.
-fn range_value_to_date(value: &RangeValue, format: &str) -> Option<NaiveDate> {
+/// Parses a `range` bound to the day it compares with. A text bound is
+/// read with the field `format` (`now` is date math). A JSON number is
+/// epoch milliseconds whatever the format (ES 8.6.1 `DateFieldMapper`,
+/// es-oracle pass 6 `valid_range_numeric_bound`: `gte: 19320101` is
+/// 1970-01-01T05:22, not 1932): the day is rounded up (`ceil`) or down so
+/// that day-midnight values compare as their milliseconds would.
+fn range_value_to_date(value: &RangeValue, format: &str, ceil: bool) -> Option<NaiveDate> {
     match value {
-        RangeValue::Number(n) => parse_date_value(&(*n as i64).to_string(), format),
+        RangeValue::Number(n) => {
+            let millis = n.trunc();
+            if !millis.is_finite() {
+                return None;
+            }
+            let millis = millis as i64;
+            let day = millis.div_euclid(MILLIS_PER_DAY)
+                + i64::from(ceil && millis.rem_euclid(MILLIS_PER_DAY) != 0);
+            NaiveDate::from_ymd_opt(1970, 1, 1)?.checked_add_signed(Duration::days(day))
+        }
         RangeValue::Text(s) => parse_date_value(s, format),
     }
 }
@@ -10818,28 +10828,28 @@ fn range_value_to_date(value: &RangeValue, format: &str) -> Option<NaiveDate> {
 /// Inclusive/exclusive `date` comparison in calendar (day) granularity.
 fn date_in_bounds(value: NaiveDate, bounds: &RangeBounds, format: &str) -> bool {
     if let Some(b) = &bounds.gt {
-        match range_value_to_date(b, format) {
+        match range_value_to_date(b, format, false) {
             Some(d) if value <= d => return false,
             None => return false,
             _ => {}
         }
     }
     if let Some(b) = &bounds.gte {
-        match range_value_to_date(b, format) {
+        match range_value_to_date(b, format, true) {
             Some(d) if value < d => return false,
             None => return false,
             _ => {}
         }
     }
     if let Some(b) = &bounds.lt {
-        match range_value_to_date(b, format) {
+        match range_value_to_date(b, format, true) {
             Some(d) if value >= d => return false,
             None => return false,
             _ => {}
         }
     }
     if let Some(b) = &bounds.lte {
-        match range_value_to_date(b, format) {
+        match range_value_to_date(b, format, false) {
             Some(d) if value > d => return false,
             None => return false,
             _ => {}
@@ -11945,6 +11955,66 @@ mod a7_date_tests {
             parse_date_value("19410813", "yyyyMMdd||epoch_millis"),
             Some(ymd(1941, 8, 13))
         );
+    }
+
+    #[test]
+    fn date_numeric_bounds_are_epoch_milliseconds() {
+        let bound =
+            |gt: Option<f64>, gte: Option<f64>, lt: Option<f64>, lte: Option<f64>| RangeBounds {
+                gt: gt.map(RangeValue::Number),
+                gte: gte.map(RangeValue::Number),
+                lt: lt.map(RangeValue::Number),
+                lte: lte.map(RangeValue::Number),
+                format: None,
+            };
+        // es-oracle pass 6: `gte: 19320101` is 1970-01-01T05:22.
+        assert!(!date_in_bounds(
+            ymd(1932, 1, 1),
+            &bound(None, Some(19_320_101.0), None, None),
+            "yyyyMMdd"
+        ));
+        assert!(!date_in_bounds(
+            ymd(1970, 1, 1),
+            &bound(None, Some(19_320_101.0), None, None),
+            "yyyyMMdd"
+        ));
+        assert!(date_in_bounds(
+            ymd(1970, 1, 2),
+            &bound(None, Some(19_320_101.0), None, None),
+            "yyyyMMdd"
+        ));
+        // Midnight values against exact millisecond bounds.
+        let epoch = ymd(1970, 1, 1);
+        assert!(date_in_bounds(
+            epoch,
+            &bound(None, Some(0.0), None, None),
+            "yyyyMMdd"
+        ));
+        assert!(!date_in_bounds(
+            epoch,
+            &bound(Some(0.0), None, None, None),
+            "yyyyMMdd"
+        ));
+        assert!(date_in_bounds(
+            epoch,
+            &bound(None, None, Some(1.0), None),
+            "yyyyMMdd"
+        ));
+        assert!(!date_in_bounds(
+            epoch,
+            &bound(None, None, Some(0.0), None),
+            "yyyyMMdd"
+        ));
+        assert!(!date_in_bounds(
+            epoch,
+            &bound(None, None, None, Some(-1.0)),
+            "yyyyMMdd"
+        ));
+        assert!(date_in_bounds(
+            ymd(1969, 12, 31),
+            &bound(None, None, None, Some(-1.0)),
+            "yyyyMMdd"
+        ));
     }
 
     #[test]
