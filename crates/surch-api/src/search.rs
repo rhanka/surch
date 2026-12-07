@@ -1444,18 +1444,16 @@ fn is_surch_scroll_id(id: &str) -> bool {
 /// (`TransportSearchHelper.parseScrollId`): 400
 /// `illegal_argument_exception` "Cannot parse scroll id", caused by what
 /// the URL-safe base64 decoder or the first `readString` length check
-/// raised. The cause is written only for those two reproducible cases.
-fn scroll_id_parse_error(id: &str) -> OpenSearchError {
-    OpenSearchError::request(
-        StatusCode::BAD_REQUEST,
-        "illegal_argument_exception",
-        "Cannot parse scroll id",
-        scroll_id_parse_cause(id),
-    )
-}
-
+/// raised; `None` for the failures not reproduced (padding, later reads).
 fn scroll_id_parse_cause(id: &str) -> Option<(&'static str, String)> {
-    // Java `Base64.getUrlDecoder().decode(String)` (ISO-8859-1 bytes).
+    // Java `Base64.getUrlDecoder().decode(String)` (ISO-8859-1 bytes):
+    // `decodedOutLength` first refuses a single byte.
+    if id.chars().count() == 1 {
+        return Some((
+            "illegal_argument_exception",
+            "Input byte[] should at least have 2 bytes for base64 bytes".to_owned(),
+        ));
+    }
     let mut sextets = Vec::with_capacity(id.len());
     for ch in id.chars() {
         let byte = u32::from(ch);
@@ -1468,11 +1466,17 @@ fn scroll_id_parse_cause(id: &str) -> Option<(&'static str, String)> {
             0x5f => 63,
             // Padding has its own rules: no cause written.
             0x3d => return None,
+            // `Integer.toString(src[sp - 1], 16)` of a signed byte.
             other => {
+                let hex = if other >= 0x80 {
+                    format!("-{:x}", 0x100 - other)
+                } else {
+                    format!("{other:x}")
+                };
                 return Some((
                     "illegal_argument_exception",
-                    format!("Illegal base64 character {other:x}"),
-                ))
+                    format!("Illegal base64 character {hex}"),
+                ));
             }
         };
         sextets.push(value);
@@ -1679,8 +1683,18 @@ pub async fn scroll_handler(
         Err(error) => return error.into_response(),
     };
 
+    // 400 only when the decoding failure is reproduced: any other id
+    // (one ES might parse) keeps the missing-context 404.
     if !is_surch_scroll_id(&request.scroll_id) {
-        return scroll_id_parse_error(&request.scroll_id).into_response();
+        if let Some(cause) = scroll_id_parse_cause(&request.scroll_id) {
+            return OpenSearchError::request(
+                StatusCode::BAD_REQUEST,
+                "illegal_argument_exception",
+                "Cannot parse scroll id",
+                Some(cause),
+            )
+            .into_response();
+        }
     }
     let Some(mut ctx) = state.scroll_table.take(&request.scroll_id) else {
         return OpenSearchError::new(
@@ -2159,14 +2173,47 @@ pub fn validate_sort_fields(
             }
         }
     }
-    if let Some(query) = &request.query {
-        for index in indices {
+    // One index only: across several, ES fails the shards whose mapping
+    // refuses the bound and may still answer from the others (partial
+    // results), which Surch does not represent.
+    if let (Some(query), [index]) = (&request.query, indices) {
+        if query_has_range(query) {
             if let Some(mapping) = state.index_mapping(index) {
                 validate_range_dates(&mapping, index, query)?;
             }
         }
     }
     Ok(())
+}
+
+/// Whether `query` holds a `range` clause [`validate_range_dates`] reads
+/// (no mapping lookup for the requests without one).
+fn query_has_range(query: &SearchQuery) -> bool {
+    match query {
+        SearchQuery::Range { .. } => true,
+        SearchQuery::Bool {
+            must,
+            filter,
+            must_not,
+            should,
+            ..
+        } => must
+            .iter()
+            .chain(filter)
+            .chain(must_not)
+            .chain(should)
+            .any(query_has_range),
+        SearchQuery::FunctionScore {
+            inner, functions, ..
+        } => {
+            query_has_range(inner)
+                || functions
+                    .iter()
+                    .filter_map(|function| function.filter.as_deref())
+                    .any(query_has_range)
+        }
+        _ => false,
+    }
 }
 
 /// ES 8.6.1 refuses a `range` bound on a `date` field that the field's
@@ -2194,10 +2241,10 @@ fn validate_range_dates(
                 .into_iter()
                 .flatten()
             {
-                let text = match bound {
-                    RangeValue::Text(text) => text.clone(),
+                let text: std::borrow::Cow<'_, str> = match bound {
+                    RangeValue::Text(text) => text.as_str().into(),
                     RangeValue::Number(number) if number.fract() == 0.0 => {
-                        range_number_text(*number)
+                        range_number_text(*number).into()
                     }
                     RangeValue::Number(_) => continue,
                 };
@@ -7616,7 +7663,9 @@ fn parse_min_score(value: &Value) -> Result<f64, OpenSearchError> {
             "`min_score` must be a non-negative finite number",
         ));
     }
-    Ok(n)
+    // ES reads the threshold with `parser.floatValue()`: compare scores
+    // against its `float`.
+    Ok(f64::from(n as f32))
 }
 
 fn parse_highlight(value: &Value) -> Result<HighlightRequest, OpenSearchError> {
@@ -8146,8 +8195,15 @@ fn es_unknown_query_error(body: &str, name: &str) -> OpenSearchError {
         es_did_you_mean(name, ES_QUERY_NAMES)
     );
     let location = crate::json_locate::members(body).and_then(|members| {
+        // A query object sits under `query`, a `bool` clause or a
+        // function-score / filter wrapper: not a homonymous field.
         members.into_iter().find(|member| {
-            member.key == name && member.kind == crate::json_locate::TokenKind::StartObject
+            member.key == name
+                && member.kind == crate::json_locate::TokenKind::StartObject
+                && matches!(
+                    member.parent_key.as_deref(),
+                    Some("query" | "must" | "filter" | "must_not" | "should" | "post_filter")
+                )
         })
     });
     let Some(member) = location else {
@@ -8635,6 +8691,8 @@ pub fn parse_range_bounds(value: &Value) -> Result<RangeBounds, OpenSearchError>
 
     for (key, raw) in object {
         if key == "format" {
+            // Same value check as before the query format was kept.
+            parse_range_bound_value(raw)?;
             bounds.format = raw.as_str().map(str::to_owned);
             continue;
         }
@@ -10112,12 +10170,17 @@ fn fuzzy_result<T>(result: Result<T, impl std::fmt::Display>) -> Result<T, OpenS
 }
 
 fn parse_non_negative_integer(field: &str, value: &Value) -> Result<u64, OpenSearchError> {
-    // ES `SearchSourceBuilder.from/size`.
+    // ES `SearchSourceBuilder.from` / `size` (their messages differ).
     if let Some(negative) = value.as_i64().filter(|number| *number < 0) {
+        let reason = if field == "from" {
+            format!("[from] parameter cannot be negative but was [{negative}]")
+        } else {
+            format!("[{field}] parameter cannot be negative, found [{negative}]")
+        };
         return Err(OpenSearchError::request(
             StatusCode::BAD_REQUEST,
             "illegal_argument_exception",
-            format!("[{field}] parameter cannot be negative, found [{negative}]"),
+            reason,
             None,
         ));
     }

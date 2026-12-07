@@ -1,6 +1,8 @@
 //! Locations of object members in a raw JSON body, as Jackson reports
-//! them in ES 8.6.1 parse errors (`[line:col]`, both 1-based, the column
-//! counted in characters, at the start of the member's value token).
+//! them in ES 8.6.1 parse errors (`[line:col]`, both 1-based, at the start
+//! of the member's value token). ES hands the UTF-8 body bytes to Jackson's
+//! `UTF8StreamJsonParser`: columns count bytes, and `\r`, `\n` and
+//! `\r\n` each end one line.
 //!
 //! Only used once a request is already refused, to word the error as ES
 //! does: the hot path never scans the body twice.
@@ -79,11 +81,19 @@ impl Scanner {
     fn bump(&mut self) -> Option<char> {
         let c = self.peek()?;
         self.at += 1;
-        if c == '\n' {
-            self.line += 1;
-            self.col = 1;
-        } else {
-            self.col += 1;
+        match c {
+            '\r' => {
+                self.line += 1;
+                self.col = 1;
+                if self.peek() == Some('\n') {
+                    self.at += 1;
+                }
+            }
+            '\n' => {
+                self.line += 1;
+                self.col = 1;
+            }
+            _ => self.col += c.len_utf8(),
         }
         Some(c)
     }
@@ -220,5 +230,11 @@ mod tests {
         assert_eq!((filter.depth, filter.line, filter.col), (3, 2, 32));
         assert_eq!(nested[0].key, "a\"b");
         assert!(members("{\"a\":").is_none());
+        // Bytes, not characters; CR, LF and CRLF end one line each.
+        let accents = members("{\"é\":1,\"x\":2}").unwrap();
+        assert_eq!((accents[1].line, accents[1].col), (1, 13));
+        let breaks = members("{\r\n\"a\":1,\r\"b\":2,\n\"c\":3}").unwrap();
+        let lines: Vec<(usize, usize)> = breaks.iter().map(|m| (m.line, m.col)).collect();
+        assert_eq!(lines, vec![(2, 5), (3, 5), (4, 5)]);
     }
 }
