@@ -202,7 +202,7 @@ fn build_pair_response(state: &AppState, pair: PairResolution) -> Value {
                         .insert("status".to_owned(), json!(200));
                     value
                 }
-                Err(error) => error_to_value(&error),
+                Err(error) => error_to_value(&error.for_shard_index(&resolved[0])),
             }
         }
     }
