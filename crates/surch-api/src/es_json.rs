@@ -517,7 +517,8 @@ pub(crate) fn date_bound_rejection(text: &str, format: &str) -> Option<Option<St
         if !fixed_date_pattern(pattern) {
             return None;
         }
-        let index = java_parse_failure_index(&units, pattern)?;
+        let index = java_parse_failure_index(&units, pattern)
+            .or_else(|| unsigned_wide_year(&units, pattern))?;
         first_failure.get_or_insert(index);
         alternatives += 1;
     }
@@ -526,9 +527,9 @@ pub(crate) fn date_bound_rejection(text: &str, format: &str) -> Option<Option<St
 }
 
 /// A raw Java pattern read with fixed-width fields only: `yyyy` / `uuuu`
-/// immediately followed by `MM` or `dd` (adjacent value parsing: the year
-/// cannot take their digits), `MM`, `dd`, and ASCII literals that are not
-/// pattern syntax (`[`, `]`, `{`, `}`, `#`, `'`).
+/// immediately followed by `MM` or `dd` (adjacent value parsing), `MM`,
+/// `dd`, and ASCII literals that are not pattern syntax (`[`, `]`, `{`,
+/// `}`, `#`, `'`).
 fn fixed_date_pattern(pattern: &str) -> bool {
     let bytes = pattern.as_bytes();
     if bytes.is_empty() {
@@ -575,10 +576,13 @@ fn java_parse_failure_index(text: &[u16], pattern: &str) -> Option<usize> {
             run += 1;
         }
         if c.is_ascii_alphabetic() {
-            if !text
-                .get(ti..ti + run)
-                .is_some_and(|d| d.iter().all(is_digit))
-            {
+            let Some(field) = text.get(ti..ti + run) else {
+                // The text ends inside a field: where Java's adjacent value
+                // parsing stops is not reproduced unless a non-digit shows.
+                let rest = text.get(ti..).unwrap_or_default();
+                return rest.iter().any(|unit| !is_digit(unit)).then_some(ti);
+            };
+            if !field.iter().all(is_digit) {
                 return Some(ti);
             }
             ti += run;
@@ -593,6 +597,19 @@ fn java_parse_failure_index(text: &[u16], pattern: &str) -> Option<usize> {
         pi += run;
     }
     None
+}
+
+/// A digits-only pattern (`yyyyMMdd`) given more digits than its width:
+/// the adjacent year would exceed its pad width without the sign a strict
+/// `EXCEEDS_PAD` field requires, and Java fails at the year (index 0).
+/// es-oracle pass 6 `valid_range_long_year`: ES refuses `193001010` at
+/// index 0. Fewer digits are left undecided.
+fn unsigned_wide_year(text: &[u16], pattern: &str) -> Option<usize> {
+    let digits_only = pattern.bytes().all(|byte| byte.is_ascii_alphabetic());
+    let all_digits = text
+        .iter()
+        .all(|unit| (u16::from(b'0')..=u16::from(b'9')).contains(unit));
+    (digits_only && all_digits && text.len() > pattern.len()).then_some(0)
 }
 
 #[cfg(test)]
@@ -626,8 +643,15 @@ mod date_bound_rejection_tests {
             "`yyyy` before a literal may take a longer year"
         );
         assert_eq!(date_bound_rejection("19300101", "yyyyMMdd"), None);
-        // Digits everywhere (a longer year, month 13): undecided.
-        assert_eq!(date_bound_rejection("193001010", "yyyyMMdd"), None);
+        // A longer unsigned year: refused at index 0 (as ES, observed).
+        assert_eq!(
+            date_bound_rejection("193001010", "yyyyMMdd"),
+            Some(Some(
+                "Text '193001010' could not be parsed at index 0".to_owned()
+            ))
+        );
+        // Fewer digits, month 13: undecided.
+        assert_eq!(date_bound_rejection("1930010", "yyyyMMdd"), None);
         assert_eq!(date_bound_rejection("19301345", "yyyyMMdd"), None);
         // Named formats, optional sections, signs, date math: undecided.
         assert_eq!(

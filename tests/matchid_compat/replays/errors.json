@@ -267,11 +267,17 @@
         "path": "/deces/_search",
         "body": {
           "query": {
-            "range": {
-              "DATE_NAISSANCE_NORM": {
-                "gte": "19300101",
-                "lte": "19341231"
-              }
+            "bool": {
+              "filter": [
+                {
+                  "range": {
+                    "DATE_NAISSANCE_NORM": {
+                      "gte": "19300101",
+                      "lte": "19341231"
+                    }
+                  }
+                }
+              ]
             }
           },
           "size": 5,
@@ -280,18 +286,24 @@
       }
     },
     {
-      "name": "valid_range_long_year",
-      "category": "valid",
-      "description": "no false refusal: 9 digits, Java adjacent value parsing takes a 5-digit year (0 hits)",
+      "name": "range_long_year",
+      "category": "error",
+      "description": "9 digits for yyyyMMdd: ES refuses the unsigned 5-digit year at index 0",
       "request": {
         "method": "POST",
         "path": "/deces/_search",
         "body": {
           "query": {
-            "range": {
-              "DATE_NAISSANCE_NORM": {
-                "gte": "193001010"
-              }
+            "bool": {
+              "filter": [
+                {
+                  "range": {
+                    "DATE_NAISSANCE_NORM": {
+                      "gte": "193001010"
+                    }
+                  }
+                }
+              ]
             }
           },
           "size": 5,
@@ -308,10 +320,16 @@
         "path": "/deces/_search",
         "body": {
           "query": {
-            "range": {
-              "DATE_NAISSANCE_NORM": {
-                "lte": "now"
-              }
+            "bool": {
+              "filter": [
+                {
+                  "range": {
+                    "DATE_NAISSANCE_NORM": {
+                      "lte": "now"
+                    }
+                  }
+                }
+              ]
             }
           },
           "size": 5,
@@ -322,16 +340,22 @@
     {
       "name": "valid_range_numeric_bound",
       "category": "valid",
-      "description": "no false refusal: numeric bound read as yyyyMMdd text",
+      "description": "numeric bound on a date field: ES reads epoch milliseconds (19320101 ms is 1970-01-01)",
       "request": {
         "method": "POST",
         "path": "/deces/_search",
         "body": {
           "query": {
-            "range": {
-              "DATE_NAISSANCE_NORM": {
-                "gte": 19320101
-              }
+            "bool": {
+              "filter": [
+                {
+                  "range": {
+                    "DATE_NAISSANCE_NORM": {
+                      "gte": 19320101
+                    }
+                  }
+                }
+              ]
             }
           },
           "size": 5,
