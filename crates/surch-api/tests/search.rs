@@ -5462,7 +5462,7 @@ async fn range_bound_the_date_format_cannot_parse_is_the_es_400() {
         r#"{"query":{"range":{"BIRTH":{"gt":"now+292277024y","lte":""}}}}"#,
     ] {
         let response = search(body).await.expect("router should respond");
-        assert_ne!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(response.status(), StatusCode::OK, "{body}");
     }
     let empty = search(r#"{"query":{"range":{"BIRTH":{"gte":0,"lte":""}}}}"#)
         .await
