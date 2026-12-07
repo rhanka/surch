@@ -1569,3 +1569,40 @@ fn birth_year_prefix_is_exact_and_the_link_block_takes_the_topk_path() {
         });
     }
 }
+
+/// Review of 28a19e4, F1: a nested bool resolved inside `within` may come
+/// back empty and exact (its unrestricted set would have been a superset,
+/// it carries a `must_not`); the enclosing set is then exact. Its match set
+/// must still equal the brute force, on every layout.
+#[test]
+fn a_nested_bool_emptied_by_its_restriction_keeps_the_match_set() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let docs = corpus(600);
+    let query = json!({"bool": {
+        "must": [{"match": {"NOM": "dupont"}}],
+        "should": [
+            {"bool": {"must": [{"match": {"NOM": "martin"}}],
+                      "must_not": [{"match": {"SEXE": "F"}}]}},
+            {"match": {"NOM": "dupont"}}
+        ],
+        "minimum_should_match": 1
+    }});
+    let indices = [INDEX.to_owned()];
+    for layout in [Layout::SingleRam, Layout::MultiSegment, Layout::DiskBacked] {
+        runtime.block_on(async {
+            let (_router, state) = build(layout, &docs).await;
+            let request = parse_search_request(
+                &json!({"query": query, "size": 10_000, "track_total_hits": true}).to_string(),
+            )
+            .expect("parses");
+            let response =
+                serde_json::to_value(run_search(&state, &indices, &request)).expect("json");
+            let expected = brute_force(&state, &query);
+            assert!(!expected.is_empty(), "{layout:?}: corpus has no dupont");
+            assert_eq!(hit_ids(&response), expected, "{layout:?}");
+        });
+    }
+}
