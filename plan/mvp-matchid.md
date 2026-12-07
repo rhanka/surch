@@ -573,9 +573,20 @@ Owner decisions relayed by matchid (2026-11-16):
       `prefix` is exact (`prefix_is_exact`) and scored from its postings,
       so link rows leave the general path. Cold 79.9 -> 30.7 s (disk
       reads 1.24 -> 0.27 GB), warm 9.7 -> 8.3 s.
-    - [ ] Cold cost (307 ms per row vs ~66 ms target): block-skip reads
-      of the fuzzy expansions' postings (design lot 5); prepared fuzzy
-      scoring (lot 3), per-chunk expansion cache (lot 4).
+    - [x] Cold cost re-measured with the page cache evicted before each
+      run (host load 3-12): the open reads 31-33 GB and leaves the
+      postings resident, so 100 link rows read nothing more from disk;
+      the former "cold" figures (30.7 s) measured disk contention of the
+      loaded host.
+    - [x] Link lot 5 (branch `link-lot5`, `1c7480d`, block-skipping
+      restricted reads of fuzzy expansions) REJECTED, not merged: no
+      disk read to save; concurrent replay (calm host, cache evicted)
+      link 10.6 vs 13.9 rows/s, search p95 5.04 vs 3.20 s against main.
+    - [ ] Remaining link CPU (~80 ms per row warm: recall ~40, score
+      ~35): prepared fuzzy scoring (design lot 3), per-chunk expansion
+      cache (lot 4).
+    - [ ] Open-time read amplification (31-33 GB for an 11 GB volume,
+      25 s calm, 114-189 s loaded): see docs/ops/volume-breakdown-29m.md.
     - [ ] Required clauses resolved in query order (lot 1 review F4):
       order by an estimated cardinality for non-link shapes.
     - [ ] ES compat gap (lot 2 review F1, pre-existing): `prefix` options
@@ -585,6 +596,9 @@ Owner decisions relayed by matchid (2026-11-16):
       PASS (0 error, no OOM, count intact). Link 8 vs 2.53 rows/s; search
       p50/p95/p99 1.88/9.77/26.8 s vs 2.65/15.96/37.4 s; anon 2.3 vs
       3.0-3.1 GB. Still 3.8x below ES on link (30.5 rows/s, vm1).
+      Calm host (load 2-6, cache evicted): `881bdb8` link 13.9 rows/s,
+      search p50/p95/p99 0.85/3.20/8.5 s, open 25 s, anon 2.3 GB; i.e.
+      link 2.2x below ES, search p95 1.45x ES (2.2 s on vm1, other host).
     Diagnosis `.remote/link-diag.md`: ~170 ms CPU per row in the fuzzy
     name/date query itself (not _source, function_score or _msearch),
     0.4-8 s cold; anon ~3.1 GiB leaves ~1.2 GiB page cache at 4608.
