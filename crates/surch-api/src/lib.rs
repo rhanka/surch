@@ -26,6 +26,7 @@ pub mod field_caps;
 pub mod index;
 pub mod index_settings;
 pub mod index_template;
+mod json_locate;
 pub mod metrics;
 pub mod mget;
 pub mod msearch;

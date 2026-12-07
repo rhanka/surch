@@ -6908,7 +6908,107 @@ fn field_tokens_for_source(source: &Value, field: &str, mapping: &IndexMapping) 
     index_terms_for_source(source, field, mapping)
 }
 
+/// The top-level keys of an ES 8.6.1 search body
+/// (`SearchSourceBuilder.parseXContent`). Surch ignores the ones it does
+/// not implement, and refuses the others as ES does.
+const ES_SEARCH_BODY_KEYS: &[&str] = &[
+    "from",
+    "size",
+    "timeout",
+    "terminate_after",
+    "min_score",
+    "version",
+    "seq_no_primary_term",
+    "explain",
+    "track_scores",
+    "track_total_hits",
+    "_source",
+    "stored_fields",
+    "docvalue_fields",
+    "fields",
+    "script_fields",
+    "runtime_mappings",
+    "indices_boost",
+    "query",
+    "post_filter",
+    "knn",
+    "aggregations",
+    "aggs",
+    "highlight",
+    "suggest",
+    "rescore",
+    "ext",
+    "slice",
+    "sort",
+    "stats",
+    "collapse",
+    "search_after",
+    "profile",
+    "pit",
+];
+
+const UNKNOWN_SEARCH_KEY: &str = "unknown search body key";
+const BOOL_CLAUSE_NOT_QUERY: &str = "must be an object or an array of objects";
+
+/// Parse a `_search` body. The refusals ES words with a token location
+/// (an unknown top-level key, a scalar `bool` clause) are reworded from
+/// the raw body, the first in document order as ES parses it.
 pub fn parse_search_request(body: &str) -> Result<SearchRequest, OpenSearchError> {
+    parse_search_body(body).map_err(|error| {
+        let located = error.error.reason == UNKNOWN_SEARCH_KEY
+            || error.error.reason.ends_with(BOOL_CLAUSE_NOT_QUERY);
+        if located {
+            es_located_body_error(body).unwrap_or(error)
+        } else {
+            error
+        }
+    })
+}
+
+fn es_located_body_error(body: &str) -> Option<OpenSearchError> {
+    crate::json_locate::members(body)?
+        .into_iter()
+        .find_map(|member| {
+            if member.depth == 1 && !ES_SEARCH_BODY_KEYS.contains(&member.key.as_str()) {
+                return Some(OpenSearchError::located(
+                    "parsing_exception",
+                    format!(
+                        "Unknown key for a {} in [{}].",
+                        member.kind.es_name(),
+                        member.key
+                    ),
+                    member.line,
+                    member.col,
+                ));
+            }
+            let bool_clause = member.parent_key.as_deref() == Some("bool")
+                && matches!(
+                    member.key.as_str(),
+                    "must" | "filter" | "must_not" | "should"
+                );
+            // `ObjectParser`: an object or an array is a query; a scalar is
+            // refused with its token type (`null` is left as Surch words it).
+            (bool_clause
+                && member.kind.is_scalar()
+                && member.kind != crate::json_locate::TokenKind::Null)
+                .then(|| {
+                    OpenSearchError::request(
+                        StatusCode::BAD_REQUEST,
+                        "x_content_parse_exception",
+                        format!(
+                            "[{}:{}] [bool] {} doesn't support values of type: {}",
+                            member.line,
+                            member.col,
+                            member.key,
+                            member.kind.es_name()
+                        ),
+                        None,
+                    )
+                })
+        })
+}
+
+fn parse_search_body(body: &str) -> Result<SearchRequest, OpenSearchError> {
     if body.trim().is_empty() {
         return Ok(SearchRequest {
             query: None,
@@ -6938,6 +7038,16 @@ pub fn parse_search_request(body: &str) -> Result<SearchRequest, OpenSearchError
             "search request body must be an object",
         )
     })?;
+    if object
+        .keys()
+        .any(|key| !ES_SEARCH_BODY_KEYS.contains(&key.as_str()))
+    {
+        return Err(OpenSearchError::new(
+            StatusCode::BAD_REQUEST,
+            "parsing_exception",
+            UNKNOWN_SEARCH_KEY,
+        ));
+    }
 
     let query = object.get("query").map(parse_search_query).transpose()?;
     let from = object
@@ -8208,7 +8318,7 @@ fn parse_bool_clause_bucket(
         _ => Err(OpenSearchError::new(
             StatusCode::BAD_REQUEST,
             "parsing_exception",
-            format!("bool query `{key}` must be an object or an array of objects"),
+            format!("bool query `{key}` {BOOL_CLAUSE_NOT_QUERY}"),
         )),
     }
 }
