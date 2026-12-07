@@ -5455,6 +5455,15 @@ async fn range_bound_the_date_format_cannot_parse_is_the_es_400() {
             .await
             .expect("router should respond");
     assert_eq!(disjoint_epoch.status(), StatusCode::OK);
+    // Review 5: date math reaches `Long.MAX_VALUE` under any format.
+    for body in [
+        r#"{"query":{"range":{"BIRTH":{"format":"strict_date_optional_time","gt":"1970-08-17T07:12:55.807Z||+292277024y","lte":""}}}}"#,
+        r#"{"query":{"range":{"BIRTH":{"gt":"19700817||+292277024y","lte":"1930-13-45"}}}}"#,
+        r#"{"query":{"range":{"BIRTH":{"gt":"now+292277024y","lte":""}}}}"#,
+    ] {
+        let response = search(body).await.expect("router should respond");
+        assert_ne!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+    }
     let empty = search(r#"{"query":{"range":{"BIRTH":{"gte":0,"lte":""}}}}"#)
         .await
         .expect("router should respond");
