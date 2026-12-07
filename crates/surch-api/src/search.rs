@@ -10953,18 +10953,19 @@ fn epoch_millis_interval(bounds: &RangeBounds, format: &str) -> Option<(i64, i64
         }
         crate::es_json::parse_epoch_millis(&text, round_up)
     };
-    // Java `long` arithmetic: `gt: 9223372036854775807` wraps to
-    // `Long.MIN_VALUE` as in ES.
+    // `gt: Long.MAX_VALUE` (`lt: Long.MIN_VALUE`) matches nothing: ES
+    // rewrites it to no document before `++l` can wrap (es-oracle pass 6,
+    // `valid_range_gt_long_max`: 0 hits).
     let mut lower = i64::MIN;
     let mut upper = i64::MAX;
     if let Some(value) = &bounds.gt {
-        lower = parse(0, value, true)?.wrapping_add(1);
+        lower = parse(0, value, true)?.checked_add(1)?;
     }
     if let Some(value) = &bounds.gte {
         lower = parse(1, value, false)?;
     }
     if let Some(value) = &bounds.lt {
-        upper = parse(2, value, false)?.wrapping_sub(1);
+        upper = parse(2, value, false)?.checked_sub(1)?;
     }
     if let Some(value) = &bounds.lte {
         upper = parse(3, value, true)?;
@@ -12150,12 +12151,12 @@ mod a7_date_tests {
             .unwrap();
         assert!(last.gt.is_none());
         assert!(date_in_bounds(ymd(1970, 1, 1), &last, "yyyyMMdd"));
-        // `gt: Long.MAX_VALUE` wraps to `Long.MIN_VALUE` as in Java.
+        // `gt: Long.MAX_VALUE` matches nothing (ES observed, no wrap).
         let wrap = crate::search::parse_range_bounds(
             &serde_json::json!({ "gt": 9_223_372_036_854_775_807_i64 }),
         )
         .unwrap();
-        assert!(date_in_bounds(ymd(1957, 3, 29), &wrap, "yyyyMMdd"));
+        assert!(!date_in_bounds(ymd(1957, 3, 29), &wrap, "yyyyMMdd"));
         // Second review: a sub-millisecond bound floors (-0.5 is -1 ms).
         assert!(!date_in_bounds(
             ymd(1970, 1, 1),
