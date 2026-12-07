@@ -685,6 +685,61 @@
           "track_total_hits": true
         }
       }
+    },
+    {
+      "name": "valid_range_disjoint_before_empty",
+      "category": "valid",
+      "description": "query format epoch_millis, gt Long.MAX_VALUE: DISJOINT before the empty upper bound is parsed (isFieldWithinQuery)",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "bool": {
+              "filter": [
+                {
+                  "range": {
+                    "DATE_NAISSANCE_NORM": {
+                      "format": "epoch_millis",
+                      "gt": 9223372036854775807,
+                      "lte": ""
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "size": 10,
+          "track_total_hits": true
+        }
+      }
+    },
+    {
+      "name": "valid_range_disjoint_before_empty_numeric",
+      "category": "valid",
+      "description": "numeric gt Long.MAX_VALUE forces epoch_millis: DISJOINT before the empty upper bound",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "bool": {
+              "filter": [
+                {
+                  "range": {
+                    "DATE_NAISSANCE_NORM": {
+                      "gt": 9223372036854775807,
+                      "lte": ""
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "size": 10,
+          "track_total_hits": true
+        }
+      }
     }
   ]
 }
