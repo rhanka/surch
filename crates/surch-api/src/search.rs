@@ -10617,7 +10617,10 @@ fn normalize_sort_value(value: &Value, analyzer: &ResolvedAnalyzer) -> Value {
 fn lookup_sort_value<'a>(source: &'a Value, field: &str) -> Option<&'a Value> {
     let object = source.as_object()?;
     if let Some(value) = object.get(field) {
-        return Some(value);
+        // An explicit `null` has no doc value: it sorts as a missing value
+        // (Elasticsearch), last in both orders, instead of comparing
+        // `Equal` to every value (es-oracle pass 5).
+        return (!value.is_null()).then_some(value);
     }
     field
         .rsplit_once('.')
