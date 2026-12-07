@@ -25,8 +25,8 @@ use super::{
     parse_search_request, posting_candidates, run_search, score_for_query,
     set_field_sort_key_chunk_for_test, set_field_sort_topk_disabled_for_test,
     set_fuzzy_batch_disabled_for_test, set_ordered_sort_disabled_for_test,
-    take_field_sort_topk_served_for_test, take_ordered_sort_served_for_test, CandidateCtx,
-    ScoringArena, SearchScoringContext,
+    set_ordered_sort_max_postings_for_test, take_field_sort_topk_served_for_test,
+    take_ordered_sort_served_for_test, CandidateCtx, ScoringArena, SearchScoringContext,
 };
 use crate::{app_router_with_state, state::AppState, AppRouterState};
 
@@ -709,9 +709,23 @@ async fn ordered_term_sort_equals_the_source_key_path() {
         json!([{"NOM.raw": "asc"}]),
         json!([{"AGE_DECES": "asc"}]),
     ];
-    let windows = [(0, 10), (7, 20), (0, 1000), (0, 0)];
+    let windows = [(0, 10), (7, 20), (0, 1000), (0, 0), (2000, 10)];
+    // Review: updates (the old internal id deleted, the new one with
+    // another date or without the field).
+    let updates = vec![
+        (
+            "d00004".to_owned(),
+            json!({"UID": "u4", "NOM": "DUPONT", "PRENOMS": "Jean",
+                   "DATE_NAISSANCE_NORM": "18990101", "DATE_DECES_NORM": "19700101",
+                   "SEXE": "M"}),
+        ),
+        (
+            "d00010".to_owned(),
+            json!({"UID": "u10", "NOM": "DUPONT", "PRENOMS": "Jean"}),
+        ),
+    ];
     for layout in LAYOUTS {
-        let state = build(layout, &docs, &[]).await;
+        let state = build(layout, &docs, &updates).await;
         let indices = vec![INDEX.to_owned()];
         for query in &queries {
             for (sort, served) in walked
@@ -743,6 +757,66 @@ async fn ordered_term_sort_equals_the_source_key_path() {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Sort lot 1 review B3: an explicit `null` sorts as a missing value, last
+/// in both directions (Elasticsearch semantics): the same hits, in the same
+/// order, with the same total, as when the field is absent from the
+/// document. Past the posting budget, the walk gives way to the `_source`
+/// key path, which answers the same.
+#[tokio::test]
+async fn ordered_term_sort_puts_nulls_with_missing_values_and_honours_its_budget() {
+    let docs = corpus(300);
+    let with_null = vec![(
+        "n1".to_owned(),
+        json!({"UID": "n1", "NOM": "DUPONT", "PRENOMS": "Jean",
+               "DATE_NAISSANCE_NORM": null}),
+    )];
+    let without = vec![(
+        "n1".to_owned(),
+        json!({"UID": "n1", "NOM": "DUPONT", "PRENOMS": "Jean"}),
+    )];
+    let indices = vec![INDEX.to_owned()];
+    let ids_and_total = |response: String| {
+        let value: Value = serde_json::from_str(&response).expect("json");
+        let ids: Vec<Value> = value["hits"]["hits"]
+            .as_array()
+            .expect("hits")
+            .iter()
+            .map(|hit| hit["_id"].clone())
+            .collect();
+        (ids, value["hits"]["total"].clone())
+    };
+    for layout in LAYOUTS {
+        let null_state = build(layout, &docs, &with_null).await;
+        let absent_state = build(layout, &docs, &without).await;
+        for order in ["asc", "desc"] {
+            let body = json!({"query": fuzzy_should("NOM", "DUPONT"),
+                              "sort": [{"DATE_NAISSANCE_NORM": order}],
+                              "size": 1000, "track_total_hits": true, "_source": ["UID"]});
+            let request = parse_search_request(&body.to_string()).expect("valid");
+            take_ordered_sort_served_for_test();
+            let nulled = ids_and_total(serialized(run_search(&null_state, &indices, &request)));
+            assert_eq!(take_ordered_sort_served_for_test(), 1, "{layout:?} {order}");
+            let absent = ids_and_total(serialized(run_search(&absent_state, &indices, &request)));
+            assert_eq!(nulled, absent, "{layout:?} {order}");
+            assert_eq!(
+                nulled.0.last(),
+                Some(&json!("n1")),
+                "{layout:?} {order}: the null document sorts last"
+            );
+
+            set_ordered_sort_max_postings_for_test(Some(1));
+            take_ordered_sort_served_for_test();
+            let reference = serialized(run_search(&absent_state, &indices, &request));
+            let budgeted = take_ordered_sort_served_for_test();
+            set_ordered_sort_max_postings_for_test(None);
+            let walked = serialized(run_search(&absent_state, &indices, &request));
+            assert_eq!(budgeted, 0, "{layout:?} {order}: the budget must decline");
+            assert_eq!(walked, reference, "{layout:?} {order}");
+            take_ordered_sort_served_for_test();
         }
     }
 }
