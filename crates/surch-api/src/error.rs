@@ -144,6 +144,22 @@ impl OpenSearchError {
         }
     }
 
+    /// ES 8.6.1 `JavaDateMathParser.parseDateTime` on an empty `date` range
+    /// bound: a bare `parse_exception` (`cannot parse empty date`), no cause,
+    /// as the shard failure of `index`.
+    pub fn empty_date_failure(index: &str) -> Self {
+        let mut error = Self::date_bound_failure(index, "", "", None);
+        let reason = "cannot parse empty date";
+        if let Some(root) = error.error.root_cause.as_deref_mut() {
+            *root = json!([{ "type": "parse_exception", "reason": reason }]);
+        }
+        if let Some(details) = error.error.details.as_deref_mut() {
+            details.failed_shards[0]["reason"] =
+                json!({ "type": "parse_exception", "reason": reason });
+        }
+        error
+    }
+
     /// ES 8.6.1 envelope of a request-level exception: `root_cause` repeats
     /// `type` / `reason`, and an optional cause is written as `caused_by`
     /// (e.g. `illegal_argument_exception` for `size: -1`).
