@@ -932,10 +932,23 @@ fn posting_candidates(
     // matches inside `within` (the contract term-scan clauses already
     // follow): every caller intersects the result with a subset of `within`,
     // so the final candidate set is unchanged, but nothing larger than
-    // `within` is materialised.
-    let within_ids: Option<Vec<u32>> = within.map(|set| set.iter().copied().collect());
+    // `within` is materialised. The `exact` flag is relative to `within`:
+    // a sub-query whose candidates are exact inside `within` (possibly an
+    // empty set) makes the enclosing intersection exact, even where the
+    // unrestricted resolution would have been a superset (review of
+    // 28a19e4, F1: a valid promotion, not a parity change).
+    // `within` as a sorted vector, built only when a postings leaf uses it
+    // (review F3: bool / function_score branches never need it).
+    let within_vec = std::cell::OnceCell::<Vec<u32>>::new();
+    let within_ids = || {
+        within.map(|set| {
+            within_vec
+                .get_or_init(|| set.iter().copied().collect())
+                .as_slice()
+        })
+    };
     let restrict = |ids: Vec<u32>| -> BTreeSet<u32> {
-        match &within_ids {
+        match within_ids() {
             Some(within) => crate::state::sorted_intersection(&ids, within)
                 .into_iter()
                 .collect(),
@@ -1013,7 +1026,7 @@ fn posting_candidates(
                     value,
                     fuzzy_config(*fuzziness, *prefix_length, *max_expansions, *transpositions),
                     *operator == MatchOperator::And,
-                    within_ids.as_deref(),
+                    within_ids(),
                 )
                 .into_iter()
                 .collect(),
