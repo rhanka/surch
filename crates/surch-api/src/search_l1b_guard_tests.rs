@@ -28,10 +28,15 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use super::{
-    parse_search_request, query_matches, run_search, set_term_scan_source_check_max_for_test,
+    parse_search_request, query_matches, run_search, set_exact_bool_topk_disabled_for_test,
+    set_term_scan_source_check_max_for_test, take_exact_bool_topk_served_for_test,
     take_full_scan_fallbacks_for_test,
 };
-use crate::{app_router_with_state, state::AppState, AppRouterState};
+use crate::{
+    app_router_with_state,
+    state::{prefix_is_exact, AppState},
+    AppRouterState,
+};
 
 // ---------------------------------------------------------------------------
 // Fixture: real deces mapping + synthetic corpus.
@@ -1467,6 +1472,100 @@ fn keyword_prefix_is_served_on_every_layout() {
             assert_eq!(take_full_scan_fallbacks_for_test(), 0, "{layout:?}");
             let got = hit_ids(&serde_json::to_value(response).expect("serialises"));
             assert_eq!(got, expected, "{layout:?}");
+        });
+    }
+}
+
+/// Link lot 2: the deces birth-year `prefix` (`DATE_NAISSANCE`, text on
+/// `standard` with `index_prefixes{4,6}`) is declared exact, so its
+/// postings replace the `_source` re-check in candidate resolution and in
+/// scoring. Proved on every layout: (1) for every birth year of the corpus,
+/// and a year no document has, the postings-backed match set equals the
+/// `query_matches` brute force, so membership scoring gives the score the
+/// `_source` check gave; (2) the link-block shapes with a full birth date
+/// are now served by the exact top-K path, with the same hits, scores and
+/// totals as the general path (every link shape keeps that parity).
+#[test]
+fn birth_year_prefix_is_exact_and_the_link_block_takes_the_topk_path() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let docs = corpus(600);
+    let mut years: BTreeSet<String> = docs
+        .iter()
+        .filter_map(|(_, doc)| doc["DATE_NAISSANCE"].as_str())
+        .filter(|date| date.len() >= 4)
+        .map(|date| date[..4].to_owned())
+        .collect();
+    assert!(years.len() > 10, "corpus birth years: {years:?}");
+    years.insert("1799".to_owned());
+    let link_shapes: Vec<(String, Value)> = shapes(&docs)
+        .into_iter()
+        .filter(|(label, body, _)| {
+            label.starts_with("link block") && body.to_string().contains("\"prefix\"")
+        })
+        .map(|(label, body, _)| (label, body))
+        .collect();
+    assert!(!link_shapes.is_empty(), "link shapes with a year prefix");
+    let indices = [INDEX.to_owned()];
+    for layout in [Layout::SingleRam, Layout::MultiSegment, Layout::DiskBacked] {
+        runtime.block_on(async {
+            let (_router, state) = build(layout, &docs).await;
+            let mapping = state.index_mapping(INDEX).expect("mapping");
+            assert!(
+                !prefix_is_exact(&mapping, "DATE_NAISSANCE", "194"),
+                "below min_chars"
+            );
+            assert!(
+                !prefix_is_exact(&mapping, "DATE_NAISSANCE", "1945031"),
+                "above max_chars"
+            );
+            assert!(
+                !prefix_is_exact(&mapping, "NOM", "dupo"),
+                "no index_prefixes"
+            );
+            for year in &years {
+                assert!(prefix_is_exact(&mapping, "DATE_NAISSANCE", year), "{year}");
+                let query = json!({"prefix": {"DATE_NAISSANCE": year}});
+                let request = parse_search_request(
+                    &json!({"query": query, "size": 10_000, "track_total_hits": true}).to_string(),
+                )
+                .expect("prefix request parses");
+                let response =
+                    serde_json::to_value(run_search(&state, &indices, &request)).expect("json");
+                assert_eq!(
+                    hit_ids(&response),
+                    brute_force(&state, &query),
+                    "{layout:?} prefix {year}"
+                );
+            }
+            for (label, body) in &link_shapes {
+                let request = parse_search_request(&body.to_string()).expect("link parses");
+                take_exact_bool_topk_served_for_test();
+                let fast =
+                    serde_json::to_value(run_search(&state, &indices, &request)).expect("json");
+                // The shapes without a first name fall back to the advanced
+                // block (`function_score` over range clauses): out of scope.
+                if !label.contains("without first name") {
+                    assert_eq!(
+                        take_exact_bool_topk_served_for_test(),
+                        1,
+                        "{label} ({layout:?}) not served by the exact top-K path"
+                    );
+                }
+                set_exact_bool_topk_disabled_for_test(true);
+                let reference =
+                    serde_json::to_value(run_search(&state, &indices, &request)).expect("json");
+                set_exact_bool_topk_disabled_for_test(false);
+                assert_eq!(fast["hits"], reference["hits"], "{label} ({layout:?})");
+                assert!(
+                    fast["hits"]["hits"]
+                        .as_array()
+                        .is_some_and(|hits| !hits.is_empty()),
+                    "{label} ({layout:?}) matched nothing"
+                );
+            }
         });
     }
 }

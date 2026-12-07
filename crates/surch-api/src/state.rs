@@ -17,7 +17,9 @@ use surch_index::{
         SegmentedPostingsError,
     },
     fuzzy::DamerauLevenshteinAutomaton,
-    mapping::{AnalysisSettings, FieldMapping, FieldType, IndexMapping},
+    mapping::{
+        AnalysisSettings, AnalyzerName, FieldMapping, FieldType, IndexMapping, ResolvedAnalyzer,
+    },
     memory::{document_index_memory_usage, MemoryUsage},
     postings::{BlockMeta, BlockedEncodeStats, PostingsBlockSkipIter, PostingsList},
     roaring::RoaringDocSet,
@@ -4575,6 +4577,18 @@ impl<'a> IndexReader<'a> {
         self.data.index.postings_disk_backed()
     }
 
+    /// MVP link lot 2: for a prefix [`prefix_is_exact`] accepts, its
+    /// postings (`Some(None)` when no document holds the prefix); `None`
+    /// for any other prefix.
+    pub fn exact_prefix_postings(
+        &self,
+        field: &str,
+        value: &str,
+    ) -> Option<Option<&'a RoaringDocSet>> {
+        prefix_is_exact(&self.data.mapping, field, value)
+            .then(|| self.data.index.prefix_postings(field, value))
+    }
+
     /// Lot C `C1b` sous-pas 2: decode `(field, term)`'s full postings
     /// from the disk segment — the OR-match scoring arena's data source
     /// when [`Self::postings_disk_backed`] is `true`. `None` when the
@@ -8528,4 +8542,37 @@ pub(crate) fn sorted_union(left: &[u32], right: &[u32]) -> Vec<u32> {
     out.extend_from_slice(&left[i..]);
     out.extend_from_slice(&right[j..]);
     out
+}
+
+/// MVP link lot 2: whether the `index_prefixes` postings of `field` hold
+/// exactly the documents a `prefix` query on `value` matches, so the
+/// candidate set needs no `_source` re-check and an optional prefix clause
+/// scores by posting membership.
+///
+/// Elasticsearch answers such a query from the indexed terms (the
+/// `_index_prefix` sub-field inside the `[min_chars, max_chars]` window),
+/// which is what the prefix postings store (see
+/// `DocumentIndex::add_document_with_mapping`, every analysed term's
+/// prefixes). Deliberately narrow: a `text` field analysed by the builtin
+/// `standard` analyzer at index and search time, and a value of ASCII
+/// digits only within the window, for which the query-side normalisations
+/// (`term_query_value`, `normalize_text`) are the identity. That covers
+/// the deces birth-year prefix; any other prefix keeps the re-checked
+/// path.
+pub(crate) fn prefix_is_exact(mapping: &IndexMapping, field: &str, value: &str) -> bool {
+    let Some(field_mapping) = mapping.field(field) else {
+        return false;
+    };
+    let Some(bounds) = field_mapping.index_prefixes else {
+        return false;
+    };
+    let standard = |analyzer: ResolvedAnalyzer| {
+        matches!(analyzer, ResolvedAnalyzer::Builtin(AnalyzerName::Standard))
+    };
+    field_mapping.field_type == FieldType::Text
+        && standard(field_mapping.index_analyzer(mapping.analysis()))
+        && standard(mapping.search_analyzer(field))
+        && !value.is_empty()
+        && value.bytes().all(|byte| byte.is_ascii_digit())
+        && (bounds.min_chars..=bounds.max_chars).contains(&value.len())
 }

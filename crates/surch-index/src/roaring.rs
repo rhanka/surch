@@ -183,6 +183,19 @@ impl RoaringDocSet {
         true
     }
 
+    /// Whether `doc_id` is in the set: binary search of its chunk, then of
+    /// its slot (array) or one bit test (bitmap).
+    pub fn contains(&self, doc_id: u32) -> bool {
+        let key = (doc_id >> CHUNK_SHIFT) as u16;
+        self.chunks
+            .binary_search_by_key(&key, |(chunk_key, _)| *chunk_key)
+            .is_ok_and(|index| {
+                self.chunks[index]
+                    .1
+                    .contains((doc_id & (CHUNK_SIZE - 1)) as u16)
+            })
+    }
+
     /// Doc ids in ascending order.
     pub fn iter(&self) -> impl Iterator<Item = u32> + '_ {
         self.chunks.iter().flat_map(|(key, container)| {
@@ -425,6 +438,33 @@ mod tests {
         let sa: BTreeSet<u32> = a.iter().copied().collect();
         let sb: BTreeSet<u32> = b.iter().copied().collect();
         sa.intersection(&sb).copied().collect()
+    }
+
+    /// `contains` agrees with membership for array chunks, bitmap chunks,
+    /// absent chunks and ids around chunk boundaries.
+    #[test]
+    fn contains_matches_membership() {
+        let mut ids: Vec<u32> = (0..9_000).map(|n| n * 3).collect();
+        ids.extend([65_535, 65_536, 200_000, 200_007, u32::MAX - 1]);
+        ids.sort_unstable();
+        ids.dedup();
+        let set = RoaringDocSet::from_sorted(&ids);
+        let members: BTreeSet<u32> = ids.iter().copied().collect();
+        for probe in (0..30_000).chain([
+            65_534,
+            65_535,
+            65_536,
+            65_537,
+            131_072,
+            199_999,
+            200_000,
+            200_001,
+            200_007,
+            u32::MAX - 1,
+            u32::MAX,
+        ]) {
+            assert_eq!(set.contains(probe), members.contains(&probe), "{probe}");
+        }
     }
 
     fn roaring_intersection(a: &[u32], b: &[u32]) -> Vec<u32> {
