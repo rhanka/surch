@@ -22,8 +22,8 @@ use crate::{
     index::validate_index_name,
     scroll::{parse_scroll_ttl, ScrollContext},
     state::{
-        AppState, FieldScoringStats, FuzzyTokenExpansion, IndexReader, StoredDocument,
-        TermScoringView,
+        prefix_is_exact, AppState, FieldScoringStats, FuzzyTokenExpansion, IndexReader,
+        StoredDocument, TermScoringView,
     },
     topn::TopN,
     OpenSearchError,
@@ -758,6 +758,13 @@ impl<'a> CandidateCtx<'a> {
             .get_or_init(|| self.state.index_mapping(self.index))
             .as_ref()
     }
+
+    /// Link lot 2: [`prefix_is_exact`] against this index's mapping (read
+    /// once, and only when a `prefix` clause asks).
+    fn prefix_is_exact(&self, field: &str, value: &str) -> bool {
+        self.mapping()
+            .is_some_and(|mapping| prefix_is_exact(mapping, field, value))
+    }
 }
 
 /// Whether resolving `query` walks a term dictionary with a predicate
@@ -921,40 +928,67 @@ fn posting_candidates(
     within: Option<&BTreeSet<u32>>,
 ) -> Option<Candidates> {
     let (state, index) = (ctx.state, ctx.index);
+    // Link lot 1: a postings-backed leaf given `within` returns only its
+    // matches inside `within` (the contract term-scan clauses already
+    // follow): every caller intersects the result with a subset of `within`,
+    // so the final candidate set is unchanged, but nothing larger than
+    // `within` is materialised. The `exact` flag is relative to `within`:
+    // a sub-query whose candidates are exact inside `within` (possibly an
+    // empty set) makes the enclosing intersection exact, even where the
+    // unrestricted resolution would have been a superset (review of
+    // 28a19e4, F1: a valid promotion, not a parity change).
+    // `within` as a sorted vector, built only when a postings leaf uses it
+    // (review F3: bool / function_score branches never need it).
+    let within_vec = std::cell::OnceCell::<Vec<u32>>::new();
+    let within_ids = || {
+        within.map(|set| {
+            within_vec
+                .get_or_init(|| set.iter().copied().collect())
+                .as_slice()
+        })
+    };
+    let restrict = |ids: Vec<u32>| -> BTreeSet<u32> {
+        match within_ids() {
+            Some(within) => crate::state::sorted_intersection(&ids, within)
+                .into_iter()
+                .collect(),
+            None => ids.into_iter().collect(),
+        }
+    };
     // Optimisation #10 (beat-ES): candidate resolution + intersection works on
     // internal `u32` doc-ids (cheap integer compares, no allocation) instead of
     // public `_id` `BTreeSet<String>` (which clones a `String` per matching doc
     // — tens of thousands per clause per query on common name terms, the deces
     // 87 ms residual). Public ids are resolved only for the final top-K window.
     match query {
-        SearchQuery::Term { field, value } => Some(Candidates::exact(
-            state
-                .documents_for_term_internal(index, field, value)
-                .into_iter()
-                .collect(),
-        )),
+        SearchQuery::Term { field, value } => Some(Candidates::exact(restrict(
+            state.documents_for_term_internal(index, field, value),
+        ))),
         SearchQuery::Match {
             field,
             value,
             operator,
-        } => Some(Candidates::exact(
-            state
-                .documents_for_match_internal(index, field, value, *operator == MatchOperator::And)
-                .into_iter()
-                .collect(),
-        )),
+        } => Some(Candidates::exact(restrict(
+            state.documents_for_match_internal(
+                index,
+                field,
+                value,
+                *operator == MatchOperator::And,
+            ),
+        ))),
         // A6 phase 2: `index_prefixes` write-time prefix postings turn a
         // length-bounded `prefix` query into a direct lookup. Outside the
         // declared `[min_chars..=max_chars]` window (or absent mapping)
         // we return `None` so the candidate-set path falls back to the
         // full-scan `query_matches` (which still uses `prefix_field_matches`).
-        // Not declared exact: `prefix_field_matches` (the `_source` side)
-        // compares the raw value, not the analysed terms.
+        // Declared exact only where [`prefix_is_exact`] proves the postings
+        // hold the ES match set (link lot 2: the deces birth-year prefix);
+        // otherwise `prefix_field_matches` re-checks the `_source`.
         SearchQuery::Prefix { field, value } => state
             .documents_for_prefix_internal(index, field, value)
             .map(|ids| Candidates {
-                ids: ids.into_iter().collect(),
-                exact: false,
+                ids: restrict(ids),
+                exact: ctx.prefix_is_exact(field, value),
             }),
         SearchQuery::MultiMatch {
             query,
@@ -992,6 +1026,7 @@ fn posting_candidates(
                     value,
                     fuzzy_config(*fuzziness, *prefix_length, *max_expansions, *transpositions),
                     *operator == MatchOperator::And,
+                    within_ids(),
                 )
                 .into_iter()
                 .collect(),
@@ -1255,33 +1290,61 @@ fn bool_generic_candidates(
             }
         };
 
-    let mut sets: Vec<BTreeSet<u32>> = Vec::new();
+    // Link lot 1: the required sets are resolved one after the other, each
+    // restricted to the intersection so far (`posting_candidates` with
+    // `within`), so a broad clause (a fuzzy frequent first name, a year
+    // prefix) only tests membership against the documents still in play
+    // instead of materialising its whole match set. A `minimum_should_match:
+    // 1` disjunction of plain `term`/`match` clauses (the deces link
+    // `should: [NOM, DATE_NAISSANCE]`, typically far smaller than the
+    // required fuzzy clauses) drives. The intersection of the same sets is
+    // unchanged; only the order and the size of the intermediates change.
+    let should_drives = should_restricts
+        && !should_scans
+        && minimum_should_match == 1
+        && should
+            .iter()
+            .all(|clause| matches!(clause, SearchQuery::Term { .. } | SearchQuery::Match { .. }));
+    let mut running: Option<BTreeSet<u32>> = None;
+    let absorb = |running: &mut Option<BTreeSet<u32>>, current: BTreeSet<u32>| -> bool {
+        *running = Some(match running.take() {
+            Some(previous) => intersect_candidates(previous, current),
+            None => current,
+        });
+        running.as_ref().is_some_and(BTreeSet::is_empty)
+    };
+    if should_drives {
+        if let Some(should_sets) = resolve_should(within, &mut exact) {
+            used_postings = true;
+            for current in should_sets {
+                if absorb(&mut running, current) {
+                    // Every required set is a superset of the matches
+                    // within `within`: an empty intersection is exact.
+                    return Some(Candidates::exact(BTreeSet::new()));
+                }
+            }
+        }
+    }
     for clause in cheap {
-        match posting_candidates(ctx, clause, within) {
+        match posting_candidates(ctx, clause, running.as_ref().or(within)) {
             Some(candidates) => {
                 exact &= candidates.exact;
-                sets.push(candidates.ids);
+                used_postings = true;
+                if absorb(&mut running, candidates.ids) {
+                    return Some(Candidates::exact(BTreeSet::new()));
+                }
             }
             None => exact = false,
         }
     }
-    if should_restricts && !should_scans {
-        if let Some(should_sets) = resolve_should(within, &mut exact) {
-            sets.extend(should_sets);
-        }
-    }
-    used_postings |= !sets.is_empty();
-    sets.sort_by_key(BTreeSet::len);
-    let mut running: Option<BTreeSet<u32>> = None;
-    for current in sets {
-        running = Some(match running {
-            Some(previous) => intersect_candidates(previous, current),
-            None => current,
-        });
-        if running.as_ref().is_some_and(BTreeSet::is_empty) {
-            // Every required set is a superset of the matches within
-            // `within`: an empty intersection is the exact answer.
-            return Some(Candidates::exact(BTreeSet::new()));
+    if should_restricts && !should_scans && !should_drives {
+        if let Some(should_sets) = resolve_should(running.as_ref().or(within), &mut exact) {
+            used_postings = true;
+            for current in should_sets {
+                if absorb(&mut running, current) {
+                    return Some(Candidates::exact(BTreeSet::new()));
+                }
+            }
         }
     }
 
@@ -2072,9 +2135,16 @@ fn run_search_paths(
         // shape run_topk_search declines. Avoids hydrating the whole candidate
         // intersection — hydrates only the result window. Falls through to the
         // full path when its gates do not hold.
-        if let Some(response) =
-            run_topk_exact_bool(state, indices, request, scoring_enabled, started_at)
+        #[cfg(test)]
+        let exact_bool_topk = !EXACT_BOOL_TOPK_DISABLED.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let exact_bool_topk = true;
+        if let Some(response) = exact_bool_topk
+            .then(|| run_topk_exact_bool(state, indices, request, scoring_enabled, started_at))
+            .flatten()
         {
+            #[cfg(test)]
+            EXACT_BOOL_TOPK_SERVED.with(|cell| cell.set(cell.get().saturating_add(1)));
             return response;
         }
         // Field-sorted search on an exact candidate set: sort keys read in
@@ -3213,8 +3283,8 @@ fn is_default_score_sort(sort: &[SortClause]) -> bool {
 /// (match/term/multi_match/bool/empty-`function_score`) scores from the term
 /// stats in the scoring context, so scoring can run from internal doc-ids
 /// WITHOUT hydrating the candidate's `_source`.
-fn scoring_needs_source(query: &SearchQuery) -> bool {
-    clause_needs_source(query, true)
+fn scoring_needs_source(query: &SearchQuery, ctx: &CandidateCtx<'_>) -> bool {
+    clause_needs_source(query, true, ctx)
 }
 
 /// L7: whether scoring `query` at a position that is (`required`) or is not
@@ -3223,11 +3293,11 @@ fn scoring_needs_source(query: &SearchQuery) -> bool {
 /// `range`, geo, `exists`, ..., or a phrase) must be checked with
 /// `query_matches` when its match status is not implied by the candidate set
 /// (`should`, or anything under a `should`).
-fn clause_needs_source(query: &SearchQuery, required: bool) -> bool {
+fn clause_needs_source(query: &SearchQuery, required: bool, ctx: &CandidateCtx<'_>) -> bool {
     match query {
         SearchQuery::FunctionScore {
             inner, functions, ..
-        } => !functions.is_empty() || clause_needs_source(inner, required),
+        } => !functions.is_empty() || clause_needs_source(inner, required, ctx),
         SearchQuery::Bool {
             must,
             filter,
@@ -3244,26 +3314,28 @@ fn clause_needs_source(query: &SearchQuery, required: bool) -> bool {
             };
             let should_required = required && !should.is_empty() && effective_msm == should.len();
             must.iter()
-                .any(|clause| clause_needs_source(clause, required))
+                .any(|clause| clause_needs_source(clause, required, ctx))
                 || (!required
                     && filter
                         .iter()
                         .chain(must_not.iter())
-                        .any(|clause| clause_needs_source(clause, false)))
+                        .any(|clause| clause_needs_source(clause, false, ctx)))
                 || should
                     .iter()
-                    .any(|clause| clause_needs_source(clause, should_required))
+                    .any(|clause| clause_needs_source(clause, should_required, ctx))
         }
         SearchQuery::Match { .. }
         | SearchQuery::Term { .. }
         | SearchQuery::MultiMatch { .. }
         | SearchQuery::Fuzzy { .. }
         | SearchQuery::MatchAll { .. } => false,
+        // Link lot 2: an exact prefix scores by posting membership
+        // (`SearchScoringContext::exact_prefixes`), never `query_matches`.
+        SearchQuery::Prefix { field, value } => !required && !ctx.prefix_is_exact(field, value),
         SearchQuery::MatchPhrase { .. }
         | SearchQuery::Range { .. }
         | SearchQuery::Exists { .. }
         | SearchQuery::Terms { .. }
-        | SearchQuery::Prefix { .. }
         | SearchQuery::Wildcard { .. }
         | SearchQuery::GeoDistance { .. }
         | SearchQuery::GeoBoundingBox { .. }
@@ -3303,14 +3375,15 @@ fn run_topk_exact_bool(
         return None;
     }
     let query = request.query.as_ref()?;
+    let ctx = CandidateCtx::new(state, &indices[0]);
     // MVP L1: a root `Fuzzy` (deces `match`+`fuzziness`) takes the same
     // generic exact top-K: exact candidate set from the expanded postings,
     // source-independent BM25, only the window hydrated.
     if !matches!(
         query,
         SearchQuery::Bool { .. } | SearchQuery::FunctionScore { .. } | SearchQuery::Fuzzy { .. }
-    ) || !candidate_set_is_exact(query)
-        || scoring_needs_source(query)
+    ) || !candidate_set_is_exact(query, &ctx)
+        || scoring_needs_source(query, &ctx)
     {
         return None;
     }
@@ -3374,7 +3447,6 @@ fn run_topk_exact_bool(
     // candidate set + per-candidate `score_for_query`. Confirm directly.
     metrics::counter!("surch_dbg_generic_total").increment(1);
     let t_grecall = std::time::Instant::now();
-    let ctx = CandidateCtx::new(state, &indices[0]);
     let candidates = posting_candidates(&ctx, query, None)?;
     let ids: Vec<u32> = if candidates.exact {
         candidates.ids.into_iter().collect()
@@ -3401,6 +3473,11 @@ fn run_topk_exact_bool(
         let reader = reader?;
         let mut arena = ScoringArena::default();
         let mut scoring_context = SearchScoringContext::new(&reader, query, &mut arena);
+        // Link lot 2 (review F3): `ctx` and the reader each read the mapping;
+        // decline unless every prefix `ctx` declared exact is scorable here.
+        if !scoring_context.holds_exact_prefixes(query, &ctx) {
+            return None;
+        }
         // MVP L1c: fuzzy clauses scored in one merged pass over the batch.
         scoring_context.prepare_batch(query, &ids);
         // Chantier C1 : cette closure recopiait mot pour mot
@@ -3470,6 +3547,25 @@ thread_local! {
     static FIELD_SORT_TOPK_SERVED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static FIELD_SORT_KEY_CHUNK_OVERRIDE: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Link lot 2: test-only switches of [`run_topk_exact_bool`] as called
+    /// by `run_search`: disable it (general-path reference) and count the
+    /// requests it served.
+    static EXACT_BOOL_TOPK_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static EXACT_BOOL_TOPK_SERVED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_exact_bool_topk_disabled_for_test(disabled: bool) {
+    EXACT_BOOL_TOPK_DISABLED.with(|cell| cell.set(disabled));
+}
+
+#[cfg(test)]
+pub(crate) fn take_exact_bool_topk_served_for_test() -> u64 {
+    EXACT_BOOL_TOPK_SERVED.with(|cell| cell.replace(0))
 }
 
 #[cfg(test)]
@@ -3589,11 +3685,12 @@ fn run_topk_field_sort(
         return None;
     }
     let query = request.query.as_ref()?;
+    let ctx = CandidateCtx::new(state, &indices[0]);
     if !matches!(
         query,
         SearchQuery::Bool { .. } | SearchQuery::FunctionScore { .. } | SearchQuery::Fuzzy { .. }
-    ) || !candidate_set_is_exact(query)
-        || scoring_needs_source(query)
+    ) || !candidate_set_is_exact(query, &ctx)
+        || scoring_needs_source(query, &ctx)
         || !is_scoring_query(query)
     {
         return None;
@@ -3603,7 +3700,6 @@ fn run_topk_field_sort(
     let size = usize::try_from(request.size.unwrap_or(10)).unwrap_or(usize::MAX);
     let limit = requested_hit_window_limit(from, size);
 
-    let ctx = CandidateCtx::new(state, index);
     let candidates = posting_candidates(&ctx, query, None)?;
     if !candidates.exact {
         return None;
@@ -3618,6 +3714,11 @@ fn run_topk_field_sort(
         let reader = reader?;
         let mut arena = ScoringArena::default();
         let mut scoring_context = SearchScoringContext::new(&reader, query, &mut arena);
+        // Link lot 2 (review F3): `ctx` and the reader each read the mapping;
+        // decline unless every prefix `ctx` declared exact is scorable here.
+        if !scoring_context.holds_exact_prefixes(query, &ctx) {
+            return None;
+        }
         scoring_context.prepare_batch(query, &ids);
         let mut scores = Vec::with_capacity(ids.len());
         for (slot, &id) in ids.iter().enumerate() {
@@ -4560,8 +4661,12 @@ fn compute_max_score(documents: &[ScoredDocument], scoring_enabled: bool) -> Opt
 /// depend on the mapping; optimistic for `range` / geo (exact whenever they
 /// resolve, which depends on the field type) and for a `match_all` required
 /// clause (restricts nothing).
-fn candidate_set_is_exact(query: &SearchQuery) -> bool {
+fn candidate_set_is_exact(query: &SearchQuery, ctx: &CandidateCtx<'_>) -> bool {
+    let exact = |clause: &SearchQuery| candidate_set_is_exact(clause, ctx);
     match query {
+        // Link lot 2: exact where the prefix postings provably hold the ES
+        // match set; outside its gate a prefix may be a superset.
+        SearchQuery::Prefix { field, value } => ctx.prefix_is_exact(field, value),
         // term / match / multi_match resolve to exactly their match set.
         SearchQuery::Term { .. } | SearchQuery::Match { .. } | SearchQuery::MultiMatch { .. } => {
             true
@@ -4576,7 +4681,7 @@ fn candidate_set_is_exact(query: &SearchQuery) -> bool {
         | SearchQuery::GeoBoundingBox { .. }
         | SearchQuery::GeoPolygon { .. }
         | SearchQuery::MatchAll { .. } => true,
-        SearchQuery::FunctionScore { inner, .. } => candidate_set_is_exact(inner),
+        SearchQuery::FunctionScore { inner, .. } => exact(inner),
         SearchQuery::Bool {
             must,
             filter,
@@ -4588,10 +4693,7 @@ fn candidate_set_is_exact(query: &SearchQuery) -> bool {
             // must_not is never applied during candidate resolution -> superset.
             // must/filter must all be exact (a non-postings clause is skipped by
             // candidate resolution -> superset).
-            if !must_not.is_empty()
-                || !must.iter().all(candidate_set_is_exact)
-                || !filter.iter().all(candidate_set_is_exact)
-            {
+            if !must_not.is_empty() || !must.iter().all(exact) || !filter.iter().all(exact) {
                 return false;
             }
             // `should` enters the candidate set only when MSM >= 1, and is exact
@@ -4604,7 +4706,7 @@ fn candidate_set_is_exact(query: &SearchQuery) -> bool {
             should.is_empty()
                 || *minimum_should_match == 0
                 || ((*minimum_should_match as usize == should.len() || *minimum_should_match == 1)
-                    && should.iter().all(candidate_set_is_exact))
+                    && should.iter().all(exact))
         }
         // prefix may be a superset outside the index_prefixes window; everything
         // else is not postings-backed (skipped -> superset) or needs the filter.
@@ -5413,6 +5515,15 @@ fn plan_score(
             if required {
                 return Some(*boost);
             }
+            // Link lot 2: an exact prefix matches iff its postings hold the
+            // document (the ES predicate), with or without `_source`.
+            if let SearchQuery::Prefix { field, value } = query {
+                if let Some(postings) = ctx.exact_prefixes.get(&prefix_clause_key(field, value)) {
+                    return postings
+                        .is_some_and(|set| set.contains(doc))
+                        .then_some(*boost);
+                }
+            }
             match source {
                 Some(source) => query_matches(query, source, ctx.mapping()).then_some(*boost),
                 // Unknown without `_source`: `scoring_needs_source` routes
@@ -5970,6 +6081,10 @@ struct SearchScoringContext<'a> {
     /// expansions of each analysed token, resolved once per query. Their
     /// terms' stats live in `term_stats_by_field` like any other token.
     fuzzy_expansions: HashMap<String, Vec<FuzzyTokenExpansion>>,
+    /// Link lot 2: per `prefix` clause that [`prefix_is_exact`] accepts
+    /// (keyed by [`prefix_clause_key`]), its postings (`None`: no document
+    /// holds the prefix). A non-required such clause scores by membership.
+    exact_prefixes: HashMap<String, Option<&'a surch_index::roaring::RoaringDocSet>>,
     /// L7: the scoring plan of the query the context was built for, and
     /// that query's address (see [`Self::plan_for`]).
     plan: Option<ScorePlan>,
@@ -5997,6 +6112,15 @@ impl<'a> SearchScoringContext<'a> {
     /// engine pay nothing beyond an empty `Vec`'s stack slots for it.
     fn new(reader: &IndexReader<'a>, query: &SearchQuery, arena: &'a mut ScoringArena) -> Self {
         let mut context = Self::load(reader, query, arena);
+        let mut prefixes = Vec::new();
+        collect_prefix_clauses(query, &mut prefixes);
+        for (field, value) in prefixes {
+            if let Some(postings) = reader.exact_prefix_postings(field, value) {
+                context
+                    .exact_prefixes
+                    .insert(prefix_clause_key(field, value), postings);
+            }
+        }
         // L7: compile the query once (Lucene rewrite + weights).
         context.plan = Some(ScorePlan::build(query, &context, true));
         context.plan_query = std::ptr::from_ref(query) as usize;
@@ -6304,6 +6428,56 @@ fn collect_fuzzy_clauses<'q>(query: &'q SearchQuery, out: &mut Vec<&'q SearchQue
         SearchQuery::FunctionScore { inner, .. } => collect_fuzzy_clauses(inner, out),
         _ => {}
     }
+}
+
+/// Link lot 2: the `(field, value)` of every `prefix` clause of `query`,
+/// at any depth (same walk as [`collect_fuzzy_clauses`]).
+fn collect_prefix_clauses<'q>(query: &'q SearchQuery, out: &mut Vec<(&'q str, &'q str)>) {
+    match query {
+        SearchQuery::Prefix { field, value } => out.push((field, value)),
+        SearchQuery::Bool {
+            must,
+            filter,
+            must_not,
+            should,
+            ..
+        } => {
+            for clause in must
+                .iter()
+                .chain(filter.iter())
+                .chain(must_not.iter())
+                .chain(should.iter())
+            {
+                collect_prefix_clauses(clause, out);
+            }
+        }
+        SearchQuery::FunctionScore { inner, .. } => collect_prefix_clauses(inner, out),
+        _ => {}
+    }
+}
+
+impl SearchScoringContext<'_> {
+    /// Link lot 2 (review F3): whether every `prefix` clause of `query`
+    /// that `ctx` declares exact has its postings in
+    /// [`Self::exact_prefixes`]. Both read the index mapping, at different
+    /// times; a mapping change in between must not let a clause score
+    /// without `_source` and without postings.
+    fn holds_exact_prefixes(&self, query: &SearchQuery, ctx: &CandidateCtx<'_>) -> bool {
+        let mut prefixes = Vec::new();
+        collect_prefix_clauses(query, &mut prefixes);
+        prefixes.into_iter().all(|(field, value)| {
+            !ctx.prefix_is_exact(field, value)
+                || self
+                    .exact_prefixes
+                    .contains_key(&prefix_clause_key(field, value))
+        })
+    }
+}
+
+/// Link lot 2: key of a `prefix` clause in
+/// [`SearchScoringContext::exact_prefixes`].
+fn prefix_clause_key(field: &str, value: &str) -> String {
+    format!("{field}\u{0}{value}")
 }
 
 /// MVP L1: identity of a fuzzy clause's expansion inside one query (two
@@ -9457,12 +9631,29 @@ pub fn prefix_field_matches(source: &Value, field: &str, prefix: &str) -> bool {
     if prefix.is_empty() {
         return false;
     }
-    let Some(text) = field_text(source, field) else {
-        return false;
+    // Review of f803627, F2: ES indexes each scalar of an array as a value
+    // of the field, so each is matched (as the prefix postings do);
+    // `field_text` alone rejects arrays.
+    let texts: Vec<String> = match source.get(field) {
+        Some(Value::Array(values)) => values.iter().filter_map(scalar_text).collect(),
+        Some(value) => scalar_text(value).into_iter().collect(),
+        None => Vec::new(),
     };
-    tokenize_for_search(&text)
-        .iter()
-        .any(|token| token.starts_with(&prefix))
+    texts.iter().any(|text| {
+        tokenize_for_search(text)
+            .iter()
+            .any(|token| token.starts_with(&prefix))
+    })
+}
+
+/// The text of a scalar `_source` value, as [`field_text`] reads it.
+fn scalar_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        Value::Bool(flag) => Some(flag.to_string()),
+        _ => None,
+    }
 }
 
 pub fn wildcard_field_matches(source: &Value, field: &str, pattern: &str) -> bool {
@@ -10054,12 +10245,7 @@ fn fuzzy_token_matches(query: &str, candidate: &str, fuzziness: Fuzziness) -> bo
 }
 
 fn field_text(source: &Value, field: &str) -> Option<String> {
-    match source.get(field)? {
-        Value::String(text) => Some(text.clone()),
-        Value::Number(number) => Some(number.to_string()),
-        Value::Bool(flag) => Some(flag.to_string()),
-        _ => None,
-    }
+    scalar_text(source.get(field)?)
 }
 
 fn sort_scored_documents(

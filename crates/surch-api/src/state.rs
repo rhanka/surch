@@ -17,7 +17,9 @@ use surch_index::{
         SegmentedPostingsError,
     },
     fuzzy::DamerauLevenshteinAutomaton,
-    mapping::{AnalysisSettings, FieldMapping, FieldType, IndexMapping},
+    mapping::{
+        AnalysisSettings, AnalyzerName, FieldMapping, FieldType, IndexMapping, ResolvedAnalyzer,
+    },
     memory::{document_index_memory_usage, MemoryUsage},
     postings::{BlockMeta, BlockedEncodeStats, PostingsBlockSkipIter, PostingsList},
     roaring::RoaringDocSet,
@@ -4090,32 +4092,41 @@ impl InMemoryIndex {
         value: &str,
         config: FuzzyQueryConfig,
         require_all_terms: bool,
+        within: Option<&[u32]>,
     ) -> Vec<u32> {
         let expansions = self.fuzzy_expansions(field, value, config);
         if expansions.is_empty() {
             return Vec::new();
         }
-        let mut matches: Option<BTreeSet<u32>> = None;
+        // Link lot 1: sorted vectors instead of `BTreeSet` unions (a frequent
+        // token such as "maurice" expands to postings of 10^5-10^6 documents:
+        // one tree node insert per id was the measured recall cost), and,
+        // given `within` (ascending, unique), each expansion's postings are
+        // intersected with it before any union, so nothing larger than
+        // `within` is materialised. Same ascending-unique result, restricted
+        // to `within` when given.
+        let mut matches: Option<Vec<u32>> = None;
         for expansion in &expansions {
-            let mut current = BTreeSet::new();
+            let mut current: Vec<u32> = Vec::new();
             for scored in &expansion.terms {
-                current.extend(self.index.term_doc_ids(field, &scored.term));
+                let ids = self.index.term_doc_ids(field, &scored.term);
+                match within {
+                    Some(within) => current.extend(sorted_intersection(&ids, within)),
+                    None => current.extend_from_slice(&ids),
+                }
             }
+            current.sort_unstable();
+            current.dedup();
             matches = Some(match matches {
                 None => current,
-                Some(previous) if require_all_terms => {
-                    previous.intersection(&current).copied().collect()
-                }
-                Some(mut previous) => {
-                    previous.extend(current);
-                    previous
-                }
+                Some(previous) if require_all_terms => sorted_intersection(&previous, &current),
+                Some(previous) => sorted_union(&previous, &current),
             });
-            if require_all_terms && matches.as_ref().is_some_and(BTreeSet::is_empty) {
+            if require_all_terms && matches.as_ref().is_some_and(Vec::is_empty) {
                 break;
             }
         }
-        matches.unwrap_or_default().into_iter().collect()
+        matches.unwrap_or_default()
     }
 
     /// Optimisation #11 (beat-ES): leapfrog/galloping intersection of several
@@ -4564,6 +4575,18 @@ impl<'a> IndexReader<'a> {
     /// populate its OR-match scoring arena.
     pub fn postings_disk_backed(&self) -> bool {
         self.data.index.postings_disk_backed()
+    }
+
+    /// MVP link lot 2: for a prefix [`prefix_is_exact`] accepts, its
+    /// postings (`Some(None)` when no document holds the prefix); `None`
+    /// for any other prefix.
+    pub fn exact_prefix_postings(
+        &self,
+        field: &str,
+        value: &str,
+    ) -> Option<Option<&'a RoaringDocSet>> {
+        prefix_is_exact(&self.data.mapping, field, value)
+            .then(|| self.data.index.prefix_postings(field, value))
     }
 
     /// Lot C `C1b` sous-pas 2: decode `(field, term)`'s full postings
@@ -6107,6 +6130,7 @@ impl AppState {
         value: &str,
         config: FuzzyQueryConfig,
         require_all_terms: bool,
+        within: Option<&[u32]>,
     ) -> Vec<u32> {
         self.ensure_terms_ready(index);
         let store = self
@@ -6114,7 +6138,7 @@ impl AppState {
             .read()
             .expect("in-memory API state lock should not be poisoned");
         store.indices.get(index).map_or_else(Vec::new, |data| {
-            data.fuzzy_hits_internal(field, value, config, require_all_terms)
+            data.fuzzy_hits_internal(field, value, config, require_all_terms, within)
         })
     }
 
@@ -8447,4 +8471,108 @@ fn index_pattern_matches(pattern: &str, index: &str) -> bool {
     }
 
     matches[pattern.len()][index.len()]
+}
+
+/// Link lot 1: intersection of two ascending, duplicate-free id lists,
+/// ascending. Gallops in the longer list when the other one is much
+/// shorter (a small restriction set against a frequent term's postings).
+pub(crate) fn sorted_intersection(left: &[u32], right: &[u32]) -> Vec<u32> {
+    let (small, large) = if left.len() <= right.len() {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    let mut out = Vec::with_capacity(small.len());
+    if small.is_empty() {
+        return out;
+    }
+    if large.len() / small.len() >= 16 {
+        let mut rest = large;
+        for &id in small {
+            let position = rest.partition_point(|&candidate| candidate < id);
+            rest = &rest[position..];
+            match rest.first() {
+                Some(&candidate) if candidate == id => {
+                    out.push(id);
+                    rest = &rest[1..];
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        return out;
+    }
+    let (mut i, mut j) = (0, 0);
+    while i < small.len() && j < large.len() {
+        match small[i].cmp(&large[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                out.push(small[i]);
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Link lot 1: union of two ascending, duplicate-free id lists, ascending
+/// and duplicate-free.
+pub(crate) fn sorted_union(left: &[u32], right: &[u32]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(left.len() + right.len());
+    let (mut i, mut j) = (0, 0);
+    while i < left.len() && j < right.len() {
+        match left[i].cmp(&right[j]) {
+            std::cmp::Ordering::Less => {
+                out.push(left[i]);
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                out.push(right[j]);
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                out.push(left[i]);
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    out.extend_from_slice(&left[i..]);
+    out.extend_from_slice(&right[j..]);
+    out
+}
+
+/// MVP link lot 2: whether the `index_prefixes` postings of `field` hold
+/// exactly the documents a `prefix` query on `value` matches, so the
+/// candidate set needs no `_source` re-check and an optional prefix clause
+/// scores by posting membership.
+///
+/// Elasticsearch answers such a query from the indexed terms (the
+/// `_index_prefix` sub-field inside the `[min_chars, max_chars]` window),
+/// which is what the prefix postings store (see
+/// `DocumentIndex::add_document_with_mapping`, every analysed term's
+/// prefixes). Deliberately narrow: a `text` field analysed by the builtin
+/// `standard` analyzer at index and search time, and a value of ASCII
+/// digits only within the window, for which the query-side normalisations
+/// (`term_query_value`, `normalize_text`) are the identity. That covers
+/// the deces birth-year prefix; any other prefix keeps the re-checked
+/// path.
+pub(crate) fn prefix_is_exact(mapping: &IndexMapping, field: &str, value: &str) -> bool {
+    let Some(field_mapping) = mapping.field(field) else {
+        return false;
+    };
+    let Some(bounds) = field_mapping.index_prefixes else {
+        return false;
+    };
+    let standard = |analyzer: ResolvedAnalyzer| {
+        matches!(analyzer, ResolvedAnalyzer::Builtin(AnalyzerName::Standard))
+    };
+    field_mapping.field_type == FieldType::Text
+        && standard(field_mapping.index_analyzer(mapping.analysis()))
+        && standard(mapping.search_analyzer(field))
+        && !value.is_empty()
+        && value.bytes().all(|byte| byte.is_ascii_digit())
+        && (bounds.min_chars..=bounds.max_chars).contains(&value.len())
 }
