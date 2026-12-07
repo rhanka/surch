@@ -644,6 +644,31 @@ Owner decisions relayed by matchid (2026-11-16):
   - [ ] Search latency: p95 4.5-12.5 s vs 2.2 s on vm1 (host loaded);
     field-sort latency design `.remote/sort-latency-design.md` (ordered
     postings intersection, lots 0-3).
+    - [x] Lot 0, per-phase timings of the field-sort top-K (`bd7339b`):
+      on 50 `adv_last_sort_birthdate` requests (28.8 k matches each),
+      96% of the time read every match's `_source` for its sort key
+      (116.6 of 121.8 s cold), scoring 0.5 s.
+    - [x] Lot 1, ordered term walk (branch `sort-postings`): a single
+      clause on an undotted keyword/date field without normalizer or
+      `ignore_above`, certified `DocValueKind::String` at index time
+      (rechecked under the walk's read), walks the field's terms in
+      bytes order, intersecting postings with the scored matches; ties by
+      id, missing last; only the window hydrated; metadata posting budget
+      (256 per match, at least 2^20) else the `_source` key path;
+      `SURCH_ORDERED_SORT=0` switch. 50 sorted requests: 121.8 -> 11.9 s
+      cold, 68.2 -> 2.1 s warm. Full concurrent replay at 28.9 M (4608
+      MiB, cache evicted), vs main `84d33cd` (3.10 / 3.29 s, 44.5 /
+      31.2 rows/s): search p95 **2.06 / 2.08 s** (p99 2.71 / 2.72 s),
+      link 51.9 / 51.8 rows/s, anon end 2.37 GB, PASS, no OOM.
+    - [x] Explicit `null` sort values: the general path compared `null`
+      `Equal` to every value and panicked (`comparison function does not
+      correctly implement a total order`); a `null` is now a missing
+      value, last in both orders. es-oracle pass 5 (`null_sort.json`,
+      strict hits): crash before, 7/7 after.
+    - GPT-6.2 reviews: NO-GO (4 blockers), NO-GO (3), NO-GO residual
+      (certificate timing), each fixed; 1167 workspace tests green.
+    - [ ] Next: `agg_last_sex_birthdate`, `adv_name_birthcity_sex`,
+      `agg_q_departments` (p95 2.2-2.7 s each).
   - [ ] Broad non-top-K queries (non-fuzzy multi-term match, date prefix
     alone) OOM at 4608: the general path hydrates every match.
   - [ ] Real query mix per form (search, link, aggs), no aggregate ratio.
