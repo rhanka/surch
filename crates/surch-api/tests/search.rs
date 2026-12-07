@@ -5427,3 +5427,62 @@ async fn range_bound_the_date_format_cannot_parse_is_the_es_400() {
             .expect("router should respond");
     assert_eq!(own_format.status(), StatusCode::OK);
 }
+
+/// ES 8.6.1 words an unknown top-level key and a scalar `bool` clause with
+/// their token location in the raw body (es-oracle pass 6,
+/// `unknown_top_level_key` / `bool_clause_not_object`); keys ES knows but
+/// Surch does not implement are still ignored.
+#[tokio::test]
+async fn unknown_body_key_and_scalar_bool_clause_are_the_located_es_400() {
+    let router = app_router();
+    index_product(&router, "sku-1", r#"{"name":"desk"}"#).await;
+    let search = |body: &'static str| {
+        router.clone().oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/products/_search")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .expect("request should build"),
+        )
+    };
+    let unknown = search(r#"{"query":{"match_all":{}},"sizes":5}"#)
+        .await
+        .expect("router should respond");
+    assert_eq!(unknown.status(), StatusCode::BAD_REQUEST);
+    let reason = "Unknown key for a VALUE_NUMBER in [sizes].";
+    assert_eq!(
+        response_json(unknown).await,
+        serde_json::json!({
+            "error": {
+                "root_cause": [{"type": "parsing_exception", "reason": reason,
+                                "line": 1, "col": 35}],
+                "type": "parsing_exception",
+                "reason": reason,
+                "line": 1,
+                "col": 35
+            },
+            "status": 400
+        })
+    );
+    let scalar = search(r#"{"query":{"bool":{"must":"DUPONT"}}}"#)
+        .await
+        .expect("router should respond");
+    assert_eq!(scalar.status(), StatusCode::BAD_REQUEST);
+    let reason = "[1:26] [bool] must doesn't support values of type: VALUE_STRING";
+    assert_eq!(
+        response_json(scalar).await,
+        serde_json::json!({
+            "error": {
+                "root_cause": [{"type": "x_content_parse_exception", "reason": reason}],
+                "type": "x_content_parse_exception",
+                "reason": reason
+            },
+            "status": 400
+        })
+    );
+    let known = search(r#"{"query":{"match_all":{}},"timeout":"1s","explain":false}"#)
+        .await
+        .expect("router should respond");
+    assert_eq!(known.status(), StatusCode::OK);
+}

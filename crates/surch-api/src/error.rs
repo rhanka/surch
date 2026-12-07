@@ -76,6 +76,30 @@ impl OpenSearchError {
 }
 
 impl OpenSearchError {
+    /// ES 8.6.1 `ParsingException` with its token location: `line` and
+    /// `col` follow `reason` in the error and in its `root_cause`.
+    pub fn located(error_type: &str, reason: impl Into<String>, line: usize, col: usize) -> Self {
+        let reason = reason.into();
+        let mut fields = serde_json::Map::new();
+        fields.insert("line".to_owned(), json!(line));
+        fields.insert("col".to_owned(), json!(col));
+        Self {
+            error: OpenSearchErrorBody {
+                root_cause: Some(Box::new(json!([{
+                    "type": error_type,
+                    "reason": reason,
+                    "line": line,
+                    "col": col,
+                }]))),
+                error_type: error_type.to_owned(),
+                reason,
+                details: None,
+                fields: Some(Box::new(fields)),
+            },
+            status: StatusCode::BAD_REQUEST.as_u16(),
+        }
+    }
+
     /// ES 8.6.1 `range` bound that the `date` field format cannot parse
     /// (`DateFieldMapper.parseToLong`): a query-phase shard failure whose
     /// `parse_exception` wraps the `illegal_argument_exception`, itself
