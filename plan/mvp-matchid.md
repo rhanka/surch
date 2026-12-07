@@ -562,10 +562,26 @@ Owner decisions relayed by matchid (2026-11-16):
     3.29 -> 2.55 GB, no reindex. es-oracle 47718179729 unchanged. GPT-6.2
     review: GO, test gaps F3/F4 closed.
   - [ ] Bulk-link 22x below ES (1.36-2.16 rows/s vs 30.5 on vm1).
-    Link lot 1 (`link-lot1`, `28a19e4`, restricted candidate recall,
-    design `.remote/link-design.md`): warm 200-220 -> 95 ms per row;
-    cold unchanged (~0.5 s per row). Next: review, lot 2 (exact prefix),
-    block-skip reads for the cold case.
+    Measured on the 28.9 M index, 1 CPU, 4608 MiB, 100 link rows, single
+    stream (cold = fresh container), surch baseline `3b0f292`:
+    cold 24-51 s, warm 19.9-22.1 s.
+    - [x] Link lot 1 (`28a19e4` + review `dd849e9`, design
+      `.remote/link-design.md`): restricted candidate recall (sorted
+      vectors, leaves restricted to `within`, sequential bool
+      resolution). Warm 9.5 s (95 ms per row); cold unchanged.
+    - [x] Link lot 2 (`f803627` + review `6d077c0`): the birth-year
+      `prefix` is exact (`prefix_is_exact`) and scored from its postings,
+      so link rows leave the general path. Cold 79.9 -> 30.7 s (disk
+      reads 1.24 -> 0.27 GB), warm 9.7 -> 8.3 s.
+    - [ ] Cold cost (307 ms per row vs ~66 ms target): block-skip reads
+      of the fuzzy expansions' postings (design lot 5); prepared fuzzy
+      scoring (lot 3), per-chunk expansion cache (lot 4).
+    - [ ] Required clauses resolved in query order (lot 1 review F4):
+      order by an estimated cardinality for non-link shapes.
+    - [ ] ES compat gap (lot 2 review F1, pre-existing): `prefix` options
+      `boost`, `rewrite`, `case_insensitive` are dropped by the parser.
+    - [ ] Concurrent replay (`--concurrency 4 --link-concurrency 2`) at
+      the cap with the candidate image, against the surch baseline.
     Diagnosis `.remote/link-diag.md`: ~170 ms CPU per row in the fuzzy
     name/date query itself (not _source, function_score or _msearch),
     0.4-8 s cold; anon ~3.1 GiB leaves ~1.2 GiB page cache at 4608.
