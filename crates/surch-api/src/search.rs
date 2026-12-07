@@ -2269,6 +2269,11 @@ fn validate_range_dates(
                     return Err(OpenSearchError::empty_date_failure(index));
                 }
                 if text.trim_start().starts_with("now") || text.contains("||") {
+                    if slot == 0 {
+                        // Date math may reach `Long.MAX_VALUE` (review 5):
+                        // the upper bound may never be parsed.
+                        return Ok(());
+                    }
                     continue;
                 }
                 let Some(millis) = crate::es_json::parse_epoch_millis(&text, slot == 0) else {
@@ -2299,14 +2304,11 @@ fn validate_range_dates(
                 .is_some_and(|fm| fm.field_type == FieldType::Date);
             let is_empty = |bound: &Option<RangeValue>| matches!(bound, Some(RangeValue::Text(text)) if text.is_empty());
             // The lower bound is parsed first. An empty upper bound is only
-            // a certain refusal when no `gt` lower bound may be
-            // `Long.MAX_VALUE` (an `epoch_*` format reads it, `DISJOINT`).
+            // a certain refusal without a `gt` lower bound: under any format
+            // (date math included, review 5) one may be `Long.MAX_VALUE`,
+            // `DISJOINT` before the upper bound is parsed.
             let lower_empty = is_empty(&bounds.gt) || is_empty(&bounds.gte);
-            let gt_may_be_disjoint = bounds.gt.is_some()
-                && bounds
-                    .format
-                    .as_deref()
-                    .is_none_or(|format| format.contains("epoch"));
+            let gt_may_be_disjoint = bounds.gt.is_some();
             let upper_empty = is_empty(&bounds.lt) || is_empty(&bounds.lte);
             if is_date && (lower_empty || (upper_empty && !gt_may_be_disjoint)) {
                 return Err(OpenSearchError::empty_date_failure(index));
@@ -2338,6 +2340,13 @@ fn validate_range_dates(
                     return Err(OpenSearchError::date_bound_failure(
                         index, text, format, cause,
                     ));
+                }
+                // A date-only declared format never reaches
+                // `Long.MAX_VALUE` (`...T07:12:55.807Z`), date math may
+                // (review 5): then the upper bound may never be parsed.
+                let is_gt = bounds.gt.as_ref().is_some_and(|gt| std::ptr::eq(gt, bound));
+                if is_gt && (text.trim_start().starts_with("now") || text.contains("||")) {
+                    return Ok(());
                 }
             }
             Ok(())
