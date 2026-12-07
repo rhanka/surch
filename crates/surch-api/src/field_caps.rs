@@ -35,12 +35,7 @@ pub async fn index_field_caps_state_handler(
     }
     let resolved = state.resolve_index(&target);
     if resolved.is_empty() {
-        return OpenSearchError::new(
-            StatusCode::NOT_FOUND,
-            "index_not_found_exception",
-            format!("index [{target}] missing"),
-        )
-        .into_response();
+        return OpenSearchError::index_not_found(&target).into_response();
     }
     handle_field_caps(&state, Some(&resolved), &body)
 }

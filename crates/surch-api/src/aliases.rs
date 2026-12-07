@@ -28,12 +28,7 @@ pub async fn aliases_state_handler(
 
     match state.apply_alias_actions(&actions) {
         Ok(_) => (StatusCode::OK, Json(json!({ "acknowledged": true }))).into_response(),
-        Err(index) => OpenSearchError::new(
-            StatusCode::NOT_FOUND,
-            "index_not_found_exception",
-            format!("index [{index}] missing"),
-        )
-        .into_response(),
+        Err(index) => OpenSearchError::index_not_found(&index).into_response(),
     }
 }
 
@@ -77,12 +72,7 @@ pub async fn list_index_aliases_handler(
         return error.into_response();
     }
     if !state.index_exists(&index) {
-        return OpenSearchError::new(
-            StatusCode::NOT_FOUND,
-            "index_not_found_exception",
-            format!("index [{index}] missing"),
-        )
-        .into_response();
+        return OpenSearchError::index_not_found(&index).into_response();
     }
     let response = build_indices_alias_map(&state, &[index], None);
     (StatusCode::OK, Json(response)).into_response()
@@ -97,12 +87,7 @@ pub async fn get_index_alias_handler(
         return error.into_response();
     }
     if !state.index_exists(&index) {
-        return OpenSearchError::new(
-            StatusCode::NOT_FOUND,
-            "index_not_found_exception",
-            format!("index [{index}] missing"),
-        )
-        .into_response();
+        return OpenSearchError::index_not_found(&index).into_response();
     }
     if !state.aliases_for_index(&index).iter().any(|a| a == &alias) {
         return missing_alias_response(&alias);
@@ -128,12 +113,7 @@ pub async fn put_index_alias_handler(
         .into_response();
     }
     if !state.index_exists(&index) {
-        return OpenSearchError::new(
-            StatusCode::NOT_FOUND,
-            "index_not_found_exception",
-            format!("index [{index}] missing"),
-        )
-        .into_response();
+        return OpenSearchError::index_not_found(&index).into_response();
     }
     state.add_alias(&index, &alias);
     (StatusCode::OK, Json(json!({ "acknowledged": true }))).into_response()
@@ -148,12 +128,7 @@ pub async fn delete_index_alias_handler(
         return error.into_response();
     }
     if !state.index_exists(&index) {
-        return OpenSearchError::new(
-            StatusCode::NOT_FOUND,
-            "index_not_found_exception",
-            format!("index [{index}] missing"),
-        )
-        .into_response();
+        return OpenSearchError::index_not_found(&index).into_response();
     }
     if !state.remove_alias(&index, &alias) {
         return OpenSearchError::new(

@@ -186,11 +186,7 @@ fn build_pair_response(state: &AppState, pair: PairResolution) -> Value {
         PairResolution::Ready { index, query_body } => {
             let resolved = state.resolve_index(&index);
             if resolved.is_empty() {
-                return error_to_value(&OpenSearchError::new(
-                    StatusCode::NOT_FOUND,
-                    "index_not_found_exception",
-                    format!("index [{index}] missing"),
-                ));
+                return error_to_value(&OpenSearchError::index_not_found(&index));
             }
             match parse_search_request(&query_body) {
                 Ok(request) => {

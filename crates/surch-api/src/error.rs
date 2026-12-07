@@ -30,6 +30,7 @@ impl OpenSearchError {
                 error_type: error_type.into(),
                 reason: reason.into(),
                 details: None,
+                fields: None,
             },
             status: status_code.as_u16(),
         }
@@ -67,8 +68,37 @@ impl OpenSearchError {
                         "caused_by": cause,
                     }),
                 })),
+                fields: None,
             },
             status: status_code.as_u16(),
+        }
+    }
+}
+
+impl OpenSearchError {
+    /// ES 8.6.1 `IndexNotFoundException` (404): `root_cause` repeats the
+    /// exception, both carrying `resource.type`, `resource.id`,
+    /// `index_uuid` and `index` (es-oracle pass 6, `unknown_index_search`).
+    pub fn index_not_found(index: &str) -> Self {
+        let reason = format!("no such index [{index}]");
+        let mut fields = serde_json::Map::new();
+        fields.insert("resource.type".to_owned(), json!("index_or_alias"));
+        fields.insert("resource.id".to_owned(), json!(index));
+        fields.insert("index_uuid".to_owned(), json!("_na_"));
+        fields.insert("index".to_owned(), json!(index));
+        let mut cause = serde_json::Map::new();
+        cause.insert("type".to_owned(), json!("index_not_found_exception"));
+        cause.insert("reason".to_owned(), json!(reason));
+        cause.extend(fields.clone());
+        Self {
+            error: OpenSearchErrorBody {
+                root_cause: Some(Box::new(json!([Value::Object(cause)]))),
+                error_type: "index_not_found_exception".to_owned(),
+                reason,
+                details: None,
+                fields: Some(Box::new(fields)),
+            },
+            status: StatusCode::NOT_FOUND.as_u16(),
         }
     }
 }
@@ -94,6 +124,10 @@ pub struct OpenSearchErrorBody {
     /// Boxed so the common two-field error stays small (`result_large_err`).
     #[serde(flatten)]
     pub details: Option<Box<OpenSearchErrorDetails>>,
+    /// The exception's own metadata fields, in ES order (e.g. the
+    /// `resource.*` / `index` fields of an `IndexNotFoundException`).
+    #[serde(flatten)]
+    pub fields: Option<Box<serde_json::Map<String, Value>>>,
 }
 
 /// Fields ES writes after `reason` for a search phase failure.
@@ -115,6 +149,22 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&error).unwrap(),
             r#"{"error":{"type":"parsing_exception","reason":"bad"},"status":400}"#
+        );
+    }
+
+    /// ES 8.6.1 body of a search on an unknown index (es-oracle pass 6).
+    #[test]
+    fn index_not_found_matches_es_envelope() {
+        assert_eq!(
+            serde_json::to_string(&OpenSearchError::index_not_found("nope")).unwrap(),
+            concat!(
+                r#"{"error":{"root_cause":[{"type":"index_not_found_exception","#,
+                r#""reason":"no such index [nope]","resource.type":"index_or_alias","#,
+                r#""resource.id":"nope","index_uuid":"_na_","index":"nope"}],"#,
+                r#""type":"index_not_found_exception","reason":"no such index [nope]","#,
+                r#""resource.type":"index_or_alias","resource.id":"nope","index_uuid":"_na_","#,
+                r#""index":"nope"},"status":404}"#
+            )
         );
     }
 
