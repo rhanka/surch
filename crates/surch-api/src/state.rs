@@ -4043,6 +4043,8 @@ impl InMemoryIndex {
         if field.trim().is_empty() || value.is_empty() {
             return Vec::new();
         }
+        #[cfg(test)]
+        FUZZY_EXPANSIONS.with(|cell| cell.set(cell.get().saturating_add(1)));
         normalized_terms_for_field(value, field, &self.mapping)
             .into_iter()
             .map(|token| {
@@ -4095,6 +4097,18 @@ impl InMemoryIndex {
         within: Option<&[u32]>,
     ) -> Vec<u32> {
         let expansions = self.fuzzy_expansions(field, value, config);
+        self.fuzzy_hits_from_expansions(field, &expansions, require_all_terms, within)
+    }
+
+    /// Link lot 3: [`Self::fuzzy_hits_internal`] from expansions already
+    /// computed (by this query's candidate resolution).
+    fn fuzzy_hits_from_expansions(
+        &self,
+        field: &str,
+        expansions: &[FuzzyTokenExpansion],
+        require_all_terms: bool,
+        within: Option<&[u32]>,
+    ) -> Vec<u32> {
         if expansions.is_empty() {
             return Vec::new();
         }
@@ -4106,7 +4120,7 @@ impl InMemoryIndex {
         // `within` is materialised. Same ascending-unique result, restricted
         // to `within` when given.
         let mut matches: Option<Vec<u32>> = None;
-        for expansion in &expansions {
+        for expansion in expansions {
             let mut current: Vec<u32> = Vec::new();
             for scored in &expansion.terms {
                 let ids = self.index.term_doc_ids(field, &scored.term);
@@ -6140,6 +6154,40 @@ impl AppState {
         store.indices.get(index).map_or_else(Vec::new, |data| {
             data.fuzzy_hits_internal(field, value, config, require_all_terms, within)
         })
+    }
+
+    /// Link lot 3: [`Self::documents_for_fuzzy_internal`] that reuses
+    /// `prepared` expansions when given, else computes them under the same
+    /// read guard and returns them (`Some`) for the caller to hand to the
+    /// scoring context, so a fuzzy clause is expanded once per query.
+    #[allow(clippy::too_many_arguments)]
+    pub fn documents_for_fuzzy_prepared(
+        &self,
+        index: &str,
+        field: &str,
+        value: &str,
+        config: FuzzyQueryConfig,
+        require_all_terms: bool,
+        within: Option<&[u32]>,
+        prepared: Option<std::sync::Arc<Vec<FuzzyTokenExpansion>>>,
+    ) -> (Vec<u32>, Option<std::sync::Arc<Vec<FuzzyTokenExpansion>>>) {
+        self.ensure_terms_ready(index);
+        let store = self
+            .store
+            .read()
+            .expect("in-memory API state lock should not be poisoned");
+        let Some(data) = store.indices.get(index) else {
+            return (Vec::new(), None);
+        };
+        let (expansions, computed) = match prepared {
+            Some(expansions) => (expansions, false),
+            None => (
+                std::sync::Arc::new(data.fuzzy_expansions(field, value, config)),
+                true,
+            ),
+        };
+        let ids = data.fuzzy_hits_from_expansions(field, &expansions, require_all_terms, within);
+        (ids, computed.then_some(expansions))
     }
 
     /// MVP L1b: internal doc ids of every document holding at least one term
@@ -8575,4 +8623,17 @@ pub(crate) fn prefix_is_exact(mapping: &IndexMapping, field: &str, value: &str) 
         && !value.is_empty()
         && value.bytes().all(|byte| byte.is_ascii_digit())
         && (bounds.min_chars..=bounds.max_chars).contains(&value.len())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Link lot 3: fuzzy clause expansions computed (test only).
+    static FUZZY_EXPANSIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Link lot 3 (test only): fuzzy clause expansions computed since the last
+/// call.
+#[cfg(test)]
+pub(crate) fn take_fuzzy_expansions_for_test() -> u64 {
+    FUZZY_EXPANSIONS.with(|cell| cell.replace(0))
 }
