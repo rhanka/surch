@@ -798,8 +798,19 @@ async fn ordered_term_sort_puts_nulls_with_missing_values_and_honours_its_budget
                               "size": 1000, "track_total_hits": true, "_source": ["UID"]});
             let request = parse_search_request(&body.to_string()).expect("valid");
             take_ordered_sort_served_for_test();
-            let nulled = ids_and_total(serialized(run_search(&null_state, &indices, &request)));
+            let walked_null = serialized(run_search(&null_state, &indices, &request));
             assert_eq!(take_ordered_sort_served_for_test(), 1, "{layout:?} {order}");
+            // Re-review B3: the `_source` key path and the general path
+            // answer the same (a `null` is a missing value everywhere).
+            set_ordered_sort_disabled_for_test(true);
+            let key_path = serialized(run_search(&null_state, &indices, &request));
+            set_field_sort_topk_disabled_for_test(true);
+            let general = serialized(run_search(&null_state, &indices, &request));
+            set_field_sort_topk_disabled_for_test(false);
+            set_ordered_sort_disabled_for_test(false);
+            assert_eq!(walked_null, key_path, "{layout:?} {order}");
+            assert_eq!(walked_null, general, "{layout:?} {order}");
+            let nulled = ids_and_total(walked_null);
             let absent = ids_and_total(serialized(run_search(&absent_state, &indices, &request)));
             assert_eq!(nulled, absent, "{layout:?} {order}");
             assert_eq!(

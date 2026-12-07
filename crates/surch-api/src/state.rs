@@ -6082,16 +6082,17 @@ impl AppState {
             .read()
             .expect("in-memory API state lock should not be poisoned");
         let data = store.indices.get(index)?;
-        let mut out: Vec<u32> = Vec::with_capacity(limit.min(candidates.len()));
-        if limit == 0 || candidates.is_empty() {
-            return Some(out);
-        }
-        // Review B1: one state of the index for the total and the window.
+        // Review B1: one state of the index for the total and the window,
+        // `size: 0` included (the caller counts `candidates`).
         if candidates
             .iter()
             .any(|&id| data.uid_for_doc_id(id).is_none())
         {
             return None;
+        }
+        let mut out: Vec<u32> = Vec::with_capacity(limit.min(candidates.len()));
+        if limit == 0 || candidates.is_empty() {
+            return Some(out);
         }
         // Each term once, bytes order, across every segment (disjoint ids).
         let mut terms = data.index.term_doc_freqs(field)?;
