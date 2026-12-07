@@ -3473,6 +3473,11 @@ fn run_topk_exact_bool(
         let reader = reader?;
         let mut arena = ScoringArena::default();
         let mut scoring_context = SearchScoringContext::new(&reader, query, &mut arena);
+        // Link lot 2 (review F3): `ctx` and the reader each read the mapping;
+        // decline unless every prefix `ctx` declared exact is scorable here.
+        if !scoring_context.holds_exact_prefixes(query, &ctx) {
+            return None;
+        }
         // MVP L1c: fuzzy clauses scored in one merged pass over the batch.
         scoring_context.prepare_batch(query, &ids);
         // Chantier C1 : cette closure recopiait mot pour mot
@@ -3709,6 +3714,11 @@ fn run_topk_field_sort(
         let reader = reader?;
         let mut arena = ScoringArena::default();
         let mut scoring_context = SearchScoringContext::new(&reader, query, &mut arena);
+        // Link lot 2 (review F3): `ctx` and the reader each read the mapping;
+        // decline unless every prefix `ctx` declared exact is scorable here.
+        if !scoring_context.holds_exact_prefixes(query, &ctx) {
+            return None;
+        }
         scoring_context.prepare_batch(query, &ids);
         let mut scores = Vec::with_capacity(ids.len());
         for (slot, &id) in ids.iter().enumerate() {
@@ -6443,6 +6453,24 @@ fn collect_prefix_clauses<'q>(query: &'q SearchQuery, out: &mut Vec<(&'q str, &'
         }
         SearchQuery::FunctionScore { inner, .. } => collect_prefix_clauses(inner, out),
         _ => {}
+    }
+}
+
+impl SearchScoringContext<'_> {
+    /// Link lot 2 (review F3): whether every `prefix` clause of `query`
+    /// that `ctx` declares exact has its postings in
+    /// [`Self::exact_prefixes`]. Both read the index mapping, at different
+    /// times; a mapping change in between must not let a clause score
+    /// without `_source` and without postings.
+    fn holds_exact_prefixes(&self, query: &SearchQuery, ctx: &CandidateCtx<'_>) -> bool {
+        let mut prefixes = Vec::new();
+        collect_prefix_clauses(query, &mut prefixes);
+        prefixes.into_iter().all(|(field, value)| {
+            !ctx.prefix_is_exact(field, value)
+                || self
+                    .exact_prefixes
+                    .contains_key(&prefix_clause_key(field, value))
+        })
     }
 }
 
@@ -9603,12 +9631,29 @@ pub fn prefix_field_matches(source: &Value, field: &str, prefix: &str) -> bool {
     if prefix.is_empty() {
         return false;
     }
-    let Some(text) = field_text(source, field) else {
-        return false;
+    // Review of f803627, F2: ES indexes each scalar of an array as a value
+    // of the field, so each is matched (as the prefix postings do);
+    // `field_text` alone rejects arrays.
+    let texts: Vec<String> = match source.get(field) {
+        Some(Value::Array(values)) => values.iter().filter_map(scalar_text).collect(),
+        Some(value) => scalar_text(value).into_iter().collect(),
+        None => Vec::new(),
     };
-    tokenize_for_search(&text)
-        .iter()
-        .any(|token| token.starts_with(&prefix))
+    texts.iter().any(|text| {
+        tokenize_for_search(text)
+            .iter()
+            .any(|token| token.starts_with(&prefix))
+    })
+}
+
+/// The text of a scalar `_source` value, as [`field_text`] reads it.
+fn scalar_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        Value::Bool(flag) => Some(flag.to_string()),
+        _ => None,
+    }
 }
 
 pub fn wildcard_field_matches(source: &Value, field: &str, pattern: &str) -> bool {
@@ -10200,12 +10245,7 @@ fn fuzzy_token_matches(query: &str, candidate: &str, fuzziness: Fuzziness) -> bo
 }
 
 fn field_text(source: &Value, field: &str) -> Option<String> {
-    match source.get(field)? {
-        Value::String(text) => Some(text.clone()),
-        Value::Number(number) => Some(number.to_string()),
-        Value::Bool(flag) => Some(flag.to_string()),
-        _ => None,
-    }
+    scalar_text(source.get(field)?)
 }
 
 fn sort_scored_documents(

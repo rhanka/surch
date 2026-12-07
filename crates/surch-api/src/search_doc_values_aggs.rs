@@ -214,6 +214,11 @@ pub(super) fn run_doc_values_aggregations(
                     let ids: Vec<u32> = matched.iter().collect();
                     let mut arena = ScoringArena::default();
                     let mut scoring_context = SearchScoringContext::new(&reader, query, &mut arena);
+                    // Link lot 2 (review F3): `ctx` and the reader each read the mapping;
+                    // decline unless every prefix `ctx` declared exact is scorable here.
+                    if !scoring_context.holds_exact_prefixes(query, &ctx) {
+                        return None;
+                    }
                     scoring_context.prepare_batch(query, &ids);
                     let mut kept = DocBitSet::with_len(matched.len());
                     for (slot, &id) in ids.iter().enumerate() {

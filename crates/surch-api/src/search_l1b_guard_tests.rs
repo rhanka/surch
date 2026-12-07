@@ -28,9 +28,9 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use super::{
-    parse_search_request, query_matches, run_search, set_exact_bool_topk_disabled_for_test,
-    set_term_scan_source_check_max_for_test, take_exact_bool_topk_served_for_test,
-    take_full_scan_fallbacks_for_test,
+    parse_search_request, prefix_field_matches, query_matches, run_search,
+    set_exact_bool_topk_disabled_for_test, set_term_scan_source_check_max_for_test,
+    take_exact_bool_topk_served_for_test, take_full_scan_fallbacks_for_test,
 };
 use crate::{
     app_router_with_state,
@@ -1605,4 +1605,24 @@ fn a_nested_bool_emptied_by_its_restriction_keeps_the_match_set() {
             assert_eq!(hit_ids(&response), expected, "{layout:?}");
         });
     }
+}
+
+/// Review of f803627, F2: the `_source` prefix predicate matches each
+/// scalar of an array, as ES (and the prefix postings) do, so a query that
+/// still re-checks `_source` (here a `must_not`) keeps such a document.
+#[test]
+fn the_source_prefix_predicate_matches_array_elements() {
+    let source = json!({"f": ["1801-03-01", 1945], "g": "ok", "o": {"x": "1945"}});
+    assert!(prefix_field_matches(&source, "f", "1801"));
+    assert!(prefix_field_matches(&source, "f", "1945"));
+    assert!(!prefix_field_matches(&source, "f", "1946"));
+    assert!(
+        !prefix_field_matches(&source, "o", "1945"),
+        "objects are not scalars"
+    );
+    assert!(prefix_field_matches(
+        &json!({"f": "1945-03-01"}),
+        "f",
+        "1945"
+    ));
 }
