@@ -5347,3 +5347,83 @@ async fn bool_with_empty_should_matches_all_documents() {
     let body = response_json(response).await;
     assert_eq!(body["hits"]["total"]["value"], 2);
 }
+
+/// ES 8.6.1 refuses a `range` bound that the `date` field's declared
+/// format cannot parse (es-oracle pass 6, `range_unparsable_date`), in
+/// `_search` and in each `_msearch` item; a valid bound still searches.
+#[tokio::test]
+async fn range_bound_the_date_format_cannot_parse_is_the_es_400() {
+    let router = app_router();
+    let mapping = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/people")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"mappings":{"properties":{"BIRTH":{"type":"date","format":"yyyyMMdd"}}}}"#,
+                ))
+                .expect("request should build"),
+        )
+        .await
+        .expect("router should respond");
+    assert!(mapping.status().is_success());
+    let search = |body: &'static str| {
+        router.clone().oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/people/_search")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .expect("request should build"),
+        )
+    };
+    let response =
+        search(r#"{"query":{"bool":{"filter":[{"range":{"BIRTH":{"gte":"1930-13-45"}}}]}}}"#)
+            .await
+            .expect("router should respond");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let inner = "failed to parse date field [1930-13-45] with format [yyyyMMdd]";
+    let reason = format!("{inner}: [{inner}]");
+    assert_eq!(
+        response_json(response).await,
+        serde_json::json!({
+            "error": {
+                "root_cause": [{"type": "parse_exception", "reason": reason}],
+                "type": "search_phase_execution_exception",
+                "reason": "all shards failed",
+                "phase": "query",
+                "grouped": true,
+                "failed_shards": [{
+                    "shard": 0,
+                    "index": "people",
+                    "node": "surch-node-0",
+                    "reason": {
+                        "type": "parse_exception",
+                        "reason": reason,
+                        "caused_by": {
+                            "type": "illegal_argument_exception",
+                            "reason": inner,
+                            "caused_by": {
+                                "type": "date_time_parse_exception",
+                                "reason": "Text '1930-13-45' could not be parsed at index 4"
+                            }
+                        }
+                    }
+                }]
+            },
+            "status": 400
+        })
+    );
+    let valid = search(r#"{"query":{"range":{"BIRTH":{"gte":"19300101"}}}}"#)
+        .await
+        .expect("router should respond");
+    assert_eq!(valid.status(), StatusCode::OK);
+    // A query-level `format` is not applied by Surch: no rejection.
+    let own_format =
+        search(r#"{"query":{"range":{"BIRTH":{"gte":"1930-01-01","format":"yyyy-MM-dd"}}}}"#)
+            .await
+            .expect("router should respond");
+    assert_eq!(own_format.status(), StatusCode::OK);
+}

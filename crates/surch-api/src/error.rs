@@ -76,6 +76,50 @@ impl OpenSearchError {
 }
 
 impl OpenSearchError {
+    /// ES 8.6.1 `range` bound that the `date` field format cannot parse
+    /// (`DateFieldMapper.parseToLong`): a query-phase shard failure whose
+    /// `parse_exception` wraps the `illegal_argument_exception`, itself
+    /// caused by Java's `DateTimeParseException` when it is known.
+    pub fn date_bound_failure(
+        index: &str,
+        text: &str,
+        format: &str,
+        cause: Option<String>,
+    ) -> Self {
+        let inner = format!("failed to parse date field [{text}] with format [{format}]");
+        let reason = format!("{inner}: [{inner}]");
+        let mut illegal = json!({ "type": "illegal_argument_exception", "reason": inner });
+        if let Some(cause) = cause {
+            illegal["caused_by"] = json!({ "type": "date_time_parse_exception", "reason": cause });
+        }
+        Self {
+            error: OpenSearchErrorBody {
+                root_cause: Some(Box::new(
+                    json!([{ "type": "parse_exception", "reason": reason }]),
+                )),
+                error_type: "search_phase_execution_exception".to_owned(),
+                reason: "all shards failed".to_owned(),
+                details: Some(Box::new(OpenSearchErrorDetails {
+                    phase: "query".to_owned(),
+                    grouped: true,
+                    failed_shards: json!([{
+                        "shard": 0,
+                        "index": index,
+                        "node": NODE_ID,
+                        "reason": {
+                            "type": "parse_exception",
+                            "reason": reason,
+                            "caused_by": illegal,
+                        },
+                    }]),
+                    caused_by: Value::Null,
+                })),
+                fields: None,
+            },
+            status: StatusCode::BAD_REQUEST.as_u16(),
+        }
+    }
+
     /// ES 8.6.1 envelope of a request-level exception: `root_cause` repeats
     /// `type` / `reason`, and an optional cause is written as `caused_by`
     /// (e.g. `illegal_argument_exception` for `size: -1`).
@@ -182,6 +226,9 @@ pub struct OpenSearchErrorDetails {
     pub phase: String,
     pub grouped: bool,
     pub failed_shards: Value,
+    /// Absent when ES writes none (a shard failure of the query phase
+    /// raised while building the query, e.g. a date bound).
+    #[serde(skip_serializing_if = "Value::is_null")]
     pub caused_by: Value,
 }
 

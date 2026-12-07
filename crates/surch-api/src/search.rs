@@ -448,6 +448,9 @@ pub struct RangeBounds {
     pub gte: Option<RangeValue>,
     pub lt: Option<RangeValue>,
     pub lte: Option<RangeValue>,
+    /// The query's own `format` (not applied by Surch; it only keeps the
+    /// field's format from rejecting a bound).
+    pub format: Option<String>,
 }
 
 /// Scalar bound for a `range` query (numeric or string).
@@ -1428,6 +1431,97 @@ fn geo_candidates(
     Some(Candidates::exact(ids))
 }
 
+/// Whether `id` has the shape of the scroll ids Surch issues (32 lowercase
+/// hex digits, `Uuid::simple`): only those can name an expired context.
+fn is_surch_scroll_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// ES 8.6.1 answer to a scroll id it cannot decode
+/// (`TransportSearchHelper.parseScrollId`): 400
+/// `illegal_argument_exception` "Cannot parse scroll id", caused by what
+/// the URL-safe base64 decoder or the first `readString` length check
+/// raised. The cause is written only for those two reproducible cases.
+fn scroll_id_parse_error(id: &str) -> OpenSearchError {
+    OpenSearchError::request(
+        StatusCode::BAD_REQUEST,
+        "illegal_argument_exception",
+        "Cannot parse scroll id",
+        scroll_id_parse_cause(id),
+    )
+}
+
+fn scroll_id_parse_cause(id: &str) -> Option<(&'static str, String)> {
+    // Java `Base64.getUrlDecoder().decode(String)` (ISO-8859-1 bytes).
+    let mut sextets = Vec::with_capacity(id.len());
+    for ch in id.chars() {
+        let byte = u32::from(ch);
+        let byte = if byte > 0xff { u32::from(b'?') } else { byte };
+        let value = match byte {
+            0x41..=0x5a => byte - 0x41,
+            0x61..=0x7a => byte - 0x61 + 26,
+            0x30..=0x39 => byte - 0x30 + 52,
+            0x2d => 62,
+            0x5f => 63,
+            // Padding has its own rules: no cause written.
+            0x3d => return None,
+            other => {
+                return Some((
+                    "illegal_argument_exception",
+                    format!("Illegal base64 character {other:x}"),
+                ))
+            }
+        };
+        sextets.push(value);
+    }
+    if sextets.len() % 4 == 1 {
+        return Some((
+            "illegal_argument_exception",
+            "Last unit does not have enough valid bits".to_owned(),
+        ));
+    }
+    let mut bytes = Vec::with_capacity(sextets.len() * 3 / 4);
+    for chunk in sextets.chunks(4) {
+        let mut bits: u32 = 0;
+        for (position, sextet) in chunk.iter().enumerate() {
+            bits |= sextet << (18 - 6 * position);
+        }
+        let len = match chunk.len() {
+            4 => 3,
+            3 => 2,
+            _ => 1,
+        };
+        bytes.extend_from_slice(&bits.to_be_bytes()[1..=len]);
+    }
+    // `readString` -> `readArraySize` -> `readVInt`, then
+    // `ensureCanReadBytes(size)`.
+    let mut size: u32 = 0;
+    let mut read = 0;
+    loop {
+        // A truncated vint or more than 5 bytes: other exceptions.
+        let byte = *bytes.get(read)?;
+        if read == 5 {
+            return None;
+        }
+        size |= u32::from(byte & 0x7f) << (7 * read);
+        read += 1;
+        if byte & 0x80 == 0 {
+            break;
+        }
+    }
+    let size = i32::from_ne_bytes(size.to_ne_bytes());
+    let remaining = bytes.len() - read;
+    (size >= 0 && usize::try_from(size).ok()? > remaining).then(|| {
+        (
+            "e_o_f_exception",
+            format!("tried to read: {size} bytes but only {remaining} remaining"),
+        )
+    })
+}
+
 /// Axum handler for the OpenSearch-compatible `/{index}/_search` endpoint.
 pub async fn search_handler(
     State(state): State<AppState>,
@@ -1585,6 +1679,9 @@ pub async fn scroll_handler(
         Err(error) => return error.into_response(),
     };
 
+    if !is_surch_scroll_id(&request.scroll_id) {
+        return scroll_id_parse_error(&request.scroll_id).into_response();
+    }
     let Some(mut ctx) = state.scroll_table.take(&request.scroll_id) else {
         return OpenSearchError::new(
             StatusCode::NOT_FOUND,
@@ -2062,7 +2159,79 @@ pub fn validate_sort_fields(
             }
         }
     }
+    if let Some(query) = &request.query {
+        for index in indices {
+            if let Some(mapping) = state.index_mapping(index) {
+                validate_range_dates(&mapping, index, query)?;
+            }
+        }
+    }
     Ok(())
+}
+
+/// ES 8.6.1 refuses a `range` bound on a `date` field that the field's
+/// format cannot parse (es-oracle pass 6, `range_unparsable_date`):
+/// 400 instead of an empty result. Only the bounds Surch surely knows ES
+/// rejects ([`crate::es_json::date_bound_rejection`]) are refused; ES
+/// parses the lower bound first.
+fn validate_range_dates(
+    mapping: &IndexMapping,
+    index: &str,
+    query: &SearchQuery,
+) -> Result<(), OpenSearchError> {
+    match query {
+        SearchQuery::Range { field, bounds } if bounds.format.is_none() => {
+            let Some(format) = mapping
+                .resolve_field(field)
+                .filter(|fm| fm.field_type == FieldType::Date)
+                // Only a declared format: without one ES reads
+                // `strict_date_optional_time||epoch_millis`, not Surch's default.
+                .and_then(|fm| fm.date_format.as_deref())
+            else {
+                return Ok(());
+            };
+            for bound in [&bounds.gt, &bounds.gte, &bounds.lt, &bounds.lte]
+                .into_iter()
+                .flatten()
+            {
+                let text = match bound {
+                    RangeValue::Text(text) => text.clone(),
+                    RangeValue::Number(number) if number.fract() == 0.0 => {
+                        range_number_text(*number)
+                    }
+                    RangeValue::Number(_) => continue,
+                };
+                if let Some(cause) = crate::es_json::date_bound_rejection(&text, format) {
+                    return Err(OpenSearchError::date_bound_failure(
+                        index, &text, format, cause,
+                    ));
+                }
+            }
+            Ok(())
+        }
+        SearchQuery::Bool {
+            must,
+            filter,
+            must_not,
+            should,
+            ..
+        } => must
+            .iter()
+            .chain(filter)
+            .chain(must_not)
+            .chain(should)
+            .try_for_each(|clause| validate_range_dates(mapping, index, clause)),
+        SearchQuery::FunctionScore {
+            inner, functions, ..
+        } => {
+            validate_range_dates(mapping, index, inner)?;
+            functions
+                .iter()
+                .filter_map(|function| function.filter.as_deref())
+                .try_for_each(|clause| validate_range_dates(mapping, index, clause))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Execute a parsed search request against a set of physical indices and build the response.
@@ -8196,16 +8365,21 @@ pub fn parse_range_bounds(value: &Value) -> Result<RangeBounds, OpenSearchError>
         gte: None,
         lt: None,
         lte: None,
+        format: None,
     };
 
     for (key, raw) in object {
+        if key == "format" {
+            bounds.format = raw.as_str().map(str::to_owned);
+            continue;
+        }
         let parsed = parse_range_bound_value(raw)?;
         match key.as_str() {
             "gt" => bounds.gt = Some(parsed),
             "gte" => bounds.gte = Some(parsed),
             "lt" => bounds.lt = Some(parsed),
             "lte" => bounds.lte = Some(parsed),
-            "boost" | "format" | "relation" | "time_zone" => {}
+            "boost" | "relation" | "time_zone" => {}
             unknown => {
                 return Err(OpenSearchError::new(
                     StatusCode::BAD_REQUEST,
@@ -11453,6 +11627,7 @@ mod a7_date_tests {
             gte: Some(RangeValue::Text("19410101".into())),
             lt: None,
             lte: Some(RangeValue::Text("19411231".into())),
+            format: None,
         };
         assert!(date_in_bounds(value, &inclusive, "yyyyMMdd"));
 
@@ -11461,6 +11636,7 @@ mod a7_date_tests {
             gte: None,
             lt: None,
             lte: None,
+            format: None,
         };
         assert!(!date_in_bounds(value, &strict_gt_equal, "yyyyMMdd"));
 
@@ -11469,6 +11645,7 @@ mod a7_date_tests {
             gte: Some(RangeValue::Text("19420101".into())),
             lt: None,
             lte: None,
+            format: None,
         };
         assert!(!date_in_bounds(value, &out_of_range, "yyyyMMdd"));
     }
