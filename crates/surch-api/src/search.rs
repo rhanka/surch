@@ -10625,6 +10625,7 @@ fn lookup_sort_value<'a>(source: &'a Value, field: &str) -> Option<&'a Value> {
     field
         .rsplit_once('.')
         .and_then(|(parent, _)| object.get(parent))
+        .filter(|value| !value.is_null())
 }
 
 fn compare_score(left: f64, right: f64, order: SortOrder) -> std::cmp::Ordering {

@@ -6082,6 +6082,17 @@ impl AppState {
             .read()
             .expect("in-memory API state lock should not be poisoned");
         let data = store.indices.get(index)?;
+        // Third review P0-2: the certificate as of this very read, after the
+        // candidates were built (a document is classified when indexed, so
+        // every candidate is covered), whatever was indexed since the
+        // caller's own check.
+        let mapped = data.mapping.field(field)?;
+        if !doc_values::is_doc_value_type(mapped.field_type)
+            || mapped.index_prefixes.is_some()
+            || data.value_kinds.kind(field) != Some(DocValueKind::String)
+        {
+            return None;
+        }
         // Review B1: one state of the index for the total and the window,
         // `size: 0` included (the caller counts `candidates`).
         if candidates
