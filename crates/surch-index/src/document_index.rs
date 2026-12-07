@@ -4511,7 +4511,7 @@ mod tests {
     }
 
     #[test]
-    fn fuzzy_union_is_off_by_default_and_budgeted() {
+    fn fuzzy_union_is_on_by_default_switchable_and_budgeted() {
         let query = crate::fuzzy::DamerauLevenshteinAutomaton::new("martin", 2, 0, true);
         let mut index = fuzzy_union_index();
         let reference = index.fuzzy_terms_segment_walks("NAME", &query);
@@ -4523,18 +4523,19 @@ mod tests {
         index.set_fuzzy_union_override(None);
         if std::env::var("SURCH_FUZZY_UNION").is_err() {
             assert!(
-                index.segments.fuzzy_union("NAME").is_none(),
-                "off by default"
+                index.segments.fuzzy_union("NAME").is_some(),
+                "on by default"
             );
         }
 
         // Per-field budget too small: refused for good, same hits.
         index.set_fuzzy_union_override(Some((true, 8, usize::MAX)));
+        let builds = index.segments.union_builds();
         assert_eq!(index.fuzzy_terms("NAME", &query), reference);
         assert_eq!(index.fuzzy_terms("NAME", &query), reference);
         assert_eq!(
             index.segments.union_builds(),
-            1,
+            builds + 1,
             "a TooLarge refusal is kept"
         );
 

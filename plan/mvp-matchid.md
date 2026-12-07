@@ -608,8 +608,21 @@ Owner decisions relayed by matchid (2026-11-16):
         p95 3.66 / 4.39 / 3.36 / 3.26 s (the 4.39 run opened in 87 s on a
         loaded host), anon 2.29-2.35 GB both. es-oracle unchanged. GPT-6.2
         review: GO, 5 minor items fixed.
-      - [ ] Merged per-field dictionary for the fuzzy walk (one walk
-        instead of 8): design queued (GPT-6.2).
+      - [x] Merged per-field dictionary for the fuzzy walk (branch
+        `fuzzy-union`): lazy `fst::Set` union of the segment keys per
+        field (only when at least two segments hold it), cache cleared on
+        every segment mutation, RAII byte budget (32 MiB per field, 96 MiB
+        total). On the 28.9 M index: NOM 4.2 MB / 896 k terms, PRENOMS_NOM
+        5.0 MB / 1.08 M terms, PRENOMS 1.2 MB / 255 k terms, about 2 s each
+        to build once after open. 100 rows warm 3.97 -> 2.51 s. Concurrent
+        replay A-B-A-B vs the DFA alone: link 26.11 / 45.39 / 21.48 / 49.62
+        rows/s, search p95 4.99 / 4.10 / 8.61 / 2.94 s (the 8.61 run on a
+        load-11 host), anon end 2.35 -> 2.37-2.42 GB. On by default;
+        `SURCH_FUZZY_UNION=0` turns it off. es-oracle with
+        `SURCH_FLUSH_BUDGET_BYTES=1 SURCH_MERGE_FANIN=0` and the union
+        on: unchanged (17/17), but the oracle corpus still loads as one
+        segment, so union equivalence rests on the multi-segment unit
+        tests. Workspace 1165 tests green.
     - [ ] Open-time read amplification (31-33 GB for an 11 GB volume,
       25 s calm, 114-189 s loaded): see docs/ops/volume-breakdown-29m.md.
     - [ ] Required clauses resolved in query order (lot 1 review F4):
