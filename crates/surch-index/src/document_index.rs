@@ -337,7 +337,9 @@ mod subfield_segment {
 use subfield_segment::SubfieldSegment;
 
 mod persist;
+mod segment_list;
 pub use persist::{PersistedSegment, SegmentPersistCache, SEGMENT_FORMAT_VERSION};
+use segment_list::SegmentList;
 
 #[derive(Debug, Clone)]
 pub struct DocumentIndex {
@@ -364,7 +366,7 @@ pub struct DocumentIndex {
     /// doc_count/avg_doc_len, byte accounting, `live_doc_count`,
     /// `postings_disk_backed`/`decode_from_segment`'s owned merge), a
     /// real `Σ`/merge over `segments.iter()`.
-    segments: Vec<Arc<Segment>>,
+    segments: SegmentList,
     postings_builder: PostingsBuilder,
     /// A6 phase 2: per-field write-time prefix expansion. Populated only for
     /// fields whose `FieldMapping::index_prefixes` is `Some(_)`. The inner map
@@ -688,7 +690,7 @@ fn merge_max_docs() -> Option<u64> {
 impl Default for DocumentIndex {
     fn default() -> Self {
         Self {
-            segments: vec![Arc::new(Segment::default())],
+            segments: vec![Arc::new(Segment::default())].into(),
             postings_builder: PostingsBuilder::new(),
             prefix_postings: BTreeMap::new(),
             terms_dirty: false,
@@ -2268,7 +2270,7 @@ impl DocumentIndex {
             // micro-optimisation above, which only matters on the
             // already-rare update/delete/set_mapping path, not the bulk
             // hot path this feature targets.
-            self.segments = vec![Arc::new(Segment::default())];
+            self.segments = vec![Arc::new(Segment::default())].into();
         }
     }
 
@@ -2978,6 +2980,25 @@ impl DocumentIndex {
         if self.segments.len() == 1 {
             return self.segment().terms.fuzzy_terms(field, automaton);
         }
+        // Fuzzy union lot: one walk of the merged dictionary of the field
+        // (sorted union of every segment's keys) — the same unique terms,
+        // edits and byte order as the per-segment merge below.
+        if let Some(union) = self.segments.fuzzy_union(field) {
+            return crate::postings::fuzzy_walk(union.fst(), automaton);
+        }
+        self.fuzzy_terms_segment_walks(field, automaton)
+    }
+
+    /// One walk per segment merged by term: the reference of the fuzzy
+    /// union (and its fallback).
+    fn fuzzy_terms_segment_walks<A: crate::fuzzy::FuzzyAutomaton>(
+        &self,
+        field: &str,
+        automaton: &A,
+    ) -> Vec<crate::fuzzy::FuzzyTermHit>
+    where
+        A::State: Clone,
+    {
         let mut merged: BTreeMap<String, u8> = BTreeMap::new();
         for segment in &self.segments {
             for hit in segment.terms.fuzzy_terms(field, automaton) {
@@ -4375,6 +4396,134 @@ mod tests {
             .expect("second segment");
         index.materialize_terms_and_finalize_postings();
         index
+    }
+
+    /// Fuzzy union lot: a multi-segment index whose segments share some
+    /// name terms and hold others alone.
+    fn fuzzy_union_index() -> DocumentIndex {
+        let mapping = IndexMapping::default();
+        let mut index = DocumentIndex::new();
+        index.set_flush_budget_bytes_override(Some(1));
+        index.set_postings_disk_enabled(false);
+        index.set_merge_fanin_override(0);
+        let batches: [&[&str]; 4] = [
+            &["martin", "martine", "marton", "dupont", "hélène"],
+            &["martin", "matrin", "durand", "helene", "maryin"],
+            &["mrtin", "martinez", "dupond", "élodie", "marie"],
+            &["martin", "zartin", "marie", "mari", "maria"],
+        ];
+        let mut next = 0u32;
+        for batch in batches {
+            let docs: Vec<_> = batch
+                .iter()
+                .map(|name| {
+                    next += 1;
+                    (next - 1, [("NAME", *name)])
+                })
+                .collect();
+            index
+                .add_documents_with_mapping_deferred(docs, &mapping)
+                .expect("batch");
+            index.maybe_flush_by_budget();
+        }
+        index.materialize_terms_and_finalize_postings();
+        index
+    }
+
+    fn fuzzy_union_queries() -> Vec<crate::fuzzy::DamerauLevenshteinAutomaton> {
+        let mut out = Vec::new();
+        for query in ["martin", "marie", "helene", "dupont", "zz", "é"] {
+            for (k, prefix, transpositions) in
+                [(2, 0, true), (1, 0, true), (2, 1, false), (1, 2, true)]
+            {
+                out.push(crate::fuzzy::DamerauLevenshteinAutomaton::new(
+                    query,
+                    k,
+                    prefix,
+                    transpositions,
+                ));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn fuzzy_union_walk_matches_the_segment_walks() {
+        let index = fuzzy_union_index();
+        assert!(index.segment_count() > 2, "multi-segment fixture");
+        for automaton in fuzzy_union_queries() {
+            let reference = index.fuzzy_terms_segment_walks("NAME", &automaton);
+            assert_eq!(
+                index.fuzzy_terms("NAME", &automaton),
+                reference,
+                "{automaton:?}"
+            );
+            let compiled = automaton.compile().expect("compiles");
+            assert_eq!(
+                index.fuzzy_terms_segment_walks("NAME", &compiled),
+                reference,
+                "{automaton:?} compiled"
+            );
+        }
+        assert!(
+            index.segments.fuzzy_union("NAME").is_some(),
+            "the union served"
+        );
+        assert!(index.segments.fuzzy_union("ABSENT").is_none());
+        assert!(index
+            .fuzzy_terms("ABSENT", &fuzzy_union_queries()[0])
+            .is_empty());
+    }
+
+    #[test]
+    fn fuzzy_union_is_rebuilt_after_every_mutation() {
+        let mapping = IndexMapping::default();
+        let mut index = fuzzy_union_index();
+        let query = crate::fuzzy::DamerauLevenshteinAutomaton::new("martin", 2, 0, true);
+        let before = index.fuzzy_terms("NAME", &query);
+        assert!(!before.iter().any(|hit| hit.term == "martyn"));
+
+        // New term in the active segment, then refresh: no stale union.
+        let next = index.doc_ids().last().copied().unwrap_or(0) + 1;
+        index
+            .add_documents_with_mapping_deferred([(next, [("NAME", "martyn")])], &mapping)
+            .expect("add");
+        index.materialize_terms_and_finalize_postings();
+        let after = index.fuzzy_terms("NAME", &query);
+        assert!(after.iter().any(|hit| hit.term == "martyn"), "{after:?}");
+        assert_eq!(after, index.fuzzy_terms_segment_walks("NAME", &query));
+
+        // Budget flush (new segment), then another term.
+        index.maybe_flush_by_budget();
+        index
+            .add_documents_with_mapping_deferred([(next + 1, [("NAME", "mart")])], &mapping)
+            .expect("add");
+        index.materialize_terms_and_finalize_postings();
+        let after_flush = index.fuzzy_terms("NAME", &query);
+        assert!(
+            after_flush.iter().any(|hit| hit.term == "mart"),
+            "{after_flush:?}"
+        );
+        assert_eq!(after_flush, index.fuzzy_terms_segment_walks("NAME", &query));
+
+        // A clone starts with an empty cache and answers alike.
+        let clone = index.clone();
+        assert_eq!(clone.fuzzy_terms("NAME", &query), after_flush);
+    }
+
+    #[test]
+    fn fuzzy_union_concurrent_first_use_answers_alike() {
+        let index = fuzzy_union_index();
+        let query = crate::fuzzy::DamerauLevenshteinAutomaton::new("marie", 2, 0, true);
+        let reference = index.fuzzy_terms_segment_walks("NAME", &query);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| scope.spawn(|| index.fuzzy_terms("NAME", &query)))
+                .collect();
+            for handle in handles {
+                assert_eq!(handle.join().expect("thread"), reference);
+            }
+        });
     }
 
     #[test]
