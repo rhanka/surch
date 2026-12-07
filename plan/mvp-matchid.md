@@ -600,9 +600,14 @@ Owner decisions relayed by matchid (2026-11-16):
       walks, raw hits x3.8 the unique terms; dates and 1-edit tokens are
       negligible; per-chunk cache hit rate only 10 % (40 % over 2 500
       rows).
-      - [ ] Compiled fuzzy automaton (branch `fuzzy-dfa`, `8ba4f41`):
-        100 rows warm 4.29 -> 3.97 s, recall 36 -> 27.7 ms per row;
-        es-oracle unchanged; replay and review pending.
+      - [x] Compiled fuzzy automaton (branch `fuzzy-dfa2`, `333b08a` +
+        review `f2551be`): per-query transition table over canonical
+        char-boundary states, same hits and order. 100 rows warm 4.29 ->
+        3.97 s. Concurrent replay A-B-A-B (4608 MiB, cache evicted) vs
+        main `6b030a1`: link 19.71 / 25.26 / 20.02 / 26.73 rows/s, search
+        p95 3.66 / 4.39 / 3.36 / 3.26 s (the 4.39 run opened in 87 s on a
+        loaded host), anon 2.29-2.35 GB both. es-oracle unchanged. GPT-6.2
+        review: GO, 5 minor items fixed.
       - [ ] Merged per-field dictionary for the fuzzy walk (one walk
         instead of 8): design queued (GPT-6.2).
     - [ ] Open-time read amplification (31-33 GB for an 11 GB volume,
