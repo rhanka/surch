@@ -750,7 +750,7 @@ struct CandidateCtx<'a> {
 }
 
 /// Link lot 3: fuzzy expansions per [`fuzzy_clause_key`].
-type PreparedFuzzyExpansions = HashMap<String, std::sync::Arc<Vec<FuzzyTokenExpansion>>>;
+type PreparedFuzzyExpansions = HashMap<FuzzyClauseKey, std::sync::Arc<Vec<FuzzyTokenExpansion>>>;
 
 impl<'a> CandidateCtx<'a> {
     fn new(state: &'a AppState, index: &'a str) -> Self {
@@ -1028,7 +1028,7 @@ fn posting_candidates(
             transpositions,
             ..
         } => {
-            let key = fuzzy_clause_key(query);
+            let key = fuzzy_clause_key(query)?;
             let prepared = ctx.fuzzy_expansions.borrow().get(&key).cloned();
             let (ids, expansions) = state.documents_for_fuzzy_prepared(
                 index,
@@ -3485,9 +3485,13 @@ fn run_topk_exact_bool(
     state.with_search_reader(&indices[0], |reader| -> Option<SearchResponse> {
         let reader = reader?;
         let mut arena = ScoringArena::default();
-        let prepared = ctx.fuzzy_expansions.borrow();
-        let mut scoring_context =
-            SearchScoringContext::new_prepared(&reader, query, &mut arena, Some(&prepared));
+        // Review F3: the borrow ends with the constructor (it clones).
+        let mut scoring_context = SearchScoringContext::new_prepared(
+            &reader,
+            query,
+            &mut arena,
+            Some(&ctx.fuzzy_expansions.borrow()),
+        );
         // Link lot 2 (review F3): `ctx` and the reader each read the mapping;
         // decline unless every prefix `ctx` declared exact is scorable here.
         if !scoring_context.holds_exact_prefixes(query, &ctx) {
@@ -3728,9 +3732,13 @@ fn run_topk_field_sort(
     let mut scores: Vec<f64> = state.with_search_reader(index, |reader| -> Option<Vec<f64>> {
         let reader = reader?;
         let mut arena = ScoringArena::default();
-        let prepared = ctx.fuzzy_expansions.borrow();
-        let mut scoring_context =
-            SearchScoringContext::new_prepared(&reader, query, &mut arena, Some(&prepared));
+        // Review F3: the borrow ends with the constructor (it clones).
+        let mut scoring_context = SearchScoringContext::new_prepared(
+            &reader,
+            query,
+            &mut arena,
+            Some(&ctx.fuzzy_expansions.borrow()),
+        );
         // Link lot 2 (review F3): `ctx` and the reader each read the mapping;
         // decline unless every prefix `ctx` declared exact is scorable here.
         if !scoring_context.holds_exact_prefixes(query, &ctx) {
@@ -5195,7 +5203,8 @@ fn fuzzy_lucene_query(ctx: &SearchScoringContext<'_>, query: &SearchQuery) -> Pl
     else {
         return unscorable();
     };
-    let Some(expansions) = ctx.fuzzy_expansions.get(&fuzzy_clause_key(query)) else {
+    let Some(expansions) = fuzzy_clause_key(query).and_then(|key| ctx.fuzzy_expansions.get(&key))
+    else {
         return unscorable();
     };
     let Some(field_stats) = ctx.field_stats(field) else {
@@ -6097,7 +6106,7 @@ struct SearchScoringContext<'a> {
     /// MVP L1: per fuzzy clause (keyed by [`fuzzy_clause_key`]), the
     /// expansions of each analysed token, resolved once per query. Their
     /// terms' stats live in `term_stats_by_field` like any other token.
-    fuzzy_expansions: HashMap<String, Vec<FuzzyTokenExpansion>>,
+    fuzzy_expansions: HashMap<FuzzyClauseKey, Vec<FuzzyTokenExpansion>>,
     /// Link lot 2: per `prefix` clause that [`prefix_is_exact`] accepts
     /// (keyed by [`prefix_clause_key`]), its postings (`None`: no document
     /// holds the prefix). A non-required such clause scores by membership.
@@ -6186,7 +6195,9 @@ impl<'a> SearchScoringContext<'a> {
             else {
                 continue;
             };
-            let key = fuzzy_clause_key(clause);
+            let Some(key) = fuzzy_clause_key(clause) else {
+                continue;
+            };
             if fuzzy_expansions.contains_key(&key) {
                 continue;
             }
@@ -6519,7 +6530,22 @@ fn prefix_clause_key(field: &str, value: &str) -> String {
 
 /// MVP L1: identity of a fuzzy clause's expansion inside one query (two
 /// clauses with the same field, text and expansion parameters share it).
-fn fuzzy_clause_key(query: &SearchQuery) -> String {
+/// Every parameter a fuzzy clause's expansion depends on (link lot 3
+/// review F2: a typed key, so two distinct clauses never share one — the
+/// former `\u{1f}`-joined string collided when a field or value held the
+/// separator).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct FuzzyClauseKey {
+    field: String,
+    value: String,
+    fuzziness: surch_search::fuzzy::Fuzziness,
+    prefix_length: usize,
+    max_expansions: usize,
+    transpositions: bool,
+}
+
+/// The [`FuzzyClauseKey`] of a fuzzy clause, `None` for any other query.
+fn fuzzy_clause_key(query: &SearchQuery) -> Option<FuzzyClauseKey> {
     match query {
         SearchQuery::Fuzzy {
             field,
@@ -6529,10 +6555,15 @@ fn fuzzy_clause_key(query: &SearchQuery) -> String {
             max_expansions,
             transpositions,
             ..
-        } => format!(
-            "{field}\u{1f}{value}\u{1f}{fuzziness:?}\u{1f}{prefix_length}\u{1f}{max_expansions}\u{1f}{transpositions}"
-        ),
-        _ => String::new(),
+        } => Some(FuzzyClauseKey {
+            field: field.clone(),
+            value: value.clone(),
+            fuzziness: *fuzziness,
+            prefix_length: *prefix_length,
+            max_expansions: *max_expansions,
+            transpositions: *transpositions,
+        }),
+        _ => None,
     }
 }
 

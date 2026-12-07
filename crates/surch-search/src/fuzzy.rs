@@ -6,7 +6,7 @@ use thiserror::Error;
 pub const MAX_SUPPORTED_EDITS: u8 = 2;
 
 /// Fuzzy edit distance configuration compatible with Lucene/OpenSearch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Fuzziness {
     /// Use a fixed edit distance.
     Edits(u8),
