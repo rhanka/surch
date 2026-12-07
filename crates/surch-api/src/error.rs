@@ -76,6 +76,52 @@ impl OpenSearchError {
 }
 
 impl OpenSearchError {
+    /// ES 8.6.1 envelope of a request-level exception: `root_cause` repeats
+    /// `type` / `reason`, and an optional cause is written as `caused_by`
+    /// (e.g. `illegal_argument_exception` for `size: -1`).
+    pub fn request(
+        status_code: StatusCode,
+        error_type: &str,
+        reason: impl Into<String>,
+        caused_by: Option<(&str, String)>,
+    ) -> Self {
+        let reason = reason.into();
+        let fields = caused_by.map(|(cause_type, cause_reason)| {
+            let mut fields = serde_json::Map::new();
+            fields.insert(
+                "caused_by".to_owned(),
+                json!({ "type": cause_type, "reason": cause_reason }),
+            );
+            Box::new(fields)
+        });
+        Self {
+            error: OpenSearchErrorBody {
+                root_cause: Some(Box::new(json!([{ "type": error_type, "reason": reason }]))),
+                error_type: error_type.to_owned(),
+                reason,
+                details: None,
+                fields,
+            },
+            status: status_code.as_u16(),
+        }
+    }
+
+    /// Set the index of every `failed_shards` entry written without one
+    /// (errors raised while parsing, before the target index is known).
+    #[must_use]
+    pub fn for_shard_index(mut self, index: &str) -> Self {
+        if let Some(details) = self.error.details.as_mut() {
+            if let Some(shards) = details.failed_shards.as_array_mut() {
+                for shard in shards {
+                    if shard.get("index").and_then(Value::as_str) == Some("") {
+                        shard["index"] = json!(index);
+                    }
+                }
+            }
+        }
+        self
+    }
+
     /// ES 8.6.1 `IndexNotFoundException` (404): `root_cause` repeats the
     /// exception, both carrying `resource.type`, `resource.id`,
     /// `index_uuid` and `index` (es-oracle pass 6, `unknown_index_search`).

@@ -445,8 +445,12 @@ async fn search_router_rejects_invalid_pagination_with_opensearch_error() {
         response_json(response).await,
         serde_json::json!({
             "error": {
-                "type": "parsing_exception",
-                "reason": "search `from` must be a non-negative integer"
+                "root_cause": [{
+                    "type": "illegal_argument_exception",
+                    "reason": "[from] parameter cannot be negative, found [-1]"
+                }],
+                "type": "illegal_argument_exception",
+                "reason": "[from] parameter cannot be negative, found [-1]"
             },
             "status": 400
         })
@@ -1444,8 +1448,12 @@ async fn search_router_rejects_unknown_sort_order_with_opensearch_error() {
         response_json(response).await,
         serde_json::json!({
             "error": {
-                "type": "parsing_exception",
-                "reason": "unknown `sort` order `sideways`"
+                "root_cause": [{
+                    "type": "illegal_argument_exception",
+                    "reason": "No enum constant org.elasticsearch.search.sort.SortOrder.SIDEWAYS"
+                }],
+                "type": "illegal_argument_exception",
+                "reason": "No enum constant org.elasticsearch.search.sort.SortOrder.SIDEWAYS"
             },
             "status": 400
         })
@@ -3233,7 +3241,14 @@ async fn match_object_form_rejects_invalid_fuzziness_string() {
 
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let body = response_json(response).await;
-    assert_eq!(body["error"]["type"], "parsing_exception");
+    // ES 8.6.1 `Fuzziness.build` (es-oracle pass 6, `bad_fuzziness`).
+    assert_eq!(body["error"]["type"], "illegal_argument_exception");
+    assert_eq!(body["error"]["reason"], "fuzziness cannot be [NOPE].");
+    assert_eq!(
+        body["error"]["caused_by"],
+        serde_json::json!({"type": "number_format_exception",
+                           "reason": "For input string: \"NOPE\""})
+    );
 }
 
 // --- A14: ES-7.x hits.total.{value,relation} wire-shape parity ---
@@ -3530,14 +3545,16 @@ async fn search_router_a9_from_plus_size_above_window_returns_400() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let body = response_json(response).await;
     assert_eq!(body["error"]["type"], "search_phase_execution_exception");
+    assert_eq!(body["error"]["reason"], "all shards failed");
     assert!(
-        body["error"]["reason"]
+        body["error"]["root_cause"][0]["reason"]
             .as_str()
             .unwrap()
-            .contains("Result window is too large"),
+            .starts_with("Result window is too large"),
         "got: {}",
-        body["error"]["reason"]
+        body["error"]
     );
+    assert_eq!(body["error"]["failed_shards"][0]["index"], "products");
 }
 
 // --- A10: sort over stored fields + multi-field sub-field aliasing ---

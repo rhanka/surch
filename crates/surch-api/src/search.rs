@@ -1492,7 +1492,7 @@ pub async fn search_handler(
     // run / serialize, since the search core measured ~0.1ms p95 while the
     // bool/full round-trip is ~10ms — the time is OUTSIDE the search.
     let t_parse = std::time::Instant::now();
-    let parsed = parse_search_request(&body);
+    let parsed = parse_search_request(&body).map_err(|error| error.for_shard_index(&indices[0]));
     metrics::histogram!("surch_dbg_parse_us").record(t_parse.elapsed().as_micros() as f64);
     match parsed {
         Ok(request) => {
@@ -6801,11 +6801,13 @@ pub fn parse_search_request(body: &str) -> Result<SearchRequest, OpenSearchError
     // matches what deces-backend sees today.
     let window = from.unwrap_or(0).saturating_add(size.unwrap_or(0));
     if window > MAX_RESULT_WINDOW {
-        return Err(OpenSearchError::new(
+        // ES 8.6.1 shard failure; the handler fills in the index.
+        return Err(OpenSearchError::query_shard_failure(
             StatusCode::BAD_REQUEST,
-            "search_phase_execution_exception",
-            format!(
-                "Result window is too large, from + size must be less than or equal to: [{MAX_RESULT_WINDOW}] but was [{window}]"
+            "",
+            "illegal_argument_exception",
+            &format!(
+                "Result window is too large, from + size must be less than or equal to: [{MAX_RESULT_WINDOW}] but was [{window}]. See the scroll api for a more efficient way to request large data sets. This limit can be set by changing the [index.max_result_window] index level setting."
             ),
         ));
     }
@@ -7306,13 +7308,25 @@ fn parse_composite_agg(name: &str, value: &Value) -> Result<AggSpec, OpenSearchE
 }
 
 fn parse_min_score(value: &Value) -> Result<f64, OpenSearchError> {
-    let n = value.as_f64().ok_or_else(|| {
-        OpenSearchError::new(
-            StatusCode::BAD_REQUEST,
-            "parsing_exception",
-            "`min_score` must be a number",
-        )
-    })?;
+    // ES reads `min_score` with `floatValue()`: a numeric string parses,
+    // anything else fails like `Float.parseFloat`.
+    let n = match value {
+        Value::String(text) => text.trim().parse::<f64>().map_err(|_| {
+            OpenSearchError::request(
+                StatusCode::BAD_REQUEST,
+                "number_format_exception",
+                format!("For input string: \"{text}\""),
+                None,
+            )
+        })?,
+        other => other.as_f64().ok_or_else(|| {
+            OpenSearchError::new(
+                StatusCode::BAD_REQUEST,
+                "parsing_exception",
+                "`min_score` must be a number",
+            )
+        })?,
+    };
     if !n.is_finite() || n.is_sign_negative() {
         return Err(OpenSearchError::new(
             StatusCode::BAD_REQUEST,
@@ -7568,10 +7582,15 @@ fn parse_sort_order(value: &Value) -> Result<SortOrder, OpenSearchError> {
     match order_string.as_str() {
         "asc" => Ok(SortOrder::Asc),
         "desc" => Ok(SortOrder::Desc),
-        unknown => Err(OpenSearchError::new(
+        // ES `SortOrder.fromString`: `valueOf(op.toUpperCase(Locale.ROOT))`.
+        unknown => Err(OpenSearchError::request(
             StatusCode::BAD_REQUEST,
-            "parsing_exception",
-            format!("unknown `sort` order `{unknown}`"),
+            "illegal_argument_exception",
+            format!(
+                "No enum constant org.elasticsearch.search.sort.SortOrder.{}",
+                unknown.to_uppercase()
+            ),
+            None,
         )),
     }
 }
@@ -9602,6 +9621,24 @@ fn parse_scalar_query_text(value: &Value, context: &str) -> Result<String, OpenS
 
 fn parse_fuzzy_query_fuzziness(value: &Value) -> Result<Fuzziness, OpenSearchError> {
     match value {
+        // ES `Fuzziness.build`: a string that is not `AUTO[:low,high]`
+        // goes through `Float.parseFloat(upperCase)`.
+        Value::String(text)
+            if !text
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("AUTO"))
+                && text.trim().parse::<f64>().is_err() =>
+        {
+            Err(OpenSearchError::request(
+                StatusCode::BAD_REQUEST,
+                "illegal_argument_exception",
+                format!("fuzziness cannot be [{text}]."),
+                Some((
+                    "number_format_exception",
+                    format!("For input string: \"{}\"", text.to_uppercase()),
+                )),
+            ))
+        }
         Value::String(text) => fuzzy_result(parse_fuzziness(text)),
         Value::Number(number) => {
             let edits = number
@@ -9636,6 +9673,15 @@ fn fuzzy_result<T>(result: Result<T, impl std::fmt::Display>) -> Result<T, OpenS
 }
 
 fn parse_non_negative_integer(field: &str, value: &Value) -> Result<u64, OpenSearchError> {
+    // ES `SearchSourceBuilder.from/size`.
+    if let Some(negative) = value.as_i64().filter(|number| *number < 0) {
+        return Err(OpenSearchError::request(
+            StatusCode::BAD_REQUEST,
+            "illegal_argument_exception",
+            format!("[{field}] parameter cannot be negative, found [{negative}]"),
+            None,
+        ));
+    }
     value.as_u64().ok_or_else(|| {
         OpenSearchError::new(
             StatusCode::BAD_REQUEST,
