@@ -24,7 +24,8 @@ use super::doc_values_aggs::{
 use super::{
     parse_search_request, posting_candidates, run_search, score_for_query,
     set_field_sort_key_chunk_for_test, set_field_sort_topk_disabled_for_test,
-    set_fuzzy_batch_disabled_for_test, take_field_sort_topk_served_for_test, CandidateCtx,
+    set_fuzzy_batch_disabled_for_test, set_ordered_sort_disabled_for_test,
+    take_field_sort_topk_served_for_test, take_ordered_sort_served_for_test, CandidateCtx,
     ScoringArena, SearchScoringContext,
 };
 use crate::{app_router_with_state, state::AppState, AppRouterState};
@@ -680,6 +681,70 @@ async fn field_sorted_topk_equals_the_general_path() {
         }
     }
     set_field_sort_key_chunk_for_test(None);
+}
+
+/// Sort lot 1: a single-clause sort on a certified string field (dates
+/// stored as `yyyyMMdd` strings, `keyword`) is ordered by walking the
+/// field's terms; the response is byte for byte the one of the `_source`
+/// key path, on every layout (deletes, several segments, disk postings),
+/// both directions, missing values, ties, paging past the matches,
+/// `size: 0` and `min_score`. Several clauses keep the `_source` path.
+#[tokio::test]
+async fn ordered_term_sort_equals_the_source_key_path() {
+    let docs = corpus(700);
+    let queries = [
+        fuzzy_should("NOM", "Le Gall"),
+        fuzzy_should("NOM", "DUPONT"),
+        json!({"function_score": {"query": fuzzy_should("NOM", "Martin")}}),
+        name_query("Jean", "Dupont"),
+    ];
+    let walked = [
+        json!([{"DATE_NAISSANCE_NORM": "asc"}]),
+        json!([{"DATE_NAISSANCE_NORM": "desc"}]),
+        json!([{"DATE_DECES_NORM": {"order": "desc"}}]),
+        json!([{"SEXE": "asc"}]),
+    ];
+    let declined = [
+        json!([{"DATE_DECES_NORM": "desc"}, {"_score": "desc"}]),
+        json!([{"NOM.raw": "asc"}]),
+        json!([{"AGE_DECES": "asc"}]),
+    ];
+    let windows = [(0, 10), (7, 20), (0, 1000), (0, 0)];
+    for layout in LAYOUTS {
+        let state = build(layout, &docs, &[]).await;
+        let indices = vec![INDEX.to_owned()];
+        for query in &queries {
+            for (sort, served) in walked
+                .iter()
+                .map(|sort| (sort, true))
+                .chain(declined.iter().map(|sort| (sort, false)))
+            {
+                for (from, size) in windows {
+                    for min_score in [None, Some(0.0), Some(4.0)] {
+                        let mut body = json!({
+                            "query": query, "sort": sort, "from": from, "size": size,
+                            "track_total_hits": true,
+                        });
+                        if let Some(min) = min_score {
+                            body["min_score"] = json!(min);
+                        }
+                        let request = parse_search_request(&body.to_string()).expect("valid");
+                        set_ordered_sort_disabled_for_test(true);
+                        let reference = serialized(run_search(&state, &indices, &request));
+                        set_ordered_sort_disabled_for_test(false);
+                        take_ordered_sort_served_for_test();
+                        let fast = serialized(run_search(&state, &indices, &request));
+                        assert_eq!(fast, reference, "{layout:?}: {body}");
+                        assert_eq!(
+                            take_ordered_sort_served_for_test() > 0,
+                            served,
+                            "{layout:?}: {body}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// A sort field whose values are not all scalars of one kind (an array, or

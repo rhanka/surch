@@ -6054,6 +6054,81 @@ impl AppState {
             .map_or_else(Vec::new, |data| data.term_hits_internal(field, value))
     }
 
+    /// Sort lot 1: the first `limit` documents of `candidates` (ascending
+    /// internal ids) in the order of `field`'s index terms (bytes order,
+    /// reversed when `descending`), ties by ascending id, then the
+    /// candidates holding no term of the field, ascending. One read of the
+    /// index for the whole walk. `None` when the walk would read more than
+    /// `max_postings` posting entries (the caller keeps its other path).
+    ///
+    /// The caller proves that each document's sort key is its single term
+    /// ([`Self::doc_value_kind`]); this only orders by terms.
+    pub(crate) fn ordered_term_window(
+        &self,
+        index: &str,
+        field: &str,
+        descending: bool,
+        candidates: &[u32],
+        limit: usize,
+        max_postings: usize,
+    ) -> Option<Vec<u32>> {
+        self.ensure_terms_ready(index);
+        let store = self
+            .store
+            .read()
+            .expect("in-memory API state lock should not be poisoned");
+        let data = store.indices.get(index)?;
+        let mut out: Vec<u32> = Vec::with_capacity(limit.min(candidates.len()));
+        if limit == 0 || candidates.is_empty() {
+            return Some(out);
+        }
+        let mut terms = data.index.range_terms(
+            field,
+            std::ops::Bound::Unbounded,
+            std::ops::Bound::Unbounded,
+        );
+        if descending {
+            terms.reverse();
+        }
+        let mut read: usize = 0;
+        let mut with_term: Vec<u32> = Vec::new();
+        for term in &terms {
+            let postings = data.index.term_doc_ids(field, term);
+            read = read.saturating_add(postings.len());
+            if read > max_postings {
+                return None;
+            }
+            let mut group: Vec<u32> = postings
+                .into_iter()
+                .filter(|id| candidates.binary_search(id).is_ok())
+                .collect();
+            if group.is_empty() {
+                continue;
+            }
+            group.sort_unstable();
+            group.dedup();
+            let need = limit - out.len();
+            if group.len() >= need {
+                out.extend_from_slice(&group[..need]);
+                return Some(out);
+            }
+            out.extend_from_slice(&group);
+            with_term.extend_from_slice(&group);
+        }
+        // Every term walked: the remaining candidates hold no term of the
+        // field (missing sorts last in both orders), ascending id.
+        with_term.sort_unstable();
+        for &id in candidates {
+            if out.len() >= limit {
+                break;
+            }
+            if with_term.binary_search(&id).is_err() {
+                out.push(id);
+            }
+        }
+        Some(out)
+    }
+
     /// Optimisation #10: internal `u32` doc-ids for a prefix (no `String` clone).
     pub fn documents_for_prefix_internal(
         &self,
