@@ -6197,12 +6197,15 @@ impl<'a> SearchScoringContext<'a> {
             // Phase 1: decode (mutates `arena`), collecting each entry's id
             // alongside its `(field, token)`.
             let mut pending: Vec<(String, String, usize)> = Vec::new();
+            let t_decode = std::time::Instant::now();
+            let mut decoded_ids = 0usize;
             for (field, tokens) in &field_tokens {
                 for token in tokens {
                     let Some((doc_ids, freqs)) = reader.decode_term_for_scoring(field, token)
                     else {
                         continue;
                     };
+                    decoded_ids += doc_ids.len();
                     let block_metas: Vec<BlockMeta> = freqs
                         .chunks(BLOCK_SIZE)
                         .map(|chunk| BlockMeta {
@@ -6214,6 +6217,9 @@ impl<'a> SearchScoringContext<'a> {
                 }
             }
 
+            metrics::histogram!("surch_dbg_score_decode_us")
+                .record(t_decode.elapsed().as_micros() as f64);
+            metrics::histogram!("surch_dbg_score_decoded_ids").record(decoded_ids as f64);
             // Phase 2: freeze `arena` to a shared borrow tied to the SAME
             // `'a` the exclusive parameter carried (safe: `arena` — the
             // `&'a mut` binding — is never used again after this point).
