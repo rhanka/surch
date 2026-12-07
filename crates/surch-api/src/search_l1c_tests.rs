@@ -713,3 +713,32 @@ async fn field_sorted_topk_declines_keys_without_a_total_order() {
         assert_eq!(take_field_sort_topk_served_for_test(), 0, "{extra:?}");
     }
 }
+
+/// MVP M1 (review F3): a conjunction of two terms above the roaring
+/// threshold (df > 4096: `SEXE` and `SOURCE` over 10 000 documents) answers
+/// the same on the RAM layout, which keeps the side tables and takes the
+/// bitmap fast path, and on the disk layout, which builds none: hits,
+/// scores and totals, for the fused (`bool.must`) and recall-only
+/// (`bool.filter`) shapes.
+#[tokio::test]
+async fn frequent_term_conjunction_answers_alike_with_and_without_roaring_tables() {
+    let docs = corpus(10_000);
+    let ram = build(Layout::SingleRamWithDeletes, &docs, &[]).await;
+    let disk = build(Layout::DiskBackedWithDeletes, &docs, &[]).await;
+    let indices = vec![INDEX.to_owned()];
+    let bodies = [
+        json!({"query": {"bool": {"must": [{"match": {"SEXE": "M"}},
+                                           {"match": {"SOURCE": "2020-M01"}}]}},
+               "size": 25, "track_total_hits": true}),
+        json!({"query": {"bool": {"filter": [{"term": {"SEXE": "F"}},
+                                             {"term": {"SOURCE": "2020-m02"}}]}},
+               "size": 25, "track_total_hits": true}),
+    ];
+    for body in bodies {
+        let request = parse_search_request(&body.to_string()).expect("valid");
+        let from_ram = serialized(run_search(&ram, &indices, &request));
+        let from_disk = serialized(run_search(&disk, &indices, &request));
+        assert_eq!(from_ram, from_disk, "{body}");
+        assert!(from_ram.contains("\"total\""), "{from_ram}");
+    }
+}

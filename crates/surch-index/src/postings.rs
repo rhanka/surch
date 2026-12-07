@@ -1363,9 +1363,11 @@ impl PostingsBuilder {
                     let term_freqs: Vec<u32> =
                         term_postings.iter().map(|posting| posting.freq).collect();
 
-                    if term_postings.len() > TERM_ROARING_THRESHOLD {
-                        roaring.push((idx as u32, RoaringDocSet::from_sorted(&term_doc_ids)));
-                    }
+                    // MVP M1: no roaring side table in disk mode. Its only
+                    // readers (`conjunction_hits`, `fused_conjunction_scores`
+                    // in surch-api) branch on `postings_disk_backed()` to
+                    // their disk variants first, which never read it: at
+                    // 28.9 M it was ~699 MB of resident memory never read.
 
                     offsets.push(offsets.last().copied().unwrap_or(0) + term_doc_ids.len() as u32);
 
@@ -2150,10 +2152,7 @@ impl FieldMergeAccumulator {
         );
 
         if self.disk_enabled {
-            if doc_ids.len() > TERM_ROARING_THRESHOLD {
-                self.roaring
-                    .push((term_idx, RoaringDocSet::from_sorted(doc_ids)));
-            }
+            // MVP M1: no roaring side table in disk mode (see the build).
             self.offsets
                 .push(self.offsets.last().copied().unwrap_or(0) + doc_ids.len() as u32);
             self.encode_and_store(doc_ids, freqs);
