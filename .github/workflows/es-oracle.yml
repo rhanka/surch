@@ -211,11 +211,9 @@ jobs:
           exit "$rc"
       - name: Reset Elasticsearch indices (pass 6)
         if: always()
-        continue-on-error: true
         run: curl -fsS -XDELETE 'http://127.0.0.1:9200/_all?expand_wildcards=all' || true
-      - name: Oracle pass 6 — error responses (non-blocking)
+      - name: Oracle pass 6 — error responses (blocking)
         if: always()
-        continue-on-error: true
         run: |
           set -u
           SURCH_HOST=127.0.0.1 SURCH_PORT=7705 SURCH_ELASTIC_PRODUCT_COMPAT=1 \

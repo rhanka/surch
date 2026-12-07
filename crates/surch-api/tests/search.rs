@@ -5486,3 +5486,57 @@ async fn unknown_body_key_and_scalar_bool_clause_are_the_located_es_400() {
         .expect("router should respond");
     assert_eq!(known.status(), StatusCode::OK);
 }
+
+/// A query name ES 8.6.1 does not register is its `unknown query` error,
+/// with the `did you mean` of `SuggestingErrorOnUnknown` (es-oracle pass 6,
+/// `unknown_query_type`); a query ES knows but Surch does not serve keeps
+/// Surch's own refusal.
+#[tokio::test]
+async fn unknown_query_name_is_the_es_parsing_exception() {
+    let router = app_router();
+    index_product(&router, "sku-1", r#"{"name":"desk"}"#).await;
+    let search = |body: &'static str| {
+        router.clone().oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/products/_search")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .expect("request should build"),
+        )
+    };
+    let typo = search(r#"{"query":{"matchx":{"NOM":"DUPONT"}}}"#)
+        .await
+        .expect("router should respond");
+    assert_eq!(typo.status(), StatusCode::BAD_REQUEST);
+    let reason = "unknown query [matchx] did you mean any of [match, match_all]?";
+    assert_eq!(
+        response_json(typo).await,
+        serde_json::json!({
+            "error": {
+                "root_cause": [{"type": "parsing_exception", "reason": reason,
+                                "line": 1, "col": 20}],
+                "type": "parsing_exception",
+                "reason": reason,
+                "line": 1,
+                "col": 20,
+                "caused_by": {"type": "named_object_not_found_exception",
+                              "reason": "[1:20] unknown field [matchx]"}
+            },
+            "status": 400
+        })
+    );
+    let far = search(r#"{"query":{"bool":{"must":[{"zzqx":{}}]}}}"#)
+        .await
+        .expect("router should respond");
+    let far = response_json(far).await;
+    assert_eq!(far["error"]["reason"], "unknown query [zzqx]");
+    assert_eq!(far["error"]["col"], 35);
+    let single = search(r#"{"query":{"rang":{"name":"desk"}}}"#)
+        .await
+        .expect("router should respond");
+    assert_eq!(
+        response_json(single).await["error"]["reason"],
+        "unknown query [rang] did you mean [range]?"
+    );
+}
