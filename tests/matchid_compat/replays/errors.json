@@ -610,7 +610,7 @@
     {
       "name": "valid_range_gt_long_max",
       "category": "valid",
-      "description": "gt Long.MAX_VALUE: dateRangeQuery ++l wraps to Long.MIN_VALUE",
+      "description": "gt Long.MAX_VALUE: no document (ES rewrites the range before ++l can wrap)",
       "request": {
         "method": "POST",
         "path": "/deces/_search",
