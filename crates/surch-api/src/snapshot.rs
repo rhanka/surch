@@ -192,23 +192,13 @@ pub async fn export_handler(
         return error.into_response();
     }
     if !state.index_exists(&index) {
-        return OpenSearchError::new(
-            StatusCode::NOT_FOUND,
-            "index_not_found_exception",
-            format!("index [{index}] missing"),
-        )
-        .into_response();
+        return OpenSearchError::index_not_found(&index).into_response();
     }
 
     let metadata = match state.index_metadata(&index) {
         Some(metadata) => metadata,
         None => {
-            return OpenSearchError::new(
-                StatusCode::NOT_FOUND,
-                "index_not_found_exception",
-                format!("index [{index}] missing"),
-            )
-            .into_response();
+            return OpenSearchError::index_not_found(&index).into_response();
         }
     };
     let documents = state.documents(&index);

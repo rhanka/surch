@@ -1441,12 +1441,7 @@ pub async fn search_handler(
     }
     let indices = state.resolve_index(&target);
     if indices.is_empty() {
-        return OpenSearchError::new(
-            StatusCode::NOT_FOUND,
-            "index_not_found_exception",
-            format!("index [{target}] missing"),
-        )
-        .into_response();
+        return OpenSearchError::index_not_found(&target).into_response();
     }
 
     // `?scroll=1m` triggers the stateful scan path: skip the search

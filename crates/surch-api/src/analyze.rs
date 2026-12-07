@@ -74,12 +74,7 @@ pub async fn index_analyze_state_handler(
         return error.into_response();
     }
     if state.resolve_index(&target).is_empty() {
-        return OpenSearchError::new(
-            StatusCode::NOT_FOUND,
-            "index_not_found_exception",
-            format!("index [{target}] missing"),
-        )
-        .into_response();
+        return OpenSearchError::index_not_found(&target).into_response();
     }
     handle_analyze(&body)
 }
