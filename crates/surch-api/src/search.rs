@@ -6955,6 +6955,9 @@ const BOOL_CLAUSE_NOT_QUERY: &str = "must be an object or an array of objects";
 /// the raw body, the first in document order as ES parses it.
 pub fn parse_search_request(body: &str) -> Result<SearchRequest, OpenSearchError> {
     parse_search_body(body).map_err(|error| {
+        if let Some(name) = error.error.reason.strip_prefix(UNKNOWN_QUERY_PREFIX) {
+            return es_unknown_query_error(body, name);
+        }
         let located = error.error.reason == UNKNOWN_SEARCH_KEY
             || error.error.reason.ends_with(BOOL_CLAUSE_NOT_QUERY);
         if located {
@@ -8008,12 +8011,164 @@ fn parse_search_query(value: &Value) -> Result<SearchQuery, OpenSearchError> {
         "geo_distance" => parse_geo_distance_query(query_body),
         "geo_bounding_box" => parse_geo_bounding_box_query(query_body),
         "geo_polygon" => parse_geo_polygon_query(query_body),
-        unknown => Err(OpenSearchError::new(
+        // A query ES knows but Surch does not serve keeps Surch's own
+        // refusal; a name ES does not know either is ES's unknown query.
+        unknown if ES_QUERY_NAMES.contains(&unknown) => Err(OpenSearchError::new(
             StatusCode::BAD_REQUEST,
             "parsing_exception",
             format!("unsupported search query `{unknown}`"),
         )),
+        unknown => Err(OpenSearchError::new(
+            StatusCode::BAD_REQUEST,
+            "parsing_exception",
+            format!("{UNKNOWN_QUERY_PREFIX}{unknown}"),
+        )),
     }
+}
+
+/// The query names an ES 8.6.1 default distribution registers for REST
+/// API v8 (`NamedXContentRegistry` keys, deprecated names included, v7
+/// compatibility names `common` / `type` excluded): `SearchModule`, then
+/// the `percolator`, `parent-join`, `mapper-extras` modules and the
+/// x-pack `spatial` / `search-business-rules` plugins (es-source-derived,
+/// tag v8.6.1). The candidates of ES's "did you mean".
+const ES_QUERY_NAMES: &[&str] = &[
+    "bool",
+    "boosting",
+    "combined_fields",
+    "constant_score",
+    "dis_max",
+    "distance_feature",
+    "exists",
+    "span_field_masking",
+    "field_masking_span",
+    "function_score",
+    "fuzzy",
+    "geo_bounding_box",
+    "geo_distance",
+    "geo_shape",
+    "ids",
+    "intervals",
+    "knn_score_doc",
+    "knn",
+    "match_all",
+    "match_bool_prefix",
+    "match_none",
+    "match_phrase_prefix",
+    "match_phrase",
+    "match",
+    "more_like_this",
+    "multi_match",
+    "nested",
+    "prefix",
+    "query_string",
+    "range",
+    "regexp",
+    "script",
+    "script_score",
+    "simple_query_string",
+    "span_containing",
+    "span_first",
+    "span_gap",
+    "span_multi",
+    "span_near",
+    "span_not",
+    "span_or",
+    "span_term",
+    "span_within",
+    "term",
+    "terms",
+    "terms_set",
+    "wildcard",
+    "wrapper",
+    "percolate",
+    "has_child",
+    "has_parent",
+    "parent_id",
+    "rank_feature",
+    "shape",
+    "geo_grid",
+    "pinned",
+];
+
+const UNKNOWN_QUERY_PREFIX: &str = "unknown query name: ";
+
+/// ES 8.6.1 `SuggestingErrorOnUnknown.suggest`: the candidates whose
+/// Lucene `LevenshteinDistance` similarity to `unknown` is above 0.5,
+/// most similar first, then by name.
+fn es_did_you_mean(unknown: &str, candidates: &[&str]) -> String {
+    let mut scored: Vec<(f32, &str)> = candidates
+        .iter()
+        .map(|candidate| (lucene_levenshtein(unknown, candidate), *candidate))
+        .filter(|(distance, _)| *distance > 0.5)
+        .collect();
+    if scored.is_empty() {
+        return String::new();
+    }
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    let keys: Vec<&str> = scored.into_iter().map(|(_, key)| key).collect();
+    match keys.as_slice() {
+        [single] => format!(" did you mean [{single}]?"),
+        _ => format!(" did you mean any of [{}]?", keys.join(", ")),
+    }
+}
+
+/// Lucene `LevenshteinDistance.getDistance`: `1 - edits / max(len)` over
+/// UTF-16 units, as a float.
+fn lucene_levenshtein(target: &str, other: &str) -> f32 {
+    let sa: Vec<u16> = target.encode_utf16().collect();
+    let other: Vec<u16> = other.encode_utf16().collect();
+    let (n, m) = (sa.len(), other.len());
+    if n == 0 || m == 0 {
+        return if n == m { 1.0 } else { 0.0 };
+    }
+    let mut previous: Vec<usize> = (0..=n).collect();
+    let mut current = vec![0; n + 1];
+    for j in 1..=m {
+        current[0] = j;
+        for i in 1..=n {
+            let cost = usize::from(sa[i - 1] != other[j - 1]);
+            current[i] = (current[i - 1] + 1)
+                .min(previous[i] + 1)
+                .min(previous[i - 1] + cost);
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    1.0 - (previous[n] as f32 / n.max(m) as f32)
+}
+
+/// ES 8.6.1 `AbstractQueryBuilder.parseInnerQueryBuilder` on a query name
+/// no parser is registered for: `parsing_exception` at the location of
+/// the query body, caused by `named_object_not_found_exception`.
+fn es_unknown_query_error(body: &str, name: &str) -> OpenSearchError {
+    let reason = format!(
+        "unknown query [{name}]{}",
+        es_did_you_mean(name, ES_QUERY_NAMES)
+    );
+    let location = crate::json_locate::members(body).and_then(|members| {
+        members.into_iter().find(|member| {
+            member.key == name && member.kind == crate::json_locate::TokenKind::StartObject
+        })
+    });
+    let Some(member) = location else {
+        return OpenSearchError::request(
+            StatusCode::BAD_REQUEST,
+            "parsing_exception",
+            reason,
+            None,
+        );
+    };
+    let mut error = OpenSearchError::located("parsing_exception", reason, member.line, member.col);
+    if let Some(fields) = error.error.fields.as_mut() {
+        fields.insert(
+            "caused_by".to_owned(),
+            json!({
+                "type": "named_object_not_found_exception",
+                "reason": format!("[{}:{}] unknown field [{name}]", member.line, member.col),
+            }),
+        );
+    }
+    error
 }
 
 /// Parse `match_all` query body. Accepts `{}` (boost=1.0) and

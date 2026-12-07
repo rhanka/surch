@@ -869,7 +869,10 @@ async fn post_search(
         client.request(method.clone(), url)
     };
 
-    let resp = req.send().await.map_err(|e| format!("{method} {url}: {e}"))?;
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("{method} {url}: {e}"))?;
     let status = resp.status().as_u16();
     let text = resp
         .text()

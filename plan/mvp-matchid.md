@@ -364,8 +364,8 @@ Owner decisions relayed by matchid (2026-11-16):
       es-oracle 46531600789 (`bb9a812`): real-mapping pass 28/30 identical,
       the two text sorts now byte-identical to ES (node id masked); the
       last divergence is the ES NPE below. deces_v2 still 17/17.
-    - [ ] ES error responses identical to ES 8.6.1 (branch `es-errors`,
-      es-oracle pass 6 `replays/errors.json`, non-blocking until green).
+    - [x] ES error responses identical to ES 8.6.1 (branch `es-errors`,
+      es-oracle pass 6 `replays/errors.json`, 15 requests, blocking).
       - [x] Pass 6 added (14 error requests), first run 47880413296: 16
         divergences on 14 requests.
       - [x] `index_not_found_exception` envelope (17 call sites): `bb31238`.
@@ -378,10 +378,13 @@ Owner decisions relayed by matchid (2026-11-16):
         top-level key, scalar `bool` clause: `d4e5ed6`.
       - [x] Oracle sends the replay's own method (GET was sent as POST);
         index API with an empty body = ES `request body is required`.
-      - [ ] `unknown query [x] did you mean any of [...]?`: needs ES
-        8.6.1's registered query names and its suggestion distance
-        (source-gap: not reproduced, left as a residual unless sourced).
-      - [ ] Pass 6 blocking once 0 divergence (or residuals masked).
+      - [x] `unknown query [x] did you mean any of [...]?`: ES 8.6.1
+        query registry (SearchModule + default-distribution modules and
+        x-pack plugins, deprecated names, v7 names excluded) and
+        `SuggestingErrorOnUnknown` (Lucene Levenshtein > 0.5), located,
+        caused by `named_object_not_found_exception`. Queries ES knows
+        but Surch does not serve keep Surch's `unsupported` refusal.
+      - [x] Pass 6 blocking (0 divergence expected).
     - [x] Prerequisite (`bb9a812`): ES 8.6.1 dynamic string mapping
       (`text` + `.keyword`, `ignore_above: 256`; numeric strings no
       longer `keyword`) and `ignore_above` on `keyword` fields (parse,
