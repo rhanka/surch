@@ -4086,6 +4086,35 @@ impl InMemoryIndex {
     /// MVP L1: exact candidate set of a fuzzy clause from the postings of
     /// the expanded terms — per token the union of its expansions' postings,
     /// then tokens combined with OR (union) or AND (intersection). Ascending.
+    /// Link lot 5: the ids of `(field, term)` inside `within` (ascending,
+    /// unique), ascending. On disk-backed postings a term with more postings
+    /// than `within` is probed with the segment cursors' monotone
+    /// `advance_to`, which reads (`pread` + decode) only the blocks holding a
+    /// probed id and skips the others from the block directory: a frequent
+    /// expansion restricted to a few hundred candidates no longer decodes
+    /// its whole posting list (the cold bulk-link recall cost). Otherwise,
+    /// or when the checked cursors are unavailable, the full list is
+    /// intersected with `within`. Same result either way.
+    fn term_doc_ids_within(&self, field: &str, term: &str, within: &[u32]) -> Vec<u32> {
+        if within.is_empty() {
+            return Vec::new();
+        }
+        if self.index.postings_disk_backed() {
+            match self.index.segmented_postings_checked(field, term) {
+                Ok(None) => return Vec::new(),
+                Ok(Some(mut postings)) if postings.global_df() > within.len() as u64 => {
+                    if let Some(ids) =
+                        probe_segmented_postings(&mut postings, self.index.segment_count(), within)
+                    {
+                        return ids;
+                    }
+                }
+                Ok(Some(_)) | Err(_) => {}
+            }
+        }
+        sorted_intersection(&self.index.term_doc_ids(field, term), within)
+    }
+
     fn fuzzy_hits_internal(
         &self,
         field: &str,
@@ -4109,10 +4138,11 @@ impl InMemoryIndex {
         for expansion in &expansions {
             let mut current: Vec<u32> = Vec::new();
             for scored in &expansion.terms {
-                let ids = self.index.term_doc_ids(field, &scored.term);
                 match within {
-                    Some(within) => current.extend(sorted_intersection(&ids, within)),
-                    None => current.extend_from_slice(&ids),
+                    Some(within) => {
+                        current.extend(self.term_doc_ids_within(field, &scored.term, within));
+                    }
+                    None => current.extend(self.index.term_doc_ids(field, &scored.term)),
                 }
             }
             current.sort_unstable();
@@ -8575,4 +8605,60 @@ pub(crate) fn prefix_is_exact(mapping: &IndexMapping, field: &str, value: &str) 
         && !value.is_empty()
         && value.bytes().all(|byte| byte.is_ascii_digit())
         && (bounds.min_chars..=bounds.max_chars).contains(&value.len())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Link lot 5: terms resolved by [`probe_segmented_postings`] (test only).
+    static PROBED_TERMS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Link lot 5 (test only): how many terms the block-skipping probe
+/// resolved since the last call.
+#[cfg(test)]
+pub(crate) fn take_probed_terms_for_test() -> u64 {
+    PROBED_TERMS.with(|cell| cell.replace(0))
+}
+
+/// Link lot 5: the ids of `within` (ascending, unique, global) that
+/// `postings` holds, probing each segment's cursor in ascending order.
+/// `advance_to` returns and consumes the first posting `>= target`, so the
+/// last returned id is kept until a probe passes it. `None` on a read
+/// error: the caller then falls back to the full decode, never publishing
+/// a partial result.
+fn probe_segmented_postings(
+    postings: &mut SegmentedPostings<'_>,
+    segment_count: usize,
+    within: &[u32],
+) -> Option<Vec<u32>> {
+    #[cfg(test)]
+    PROBED_TERMS.with(|cell| cell.set(cell.get().saturating_add(1)));
+    let mut out = Vec::new();
+    for segment_idx in 0..segment_count {
+        let Some(cursor) = postings.cursor_at_mut(segment_idx) else {
+            continue;
+        };
+        let mut current: Option<u32> = None;
+        for &target in within {
+            let doc = match current {
+                Some(doc) if doc >= target => doc,
+                _ => match cursor.advance_to_with_status(target) {
+                    SegmentPostingsAdvance::Found(doc) => {
+                        current = Some(doc);
+                        doc
+                    }
+                    SegmentPostingsAdvance::Exhausted => break,
+                    SegmentPostingsAdvance::Error => return None,
+                },
+            };
+            if doc == target {
+                out.push(target);
+            }
+        }
+    }
+    // Segments cover ascending, disjoint id ranges; sorting keeps the
+    // contract even if a future layout interleaves them.
+    out.sort_unstable();
+    out.dedup();
+    Some(out)
 }
