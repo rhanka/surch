@@ -34,7 +34,7 @@ use super::{
 };
 use crate::{
     app_router_with_state,
-    state::{prefix_is_exact, AppState},
+    state::{prefix_is_exact, take_fuzzy_expansions_for_test, AppState},
     AppRouterState,
 };
 
@@ -1543,8 +1543,10 @@ fn birth_year_prefix_is_exact_and_the_link_block_takes_the_topk_path() {
             for (label, body) in &link_shapes {
                 let request = parse_search_request(&body.to_string()).expect("link parses");
                 take_exact_bool_topk_served_for_test();
+                take_fuzzy_expansions_for_test();
                 let fast =
                     serde_json::to_value(run_search(&state, &indices, &request)).expect("json");
+                let expanded = take_fuzzy_expansions_for_test();
                 // The shapes without a first name fall back to the advanced
                 // block (`function_score` over range clauses): out of scope.
                 if !label.contains("without first name") {
@@ -1552,6 +1554,19 @@ fn birth_year_prefix_is_exact_and_the_link_block_takes_the_topk_path() {
                         take_exact_bool_topk_served_for_test(),
                         1,
                         "{label} ({layout:?}) not served by the exact top-K path"
+                    );
+                    // Link lot 3: candidate resolution and scoring share the
+                    // expansions, so each distinct fuzzy clause is expanded
+                    // once per query.
+                    let query = request.query.as_ref().expect("query");
+                    let mut clauses = Vec::new();
+                    super::collect_fuzzy_clauses(query, &mut clauses);
+                    let distinct: BTreeSet<String> =
+                        clauses.into_iter().map(super::fuzzy_clause_key).collect();
+                    assert_eq!(
+                        expanded,
+                        distinct.len() as u64,
+                        "{label} ({layout:?}): fuzzy clauses expanded more than once"
                     );
                 }
                 set_exact_bool_topk_disabled_for_test(true);

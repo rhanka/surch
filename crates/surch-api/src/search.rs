@@ -742,7 +742,15 @@ struct CandidateCtx<'a> {
     state: &'a AppState,
     index: &'a str,
     mapping: std::cell::OnceCell<Option<IndexMapping>>,
+    /// Link lot 3: the fuzzy expansions candidate resolution computed, per
+    /// [`fuzzy_clause_key`], handed to the scoring context so each clause
+    /// is expanded once per query (the expansion was ~56 of ~72 ms of CPU
+    /// per bulk-link row, computed twice).
+    fuzzy_expansions: std::cell::RefCell<PreparedFuzzyExpansions>,
 }
+
+/// Link lot 3: fuzzy expansions per [`fuzzy_clause_key`].
+type PreparedFuzzyExpansions = HashMap<String, std::sync::Arc<Vec<FuzzyTokenExpansion>>>;
 
 impl<'a> CandidateCtx<'a> {
     fn new(state: &'a AppState, index: &'a str) -> Self {
@@ -750,6 +758,7 @@ impl<'a> CandidateCtx<'a> {
             state,
             index,
             mapping: std::cell::OnceCell::new(),
+            fuzzy_expansions: std::cell::RefCell::default(),
         }
     }
 
@@ -1018,19 +1027,23 @@ fn posting_candidates(
             max_expansions,
             transpositions,
             ..
-        } => Some(Candidates::exact(
-            state
-                .documents_for_fuzzy_internal(
-                    index,
-                    field,
-                    value,
-                    fuzzy_config(*fuzziness, *prefix_length, *max_expansions, *transpositions),
-                    *operator == MatchOperator::And,
-                    within_ids(),
-                )
-                .into_iter()
-                .collect(),
-        )),
+        } => {
+            let key = fuzzy_clause_key(query);
+            let prepared = ctx.fuzzy_expansions.borrow().get(&key).cloned();
+            let (ids, expansions) = state.documents_for_fuzzy_prepared(
+                index,
+                field,
+                value,
+                fuzzy_config(*fuzziness, *prefix_length, *max_expansions, *transpositions),
+                *operator == MatchOperator::And,
+                within_ids(),
+                prepared,
+            );
+            if let Some(expansions) = expansions {
+                ctx.fuzzy_expansions.borrow_mut().insert(key, expansions);
+            }
+            Some(Candidates::exact(ids.into_iter().collect()))
+        }
         // MVP L1b: a term-scan filter restricted to a SMALL sibling candidate
         // set is cheaper checked on those documents' `_source` (the
         // reference semantics, hence exact) than by walking a whole term
@@ -3472,7 +3485,9 @@ fn run_topk_exact_bool(
     state.with_search_reader(&indices[0], |reader| -> Option<SearchResponse> {
         let reader = reader?;
         let mut arena = ScoringArena::default();
-        let mut scoring_context = SearchScoringContext::new(&reader, query, &mut arena);
+        let prepared = ctx.fuzzy_expansions.borrow();
+        let mut scoring_context =
+            SearchScoringContext::new_prepared(&reader, query, &mut arena, Some(&prepared));
         // Link lot 2 (review F3): `ctx` and the reader each read the mapping;
         // decline unless every prefix `ctx` declared exact is scorable here.
         if !scoring_context.holds_exact_prefixes(query, &ctx) {
@@ -3713,7 +3728,9 @@ fn run_topk_field_sort(
     let mut scores: Vec<f64> = state.with_search_reader(index, |reader| -> Option<Vec<f64>> {
         let reader = reader?;
         let mut arena = ScoringArena::default();
-        let mut scoring_context = SearchScoringContext::new(&reader, query, &mut arena);
+        let prepared = ctx.fuzzy_expansions.borrow();
+        let mut scoring_context =
+            SearchScoringContext::new_prepared(&reader, query, &mut arena, Some(&prepared));
         // Link lot 2 (review F3): `ctx` and the reader each read the mapping;
         // decline unless every prefix `ctx` declared exact is scorable here.
         if !scoring_context.holds_exact_prefixes(query, &ctx) {
@@ -6111,7 +6128,19 @@ impl<'a> SearchScoringContext<'a> {
     /// below never touches it, so callers under the default (flag-off)
     /// engine pay nothing beyond an empty `Vec`'s stack slots for it.
     fn new(reader: &IndexReader<'a>, query: &SearchQuery, arena: &'a mut ScoringArena) -> Self {
-        let mut context = Self::load(reader, query, arena);
+        Self::new_prepared(reader, query, arena, None)
+    }
+
+    /// Link lot 3: [`Self::new`] reusing the fuzzy expansions candidate
+    /// resolution already computed for this query (`prepared`, keyed by
+    /// [`fuzzy_clause_key`]); a clause missing from it is expanded here.
+    fn new_prepared(
+        reader: &IndexReader<'a>,
+        query: &SearchQuery,
+        arena: &'a mut ScoringArena,
+        prepared: Option<&PreparedFuzzyExpansions>,
+    ) -> Self {
+        let mut context = Self::load(reader, query, arena, prepared);
         let mut prefixes = Vec::new();
         collect_prefix_clauses(query, &mut prefixes);
         for (field, value) in prefixes {
@@ -6129,7 +6158,12 @@ impl<'a> SearchScoringContext<'a> {
 
     /// The statistics [`Self::new`] scores with: field stats, the postings
     /// of every query term and the fuzzy expansions.
-    fn load(reader: &IndexReader<'a>, query: &SearchQuery, arena: &'a mut ScoringArena) -> Self {
+    fn load(
+        reader: &IndexReader<'a>,
+        query: &SearchQuery,
+        arena: &'a mut ScoringArena,
+        prepared: Option<&PreparedFuzzyExpansions>,
+    ) -> Self {
         let mapping = reader.mapping();
         let mut field_tokens = BTreeMap::<String, BTreeSet<String>>::new();
         collect_scoring_field_tokens(query, mapping, &mut field_tokens);
@@ -6156,11 +6190,14 @@ impl<'a> SearchScoringContext<'a> {
             if fuzzy_expansions.contains_key(&key) {
                 continue;
             }
-            let expansions = reader.fuzzy_expansions(
-                field,
-                value,
-                fuzzy_config(*fuzziness, *prefix_length, *max_expansions, *transpositions),
-            );
+            let expansions = match prepared.and_then(|prepared| prepared.get(&key)) {
+                Some(expansions) => expansions.as_ref().clone(),
+                None => reader.fuzzy_expansions(
+                    field,
+                    value,
+                    fuzzy_config(*fuzziness, *prefix_length, *max_expansions, *transpositions),
+                ),
+            };
             let terms = field_tokens.entry(field.clone()).or_default();
             for expansion in &expansions {
                 terms.extend(expansion.terms.iter().map(|scored| scored.term.clone()));
