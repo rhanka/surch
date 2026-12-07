@@ -155,12 +155,7 @@ pub async fn index_metadata_handler(
 
     let indices = state.resolve_index(&target);
     if indices.is_empty() {
-        return OpenSearchError::new(
-            StatusCode::NOT_FOUND,
-            "index_not_found_exception",
-            format!("index [{target}] missing"),
-        )
-        .into_response();
+        return OpenSearchError::index_not_found(&target).into_response();
     };
 
     let mut entries = Map::new();
@@ -195,12 +190,7 @@ pub async fn delete_index_handler(
     }
 
     if !state.index_exists(&index) {
-        return OpenSearchError::new(
-            StatusCode::NOT_FOUND,
-            "index_not_found_exception",
-            format!("index [{index}] missing"),
-        )
-        .into_response();
+        return OpenSearchError::index_not_found(&index).into_response();
     }
 
     state.delete_index(&index);
@@ -245,12 +235,7 @@ pub async fn mapping_handler(
 
     let indices = state.resolve_index(&target);
     if indices.is_empty() {
-        return OpenSearchError::new(
-            StatusCode::NOT_FOUND,
-            "index_not_found_exception",
-            format!("index [{target}] missing"),
-        )
-        .into_response();
+        return OpenSearchError::index_not_found(&target).into_response();
     }
 
     let mut entries = BTreeMap::new();
@@ -282,12 +267,7 @@ pub async fn put_mapping_handler(
         }
     };
     if !state.index_exists(&index) {
-        return OpenSearchError::new(
-            StatusCode::NOT_FOUND,
-            "index_not_found_exception",
-            format!("index [{index}] missing"),
-        )
-        .into_response();
+        return OpenSearchError::index_not_found(&index).into_response();
     }
 
     let properties = match parse_put_mapping_request(&body) {

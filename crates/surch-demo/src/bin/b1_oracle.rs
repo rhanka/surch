@@ -843,13 +843,15 @@ async fn post_search(
     spec: &matchid_replay::RequestSpec,
 ) -> Result<EngineResponse, String> {
     let method = spec.method.to_uppercase();
-    if method != "POST" && method != "GET" {
-        return Err(format!("unsupported method: {}", spec.method));
-    }
+    let method = match method.as_str() {
+        "POST" => reqwest::Method::POST,
+        "GET" => reqwest::Method::GET,
+        _ => return Err(format!("unsupported method: {}", spec.method)),
+    };
 
     let req = if let Some(body) = &spec.body {
         client
-            .request(reqwest::Method::POST, url)
+            .request(method.clone(), url)
             .header("Content-Type", "application/json")
             .json(body)
     } else if let Some(ndjson) = &spec.body_ndjson {
@@ -859,14 +861,18 @@ async fn post_search(
             buf.push('\n');
         }
         client
-            .request(reqwest::Method::POST, url)
+            .request(method.clone(), url)
             .header("Content-Type", "application/x-ndjson")
             .body(buf)
     } else {
-        client.request(reqwest::Method::POST, url)
+        // The request's own method: a body-less GET is a get, not an index.
+        client.request(method.clone(), url)
     };
 
-    let resp = req.send().await.map_err(|e| format!("POST {url}: {e}"))?;
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("{method} {url}: {e}"))?;
     let status = resp.status().as_u16();
     let text = resp
         .text()

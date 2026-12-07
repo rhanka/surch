@@ -7594,6 +7594,21 @@ impl AppState {
             .map(|data| u64::from(data.live_count))
     }
 
+    /// Whether a document of `index` holds an indexed value for `field`
+    /// (its field statistics count a document), the analogue of ES's
+    /// `PointValues.getMinPackedValue != null` for a `date` field.
+    pub fn index_field_has_values(&self, index: &str, field: &str) -> bool {
+        let store = self
+            .store
+            .read()
+            .expect("in-memory API state lock should not be poisoned");
+        store.indices.get(index).is_some_and(|data| {
+            data.index
+                .field_stats_aggregated(field)
+                .is_some_and(|stats| stats.doc_count > 0)
+        })
+    }
+
     pub fn term_matches_count(&self, index: &str, field: &str, value: &str) -> usize {
         // Lot 1.6: term_hits uses `index.postings(...)`.
         self.ensure_terms_ready(index);

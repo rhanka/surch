@@ -494,3 +494,337 @@ mod tests {
         assert_eq!(std::mem::size_of::<serde_json::Value>(), 72);
     }
 }
+
+/// Whether ES 8.6.1 surely rejects `text` as a date of a field formatted
+/// with `format` (the declared `||` list). `None`: ES accepts it, or Surch
+/// cannot prove the refusal: a named format (their Java parsers have
+/// optional parts, signed or wide years, variable widths), a pattern with
+/// optional sections or non-ASCII literals, date math, a sign, digits that
+/// only a value check could refuse. Never a false rejection.
+/// `Some(cause)`: every alternative is a raw fixed-width pattern that
+/// fails on a non-digit or a literal; `cause` is Java's
+/// `DateTimeParseException` message for a single format (Java reports the
+/// start of the failing field, in UTF-16 units), `None` for a list.
+pub(crate) fn date_bound_rejection(text: &str, format: &str) -> Option<Option<String>> {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with("now") || trimmed.starts_with(['+', '-']) || text.contains("||") {
+        return None;
+    }
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let mut alternatives = 0;
+    let mut first_failure = None;
+    for pattern in format.split("||").map(str::trim) {
+        if !fixed_date_pattern(pattern) {
+            return None;
+        }
+        let index = java_parse_failure_index(&units, pattern)
+            .or_else(|| unsigned_wide_year(&units, pattern))?;
+        first_failure.get_or_insert(index);
+        alternatives += 1;
+    }
+    let index = first_failure?;
+    Some((alternatives == 1).then(|| format!("Text '{text}' could not be parsed at index {index}")))
+}
+
+/// A raw Java pattern read with fixed-width fields only: `yyyy` / `uuuu`
+/// immediately followed by `MM` or `dd` (adjacent value parsing), `MM`,
+/// `dd`, and ASCII literals that are not pattern syntax (`[`, `]`, `{`,
+/// `}`, `#`, `'`).
+fn fixed_date_pattern(pattern: &str) -> bool {
+    let bytes = pattern.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut index = 0;
+    while index < bytes.len() {
+        let c = bytes[index];
+        let mut run = 1;
+        while index + run < bytes.len() && bytes[index + run] == c {
+            run += 1;
+        }
+        let ok = match c {
+            b'y' | b'u' => {
+                run == 4
+                    && bytes
+                        .get(index + run)
+                        .is_some_and(|next| matches!(next, b'M' | b'd'))
+            }
+            b'M' | b'd' => run == 2,
+            b'[' | b']' | b'{' | b'}' | b'#' | b'\'' => false,
+            other => other.is_ascii() && !other.is_ascii_alphabetic(),
+        };
+        if !ok {
+            return false;
+        }
+        index += run;
+    }
+    true
+}
+
+/// Where Java's `DateTimeFormatter` stops on `text` (UTF-16 units) for a
+/// [`fixed_date_pattern`]: the start of the first field that does not hold
+/// its digits, or the first mismatching literal. `None` when every field
+/// reads its digits (ES may then still accept or refuse on the values).
+fn java_parse_failure_index(text: &[u16], pattern: &str) -> Option<usize> {
+    let is_digit = |unit: &u16| (u16::from(b'0')..=u16::from(b'9')).contains(unit);
+    let pat = pattern.as_bytes();
+    let (mut ti, mut pi) = (0, 0);
+    while pi < pat.len() {
+        let c = pat[pi];
+        let mut run = 1;
+        while pi + run < pat.len() && pat[pi + run] == c {
+            run += 1;
+        }
+        if c.is_ascii_alphabetic() {
+            // A year field may start with a sign (`uuuu` takes `-0001`):
+            // where Java stops then is not reproduced.
+            if matches!(c, b'y' | b'u')
+                && text
+                    .get(ti)
+                    .is_some_and(|unit| *unit == u16::from(b'+') || *unit == u16::from(b'-'))
+            {
+                return None;
+            }
+            let Some(field) = text.get(ti..ti + run) else {
+                // The text ends inside a field: where Java's adjacent value
+                // parsing stops is not reproduced unless a non-digit shows.
+                let rest = text.get(ti..).unwrap_or_default();
+                return rest.iter().any(|unit| !is_digit(unit)).then_some(ti);
+            };
+            if !field.iter().all(is_digit) {
+                return Some(ti);
+            }
+            ti += run;
+        } else {
+            for _ in 0..run {
+                if text.get(ti) != Some(&u16::from(c)) {
+                    return Some(ti);
+                }
+                ti += 1;
+            }
+        }
+        pi += run;
+    }
+    None
+}
+
+/// A digits-only pattern (`yyyyMMdd`) given more digits than its width:
+/// the adjacent year would exceed its pad width without the sign a strict
+/// `EXCEEDS_PAD` field requires, and Java fails at the year (index 0).
+/// es-oracle pass 6 `valid_range_long_year`: ES refuses `193001010` at
+/// index 0. Fewer digits are left undecided.
+fn unsigned_wide_year(text: &[u16], pattern: &str) -> Option<usize> {
+    let digits_only = pattern.bytes().all(|byte| byte.is_ascii_alphabetic());
+    let all_digits = text
+        .iter()
+        .all(|unit| (u16::from(b'0')..=u16::from(b'9')).contains(unit));
+    (digits_only && all_digits && text.len() > pattern.len()).then_some(0)
+}
+
+#[cfg(test)]
+mod date_bound_rejection_tests {
+    use super::date_bound_rejection;
+
+    #[test]
+    fn rejects_like_es_and_never_guesses() {
+        // es-oracle pass 6, `range_unparsable_date`.
+        assert_eq!(
+            date_bound_rejection("1930-13-45", "yyyyMMdd"),
+            Some(Some(
+                "Text '1930-13-45' could not be parsed at index 4".to_owned()
+            ))
+        );
+        // Java indexes UTF-16 units.
+        assert_eq!(
+            date_bound_rejection("é930", "yyyyMMdd"),
+            Some(Some(
+                "Text 'é930' could not be parsed at index 0".to_owned()
+            ))
+        );
+        assert_eq!(
+            date_bound_rejection("abc", "yyyyMMdd||dd/MM/yyyy"),
+            None,
+            "`yyyy` at the end may take a longer year"
+        );
+        assert_eq!(
+            date_bound_rejection("abc", "yyyyMMdd||yyyy-MM-dd"),
+            None,
+            "`yyyy` before a literal may take a longer year"
+        );
+        assert_eq!(date_bound_rejection("19300101", "yyyyMMdd"), None);
+        // A longer unsigned year: refused at index 0 (as ES, observed).
+        assert_eq!(
+            date_bound_rejection("193001010", "yyyyMMdd"),
+            Some(Some(
+                "Text '193001010' could not be parsed at index 0".to_owned()
+            ))
+        );
+        // Fewer digits, month 13: undecided.
+        assert_eq!(date_bound_rejection("1930010", "yyyyMMdd"), None);
+        assert_eq!(date_bound_rejection("19301345", "yyyyMMdd"), None);
+        // Named formats, optional sections, signs, date math: undecided.
+        assert_eq!(
+            date_bound_rejection("2024-01", "strict_year_month_day"),
+            None
+        );
+        assert_eq!(date_bound_rejection("+10000-01-01", "strict_date"), None);
+        assert_eq!(date_bound_rejection("x", "basic_date"), None);
+        assert_eq!(date_bound_rejection("19300101x", "yyyyMMdd[ ]"), None);
+        assert_eq!(date_bound_rejection("-19300101", "yyyyMMdd"), None);
+        // Second review: a sign inside the text, at a year field.
+        assert_eq!(date_bound_rejection("01/-000101", "MM/uuuudd"), None);
+        // A sign at a month field is a certain refusal (the matchID case).
+        assert!(date_bound_rejection("1930-13-45", "yyyyMMdd").is_some());
+        assert_eq!(date_bound_rejection("now-1y/d", "yyyyMMdd"), None);
+        assert_eq!(date_bound_rejection("1930-01-01||+1M", "yyyyMMdd"), None);
+        assert_eq!(date_bound_rejection("x", "yyyyMMdd||epoch_millis"), None);
+    }
+}
+
+/// Java's text of a JSON number, as ES 8.6.1 hands a range bound to the
+/// date parser (`BytesRefs.toString(value)`): Jackson reads an integer as
+/// a `Long` / `BigInteger` (decimal digits) and a fraction or exponent as a
+/// `Double`, printed by JDK 19's `Double.toString` (shortest digits, plain
+/// in `[1e-3, 1e7)`, else `d.dddE±n`, always one fractional digit).
+pub(crate) fn java_number_text(number: &serde_json::Number) -> String {
+    if number.is_i64() || number.is_u64() {
+        return number.to_string();
+    }
+    let Some(value) = number.as_f64() else {
+        return number.to_string();
+    };
+    if value == 0.0 {
+        return if value.is_sign_negative() {
+            "-0.0"
+        } else {
+            "0.0"
+        }
+        .to_owned();
+    }
+    let magnitude = value.abs();
+    if (1e-3..1e7).contains(&magnitude) {
+        let plain = format!("{value}");
+        return if plain.contains('.') {
+            plain
+        } else {
+            format!("{plain}.0")
+        };
+    }
+    // JDK 19 keeps at least two significant digits, the closest ones
+    // when the shortest form has one (`4.9E-324` for `Double.MIN_VALUE`).
+    let shortest = format!("{value:e}");
+    let scientific = if shortest
+        .split_once('e')
+        .is_some_and(|(m, _)| !m.contains('.'))
+    {
+        format!("{value:.1e}")
+    } else {
+        shortest
+    };
+    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+    let mantissa = if mantissa.contains('.') {
+        mantissa.to_owned()
+    } else {
+        format!("{mantissa}.0")
+    };
+    format!("{mantissa}E{exponent}")
+}
+
+/// ES 8.6.1 `epoch_millis` (`EpochTime.MILLIS_FORMATTER`): an optional `-`,
+/// 1 to 19 digits within `Long`, an optional `.` and at most 6 fraction
+/// digits (nanos of the millisecond), nothing else. With `round_up` (the
+/// `gt` / `lte` side of a range) a missing fraction defaults to 999 999
+/// nanos. Returns the instant's `toEpochMilli` (floor): a negative value
+/// with nanos moves one millisecond down. `None`: ES refuses the text.
+pub(crate) fn parse_epoch_millis(text: &str, round_up: bool) -> Option<i64> {
+    // `MILLISECONDS_FORMATTER2`: the first parser then one literal `.`.
+    epoch_millis_first_parser(text, round_up).or_else(|| {
+        text.strip_suffix('.')
+            .and_then(|rest| epoch_millis_first_parser(rest, round_up))
+    })
+}
+
+/// `EpochTime.MILLISECONDS_FORMATTER1` over the whole text.
+fn epoch_millis_first_parser(text: &str, round_up: bool) -> Option<i64> {
+    let (negative, unsigned) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let (digits, fraction) = match unsigned.split_once('.') {
+        Some((digits, fraction)) => (digits, Some(fraction)),
+        None => (unsigned, None),
+    };
+    if digits.is_empty() || digits.len() > 19 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let millis: i64 = digits.parse().ok()?;
+    let nanos_of_milli = match fraction {
+        Some(fraction) => {
+            if fraction.len() > 6 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            format!("{fraction:0<6}").parse::<i64>().unwrap_or(0)
+        }
+        None if round_up => 999_999,
+        None => 0,
+    };
+    Some(if negative {
+        -millis - i64::from(nanos_of_milli > 0)
+    } else {
+        millis
+    })
+}
+
+#[cfg(test)]
+mod epoch_millis_tests {
+    use super::{java_number_text, parse_epoch_millis};
+
+    #[test]
+    fn java_number_text_matches_long_and_double_to_string() {
+        let text = |json: &str| {
+            java_number_text(&serde_json::from_str::<serde_json::Number>(json).unwrap())
+        };
+        assert_eq!(text("-402710400000"), "-402710400000");
+        assert_eq!(text("0.5"), "0.5");
+        assert_eq!(text("5.0"), "5.0");
+        assert_eq!(text("1e3"), "1000.0");
+        // es-oracle pass 6: ES reported this text for -402710400000.5.
+        assert_eq!(text("-402710400000.5"), "-4.027104000005E11");
+        assert_eq!(text("1e7"), "1.0E7");
+        assert_eq!(text("0.0005"), "5.0E-4");
+        // Third review: JDK 19 keeps two digits, the closest ones.
+        assert_eq!(text("5e-324"), "4.9E-324");
+    }
+
+    #[test]
+    fn epoch_millis_parses_as_es() {
+        assert_eq!(
+            parse_epoch_millis("-402710400000", false),
+            Some(-402_710_400_000)
+        );
+        // es-oracle pass 6: `gt` / `lte` round up, a negative integer
+        // lands one millisecond lower.
+        assert_eq!(
+            parse_epoch_millis("-402710400000", true),
+            Some(-402_710_400_001)
+        );
+        assert_eq!(parse_epoch_millis("19320101", true), Some(19_320_101));
+        assert_eq!(parse_epoch_millis("0.5", false), Some(0));
+        assert_eq!(parse_epoch_millis("-0.5", false), Some(-1));
+        assert_eq!(parse_epoch_millis("-5.0", true), Some(-5));
+        assert_eq!(parse_epoch_millis("12.", false), Some(12));
+        // Third review: the second parser takes one trailing `.`.
+        assert_eq!(parse_epoch_millis("1.5.", false), Some(1));
+        assert_eq!(parse_epoch_millis("12..", true), Some(12));
+        assert_eq!(parse_epoch_millis("12...", false), None);
+        assert_eq!(parse_epoch_millis("-9223372036854775808", false), None);
+        assert_eq!(
+            parse_epoch_millis("9223372036854775807", true),
+            Some(i64::MAX)
+        );
+        assert_eq!(parse_epoch_millis("-4.027104000005E11", false), None);
+        assert_eq!(parse_epoch_millis("+5", false), None);
+        assert_eq!(parse_epoch_millis("1.1234567", false), None);
+        assert_eq!(parse_epoch_millis("99999999999999999999", false), None);
+    }
+}

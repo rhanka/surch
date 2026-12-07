@@ -30,6 +30,7 @@ impl OpenSearchError {
                 error_type: error_type.into(),
                 reason: reason.into(),
                 details: None,
+                fields: None,
             },
             status: status_code.as_u16(),
         }
@@ -67,8 +68,167 @@ impl OpenSearchError {
                         "caused_by": cause,
                     }),
                 })),
+                fields: None,
             },
             status: status_code.as_u16(),
+        }
+    }
+}
+
+impl OpenSearchError {
+    /// ES 8.6.1 `ParsingException` with its token location: `line` and
+    /// `col` follow `reason` in the error and in its `root_cause`.
+    pub fn located(error_type: &str, reason: impl Into<String>, line: usize, col: usize) -> Self {
+        let reason = reason.into();
+        let mut fields = serde_json::Map::new();
+        fields.insert("line".to_owned(), json!(line));
+        fields.insert("col".to_owned(), json!(col));
+        Self {
+            error: OpenSearchErrorBody {
+                root_cause: Some(Box::new(json!([{
+                    "type": error_type,
+                    "reason": reason,
+                    "line": line,
+                    "col": col,
+                }]))),
+                error_type: error_type.to_owned(),
+                reason,
+                details: None,
+                fields: Some(Box::new(fields)),
+            },
+            status: StatusCode::BAD_REQUEST.as_u16(),
+        }
+    }
+
+    /// ES 8.6.1 `range` bound that the `date` field format cannot parse
+    /// (`DateFieldMapper.parseToLong`): a query-phase shard failure whose
+    /// `parse_exception` wraps the `illegal_argument_exception`, itself
+    /// caused by Java's `DateTimeParseException` when it is known.
+    pub fn date_bound_failure(
+        index: &str,
+        text: &str,
+        format: &str,
+        cause: Option<String>,
+    ) -> Self {
+        let inner = format!("failed to parse date field [{text}] with format [{format}]");
+        let reason = format!("{inner}: [{inner}]");
+        let mut illegal = json!({ "type": "illegal_argument_exception", "reason": inner });
+        if let Some(cause) = cause {
+            illegal["caused_by"] = json!({ "type": "date_time_parse_exception", "reason": cause });
+        }
+        Self {
+            error: OpenSearchErrorBody {
+                root_cause: Some(Box::new(
+                    json!([{ "type": "parse_exception", "reason": reason }]),
+                )),
+                error_type: "search_phase_execution_exception".to_owned(),
+                reason: "all shards failed".to_owned(),
+                details: Some(Box::new(OpenSearchErrorDetails {
+                    phase: "query".to_owned(),
+                    grouped: true,
+                    failed_shards: json!([{
+                        "shard": 0,
+                        "index": index,
+                        "node": NODE_ID,
+                        "reason": {
+                            "type": "parse_exception",
+                            "reason": reason,
+                            "caused_by": illegal,
+                        },
+                    }]),
+                    caused_by: Value::Null,
+                })),
+                fields: None,
+            },
+            status: StatusCode::BAD_REQUEST.as_u16(),
+        }
+    }
+
+    /// ES 8.6.1 `JavaDateMathParser.parseDateTime` on an empty `date` range
+    /// bound: a bare `parse_exception` (`cannot parse empty date`), no cause,
+    /// as the shard failure of `index`.
+    pub fn empty_date_failure(index: &str) -> Self {
+        let mut error = Self::date_bound_failure(index, "", "", None);
+        let reason = "cannot parse empty date";
+        if let Some(root) = error.error.root_cause.as_deref_mut() {
+            *root = json!([{ "type": "parse_exception", "reason": reason }]);
+        }
+        if let Some(details) = error.error.details.as_deref_mut() {
+            details.failed_shards[0]["reason"] =
+                json!({ "type": "parse_exception", "reason": reason });
+        }
+        error
+    }
+
+    /// ES 8.6.1 envelope of a request-level exception: `root_cause` repeats
+    /// `type` / `reason`, and an optional cause is written as `caused_by`
+    /// (e.g. `illegal_argument_exception` for `size: -1`).
+    pub fn request(
+        status_code: StatusCode,
+        error_type: &str,
+        reason: impl Into<String>,
+        caused_by: Option<(&str, String)>,
+    ) -> Self {
+        let reason = reason.into();
+        let fields = caused_by.map(|(cause_type, cause_reason)| {
+            let mut fields = serde_json::Map::new();
+            fields.insert(
+                "caused_by".to_owned(),
+                json!({ "type": cause_type, "reason": cause_reason }),
+            );
+            Box::new(fields)
+        });
+        Self {
+            error: OpenSearchErrorBody {
+                root_cause: Some(Box::new(json!([{ "type": error_type, "reason": reason }]))),
+                error_type: error_type.to_owned(),
+                reason,
+                details: None,
+                fields,
+            },
+            status: status_code.as_u16(),
+        }
+    }
+
+    /// Set the index of every `failed_shards` entry written without one
+    /// (errors raised while parsing, before the target index is known).
+    #[must_use]
+    pub fn for_shard_index(mut self, index: &str) -> Self {
+        if let Some(details) = self.error.details.as_mut() {
+            if let Some(shards) = details.failed_shards.as_array_mut() {
+                for shard in shards {
+                    if shard.get("index").and_then(Value::as_str) == Some("") {
+                        shard["index"] = json!(index);
+                    }
+                }
+            }
+        }
+        self
+    }
+
+    /// ES 8.6.1 `IndexNotFoundException` (404): `root_cause` repeats the
+    /// exception, both carrying `resource.type`, `resource.id`,
+    /// `index_uuid` and `index` (es-oracle pass 6, `unknown_index_search`).
+    pub fn index_not_found(index: &str) -> Self {
+        let reason = format!("no such index [{index}]");
+        let mut fields = serde_json::Map::new();
+        fields.insert("resource.type".to_owned(), json!("index_or_alias"));
+        fields.insert("resource.id".to_owned(), json!(index));
+        fields.insert("index_uuid".to_owned(), json!("_na_"));
+        fields.insert("index".to_owned(), json!(index));
+        let mut cause = serde_json::Map::new();
+        cause.insert("type".to_owned(), json!("index_not_found_exception"));
+        cause.insert("reason".to_owned(), json!(reason));
+        cause.extend(fields.clone());
+        Self {
+            error: OpenSearchErrorBody {
+                root_cause: Some(Box::new(json!([Value::Object(cause)]))),
+                error_type: "index_not_found_exception".to_owned(),
+                reason,
+                details: None,
+                fields: Some(Box::new(fields)),
+            },
+            status: StatusCode::NOT_FOUND.as_u16(),
         }
     }
 }
@@ -94,6 +254,10 @@ pub struct OpenSearchErrorBody {
     /// Boxed so the common two-field error stays small (`result_large_err`).
     #[serde(flatten)]
     pub details: Option<Box<OpenSearchErrorDetails>>,
+    /// The exception's own metadata fields, in ES order (e.g. the
+    /// `resource.*` / `index` fields of an `IndexNotFoundException`).
+    #[serde(flatten)]
+    pub fields: Option<Box<serde_json::Map<String, Value>>>,
 }
 
 /// Fields ES writes after `reason` for a search phase failure.
@@ -102,6 +266,9 @@ pub struct OpenSearchErrorDetails {
     pub phase: String,
     pub grouped: bool,
     pub failed_shards: Value,
+    /// Absent when ES writes none (a shard failure of the query phase
+    /// raised while building the query, e.g. a date bound).
+    #[serde(skip_serializing_if = "Value::is_null")]
     pub caused_by: Value,
 }
 
@@ -115,6 +282,22 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&error).unwrap(),
             r#"{"error":{"type":"parsing_exception","reason":"bad"},"status":400}"#
+        );
+    }
+
+    /// ES 8.6.1 body of a search on an unknown index (es-oracle pass 6).
+    #[test]
+    fn index_not_found_matches_es_envelope() {
+        assert_eq!(
+            serde_json::to_string(&OpenSearchError::index_not_found("nope")).unwrap(),
+            concat!(
+                r#"{"error":{"root_cause":[{"type":"index_not_found_exception","#,
+                r#""reason":"no such index [nope]","resource.type":"index_or_alias","#,
+                r#""resource.id":"nope","index_uuid":"_na_","index":"nope"}],"#,
+                r#""type":"index_not_found_exception","reason":"no such index [nope]","#,
+                r#""resource.type":"index_or_alias","resource.id":"nope","index_uuid":"_na_","#,
+                r#""index":"nope"},"status":404}"#
+            )
         );
     }
 

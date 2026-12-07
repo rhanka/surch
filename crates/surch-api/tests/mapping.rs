@@ -202,8 +202,20 @@ async fn mapping_router_index_not_found() {
         response_json(response).await,
         serde_json::json!({
             "error": {
+                "root_cause": [{
+                    "type": "index_not_found_exception",
+                    "reason": "no such index [missing]",
+                    "resource.type": "index_or_alias",
+                    "resource.id": "missing",
+                    "index_uuid": "_na_",
+                    "index": "missing"
+                }],
                 "type": "index_not_found_exception",
-                "reason": "index [missing] missing"
+                "reason": "no such index [missing]",
+                "resource.type": "index_or_alias",
+                "resource.id": "missing",
+                "index_uuid": "_na_",
+                "index": "missing"
             },
             "status": 404
         })

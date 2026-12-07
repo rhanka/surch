@@ -104,12 +104,7 @@ pub async fn count_handler(
     }
     let indices = state.resolve_index(&target);
     if indices.is_empty() {
-        return OpenSearchError::new(
-            StatusCode::NOT_FOUND,
-            "index_not_found_exception",
-            format!("index [{target}] missing"),
-        )
-        .into_response();
+        return OpenSearchError::index_not_found(&target).into_response();
     }
 
     match parse_count_request(&body) {

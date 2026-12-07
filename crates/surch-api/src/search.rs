@@ -448,6 +448,14 @@ pub struct RangeBounds {
     pub gte: Option<RangeValue>,
     pub lt: Option<RangeValue>,
     pub lte: Option<RangeValue>,
+    /// The query's own `format` (not applied by Surch; it only keeps the
+    /// field's format from rejecting a bound).
+    pub format: Option<String>,
+    /// Java's text of each numeric bound (`gt`, `gte`, `lt`, `lte`), the
+    /// one ES parses as `epoch_millis` on a `date` field
+    /// ([`crate::es_json::java_number_text`]).
+    /// Boxed (`None` without a numeric bound) to keep query nodes small.
+    pub number_texts: Option<Box<[Option<String>; 4]>>,
 }
 
 /// Scalar bound for a `range` query (numeric or string).
@@ -1428,6 +1436,101 @@ fn geo_candidates(
     Some(Candidates::exact(ids))
 }
 
+/// Whether `id` has the shape of the scroll ids Surch issues (32 lowercase
+/// hex digits, `Uuid::simple`): only those can name an expired context.
+fn is_surch_scroll_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// ES 8.6.1 answer to a scroll id it cannot decode
+/// (`TransportSearchHelper.parseScrollId`): 400
+/// `illegal_argument_exception` "Cannot parse scroll id", caused by what
+/// the URL-safe base64 decoder or the first `readString` length check
+/// raised; `None` for the failures not reproduced (padding, later reads).
+fn scroll_id_parse_cause(id: &str) -> Option<(&'static str, String)> {
+    // Java `Base64.getUrlDecoder().decode(String)` (ISO-8859-1 bytes):
+    // `decodedOutLength` first refuses a single byte.
+    if id.chars().count() == 1 {
+        return Some((
+            "illegal_argument_exception",
+            "Input byte[] should at least have 2 bytes for base64 bytes".to_owned(),
+        ));
+    }
+    let mut sextets = Vec::with_capacity(id.len());
+    for ch in id.chars() {
+        let byte = u32::from(ch);
+        let byte = if byte > 0xff { u32::from(b'?') } else { byte };
+        let value = match byte {
+            0x41..=0x5a => byte - 0x41,
+            0x61..=0x7a => byte - 0x61 + 26,
+            0x30..=0x39 => byte - 0x30 + 52,
+            0x2d => 62,
+            0x5f => 63,
+            // Padding has its own rules: no cause written.
+            0x3d => return None,
+            // `Integer.toString(src[sp - 1], 16)` of a signed byte.
+            other => {
+                let hex = if other >= 0x80 {
+                    format!("-{:x}", 0x100 - other)
+                } else {
+                    format!("{other:x}")
+                };
+                return Some((
+                    "illegal_argument_exception",
+                    format!("Illegal base64 character {hex}"),
+                ));
+            }
+        };
+        sextets.push(value);
+    }
+    if sextets.len() % 4 == 1 {
+        return Some((
+            "illegal_argument_exception",
+            "Last unit does not have enough valid bits".to_owned(),
+        ));
+    }
+    let mut bytes = Vec::with_capacity(sextets.len() * 3 / 4);
+    for chunk in sextets.chunks(4) {
+        let mut bits: u32 = 0;
+        for (position, sextet) in chunk.iter().enumerate() {
+            bits |= sextet << (18 - 6 * position);
+        }
+        let len = match chunk.len() {
+            4 => 3,
+            3 => 2,
+            _ => 1,
+        };
+        bytes.extend_from_slice(&bits.to_be_bytes()[1..=len]);
+    }
+    // `readString` -> `readArraySize` -> `readVInt`, then
+    // `ensureCanReadBytes(size)`.
+    let mut size: u32 = 0;
+    let mut read = 0;
+    loop {
+        // A truncated vint or more than 5 bytes: other exceptions.
+        let byte = *bytes.get(read)?;
+        if read == 5 {
+            return None;
+        }
+        size |= u32::from(byte & 0x7f) << (7 * read);
+        read += 1;
+        if byte & 0x80 == 0 {
+            break;
+        }
+    }
+    let size = i32::from_ne_bytes(size.to_ne_bytes());
+    let remaining = bytes.len() - read;
+    (size >= 0 && usize::try_from(size).ok()? > remaining).then(|| {
+        (
+            "e_o_f_exception",
+            format!("tried to read: {size} bytes but only {remaining} remaining"),
+        )
+    })
+}
+
 /// Axum handler for the OpenSearch-compatible `/{index}/_search` endpoint.
 pub async fn search_handler(
     State(state): State<AppState>,
@@ -1441,12 +1544,7 @@ pub async fn search_handler(
     }
     let indices = state.resolve_index(&target);
     if indices.is_empty() {
-        return OpenSearchError::new(
-            StatusCode::NOT_FOUND,
-            "index_not_found_exception",
-            format!("index [{target}] missing"),
-        )
-        .into_response();
+        return OpenSearchError::index_not_found(&target).into_response();
     }
 
     // `?scroll=1m` triggers the stateful scan path: skip the search
@@ -1497,7 +1595,7 @@ pub async fn search_handler(
     // run / serialize, since the search core measured ~0.1ms p95 while the
     // bool/full round-trip is ~10ms — the time is OUTSIDE the search.
     let t_parse = std::time::Instant::now();
-    let parsed = parse_search_request(&body);
+    let parsed = parse_search_request(&body).map_err(|error| error.for_shard_index(&indices[0]));
     metrics::histogram!("surch_dbg_parse_us").record(t_parse.elapsed().as_micros() as f64);
     match parsed {
         Ok(request) => {
@@ -1590,6 +1688,19 @@ pub async fn scroll_handler(
         Err(error) => return error.into_response(),
     };
 
+    // 400 only when the decoding failure is reproduced: any other id
+    // (one ES might parse) keeps the missing-context 404.
+    if !is_surch_scroll_id(&request.scroll_id) {
+        if let Some(cause) = scroll_id_parse_cause(&request.scroll_id) {
+            return OpenSearchError::request(
+                StatusCode::BAD_REQUEST,
+                "illegal_argument_exception",
+                "Cannot parse scroll id",
+                Some(cause),
+            )
+            .into_response();
+        }
+    }
     let Some(mut ctx) = state.scroll_table.take(&request.scroll_id) else {
         return OpenSearchError::new(
             StatusCode::NOT_FOUND,
@@ -2067,7 +2178,202 @@ pub fn validate_sort_fields(
             }
         }
     }
+    // One index only: across several, ES fails the shards whose mapping
+    // refuses the bound and may still answer from the others (partial
+    // results), which Surch does not represent.
+    if let (Some(query), [index]) = (&request.query, indices) {
+        if query_has_range(query) {
+            if let Some(mapping) = state.index_mapping(index) {
+                let has_values = |field: &str| state.index_field_has_values(index, field);
+                validate_range_dates(&mapping, index, query, &has_values)?;
+            }
+        }
+    }
     Ok(())
+}
+
+/// Whether `query` holds a `range` clause [`validate_range_dates`] reads
+/// (no mapping lookup for the requests without one).
+fn query_has_range(query: &SearchQuery) -> bool {
+    match query {
+        SearchQuery::Range { .. } => true,
+        SearchQuery::Bool {
+            must,
+            filter,
+            must_not,
+            should,
+            ..
+        } => must
+            .iter()
+            .chain(filter)
+            .chain(must_not)
+            .chain(should)
+            .any(query_has_range),
+        SearchQuery::FunctionScore {
+            inner, functions, ..
+        } => {
+            query_has_range(inner)
+                || functions
+                    .iter()
+                    .filter_map(|function| function.filter.as_deref())
+                    .any(query_has_range)
+        }
+        _ => false,
+    }
+}
+
+/// ES 8.6.1 refuses a `range` bound on a `date` field that the field's
+/// format cannot parse (es-oracle pass 6, `range_unparsable_date`):
+/// 400 instead of an empty result. Only the bounds Surch surely knows ES
+/// rejects ([`crate::es_json::date_bound_rejection`]) are refused; ES
+/// parses the lower bound first.
+///
+/// ES rewrites the range first (`DateFieldType.isFieldWithinQuery`): a
+/// field without indexed values, or a `gt` lower bound at
+/// `Long.MAX_VALUE`, is `DISJOINT` (no document) before any later bound
+/// is parsed, so neither is refused.
+fn validate_range_dates(
+    mapping: &IndexMapping,
+    index: &str,
+    query: &SearchQuery,
+    has_values: &dyn Fn(&str) -> bool,
+) -> Result<(), OpenSearchError> {
+    match query {
+        SearchQuery::Range { field, .. }
+            if mapping
+                .resolve_field(field)
+                .is_some_and(|fm| fm.field_type == FieldType::Date)
+                && !has_values(field) =>
+        {
+            Ok(())
+        }
+        SearchQuery::Range { field, bounds }
+            if bounds.format.is_none() && range_bounds_are_epoch_millis(bounds) =>
+        {
+            // ES forces `epoch_millis` on both bounds of a `date` field
+            // whatever its format: a text it cannot parse is a certain
+            // refusal (`JavaDateFormatter` with two parsers), lower first.
+            let is_date = mapping
+                .resolve_field(field)
+                .is_some_and(|fm| fm.field_type == FieldType::Date);
+            if !is_date {
+                return Ok(());
+            }
+            for (slot, bound) in [&bounds.gt, &bounds.gte, &bounds.lt, &bounds.lte]
+                .into_iter()
+                .enumerate()
+            {
+                let Some(value) = bound else { continue };
+                let text = range_bound_text(bounds, slot, value);
+                if text.is_empty() {
+                    return Err(OpenSearchError::empty_date_failure(index));
+                }
+                if text.trim_start().starts_with("now") || text.contains("||") {
+                    if slot == 0 {
+                        // Date math may reach `Long.MAX_VALUE` (review 5):
+                        // the upper bound may never be parsed.
+                        return Ok(());
+                    }
+                    continue;
+                }
+                let Some(millis) = crate::es_json::parse_epoch_millis(&text, slot == 0) else {
+                    return Err(OpenSearchError::date_bound_failure(
+                        index,
+                        &text,
+                        "epoch_millis",
+                        Some("Failed to parse with all enclosed parsers".to_owned()),
+                    ));
+                };
+                if slot == 0 && millis == i64::MAX {
+                    // `DISJOINT` before the upper bound is parsed.
+                    return Ok(());
+                }
+            }
+            Ok(())
+        }
+        SearchQuery::Range { field, bounds }
+            if bounds.format.is_some()
+                || mapping.resolve_field(field).is_some_and(|fm| {
+                    fm.field_type == FieldType::Date && fm.date_format.is_none()
+                }) =>
+        {
+            // A query `format` or no declared format: only the empty bound
+            // is a certain refusal (`JavaDateMathParser.parseDateTime`).
+            let is_date = mapping
+                .resolve_field(field)
+                .is_some_and(|fm| fm.field_type == FieldType::Date);
+            let is_empty = |bound: &Option<RangeValue>| matches!(bound, Some(RangeValue::Text(text)) if text.is_empty());
+            // The lower bound is parsed first. An empty upper bound is only
+            // a certain refusal without a `gt` lower bound: under any format
+            // (date math included, review 5) one may be `Long.MAX_VALUE`,
+            // `DISJOINT` before the upper bound is parsed.
+            let lower_empty = is_empty(&bounds.gt) || is_empty(&bounds.gte);
+            let gt_may_be_disjoint = bounds.gt.is_some();
+            let upper_empty = is_empty(&bounds.lt) || is_empty(&bounds.lte);
+            if is_date && (lower_empty || (upper_empty && !gt_may_be_disjoint)) {
+                return Err(OpenSearchError::empty_date_failure(index));
+            }
+            Ok(())
+        }
+        SearchQuery::Range { field, bounds } => {
+            let Some(format) = mapping
+                .resolve_field(field)
+                .filter(|fm| fm.field_type == FieldType::Date)
+                // Only a declared format: without one ES reads
+                // `strict_date_optional_time||epoch_millis`, not Surch's default.
+                .and_then(|fm| fm.date_format.as_deref())
+            else {
+                return Ok(());
+            };
+            for bound in [&bounds.gt, &bounds.gte, &bounds.lt, &bounds.lte]
+                .into_iter()
+                .flatten()
+            {
+                // A number is epoch milliseconds for ES: never refused.
+                let RangeValue::Text(text) = bound else {
+                    continue;
+                };
+                if text.is_empty() {
+                    return Err(OpenSearchError::empty_date_failure(index));
+                }
+                if let Some(cause) = crate::es_json::date_bound_rejection(text, format) {
+                    return Err(OpenSearchError::date_bound_failure(
+                        index, text, format, cause,
+                    ));
+                }
+                // A date-only declared format never reaches
+                // `Long.MAX_VALUE` (`...T07:12:55.807Z`), date math may
+                // (review 5): then the upper bound may never be parsed.
+                let is_gt = bounds.gt.as_ref().is_some_and(|gt| std::ptr::eq(gt, bound));
+                if is_gt && (text.trim_start().starts_with("now") || text.contains("||")) {
+                    return Ok(());
+                }
+            }
+            Ok(())
+        }
+        SearchQuery::Bool {
+            must,
+            filter,
+            must_not,
+            should,
+            ..
+        } => must
+            .iter()
+            .chain(filter)
+            .chain(must_not)
+            .chain(should)
+            .try_for_each(|clause| validate_range_dates(mapping, index, clause, has_values)),
+        SearchQuery::FunctionScore {
+            inner, functions, ..
+        } => {
+            validate_range_dates(mapping, index, inner, has_values)?;
+            functions
+                .iter()
+                .filter_map(|function| function.filter.as_deref())
+                .try_for_each(|clause| validate_range_dates(mapping, index, clause, has_values))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Execute a parsed search request against a set of physical indices and build the response.
@@ -6744,7 +7050,110 @@ fn field_tokens_for_source(source: &Value, field: &str, mapping: &IndexMapping) 
     index_terms_for_source(source, field, mapping)
 }
 
+/// The top-level keys of an ES 8.6.1 search body
+/// (`SearchSourceBuilder.parseXContent`). Surch ignores the ones it does
+/// not implement, and refuses the others as ES does.
+const ES_SEARCH_BODY_KEYS: &[&str] = &[
+    "from",
+    "size",
+    "timeout",
+    "terminate_after",
+    "min_score",
+    "version",
+    "seq_no_primary_term",
+    "explain",
+    "track_scores",
+    "track_total_hits",
+    "_source",
+    "stored_fields",
+    "docvalue_fields",
+    "fields",
+    "script_fields",
+    "runtime_mappings",
+    "indices_boost",
+    "query",
+    "post_filter",
+    "knn",
+    "aggregations",
+    "aggs",
+    "highlight",
+    "suggest",
+    "rescore",
+    "ext",
+    "slice",
+    "sort",
+    "stats",
+    "collapse",
+    "search_after",
+    "profile",
+    "pit",
+];
+
+const UNKNOWN_SEARCH_KEY: &str = "unknown search body key";
+const BOOL_CLAUSE_NOT_QUERY: &str = "must be an object or an array of objects";
+
+/// Parse a `_search` body. The refusals ES words with a token location
+/// (an unknown top-level key, a scalar `bool` clause) are reworded from
+/// the raw body, the first in document order as ES parses it.
 pub fn parse_search_request(body: &str) -> Result<SearchRequest, OpenSearchError> {
+    parse_search_body(body).map_err(|error| {
+        if let Some(name) = error.error.reason.strip_prefix(UNKNOWN_QUERY_PREFIX) {
+            return es_unknown_query_error(body, name);
+        }
+        let located = error.error.reason == UNKNOWN_SEARCH_KEY
+            || error.error.reason.ends_with(BOOL_CLAUSE_NOT_QUERY);
+        if located {
+            es_located_body_error(body).unwrap_or(error)
+        } else {
+            error
+        }
+    })
+}
+
+fn es_located_body_error(body: &str) -> Option<OpenSearchError> {
+    crate::json_locate::members(body)?
+        .into_iter()
+        .find_map(|member| {
+            if member.depth == 1 && !ES_SEARCH_BODY_KEYS.contains(&member.key.as_str()) {
+                return Some(OpenSearchError::located(
+                    "parsing_exception",
+                    format!(
+                        "Unknown key for a {} in [{}].",
+                        member.kind.es_name(),
+                        member.key
+                    ),
+                    member.line,
+                    member.col,
+                ));
+            }
+            let bool_clause = member.parent_key.as_deref() == Some("bool")
+                && matches!(
+                    member.key.as_str(),
+                    "must" | "filter" | "must_not" | "should"
+                );
+            // `ObjectParser`: an object or an array is a query; a scalar is
+            // refused with its token type (`null` is left as Surch words it).
+            (bool_clause
+                && member.kind.is_scalar()
+                && member.kind != crate::json_locate::TokenKind::Null)
+                .then(|| {
+                    OpenSearchError::request(
+                        StatusCode::BAD_REQUEST,
+                        "x_content_parse_exception",
+                        format!(
+                            "[{}:{}] [bool] {} doesn't support values of type: {}",
+                            member.line,
+                            member.col,
+                            member.key,
+                            member.kind.es_name()
+                        ),
+                        None,
+                    )
+                })
+        })
+}
+
+fn parse_search_body(body: &str) -> Result<SearchRequest, OpenSearchError> {
     if body.trim().is_empty() {
         return Ok(SearchRequest {
             query: None,
@@ -6774,6 +7183,16 @@ pub fn parse_search_request(body: &str) -> Result<SearchRequest, OpenSearchError
             "search request body must be an object",
         )
     })?;
+    if object
+        .keys()
+        .any(|key| !ES_SEARCH_BODY_KEYS.contains(&key.as_str()))
+    {
+        return Err(OpenSearchError::new(
+            StatusCode::BAD_REQUEST,
+            "parsing_exception",
+            UNKNOWN_SEARCH_KEY,
+        ));
+    }
 
     let query = object.get("query").map(parse_search_query).transpose()?;
     let from = object
@@ -6806,11 +7225,13 @@ pub fn parse_search_request(body: &str) -> Result<SearchRequest, OpenSearchError
     // matches what deces-backend sees today.
     let window = from.unwrap_or(0).saturating_add(size.unwrap_or(0));
     if window > MAX_RESULT_WINDOW {
-        return Err(OpenSearchError::new(
+        // ES 8.6.1 shard failure; the handler fills in the index.
+        return Err(OpenSearchError::query_shard_failure(
             StatusCode::BAD_REQUEST,
-            "search_phase_execution_exception",
-            format!(
-                "Result window is too large, from + size must be less than or equal to: [{MAX_RESULT_WINDOW}] but was [{window}]"
+            "",
+            "illegal_argument_exception",
+            &format!(
+                "Result window is too large, from + size must be less than or equal to: [{MAX_RESULT_WINDOW}] but was [{window}]. See the scroll api for a more efficient way to request large data sets. This limit can be set by changing the [index.max_result_window] index level setting."
             ),
         ));
     }
@@ -7311,13 +7732,25 @@ fn parse_composite_agg(name: &str, value: &Value) -> Result<AggSpec, OpenSearchE
 }
 
 fn parse_min_score(value: &Value) -> Result<f64, OpenSearchError> {
-    let n = value.as_f64().ok_or_else(|| {
-        OpenSearchError::new(
-            StatusCode::BAD_REQUEST,
-            "parsing_exception",
-            "`min_score` must be a number",
-        )
-    })?;
+    // ES reads `min_score` with `floatValue()`: a numeric string parses,
+    // anything else fails like `Float.parseFloat`.
+    let n = match value {
+        Value::String(text) => text.trim().parse::<f64>().map_err(|_| {
+            OpenSearchError::request(
+                StatusCode::BAD_REQUEST,
+                "number_format_exception",
+                format!("For input string: \"{text}\""),
+                None,
+            )
+        })?,
+        other => other.as_f64().ok_or_else(|| {
+            OpenSearchError::new(
+                StatusCode::BAD_REQUEST,
+                "parsing_exception",
+                "`min_score` must be a number",
+            )
+        })?,
+    };
     if !n.is_finite() || n.is_sign_negative() {
         return Err(OpenSearchError::new(
             StatusCode::BAD_REQUEST,
@@ -7325,7 +7758,9 @@ fn parse_min_score(value: &Value) -> Result<f64, OpenSearchError> {
             "`min_score` must be a non-negative finite number",
         ));
     }
-    Ok(n)
+    // ES reads the threshold with `parser.floatValue()`: compare scores
+    // against its `float`.
+    Ok(f64::from(n as f32))
 }
 
 fn parse_highlight(value: &Value) -> Result<HighlightRequest, OpenSearchError> {
@@ -7573,10 +8008,15 @@ fn parse_sort_order(value: &Value) -> Result<SortOrder, OpenSearchError> {
     match order_string.as_str() {
         "asc" => Ok(SortOrder::Asc),
         "desc" => Ok(SortOrder::Desc),
-        unknown => Err(OpenSearchError::new(
+        // ES `SortOrder.fromString`: `valueOf(op.toUpperCase(Locale.ROOT))`.
+        unknown => Err(OpenSearchError::request(
             StatusCode::BAD_REQUEST,
-            "parsing_exception",
-            format!("unknown `sort` order `{unknown}`"),
+            "illegal_argument_exception",
+            format!(
+                "No enum constant org.elasticsearch.search.sort.SortOrder.{}",
+                unknown.to_uppercase()
+            ),
+            None,
         )),
     }
 }
@@ -7715,12 +8155,171 @@ fn parse_search_query(value: &Value) -> Result<SearchQuery, OpenSearchError> {
         "geo_distance" => parse_geo_distance_query(query_body),
         "geo_bounding_box" => parse_geo_bounding_box_query(query_body),
         "geo_polygon" => parse_geo_polygon_query(query_body),
-        unknown => Err(OpenSearchError::new(
+        // A query ES knows but Surch does not serve keeps Surch's own
+        // refusal; a name ES does not know either is ES's unknown query.
+        unknown if ES_QUERY_NAMES.contains(&unknown) => Err(OpenSearchError::new(
             StatusCode::BAD_REQUEST,
             "parsing_exception",
             format!("unsupported search query `{unknown}`"),
         )),
+        unknown => Err(OpenSearchError::new(
+            StatusCode::BAD_REQUEST,
+            "parsing_exception",
+            format!("{UNKNOWN_QUERY_PREFIX}{unknown}"),
+        )),
     }
+}
+
+/// The query names an ES 8.6.1 default distribution registers for REST
+/// API v8 (`NamedXContentRegistry` keys, deprecated names included, v7
+/// compatibility names `common` / `type` excluded): `SearchModule`, then
+/// the `percolator`, `parent-join`, `mapper-extras` modules and the
+/// x-pack `spatial` / `search-business-rules` plugins (es-source-derived,
+/// tag v8.6.1). The candidates of ES's "did you mean".
+const ES_QUERY_NAMES: &[&str] = &[
+    "bool",
+    "boosting",
+    "combined_fields",
+    "constant_score",
+    "dis_max",
+    "distance_feature",
+    "exists",
+    "span_field_masking",
+    "field_masking_span",
+    "function_score",
+    "fuzzy",
+    "geo_bounding_box",
+    "geo_distance",
+    "geo_shape",
+    "ids",
+    "intervals",
+    "knn_score_doc",
+    "knn",
+    "match_all",
+    "match_bool_prefix",
+    "match_none",
+    "match_phrase_prefix",
+    "match_phrase",
+    "match",
+    "more_like_this",
+    "multi_match",
+    "nested",
+    "prefix",
+    "query_string",
+    "range",
+    "regexp",
+    "script",
+    "script_score",
+    "simple_query_string",
+    "span_containing",
+    "span_first",
+    "span_gap",
+    "span_multi",
+    "span_near",
+    "span_not",
+    "span_or",
+    "span_term",
+    "span_within",
+    "term",
+    "terms",
+    "terms_set",
+    "wildcard",
+    "wrapper",
+    "percolate",
+    "has_child",
+    "has_parent",
+    "parent_id",
+    "rank_feature",
+    "shape",
+    "geo_grid",
+    "pinned",
+];
+
+const UNKNOWN_QUERY_PREFIX: &str = "unknown query name: ";
+
+/// ES 8.6.1 `SuggestingErrorOnUnknown.suggest`: the candidates whose
+/// Lucene `LevenshteinDistance` similarity to `unknown` is above 0.5,
+/// most similar first, then by name.
+fn es_did_you_mean(unknown: &str, candidates: &[&str]) -> String {
+    let mut scored: Vec<(f32, &str)> = candidates
+        .iter()
+        .map(|candidate| (lucene_levenshtein(unknown, candidate), *candidate))
+        .filter(|(distance, _)| *distance > 0.5)
+        .collect();
+    if scored.is_empty() {
+        return String::new();
+    }
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    let keys: Vec<&str> = scored.into_iter().map(|(_, key)| key).collect();
+    match keys.as_slice() {
+        [single] => format!(" did you mean [{single}]?"),
+        _ => format!(" did you mean any of [{}]?", keys.join(", ")),
+    }
+}
+
+/// Lucene `LevenshteinDistance.getDistance`: `1 - edits / max(len)` over
+/// UTF-16 units, as a float.
+fn lucene_levenshtein(target: &str, other: &str) -> f32 {
+    let sa: Vec<u16> = target.encode_utf16().collect();
+    let other: Vec<u16> = other.encode_utf16().collect();
+    let (n, m) = (sa.len(), other.len());
+    if n == 0 || m == 0 {
+        return if n == m { 1.0 } else { 0.0 };
+    }
+    let mut previous: Vec<usize> = (0..=n).collect();
+    let mut current = vec![0; n + 1];
+    for j in 1..=m {
+        current[0] = j;
+        for i in 1..=n {
+            let cost = usize::from(sa[i - 1] != other[j - 1]);
+            current[i] = (current[i - 1] + 1)
+                .min(previous[i] + 1)
+                .min(previous[i - 1] + cost);
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    1.0 - (previous[n] as f32 / n.max(m) as f32)
+}
+
+/// ES 8.6.1 `AbstractQueryBuilder.parseInnerQueryBuilder` on a query name
+/// no parser is registered for: `parsing_exception` at the location of
+/// the query body, caused by `named_object_not_found_exception`.
+fn es_unknown_query_error(body: &str, name: &str) -> OpenSearchError {
+    let reason = format!(
+        "unknown query [{name}]{}",
+        es_did_you_mean(name, ES_QUERY_NAMES)
+    );
+    let location = crate::json_locate::members(body).and_then(|members| {
+        // A query object sits under `query`, a `bool` clause or a
+        // function-score / filter wrapper: not a homonymous field.
+        members.into_iter().find(|member| {
+            member.key == name
+                && member.kind == crate::json_locate::TokenKind::StartObject
+                && matches!(
+                    member.parent_key.as_deref(),
+                    Some("query" | "must" | "filter" | "must_not" | "should" | "post_filter")
+                )
+        })
+    });
+    let Some(member) = location else {
+        return OpenSearchError::request(
+            StatusCode::BAD_REQUEST,
+            "parsing_exception",
+            reason,
+            None,
+        );
+    };
+    let mut error = OpenSearchError::located("parsing_exception", reason, member.line, member.col);
+    if let Some(fields) = error.error.fields.as_mut() {
+        fields.insert(
+            "caused_by".to_owned(),
+            json!({
+                "type": "named_object_not_found_exception",
+                "reason": format!("[{}:{}] unknown field [{name}]", member.line, member.col),
+            }),
+        );
+    }
+    error
 }
 
 /// Parse `match_all` query body. Accepts `{}` (boost=1.0) and
@@ -8025,7 +8624,7 @@ fn parse_bool_clause_bucket(
         _ => Err(OpenSearchError::new(
             StatusCode::BAD_REQUEST,
             "parsing_exception",
-            format!("bool query `{key}` must be an object or an array of objects"),
+            format!("bool query `{key}` {BOOL_CLAUSE_NOT_QUERY}"),
         )),
     }
 }
@@ -8182,16 +8781,56 @@ pub fn parse_range_bounds(value: &Value) -> Result<RangeBounds, OpenSearchError>
         gte: None,
         lt: None,
         lte: None,
+        format: None,
+        number_texts: Default::default(),
     };
 
     for (key, raw) in object {
+        if key == "format" {
+            // Same value check as before the query format was kept.
+            parse_range_bound_value(raw)?;
+            bounds.format = raw.as_str().map(str::to_owned);
+            continue;
+        }
         let parsed = parse_range_bound_value(raw)?;
+        if let (Value::Number(number), Some(slot)) = (
+            raw,
+            ["gt", "gte", "lt", "lte"]
+                .iter()
+                .position(|name| name == key),
+        ) {
+            bounds.number_texts.get_or_insert_with(Default::default)[slot] =
+                Some(crate::es_json::java_number_text(number));
+        }
+        // ES `RangeQueryBuilder.fromXContent`: `gt` / `gte` both set the
+        // lower bound (`lt` / `lte` the upper one); the last read wins.
+        let mut clear = |slot: usize| {
+            if let Some(texts) = bounds.number_texts.as_mut() {
+                texts[slot] = None;
+            }
+        };
         match key.as_str() {
-            "gt" => bounds.gt = Some(parsed),
-            "gte" => bounds.gte = Some(parsed),
-            "lt" => bounds.lt = Some(parsed),
-            "lte" => bounds.lte = Some(parsed),
-            "boost" | "format" | "relation" | "time_zone" => {}
+            "gt" => {
+                clear(1);
+                bounds.gte = None;
+                bounds.gt = Some(parsed);
+            }
+            "gte" => {
+                clear(0);
+                bounds.gt = None;
+                bounds.gte = Some(parsed);
+            }
+            "lt" => {
+                clear(3);
+                bounds.lte = None;
+                bounds.lt = Some(parsed);
+            }
+            "lte" => {
+                clear(2);
+                bounds.lt = None;
+                bounds.lte = Some(parsed);
+            }
+            "boost" | "relation" | "time_zone" => {}
             unknown => {
                 return Err(OpenSearchError::new(
                     StatusCode::BAD_REQUEST,
@@ -9607,6 +10246,24 @@ fn parse_scalar_query_text(value: &Value, context: &str) -> Result<String, OpenS
 
 fn parse_fuzzy_query_fuzziness(value: &Value) -> Result<Fuzziness, OpenSearchError> {
     match value {
+        // ES `Fuzziness.build`: a string that is not `AUTO[:low,high]`
+        // goes through `Float.parseFloat(upperCase)`.
+        Value::String(text)
+            if !text
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("AUTO"))
+                && text.trim().parse::<f64>().is_err() =>
+        {
+            Err(OpenSearchError::request(
+                StatusCode::BAD_REQUEST,
+                "illegal_argument_exception",
+                format!("fuzziness cannot be [{text}]."),
+                Some((
+                    "number_format_exception",
+                    format!("For input string: \"{}\"", text.to_uppercase()),
+                )),
+            ))
+        }
         Value::String(text) => fuzzy_result(parse_fuzziness(text)),
         Value::Number(number) => {
             let edits = number
@@ -9641,6 +10298,20 @@ fn fuzzy_result<T>(result: Result<T, impl std::fmt::Display>) -> Result<T, OpenS
 }
 
 fn parse_non_negative_integer(field: &str, value: &Value) -> Result<u64, OpenSearchError> {
+    // ES `SearchSourceBuilder.from` / `size` (their messages differ).
+    if let Some(negative) = value.as_i64().filter(|number| *number < 0) {
+        let reason = if field == "from" {
+            format!("[from] parameter cannot be negative but was [{negative}]")
+        } else {
+            format!("[{field}] parameter cannot be negative, found [{negative}]")
+        };
+        return Err(OpenSearchError::request(
+            StatusCode::BAD_REQUEST,
+            "illegal_argument_exception",
+            reason,
+            None,
+        ));
+    }
     value.as_u64().ok_or_else(|| {
         OpenSearchError::new(
             StatusCode::BAD_REQUEST,
@@ -10263,8 +10934,9 @@ pub fn range_field_matches(
     false
 }
 
-/// Parses a `range` bound (numeric or text) to a [`NaiveDate`] using the
-/// field `format`. A textual bound starting with `now` is date-math.
+/// Parses a text or numeric `range` bound to a [`NaiveDate`] with the
+/// field `format` (`now` is date math; a number is read as its decimal
+/// text). Used when no bound selects ES's epoch reading.
 fn range_value_to_date(value: &RangeValue, format: &str) -> Option<NaiveDate> {
     match value {
         RangeValue::Number(n) => parse_date_value(&(*n as i64).to_string(), format),
@@ -10272,8 +10944,82 @@ fn range_value_to_date(value: &RangeValue, format: &str) -> Option<NaiveDate> {
     }
 }
 
-/// Inclusive/exclusive `date` comparison in calendar (day) granularity.
+/// ES 8.6.1 `DateFieldType.rangeQuery`: when a bound is a JSON number and
+/// the query gives no `format`, BOTH bounds are parsed with
+/// `epoch_millis` (es-oracle pass 6: `gte: 19320101` is
+/// 1970-01-01T05:22, not 1932).
+fn range_bounds_are_epoch_millis(bounds: &RangeBounds) -> bool {
+    bounds.format.is_none()
+        && [&bounds.gt, &bounds.gte, &bounds.lt, &bounds.lte]
+            .into_iter()
+            .flatten()
+            .any(|bound| matches!(bound, RangeValue::Number(_)))
+}
+
+/// The text ES parses for bound `slot` (`gt`, `gte`, `lt`, `lte`): a
+/// text bound as given, a number as Java prints it.
+fn range_bound_text<'a>(
+    bounds: &'a RangeBounds,
+    slot: usize,
+    value: &'a RangeValue,
+) -> std::borrow::Cow<'a, str> {
+    match value {
+        RangeValue::Text(text) => text.as_str().into(),
+        RangeValue::Number(number) => bounds
+            .number_texts
+            .as_ref()
+            .and_then(|texts| texts[slot].as_deref())
+            .map_or_else(|| format!("{number}").into(), Into::into),
+    }
+}
+
+/// ES 8.6.1 `dateRangeQuery` under the `epoch_millis` parser: the
+/// inclusive millisecond interval `[l, u]` (`gt` parses rounding up then
+/// adds 1, `lt` subtracts 1, `lte` rounds up; both of a pair: the
+/// tighter). `None` when a bound does not parse (ES refuses the request).
+/// A date-math bound (`now`, `||`) is read at day granularity.
+fn epoch_millis_interval(bounds: &RangeBounds, format: &str) -> Option<(i64, i64)> {
+    let parse = |slot: usize, value: &RangeValue, round_up: bool| -> Option<i64> {
+        let text = range_bound_text(bounds, slot, value);
+        if text.trim_start().starts_with("now") || text.contains("||") {
+            let day = parse_date_value(&text, format)?;
+            let epoch = NaiveDate::from_ymd_opt(1970, 1, 1)?;
+            return (day - epoch).num_days().checked_mul(MILLIS_PER_DAY);
+        }
+        crate::es_json::parse_epoch_millis(&text, round_up)
+    };
+    // `gt: Long.MAX_VALUE` (`lt: Long.MIN_VALUE`) matches nothing: ES
+    // rewrites it to no document before `++l` can wrap (es-oracle pass 6,
+    // `valid_range_gt_long_max`: 0 hits).
+    let mut lower = i64::MIN;
+    let mut upper = i64::MAX;
+    if let Some(value) = &bounds.gt {
+        lower = parse(0, value, true)?.checked_add(1)?;
+    }
+    if let Some(value) = &bounds.gte {
+        lower = parse(1, value, false)?;
+    }
+    if let Some(value) = &bounds.lt {
+        upper = parse(2, value, false)?.checked_sub(1)?;
+    }
+    if let Some(value) = &bounds.lte {
+        upper = parse(3, value, true)?;
+    }
+    Some((lower, upper))
+}
+
+/// Inclusive/exclusive `date` comparison. Text bounds compare at day
+/// granularity; under ES's epoch reading ([`range_bounds_are_epoch_millis`])
+/// the value's midnight compares with whole milliseconds.
 fn date_in_bounds(value: NaiveDate, bounds: &RangeBounds, format: &str) -> bool {
+    if range_bounds_are_epoch_millis(bounds) {
+        let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).expect("valid date");
+        let Some(value_ms) = (value - epoch).num_days().checked_mul(MILLIS_PER_DAY) else {
+            return false;
+        };
+        return epoch_millis_interval(bounds, format)
+            .is_some_and(|(lower, upper)| (lower..=upper).contains(&value_ms));
+    }
     if let Some(b) = &bounds.gt {
         match range_value_to_date(b, format) {
             Some(d) if value <= d => return false,
@@ -11405,6 +12151,126 @@ mod a7_date_tests {
     }
 
     #[test]
+    fn date_numeric_bounds_are_epoch_milliseconds() {
+        let bound =
+            |gt: Option<f64>, gte: Option<f64>, lt: Option<f64>, lte: Option<f64>| RangeBounds {
+                gt: gt.map(RangeValue::Number),
+                gte: gte.map(RangeValue::Number),
+                lt: lt.map(RangeValue::Number),
+                lte: lte.map(RangeValue::Number),
+                format: None,
+                number_texts: Some(Box::new(
+                    [gt, gte, lt, lte].map(|bound| bound.map(|ms: f64| format!("{ms}"))),
+                )),
+            };
+        // es-oracle pass 6: `gte: 19320101` is 1970-01-01T05:22.
+        assert!(!date_in_bounds(
+            ymd(1932, 1, 1),
+            &bound(None, Some(19_320_101.0), None, None),
+            "yyyyMMdd"
+        ));
+        assert!(!date_in_bounds(
+            ymd(1970, 1, 1),
+            &bound(None, Some(19_320_101.0), None, None),
+            "yyyyMMdd"
+        ));
+        assert!(date_in_bounds(
+            ymd(1970, 1, 2),
+            &bound(None, Some(19_320_101.0), None, None),
+            "yyyyMMdd"
+        ));
+        // Third review: the last of `gt` / `gte` wins (ES
+        // `RangeQueryBuilder`), so an overwritten bound neither filters
+        // nor fails.
+        let last = crate::search::parse_range_bounds(&serde_json::json!({ "gt": 1e20, "gte": 0 }))
+            .unwrap();
+        assert!(last.gt.is_none());
+        assert!(date_in_bounds(ymd(1970, 1, 1), &last, "yyyyMMdd"));
+        // `gt: Long.MAX_VALUE` matches nothing (ES observed, no wrap).
+        let wrap = crate::search::parse_range_bounds(
+            &serde_json::json!({ "gt": 9_223_372_036_854_775_807_i64 }),
+        )
+        .unwrap();
+        assert!(!date_in_bounds(ymd(1957, 3, 29), &wrap, "yyyyMMdd"));
+        // Second review: a sub-millisecond bound floors (-0.5 is -1 ms).
+        assert!(!date_in_bounds(
+            ymd(1970, 1, 1),
+            &bound(None, None, None, Some(-0.5)),
+            "yyyyMMdd"
+        ));
+        // A numeric bound reads the text bound as epoch millis too.
+        let mixed = RangeBounds {
+            gt: None,
+            gte: Some(RangeValue::Number(0.0)),
+            lt: None,
+            lte: Some(RangeValue::Text("0.5".to_owned())),
+            format: None,
+            number_texts: Default::default(),
+        };
+        assert!(date_in_bounds(ymd(1970, 1, 1), &mixed, "yyyyMMdd"));
+        assert!(!date_in_bounds(ymd(1970, 1, 2), &mixed, "yyyyMMdd"));
+        // A query `format` keeps the number a date text (1932 here).
+        let formatted = RangeBounds {
+            format: Some("yyyyMMdd".to_owned()),
+            ..bound(None, Some(19_320_101.0), None, None)
+        };
+        assert!(date_in_bounds(ymd(1932, 1, 1), &formatted, "yyyyMMdd"));
+        assert!(!date_in_bounds(ymd(1931, 12, 31), &formatted, "yyyyMMdd"));
+        // ES prints a JSON 1e300 as `1.0E300`, which `epoch_millis`
+        // refuses: no match (the request is a 400 when validated).
+        let far = RangeBounds {
+            number_texts: Some(Box::new([None, None, None, Some("1.0E300".to_owned())])),
+            ..bound(None, None, None, Some(1e300))
+        };
+        assert!(!date_in_bounds(ymd(1970, 1, 1), &far, "yyyyMMdd"));
+        // A negative integer `lte` rounds up then floors one millisecond
+        // lower (es-oracle pass 6, `valid_range_epoch_lte_exact`).
+        let day = ymd(1957, 3, 29);
+        assert!(!date_in_bounds(
+            day,
+            &bound(None, None, None, Some(-402_710_400_000.0)),
+            "yyyyMMdd"
+        ));
+        assert!(date_in_bounds(
+            day,
+            &bound(Some(-402_710_400_000.0), None, None, None),
+            "yyyyMMdd"
+        ));
+        // Midnight values against exact millisecond bounds.
+        let epoch = ymd(1970, 1, 1);
+        assert!(date_in_bounds(
+            epoch,
+            &bound(None, Some(0.0), None, None),
+            "yyyyMMdd"
+        ));
+        assert!(!date_in_bounds(
+            epoch,
+            &bound(Some(0.0), None, None, None),
+            "yyyyMMdd"
+        ));
+        assert!(date_in_bounds(
+            epoch,
+            &bound(None, None, Some(1.0), None),
+            "yyyyMMdd"
+        ));
+        assert!(!date_in_bounds(
+            epoch,
+            &bound(None, None, Some(0.0), None),
+            "yyyyMMdd"
+        ));
+        assert!(!date_in_bounds(
+            epoch,
+            &bound(None, None, None, Some(-1.0)),
+            "yyyyMMdd"
+        ));
+        assert!(date_in_bounds(
+            ymd(1969, 12, 31),
+            &bound(None, None, None, Some(-1.0)),
+            "yyyyMMdd"
+        ));
+    }
+
+    #[test]
     fn date_in_bounds_literal_inclusive_and_strict() {
         let value = ymd(1941, 8, 13);
         let inclusive = RangeBounds {
@@ -11412,6 +12278,8 @@ mod a7_date_tests {
             gte: Some(RangeValue::Text("19410101".into())),
             lt: None,
             lte: Some(RangeValue::Text("19411231".into())),
+            format: None,
+            number_texts: Default::default(),
         };
         assert!(date_in_bounds(value, &inclusive, "yyyyMMdd"));
 
@@ -11420,6 +12288,8 @@ mod a7_date_tests {
             gte: None,
             lt: None,
             lte: None,
+            format: None,
+            number_texts: Default::default(),
         };
         assert!(!date_in_bounds(value, &strict_gt_equal, "yyyyMMdd"));
 
@@ -11428,6 +12298,8 @@ mod a7_date_tests {
             gte: Some(RangeValue::Text("19420101".into())),
             lt: None,
             lte: None,
+            format: None,
+            number_texts: Default::default(),
         };
         assert!(!date_in_bounds(value, &out_of_range, "yyyyMMdd"));
     }
