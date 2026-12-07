@@ -669,6 +669,12 @@ Owner decisions relayed by matchid (2026-11-16):
       (certificate timing), each fixed; 1167 workspace tests green.
     - [ ] Next: `agg_last_sex_birthdate`, `adv_name_birthcity_sex`,
       `agg_q_departments` (p95 2.2-2.7 s each).
+    - [x] Candidate image sent to matchid (2026-12-07): main `4a578ce`,
+      `ghcr.io/rhanka/surch@sha256:e6d4355b…`; confirmation replay on the
+      exact image: search p95 2.07 s, p99 2.75 s, link 50.4 rows/s, anon
+      end 2.37 GB, 28 917 511 docs, 0 errors, no OOM.
+    - [ ] Same-VM replay against ES 8.6.1 (vm1 or the Scaleway campaign
+      VM), with ES memory, carried by matchid.
   - [ ] Broad non-top-K queries (non-fuzzy multi-term match, date prefix
     alone) OOM at 4608: the general path hydrates every match.
   - [ ] Real query mix per form (search, link, aggs), no aggregate ratio.
