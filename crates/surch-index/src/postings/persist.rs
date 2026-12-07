@@ -405,4 +405,32 @@ mod tests {
         assert_eq!(ids, wide);
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    /// MVP M1: a persisted table that is dropped at reopen is still
+    /// validated first: an out-of-range term index fails the reopen.
+    #[test]
+    fn disk_mode_reopen_still_rejects_an_invalid_roaring_table() {
+        let mut dict = dictionary(true);
+        dict.fields
+            .get_mut("body")
+            .expect("body")
+            .roaring
+            .push((7, RoaringDocSet::from_sorted(&[1, 2, 3])));
+        let dir = scratch("invalid");
+        let path = dir.join("TERMS");
+        let mut out = FramedWriter::create(&path, *b"TEST", 1).expect("create");
+        encode_term_dictionary(&dict, &mut out).expect("encode");
+        out.finish().expect("finish");
+        let postings = postings_file_for_persist(&dict).expect("postings file");
+        let mut input = FramedReader::open(&path, *b"TEST", 1).expect("open");
+        let reopened = decode_term_dictionary(
+            &mut input,
+            postings.as_ref().map(|(path, len)| (path.as_path(), *len)),
+        );
+        assert!(
+            reopened.is_err(),
+            "term index 7 of a 2-term field must fail"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
