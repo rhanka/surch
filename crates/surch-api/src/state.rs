@@ -6054,6 +6054,101 @@ impl AppState {
             .map_or_else(Vec::new, |data| data.term_hits_internal(field, value))
     }
 
+    /// Sort lot 1: the first `limit` documents of `candidates` (ascending
+    /// internal ids) in the order of `field`'s index terms (bytes order,
+    /// reversed when `descending`), ties by ascending id, then the
+    /// candidates holding no term of the field, ascending. One read of the
+    /// index for the whole walk. `None` (the caller keeps its other path)
+    /// when a candidate is no longer live under this read (the total and
+    /// the window would mix two states of the index), when the term table
+    /// cannot be read, or before decoding a term that would take the walk
+    /// past `max_postings` posting entries (bounded by the term metadata's
+    /// document frequencies, read without the postings).
+    ///
+    /// The caller proves that each document's sort key is its single term
+    /// ([`Self::doc_value_kind`]); this only orders by terms.
+    pub(crate) fn ordered_term_window(
+        &self,
+        index: &str,
+        field: &str,
+        descending: bool,
+        candidates: &[u32],
+        limit: usize,
+        max_postings: usize,
+    ) -> Option<Vec<u32>> {
+        self.ensure_terms_ready(index);
+        let store = self
+            .store
+            .read()
+            .expect("in-memory API state lock should not be poisoned");
+        let data = store.indices.get(index)?;
+        // Third review P0-2: the certificate as of this very read, after the
+        // candidates were built (a document is classified when indexed, so
+        // every candidate is covered), whatever was indexed since the
+        // caller's own check.
+        let mapped = data.mapping.field(field)?;
+        if !doc_values::is_doc_value_type(mapped.field_type)
+            || mapped.index_prefixes.is_some()
+            || data.value_kinds.kind(field) != Some(DocValueKind::String)
+        {
+            return None;
+        }
+        // Review B1: one state of the index for the total and the window,
+        // `size: 0` included (the caller counts `candidates`).
+        if candidates
+            .iter()
+            .any(|&id| data.uid_for_doc_id(id).is_none())
+        {
+            return None;
+        }
+        let mut out: Vec<u32> = Vec::with_capacity(limit.min(candidates.len()));
+        if limit == 0 || candidates.is_empty() {
+            return Some(out);
+        }
+        // Each term once, bytes order, across every segment (disjoint ids).
+        let mut terms = data.index.term_doc_freqs(field)?;
+        if descending {
+            terms.reverse();
+        }
+        let mut read: u64 = 0;
+        let mut with_term: Vec<u32> = Vec::new();
+        for (term, doc_freq) in &terms {
+            read = read.saturating_add(*doc_freq);
+            if read > max_postings as u64 {
+                return None;
+            }
+            let postings = data.index.term_doc_ids(field, term);
+            let mut group: Vec<u32> = postings
+                .into_iter()
+                .filter(|id| candidates.binary_search(id).is_ok())
+                .collect();
+            if group.is_empty() {
+                continue;
+            }
+            group.sort_unstable();
+            group.dedup();
+            let need = limit - out.len();
+            if group.len() >= need {
+                out.extend_from_slice(&group[..need]);
+                return Some(out);
+            }
+            out.extend_from_slice(&group);
+            with_term.extend_from_slice(&group);
+        }
+        // Every term walked: the remaining candidates hold no term of the
+        // field (missing sorts last in both orders), ascending id.
+        with_term.sort_unstable();
+        for &id in candidates {
+            if out.len() >= limit {
+                break;
+            }
+            if with_term.binary_search(&id).is_err() {
+                out.push(id);
+            }
+        }
+        Some(out)
+    }
+
     /// Optimisation #10: internal `u32` doc-ids for a prefix (no `String` clone).
     pub fn documents_for_prefix_internal(
         &self,
