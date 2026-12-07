@@ -2227,7 +2227,11 @@ fn validate_range_dates(
     query: &SearchQuery,
 ) -> Result<(), OpenSearchError> {
     match query {
-        SearchQuery::Range { field, bounds } if bounds.format.is_none() => {
+        // A query `format`, or a numeric bound (epoch reading for both
+        // bounds), is never refused.
+        SearchQuery::Range { field, bounds }
+            if bounds.format.is_none() && !range_bounds_are_epoch_millis(bounds) =>
+        {
             let Some(format) = mapping
                 .resolve_field(field)
                 .filter(|fm| fm.field_type == FieldType::Date)
@@ -10803,53 +10807,80 @@ pub fn range_field_matches(
     false
 }
 
-/// Parses a `range` bound to the day it compares with. A text bound is
-/// read with the field `format` (`now` is date math). A JSON number is
-/// epoch milliseconds whatever the format (ES 8.6.1 `DateFieldMapper`,
-/// es-oracle pass 6 `valid_range_numeric_bound`: `gte: 19320101` is
-/// 1970-01-01T05:22, not 1932): the day is rounded up (`ceil`) or down so
-/// that day-midnight values compare as their milliseconds would.
-fn range_value_to_date(value: &RangeValue, format: &str, ceil: bool) -> Option<NaiveDate> {
+/// Parses a text or numeric `range` bound to a [`NaiveDate`] with the
+/// field `format` (`now` is date math; a number is read as its decimal
+/// text). Used when no bound selects ES's epoch reading.
+fn range_value_to_date(value: &RangeValue, format: &str) -> Option<NaiveDate> {
     match value {
-        RangeValue::Number(n) => {
-            let millis = n.trunc();
-            if !millis.is_finite() {
-                return None;
-            }
-            let millis = millis as i64;
-            let day = millis.div_euclid(MILLIS_PER_DAY)
-                + i64::from(ceil && millis.rem_euclid(MILLIS_PER_DAY) != 0);
-            NaiveDate::from_ymd_opt(1970, 1, 1)?.checked_add_signed(Duration::days(day))
-        }
+        RangeValue::Number(n) => parse_date_value(&(*n as i64).to_string(), format),
         RangeValue::Text(s) => parse_date_value(s, format),
     }
 }
 
-/// Inclusive/exclusive `date` comparison in calendar (day) granularity.
+/// ES 8.6.1 `DateFieldType.rangeQuery`: when a bound is a JSON number and
+/// the query gives no `format`, BOTH bounds are parsed with
+/// `epoch_millis` (es-oracle pass 6: `gte: 19320101` is
+/// 1970-01-01T05:22, not 1932).
+fn range_bounds_are_epoch_millis(bounds: &RangeBounds) -> bool {
+    bounds.format.is_none()
+        && [&bounds.gt, &bounds.gte, &bounds.lt, &bounds.lte]
+            .into_iter()
+            .flatten()
+            .any(|bound| matches!(bound, RangeValue::Number(_)))
+}
+
+/// An `epoch_millis` bound as whole milliseconds: the instant's
+/// `toEpochMilli` (floor; a fraction of a millisecond below zero rounds
+/// down). `None` when the text is not a number.
+fn range_bound_epoch_millis(value: &RangeValue) -> Option<i128> {
+    let millis = match value {
+        RangeValue::Number(n) => *n,
+        RangeValue::Text(s) => s.trim().parse::<f64>().ok()?,
+    };
+    // `as` saturates: a bound beyond i128 still orders against any value.
+    millis.is_finite().then(|| millis.floor() as i128)
+}
+
+/// Inclusive/exclusive `date` comparison. Text bounds compare at day
+/// granularity; under ES's epoch reading ([`range_bounds_are_epoch_millis`])
+/// the value's midnight compares with whole milliseconds.
 fn date_in_bounds(value: NaiveDate, bounds: &RangeBounds, format: &str) -> bool {
+    if range_bounds_are_epoch_millis(bounds) {
+        let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).expect("valid date");
+        let value_ms = i128::from((value - epoch).num_days()) * i128::from(MILLIS_PER_DAY);
+        let check = |bound: &Option<RangeValue>, keep: fn(i128, i128) -> bool| {
+            bound.as_ref().is_none_or(|bound| {
+                range_bound_epoch_millis(bound).is_some_and(|ms| keep(value_ms, ms))
+            })
+        };
+        return check(&bounds.gt, |v, b| v > b)
+            && check(&bounds.gte, |v, b| v >= b)
+            && check(&bounds.lt, |v, b| v < b)
+            && check(&bounds.lte, |v, b| v <= b);
+    }
     if let Some(b) = &bounds.gt {
-        match range_value_to_date(b, format, false) {
+        match range_value_to_date(b, format) {
             Some(d) if value <= d => return false,
             None => return false,
             _ => {}
         }
     }
     if let Some(b) = &bounds.gte {
-        match range_value_to_date(b, format, true) {
+        match range_value_to_date(b, format) {
             Some(d) if value < d => return false,
             None => return false,
             _ => {}
         }
     }
     if let Some(b) = &bounds.lt {
-        match range_value_to_date(b, format, true) {
+        match range_value_to_date(b, format) {
             Some(d) if value >= d => return false,
             None => return false,
             _ => {}
         }
     }
     if let Some(b) = &bounds.lte {
-        match range_value_to_date(b, format, false) {
+        match range_value_to_date(b, format) {
             Some(d) if value > d => return false,
             None => return false,
             _ => {}
@@ -11981,6 +12012,35 @@ mod a7_date_tests {
         assert!(date_in_bounds(
             ymd(1970, 1, 2),
             &bound(None, Some(19_320_101.0), None, None),
+            "yyyyMMdd"
+        ));
+        // Second review: a sub-millisecond bound floors (-0.5 is -1 ms).
+        assert!(!date_in_bounds(
+            ymd(1970, 1, 1),
+            &bound(None, None, None, Some(-0.5)),
+            "yyyyMMdd"
+        ));
+        // A numeric bound reads the text bound as epoch millis too.
+        let mixed = RangeBounds {
+            gt: None,
+            gte: Some(RangeValue::Number(0.0)),
+            lt: None,
+            lte: Some(RangeValue::Text("0.5".to_owned())),
+            format: None,
+        };
+        assert!(date_in_bounds(ymd(1970, 1, 1), &mixed, "yyyyMMdd"));
+        assert!(!date_in_bounds(ymd(1970, 1, 2), &mixed, "yyyyMMdd"));
+        // A query `format` keeps the number a date text (1932 here).
+        let formatted = RangeBounds {
+            format: Some("yyyyMMdd".to_owned()),
+            ..bound(None, Some(19_320_101.0), None, None)
+        };
+        assert!(date_in_bounds(ymd(1932, 1, 1), &formatted, "yyyyMMdd"));
+        assert!(!date_in_bounds(ymd(1931, 12, 31), &formatted, "yyyyMMdd"));
+        // Far bounds saturate instead of failing.
+        assert!(date_in_bounds(
+            ymd(1970, 1, 1),
+            &bound(None, None, None, Some(1e300)),
             "yyyyMMdd"
         ));
         // Midnight values against exact millisecond bounds.

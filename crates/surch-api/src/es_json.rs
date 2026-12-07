@@ -576,6 +576,15 @@ fn java_parse_failure_index(text: &[u16], pattern: &str) -> Option<usize> {
             run += 1;
         }
         if c.is_ascii_alphabetic() {
+            // A year field may start with a sign (`uuuu` takes `-0001`):
+            // where Java stops then is not reproduced.
+            if matches!(c, b'y' | b'u')
+                && text
+                    .get(ti)
+                    .is_some_and(|unit| *unit == u16::from(b'+') || *unit == u16::from(b'-'))
+            {
+                return None;
+            }
             let Some(field) = text.get(ti..ti + run) else {
                 // The text ends inside a field: where Java's adjacent value
                 // parsing stops is not reproduced unless a non-digit shows.
@@ -662,6 +671,10 @@ mod date_bound_rejection_tests {
         assert_eq!(date_bound_rejection("x", "basic_date"), None);
         assert_eq!(date_bound_rejection("19300101x", "yyyyMMdd[ ]"), None);
         assert_eq!(date_bound_rejection("-19300101", "yyyyMMdd"), None);
+        // Second review: a sign inside the text, at a year field.
+        assert_eq!(date_bound_rejection("01/-000101", "MM/uuuudd"), None);
+        // A sign at a month field is a certain refusal (the matchID case).
+        assert!(date_bound_rejection("1930-13-45", "yyyyMMdd").is_some());
         assert_eq!(date_bound_rejection("now-1y/d", "yyyyMMdd"), None);
         assert_eq!(date_bound_rejection("1930-01-01||+1M", "yyyyMMdd"), None);
         assert_eq!(date_bound_rejection("x", "yyyyMMdd||epoch_millis"), None);
