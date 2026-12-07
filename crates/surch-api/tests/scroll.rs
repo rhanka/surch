@@ -218,7 +218,8 @@ async fn scroll_unknown_id_returns_404() {
 
 /// A scroll id Surch could not have issued is rejected as ES 8.6.1 does
 /// (es-oracle pass 6, `invalid_scroll_id`): 400 "Cannot parse scroll id",
-/// caused by the decoder or the first length check.
+/// caused by the decoder or the first length check; an id whose failure
+/// is not reproduced (padding) keeps the missing-context 404.
 #[tokio::test]
 async fn scroll_unparsable_id_returns_the_es_400() {
     let router = app_router();
@@ -233,6 +234,16 @@ async fn scroll_unparsable_id_returns_the_es_400() {
             "ab+c",
             serde_json::json!({"type": "illegal_argument_exception",
                                "reason": "Illegal base64 character 2b"}),
+        ),
+        (
+            "A",
+            serde_json::json!({"type": "illegal_argument_exception",
+                               "reason": "Input byte[] should at least have 2 bytes for base64 bytes"}),
+        ),
+        (
+            "aécd",
+            serde_json::json!({"type": "illegal_argument_exception",
+                               "reason": "Illegal base64 character -17"}),
         ),
         (
             "abcde",
@@ -271,4 +282,21 @@ async fn scroll_unparsable_id_returns_the_es_400() {
             "{id}"
         );
     }
+}
+
+#[tokio::test]
+async fn scroll_id_with_padding_keeps_the_missing_context_404() {
+    let router = app_router();
+    let response = router
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/_search/scroll")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"scroll":"1m","scroll_id":"AA=="}"#))
+                .expect("request should build"),
+        )
+        .await
+        .expect("router should respond");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }

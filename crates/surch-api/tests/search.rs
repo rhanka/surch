@@ -447,10 +447,10 @@ async fn search_router_rejects_invalid_pagination_with_opensearch_error() {
             "error": {
                 "root_cause": [{
                     "type": "illegal_argument_exception",
-                    "reason": "[from] parameter cannot be negative, found [-1]"
+                    "reason": "[from] parameter cannot be negative but was [-1]"
                 }],
                 "type": "illegal_argument_exception",
-                "reason": "[from] parameter cannot be negative, found [-1]"
+                "reason": "[from] parameter cannot be negative but was [-1]"
             },
             "status": 400
         })
