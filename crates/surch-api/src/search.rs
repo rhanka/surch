@@ -2184,7 +2184,8 @@ pub fn validate_sort_fields(
     if let (Some(query), [index]) = (&request.query, indices) {
         if query_has_range(query) {
             if let Some(mapping) = state.index_mapping(index) {
-                validate_range_dates(&mapping, index, query)?;
+                let has_values = |field: &str| state.index_field_has_values(index, field);
+                validate_range_dates(&mapping, index, query, &has_values)?;
             }
         }
     }
@@ -2226,12 +2227,26 @@ fn query_has_range(query: &SearchQuery) -> bool {
 /// 400 instead of an empty result. Only the bounds Surch surely knows ES
 /// rejects ([`crate::es_json::date_bound_rejection`]) are refused; ES
 /// parses the lower bound first.
+///
+/// ES rewrites the range first (`DateFieldType.isFieldWithinQuery`): a
+/// field without indexed values, or a `gt` lower bound at
+/// `Long.MAX_VALUE`, is `DISJOINT` (no document) before any later bound
+/// is parsed, so neither is refused.
 fn validate_range_dates(
     mapping: &IndexMapping,
     index: &str,
     query: &SearchQuery,
+    has_values: &dyn Fn(&str) -> bool,
 ) -> Result<(), OpenSearchError> {
     match query {
+        SearchQuery::Range { field, .. }
+            if mapping
+                .resolve_field(field)
+                .is_some_and(|fm| fm.field_type == FieldType::Date)
+                && !has_values(field) =>
+        {
+            Ok(())
+        }
         SearchQuery::Range { field, bounds }
             if bounds.format.is_none() && range_bounds_are_epoch_millis(bounds) =>
         {
@@ -2256,13 +2271,17 @@ fn validate_range_dates(
                 if text.trim_start().starts_with("now") || text.contains("||") {
                     continue;
                 }
-                if crate::es_json::parse_epoch_millis(&text, false).is_none() {
+                let Some(millis) = crate::es_json::parse_epoch_millis(&text, slot == 0) else {
                     return Err(OpenSearchError::date_bound_failure(
                         index,
                         &text,
                         "epoch_millis",
                         Some("Failed to parse with all enclosed parsers".to_owned()),
                     ));
+                };
+                if slot == 0 && millis == i64::MAX {
+                    // `DISJOINT` before the upper bound is parsed.
+                    return Ok(());
                 }
             }
             Ok(())
@@ -2278,11 +2297,18 @@ fn validate_range_dates(
             let is_date = mapping
                 .resolve_field(field)
                 .is_some_and(|fm| fm.field_type == FieldType::Date);
-            let empty = [&bounds.gt, &bounds.gte, &bounds.lt, &bounds.lte]
-                .into_iter()
-                .flatten()
-                .any(|bound| matches!(bound, RangeValue::Text(text) if text.is_empty()));
-            if is_date && empty {
+            let is_empty = |bound: &Option<RangeValue>| matches!(bound, Some(RangeValue::Text(text)) if text.is_empty());
+            // The lower bound is parsed first. An empty upper bound is only
+            // a certain refusal when no `gt` lower bound may be
+            // `Long.MAX_VALUE` (an `epoch_*` format reads it, `DISJOINT`).
+            let lower_empty = is_empty(&bounds.gt) || is_empty(&bounds.gte);
+            let gt_may_be_disjoint = bounds.gt.is_some()
+                && bounds
+                    .format
+                    .as_deref()
+                    .is_none_or(|format| format.contains("epoch"));
+            let upper_empty = is_empty(&bounds.lt) || is_empty(&bounds.lte);
+            if is_date && (lower_empty || (upper_empty && !gt_may_be_disjoint)) {
                 return Err(OpenSearchError::empty_date_failure(index));
             }
             Ok(())
@@ -2327,15 +2353,15 @@ fn validate_range_dates(
             .chain(filter)
             .chain(must_not)
             .chain(should)
-            .try_for_each(|clause| validate_range_dates(mapping, index, clause)),
+            .try_for_each(|clause| validate_range_dates(mapping, index, clause, has_values)),
         SearchQuery::FunctionScore {
             inner, functions, ..
         } => {
-            validate_range_dates(mapping, index, inner)?;
+            validate_range_dates(mapping, index, inner, has_values)?;
             functions
                 .iter()
                 .filter_map(|function| function.filter.as_deref())
-                .try_for_each(|clause| validate_range_dates(mapping, index, clause))
+                .try_for_each(|clause| validate_range_dates(mapping, index, clause, has_values))
         }
         _ => Ok(()),
     }

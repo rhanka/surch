@@ -5379,10 +5379,25 @@ async fn range_bound_the_date_format_cannot_parse_is_the_es_400() {
                 .expect("request should build"),
         )
     };
-    let response =
-        search(r#"{"query":{"bool":{"filter":[{"range":{"BIRTH":{"gte":"1930-13-45"}}}]}}}"#)
-            .await
-            .expect("router should respond");
+    let refused = r#"{"query":{"bool":{"filter":[{"range":{"BIRTH":{"gte":"1930-13-45"}}}]}}}"#;
+    // No document holds a value yet: ES rewrites the range to no document
+    // before parsing a bound (`isFieldWithinQuery`, review 4), no 400.
+    let before = search(refused).await.expect("router should respond");
+    assert_eq!(before.status(), StatusCode::OK);
+    let indexed = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/people/_doc/1")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"BIRTH":"19570329"}"#))
+                .expect("request should build"),
+        )
+        .await
+        .expect("router should respond");
+    assert_eq!(indexed.status(), StatusCode::CREATED);
+    let response = search(refused).await.expect("router should respond");
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let inner = "failed to parse date field [1930-13-45] with format [yyyyMMdd]";
     let reason = format!("{inner}: [{inner}]");
@@ -5426,6 +5441,28 @@ async fn range_bound_the_date_format_cannot_parse_is_the_es_400() {
             .await
             .expect("router should respond");
     assert_eq!(own_format.status(), StatusCode::OK);
+    // A `gt` lower bound at `Long.MAX_VALUE` is `DISJOINT` before the
+    // empty upper bound is parsed (review 4); an empty bound alone is the
+    // ES 400 `cannot parse empty date`.
+    let disjoint = search(
+        r#"{"query":{"range":{"BIRTH":{"format":"epoch_millis","gt":9223372036854775807,"lte":""}}}}"#,
+    )
+    .await
+    .expect("router should respond");
+    assert_eq!(disjoint.status(), StatusCode::OK);
+    let disjoint_epoch =
+        search(r#"{"query":{"range":{"BIRTH":{"gt":9223372036854775807,"lte":""}}}}"#)
+            .await
+            .expect("router should respond");
+    assert_eq!(disjoint_epoch.status(), StatusCode::OK);
+    let empty = search(r#"{"query":{"range":{"BIRTH":{"gte":0,"lte":""}}}}"#)
+        .await
+        .expect("router should respond");
+    assert_eq!(empty.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        response_json(empty).await["error"]["root_cause"][0]["reason"],
+        "cannot parse empty date"
+    );
 }
 
 /// ES 8.6.1 words an unknown top-level key and a scalar `bool` clause with
