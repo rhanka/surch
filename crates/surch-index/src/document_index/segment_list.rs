@@ -265,7 +265,8 @@ impl SegmentList {
     }
 
     /// The merged term dictionary of `field` over every segment, built on
-    /// first use. `None` when the union is off, no segment holds the field,
+    /// first use. `None` when the union is off, fewer than two segments hold
+    /// the field,
     /// or a budget refused it: the caller then walks the segments one by
     /// one (same hits).
     pub(crate) fn fuzzy_union(&self, field: &str) -> Option<Arc<MergedFieldTerms>> {
@@ -273,11 +274,16 @@ impl SegmentList {
             let enabled = std::env::var("SURCH_FUZZY_UNION").is_ok_and(|value| value.trim() == "1");
             (enabled, UnionBudget::from_env())
         });
+        // No union (and no cache cell) unless at least two segments hold
+        // the field: with one, its own dictionary is already the union.
         if !enabled
-            || !self
+            || self
                 .segments
                 .iter()
-                .any(|segment| segment.terms.field_fst(field).is_some())
+                .filter(|segment| segment.terms.field_fst(field).is_some())
+                .take(2)
+                .count()
+                < 2
         {
             return None;
         }
