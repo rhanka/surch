@@ -22,8 +22,8 @@ use crate::{
     index::validate_index_name,
     scroll::{parse_scroll_ttl, ScrollContext},
     state::{
-        prefix_is_exact, AppState, FieldScoringStats, FuzzyTokenExpansion, IndexReader,
-        StoredDocument, TermScoringView,
+        prefix_is_exact, AppState, DocValueKind, FieldScoringStats, FuzzyTokenExpansion,
+        IndexReader, StoredDocument, TermScoringView,
     },
     topn::TopN,
     OpenSearchError,
@@ -3566,6 +3566,27 @@ thread_local! {
     static FIELD_SORT_TOPK_SERVED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static FIELD_SORT_KEY_CHUNK_OVERRIDE: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
+    /// Sort lot 1: disable the ordered term walk (the `_source` key path
+    /// becomes the reference) and count the requests it served.
+    static ORDERED_SORT_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ORDERED_SORT_SERVED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ORDERED_SORT_MAX_POSTINGS: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_ordered_sort_max_postings_for_test(max: Option<usize>) {
+    ORDERED_SORT_MAX_POSTINGS.with(|cell| cell.set(max));
+}
+
+#[cfg(test)]
+pub(crate) fn set_ordered_sort_disabled_for_test(disabled: bool) {
+    ORDERED_SORT_DISABLED.with(|cell| cell.set(disabled));
+}
+
+#[cfg(test)]
+pub(crate) fn take_ordered_sort_served_for_test() -> u64 {
+    ORDERED_SORT_SERVED.with(|cell| cell.replace(0))
 }
 
 #[cfg(test)]
@@ -3719,11 +3740,18 @@ fn run_topk_field_sort(
     let size = usize::try_from(request.size.unwrap_or(10)).unwrap_or(usize::MAX);
     let limit = requested_hit_window_limit(from, size);
 
+    // Sort lot 0: per-phase cost of this path (candidates, scoring, sort
+    // keys from `_source`, window hydration), as `surch_dbg_fsort_*`.
+    let t_phase = Instant::now();
     let candidates = posting_candidates(&ctx, query, None)?;
     if !candidates.exact {
         return None;
     }
     let ids: Vec<u32> = candidates.ids.into_iter().collect();
+    metrics::histogram!("surch_dbg_fsort_candidates_us")
+        .record(t_phase.elapsed().as_micros() as f64);
+    metrics::histogram!("surch_dbg_fsort_matched").record(ids.len() as f64);
+    let t_phase = Instant::now();
 
     // Scores of every match, aligned with `ids` (ascending internal id).
     // Two parallel vectors, 12 bytes per match, instead of `(u32, f64)`
@@ -3769,6 +3797,8 @@ fn run_topk_field_sort(
         scores.shrink_to_fit();
     }
 
+    metrics::histogram!("surch_dbg_fsort_score_us").record(t_phase.elapsed().as_micros() as f64);
+    let t_phase = Instant::now();
     let mapping = state.index_mapping(index);
     let projections = collect_subfield_projections(state, Some(index.as_str()), request);
     let normalizers: Vec<(Option<ResolvedAnalyzer>, Option<i32>)> = request
@@ -3795,6 +3825,59 @@ fn run_topk_field_sort(
         }
         left.id.cmp(&right.id)
     };
+    // Sort lot 1: a single clause on a field whose every value is one
+    // verbatim term is ordered by walking its terms (no `_source` read
+    // per match); otherwise every match's key is read from `_source`.
+    let walked = ordered_sort_field(state, index, request).and_then(|(field, descending)| {
+        #[allow(unused_mut)]
+        let mut max_postings = ids
+            .len()
+            .saturating_mul(ORDERED_SORT_POSTINGS_PER_MATCH)
+            .max(1 << 20);
+        #[cfg(test)]
+        if let Some(max) = ORDERED_SORT_MAX_POSTINGS.with(std::cell::Cell::get) {
+            max_postings = max;
+        }
+        state.ordered_term_window(index, field, descending, &ids, limit, max_postings)
+    });
+    if let Some(order) = walked {
+        // Every walked id is one of `ids`; otherwise keep the key path.
+        let window: Option<Vec<FieldSortRanked>> = order
+            .into_iter()
+            .skip(from)
+            .take(size)
+            .map(|id| {
+                let position = ids.binary_search(&id).ok()?;
+                Some(FieldSortRanked {
+                    keys: Vec::new(),
+                    id,
+                    score: scores[position],
+                })
+            })
+            .collect();
+        let window = window?;
+        let total = ids.len() as u64;
+        drop(ids);
+        drop(scores);
+        metrics::histogram!("surch_dbg_fsort_keys_us").record(t_phase.elapsed().as_micros() as f64);
+        let t_phase = Instant::now();
+        let response = field_sort_response(
+            state,
+            index,
+            request,
+            &projections,
+            mapping.as_ref(),
+            window,
+            total,
+            started_at,
+        )?;
+        metrics::histogram!("surch_dbg_fsort_window_us")
+            .record(t_phase.elapsed().as_micros() as f64);
+        metrics::counter!("surch_field_sort_ordered_terms_total").increment(1);
+        #[cfg(test)]
+        ORDERED_SORT_SERVED.with(|cell| cell.set(cell.get().saturating_add(1)));
+        return Some(response);
+    }
     let mut topn = TopN::new(limit, ordering);
     // A match whose document can no longer be read is dropped, as the
     // general path drops it at hydration; it then does not count either.
@@ -3850,6 +3933,8 @@ fn run_topk_field_sort(
     }
     drop(ids);
     drop(scores);
+    metrics::histogram!("surch_dbg_fsort_keys_us").record(t_phase.elapsed().as_micros() as f64);
+    let t_phase = Instant::now();
 
     let window: Vec<FieldSortRanked> = topn
         .into_sorted_vec()
@@ -3857,6 +3942,84 @@ fn run_topk_field_sort(
         .skip(from)
         .take(size)
         .collect();
+    let response = field_sort_response(
+        state,
+        index,
+        request,
+        &projections,
+        mapping.as_ref(),
+        window,
+        total,
+        started_at,
+    );
+    metrics::histogram!("surch_dbg_fsort_window_us").record(t_phase.elapsed().as_micros() as f64);
+    response
+}
+
+/// Sort lot 1: posting entries the ordered term walk may read per match
+/// before it gives way to the `_source` path (one `_source` read costs
+/// about as much as decoding a few hundred posting entries).
+const ORDERED_SORT_POSTINGS_PER_MATCH: usize = 256;
+
+/// Sort lot 1: the field and direction of a sort the ordered term walk
+/// reproduces exactly: one clause, on a top-level (undotted) `keyword` or
+/// `date` field without normalizer or `ignore_above`, whose every indexed
+/// value is one JSON string indexed verbatim as its single term
+/// (`DocValueKind::String`, recorded at index time). Then a document's
+/// `_source` sort key is its term, documents without a term have no key
+/// (missing sorts last), and ties fall to the ascending id, as in
+/// [`run_topk_field_sort`]'s comparator.
+fn ordered_sort_field<'r>(
+    state: &AppState,
+    index: &str,
+    request: &'r SearchRequest,
+) -> Option<(&'r str, bool)> {
+    #[cfg(test)]
+    if ORDERED_SORT_DISABLED.with(std::cell::Cell::get) {
+        return None;
+    }
+    // Production switch: `SURCH_ORDERED_SORT=0` keeps the `_source` key path.
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| {
+        std::env::var("SURCH_ORDERED_SORT").map_or(true, |value| value.trim() != "0")
+    }) {
+        return None;
+    }
+    let [clause] = request.sort.as_slice() else {
+        return None;
+    };
+    let field = clause.field.as_str();
+    if field == "_score" || field.contains('.') {
+        return None;
+    }
+    let mapping = state.index_mapping(index)?;
+    let mapped = mapping.resolve_field(field)?;
+    if !matches!(mapped.field_type, FieldType::Keyword | FieldType::Date)
+        || mapped.normalizer_name().is_some()
+        || mapped.ignore_above.is_some()
+    {
+        return None;
+    }
+    let certified = state.with_search_reader(index, |reader| {
+        reader.is_some_and(|reader| reader.doc_value_kind(field) == Some(DocValueKind::String))
+    });
+    certified.then_some((field, clause.order == SortOrder::Desc))
+}
+
+/// The page of a field-sorted top-K: hydrates only the window documents and
+/// builds the hits (sort values from `_source`, as the general path).
+/// `None` when a window document was deleted since it was ranked.
+#[allow(clippy::too_many_arguments)]
+fn field_sort_response(
+    state: &AppState,
+    index: &str,
+    request: &SearchRequest,
+    projections: &SubfieldProjections,
+    mapping: Option<&IndexMapping>,
+    window: Vec<FieldSortRanked>,
+    total: u64,
+    started_at: Instant,
+) -> Option<SearchResponse> {
     let window_ids: Vec<u32> = window.iter().map(|ranked| ranked.id).collect();
     let mut documents: HashMap<u32, StoredDocument> = if window_ids.is_empty() {
         HashMap::new()
@@ -3873,7 +4036,7 @@ fn run_topk_field_sort(
         return None;
     }
     let show_score = request.sort.iter().any(|clause| clause.field == "_score");
-    let sort_values = SortValueContext::new(&request.sort, mapping.as_ref(), &projections);
+    let sort_values = SortValueContext::new(&request.sort, mapping, projections);
     let hits: Vec<Value> = window
         .iter()
         .filter_map(|ranked| {
@@ -10454,11 +10617,15 @@ fn normalize_sort_value(value: &Value, analyzer: &ResolvedAnalyzer) -> Value {
 fn lookup_sort_value<'a>(source: &'a Value, field: &str) -> Option<&'a Value> {
     let object = source.as_object()?;
     if let Some(value) = object.get(field) {
-        return Some(value);
+        // An explicit `null` has no doc value: it sorts as a missing value
+        // (Elasticsearch), last in both orders, instead of comparing
+        // `Equal` to every value (es-oracle pass 5).
+        return (!value.is_null()).then_some(value);
     }
     field
         .rsplit_once('.')
         .and_then(|(parent, _)| object.get(parent))
+        .filter(|value| !value.is_null())
 }
 
 fn compare_score(left: f64, right: f64, order: SortOrder) -> std::cmp::Ordering {
