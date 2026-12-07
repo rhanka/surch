@@ -580,8 +580,11 @@ Owner decisions relayed by matchid (2026-11-16):
       order by an estimated cardinality for non-link shapes.
     - [ ] ES compat gap (lot 2 review F1, pre-existing): `prefix` options
       `boost`, `rewrite`, `case_insensitive` are dropped by the parser.
-    - [ ] Concurrent replay (`--concurrency 4 --link-concurrency 2`) at
-      the cap with the candidate image, against the surch baseline.
+    - [x] Concurrent replay (`--concurrency 4 --link-concurrency 2`, 4608
+      MiB, back to back, host load 24-51): `881bdb8` vs `3b0f292`, both
+      PASS (0 error, no OOM, count intact). Link 8 vs 2.53 rows/s; search
+      p50/p95/p99 1.88/9.77/26.8 s vs 2.65/15.96/37.4 s; anon 2.3 vs
+      3.0-3.1 GB. Still 3.8x below ES on link (30.5 rows/s, vm1).
     Diagnosis `.remote/link-diag.md`: ~170 ms CPU per row in the fuzzy
     name/date query itself (not _source, function_score or _msearch),
     0.4-8 s cold; anon ~3.1 GiB leaves ~1.2 GiB page cache at 4608.
