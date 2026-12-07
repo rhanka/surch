@@ -16,7 +16,7 @@ use surch_codec::postings_block::{
 /// ventilation du codec sans dépendre directement de `surch-codec`.
 pub use surch_codec::postings_block::BlockedEncodeStats;
 
-use crate::fuzzy::{DamerauLevenshteinAutomaton, FuzzyTermHit};
+use crate::fuzzy::FuzzyTermHit;
 use crate::roaring::RoaringDocSet;
 use postings_segment::PostingsSegment;
 
@@ -3990,15 +3990,18 @@ impl TermDictionary {
     /// afterwards per selected term by the caller. When the automaton
     /// carries a `prefix_length`, the walk is additionally bounded to the
     /// `[prefix, upper_bound(prefix))` key range.
-    pub fn fuzzy_terms(
+    pub fn fuzzy_terms<A: crate::fuzzy::FuzzyAutomaton>(
         &self,
         field: &str,
-        automaton: &DamerauLevenshteinAutomaton,
-    ) -> Vec<FuzzyTermHit> {
+        automaton: &A,
+    ) -> Vec<FuzzyTermHit>
+    where
+        A::State: Clone,
+    {
         let Some(field_postings) = self.fields.get(field) else {
             return Vec::new();
         };
-        let prefix = automaton.required_prefix();
+        let prefix = automaton.literal_prefix();
         let mut builder = field_postings.fst.search_with_state(automaton);
         if !prefix.is_empty() {
             builder = builder.ge(prefix.as_bytes());
@@ -4009,7 +4012,7 @@ impl TermDictionary {
         let mut stream = builder.into_stream();
         let mut out = Vec::new();
         while let Some((bytes, _, state)) = stream.next() {
-            let Some(edits) = automaton.distance(&state) else {
+            let Some(edits) = automaton.match_distance(&state) else {
                 continue;
             };
             // Analyzer output is always UTF-8; a non-UTF-8 key cannot be
