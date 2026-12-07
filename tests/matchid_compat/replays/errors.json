@@ -208,6 +208,15 @@
       }
     },
     {
+      "name": "index_doc_empty_body",
+      "category": "error",
+      "description": "index API with an empty body: ES parse_exception request body is required",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_doc/empty-body"
+      }
+    },
+    {
       "name": "count_unknown_index",
       "category": "error",
       "description": "count on an index that does not exist",
