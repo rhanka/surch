@@ -32,6 +32,25 @@ pub const MAX_AUTOMATON_EDITS: u8 = 2;
 
 const BAND_CAPACITY: usize = 2 * MAX_AUTOMATON_EDITS as usize + 1;
 
+thread_local! {
+    /// Link diagnosis: automaton byte transitions and raw segment hits.
+    static WALK_STATS: std::cell::Cell<(u64, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+/// Link diagnosis: `(accept calls, raw per-segment hits, segment walks)`
+/// since the last call on this thread.
+pub fn take_walk_stats() -> (u64, u64, u64) {
+    WALK_STATS.with(|cell| cell.replace((0, 0, 0)))
+}
+
+/// Link diagnosis: records one segment walk returning `hits` terms.
+pub fn record_segment_walk(hits: usize) {
+    WALK_STATS.with(|cell| {
+        let (a, h, w) = cell.get();
+        cell.set((a, h + hits as u64, w + 1));
+    });
+}
+
 /// A term of the dictionary accepted by a fuzzy expansion, with its exact
 /// (bounded) edit distance to the query term.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -221,6 +240,10 @@ impl Automaton for DamerauLevenshteinAutomaton {
     }
 
     fn accept(&self, state: &Self::State, byte: u8) -> Self::State {
+        WALK_STATS.with(|cell| {
+            let (a, h, w) = cell.get();
+            cell.set((a + 1, h, w));
+        });
         if state.dead {
             return *state;
         }

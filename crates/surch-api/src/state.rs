@@ -4062,21 +4062,42 @@ impl InMemoryIndex {
                         }
                     }
                     Ok(plan) => {
+                        let t_walk = std::time::Instant::now();
+                        surch_index::fuzzy::take_walk_stats();
                         let automaton = DamerauLevenshteinAutomaton::new(
                             &token,
                             plan.max_edits,
                             plan.prefix_chars,
                             config.transpositions,
                         );
-                        let hits =
-                            self.index
-                                .fuzzy_terms(field, &automaton)
-                                .into_iter()
-                                .map(|hit| FuzzyTermMatch {
-                                    term: hit.term,
-                                    edits: hit.edits,
-                                });
-                        select_top_fuzzy_terms(&token, hits, config.max_expansions)
+                        let hits = self
+                            .index
+                            .fuzzy_terms(field, &automaton)
+                            .into_iter()
+                            .map(|hit| FuzzyTermMatch {
+                                term: hit.term,
+                                edits: hit.edits,
+                            })
+                            .collect::<Vec<_>>();
+                        let walk_us = t_walk.elapsed().as_micros() as f64;
+                        let (accepts, raw, walks) = surch_index::fuzzy::take_walk_stats();
+                        let unique = hits.len() as f64;
+                        let t_select = std::time::Instant::now();
+                        let selected = select_top_fuzzy_terms(&token, hits, config.max_expansions);
+                        let labels = [
+                            ("field", field.to_owned()),
+                            ("edits", plan.max_edits.to_string()),
+                        ];
+                        metrics::histogram!("surch_dbg_fx_walk_us", &labels).record(walk_us);
+                        metrics::histogram!("surch_dbg_fx_select_us", &labels)
+                            .record(t_select.elapsed().as_micros() as f64);
+                        metrics::histogram!("surch_dbg_fx_accepts", &labels).record(accepts as f64);
+                        metrics::histogram!("surch_dbg_fx_raw_hits", &labels).record(raw as f64);
+                        metrics::histogram!("surch_dbg_fx_unique_hits", &labels).record(unique);
+                        metrics::histogram!("surch_dbg_fx_walks", &labels).record(walks as f64);
+                        metrics::histogram!("surch_dbg_fx_token_chars", &labels)
+                            .record(token.chars().count() as f64);
+                        selected
                     }
                     Err(_) => Vec::new(),
                 };
