@@ -416,7 +416,7 @@ impl DocumentIndex {
             loaded.push(segment);
         }
         let index = DocumentIndex {
-            segments: loaded,
+            segments: loaded.into(),
             prefix_postings,
             next_doc_id_hint,
             ..DocumentIndex::default()

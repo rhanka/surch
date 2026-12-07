@@ -4001,8 +4001,29 @@ impl TermDictionary {
         let Some(field_postings) = self.fields.get(field) else {
             return Vec::new();
         };
+        fuzzy_walk(field_postings.fst.as_fst(), automaton)
+    }
+
+    /// Fuzzy union lot: the term dictionary FST of `field`, if any.
+    pub(crate) fn field_fst(&self, field: &str) -> Option<&fst::raw::Fst<Vec<u8>>> {
+        self.fields
+            .get(field)
+            .map(|field_postings| field_postings.fst.as_fst())
+    }
+}
+
+/// Fuzzy expansion walk of one term dictionary FST (a segment's, or the
+/// merged union of every segment's): every key the automaton accepts, with
+/// its edit distance, in key order, bounded by the literal prefix.
+pub(crate) fn fuzzy_walk<D, A>(fst: &fst::raw::Fst<D>, automaton: &A) -> Vec<FuzzyTermHit>
+where
+    D: AsRef<[u8]>,
+    A: crate::fuzzy::FuzzyAutomaton,
+    A::State: Clone,
+{
+    {
         let prefix = automaton.literal_prefix();
-        let mut builder = field_postings.fst.search_with_state(automaton);
+        let mut builder = fst.search_with_state(automaton);
         if !prefix.is_empty() {
             builder = builder.ge(prefix.as_bytes());
             if let Some(upper) = prefix_upper_bound(prefix.as_bytes()) {
@@ -4027,7 +4048,9 @@ impl TermDictionary {
         }
         out
     }
+}
 
+impl TermDictionary {
     #[cfg(test)]
     pub(crate) fn test_remove_postings_segment(&mut self) {
         self.postings_segment = None;

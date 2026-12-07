@@ -21,6 +21,15 @@ name: es-oracle
 
 on:
   workflow_dispatch:
+    inputs:
+      surch_env:
+        description: >-
+          Extra environment for every surch-api pass, space-separated
+          NAME=value pairs (e.g. SURCH_FLUSH_BUDGET_BYTES=65536
+          SURCH_FUZZY_UNION=1 to replay on a multi-segment index with the
+          merged fuzzy dictionary). Empty by default.
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -28,6 +37,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  SURCH_EXTRA_ENV: ${{ inputs.surch_env }}
 
 concurrency:
   group: es-oracle-${{ github.ref }}
@@ -74,7 +84,7 @@ jobs:
           set -u
           mkdir -p reports
           SURCH_HOST=127.0.0.1 SURCH_PORT=7700 SURCH_ELASTIC_PRODUCT_COMPAT=1 \
-            ./target/release/surch-api > reports/surch-pass1.log 2>&1 &
+            env $SURCH_EXTRA_ENV ./target/release/surch-api > reports/surch-pass1.log 2>&1 &
           echo $! > surch.pid
           until curl -fsS http://127.0.0.1:7700/ >/dev/null 2>&1; do sleep 0.5; done
           rc=0
@@ -98,7 +108,7 @@ jobs:
         run: |
           set -u
           SURCH_HOST=127.0.0.1 SURCH_PORT=7701 SURCH_ELASTIC_PRODUCT_COMPAT=1 \
-            ./target/release/surch-api > reports/surch-pass2.log 2>&1 &
+            env $SURCH_EXTRA_ENV ./target/release/surch-api > reports/surch-pass2.log 2>&1 &
           echo $! > surch2.pid
           until curl -fsS http://127.0.0.1:7701/ >/dev/null 2>&1; do sleep 0.5; done
           rc=0
@@ -120,7 +130,7 @@ jobs:
         run: |
           set -u
           SURCH_HOST=127.0.0.1 SURCH_PORT=7702 SURCH_ELASTIC_PRODUCT_COMPAT=1 \
-            ./target/release/surch-api > reports/surch-pass3.log 2>&1 &
+            env $SURCH_EXTRA_ENV ./target/release/surch-api > reports/surch-pass3.log 2>&1 &
           echo $! > surch3.pid
           until curl -fsS http://127.0.0.1:7702/ >/dev/null 2>&1; do sleep 0.5; done
           rc=0
@@ -159,7 +169,7 @@ jobs:
         run: |
           set -u
           SURCH_HOST=127.0.0.1 SURCH_PORT=7703 SURCH_ELASTIC_PRODUCT_COMPAT=1 \
-            ./target/release/surch-api > reports/surch-pass4.log 2>&1 &
+            env $SURCH_EXTRA_ENV ./target/release/surch-api > reports/surch-pass4.log 2>&1 &
           echo $! > surch4.pid
           until curl -fsS http://127.0.0.1:7703/ >/dev/null 2>&1; do sleep 0.5; done
           rc=0
