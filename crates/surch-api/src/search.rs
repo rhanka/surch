@@ -3719,11 +3719,18 @@ fn run_topk_field_sort(
     let size = usize::try_from(request.size.unwrap_or(10)).unwrap_or(usize::MAX);
     let limit = requested_hit_window_limit(from, size);
 
+    // Sort lot 0: per-phase cost of this path (candidates, scoring, sort
+    // keys from `_source`, window hydration), as `surch_dbg_fsort_*`.
+    let t_phase = Instant::now();
     let candidates = posting_candidates(&ctx, query, None)?;
     if !candidates.exact {
         return None;
     }
     let ids: Vec<u32> = candidates.ids.into_iter().collect();
+    metrics::histogram!("surch_dbg_fsort_candidates_us")
+        .record(t_phase.elapsed().as_micros() as f64);
+    metrics::histogram!("surch_dbg_fsort_matched").record(ids.len() as f64);
+    let t_phase = Instant::now();
 
     // Scores of every match, aligned with `ids` (ascending internal id).
     // Two parallel vectors, 12 bytes per match, instead of `(u32, f64)`
@@ -3769,6 +3776,8 @@ fn run_topk_field_sort(
         scores.shrink_to_fit();
     }
 
+    metrics::histogram!("surch_dbg_fsort_score_us").record(t_phase.elapsed().as_micros() as f64);
+    let t_phase = Instant::now();
     let mapping = state.index_mapping(index);
     let projections = collect_subfield_projections(state, Some(index.as_str()), request);
     let normalizers: Vec<(Option<ResolvedAnalyzer>, Option<i32>)> = request
@@ -3850,6 +3859,8 @@ fn run_topk_field_sort(
     }
     drop(ids);
     drop(scores);
+    metrics::histogram!("surch_dbg_fsort_keys_us").record(t_phase.elapsed().as_micros() as f64);
+    let t_phase = Instant::now();
 
     let window: Vec<FieldSortRanked> = topn
         .into_sorted_vec()
@@ -3892,6 +3903,7 @@ fn run_topk_field_sort(
             Some(hit)
         })
         .collect();
+    metrics::histogram!("surch_dbg_fsort_window_us").record(t_phase.elapsed().as_micros() as f64);
     metrics::counter!("surch_field_sort_topk_total").increment(1);
     #[cfg(test)]
     FIELD_SORT_TOPK_SERVED.with(|cell| cell.set(cell.get().saturating_add(1)));
