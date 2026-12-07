@@ -1,0 +1,773 @@
+{
+  "name": "errors",
+  "dataset": "deces",
+  "description": "Error responses vs Elasticsearch 8.6.1 (status and error envelope, node ids masked): invalid requests a deces-backend client can send (unknown index, unknown query, result window, bad sort order, unparsable date bound, bad scroll id, bad fuzziness, malformed bool, terms on text, bad min_score, unknown root key, missing document, count on unknown index), plus valid requests next to each new refusal (no false refusal). Slice: slice-null-sort.ndjson.gz, mapping_real.json.",
+  "requests": [
+    {
+      "name": "unknown_index_search",
+      "category": "error",
+      "description": "search on an index that does not exist (404 index_not_found_exception)",
+      "request": {
+        "method": "POST",
+        "path": "/nope/_search",
+        "body": {
+          "query": {
+            "match_all": {}
+          }
+        }
+      }
+    },
+    {
+      "name": "unknown_query_type",
+      "category": "error",
+      "description": "unknown query clause (400 parsing_exception)",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "matchx": {
+              "NOM": "DUPONT"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "result_window_too_large",
+      "category": "error",
+      "description": "from + size above index.max_result_window (10000)",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "match_all": {}
+          },
+          "from": 10000,
+          "size": 10
+        }
+      }
+    },
+    {
+      "name": "negative_size",
+      "category": "error",
+      "description": "size below zero",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "match_all": {}
+          },
+          "size": -1
+        }
+      }
+    },
+    {
+      "name": "bad_sort_order",
+      "category": "error",
+      "description": "sort order neither asc nor desc",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "match_all": {}
+          },
+          "sort": [
+            {
+              "DATE_NAISSANCE_NORM": "up"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "range_unparsable_date",
+      "category": "error",
+      "description": "range bound that does not parse with the field format yyyyMMdd",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "range": {
+              "DATE_NAISSANCE_NORM": {
+                "gte": "1930-13-45"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "invalid_scroll_id",
+      "category": "error",
+      "description": "scroll continuation with a malformed scroll id",
+      "request": {
+        "method": "POST",
+        "path": "/_search/scroll",
+        "body": {
+          "scroll": "1m",
+          "scroll_id": "abc"
+        }
+      }
+    },
+    {
+      "name": "bad_fuzziness",
+      "category": "error",
+      "description": "match with an unparsable fuzziness",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "match": {
+              "NOM": {
+                "query": "DUPONT",
+                "fuzziness": "foo"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "bool_clause_not_object",
+      "category": "error",
+      "description": "bool.must holding a string",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "bool": {
+              "must": "DUPONT"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "terms_agg_on_text",
+      "category": "error",
+      "description": "terms aggregation on a text field without fielddata",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 0,
+          "aggs": {
+            "n": {
+              "terms": {
+                "field": "NOM"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "min_score_not_number",
+      "category": "error",
+      "description": "min_score given as a word",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "match_all": {}
+          },
+          "min_score": "abc"
+        }
+      }
+    },
+    {
+      "name": "unknown_top_level_key",
+      "category": "error",
+      "description": "unknown key at the search body root",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "match_all": {}
+          },
+          "sizes": 5
+        }
+      }
+    },
+    {
+      "name": "get_missing_doc",
+      "category": "error",
+      "description": "GET of a document id that does not exist (404, found false)",
+      "request": {
+        "method": "GET",
+        "path": "/deces/_doc/does-not-exist"
+      }
+    },
+    {
+      "name": "index_doc_empty_body",
+      "category": "error",
+      "description": "index API with an empty body: ES parse_exception request body is required",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_doc/empty-body"
+      }
+    },
+    {
+      "name": "count_unknown_index",
+      "category": "error",
+      "description": "count on an index that does not exist",
+      "request": {
+        "method": "POST",
+        "path": "/nope/_count",
+        "body": {
+          "query": {
+            "match_all": {}
+          }
+        }
+      }
+    },
+    {
+      "name": "negative_from",
+      "category": "error",
+      "description": "from below zero: ES message differs from size",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "match_all": {}
+          },
+          "from": -1
+        }
+      }
+    },
+    {
+      "name": "invalid_scroll_id_one_char",
+      "category": "error",
+      "description": "one-character scroll id: Java base64 decodedOutLength refusal",
+      "request": {
+        "method": "POST",
+        "path": "/_search/scroll",
+        "body": {
+          "scroll": "1m",
+          "scroll_id": "A"
+        }
+      }
+    },
+    {
+      "name": "valid_range_yyyymmdd",
+      "category": "valid",
+      "description": "no false refusal: a yyyyMMdd range bound that parses",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "bool": {
+              "filter": [
+                {
+                  "range": {
+                    "DATE_NAISSANCE_NORM": {
+                      "gte": "19300101",
+                      "lte": "19341231"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "size": 5,
+          "track_total_hits": true
+        }
+      }
+    },
+    {
+      "name": "range_long_year",
+      "category": "error",
+      "description": "9 digits for yyyyMMdd: ES refuses the unsigned 5-digit year at index 0",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "bool": {
+              "filter": [
+                {
+                  "range": {
+                    "DATE_NAISSANCE_NORM": {
+                      "gte": "193001010"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "size": 5,
+          "track_total_hits": true
+        }
+      }
+    },
+    {
+      "name": "valid_range_date_math",
+      "category": "valid",
+      "description": "no false refusal: date math bound",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "bool": {
+              "filter": [
+                {
+                  "range": {
+                    "DATE_NAISSANCE_NORM": {
+                      "lte": "now"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "size": 5,
+          "track_total_hits": true
+        }
+      }
+    },
+    {
+      "name": "valid_range_numeric_bound",
+      "category": "valid",
+      "description": "numeric bound on a date field: ES reads epoch milliseconds (19320101 ms is 1970-01-01)",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "bool": {
+              "filter": [
+                {
+                  "range": {
+                    "DATE_NAISSANCE_NORM": {
+                      "gte": 19320101
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "size": 5,
+          "track_total_hits": true
+        }
+      }
+    },
+    {
+      "name": "valid_min_score_string",
+      "category": "valid",
+      "description": "no false refusal: min_score as a numeric string (floatValue)",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "match": {
+              "NOM": "MARTIN"
+            }
+          },
+          "min_score": "0.5",
+          "size": 5
+        }
+      }
+    },
+    {
+      "name": "valid_known_root_keys",
+      "category": "valid",
+      "description": "no false refusal: root keys ES knows and Surch ignores",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "match": {
+              "NOM": "MARTIN"
+            }
+          },
+          "size": 5,
+          "timeout": "5s",
+          "explain": false,
+          "track_scores": true
+        }
+      }
+    },
+    {
+      "name": "valid_fuzziness_auto",
+      "category": "valid",
+      "description": "no false refusal: fuzziness AUTO",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "match": {
+              "NOM": {
+                "query": "MARTNI",
+                "fuzziness": "AUTO"
+              }
+            }
+          },
+          "size": 5
+        }
+      }
+    },
+    {
+      "name": "valid_range_epoch_gt_exact",
+      "category": "valid",
+      "description": "epoch millis: gt rounds up, a negative integer one millisecond lower, so the 19570329 midnight is still included (ES observed)",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "bool": {
+              "filter": [
+                {
+                  "range": {
+                    "DATE_NAISSANCE_NORM": {
+                      "gt": -402710400000
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "size": 10,
+          "track_total_hits": true
+        }
+      }
+    },
+    {
+      "name": "valid_range_epoch_lte_exact",
+      "category": "valid",
+      "description": "epoch millis: lte rounds up, a negative integer one millisecond lower, so the 19570329 midnight is excluded (ES observed)",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "bool": {
+              "filter": [
+                {
+                  "range": {
+                    "DATE_NAISSANCE_NORM": {
+                      "lte": -402710400000
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "size": 10,
+          "track_total_hits": true
+        }
+      }
+    },
+    {
+      "name": "range_epoch_double_exponent",
+      "category": "error",
+      "description": "a JSON double prints as -4.027104000005E11 (Double.toString), which epoch_millis refuses (ES observed)",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "bool": {
+              "filter": [
+                {
+                  "range": {
+                    "DATE_NAISSANCE_NORM": {
+                      "lte": -402710400000.5
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "size": 10,
+          "track_total_hits": true
+        }
+      }
+    },
+    {
+      "name": "valid_range_epoch_mixed",
+      "category": "valid",
+      "description": "a numeric bound reads the text bound as epoch millis too (ES rangeQuery)",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "bool": {
+              "filter": [
+                {
+                  "range": {
+                    "DATE_NAISSANCE_NORM": {
+                      "gte": -402710400000,
+                      "lte": "-400723200000.0"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "size": 10,
+          "track_total_hits": true
+        }
+      }
+    },
+    {
+      "name": "valid_range_number_with_format",
+      "category": "valid",
+      "description": "a query format keeps a numeric bound a yyyyMMdd date (1957-04-01)",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "bool": {
+              "filter": [
+                {
+                  "range": {
+                    "DATE_NAISSANCE_NORM": {
+                      "gte": 19570401,
+                      "format": "yyyyMMdd"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "size": 10,
+          "track_total_hits": true
+        }
+      }
+    },
+    {
+      "name": "valid_range_epoch_trailing_dot",
+      "category": "valid",
+      "description": "epoch_millis second parser: one trailing dot after a fraction (MILLISECONDS_FORMATTER2)",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "bool": {
+              "filter": [
+                {
+                  "range": {
+                    "DATE_NAISSANCE_NORM": {
+                      "gte": -402710400000,
+                      "lte": "-400723200000.5."
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "size": 10,
+          "track_total_hits": true
+        }
+      }
+    },
+    {
+      "name": "valid_range_overwritten_bound",
+      "category": "valid",
+      "description": "gt then gte: ES keeps the last lower bound, the overwritten 1e20 is never parsed",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "bool": {
+              "filter": [
+                {
+                  "range": {
+                    "DATE_NAISSANCE_NORM": {
+                      "gt": 100000000000000000000,
+                      "gte": 0
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "size": 10,
+          "track_total_hits": true
+        }
+      }
+    },
+    {
+      "name": "valid_range_gt_long_max",
+      "category": "valid",
+      "description": "gt Long.MAX_VALUE: no document (ES rewrites the range before ++l can wrap)",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "bool": {
+              "filter": [
+                {
+                  "range": {
+                    "DATE_NAISSANCE_NORM": {
+                      "gt": 9223372036854775807
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "size": 10,
+          "track_total_hits": true
+        }
+      }
+    },
+    {
+      "name": "range_epoch_empty_bound",
+      "category": "error",
+      "description": "numeric lower bound, empty upper bound: cannot parse empty date",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "bool": {
+              "filter": [
+                {
+                  "range": {
+                    "DATE_NAISSANCE_NORM": {
+                      "gte": 0,
+                      "lte": ""
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "size": 10,
+          "track_total_hits": true
+        }
+      }
+    },
+    {
+      "name": "range_declared_empty_bound",
+      "category": "error",
+      "description": "empty bound under the declared yyyyMMdd format: cannot parse empty date",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "bool": {
+              "filter": [
+                {
+                  "range": {
+                    "DATE_NAISSANCE_NORM": {
+                      "lte": ""
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "size": 10,
+          "track_total_hits": true
+        }
+      }
+    },
+    {
+      "name": "valid_range_disjoint_before_empty",
+      "category": "valid",
+      "description": "query format epoch_millis, gt Long.MAX_VALUE: DISJOINT before the empty upper bound is parsed (isFieldWithinQuery)",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "bool": {
+              "filter": [
+                {
+                  "range": {
+                    "DATE_NAISSANCE_NORM": {
+                      "format": "epoch_millis",
+                      "gt": 9223372036854775807,
+                      "lte": ""
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "size": 10,
+          "track_total_hits": true
+        }
+      }
+    },
+    {
+      "name": "valid_range_disjoint_before_empty_numeric",
+      "category": "valid",
+      "description": "numeric gt Long.MAX_VALUE forces epoch_millis: DISJOINT before the empty upper bound",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "bool": {
+              "filter": [
+                {
+                  "range": {
+                    "DATE_NAISSANCE_NORM": {
+                      "gt": 9223372036854775807,
+                      "lte": ""
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "size": 10,
+          "track_total_hits": true
+        }
+      }
+    },
+    {
+      "name": "valid_range_date_math_disjoint_before_empty",
+      "category": "valid",
+      "description": "date math gt reaching Long.MAX_VALUE under strict_date_optional_time: DISJOINT before the empty upper bound (review 5)",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "bool": {
+              "filter": [
+                {
+                  "range": {
+                    "DATE_NAISSANCE_NORM": {
+                      "format": "strict_date_optional_time",
+                      "gt": "1970-08-17T07:12:55.807Z||+292277024y",
+                      "lte": ""
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "size": 10,
+          "track_total_hits": true
+        }
+      }
+    }
+  ]
+}

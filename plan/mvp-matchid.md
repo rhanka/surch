@@ -364,6 +364,55 @@ Owner decisions relayed by matchid (2026-11-16):
       es-oracle 46531600789 (`bb9a812`): real-mapping pass 28/30 identical,
       the two text sorts now byte-identical to ES (node id masked); the
       last divergence is the ES NPE below. deces_v2 still 17/17.
+    - [x] ES error responses identical to ES 8.6.1 (branch `es-errors`,
+      es-oracle pass 6 `replays/errors.json`, 37 requests incl. valid
+      counter-examples, blocking; 37/37 on run 47930390204; six
+      ChatGPT 6.2 xhigh reviews, GO on the sixth).
+      - [x] Pass 6 added (14 error requests), first run 47880413296: 16
+        divergences on 14 requests.
+      - [x] `index_not_found_exception` envelope (17 call sites): `bb31238`.
+      - [x] Result window shard failure, negative `from` / `size`, sort
+        order, `min_score` string, `fuzziness` text: `93766ea`.
+      - [x] Unparsable scroll id 400 (base64 / `readString` cause) and
+        unparsable `date` range bound 400 (fixed-width declared formats
+        only, never a false 400): `f5acbba`, es-oracle 47889698338.
+      - [x] Located errors (`line` / `col` from the raw body): unknown
+        top-level key, scalar `bool` clause: `d4e5ed6`.
+      - [x] Oracle sends the replay's own method (GET was sent as POST);
+        index API with an empty body = ES `request body is required`.
+      - [x] `unknown query [x] did you mean any of [...]?`: ES 8.6.1
+        query registry (SearchModule + default-distribution modules and
+        x-pack plugins, deprecated names, v7 names excluded) and
+        `SuggestingErrorOnUnknown` (Lucene Levenshtein > 0.5), located,
+        caused by `named_object_not_found_exception`. Queries ES knows
+        but Surch does not serve keep Surch's `unsupported` refusal.
+      - [x] Pass 6 blocking (0 divergence expected).
+      - [x] Review 1 (NO-GO) and review 2 (NO-GO limited to dates)
+        addressed: valid-request counter-examples in the oracle (results
+        compared, not only statuses), multi-index target never refused,
+        Jackson byte columns and CR / LF / CRLF, `from` message,
+        `min_score` as `f32`, fuzziness cause.
+      - [x] Numeric `date` range bounds as ES 8.6.1 `dateRangeQuery`:
+        a number without a query `format` forces `epoch_millis` on both
+        bounds, Java text of the number (`Double.toString` for a
+        fraction), `epoch_millis` grammar, round-up on `gt` / `lte`,
+        millisecond interval: `c5e8192`, `958aa43`, es-oracle 47913096424.
+      - [x] Reviews 3-5 (dates) addressed: `epoch_millis` second parser
+        (trailing `.`), `cannot parse empty date`, last of `gt` / `gte`
+        wins, `Long` bounds, JDK `Double.toString` two digits, ES rewrite
+        short-circuits before validation (field without indexed values,
+        `gt` reaching `Long.MAX_VALUE`, date math under any format):
+        `c9e192c`, `eaf59fc`, `3d123de`, `394e89e`.
+      - [x] Review 6: GO (no P0); P2 applied (assert 200, not "not 400").
+        Merged to main.
+      - Known open points (not blocking matchID): priority between
+        simultaneous errors, UTF-8 BOM, `fuzziness: "1F"`, causes with
+        several declared formats, query `time_zone` ignored, both `gt`
+        and `gte` given (ES keeps the last read), a query `format` not
+        applied to evaluation, date mapping without a declared format
+        (Surch default `yyyyMMdd`), nominal overhead not measured,
+        conservative validation (some ES 400s still answered 200), field
+        without values not replayable in the oracle (integration test only).
     - [x] Prerequisite (`bb9a812`): ES 8.6.1 dynamic string mapping
       (`text` + `.keyword`, `ignore_above: 256`; numeric strings no
       longer `keyword`) and `ignore_above` on `keyword` fields (parse,

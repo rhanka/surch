@@ -445,8 +445,12 @@ async fn search_router_rejects_invalid_pagination_with_opensearch_error() {
         response_json(response).await,
         serde_json::json!({
             "error": {
-                "type": "parsing_exception",
-                "reason": "search `from` must be a non-negative integer"
+                "root_cause": [{
+                    "type": "illegal_argument_exception",
+                    "reason": "[from] parameter cannot be negative but was [-1]"
+                }],
+                "type": "illegal_argument_exception",
+                "reason": "[from] parameter cannot be negative but was [-1]"
             },
             "status": 400
         })
@@ -472,8 +476,20 @@ async fn search_router_rejects_missing_index() {
         response_json(response).await,
         serde_json::json!({
             "error": {
+                "root_cause": [{
+                    "type": "index_not_found_exception",
+                    "reason": "no such index [missing]",
+                    "resource.type": "index_or_alias",
+                    "resource.id": "missing",
+                    "index_uuid": "_na_",
+                    "index": "missing"
+                }],
                 "type": "index_not_found_exception",
-                "reason": "index [missing] missing"
+                "reason": "no such index [missing]",
+                "resource.type": "index_or_alias",
+                "resource.id": "missing",
+                "index_uuid": "_na_",
+                "index": "missing"
             },
             "status": 404
         })
@@ -1432,8 +1448,12 @@ async fn search_router_rejects_unknown_sort_order_with_opensearch_error() {
         response_json(response).await,
         serde_json::json!({
             "error": {
-                "type": "parsing_exception",
-                "reason": "unknown `sort` order `sideways`"
+                "root_cause": [{
+                    "type": "illegal_argument_exception",
+                    "reason": "No enum constant org.elasticsearch.search.sort.SortOrder.SIDEWAYS"
+                }],
+                "type": "illegal_argument_exception",
+                "reason": "No enum constant org.elasticsearch.search.sort.SortOrder.SIDEWAYS"
             },
             "status": 400
         })
@@ -3221,7 +3241,14 @@ async fn match_object_form_rejects_invalid_fuzziness_string() {
 
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let body = response_json(response).await;
-    assert_eq!(body["error"]["type"], "parsing_exception");
+    // ES 8.6.1 `Fuzziness.build` (es-oracle pass 6, `bad_fuzziness`).
+    assert_eq!(body["error"]["type"], "illegal_argument_exception");
+    assert_eq!(body["error"]["reason"], "fuzziness cannot be [NOPE].");
+    assert_eq!(
+        body["error"]["caused_by"],
+        serde_json::json!({"type": "number_format_exception",
+                           "reason": "For input string: \"NOPE\""})
+    );
 }
 
 // --- A14: ES-7.x hits.total.{value,relation} wire-shape parity ---
@@ -3518,14 +3545,16 @@ async fn search_router_a9_from_plus_size_above_window_returns_400() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let body = response_json(response).await;
     assert_eq!(body["error"]["type"], "search_phase_execution_exception");
+    assert_eq!(body["error"]["reason"], "all shards failed");
     assert!(
-        body["error"]["reason"]
+        body["error"]["root_cause"][0]["reason"]
             .as_str()
             .unwrap()
-            .contains("Result window is too large"),
+            .starts_with("Result window is too large"),
         "got: {}",
-        body["error"]["reason"]
+        body["error"]
     );
+    assert_eq!(body["error"]["failed_shards"][0]["index"], "products");
 }
 
 // --- A10: sort over stored fields + multi-field sub-field aliasing ---
@@ -5317,4 +5346,243 @@ async fn bool_with_empty_should_matches_all_documents() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = response_json(response).await;
     assert_eq!(body["hits"]["total"]["value"], 2);
+}
+
+/// ES 8.6.1 refuses a `range` bound that the `date` field's declared
+/// format cannot parse (es-oracle pass 6, `range_unparsable_date`), in
+/// `_search` and in each `_msearch` item; a valid bound still searches.
+#[tokio::test]
+async fn range_bound_the_date_format_cannot_parse_is_the_es_400() {
+    let router = app_router();
+    let mapping = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/people")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"mappings":{"properties":{"BIRTH":{"type":"date","format":"yyyyMMdd"}}}}"#,
+                ))
+                .expect("request should build"),
+        )
+        .await
+        .expect("router should respond");
+    assert!(mapping.status().is_success());
+    let search = |body: &'static str| {
+        router.clone().oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/people/_search")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .expect("request should build"),
+        )
+    };
+    let refused = r#"{"query":{"bool":{"filter":[{"range":{"BIRTH":{"gte":"1930-13-45"}}}]}}}"#;
+    // No document holds a value yet: ES rewrites the range to no document
+    // before parsing a bound (`isFieldWithinQuery`, review 4), no 400.
+    let before = search(refused).await.expect("router should respond");
+    assert_eq!(before.status(), StatusCode::OK);
+    let indexed = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/people/_doc/1")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"BIRTH":"19570329"}"#))
+                .expect("request should build"),
+        )
+        .await
+        .expect("router should respond");
+    assert_eq!(indexed.status(), StatusCode::CREATED);
+    let response = search(refused).await.expect("router should respond");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let inner = "failed to parse date field [1930-13-45] with format [yyyyMMdd]";
+    let reason = format!("{inner}: [{inner}]");
+    assert_eq!(
+        response_json(response).await,
+        serde_json::json!({
+            "error": {
+                "root_cause": [{"type": "parse_exception", "reason": reason}],
+                "type": "search_phase_execution_exception",
+                "reason": "all shards failed",
+                "phase": "query",
+                "grouped": true,
+                "failed_shards": [{
+                    "shard": 0,
+                    "index": "people",
+                    "node": "surch-node-0",
+                    "reason": {
+                        "type": "parse_exception",
+                        "reason": reason,
+                        "caused_by": {
+                            "type": "illegal_argument_exception",
+                            "reason": inner,
+                            "caused_by": {
+                                "type": "date_time_parse_exception",
+                                "reason": "Text '1930-13-45' could not be parsed at index 4"
+                            }
+                        }
+                    }
+                }]
+            },
+            "status": 400
+        })
+    );
+    let valid = search(r#"{"query":{"range":{"BIRTH":{"gte":"19300101"}}}}"#)
+        .await
+        .expect("router should respond");
+    assert_eq!(valid.status(), StatusCode::OK);
+    // A query-level `format` is not applied by Surch: no rejection.
+    let own_format =
+        search(r#"{"query":{"range":{"BIRTH":{"gte":"1930-01-01","format":"yyyy-MM-dd"}}}}"#)
+            .await
+            .expect("router should respond");
+    assert_eq!(own_format.status(), StatusCode::OK);
+    // A `gt` lower bound at `Long.MAX_VALUE` is `DISJOINT` before the
+    // empty upper bound is parsed (review 4); an empty bound alone is the
+    // ES 400 `cannot parse empty date`.
+    let disjoint = search(
+        r#"{"query":{"range":{"BIRTH":{"format":"epoch_millis","gt":9223372036854775807,"lte":""}}}}"#,
+    )
+    .await
+    .expect("router should respond");
+    assert_eq!(disjoint.status(), StatusCode::OK);
+    let disjoint_epoch =
+        search(r#"{"query":{"range":{"BIRTH":{"gt":9223372036854775807,"lte":""}}}}"#)
+            .await
+            .expect("router should respond");
+    assert_eq!(disjoint_epoch.status(), StatusCode::OK);
+    // Review 5: date math reaches `Long.MAX_VALUE` under any format.
+    for body in [
+        r#"{"query":{"range":{"BIRTH":{"format":"strict_date_optional_time","gt":"1970-08-17T07:12:55.807Z||+292277024y","lte":""}}}}"#,
+        r#"{"query":{"range":{"BIRTH":{"gt":"19700817||+292277024y","lte":"1930-13-45"}}}}"#,
+        r#"{"query":{"range":{"BIRTH":{"gt":"now+292277024y","lte":""}}}}"#,
+    ] {
+        let response = search(body).await.expect("router should respond");
+        assert_eq!(response.status(), StatusCode::OK, "{body}");
+    }
+    let empty = search(r#"{"query":{"range":{"BIRTH":{"gte":0,"lte":""}}}}"#)
+        .await
+        .expect("router should respond");
+    assert_eq!(empty.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        response_json(empty).await["error"]["root_cause"][0]["reason"],
+        "cannot parse empty date"
+    );
+}
+
+/// ES 8.6.1 words an unknown top-level key and a scalar `bool` clause with
+/// their token location in the raw body (es-oracle pass 6,
+/// `unknown_top_level_key` / `bool_clause_not_object`); keys ES knows but
+/// Surch does not implement are still ignored.
+#[tokio::test]
+async fn unknown_body_key_and_scalar_bool_clause_are_the_located_es_400() {
+    let router = app_router();
+    index_product(&router, "sku-1", r#"{"name":"desk"}"#).await;
+    let search = |body: &'static str| {
+        router.clone().oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/products/_search")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .expect("request should build"),
+        )
+    };
+    let unknown = search(r#"{"query":{"match_all":{}},"sizes":5}"#)
+        .await
+        .expect("router should respond");
+    assert_eq!(unknown.status(), StatusCode::BAD_REQUEST);
+    let reason = "Unknown key for a VALUE_NUMBER in [sizes].";
+    assert_eq!(
+        response_json(unknown).await,
+        serde_json::json!({
+            "error": {
+                "root_cause": [{"type": "parsing_exception", "reason": reason,
+                                "line": 1, "col": 35}],
+                "type": "parsing_exception",
+                "reason": reason,
+                "line": 1,
+                "col": 35
+            },
+            "status": 400
+        })
+    );
+    let scalar = search(r#"{"query":{"bool":{"must":"DUPONT"}}}"#)
+        .await
+        .expect("router should respond");
+    assert_eq!(scalar.status(), StatusCode::BAD_REQUEST);
+    let reason = "[1:26] [bool] must doesn't support values of type: VALUE_STRING";
+    assert_eq!(
+        response_json(scalar).await,
+        serde_json::json!({
+            "error": {
+                "root_cause": [{"type": "x_content_parse_exception", "reason": reason}],
+                "type": "x_content_parse_exception",
+                "reason": reason
+            },
+            "status": 400
+        })
+    );
+    let known = search(r#"{"query":{"match_all":{}},"timeout":"1s","explain":false}"#)
+        .await
+        .expect("router should respond");
+    assert_eq!(known.status(), StatusCode::OK);
+}
+
+/// A query name ES 8.6.1 does not register is its `unknown query` error,
+/// with the `did you mean` of `SuggestingErrorOnUnknown` (es-oracle pass 6,
+/// `unknown_query_type`); a query ES knows but Surch does not serve keeps
+/// Surch's own refusal.
+#[tokio::test]
+async fn unknown_query_name_is_the_es_parsing_exception() {
+    let router = app_router();
+    index_product(&router, "sku-1", r#"{"name":"desk"}"#).await;
+    let search = |body: &'static str| {
+        router.clone().oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/products/_search")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .expect("request should build"),
+        )
+    };
+    let typo = search(r#"{"query":{"matchx":{"NOM":"DUPONT"}}}"#)
+        .await
+        .expect("router should respond");
+    assert_eq!(typo.status(), StatusCode::BAD_REQUEST);
+    let reason = "unknown query [matchx] did you mean any of [match, match_all]?";
+    assert_eq!(
+        response_json(typo).await,
+        serde_json::json!({
+            "error": {
+                "root_cause": [{"type": "parsing_exception", "reason": reason,
+                                "line": 1, "col": 20}],
+                "type": "parsing_exception",
+                "reason": reason,
+                "line": 1,
+                "col": 20,
+                "caused_by": {"type": "named_object_not_found_exception",
+                              "reason": "[1:20] unknown field [matchx]"}
+            },
+            "status": 400
+        })
+    );
+    let far = search(r#"{"query":{"bool":{"must":[{"zzqx":{}}]}}}"#)
+        .await
+        .expect("router should respond");
+    let far = response_json(far).await;
+    assert_eq!(far["error"]["reason"], "unknown query [zzqx]");
+    assert_eq!(far["error"]["col"], 35);
+    let single = search(r#"{"query":{"rang":{"name":"desk"}}}"#)
+        .await
+        .expect("router should respond");
+    assert_eq!(
+        response_json(single).await["error"]["reason"],
+        "unknown query [rang] did you mean [range]?"
+    );
 }
