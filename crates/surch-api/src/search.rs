@@ -2250,6 +2250,9 @@ fn validate_range_dates(
             {
                 let Some(value) = bound else { continue };
                 let text = range_bound_text(bounds, slot, value);
+                if text.is_empty() {
+                    return Err(OpenSearchError::empty_date_failure(index));
+                }
                 if text.trim_start().starts_with("now") || text.contains("||") {
                     continue;
                 }
@@ -2264,7 +2267,27 @@ fn validate_range_dates(
             }
             Ok(())
         }
-        SearchQuery::Range { field, bounds } if bounds.format.is_none() => {
+        SearchQuery::Range { field, bounds }
+            if bounds.format.is_some()
+                || mapping.resolve_field(field).is_some_and(|fm| {
+                    fm.field_type == FieldType::Date && fm.date_format.is_none()
+                }) =>
+        {
+            // A query `format` or no declared format: only the empty bound
+            // is a certain refusal (`JavaDateMathParser.parseDateTime`).
+            let is_date = mapping
+                .resolve_field(field)
+                .is_some_and(|fm| fm.field_type == FieldType::Date);
+            let empty = [&bounds.gt, &bounds.gte, &bounds.lt, &bounds.lte]
+                .into_iter()
+                .flatten()
+                .any(|bound| matches!(bound, RangeValue::Text(text) if text.is_empty()));
+            if is_date && empty {
+                return Err(OpenSearchError::empty_date_failure(index));
+            }
+            Ok(())
+        }
+        SearchQuery::Range { field, bounds } => {
             let Some(format) = mapping
                 .resolve_field(field)
                 .filter(|fm| fm.field_type == FieldType::Date)
@@ -2282,6 +2305,9 @@ fn validate_range_dates(
                 let RangeValue::Text(text) = bound else {
                     continue;
                 };
+                if text.is_empty() {
+                    return Err(OpenSearchError::empty_date_failure(index));
+                }
                 if let Some(cause) = crate::es_json::date_bound_rejection(text, format) {
                     return Err(OpenSearchError::date_bound_failure(
                         index, text, format, cause,
@@ -8741,11 +8767,34 @@ pub fn parse_range_bounds(value: &Value) -> Result<RangeBounds, OpenSearchError>
             bounds.number_texts.get_or_insert_with(Default::default)[slot] =
                 Some(crate::es_json::java_number_text(number));
         }
+        // ES `RangeQueryBuilder.fromXContent`: `gt` / `gte` both set the
+        // lower bound (`lt` / `lte` the upper one); the last read wins.
+        let mut clear = |slot: usize| {
+            if let Some(texts) = bounds.number_texts.as_mut() {
+                texts[slot] = None;
+            }
+        };
         match key.as_str() {
-            "gt" => bounds.gt = Some(parsed),
-            "gte" => bounds.gte = Some(parsed),
-            "lt" => bounds.lt = Some(parsed),
-            "lte" => bounds.lte = Some(parsed),
+            "gt" => {
+                clear(1);
+                bounds.gte = None;
+                bounds.gt = Some(parsed);
+            }
+            "gte" => {
+                clear(0);
+                bounds.gt = None;
+                bounds.gte = Some(parsed);
+            }
+            "lt" => {
+                clear(3);
+                bounds.lte = None;
+                bounds.lt = Some(parsed);
+            }
+            "lte" => {
+                clear(2);
+                bounds.lt = None;
+                bounds.lte = Some(parsed);
+            }
             "boost" | "relation" | "time_zone" => {}
             unknown => {
                 return Err(OpenSearchError::new(
@@ -10894,29 +10943,31 @@ fn range_bound_text<'a>(
 /// adds 1, `lt` subtracts 1, `lte` rounds up; both of a pair: the
 /// tighter). `None` when a bound does not parse (ES refuses the request).
 /// A date-math bound (`now`, `||`) is read at day granularity.
-fn epoch_millis_interval(bounds: &RangeBounds, format: &str) -> Option<(i128, i128)> {
-    let parse = |slot: usize, value: &RangeValue, round_up: bool| -> Option<i128> {
+fn epoch_millis_interval(bounds: &RangeBounds, format: &str) -> Option<(i64, i64)> {
+    let parse = |slot: usize, value: &RangeValue, round_up: bool| -> Option<i64> {
         let text = range_bound_text(bounds, slot, value);
         if text.trim_start().starts_with("now") || text.contains("||") {
             let day = parse_date_value(&text, format)?;
             let epoch = NaiveDate::from_ymd_opt(1970, 1, 1)?;
-            return Some(i128::from((day - epoch).num_days()) * i128::from(MILLIS_PER_DAY));
+            return (day - epoch).num_days().checked_mul(MILLIS_PER_DAY);
         }
-        crate::es_json::parse_epoch_millis(&text, round_up).map(i128::from)
+        crate::es_json::parse_epoch_millis(&text, round_up)
     };
-    let mut lower = i128::MIN;
-    let mut upper = i128::MAX;
+    // Java `long` arithmetic: `gt: 9223372036854775807` wraps to
+    // `Long.MIN_VALUE` as in ES.
+    let mut lower = i64::MIN;
+    let mut upper = i64::MAX;
     if let Some(value) = &bounds.gt {
-        lower = lower.max(parse(0, value, true)? + 1);
+        lower = parse(0, value, true)?.wrapping_add(1);
     }
     if let Some(value) = &bounds.gte {
-        lower = lower.max(parse(1, value, false)?);
+        lower = parse(1, value, false)?;
     }
     if let Some(value) = &bounds.lt {
-        upper = upper.min(parse(2, value, false)? - 1);
+        upper = parse(2, value, false)?.wrapping_sub(1);
     }
     if let Some(value) = &bounds.lte {
-        upper = upper.min(parse(3, value, true)?);
+        upper = parse(3, value, true)?;
     }
     Some((lower, upper))
 }
@@ -10927,7 +10978,9 @@ fn epoch_millis_interval(bounds: &RangeBounds, format: &str) -> Option<(i128, i1
 fn date_in_bounds(value: NaiveDate, bounds: &RangeBounds, format: &str) -> bool {
     if range_bounds_are_epoch_millis(bounds) {
         let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).expect("valid date");
-        let value_ms = i128::from((value - epoch).num_days()) * i128::from(MILLIS_PER_DAY);
+        let Some(value_ms) = (value - epoch).num_days().checked_mul(MILLIS_PER_DAY) else {
+            return false;
+        };
         return epoch_millis_interval(bounds, format)
             .is_some_and(|(lower, upper)| (lower..=upper).contains(&value_ms));
     }
@@ -12090,6 +12143,19 @@ mod a7_date_tests {
             &bound(None, Some(19_320_101.0), None, None),
             "yyyyMMdd"
         ));
+        // Third review: the last of `gt` / `gte` wins (ES
+        // `RangeQueryBuilder`), so an overwritten bound neither filters
+        // nor fails.
+        let last = crate::search::parse_range_bounds(&serde_json::json!({ "gt": 1e20, "gte": 0 }))
+            .unwrap();
+        assert!(last.gt.is_none());
+        assert!(date_in_bounds(ymd(1970, 1, 1), &last, "yyyyMMdd"));
+        // `gt: Long.MAX_VALUE` wraps to `Long.MIN_VALUE` as in Java.
+        let wrap = crate::search::parse_range_bounds(
+            &serde_json::json!({ "gt": 9_223_372_036_854_775_807_i64 }),
+        )
+        .unwrap();
+        assert!(date_in_bounds(ymd(1957, 3, 29), &wrap, "yyyyMMdd"));
         // Second review: a sub-millisecond bound floors (-0.5 is -1 ms).
         assert!(!date_in_bounds(
             ymd(1970, 1, 1),

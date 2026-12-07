@@ -710,7 +710,17 @@ pub(crate) fn java_number_text(number: &serde_json::Number) -> String {
             format!("{plain}.0")
         };
     }
-    let scientific = format!("{value:e}");
+    // JDK 19 keeps at least two significant digits, the closest ones
+    // when the shortest form has one (`4.9E-324` for `Double.MIN_VALUE`).
+    let shortest = format!("{value:e}");
+    let scientific = if shortest
+        .split_once('e')
+        .is_some_and(|(m, _)| !m.contains('.'))
+    {
+        format!("{value:.1e}")
+    } else {
+        shortest
+    };
     let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
     let mantissa = if mantissa.contains('.') {
         mantissa.to_owned()
@@ -727,6 +737,15 @@ pub(crate) fn java_number_text(number: &serde_json::Number) -> String {
 /// nanos. Returns the instant's `toEpochMilli` (floor): a negative value
 /// with nanos moves one millisecond down. `None`: ES refuses the text.
 pub(crate) fn parse_epoch_millis(text: &str, round_up: bool) -> Option<i64> {
+    // `MILLISECONDS_FORMATTER2`: the first parser then one literal `.`.
+    epoch_millis_first_parser(text, round_up).or_else(|| {
+        text.strip_suffix('.')
+            .and_then(|rest| epoch_millis_first_parser(rest, round_up))
+    })
+}
+
+/// `EpochTime.MILLISECONDS_FORMATTER1` over the whole text.
+fn epoch_millis_first_parser(text: &str, round_up: bool) -> Option<i64> {
     let (negative, unsigned) = match text.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, text),
@@ -773,6 +792,8 @@ mod epoch_millis_tests {
         assert_eq!(text("-402710400000.5"), "-4.027104000005E11");
         assert_eq!(text("1e7"), "1.0E7");
         assert_eq!(text("0.0005"), "5.0E-4");
+        // Third review: JDK 19 keeps two digits, the closest ones.
+        assert_eq!(text("5e-324"), "4.9E-324");
     }
 
     #[test]
@@ -792,6 +813,15 @@ mod epoch_millis_tests {
         assert_eq!(parse_epoch_millis("-0.5", false), Some(-1));
         assert_eq!(parse_epoch_millis("-5.0", true), Some(-5));
         assert_eq!(parse_epoch_millis("12.", false), Some(12));
+        // Third review: the second parser takes one trailing `.`.
+        assert_eq!(parse_epoch_millis("1.5.", false), Some(1));
+        assert_eq!(parse_epoch_millis("12..", true), Some(12));
+        assert_eq!(parse_epoch_millis("12...", false), None);
+        assert_eq!(parse_epoch_millis("-9223372036854775808", false), None);
+        assert_eq!(
+            parse_epoch_millis("9223372036854775807", true),
+            Some(i64::MAX)
+        );
         assert_eq!(parse_epoch_millis("-4.027104000005E11", false), None);
         assert_eq!(parse_epoch_millis("+5", false), None);
         assert_eq!(parse_epoch_millis("1.1234567", false), None);
