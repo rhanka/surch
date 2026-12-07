@@ -340,14 +340,18 @@ impl DamerauLevenshteinAutomaton {
         let mut alphabet: Vec<char> = Vec::new();
         for &c in &self.query {
             if !alphabet.contains(&c) {
+                // Review F1: give up at the first char over budget, not
+                // after a quadratic scan of the whole query.
+                if alphabet.len() == MAX_COMPILED_QUERY_CHARS {
+                    return None;
+                }
                 alphabet.push(c);
             }
         }
-        if alphabet.len() > MAX_COMPILED_QUERY_CHARS {
-            return None;
-        }
-        let other = ['\u{FFFF}', '\u{FFFE}', '\u{10FFFF}']
-            .into_iter()
+        // Review F2: an ASCII char absent from the query always exists (at
+        // most 64 distinct query chars out of 128).
+        let other = (0u8..0x80)
+            .map(char::from)
             .find(|c| !alphabet.contains(c))?;
         let classes = alphabet.len() + 1;
         let canonical = |mut state: DamerauLevenshteinState| {
@@ -609,9 +613,38 @@ mod tests {
         compiled: &CompiledFuzzyAutomaton,
         term: &str,
     ) {
+        assert_same_bytes(interpreted, compiled, term.as_bytes());
+    }
+
+    /// Review F3: viability, match and distance compared on the start state
+    /// and after every byte, the last one included.
+    fn assert_same_bytes(
+        interpreted: &DamerauLevenshteinAutomaton,
+        compiled: &CompiledFuzzyAutomaton,
+        bytes: &[u8],
+    ) {
+        let term = String::from_utf8_lossy(bytes);
         let mut a = interpreted.start();
         let mut b = compiled.start();
-        for &byte in term.as_bytes() {
+        let same = |a: &DamerauLevenshteinState, b: &CompiledFuzzyState| {
+            assert_eq!(
+                interpreted.can_match(a),
+                compiled.can_match(b),
+                "viability {term:?}"
+            );
+            assert_eq!(
+                interpreted.is_match(a),
+                compiled.is_match(b),
+                "match {term:?}"
+            );
+            assert_eq!(
+                interpreted.distance(a),
+                compiled.match_distance(b),
+                "distance {term:?}"
+            );
+        };
+        same(&a, &b);
+        for &byte in bytes {
             assert_eq!(
                 interpreted.can_match(&a),
                 compiled.can_match(&b),
@@ -622,11 +655,115 @@ mod tests {
             }
             a = interpreted.accept(&a, byte);
             b = compiled.accept(&b, byte);
-            assert_eq!(
-                interpreted.distance(&a),
-                compiled.match_distance(&b),
-                "distance {term:?}"
-            );
+            same(&a, &b);
+        }
+    }
+
+    #[test]
+    fn compiled_automaton_matches_on_the_review_edge_cases() {
+        let cases: &[(&str, &str, u8, usize)] = &[
+            ("", "", 0, 0),
+            ("a", "b", 0, 0),
+            ("a", "a", 0, 0),
+            ("aaaaaaaaab", "aaaaaaaaba", 2, 0),
+            ("abcdefghijklmnop", "abcdefghijkmlnop", 1, 0),
+            ("abcdef", "abxyef", 2, 0),
+            ("漢😀a", "😀漢a", 2, 0),
+            ("\0ab", "a\0b", 2, 0),
+            ("éa", "éa", 1, usize::MAX),
+            ("éa", "éb", 1, usize::MAX),
+            ("é😀martin", "é😀martyn", 2, 2),
+        ];
+        for &(query, term, k, prefix) in cases {
+            for transpositions in [true, false] {
+                let interpreted =
+                    DamerauLevenshteinAutomaton::new(query, k, prefix, transpositions);
+                let compiled = interpreted.compile().expect("compiles");
+                assert_same_walk(&interpreted, &compiled, term);
+            }
+        }
+        // Overlong UTF-8 and an out-of-range scalar: whatever the
+        // interpreted decoder does, the compiled one does the same.
+        for (query, bytes) in [("/", &[0xC0u8, 0xAF][..]), ("a", &[0xF4, 0x90, 0x80, 0x80])] {
+            let interpreted = DamerauLevenshteinAutomaton::new(query, 0, 0, true);
+            let compiled = interpreted.compile().expect("compiles");
+            assert_same_bytes(&interpreted, &compiled, bytes);
+        }
+    }
+
+    #[test]
+    fn compile_budgets_fall_back_at_their_exact_limits() {
+        let distinct =
+            |n: u32| -> String { (0..n).map(|i| char::from_u32(0x100 + i).unwrap()).collect() };
+        assert!(DamerauLevenshteinAutomaton::new(&distinct(64), 0, 0, true)
+            .compile()
+            .is_some());
+        assert!(DamerauLevenshteinAutomaton::new(&distinct(65), 0, 0, true)
+            .compile()
+            .is_none());
+        let at_limit = DamerauLevenshteinAutomaton::new(&"a".repeat(8190), 0, 0, true)
+            .compile()
+            .expect("8192 states fit");
+        assert_eq!(at_limit.state_count(), 8192);
+        assert!(
+            DamerauLevenshteinAutomaton::new(&"a".repeat(8191), 0, 0, true)
+                .compile()
+                .is_none()
+        );
+        // The query holding the former OTHER candidates still compiles.
+        assert!(
+            DamerauLevenshteinAutomaton::new("\u{FFFF}\u{FFFE}\u{10FFFF}", 1, 0, true)
+                .compile()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn compiled_walk_matches_inside_a_prefix_bounded_range() {
+        use fst::IntoStreamer;
+        let mut words: Vec<String> = [
+            "a",
+            "é",
+            "é😀",
+            "é😀martin",
+            "é😀martyn",
+            "é😀mrtin",
+            "é😀z",
+            "é😁martin",
+            "éa",
+            "f",
+        ]
+        .map(String::from)
+        .to_vec();
+        words.extend(all_strings(&['é', '😀', 'm'], 4));
+        words.sort();
+        words.dedup();
+        let set = fst::Set::from_iter(words.iter()).expect("sorted");
+        for (query, k, prefix) in [("é😀martin", 2, 2), ("é😀m", 1, 1), ("é😀", 2, 2)] {
+            let interpreted = DamerauLevenshteinAutomaton::new(query, k, prefix, true);
+            let compiled = interpreted.compile().expect("compiles");
+            let bounds = interpreted.required_prefix();
+            let upper = crate::postings::prefix_upper_bound(bounds.as_bytes());
+            let mut left = Vec::new();
+            let mut builder = set.search_with_state(&interpreted).ge(bounds.as_bytes());
+            if let Some(upper) = &upper {
+                builder = builder.lt(upper);
+            }
+            let mut stream = builder.into_stream();
+            while let Some((bytes, state)) = fst::Streamer::next(&mut stream) {
+                left.push((bytes.to_vec(), interpreted.distance(&state)));
+            }
+            let mut right = Vec::new();
+            let mut builder = set.search_with_state(&compiled).ge(bounds.as_bytes());
+            if let Some(upper) = &upper {
+                builder = builder.lt(upper);
+            }
+            let mut stream = builder.into_stream();
+            while let Some((bytes, state)) = fst::Streamer::next(&mut stream) {
+                right.push((bytes.to_vec(), compiled.match_distance(&state)));
+            }
+            assert_eq!(left, right, "{query} k={k} prefix={prefix}");
+            assert!(left.iter().any(|(_, d)| d.is_some()), "{query}");
         }
     }
 
