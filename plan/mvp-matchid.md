@@ -556,7 +556,16 @@ Owner decisions relayed by matchid (2026-11-16):
     3072 (OOM in the replay), 2560 (OOM at open); 3b0f292 PASS 4608
     (anon max 3256 MiB). A/B of the costly sort request: no regression
     3b0f292 vs ff64f63.
+  - [x] Memory lot M1 (`mem-m1`, `8c870b8` + review tests): no roaring
+    side table in disk mode (its two readers take the disk variants
+    first). 28.9 M reopen: RssAnon 3.20 -> 2.46 GB, jemalloc allocated
+    3.29 -> 2.55 GB, no reindex. es-oracle 47718179729 unchanged. GPT-6.2
+    review: GO, test gaps F3/F4 closed.
   - [ ] Bulk-link 22x below ES (1.36-2.16 rows/s vs 30.5 on vm1).
+    Link lot 1 (`link-lot1`, `28a19e4`, restricted candidate recall,
+    design `.remote/link-design.md`): warm 200-220 -> 95 ms per row;
+    cold unchanged (~0.5 s per row). Next: review, lot 2 (exact prefix),
+    block-skip reads for the cold case.
     Diagnosis `.remote/link-diag.md`: ~170 ms CPU per row in the fuzzy
     name/date query itself (not _source, function_score or _msearch),
     0.4-8 s cold; anon ~3.1 GiB leaves ~1.2 GiB page cache at 4608.
