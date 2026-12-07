@@ -1,0 +1,225 @@
+{
+  "name": "errors",
+  "dataset": "deces",
+  "description": "Error responses vs Elasticsearch 8.6.1 (status and error envelope, node ids masked): invalid requests a deces-backend client can send (unknown index, unknown query, result window, bad sort order, unparsable date bound, bad scroll id, bad fuzziness, malformed bool, terms on text, bad min_score, unknown root key, missing document, count on unknown index). Slice: slice-null-sort.ndjson.gz, mapping_real.json.",
+  "requests": [
+    {
+      "name": "unknown_index_search",
+      "category": "error",
+      "description": "search on an index that does not exist (404 index_not_found_exception)",
+      "request": {
+        "method": "POST",
+        "path": "/nope/_search",
+        "body": {
+          "query": {
+            "match_all": {}
+          }
+        }
+      }
+    },
+    {
+      "name": "unknown_query_type",
+      "category": "error",
+      "description": "unknown query clause (400 parsing_exception)",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "matchx": {
+              "NOM": "DUPONT"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "result_window_too_large",
+      "category": "error",
+      "description": "from + size above index.max_result_window (10000)",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "match_all": {}
+          },
+          "from": 10000,
+          "size": 10
+        }
+      }
+    },
+    {
+      "name": "negative_size",
+      "category": "error",
+      "description": "size below zero",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "match_all": {}
+          },
+          "size": -1
+        }
+      }
+    },
+    {
+      "name": "bad_sort_order",
+      "category": "error",
+      "description": "sort order neither asc nor desc",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "match_all": {}
+          },
+          "sort": [
+            {
+              "DATE_NAISSANCE_NORM": "up"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "range_unparsable_date",
+      "category": "error",
+      "description": "range bound that does not parse with the field format yyyyMMdd",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "range": {
+              "DATE_NAISSANCE_NORM": {
+                "gte": "1930-13-45"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "invalid_scroll_id",
+      "category": "error",
+      "description": "scroll continuation with a malformed scroll id",
+      "request": {
+        "method": "POST",
+        "path": "/_search/scroll",
+        "body": {
+          "scroll": "1m",
+          "scroll_id": "abc"
+        }
+      }
+    },
+    {
+      "name": "bad_fuzziness",
+      "category": "error",
+      "description": "match with an unparsable fuzziness",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "match": {
+              "NOM": {
+                "query": "DUPONT",
+                "fuzziness": "foo"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "bool_clause_not_object",
+      "category": "error",
+      "description": "bool.must holding a string",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "bool": {
+              "must": "DUPONT"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "terms_agg_on_text",
+      "category": "error",
+      "description": "terms aggregation on a text field without fielddata",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 0,
+          "aggs": {
+            "n": {
+              "terms": {
+                "field": "NOM"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "min_score_not_number",
+      "category": "error",
+      "description": "min_score given as a word",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "match_all": {}
+          },
+          "min_score": "abc"
+        }
+      }
+    },
+    {
+      "name": "unknown_top_level_key",
+      "category": "error",
+      "description": "unknown key at the search body root",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "query": {
+            "match_all": {}
+          },
+          "sizes": 5
+        }
+      }
+    },
+    {
+      "name": "get_missing_doc",
+      "category": "error",
+      "description": "GET of a document id that does not exist (404, found false)",
+      "request": {
+        "method": "GET",
+        "path": "/deces/_doc/does-not-exist"
+      }
+    },
+    {
+      "name": "count_unknown_index",
+      "category": "error",
+      "description": "count on an index that does not exist",
+      "request": {
+        "method": "POST",
+        "path": "/nope/_count",
+        "body": {
+          "query": {
+            "match_all": {}
+          }
+        }
+      }
+    }
+  ]
+}
