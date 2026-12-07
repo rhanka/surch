@@ -213,7 +213,12 @@ pub(super) fn run_doc_values_aggregations(
                 (None, Some(query)) => {
                     let ids: Vec<u32> = matched.iter().collect();
                     let mut arena = ScoringArena::default();
-                    let mut scoring_context = SearchScoringContext::new(&reader, query, &mut arena);
+                    let mut scoring_context = SearchScoringContext::new_prepared(
+                        &reader,
+                        query,
+                        &mut arena,
+                        Some(&ctx.fuzzy_expansions.borrow()),
+                    );
                     // Link lot 2 (review F3): `ctx` and the reader each read the mapping;
                     // decline unless every prefix `ctx` declared exact is scorable here.
                     if !scoring_context.holds_exact_prefixes(query, &ctx) {
