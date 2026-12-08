@@ -323,6 +323,13 @@ pub fn app_router_with_state(shared: AppRouterState) -> Router {
         .with_state(app_state)
         .merge(snapshot_es_router)
         .merge(slm_router)
+        // Memory lot M4 (review P1): a request that panics, e.g. on a storage
+        // fault while reading a reopened index's id maps, answers an
+        // ES-shaped 500 instead of dropping the connection. Inside the trace
+        // layer so the 500 is logged.
+        .layer(tower_http::catch_panic::CatchPanicLayer::custom(
+            panic_response,
+        ))
         // HTTP middleware: one span per request with method/route/status
         // attributes. Sits at the bottom of the router so every route
         // inherits it. When the OTLP exporter is wired (see
@@ -335,6 +342,25 @@ pub fn app_router_with_state(shared: AppRouterState) -> Router {
         )
         // Opt-in ES product-compat header (see `elastic_product_compat_enabled`).
         .layer(axum::middleware::map_response(stamp_elastic_product_header))
+}
+
+/// The 500 of a request that panicked (see the `CatchPanicLayer` above).
+fn panic_response(panic: Box<dyn std::any::Any + Send + 'static>) -> Response {
+    let reason = panic
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| {
+            panic
+                .downcast_ref::<&str>()
+                .map(|reason| (*reason).to_owned())
+        })
+        .unwrap_or_else(|| "internal error".to_owned());
+    tracing::error!(target: "surch_api", %reason, "request panicked");
+    axum::response::IntoResponse::into_response(OpenSearchError::new(
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+        "exception",
+        reason,
+    ))
 }
 
 /// Short crate purpose used by workspace smoke tests.
