@@ -1067,9 +1067,9 @@ fn posting_candidates(
             let ids: Vec<u32> = within.iter().copied().collect();
             Some(Candidates::exact(
                 state
-                    .documents_with_internal_ids(index, &ids)
+                    .sources_with_internal_ids(index, &ids)
                     .into_iter()
-                    .filter(|(_, document)| query_matches(query, &document.source, mapping))
+                    .filter(|(_, source)| query_matches(query, source, mapping))
                     .map(|(id, _)| id)
                     .collect(),
             ))
@@ -3777,9 +3777,9 @@ fn run_topk_exact_bool(
         let mapping = ctx.mapping().cloned().unwrap_or_default();
         let ids: Vec<u32> = candidates.ids.into_iter().collect();
         state
-            .documents_with_internal_ids(&indices[0], &ids)
+            .sources_with_internal_ids(&indices[0], &ids)
             .into_iter()
-            .filter(|(_, document)| query_matches(query, &document.source, &mapping))
+            .filter(|(_, source)| query_matches(query, source, &mapping))
             .map(|(id, _)| id)
             .collect()
     };
@@ -4196,8 +4196,30 @@ fn run_topk_field_sort(
     // kind seen first).
     let mut clause_kinds: Vec<Option<u8>> = vec![None; clauses.len()];
     let chunk_len = field_sort_key_chunk();
+    // M4 review P1: the keys read `_source`, or a stored sub-field keyed by
+    // the public `_id`; only the latter needs the id of every candidate (the
+    // window is hydrated with its ids by `field_sort_response`).
+    let keys_need_ids = clauses
+        .iter()
+        .any(|clause| projections.is_stored_subfield(&clause.field));
     for (chunk_ids, chunk_scores) in ids.chunks(chunk_len).zip(scores.chunks(chunk_len)) {
-        for (id, doc) in state.documents_with_internal_ids(index, chunk_ids) {
+        let hydrated = if keys_need_ids {
+            state.documents_with_internal_ids(index, chunk_ids)
+        } else {
+            state
+                .sources_with_internal_ids(index, chunk_ids)
+                .into_iter()
+                .map(|(id, source)| {
+                    let doc = StoredDocument {
+                        index: index.to_owned(),
+                        id: String::new(),
+                        source,
+                    };
+                    (id, doc)
+                })
+                .collect()
+        };
+        for (id, doc) in hydrated {
             let Ok(position) = chunk_ids.binary_search(&id) else {
                 continue;
             };
