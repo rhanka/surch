@@ -630,14 +630,22 @@ Owner decisions relayed by matchid (2026-11-16):
       suspected), link ~50 -> 46.6-49.9 rows/s, anon end ~2 370 ->
       1 182-1 244 MiB. OOM floor under full load: PASS 2560, 2048, 1792
       (p95 1 236 ms), OOM 1536.
-    - [ ] Reviews: walk re-review #12.15, M2 #12.16, M4 #12.17, CI fix
-      #12.11; p50 cause isolated (run without `SURCH_IDMAP_DISK`).
-    - [ ] Floor under 1.5 GiB: M3 (prefix postings out of the heap,
-      format change, re-index) — decision asked to matchid / owner.
-  - [ ] `agg-shared-walk` review 1 NO-GO (memory of the walk memo):
-    fix coded `43350a9` (ordinals kept only for a later composite, at
-    most the largest composite's source count, released before each
-    composite; targeted tests); build, tests, `memory.peak`, re-review.
+    - [x] Reviews (GPT-6.2): CI fix GO (merged `7cda3a9`), M2 GO (merged
+      `e0dfbed`), M4 GO after three rounds (liveness bitsets, FST checked
+      at open, block decode, one materialization at a time, generic 500
+      reason; merged `44e9c69`), walk GO after three rounds (ordinals
+      bound, memo bounded in bytes; merged `d67d919`). p50 cause isolated:
+      without `SURCH_IDMAP_DISK` p50 259 ms, so the p50 rise is M4.
+    - [x] Write after reopen at 28.9 M: rebuild_index of the whole index,
+      OOM at 4608 on 4a578ce (heap) too: pre-existing, outside the
+      read-only campaign path.
+    - [ ] Floor under 1.5 GiB: M3 (`mem-m3`, `SURCH_PREFIX_DISK=1`, no
+      format change): prefix postings read from the state file, bounded
+      LRU cache `SURCH_PREFIX_CACHE_MB` (64). Reopen anon 0.86 GB, 0.94
+      GB end of load; es-oracle 48064331410 = main. Without cache link
+      35-36.5 vs 44-48.5 rows/s; with cache A/B in progress (pair 1 link
+      47.1 vs 37.6). Floor, agg burst, replay parity at 28.9 M, review.
+      Deadline 12/09 20:00 Paris (digest or abandon).
   - [ ] Test temp dirs fix coded (`test-tempdir-cleanup` `b158d59`), build
     pending.
   - [ ] Bulk-link 22x below ES (1.36-2.16 rows/s vs 30.5 on vm1).
