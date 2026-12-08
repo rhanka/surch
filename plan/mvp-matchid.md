@@ -768,6 +768,10 @@ Owner decisions relayed by matchid (2026-11-16):
   - [ ] Real query mix per form (search, link, aggs), no aggregate ratio.
   - [ ] Memory breakdown (anon, file cache) and reduction if over budget.
   - [ ] Infra: ephemeral VM (owner decision), destroyed after each run.
+  - [ ] Test temp dirs removed at test end: `tests/slm.rs`,
+    `tests/snapshot_es_api.rs`, `snapshot_es/repository.rs` and
+    `persist.rs` test helpers leave one directory per test (~950 left in
+    the lane TMPDIR, removed 2026-12-08); a guard that deletes on drop.
 - [ ] L4 — Monthly reload path.
   - [x] `POST /_aliases` atomic across actions (single lock), `remove_index`
     action, `index: "*"` wildcard in remove: `4c1a83e`.
