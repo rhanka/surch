@@ -22,7 +22,7 @@
 //! reused by another segment).
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
 use surch_store::persist::{
@@ -366,6 +366,9 @@ impl DocumentIndex {
     /// (the `index_prefixes` side postings and the next doc-id hint).
     pub fn encode_index_state(&self, out: &mut FramedWriter) -> Result<()> {
         out.put_u32(self.next_doc_id_hint)?;
+        if let Some(disk) = &self.prefix_disk {
+            return disk.encode(out);
+        }
         out.put_u64(self.prefix_postings.len() as u64)?;
         for (field, prefixes) in &self.prefix_postings {
             out.put_str(field)?;
@@ -388,23 +391,73 @@ impl DocumentIndex {
         segments: &[PersistedSegment],
         state: &mut FramedReader,
     ) -> Result<(Self, SegmentPersistCache)> {
+        Self::open_persisted_with(dir, segments, state, None)
+    }
+
+    /// [`Self::open_persisted`], with memory lot M3: given `prefix_file`
+    /// (the file `state` reads), the prefix postings are checked exactly
+    /// as before (hashed, strictly ascending) but left in that file; only
+    /// their offsets stay resident and each lookup reads its list back.
+    pub fn open_persisted_with(
+        dir: &Path,
+        segments: &[PersistedSegment],
+        state: &mut FramedReader,
+        prefix_file: Option<&Path>,
+    ) -> Result<(Self, SegmentPersistCache)> {
         let next_doc_id_hint = state.get_u32()?;
         let field_count = state.get_count(8)?;
         let mut prefix_postings = BTreeMap::new();
+        let mut regions = BTreeMap::new();
         for _ in 0..field_count {
             let field = state.get_str()?;
             let prefix_count = state.get_count(8)?;
             let mut prefixes = BTreeMap::new();
+            let mut on_disk = BTreeMap::new();
             for _ in 0..prefix_count {
                 let prefix = state.get_str()?;
+                if prefix_file.is_some() {
+                    let count = state.get_count(4)? as u64;
+                    let at = state.file_offset();
+                    let mut last: Option<u32> = None;
+                    let mut ascending = true;
+                    state.visit_raw(count * 4, 4, |chunk| {
+                        for bytes in chunk.as_chunks::<4>().0 {
+                            let id = u32::from_le_bytes(*bytes);
+                            if last.is_some_and(|previous| previous >= id) {
+                                ascending = false;
+                            }
+                            last = Some(id);
+                        }
+                        Ok(())
+                    })?;
+                    if !ascending {
+                        return Err(
+                            state.corrupt("prefix posting doc_ids are not strictly ascending")
+                        );
+                    }
+                    on_disk.insert(prefix, (at, count));
+                    continue;
+                }
                 let raw_ids = state.get_u32s()?;
                 if raw_ids.windows(2).any(|pair| pair[0] >= pair[1]) {
                     return Err(state.corrupt("prefix posting doc_ids are not strictly ascending"));
                 }
                 prefixes.insert(prefix, RoaringDocSet::from_sorted(&raw_ids));
             }
-            prefix_postings.insert(field, prefixes);
+            if prefix_file.is_some() {
+                regions.insert(field, on_disk);
+            } else {
+                prefix_postings.insert(field, prefixes);
+            }
         }
+        let prefix_disk = match prefix_file {
+            None => None,
+            Some(path) => Some(Arc::new(PrefixPostingsOnDisk {
+                file: std::fs::File::open(path).map_err(|error| PersistError::io(path, error))?,
+                path: path.to_path_buf(),
+                regions,
+            })),
+        };
 
         if segments.is_empty() {
             return Err(state.corrupt("an index manifest must list at least one segment"));
@@ -429,11 +482,104 @@ impl DocumentIndex {
         let index = DocumentIndex {
             segments: loaded.into(),
             prefix_postings,
+            prefix_disk,
             next_doc_id_hint,
             ..DocumentIndex::default()
         };
         Ok((index, cache))
     }
+}
+
+/// Memory lot M3: the prefix postings of a reopened index, left in the
+/// hash-verified state file (kept open, so a later generation's garbage
+/// collection cannot pull it away): per field and prefix, the file offset
+/// of the first doc id and the doc id count.
+#[derive(Debug)]
+pub(super) struct PrefixPostingsOnDisk {
+    file: std::fs::File,
+    path: PathBuf,
+    regions: BTreeMap<String, BTreeMap<String, (u64, u64)>>,
+}
+
+impl PrefixPostingsOnDisk {
+    fn ids(&self, at: u64, count: u64) -> std::io::Result<Vec<u32>> {
+        let len = count
+            .checked_mul(4)
+            .and_then(|len| usize::try_from(len).ok())
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "region too large")
+            })?;
+        let mut buf = vec![0u8; len];
+        read_exact_at(&self.file, &mut buf, at)?;
+        Ok(buf
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|bytes| u32::from_le_bytes(*bytes))
+            .collect())
+    }
+
+    pub(super) fn has_field(&self, field: &str) -> bool {
+        self.regions.contains_key(field)
+    }
+
+    pub(super) fn get(&self, field: &str, prefix: &str) -> Option<RoaringDocSet> {
+        let &(at, count) = self.regions.get(field)?.get(prefix)?;
+        match self.ids(at, count) {
+            Ok(ids) => Some(RoaringDocSet::from_sorted(&ids)),
+            Err(error) => {
+                tracing::error!(target: "surch_index::persist", path = %self.path.display(),
+                    field, prefix, %error, "prefix postings read failed");
+                None
+            }
+        }
+    }
+
+    pub(super) fn to_heap(&self) -> Result<BTreeMap<String, BTreeMap<String, RoaringDocSet>>> {
+        let mut heap = BTreeMap::new();
+        for (field, prefixes) in &self.regions {
+            let mut sets = BTreeMap::new();
+            for (prefix, &(at, count)) in prefixes {
+                let ids = self
+                    .ids(at, count)
+                    .map_err(|error| PersistError::io(&self.path, error))?;
+                sets.insert(prefix.clone(), RoaringDocSet::from_sorted(&ids));
+            }
+            heap.insert(field.clone(), sets);
+        }
+        Ok(heap)
+    }
+
+    /// The `encode_index_state` bytes of these postings, read back from disk.
+    pub(super) fn encode(&self, out: &mut FramedWriter) -> Result<()> {
+        out.put_u64(self.regions.len() as u64)?;
+        for (field, prefixes) in &self.regions {
+            out.put_str(field)?;
+            out.put_u64(prefixes.len() as u64)?;
+            for (prefix, &(at, count)) in prefixes {
+                out.put_str(prefix)?;
+                let ids = self
+                    .ids(at, count)
+                    .map_err(|error| PersistError::io(&self.path, error))?;
+                out.put_u32s(&ids)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn read_exact_at(file: &std::fs::File, buf: &mut [u8], at: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, at)
+}
+
+#[cfg(not(unix))]
+fn read_exact_at(_file: &std::fs::File, _buf: &mut [u8], _at: u64) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "prefix postings on disk need pread",
+    ))
 }
 
 #[cfg(test)]
@@ -622,6 +768,95 @@ mod tests {
             }
             std::fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    fn flat_prefixes(
+        map: &BTreeMap<String, BTreeMap<String, RoaringDocSet>>,
+    ) -> Vec<(String, String, Vec<u32>)> {
+        map.iter()
+            .flat_map(|(field, prefixes)| {
+                prefixes
+                    .iter()
+                    .map(move |(prefix, set)| (field.clone(), prefix.clone(), set.iter().collect()))
+            })
+            .collect()
+    }
+
+    /// Memory lot M3: prefix postings left in the state file answer, encode
+    /// and materialize exactly like the heap ones.
+    #[test]
+    fn prefix_postings_left_on_disk_read_back_like_the_heap() {
+        let dir = scratch("prefix-disk");
+        let index = build(false);
+        let mut next = 1;
+        let (segments, _) = persist(&index, &dir, &SegmentPersistCache::default(), &mut next);
+        let heap = flat_prefixes(index.prefix_postings_map());
+        assert!(heap.len() > 4, "the test index must carry prefix postings");
+        let state_path = dir.join("STATE");
+        let open_on_disk = || {
+            let mut state = FramedReader::open(&state_path, STATE_KIND, 1).unwrap();
+            let (reopened, _) =
+                DocumentIndex::open_persisted_with(&dir, &segments, &mut state, Some(&state_path))
+                    .unwrap();
+            state.finish().unwrap();
+            reopened
+        };
+
+        let mut reopened = open_on_disk();
+        assert!(reopened.prefix_postings_on_disk());
+        assert!(reopened.prefix_postings_map().is_empty());
+        assert!(reopened.field_has_prefix_postings("PRENOM"));
+        assert!(!reopened.field_has_prefix_postings("NOM"));
+        for (field, prefix, ids) in &heap {
+            let got = reopened
+                .prefix_postings(field, prefix)
+                .expect("listed prefix");
+            assert_eq!(&got.iter().collect::<Vec<_>>(), ids, "{field}:{prefix}");
+        }
+        assert!(reopened.prefix_postings("PRENOM", "zz").is_none());
+        assert!(reopened.prefix_postings("NOM", "du").is_none());
+
+        // Re-encoding from disk writes the bytes the heap writes.
+        let encode = |index: &DocumentIndex, name: &str| {
+            atomic_replace_framed(&dir, name, STATE_KIND, 1, |out| {
+                index.encode_index_state(out)
+            })
+            .unwrap();
+            std::fs::read(dir.join(name)).unwrap()
+        };
+        assert_eq!(
+            encode(&reopened, "STATE-DISK"),
+            encode(&index, "STATE-HEAP")
+        );
+
+        reopened.materialize_prefix_postings();
+        assert!(!reopened.prefix_postings_on_disk());
+        assert_eq!(flat_prefixes(reopened.prefix_postings_map()), heap);
+
+        // A write reads them back first, then adds to them.
+        let mut written = open_on_disk();
+        written
+            .add_documents_with_mapping_deferred(
+                vec![(6_000, vec![("PRENOM".to_owned(), "Marie".to_owned())])],
+                &mapping(),
+            )
+            .expect("write after reopen");
+        assert!(!written.prefix_postings_on_disk());
+        let mut expected: Vec<u32> = heap
+            .iter()
+            .find(|(field, prefix, _)| field == "PRENOM" && prefix == "ma")
+            .map(|(_, _, ids)| ids.clone())
+            .expect("prefix ma indexed");
+        expected.push(6_000);
+        assert_eq!(
+            written
+                .prefix_postings("PRENOM", "ma")
+                .expect("ma")
+                .iter()
+                .collect::<Vec<_>>(),
+            expected
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -381,6 +381,11 @@ pub struct DocumentIndex {
     /// same as before this refactor (a documented, deliberately narrow
     /// scope decision — see the S1 write-up).
     prefix_postings: BTreeMap<String, BTreeMap<String, RoaringDocSet>>,
+    /// Memory lot M3: the prefix postings of an index reopened with its
+    /// state file as `prefix_file` stay in that file and are read per
+    /// query; `prefix_postings` is then empty. Any write reads them back
+    /// into `prefix_postings` first ([`Self::materialize_prefix_postings`]).
+    prefix_disk: Option<Arc<persist::PrefixPostingsOnDisk>>,
     /// Track A `wp-a-perf-followups.md` Lot 1.6: deferred-FST-build flag.
     /// `true` when `postings_builder` has accumulated writes that the
     /// `terms` FST does not yet reflect. A subsequent
@@ -693,6 +698,7 @@ impl Default for DocumentIndex {
             segments: vec![Arc::new(Segment::default())].into(),
             postings_builder: PostingsBuilder::new(),
             prefix_postings: BTreeMap::new(),
+            prefix_disk: None,
             terms_dirty: false,
             terms_build_count: Arc::new(AtomicU64::new(0)),
             postings_disk_enabled_override: None,
@@ -2249,6 +2255,7 @@ impl DocumentIndex {
     /// of how many segments a prior budget flush / `_refresh` had sealed.
     pub fn clear(&mut self) {
         self.postings_builder = PostingsBuilder::new();
+        self.prefix_disk = None;
         self.prefix_postings.clear();
         // The fresh `TermDictionary::default()` is in sync with the
         // fresh `PostingsBuilder::new()` (both empty), so the index is
@@ -2879,8 +2886,35 @@ impl DocumentIndex {
     /// `index_prefixes` AND `prefix` has a length (in chars) within
     /// `[min_chars..=max_chars]` of that mapping. Callers that fall outside
     /// the bounds must fall back to the source-scan path.
-    pub fn prefix_postings(&self, field: &str, prefix: &str) -> Option<&RoaringDocSet> {
-        self.prefix_postings.get(field)?.get(prefix)
+    ///
+    /// Memory lot M3: borrowed from the heap, or read from the state file
+    /// when the index was reopened with its prefix postings on disk (an
+    /// I/O error is logged and answers `None`).
+    pub fn prefix_postings(&self, field: &str, prefix: &str) -> Option<Cow<'_, RoaringDocSet>> {
+        if let Some(disk) = &self.prefix_disk {
+            return disk.get(field, prefix).map(Cow::Owned);
+        }
+        self.prefix_postings
+            .get(field)?
+            .get(prefix)
+            .map(Cow::Borrowed)
+    }
+
+    /// Memory lot M3: whether the prefix postings are read from the state
+    /// file rather than held in the heap.
+    pub fn prefix_postings_on_disk(&self) -> bool {
+        self.prefix_disk.is_some()
+    }
+
+    /// Memory lot M3: read prefix postings left on disk back into the heap,
+    /// before a write mutates them. Panics if the file cannot be read: the
+    /// write would otherwise drop every persisted prefix posting.
+    fn materialize_prefix_postings(&mut self) {
+        if let Some(disk) = self.prefix_disk.take() {
+            self.prefix_postings = disk
+                .to_heap()
+                .unwrap_or_else(|error| panic!("prefix postings cannot be read back: {error}"));
+        }
     }
 
     /// Whether `field` carries an `index_prefixes` write-time postings list.
@@ -2888,6 +2922,10 @@ impl DocumentIndex {
     /// and the source-scan fallback.
     pub fn field_has_prefix_postings(&self, field: &str) -> bool {
         self.prefix_postings.contains_key(field)
+            || self
+                .prefix_disk
+                .as_ref()
+                .is_some_and(|disk| disk.has_field(field))
     }
 
     /// A6 phase 3: union of doc ids across every term of `field` whose
@@ -3081,6 +3119,7 @@ impl DocumentIndex {
     /// `0`, so `local_doc_id == doc_id` and every write below is
     /// byte-for-byte the S1 behaviour.
     fn merge_analyzed(&mut self, document: AnalyzedDocument) -> Result<()> {
+        self.materialize_prefix_postings();
         let doc_id = document.doc_id;
         let local_doc_id = doc_id.checked_sub(self.active_segment().doc_base).expect(
             "doc_id must be >= the active segment's doc_base (monotonic, \
