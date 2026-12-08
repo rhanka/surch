@@ -175,6 +175,17 @@ fn encode_segment(segment: &Segment, out: &mut FramedWriter) -> Result<()> {
     encode_term_dictionary(&segment.terms, out)
 }
 
+/// Memory lot M2: a norms column holding only zeros (a field without
+/// norms, written padded by merges before M2) reopens empty; readers
+/// treat "empty" and "0" alike.
+fn reopened_doc_len_column(bytes: Vec<u8>) -> Vec<u8> {
+    if bytes.iter().any(|&byte| byte > 0) {
+        bytes
+    } else {
+        Vec::new()
+    }
+}
+
 fn decode_segment(dir: &Path, persisted: &PersistedSegment) -> Result<Segment> {
     let mut input = open_framed_file(dir, &persisted.meta, SEGMENT_KIND, SEGMENT_FORMAT_VERSION)?;
     let doc_base = input.get_u32()?;
@@ -195,7 +206,7 @@ fn decode_segment(dir: &Path, persisted: &PersistedSegment) -> Result<Segment> {
         let stats = FieldLengthStats {
             doc_count: input.get_u64()?,
             total_terms: input.get_u64()?,
-            doc_len_dense: input.get_bytes()?,
+            doc_len_dense: reopened_doc_len_column(input.get_bytes()?),
             min_doc_len: input.get_u64()?,
         };
         field_stats.insert(name, stats);
@@ -567,6 +578,13 @@ mod tests {
         let reopened = DocumentIndex::open_persisted(dir, segments, &mut state)?;
         state.finish()?;
         Ok(reopened)
+    }
+
+    #[test]
+    fn a_zero_only_norms_column_reopens_empty() {
+        assert!(reopened_doc_len_column(vec![0; 4096]).is_empty());
+        assert!(reopened_doc_len_column(Vec::new()).is_empty());
+        assert_eq!(reopened_doc_len_column(vec![0, 7, 0]), vec![0, 7, 0]);
     }
 
     #[test]
