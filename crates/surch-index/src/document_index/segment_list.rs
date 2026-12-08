@@ -84,13 +84,26 @@ impl Reservation {
             return true;
         }
         let extra = bytes - self.0;
-        let granted = RESERVED_BYTES
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |reserved| {
-                reserved
-                    .checked_add(extra)
-                    .filter(|&total| total <= max_total)
-            })
-            .is_ok();
+        // Explicit CAS loop: `fetch_update` is deprecated from Rust 1.100
+        // (renamed `try_update`, absent from the 1.91 image toolchain).
+        let mut reserved = RESERVED_BYTES.load(Ordering::Acquire);
+        let granted = loop {
+            let Some(total) = reserved
+                .checked_add(extra)
+                .filter(|&total| total <= max_total)
+            else {
+                break false;
+            };
+            match RESERVED_BYTES.compare_exchange_weak(
+                reserved,
+                total,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break true,
+                Err(current) => reserved = current,
+            }
+        };
         if granted {
             self.0 = bytes;
         }
