@@ -338,8 +338,37 @@ use subfield_segment::SubfieldSegment;
 
 mod persist;
 mod segment_list;
-pub use persist::{PersistedSegment, SegmentPersistCache, SEGMENT_FORMAT_VERSION};
+pub use persist::{
+    set_prefix_cache_override, PersistedSegment, SegmentPersistCache, SEGMENT_FORMAT_VERSION,
+};
 use segment_list::SegmentList;
+
+/// Memory lot M3: a prefix posting borrowed from the heap, or shared with
+/// the read cache of postings left on disk (never copied per lookup).
+#[derive(Debug, Clone)]
+pub enum PrefixSet<'a> {
+    Heap(&'a RoaringDocSet),
+    Disk(Arc<RoaringDocSet>),
+}
+
+impl std::ops::Deref for PrefixSet<'_> {
+    type Target = RoaringDocSet;
+
+    fn deref(&self) -> &RoaringDocSet {
+        match self {
+            PrefixSet::Heap(set) => set,
+            PrefixSet::Disk(set) => set,
+        }
+    }
+}
+
+/// Memory lot M3: prefix postings read back from disk for a writer, with
+/// the on-disk postings they came from.
+#[derive(Debug)]
+pub struct PrefixReadBack {
+    sets: BTreeMap<String, BTreeMap<String, RoaringDocSet>>,
+    from: Arc<persist::PrefixPostingsOnDisk>,
+}
 
 #[derive(Debug, Clone)]
 pub struct DocumentIndex {
@@ -2888,16 +2917,17 @@ impl DocumentIndex {
     /// the bounds must fall back to the source-scan path.
     ///
     /// Memory lot M3: borrowed from the heap, or read from the state file
-    /// when the index was reopened with its prefix postings on disk (an
-    /// I/O error is logged and answers `None`).
-    pub fn prefix_postings(&self, field: &str, prefix: &str) -> Option<Cow<'_, RoaringDocSet>> {
+    /// when the index was reopened with its prefix postings on disk (shared
+    /// with the read cache; a read failure panics, see
+    /// `PrefixPostingsOnDisk::get`).
+    pub fn prefix_postings(&self, field: &str, prefix: &str) -> Option<PrefixSet<'_>> {
         if let Some(disk) = &self.prefix_disk {
-            return disk.get(field, prefix).map(Cow::Owned);
+            return disk.get(field, prefix).map(PrefixSet::Disk);
         }
         self.prefix_postings
             .get(field)?
             .get(prefix)
-            .map(Cow::Borrowed)
+            .map(PrefixSet::Heap)
     }
 
     /// Memory lot M3: whether the prefix postings are read from the state
@@ -2911,19 +2941,26 @@ impl DocumentIndex {
     /// reads them before taking its write lock.
     pub fn prefix_postings_read_back(
         &self,
-    ) -> Option<surch_store::persist::Result<BTreeMap<String, BTreeMap<String, RoaringDocSet>>>>
-    {
-        self.prefix_disk.as_ref().map(|disk| disk.to_heap())
+    ) -> Option<surch_store::persist::Result<PrefixReadBack>> {
+        self.prefix_disk.as_ref().map(|disk| {
+            disk.to_heap().map(|sets| PrefixReadBack {
+                sets,
+                from: Arc::clone(disk),
+            })
+        })
     }
 
     /// Memory lot M3: installs [`Self::prefix_postings_read_back`]'s sets,
-    /// unless the postings are no longer on disk.
-    pub fn install_prefix_postings(
-        &mut self,
-        heap: BTreeMap<String, BTreeMap<String, RoaringDocSet>>,
-    ) {
-        if self.prefix_disk.take().is_some() {
-            self.prefix_postings = heap;
+    /// only into the very postings they were read from (never into an index
+    /// replaced or written in the meantime).
+    pub fn install_prefix_postings(&mut self, read_back: PrefixReadBack) {
+        if self
+            .prefix_disk
+            .as_ref()
+            .is_some_and(|disk| Arc::ptr_eq(disk, &read_back.from))
+        {
+            self.prefix_disk = None;
+            self.prefix_postings = read_back.sets;
         }
     }
 

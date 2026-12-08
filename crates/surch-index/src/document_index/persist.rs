@@ -510,66 +510,146 @@ pub(super) struct PrefixPostingsOnDisk {
 }
 
 /// Byte budget of the on-disk prefix postings cache, per index:
-/// `SURCH_PREFIX_CACHE_MB` (default 64; 0 disables it).
+/// `SURCH_PREFIX_CACHE_MB` (default 64; 0 disables it). An unreadable value
+/// is logged and the default applies.
+static PREFIX_CACHE_OVERRIDE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// Test hook: the cache budget in MiB (`None` = `SURCH_PREFIX_CACHE_MB`).
+pub fn set_prefix_cache_override(mb: Option<usize>) {
+    PREFIX_CACHE_OVERRIDE.store(
+        mb.map_or(usize::MAX, |mb| mb.min(usize::MAX - 1)),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
 fn prefix_cache_budget() -> usize {
+    let forced = PREFIX_CACHE_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
+    if forced != usize::MAX {
+        return forced.saturating_mul(1 << 20);
+    }
     static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *BUDGET.get_or_init(|| {
-        std::env::var("SURCH_PREFIX_CACHE_MB")
-            .ok()
-            .and_then(|value| value.trim().parse::<usize>().ok())
-            .unwrap_or(64)
-            .saturating_mul(1 << 20)
+        const DEFAULT_MB: usize = 64;
+        let mb = match std::env::var("SURCH_PREFIX_CACHE_MB") {
+            Err(_) => DEFAULT_MB,
+            Ok(value) => value.trim().parse::<usize>().unwrap_or_else(|_| {
+                tracing::warn!(
+                    target: "surch_index",
+                    %value,
+                    "SURCH_PREFIX_CACHE_MB is not a whole number of MiB; using {DEFAULT_MB}"
+                );
+                DEFAULT_MB
+            }),
+        };
+        mb.saturating_mul(1 << 20)
     })
 }
 
-/// Least-recently-used sets keyed by (field, prefix).
+/// A cached set: filled once (concurrent misses on the same key wait for
+/// the first reader instead of each reading the list), then shared.
+type PrefixSlot = Arc<std::sync::OnceLock<Arc<RoaringDocSet>>>;
+
+#[derive(Debug)]
+struct PrefixCacheEntry {
+    slot: PrefixSlot,
+    /// Bytes counted against the budget once the slot is filled (0 before).
+    size: usize,
+    tick: u64,
+}
+
+/// Least-recently-used sets keyed by field, then prefix (looked up by
+/// `&str`, no allocation on a hit).
 #[derive(Debug, Default)]
 struct PrefixCache {
-    sets: std::collections::HashMap<(String, String), (RoaringDocSet, usize, u64)>,
+    sets: std::collections::HashMap<String, std::collections::HashMap<String, PrefixCacheEntry>>,
     bytes: usize,
     tick: u64,
 }
 
 impl PrefixCache {
-    fn get(&mut self, field: &str, prefix: &str) -> Option<RoaringDocSet> {
+    /// The slot of `(field, prefix)`, created empty on a miss.
+    fn slot(&mut self, field: &str, prefix: &str) -> PrefixSlot {
         self.tick += 1;
         let tick = self.tick;
-        let entry = self
-            .sets
-            .get_mut(&(field.to_string(), prefix.to_string()))?;
-        entry.2 = tick;
-        Some(entry.0.clone())
+        if !self.sets.contains_key(field) {
+            self.sets.insert(field.to_owned(), Default::default());
+        }
+        let prefixes = self.sets.get_mut(field).expect("field inserted above");
+        if let Some(entry) = prefixes.get_mut(prefix) {
+            entry.tick = tick;
+            return Arc::clone(&entry.slot);
+        }
+        let slot = PrefixSlot::default();
+        prefixes.insert(
+            prefix.to_owned(),
+            PrefixCacheEntry {
+                slot: Arc::clone(&slot),
+                size: 0,
+                tick,
+            },
+        );
+        slot
     }
 
-    fn insert(&mut self, field: &str, prefix: &str, set: &RoaringDocSet, budget: usize) {
-        let size = set.memory_bytes();
-        // One set never takes more than a quarter of the budget.
+    /// Counts a slot just filled by its reader, then evicts the least
+    /// recently used sets until the budget holds. A set larger than a
+    /// quarter of the budget is not kept.
+    fn filled(&mut self, field: &str, prefix: &str, slot: &PrefixSlot, size: usize, budget: usize) {
+        let Some(entry) = self
+            .sets
+            .get_mut(field)
+            .and_then(|prefixes| prefixes.get_mut(prefix))
+            .filter(|entry| Arc::ptr_eq(&entry.slot, slot) && entry.size == 0)
+        else {
+            return;
+        };
         if size.saturating_mul(4) > budget {
+            self.remove(field, prefix);
             return;
         }
-        while self.bytes + size > budget {
-            let Some(oldest) = self
+        entry.size = size;
+        self.bytes += size;
+        while self.bytes > budget {
+            let oldest = self
                 .sets
                 .iter()
-                .min_by_key(|(_, entry)| entry.2)
-                .map(|(key, _)| key.clone())
-            else {
+                .flat_map(|(field, prefixes)| {
+                    prefixes
+                        .iter()
+                        .map(move |(prefix, entry)| (entry.tick, field, prefix))
+                })
+                .min()
+                .map(|(_, field, prefix)| (field.clone(), prefix.clone()));
+            let Some((field, prefix)) = oldest else {
                 break;
             };
-            if let Some((_, freed, _)) = self.sets.remove(&oldest) {
-                self.bytes -= freed;
+            self.remove(&field, &prefix);
+        }
+    }
+
+    fn remove(&mut self, field: &str, prefix: &str) {
+        if let Some(prefixes) = self.sets.get_mut(field) {
+            if let Some(entry) = prefixes.remove(prefix) {
+                self.bytes -= entry.size;
+            }
+            if prefixes.is_empty() {
+                self.sets.remove(field);
             }
         }
-        self.tick += 1;
-        let key = (field.to_string(), prefix.to_string());
-        if let Some((_, previous, _)) = self.sets.insert(key, (set.clone(), size, self.tick)) {
-            self.bytes -= previous;
-        }
-        self.bytes += size;
+    }
+
+    #[cfg(test)]
+    fn contains(&self, field: &str, prefix: &str) -> bool {
+        self.sets
+            .get(field)
+            .and_then(|prefixes| prefixes.get(prefix))
+            .is_some_and(|entry| entry.slot.get().is_some())
     }
 }
 
 impl PrefixPostingsOnDisk {
+    /// The `count` doc ids at `at` as one vector (re-encoding a list).
     fn ids(&self, at: u64, count: u64) -> std::io::Result<Vec<u32>> {
         let len = count
             .checked_mul(4)
@@ -587,42 +667,66 @@ impl PrefixPostingsOnDisk {
             .collect())
     }
 
+    /// The `count` ascending doc ids at `at`, read by 256 KiB blocks
+    /// straight into the set (no copy of the whole list next to it).
+    fn read_set(&self, at: u64, count: u64) -> std::io::Result<RoaringDocSet> {
+        const BLOCK_IDS: u64 = 1 << 16;
+        let mut set = RoaringDocSet::default();
+        let mut buf = vec![0u8; (BLOCK_IDS.min(count) as usize) * 4];
+        let mut done = 0u64;
+        while done < count {
+            let take = BLOCK_IDS.min(count - done) as usize;
+            let bytes = &mut buf[..take * 4];
+            read_exact_at(&self.file, bytes, at + done * 4)?;
+            for chunk in bytes.as_chunks::<4>().0 {
+                set.insert(u32::from_le_bytes(*chunk));
+            }
+            done += take as u64;
+        }
+        Ok(set)
+    }
+
+    /// [`Self::read_set`], a failure being a storage fault: a failed read
+    /// of the hash-verified file is never "no document holds the prefix";
+    /// the request fails (500 from the API's panic layer; read paths hold
+    /// no write lock) and nothing is cached.
+    fn read_or_fail(&self, field: &str, prefix: &str, at: u64, count: u64) -> RoaringDocSet {
+        self.read_set(at, count).unwrap_or_else(|error| {
+            panic!(
+                "{}: prefix postings {field}:{prefix} unreadable: {error}",
+                self.path.display()
+            )
+        })
+    }
+
     pub(super) fn has_field(&self, field: &str) -> bool {
         self.regions.contains_key(field)
     }
 
-    pub(super) fn get(&self, field: &str, prefix: &str) -> Option<RoaringDocSet> {
+    pub(super) fn get(&self, field: &str, prefix: &str) -> Option<Arc<RoaringDocSet>> {
         let &(at, count) = self.regions.get(field)?.get(prefix)?;
         let budget = prefix_cache_budget();
-        if budget > 0 {
-            let cached = self
-                .cache
+        if budget == 0 {
+            return Some(Arc::new(self.read_or_fail(field, prefix, at, count)));
+        }
+        let slot = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .slot(field, prefix);
+        let mut filled_here = None;
+        let set = Arc::clone(slot.get_or_init(|| {
+            let set = Arc::new(self.read_or_fail(field, prefix, at, count));
+            filled_here = Some(set.memory_bytes());
+            set
+        }));
+        if let Some(size) = filled_here {
+            self.cache
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .get(field, prefix);
-            if cached.is_some() {
-                return cached;
-            }
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .filled(field, prefix, &slot, size, budget);
         }
-        // A failed read of the hash-verified file is a storage fault, never
-        // "no document holds the prefix": the request fails (500 from the
-        // API's panic layer; read paths hold no write lock).
-        match self.ids(at, count) {
-            Ok(ids) => {
-                let set = RoaringDocSet::from_sorted(&ids);
-                if budget > 0 {
-                    self.cache
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .insert(field, prefix, &set, budget);
-                }
-                Some(set)
-            }
-            Err(error) => panic!(
-                "{}: prefix postings {field}:{prefix} unreadable: {error}",
-                self.path.display()
-            ),
-        }
+        Some(set)
     }
 
     pub(super) fn to_heap(&self) -> Result<BTreeMap<String, BTreeMap<String, RoaringDocSet>>> {
@@ -630,10 +734,10 @@ impl PrefixPostingsOnDisk {
         for (field, prefixes) in &self.regions {
             let mut sets = BTreeMap::new();
             for (prefix, &(at, count)) in prefixes {
-                let ids = self
-                    .ids(at, count)
+                let set = self
+                    .read_set(at, count)
                     .map_err(|error| PersistError::io(&self.path, error))?;
-                sets.insert(prefix.clone(), RoaringDocSet::from_sorted(&ids));
+                sets.insert(prefix.clone(), set);
             }
             heap.insert(field.clone(), sets);
         }
@@ -872,32 +976,60 @@ mod tests {
             .collect()
     }
 
-    /// Memory lot M3: the read cache keeps at most its byte budget.
+    /// Memory lot M3: the read cache shares one slot per key, keeps at most
+    /// its byte budget and evicts the least recently used set first.
     #[test]
     fn prefix_cache_stays_within_its_budget_and_evicts_the_oldest() {
         let set = |base: u32| RoaringDocSet::from_sorted(&(base..base + 100).collect::<Vec<_>>());
         let size = set(0).memory_bytes();
         let budget = size * 4;
         let mut cache = PrefixCache::default();
-        for (i, prefix) in ["a", "b", "c", "d"].iter().enumerate() {
-            cache.insert("F", prefix, &set(i as u32 * 1000), budget);
+        let fill = |cache: &mut PrefixCache, prefix: &str, base: u32, budget: usize| {
+            let slot = cache.slot("F", prefix);
+            assert!(
+                slot.set(Arc::new(set(base))).is_ok(),
+                "{prefix} filled once"
+            );
+            cache.filled("F", prefix, &slot, size, budget);
+        };
+        // Concurrent misses on one key share the slot the first one fills.
+        let first = cache.slot("F", "a");
+        assert!(Arc::ptr_eq(&first, &cache.slot("F", "a")));
+        assert!(first.set(Arc::new(set(0))).is_ok());
+        cache.filled("F", "a", &first, size, budget);
+        for (i, prefix) in ["b", "c", "d"].iter().enumerate() {
+            fill(&mut cache, prefix, (i as u32 + 1) * 1000, budget);
         }
         assert_eq!(cache.bytes, size * 4);
         // "a" is used again, so "b" is the oldest when "e" comes in.
-        assert!(cache.get("F", "a").is_some());
-        cache.insert("F", "e", &set(9000), budget);
+        let _ = cache.slot("F", "a");
+        fill(&mut cache, "e", 9000, budget);
         assert!(cache.bytes <= budget);
-        assert!(cache.get("F", "b").is_none(), "oldest evicted");
+        assert!(!cache.contains("F", "b"), "oldest evicted");
         for prefix in ["a", "c", "d", "e"] {
-            assert!(cache.get("F", prefix).is_some(), "{prefix} kept");
+            assert!(cache.contains("F", prefix), "{prefix} kept");
         }
+        let e = cache.slot("F", "e");
         assert_eq!(
-            cache.get("F", "e").unwrap().iter().collect::<Vec<_>>(),
+            e.get().expect("filled").iter().collect::<Vec<_>>(),
             (9000..9100).collect::<Vec<_>>()
         );
         // A set larger than a quarter of the budget is never kept.
-        cache.insert("F", "big", &set(0), size * 3);
-        assert!(cache.get("F", "big").is_none());
+        fill(&mut cache, "big", 0, size * 3);
+        assert!(!cache.contains("F", "big"));
+        // A slot whose reader failed stays empty: the next lookup reads again.
+        let failed = cache.slot("F", "z");
+        assert!(failed.get().is_none());
+        assert!(Arc::ptr_eq(&failed, &cache.slot("F", "z")));
+        assert!(!cache.contains("F", "z"));
+        // A slot evicted while being filled is not counted when it lands.
+        let stale = cache.slot("F", "y");
+        cache.remove("F", "y");
+        assert!(stale.set(Arc::new(set(0))).is_ok());
+        let bytes = cache.bytes;
+        cache.filled("F", "y", &stale, size, budget);
+        assert_eq!(cache.bytes, bytes);
+        assert!(!cache.contains("F", "y"));
     }
 
     /// Memory lot M3: prefix postings left in the state file answer, encode
@@ -957,6 +1089,24 @@ mod tests {
             encode(&reopened, "STATE-DISK"),
             encode(&index, "STATE-HEAP")
         );
+
+        // Read back from one open, installed into another (the index was
+        // replaced in between): not installed, still on disk.
+        let other = open_on_disk();
+        let read_back = other
+            .prefix_postings_read_back()
+            .expect("on disk")
+            .expect("readable");
+        let mut replaced = open_on_disk();
+        replaced.install_prefix_postings(read_back);
+        assert!(replaced.prefix_postings_on_disk(), "not the postings read");
+        let read_back = replaced
+            .prefix_postings_read_back()
+            .expect("on disk")
+            .expect("readable");
+        replaced.install_prefix_postings(read_back);
+        assert!(!replaced.prefix_postings_on_disk());
+        assert_eq!(flat_prefixes(replaced.prefix_postings_map()), heap);
 
         reopened.materialize_prefix_postings();
         assert!(!reopened.prefix_postings_on_disk());

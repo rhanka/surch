@@ -5125,7 +5125,7 @@ impl<'a> IndexReader<'a> {
         &self,
         field: &str,
         value: &str,
-    ) -> Option<Option<std::borrow::Cow<'a, RoaringDocSet>>> {
+    ) -> Option<Option<surch_index::document_index::PrefixSet<'a>>> {
         prefix_is_exact(&self.data.mapping, field, value)
             .then(|| self.data.index.prefix_postings(field, value))
     }
@@ -8600,6 +8600,15 @@ impl InMemoryIndex {
             decode_id_maps_in_heap(&mut ids, next_doc_id, &slot_in_bounds)?
         };
         ids.finish()?;
+        // Memory lots M3 / M4: which tables a reopened index left on disk
+        // (checked in the server log by an operator after a restore).
+        tracing::info!(
+            target: "surch_api",
+            dir = %dir.display(),
+            prefix_postings_on_disk = index.prefix_postings_on_disk(),
+            id_maps_on_disk = decoded.maps.disk.is_some(),
+            "index reopened"
+        );
         // Structural checks before anything dereferences these tables
         // (reported after the payload hash, as before M4).
         if !decoded.shape_ok || live_count > next_doc_id {
