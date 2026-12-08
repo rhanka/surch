@@ -5684,30 +5684,42 @@ impl AppState {
     /// panic layer) without poisoning the store lock, and the index keeps
     /// serving from disk. Two concurrent first writes may both read; the
     /// second install is skipped.
+    /// Memory lot M3: the prefix postings left on disk (`SURCH_PREFIX_DISK=1`)
+    /// are read back the same way.
     fn bring_id_maps_to_heap(&self, index: &str) {
-        let heap = {
+        let (ids, prefixes) = {
             let store = self
                 .store
                 .read()
                 .expect("in-memory API state lock should not be poisoned");
-            let Some(disk) = store
-                .indices
-                .get(index)
-                .and_then(|data| data.dense.disk.as_ref())
-            else {
+            let Some(data) = store.indices.get(index) else {
                 return;
             };
-            disk.to_heap().unwrap_or_else(|error| {
-                panic!("{}: id maps unreadable: {error}", disk.path.display())
-            })
+            let ids = data.dense.disk.as_ref().map(|disk| {
+                disk.to_heap().unwrap_or_else(|error| {
+                    panic!("{}: id maps unreadable: {error}", disk.path.display())
+                })
+            });
+            let prefixes = data.index.prefix_postings_read_back().map(|heap| {
+                heap.unwrap_or_else(|error| panic!("prefix postings unreadable: {error}"))
+            });
+            if ids.is_none() && prefixes.is_none() {
+                return;
+            }
+            (ids, prefixes)
         };
         let mut store = self
             .store
             .write()
             .expect("in-memory API state lock should not be poisoned");
         if let Some(data) = store.indices.get_mut(index) {
-            if data.dense.disk.is_some() {
-                data.dense.install(heap);
+            if let Some(heap) = ids {
+                if data.dense.disk.is_some() {
+                    data.dense.install(heap);
+                }
+            }
+            if let Some(heap) = prefixes {
+                data.index.install_prefix_postings(heap);
             }
         }
     }

@@ -452,8 +452,11 @@ impl DocumentIndex {
         }
         let prefix_disk = match prefix_file {
             None => None,
+            // The descriptor whose bytes were just hashed, not a reopen by path.
             Some(path) => Some(Arc::new(PrefixPostingsOnDisk {
-                file: std::fs::File::open(path).map_err(|error| PersistError::io(path, error))?,
+                file: state
+                    .try_clone_file()
+                    .map_err(|error| PersistError::io(path, error))?,
                 path: path.to_path_buf(),
                 regions,
             })),
@@ -525,13 +528,15 @@ impl PrefixPostingsOnDisk {
 
     pub(super) fn get(&self, field: &str, prefix: &str) -> Option<RoaringDocSet> {
         let &(at, count) = self.regions.get(field)?.get(prefix)?;
+        // A failed read of the hash-verified file is a storage fault, never
+        // "no document holds the prefix": the request fails (500 from the
+        // API's panic layer; read paths hold no write lock).
         match self.ids(at, count) {
             Ok(ids) => Some(RoaringDocSet::from_sorted(&ids)),
-            Err(error) => {
-                tracing::error!(target: "surch_index::persist", path = %self.path.display(),
-                    field, prefix, %error, "prefix postings read failed");
-                None
-            }
+            Err(error) => panic!(
+                "{}: prefix postings {field}:{prefix} unreadable: {error}",
+                self.path.display()
+            ),
         }
     }
 
