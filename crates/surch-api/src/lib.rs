@@ -355,11 +355,13 @@ fn panic_response(panic: Box<dyn std::any::Any + Send + 'static>) -> Response {
                 .map(|reason| (*reason).to_owned())
         })
         .unwrap_or_else(|| "internal error".to_owned());
+    // The detail (file paths, offsets) stays in the server log; the client
+    // gets a generic reason.
     tracing::error!(target: "surch_api", %reason, "request panicked");
     axum::response::IntoResponse::into_response(OpenSearchError::new(
         axum::http::StatusCode::INTERNAL_SERVER_ERROR,
         "exception",
-        reason,
+        "internal server error",
     ))
 }
 
