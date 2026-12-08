@@ -387,6 +387,7 @@ pub struct FramedReader {
     input: BufReader<File>,
     hasher: blake3::Hasher,
     remaining: u64,
+    payload_len: u64,
     expected_hash: [u8; 32],
 }
 
@@ -444,6 +445,7 @@ impl FramedReader {
             input,
             hasher: blake3::Hasher::new(),
             remaining: payload_len,
+            payload_len,
             expected_hash,
         })
     }
@@ -455,6 +457,46 @@ impl FramedReader {
     /// Payload bytes not yet consumed.
     pub fn remaining(&self) -> u64 {
         self.remaining
+    }
+
+    /// Absolute file offset of the next payload byte to be consumed (the
+    /// start of the next value), for callers that read a region back
+    /// later by `pread` instead of keeping it decoded.
+    /// A second handle on the file being read (same open file description),
+    /// for readers that keep reading regions after [`Self::finish`].
+    pub fn try_clone_file(&self) -> std::io::Result<File> {
+        self.input.get_ref().try_clone()
+    }
+
+    pub fn file_offset(&self) -> u64 {
+        FRAME_HEADER_LEN + (self.payload_len - self.remaining)
+    }
+
+    /// Consumes the next `len` payload bytes (hashed like any other read)
+    /// without keeping them, handing them to `visit` in chunks whose
+    /// lengths are multiples of `unit` (`unit` must divide the I/O buffer
+    /// size and `len`).
+    pub fn visit_raw(
+        &mut self,
+        len: u64,
+        unit: usize,
+        mut visit: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        if unit == 0 || !IO_BUF.is_multiple_of(unit) || !len.is_multiple_of(unit as u64) {
+            return Err(self.corrupt("region length is not a whole number of values"));
+        }
+        if len > self.remaining {
+            return Err(self.corrupt("payload ends before the declared structure"));
+        }
+        let mut buf = vec![0u8; IO_BUF.min(usize::try_from(len).unwrap_or(usize::MAX))];
+        let mut left = len;
+        while left > 0 {
+            let take = left.min(IO_BUF as u64) as usize;
+            self.get_raw(&mut buf[..take])?;
+            visit(&buf[..take])?;
+            left -= take as u64;
+        }
+        Ok(())
     }
 
     pub fn corrupt(&self, reason: impl Into<String>) -> PersistError {
@@ -701,6 +743,44 @@ mod tests {
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .collect();
         assert_eq!(leftovers, vec!["MANIFEST".to_owned()]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn regions_visited_in_place_read_back_at_their_file_offset() {
+        let dir = scratch("regions");
+        write_sample(&dir);
+        let path = dir.join("MANIFEST");
+        let mut input = FramedReader::open(&path, *b"TEST", 3).unwrap();
+        assert_eq!(input.get_str().unwrap(), "hello");
+        let count = input.get_count(4).unwrap() as u64;
+        let at = input.file_offset();
+        let mut seen = Vec::new();
+        input
+            .visit_raw(count * 4, 4, |chunk| {
+                seen.extend_from_slice(chunk);
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            input.visit_raw(3, 4, |_| Ok(())).is_err(),
+            "not whole values"
+        );
+        assert_eq!(input.get_u64s().unwrap(), vec![7, u64::MAX]);
+        assert_eq!(input.get_opt_str().unwrap(), None);
+        assert!(input.get_bool().unwrap());
+        input.finish().unwrap();
+
+        let bytes = fs::read(&path).unwrap();
+        let region = &bytes[at as usize..(at + count * 4) as usize];
+        assert_eq!(region, &seen[..]);
+        let values: Vec<u32> = region
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| u32::from_le_bytes(*chunk))
+            .collect();
+        assert_eq!(values, vec![1, 2, 3, u32::MAX]);
         fs::remove_dir_all(dir).unwrap();
     }
 
