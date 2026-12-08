@@ -1663,11 +1663,12 @@ mod p1a_fused_must_tests {
     }
 }
 
-/// Shared in-memory API state used by API handlers.
-#[derive(Clone, Default)]
+/// Memory lot M4: id map tables read back from disk since the process started.
 static ID_MAP_MATERIALIZATIONS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// Shared in-memory API state used by API handlers.
+#[derive(Clone, Default)]
 pub struct AppState {
     store: Arc<RwLock<MemoryStore>>,
     search_cache: Arc<RwLock<BTreeMap<String, IndexSearchCache>>>,
