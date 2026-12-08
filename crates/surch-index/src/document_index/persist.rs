@@ -459,6 +459,7 @@ impl DocumentIndex {
                     .map_err(|error| PersistError::io(path, error))?,
                 path: path.to_path_buf(),
                 regions,
+                cache: std::sync::Mutex::new(PrefixCache::default()),
             })),
         };
 
@@ -502,6 +503,70 @@ pub(super) struct PrefixPostingsOnDisk {
     file: std::fs::File,
     path: PathBuf,
     regions: BTreeMap<String, BTreeMap<String, (u64, u64)>>,
+    /// Recently read sets, bounded by `prefix_cache_budget()` bytes: a
+    /// prefix that comes back (a birth year in a matchID link run) is
+    /// not read and decoded again.
+    cache: std::sync::Mutex<PrefixCache>,
+}
+
+/// Byte budget of the on-disk prefix postings cache, per index:
+/// `SURCH_PREFIX_CACHE_MB` (default 64; 0 disables it).
+fn prefix_cache_budget() -> usize {
+    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("SURCH_PREFIX_CACHE_MB")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(64)
+            .saturating_mul(1 << 20)
+    })
+}
+
+/// Least-recently-used sets keyed by (field, prefix).
+#[derive(Debug, Default)]
+struct PrefixCache {
+    sets: std::collections::HashMap<(String, String), (RoaringDocSet, usize, u64)>,
+    bytes: usize,
+    tick: u64,
+}
+
+impl PrefixCache {
+    fn get(&mut self, field: &str, prefix: &str) -> Option<RoaringDocSet> {
+        self.tick += 1;
+        let tick = self.tick;
+        let entry = self
+            .sets
+            .get_mut(&(field.to_string(), prefix.to_string()))?;
+        entry.2 = tick;
+        Some(entry.0.clone())
+    }
+
+    fn insert(&mut self, field: &str, prefix: &str, set: &RoaringDocSet, budget: usize) {
+        let size = set.memory_bytes();
+        // One set never takes more than a quarter of the budget.
+        if size.saturating_mul(4) > budget {
+            return;
+        }
+        while self.bytes + size > budget {
+            let Some(oldest) = self
+                .sets
+                .iter()
+                .min_by_key(|(_, entry)| entry.2)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            if let Some((_, freed, _)) = self.sets.remove(&oldest) {
+                self.bytes -= freed;
+            }
+        }
+        self.tick += 1;
+        let key = (field.to_string(), prefix.to_string());
+        if let Some((_, previous, _)) = self.sets.insert(key, (set.clone(), size, self.tick)) {
+            self.bytes -= previous;
+        }
+        self.bytes += size;
+    }
 }
 
 impl PrefixPostingsOnDisk {
@@ -528,11 +593,31 @@ impl PrefixPostingsOnDisk {
 
     pub(super) fn get(&self, field: &str, prefix: &str) -> Option<RoaringDocSet> {
         let &(at, count) = self.regions.get(field)?.get(prefix)?;
+        let budget = prefix_cache_budget();
+        if budget > 0 {
+            let cached = self
+                .cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(field, prefix);
+            if cached.is_some() {
+                return cached;
+            }
+        }
         // A failed read of the hash-verified file is a storage fault, never
         // "no document holds the prefix": the request fails (500 from the
         // API's panic layer; read paths hold no write lock).
         match self.ids(at, count) {
-            Ok(ids) => Some(RoaringDocSet::from_sorted(&ids)),
+            Ok(ids) => {
+                let set = RoaringDocSet::from_sorted(&ids);
+                if budget > 0 {
+                    self.cache
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(field, prefix, &set, budget);
+                }
+                Some(set)
+            }
             Err(error) => panic!(
                 "{}: prefix postings {field}:{prefix} unreadable: {error}",
                 self.path.display()
@@ -787,6 +872,34 @@ mod tests {
             .collect()
     }
 
+    /// Memory lot M3: the read cache keeps at most its byte budget.
+    #[test]
+    fn prefix_cache_stays_within_its_budget_and_evicts_the_oldest() {
+        let set = |base: u32| RoaringDocSet::from_sorted(&(base..base + 100).collect::<Vec<_>>());
+        let size = set(0).memory_bytes();
+        let budget = size * 4;
+        let mut cache = PrefixCache::default();
+        for (i, prefix) in ["a", "b", "c", "d"].iter().enumerate() {
+            cache.insert("F", prefix, &set(i as u32 * 1000), budget);
+        }
+        assert_eq!(cache.bytes, size * 4);
+        // "a" is used again, so "b" is the oldest when "e" comes in.
+        assert!(cache.get("F", "a").is_some());
+        cache.insert("F", "e", &set(9000), budget);
+        assert!(cache.bytes <= budget);
+        assert!(cache.get("F", "b").is_none(), "oldest evicted");
+        for prefix in ["a", "c", "d", "e"] {
+            assert!(cache.get("F", prefix).is_some(), "{prefix} kept");
+        }
+        assert_eq!(
+            cache.get("F", "e").unwrap().iter().collect::<Vec<_>>(),
+            (9000..9100).collect::<Vec<_>>()
+        );
+        // A set larger than a quarter of the budget is never kept.
+        cache.insert("F", "big", &set(0), size * 3);
+        assert!(cache.get("F", "big").is_none());
+    }
+
     /// Memory lot M3: prefix postings left in the state file answer, encode
     /// and materialize exactly like the heap ones.
     #[test]
@@ -817,6 +930,17 @@ mod tests {
                 .prefix_postings(field, prefix)
                 .expect("listed prefix");
             assert_eq!(&got.iter().collect::<Vec<_>>(), ids, "{field}:{prefix}");
+        }
+        // A second pass is served by the read cache, with the same sets.
+        for (field, prefix, ids) in &heap {
+            let got = reopened
+                .prefix_postings(field, prefix)
+                .expect("listed prefix");
+            assert_eq!(
+                &got.iter().collect::<Vec<_>>(),
+                ids,
+                "cached {field}:{prefix}"
+            );
         }
         assert!(reopened.prefix_postings("PRENOM", "zz").is_none());
         assert!(reopened.prefix_postings("NOM", "du").is_none());
