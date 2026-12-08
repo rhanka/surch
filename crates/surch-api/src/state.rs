@@ -1543,7 +1543,7 @@ use crate::stats::{
 use crate::topn::TopN;
 use surch_store::persist::{
     fsync_dir, full_verification_enabled, hash_file_range, link_or_copy, open_framed_file,
-    write_framed_file, FramedWriter, PersistError,
+    write_framed_file, FramedReader, FramedWriter, PersistError,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1861,24 +1861,36 @@ struct DenseIdMaps {
     reverse_uids: Vec<u8>,
     reverse_offsets: Vec<u32>,
     documents: Vec<u64>,
+    /// Memory lot M4: set on a reopened index under `SURCH_IDMAP_DISK=1`;
+    /// the four heap tables above are then empty and every accessor reads
+    /// the persisted file.
+    disk: Option<IdMapRegions>,
 }
 
 impl DenseIdMaps {
     /// Nombre de `doc_id` couverts par ce snapshot (vivants ou trous).
     fn doc_count(&self) -> u32 {
+        if let Some(disk) = &self.disk {
+            return disk.doc_slots;
+        }
         self.reverse_offsets.len().saturating_sub(1) as u32
     }
 
     /// UID pour `doc_id` ; `None` si hors bornes ou trou (doc supprime
     /// avant ce densify).
-    fn uid(&self, doc_id: u32) -> Option<&str> {
+    fn uid(&self, doc_id: u32) -> Option<std::borrow::Cow<'_, str>> {
+        if let Some(disk) = &self.disk {
+            return disk.uid(doc_id).map(std::borrow::Cow::Owned);
+        }
         let idx = doc_id as usize;
         let start = *self.reverse_offsets.get(idx)?;
         let end = *self.reverse_offsets.get(idx + 1)?;
         if start == end {
             return None;
         }
-        std::str::from_utf8(&self.reverse_uids[start as usize..end as usize]).ok()
+        std::str::from_utf8(&self.reverse_uids[start as usize..end as usize])
+            .ok()
+            .map(std::borrow::Cow::Borrowed)
     }
 
     /// `_source` stocke pour `doc_id` ; `None` si hors bornes ou trou.
@@ -1886,7 +1898,10 @@ impl DenseIdMaps {
     /// partir du slot packe ([`unpack_document_slot`]), copie triviale de
     /// scalaires, aucun cout au-dela du deballage lui-meme.
     fn blob(&self, doc_id: u32) -> Option<SourceBlob> {
-        let packed = *self.documents.get(doc_id as usize)?;
+        let packed = match &self.disk {
+            Some(disk) => disk.slot(doc_id)?,
+            None => *self.documents.get(doc_id as usize)?,
+        };
         let (offset, length, codec) = unpack_document_slot(packed)?;
         Some(SourceBlob::OnDisk {
             offset,
@@ -1899,11 +1914,333 @@ impl DenseIdMaps {
     /// suppressions posterieures — voir [`InMemoryIndex::resolve_uid`]
     /// pour la resolution complete (dirty + tombstones + dense).
     fn forward_get(&self, uid: &str) -> Option<u32> {
-        self.forward
-            .as_ref()?
-            .get(uid.as_bytes())
-            .map(|value| value as u32)
+        let forward = match &self.disk {
+            Some(disk) => disk.forward()?,
+            None => self.forward.as_ref()?,
+        };
+        forward.get(uid.as_bytes()).map(|value| value as u32)
     }
+
+    /// Memory lot M4: brings disk-backed id maps back into the heap before
+    /// a write rebuilds them (`densify` takes the heap tables). A read
+    /// failure of the index's own hash-verified file is fatal.
+    fn materialize(&mut self) {
+        let Some(disk) = self.disk.take() else {
+            return;
+        };
+        let (forward, reverse_uids, reverse_offsets, documents) = disk
+            .to_heap()
+            .unwrap_or_else(|error| panic!("{}: id maps unreadable: {error}", disk.path.display()));
+        self.forward = forward;
+        self.reverse_uids = reverse_uids;
+        self.reverse_offsets = reverse_offsets;
+        self.documents = documents;
+    }
+}
+
+/// Memory lot M4 (`.remote/mem-design.md` §D, without mmap): whether a
+/// reopened index reads its id maps back from the persisted `ids-*.ids`
+/// file by `pread` instead of decoding them into the heap. `1` = on; any
+/// other value or no variable = off (the historical heap decode).
+/// Read at each reopen (not a hot path).
+fn idmap_disk_enabled() -> bool {
+    if !cfg!(unix) {
+        return false;
+    }
+    match IDMAP_DISK_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    std::env::var("SURCH_IDMAP_DISK")
+        .ok()
+        .is_some_and(|value| value.trim() == "1")
+}
+
+/// `0` = follow `SURCH_IDMAP_DISK`, `1` = off, `2` = on.
+static IDMAP_DISK_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Test hook: forces the id-map decode mode of later reopens in this
+/// process (`None` = follow `SURCH_IDMAP_DISK`).
+#[doc(hidden)]
+pub fn set_idmap_disk_override(mode: Option<bool>) {
+    let value = match mode {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    IDMAP_DISK_OVERRIDE.store(value, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(unix)]
+fn pread_exact(file: &std::fs::File, buf: &mut [u8], at: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, at)
+}
+
+#[cfg(not(unix))]
+fn pread_exact(_file: &std::fs::File, _buf: &mut [u8], _at: u64) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "id maps on disk need pread",
+    ))
+}
+
+/// The four id-map tables of a reopened index, left in their persisted
+/// file (hash-verified at open, kept open so a later generation's garbage
+/// collection cannot pull it away) and read per hit: two `pread`s for a
+/// uid, one for a `_source` slot. The forward FST (uid -> doc id) is read
+/// on the first id-addressed call only; the search load never issues one.
+/// Any write goes through [`DenseIdMaps::materialize`] first.
+#[derive(Debug)]
+struct IdMapRegions {
+    file: std::fs::File,
+    path: std::path::PathBuf,
+    /// `doc_slots`: number of `documents` slots; `reverse_offsets` holds
+    /// one more.
+    doc_slots: u32,
+    forward_at: Option<(u64, u64)>,
+    uids_at: u64,
+    uids_len: u64,
+    offsets_at: u64,
+    /// `reverse_offsets` entries: `doc_slots + 1`, or `0` for an empty map.
+    offset_count: u64,
+    documents_at: u64,
+    forward: std::sync::OnceLock<Option<Map<Vec<u8>>>>,
+}
+
+/// The id maps decoded into the heap (forward, reverse uids, reverse
+/// offsets, packed `_source` slots).
+type HeapIdMaps = (Option<Map<Vec<u8>>>, Vec<u8>, Vec<u32>, Vec<u64>);
+
+impl IdMapRegions {
+    fn read_array<const N: usize>(&self, at: u64) -> Option<[u8; N]> {
+        let mut buf = [0u8; N];
+        match pread_exact(&self.file, &mut buf, at) {
+            Ok(()) => Some(buf),
+            Err(error) => {
+                tracing::error!(target: "surch_api::persist", path = %self.path.display(),
+                    %error, "id map read failed");
+                None
+            }
+        }
+    }
+
+    fn read_vec(&self, at: u64, len: u64) -> std::io::Result<Vec<u8>> {
+        let len = usize::try_from(len).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "region too large")
+        })?;
+        let mut buf = vec![0u8; len];
+        pread_exact(&self.file, &mut buf, at)?;
+        Ok(buf)
+    }
+
+    fn uid(&self, doc_id: u32) -> Option<String> {
+        if doc_id >= self.doc_slots {
+            return None;
+        }
+        let pair = self.read_array::<8>(self.offsets_at + u64::from(doc_id) * 4)?;
+        let start = u32::from_le_bytes(pair[..4].try_into().expect("4 bytes"));
+        let end = u32::from_le_bytes(pair[4..].try_into().expect("4 bytes"));
+        if start >= end || u64::from(end) > self.uids_len {
+            return None;
+        }
+        let bytes = self
+            .read_vec(self.uids_at + u64::from(start), u64::from(end - start))
+            .ok()?;
+        String::from_utf8(bytes).ok()
+    }
+
+    fn slot(&self, doc_id: u32) -> Option<u64> {
+        if doc_id >= self.doc_slots {
+            return None;
+        }
+        self.read_array::<8>(self.documents_at + u64::from(doc_id) * 8)
+            .map(u64::from_le_bytes)
+    }
+
+    fn forward(&self) -> Option<&Map<Vec<u8>>> {
+        self.forward
+            .get_or_init(|| {
+                let (at, len) = self.forward_at?;
+                let bytes = self.read_vec(at, len).ok()?;
+                Map::new(bytes).ok()
+            })
+            .as_ref()
+    }
+
+    fn forward_bytes(&self) -> u64 {
+        self.forward
+            .get()
+            .and_then(Option::as_ref)
+            .map_or(0, |map| map.as_fst().as_bytes().len() as u64)
+    }
+
+    /// All four tables read back into the heap.
+    fn to_heap(&self) -> std::io::Result<HeapIdMaps> {
+        let forward = match self.forward_at {
+            None => None,
+            Some((at, len)) => Some(Map::new(self.read_vec(at, len)?).map_err(|error| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
+            })?),
+        };
+        let uids = self.read_vec(self.uids_at, self.uids_len)?;
+        let slots = u64::from(self.doc_slots);
+        let offsets = self
+            .read_vec(self.offsets_at, self.offset_count * 4)?
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| u32::from_le_bytes(*chunk))
+            .collect();
+        let documents = self
+            .read_vec(self.documents_at, slots * 8)?
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|chunk| u64::from_le_bytes(*chunk))
+            .collect();
+        Ok((forward, uids, offsets, documents))
+    }
+}
+
+/// Id maps read from an `ids-*.ids` file, with the structural checks the
+/// caller reports once the payload hash is verified.
+struct DecodedIdMaps {
+    maps: DenseIdMaps,
+    /// Offsets start at 0, never decrease, end at the uid bytes length,
+    /// one more than the slots, slots within `next_doc_id`.
+    shape_ok: bool,
+    /// Every `_source` slot points inside the persisted source store.
+    slots_ok: bool,
+}
+
+/// Historical decode: the four tables in the heap.
+fn decode_id_maps_in_heap(
+    ids: &mut FramedReader,
+    next_doc_id: u32,
+    slot_in_bounds: &dyn Fn(u64) -> bool,
+) -> Result<DecodedIdMaps, PersistError> {
+    let forward = match ids.get_u8()? {
+        0 => None,
+        1 => {
+            let bytes = ids.get_bytes()?;
+            Some(
+                Map::new(bytes)
+                    .map_err(|error| ids.corrupt(format!("invalid uid FST: {error}")))?,
+            )
+        }
+        other => return Err(ids.corrupt(format!("invalid option tag {other}"))),
+    };
+    let reverse_uids = ids.get_bytes()?;
+    let reverse_offsets = ids.get_u32s()?;
+    let documents = ids.get_u64s()?;
+    let shape_ok = if reverse_offsets.is_empty() {
+        documents.is_empty() && reverse_uids.is_empty()
+    } else {
+        reverse_offsets.len() == documents.len() + 1
+            && reverse_offsets[0] == 0
+            && reverse_offsets.windows(2).all(|pair| pair[0] <= pair[1])
+            && *reverse_offsets.last().expect("non-empty") as usize == reverse_uids.len()
+            && documents.len() <= next_doc_id as usize
+    };
+    let slots_ok = documents.iter().all(|&packed| slot_in_bounds(packed));
+    Ok(DecodedIdMaps {
+        maps: DenseIdMaps {
+            forward,
+            reverse_uids,
+            reverse_offsets,
+            documents,
+            disk: None,
+        },
+        shape_ok,
+        slots_ok,
+    })
+}
+
+/// Memory lot M4: the same payload streamed (hashed and checked exactly
+/// like the heap decode) but kept in the file; only the region offsets
+/// stay resident. The forward FST is checked when first loaded.
+fn decode_id_maps_on_disk(
+    ids: &mut FramedReader,
+    ids_path: &std::path::Path,
+    next_doc_id: u32,
+    slot_in_bounds: &dyn Fn(u64) -> bool,
+) -> Result<DecodedIdMaps, PersistError> {
+    let forward_at = match ids.get_u8()? {
+        0 => None,
+        1 => {
+            let len = ids.get_count(1)? as u64;
+            let at = ids.file_offset();
+            ids.visit_raw(len, 1, |_| Ok(()))?;
+            Some((at, len))
+        }
+        other => return Err(ids.corrupt(format!("invalid option tag {other}"))),
+    };
+    let uids_len = ids.get_count(1)? as u64;
+    let uids_at = ids.file_offset();
+    ids.visit_raw(uids_len, 1, |_| Ok(()))?;
+
+    let offset_count = ids.get_count(4)? as u64;
+    let offsets_at = ids.file_offset();
+    let mut first: Option<u32> = None;
+    let mut last: Option<u32> = None;
+    let mut monotonic = true;
+    ids.visit_raw(offset_count * 4, 4, |chunk| {
+        for bytes in chunk.as_chunks::<4>().0 {
+            let offset = u32::from_le_bytes(*bytes);
+            if first.is_none() {
+                first = Some(offset);
+            }
+            if last.is_some_and(|previous| offset < previous) {
+                monotonic = false;
+            }
+            last = Some(offset);
+        }
+        Ok(())
+    })?;
+
+    let doc_slots = ids.get_count(8)? as u64;
+    let documents_at = ids.file_offset();
+    let mut slots_ok = true;
+    ids.visit_raw(doc_slots * 8, 8, |chunk| {
+        for bytes in chunk.as_chunks::<8>().0 {
+            if !slot_in_bounds(u64::from_le_bytes(*bytes)) {
+                slots_ok = false;
+            }
+        }
+        Ok(())
+    })?;
+
+    let shape_ok = if offset_count == 0 {
+        doc_slots == 0 && uids_len == 0
+    } else {
+        offset_count == doc_slots + 1
+            && first == Some(0)
+            && monotonic
+            && last.map(u64::from) == Some(uids_len)
+            && doc_slots <= u64::from(next_doc_id)
+    };
+    let file = std::fs::File::open(ids_path).map_err(|error| PersistError::io(ids_path, error))?;
+    Ok(DecodedIdMaps {
+        maps: DenseIdMaps {
+            disk: Some(IdMapRegions {
+                file,
+                path: ids_path.to_path_buf(),
+                doc_slots: u32::try_from(doc_slots).unwrap_or(u32::MAX),
+                forward_at,
+                uids_at,
+                uids_len,
+                offsets_at,
+                offset_count,
+                documents_at,
+                forward: std::sync::OnceLock::new(),
+            }),
+            ..DenseIdMaps::default()
+        },
+        shape_ok,
+        slots_ok,
+    })
 }
 
 #[cfg(test)]
@@ -2748,12 +3085,12 @@ impl InMemoryIndex {
     /// sur `deleted_since_dense`) : un `doc_id` retire ne peut jamais
     /// redevenir vivant, donc court-circuiter ici est correct meme si un
     /// override `*_dirty` obsolete traine encore.
-    fn uid_for_doc_id(&self, doc_id: u32) -> Option<&str> {
+    fn uid_for_doc_id(&self, doc_id: u32) -> Option<std::borrow::Cow<'_, str>> {
         if self.deleted_since_dense.contains(&doc_id) {
             return None;
         }
         if let Some(uid) = self.reverse_dirty.get(&doc_id) {
-            return Some(uid.as_ref());
+            return Some(std::borrow::Cow::Borrowed(uid.as_ref()));
         }
         self.dense.uid(doc_id)
     }
@@ -3198,6 +3535,8 @@ impl InMemoryIndex {
             return;
         }
         self.dense_epoch += 1;
+        // Memory lot M4: both densify paths rebuild heap tables.
+        self.dense.materialize();
 
         let old_boundary = self.dense.doc_count();
         // Interference = un update OU un delete touchant un doc_id DEJA
@@ -3369,6 +3708,7 @@ impl InMemoryIndex {
             reverse_uids,
             reverse_offsets,
             documents,
+            disk: None,
         };
         self.forward_dirty.clear();
         self.forward_dirty.shrink_to_fit();
@@ -3479,6 +3819,7 @@ impl InMemoryIndex {
             reverse_uids,
             reverse_offsets,
             documents,
+            disk: None,
         };
         self.forward_dirty.clear();
         self.forward_dirty.shrink_to_fit();
@@ -3590,7 +3931,10 @@ impl InMemoryIndex {
                 .map(|(doc_ids, _freqs)| doc_ids)
                 .unwrap_or_default()
                 .into_iter()
-                .filter_map(|doc_id| self.uid_for_doc_id(doc_id).map(str::to_string))
+                .filter_map(|doc_id| {
+                    self.uid_for_doc_id(doc_id)
+                        .map(std::borrow::Cow::into_owned)
+                })
                 .collect();
         }
 
@@ -3602,7 +3946,10 @@ impl InMemoryIndex {
             // dirty overlay; `term_hits` keeps its public `Vec<String>`
             // contract, so the public id is materialised here (bounded by
             // the matched-doc set, not the full corpus).
-            .filter_map(|doc_id| self.uid_for_doc_id(doc_id).map(str::to_string))
+            .filter_map(|doc_id| {
+                self.uid_for_doc_id(doc_id)
+                    .map(std::borrow::Cow::into_owned)
+            })
             .collect()
     }
 
@@ -3682,7 +4029,10 @@ impl InMemoryIndex {
                 .prefix_postings(field, &normalized)
                 .map(|set| {
                     set.iter()
-                        .filter_map(|doc_id| self.uid_for_doc_id(doc_id).map(str::to_string))
+                        .filter_map(|doc_id| {
+                            self.uid_for_doc_id(doc_id)
+                                .map(std::borrow::Cow::into_owned)
+                        })
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
@@ -3706,7 +4056,10 @@ impl InMemoryIndex {
                 let doc_ids = self.index.term_prefix_doc_ids(field, &normalized);
                 let hits = doc_ids
                     .iter()
-                    .filter_map(|&doc_id| self.uid_for_doc_id(doc_id).map(str::to_string))
+                    .filter_map(|&doc_id| {
+                        self.uid_for_doc_id(doc_id)
+                            .map(std::borrow::Cow::into_owned)
+                    })
                     .collect::<Vec<_>>();
                 Some(hits)
             }
@@ -3915,7 +4268,10 @@ impl InMemoryIndex {
     fn match_hits(&self, field: &str, value: &str, require_all_terms: bool) -> Vec<String> {
         self.match_hits_internal(field, value, require_all_terms)
             .into_iter()
-            .filter_map(|doc_id| self.uid_for_doc_id(doc_id).map(str::to_string))
+            .filter_map(|doc_id| {
+                self.uid_for_doc_id(doc_id)
+                    .map(std::borrow::Cow::into_owned)
+            })
             .collect()
     }
 
@@ -5189,6 +5545,19 @@ impl AppState {
             .indices
             .get(index)
             .map_or(0, |data| data.index.terms_build_count())
+    }
+
+    /// Memory lot M4: whether the named index reads its id maps from its
+    /// persisted file (a reopen under `SURCH_IDMAP_DISK=1`, before any write).
+    pub fn index_id_maps_on_disk(&self, index: &str) -> bool {
+        let store = self
+            .store
+            .read()
+            .expect("in-memory API state lock should not be poisoned");
+        store
+            .indices
+            .get(index)
+            .is_some_and(|data| data.dense.disk.is_some())
     }
 
     /// Plan segments S2: number of sealed/active segments currently held
@@ -7440,7 +7809,12 @@ impl AppState {
             .dense
             .forward
             .as_ref()
-            .map_or(0, |map| map.as_fst().as_bytes().len() as u64);
+            .map_or(0, |map| map.as_fst().as_bytes().len() as u64)
+            + data
+                .dense
+                .disk
+                .as_ref()
+                .map_or(0, IdMapRegions::forward_bytes);
         // `forward_dirty` porte les octets UTF-8 de l'UID (cle) ; `reverse_dirty`
         // partage le MEME `Arc<str>` (voir `upsert_document_deferred`) donc ne
         // recompte que son en-tête `Arc`/overhead de bucket, pas les octets.
@@ -7812,16 +8186,37 @@ impl InMemoryIndex {
     }
 
     fn encode_id_maps(&self, out: &mut FramedWriter) -> Result<(), PersistError> {
-        match &self.dense.forward {
+        // Memory lot M4: disk-backed maps are read back for the copy (a
+        // rewrite without a write in between is rare: `densify`
+        // materializes first).
+        let read_back = match &self.dense.disk {
+            Some(disk) => Some(
+                disk.to_heap()
+                    .map_err(|error| PersistError::io(&disk.path, error))?,
+            ),
+            None => None,
+        };
+        let (forward, reverse_uids, reverse_offsets, documents) = match &read_back {
+            Some((forward, uids, offsets, documents)) => {
+                (forward.as_ref(), &uids[..], &offsets[..], &documents[..])
+            }
+            None => (
+                self.dense.forward.as_ref(),
+                &self.dense.reverse_uids[..],
+                &self.dense.reverse_offsets[..],
+                &self.dense.documents[..],
+            ),
+        };
+        match forward {
             Some(map) => {
                 out.put_u8(1)?;
                 out.put_bytes(map.as_fst().as_bytes())?;
             }
             None => out.put_u8(0)?,
         }
-        out.put_bytes(&self.dense.reverse_uids)?;
-        out.put_u32s(&self.dense.reverse_offsets)?;
-        out.put_u64s(&self.dense.documents)
+        out.put_bytes(reverse_uids)?;
+        out.put_u32s(reverse_offsets)?;
+        out.put_u64s(documents)
     }
 
     fn encode_meta(&self, out: &mut FramedWriter, version: u32) -> Result<(), PersistError> {
@@ -7896,57 +8291,38 @@ impl InMemoryIndex {
         meta.finish()?;
 
         let mut ids = open_framed_file(dir, &manifest.ids, IDMAP_KIND, FORMAT_VERSION)?;
-        let forward = match ids.get_u8()? {
-            0 => None,
-            1 => {
-                let bytes = ids.get_bytes()?;
-                Some(
-                    Map::new(bytes)
-                        .map_err(|error| ids.corrupt(format!("invalid uid FST: {error}")))?,
-                )
-            }
-            other => return Err(ids.corrupt(format!("invalid option tag {other}"))),
-        };
-        let reverse_uids = ids.get_bytes()?;
-        let reverse_offsets = ids.get_u32s()?;
-        let documents = ids.get_u64s()?;
         let ids_path = dir.join(&manifest.ids.name);
-        ids.finish()?;
-
-        // Structural checks before anything dereferences these tables.
-        let shape_ok = if reverse_offsets.is_empty() {
-            documents.is_empty() && reverse_uids.is_empty()
-        } else {
-            reverse_offsets.len() == documents.len() + 1
-                && reverse_offsets[0] == 0
-                && reverse_offsets.windows(2).all(|pair| pair[0] <= pair[1])
-                && *reverse_offsets.last().expect("non-empty") as usize == reverse_uids.len()
-                && documents.len() <= next_doc_id as usize
-        };
-        if !shape_ok || live_count > next_doc_id {
-            return Err(PersistError::corrupt(
-                &ids_path,
-                "id maps disagree with the index counters",
-            ));
-        }
-        for &packed in &documents {
-            let Some((offset, length, codec)) = unpack_document_slot(packed) else {
-                continue;
-            };
-            let in_bounds = match codec {
+        let slot_in_bounds = |packed: u64| match unpack_document_slot(packed) {
+            None => true,
+            Some((offset, length, codec)) => match codec {
                 SOURCE_CODEC_BLOCK => {
                     let (block_id, _) = unpack_block_locator(offset);
                     (block_id as usize) < blocks.len()
                 }
                 _ => offset.saturating_add(u64::from(length)) <= manifest.source_len,
-            };
-            if !in_bounds {
-                return Err(PersistError::corrupt(
-                    &ids_path,
-                    "a _source slot points outside the persisted source store",
-                ));
-            }
+            },
+        };
+        let decoded = if idmap_disk_enabled() {
+            decode_id_maps_on_disk(&mut ids, &ids_path, next_doc_id, &slot_in_bounds)?
+        } else {
+            decode_id_maps_in_heap(&mut ids, next_doc_id, &slot_in_bounds)?
+        };
+        ids.finish()?;
+        // Structural checks before anything dereferences these tables
+        // (reported after the payload hash, as before M4).
+        if !decoded.shape_ok || live_count > next_doc_id {
+            return Err(PersistError::corrupt(
+                &ids_path,
+                "id maps disagree with the index counters",
+            ));
         }
+        if !decoded.slots_ok {
+            return Err(PersistError::corrupt(
+                &ids_path,
+                "a _source slot points outside the persisted source store",
+            ));
+        }
+        let dense = decoded.maps;
         for &entry in &blocks {
             let (file_offset, compressed_len) = unpack_block_dir_entry(entry);
             if file_offset.saturating_add(u64::from(compressed_len)) > manifest.source_len {
@@ -7971,12 +8347,7 @@ impl InMemoryIndex {
             source_chunks: manifest.source_chunks.clone(),
         };
         let index = InMemoryIndex {
-            dense: DenseIdMaps {
-                forward,
-                reverse_uids,
-                reverse_offsets,
-                documents,
-            },
+            dense,
             live_count,
             source_store,
             next_doc_id,
