@@ -2906,6 +2906,27 @@ impl DocumentIndex {
         self.prefix_disk.is_some()
     }
 
+    /// Memory lot M3: the prefix postings left on disk read back into heap
+    /// sets (`None` when they are already in the heap), for a writer that
+    /// reads them before taking its write lock.
+    pub fn prefix_postings_read_back(
+        &self,
+    ) -> Option<surch_store::persist::Result<BTreeMap<String, BTreeMap<String, RoaringDocSet>>>>
+    {
+        self.prefix_disk.as_ref().map(|disk| disk.to_heap())
+    }
+
+    /// Memory lot M3: installs [`Self::prefix_postings_read_back`]'s sets,
+    /// unless the postings are no longer on disk.
+    pub fn install_prefix_postings(
+        &mut self,
+        heap: BTreeMap<String, BTreeMap<String, RoaringDocSet>>,
+    ) {
+        if self.prefix_disk.take().is_some() {
+            self.prefix_postings = heap;
+        }
+    }
+
     /// Memory lot M3: read prefix postings left on disk back into the heap,
     /// before a write mutates them. Panics if the file cannot be read: the
     /// write would otherwise drop every persisted prefix posting.
