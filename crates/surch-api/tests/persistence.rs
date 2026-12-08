@@ -376,7 +376,21 @@ fn assert_same(label: &str, calls: &[Call], before: &[(u16, Vec<u8>)], after: &[
 
 #[tokio::test]
 async fn reopen_serves_byte_identical_responses() {
-    let dir = TestDir::new("roundtrip");
+    round_trip("roundtrip", false).await;
+}
+
+/// Memory lot M4: the same gate with the id maps read from their persisted
+/// file. The override is process-wide, so other tests of this binary that
+/// reopen meanwhile read from disk too, which must not change a response.
+#[tokio::test]
+async fn reopen_with_id_maps_on_disk_serves_byte_identical_responses() {
+    surch_api::state::set_idmap_disk_override(Some(true));
+    round_trip("roundtrip-idmap-disk", true).await;
+    surch_api::state::set_idmap_disk_override(None);
+}
+
+async fn round_trip(tag: &str, id_maps_on_disk: bool) {
+    let dir = TestDir::new(tag);
     let calls = battery();
 
     let (router, app) = open(dir.path());
@@ -413,6 +427,9 @@ async fn reopen_serves_byte_identical_responses() {
         segments,
         "segment layout survives"
     );
+    if id_maps_on_disk {
+        assert!(app.index_id_maps_on_disk("deces"), "deces reopened on disk");
+    }
     let after = record(&router, &calls).await;
     assert_same("first reopen", &calls, &before, &after);
     // Proof that nothing was re-analysed: no term dictionary was built by
@@ -432,6 +449,12 @@ async fn reopen_serves_byte_identical_responses() {
     .await;
     let second = record(&router, &calls).await;
     assert_ne!(second, after, "the extra writes must be visible");
+    if id_maps_on_disk {
+        // A write materializes the maps back into the heap; the untouched
+        // index keeps reading from disk.
+        assert!(!app.index_id_maps_on_disk("places"));
+        assert!(app.index_id_maps_on_disk("deces"));
+    }
     drop(router);
     drop(app);
 
