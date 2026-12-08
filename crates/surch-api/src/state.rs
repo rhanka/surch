@@ -1663,6 +1663,10 @@ mod p1a_fused_must_tests {
     }
 }
 
+/// Memory lot M4: id map tables read back from disk since the process started.
+static ID_MAP_MATERIALIZATIONS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Shared in-memory API state used by API handlers.
 #[derive(Clone, Default)]
 pub struct AppState {
@@ -2128,7 +2132,16 @@ impl IdMapRegions {
         self.read_or_fail(self.offsets_at + u64::from(doc_id) * 4, &mut pair);
         let start = u32::from_le_bytes(pair[..4].try_into().expect("4 bytes"));
         let end = u32::from_le_bytes(pair[4..].try_into().expect("4 bytes"));
-        let mut bytes = vec![0u8; end.saturating_sub(start) as usize];
+        // Bounds re-checked on every read (review P1): a file changed after
+        // open must fail the request, never size a huge allocation.
+        if start >= end || u64::from(end) > self.uids_len {
+            panic!(
+                "{}: uid offsets {start}..{end} of doc {doc_id} outside 0..{}",
+                self.path.display(),
+                self.uids_len
+            );
+        }
+        let mut bytes = vec![0u8; (end - start) as usize];
         self.read_or_fail(self.uids_at + u64::from(start), &mut bytes);
         // Same answer as the heap decode for a non-UTF-8 uid.
         String::from_utf8(bytes).ok()
@@ -5709,11 +5722,20 @@ impl AppState {
     /// They are read back from disk BEFORE the write lock is taken, under the
     /// read lock: a storage fault then fails the request (500 from the
     /// panic layer) without poisoning the store lock, and the index keeps
-    /// serving from disk. Two concurrent first writes may both read; the
-    /// second install is skipped.
+    /// serving from disk. Materializations run one at a time (review P0):
+    /// concurrent first writes wait for the first one, then find the maps
+    /// already in the heap, so at most one copy of the tables is built.
     /// Memory lot M3: the prefix postings left on disk (`SURCH_PREFIX_DISK=1`)
     /// are read back the same way.
     fn bring_id_maps_to_heap(&self, index: &str) {
+        static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        // Cheap check first: an index in the heap never waits.
+        if !self.index_id_maps_on_disk(index) && !self.index_prefix_postings_on_disk(index) {
+            return;
+        }
+        let _one = ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (ids, prefixes) = {
             let store = self
                 .store
@@ -5723,9 +5745,11 @@ impl AppState {
                 return;
             };
             let ids = data.dense.disk.as_ref().map(|disk| {
-                disk.to_heap().unwrap_or_else(|error| {
+                let heap = disk.to_heap().unwrap_or_else(|error| {
                     panic!("{}: id maps unreadable: {error}", disk.path.display())
-                })
+                });
+                ID_MAP_MATERIALIZATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                (heap, disk.path.clone())
             });
             let prefixes = data.index.prefix_postings_read_back().map(|heap| {
                 heap.unwrap_or_else(|error| panic!("prefix postings unreadable: {error}"))
@@ -5740,8 +5764,15 @@ impl AppState {
             .write()
             .expect("in-memory API state lock should not be poisoned");
         if let Some(data) = store.indices.get_mut(index) {
-            if let Some(heap) = ids {
-                if data.dense.disk.is_some() {
+            // Installed only into the maps it was read from (review P1:
+            // never into an index replaced in the meantime).
+            if let Some((heap, read_from)) = ids {
+                if data
+                    .dense
+                    .disk
+                    .as_ref()
+                    .is_some_and(|disk| disk.path == read_from)
+                {
                     data.dense.install(heap);
                 }
             }
@@ -5749,6 +5780,12 @@ impl AppState {
                 data.index.install_prefix_postings(heap);
             }
         }
+    }
+
+    /// Memory lot M4: id map tables read back from disk into the heap since
+    /// the process started (tests check concurrent first writes build one).
+    pub fn id_map_materializations() -> usize {
+        ID_MAP_MATERIALIZATIONS.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Memory lot M4: whether the named index reads its id maps from its

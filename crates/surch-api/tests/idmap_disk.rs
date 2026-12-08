@@ -444,6 +444,65 @@ async fn id_maps_on_disk_answer_fail_and_write_like_the_heap() {
     drop(disk_router);
     drop(disk_app);
 
+    // Several concurrent first writes: one materialization, every write
+    // applied (review P0: never one copy of the tables per writer).
+    let writers_dir = TestDir::new("writers");
+    {
+        let (router, _app) = open(writers_dir.path(), false);
+        load(&router).await;
+    }
+    let (router, app) = open(writers_dir.path(), true);
+    let built_before = AppState::id_map_materializations();
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(6));
+    let mut writers = Vec::new();
+    for writer in 0..6 {
+        let router = router.clone();
+        let barrier = barrier.clone();
+        writers.push(tokio::spawn(async move {
+            barrier.wait().await;
+            send(
+                &router,
+                &Call::json(
+                    Method::PUT,
+                    &format!("/big/_doc/w{writer}"),
+                    json!({"NOM": "WRITER", "AGE": writer}),
+                ),
+            )
+            .await
+        }));
+    }
+    for writer in writers {
+        let (status, body) = writer.await.expect("writer task");
+        assert!(
+            status == 200 || status == 201,
+            "concurrent first write: {status} {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+    assert_eq!(
+        AppState::id_map_materializations() - built_before,
+        1,
+        "concurrent first writes build the heap tables once"
+    );
+    assert!(!app.index_id_maps_on_disk("big"));
+    must(
+        &router,
+        Call::json(Method::POST, "/big/_refresh", Value::Null),
+    )
+    .await;
+    let (status, body) = send(
+        &router,
+        &Call::search(
+            json!({"query": {"match": {"NOM": "writer"}}, "size": 0, "track_total_hits": true}),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let total = serde_json::from_slice::<Value>(&body).unwrap()["hits"]["total"]["value"].clone();
+    assert_eq!(total, json!(6), "every concurrent write applied");
+    drop(router);
+    drop(app);
+
     // Storage fault: the ids file loses its regions under a reopened index.
     let fault_dir = TestDir::new("fault");
     {
