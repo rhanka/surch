@@ -610,6 +610,24 @@ Owner decisions relayed by matchid (2026-11-16):
     first). 28.9 M reopen: RssAnon 3.20 -> 2.46 GB, jemalloc allocated
     3.29 -> 2.55 GB, no reindex. es-oracle 47718179729 unchanged. GPT-6.2
     review: GO, test gaps F3/F4 closed.
+  - [ ] Memory lots M2 + M4 for matchID (request 2026-12-08, 72 h, owner
+    decision 2026-12-11): target floor < ~1.5 GiB with p95 and parity not
+    worse; image digest to matchid only then.
+    - [x] M2 coded (`mem-m2` `efec59a`): no run-sized zero norms column
+      for fields without norms (merge), zero-only columns reopen empty.
+    - [x] M4 coded (`mem-m4` `902d840`): `SURCH_IDMAP_DISK=1` keeps the id
+      maps of a reopened index in `ids-*.ids` (streamed, hashed, checked
+      at open), `pread` per hit, forward FST lazy, heap again on write.
+    - [ ] Build + tests + clippy (blocked: owner build freeze while the
+      disk is under 50 GB free).
+    - [ ] 28.9 M reopen anon and OOM floor at 4608 / 2560 / 2048, A/B vs
+      `4a578ce` (p95, link), then review and figures to matchid.
+  - [ ] `agg-shared-walk` review 1 NO-GO (memory of the walk memo):
+    fix coded `43350a9` (ordinals kept only for a later composite, at
+    most the largest composite's source count, released before each
+    composite; targeted tests); build, tests, `memory.peak`, re-review.
+  - [ ] Test temp dirs fix coded (`test-tempdir-cleanup` `b158d59`), build
+    pending.
   - [ ] Bulk-link 22x below ES (1.36-2.16 rows/s vs 30.5 on vm1).
     Measured on the 28.9 M index, 1 CPU, 4608 MiB, 100 link rows, single
     stream (cold = fresh container), surch baseline `3b0f292`:
@@ -763,6 +781,17 @@ Owner decisions relayed by matchid (2026-11-16):
       end 2.37 GB, 28 917 511 docs, 0 errors, no OOM.
     - [ ] Same-VM replay against ES 8.6.1 (vm1 or the Scaleway campaign
       VM), with ES memory, carried by matchid.
+    - [x] matchID campaign v1 results (2026-12-08, image `e6d4355b`, Scaleway
+      1 CPU / 4608 MiB, 28.9 M; matchID `campaign-v1/analysis-{a,b}.md`):
+      indexing 30x500 1.055x ES (serial 0.897x); search p95 1.121x ES
+      (2 753 ms), forms over 1.05: agg_last_sex_birthdate 1.65x,
+      adv_name_no_fuzzy 1.49x, adv_name_birthcity_sex 1.24x,
+      agg_q_departments 1.22x, adv_name_typo 1.15x; p50 0.54x; link 1.21x
+      (37.5 rows/s on B'); memory floor 3 072 MiB (OOM at 2 560, anon
+      ~2.55 GiB), ES <= 1 GiB (not a valid floor: host cache), ratio >= 3;
+      parity 53/62 HTTP identical, 0 diff attributable to Surch, birthDate
+      cardinality 7 038 vs 7 067 (ES HLL++ above 3 000 distinct). Verdict:
+      NO-GO on the owner bar; owner decision 2026-12-11.
   - [ ] Broad non-top-K queries (non-fuzzy multi-term match, date prefix
     alone) OOM at 4608: the general path hydrates every match.
   - [ ] Real query mix per form (search, link, aggs), no aggregate ratio.
