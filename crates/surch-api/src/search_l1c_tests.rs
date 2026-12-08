@@ -332,6 +332,15 @@ fn composite_sets() -> Vec<Vec<(&'static str, &'static str)>> {
             ("sex", "SEXE"),
             ("lastName", "NOM.raw"),
         ],
+        // deces-backend `agg_last_sex_birthdate`: each source field also
+        // carries a `cardinality` (page 0), read once per request.
+        vec![("sex", "SEXE"), ("birthDate", "DATE_NAISSANCE_NORM")],
+        // `agg_q_departments` shape (the corpus has no birth department).
+        vec![
+            ("deathDepartment", "DEPARTEMENT_DECES"),
+            ("deathAge", "AGE_DECES"),
+            ("sex", "SEXE"),
+        ],
     ]
 }
 
