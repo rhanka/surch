@@ -740,7 +740,14 @@ Owner decisions relayed by matchid (2026-11-16):
         folded into draft 2 (explicit field list, read strategy by pages
         touched, semantic equivalence, seal / merge / reload consistency,
         sentinel-aware widths, absolute gates).
-      - [ ] Read the real dict sizes of the five fields at 28.9 M.
+      - [x] Read the real dict sizes of the five fields at 28.9 M
+        (2026-12-08, image `4a578ce`, exact `cardinality` over the whole
+        index): `SEXE` 2, `DATE_NAISSANCE_NORM` 52 582,
+        `DEPARTEMENT_NAISSANCE` 110, `DEPARTEMENT_DECES` 113, `AGE_DECES`
+        126. Widths with the sentinel: u8 for four fields (SEXE 2 bits
+        once bit-packed), u16 for the date (52 583 <= 65 535; per-segment
+        dicts are subsets). Columns ~174 MB on disk. Missing-value counts
+        not read (`missing` aggregation not implemented in Surch).
       - [ ] Branch `agg-columns`: write-time columns (seal, merge, spill,
         reload, META), narrowed codes, setting `index.surch.agg_columns`.
       - [ ] Sparse reader (pages touched -> sparse / merged / sequential)
