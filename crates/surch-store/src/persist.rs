@@ -488,7 +488,7 @@ impl FramedReader {
         if len > self.remaining {
             return Err(self.corrupt("payload ends before the declared structure"));
         }
-        let mut buf = vec![0u8; IO_BUF.min(len as usize)];
+        let mut buf = vec![0u8; IO_BUF.min(usize::try_from(len).unwrap_or(usize::MAX))];
         let mut left = len;
         while left > 0 {
             let take = left.min(IO_BUF as u64) as usize;
