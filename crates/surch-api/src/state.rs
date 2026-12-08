@@ -2130,6 +2130,31 @@ impl IdMapRegions {
             .map_or(0, |map| map.as_fst().as_bytes().len() as u64)
     }
 
+    /// `count` little-endian values of `N` bytes from `at`, read by blocks.
+    fn read_values<const N: usize, T>(
+        &self,
+        at: u64,
+        count: u64,
+        decode: fn([u8; N]) -> T,
+    ) -> std::io::Result<Vec<T>> {
+        const BLOCK: usize = 1 << 20;
+        let count = usize::try_from(count).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "region too large")
+        })?;
+        let mut values = Vec::with_capacity(count);
+        let mut buf = vec![0u8; BLOCK.min(count.saturating_mul(N))];
+        let per_block = (BLOCK / N).max(1);
+        let mut done = 0usize;
+        while done < count {
+            let take = per_block.min(count - done);
+            let bytes = &mut buf[..take * N];
+            pread_exact(&self.file, bytes, at + (done * N) as u64)?;
+            values.extend(bytes.as_chunks::<N>().0.iter().map(|chunk| decode(*chunk)));
+            done += take;
+        }
+        Ok(values)
+    }
+
     /// All four tables read back into the heap.
     fn to_heap(&self) -> std::io::Result<HeapIdMaps> {
         let forward = match self.forward_at {
@@ -2139,21 +2164,13 @@ impl IdMapRegions {
             })?),
         };
         let uids = self.read_vec(self.uids_at, self.uids_len)?;
-        let slots = u64::from(self.doc_slots);
-        let offsets = self
-            .read_vec(self.offsets_at, self.offset_count * 4)?
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|chunk| u32::from_le_bytes(*chunk))
-            .collect();
-        let documents = self
-            .read_vec(self.documents_at, slots * 8)?
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|chunk| u64::from_le_bytes(*chunk))
-            .collect();
+        // Review P1.2: decoded by blocks, no raw copy of a whole table.
+        let offsets = self.read_values(self.offsets_at, self.offset_count, u32::from_le_bytes)?;
+        let documents = self.read_values(
+            self.documents_at,
+            u64::from(self.doc_slots),
+            u64::from_le_bytes,
+        )?;
         Ok((forward, uids, offsets, documents))
     }
 }
@@ -2226,7 +2243,15 @@ fn decode_id_maps_on_disk(
         1 => {
             let len = ids.get_count(1)? as u64;
             let at = ids.file_offset();
-            ids.visit_raw(len, 1, |_| Ok(()))?;
+            // Review P0.1: the FST is checked at open like the heap decode
+            // does (`Map::new`), then dropped; it is loaded again on the
+            // first id-addressed call.
+            let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
+            ids.visit_raw(len, 1, |chunk| {
+                bytes.extend_from_slice(chunk);
+                Ok(())
+            })?;
+            Map::new(bytes).map_err(|error| ids.corrupt(format!("invalid uid FST: {error}")))?;
             Some((at, len))
         }
         other => return Err(ids.corrupt(format!("invalid option tag {other}"))),
@@ -3615,9 +3640,11 @@ impl InMemoryIndex {
             // deja a jour, evite un rescan O(doc_count) inutile.
             return;
         }
-        self.dense_epoch += 1;
-        // Memory lot M4: both densify paths rebuild heap tables.
+        // Memory lot M4: both densify paths rebuild heap tables (normally
+        // already done before the write lock, see
+        // `AppState::bring_id_maps_to_heap`); the epoch moves after.
         self.dense.materialize();
+        self.dense_epoch += 1;
 
         let old_boundary = self.dense.doc_count();
         // Interference = un update OU un delete touchant un doc_id DEJA
