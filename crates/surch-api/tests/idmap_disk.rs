@@ -183,7 +183,7 @@ fn doc(i: usize, generation: &str) -> String {
         "{{\"index\":{{\"_index\":\"big\",\"_id\":\"d{i:05}\"}}}}\n{}\n",
         json!({
             "NOM": NAMES[i % NAMES.len()],
-            "SEXE": if i % 2 == 0 { "M" } else { "F" },
+            "SEXE": if i.is_multiple_of(2) { "M" } else { "F" },
             "DEP": format!("{:02}", i % 37),
             "DATE": format!("19{:02}{:02}{:02}", 20 + i % 60, 1 + i % 12, 1 + i % 28),
             "AGE": i % 101,
