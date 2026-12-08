@@ -3297,6 +3297,8 @@ impl DocumentIndex {
 /// segment, or be entirely absent from a source), so segment `i`'s bytes
 /// always land at the SAME local offset the run's doc_id offset uses for
 /// `live_docs`/`subfield_values` below.
+/// A field with no recorded length anywhere in the run (no norms) keeps an
+/// empty column (memory lot M2): offsets only matter for non-zero bytes.
 fn merge_field_stats(run: &[Arc<Segment>]) -> BTreeMap<String, FieldLengthStats> {
     let mut field_names: BTreeSet<&str> = BTreeSet::new();
     for segment in run {
@@ -3305,7 +3307,21 @@ fn merge_field_stats(run: &[Arc<Segment>]) -> BTreeMap<String, FieldLengthStats>
 
     let mut merged = BTreeMap::new();
     for field in field_names {
+        // Memory lot M2: a field without any recorded length in the run
+        // (no norms: keyword, date, numeric) keeps an empty column instead
+        // of a run-sized one of zeros; readers treat "empty" and "0" alike
+        // (`doc_len` filters `byte > 0` behind `.get`).
+        let any_length = run.iter().any(|segment| {
+            segment
+                .field_stats
+                .get(field)
+                .is_some_and(|stats| stats.doc_len_dense().iter().any(|&byte| byte > 0))
+        });
         let mut doc_len_dense: Vec<u8> = Vec::new();
+        if any_length {
+            // Exact fit: no growth slack on a run-sized column.
+            doc_len_dense.reserve_exact(run.iter().map(|segment| segment.doc_count as usize).sum());
+        }
         let mut doc_count = 0u64;
         let mut total_terms = 0u64;
         let mut min_doc_len = 0u64;
@@ -3328,13 +3344,18 @@ fn merge_field_stats(run: &[Arc<Segment>]) -> BTreeMap<String, FieldLengthStats>
                         "a sealed segment's doc_len_dense never exceeds its doc_count \
                          (resize-on-write is bounded by the local ids merge_analyzed wrote)"
                     );
+                    if !any_length {
+                        continue;
+                    }
                     doc_len_dense.extend_from_slice(bytes);
                     if bytes.len() < segment_len {
                         doc_len_dense.resize(doc_len_dense.len() + (segment_len - bytes.len()), 0);
                     }
                 }
                 None => {
-                    doc_len_dense.resize(doc_len_dense.len() + segment_len, 0);
+                    if any_length {
+                        doc_len_dense.resize(doc_len_dense.len() + segment_len, 0);
+                    }
                 }
             }
         }
@@ -5077,6 +5098,72 @@ mod tests {
             DOC_COUNT as usize + 1,
             "fanin=0 must never merge"
         );
+    }
+
+    /// Global `doc_len` of `field` read through the per-segment columns.
+    fn global_doc_len(index: &DocumentIndex, field: &str, doc: u32) -> Option<u64> {
+        index
+            .field_stats_segments(field)
+            .into_iter()
+            .rev()
+            .find(|(base, _)| *base <= doc)
+            .and_then(|(base, stats)| stats.doc_len(doc - base))
+    }
+
+    #[test]
+    fn merge_keeps_no_norms_columns_empty_and_pads_text_gaps() {
+        // Memory lot M2. `NOM.raw` (keyword, no norms) records no length:
+        // its merged column stays empty instead of run-sized zeros. `NOM`
+        // (text) is absent from every odd document's segment: its merged
+        // column keeps the zero padding there so offsets do not shift.
+        const DOC_COUNT: u32 = 12;
+        let mapping = nom_multi_field_mapping();
+        let build = |fanin: usize| {
+            let mut index = DocumentIndex::new();
+            index.set_flush_budget_bytes_override(Some(1));
+            index.set_merge_fanin_override(fanin);
+            for doc_id in 0..DOC_COUNT {
+                let fields: Vec<(&str, &str)> = if doc_id % 2 == 0 {
+                    vec![("NOM", "Dupont Martin"), ("BODY", "commun")]
+                } else {
+                    vec![("BODY", "commun lorem ipsum")]
+                };
+                index
+                    .add_documents_with_mapping_deferred([(doc_id, fields)], &mapping)
+                    .expect("doc indexes");
+                index.maybe_flush_by_budget();
+            }
+            index.materialize_terms_and_finalize_postings();
+            index
+        };
+        let merged = build(3);
+        let oracle = build(0);
+        assert!(merged.segment_count() < oracle.segment_count());
+
+        let raw = merged.field_stats_segments("NOM.raw");
+        assert!(!raw.is_empty(), "NOM.raw keeps its BM25 counters");
+        for (base, stats) in raw {
+            assert!(
+                stats.doc_len_dense().is_empty(),
+                "segment at {base}: no-norms column must stay empty"
+            );
+        }
+        assert_eq!(
+            merged.field_stats_aggregated("NOM.raw"),
+            oracle.field_stats_aggregated("NOM.raw")
+        );
+        for field in ["NOM", "BODY"] {
+            for doc in 0..DOC_COUNT {
+                assert_eq!(
+                    global_doc_len(&merged, field, doc),
+                    global_doc_len(&oracle, field, doc),
+                    "{field} doc {doc}"
+                );
+            }
+        }
+        assert_eq!(global_doc_len(&merged, "NOM", 0), Some(2));
+        assert_eq!(global_doc_len(&merged, "NOM", 1), None);
+        assert_eq!(global_doc_len(&merged, "NOM", 10), Some(2));
     }
 
     #[test]
