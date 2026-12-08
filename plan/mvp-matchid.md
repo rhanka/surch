@@ -734,10 +734,22 @@ Owner decisions relayed by matchid (2026-11-16):
         general path's random `_source` reads thrash the page cache at
         4 608 MiB while the sequential walk stays cached. (Host load
         16-31 from other sessions during the runs: A/B interleaved.)
-      - [ ] Next lever: make the walk proportional to the matched set
-        (per-document ordinals for the aggregated keyword / date fields,
-        memory cost to size against the 0.5 x ES budget) or skip postings
-        blocks with no matched document; to be designed before coding.
+      - [x] Design: per-document code columns for an explicit list of
+        aggregated fields (`.remote/agg-columns-design.md`, draft 2);
+        design review 1 (ChatGPT 6.2 xhigh): GO with corrections, P0
+        folded into draft 2 (explicit field list, read strategy by pages
+        touched, semantic equivalence, seal / merge / reload consistency,
+        sentinel-aware widths, absolute gates).
+      - [ ] Read the real dict sizes of the five fields at 28.9 M.
+      - [ ] Branch `agg-columns`: write-time columns (seal, merge, spill,
+        reload, META), narrowed codes, setting `index.surch.agg_columns`.
+      - [ ] Sparse reader (pages touched -> sparse / merged / sequential)
+        and doc-values aggregation path on the columns.
+      - [ ] Property tests: column path == postings walk == `_source`.
+      - [ ] Re-index the 28.9 M volume with the setting; load test A/B vs
+        `4a578ce`, >= 5 interleaved pairs, refaults / PSI recorded;
+        absolute gates (p95 <= 2.31 s, link >= 30.5 rows/s, no OOM).
+      - [ ] Code review, then merge; image only after the matchID campaign.
     - [x] Candidate image sent to matchid (2026-12-07): main `4a578ce`,
       `ghcr.io/rhanka/surch@sha256:e6d4355b…`; confirmation replay on the
       exact image: search p95 2.07 s, p99 2.75 s, link 50.4 rows/s, anon
