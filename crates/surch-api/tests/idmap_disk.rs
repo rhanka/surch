@@ -286,6 +286,9 @@ fn battery() -> Vec<Call> {
         ),
         Call::search(json!({"size": 0, "query": {"prefix": {"BIRTH": "1960"}},
             "aggs": {"sexe": {"terms": {"field": "SEXE"}}}})),
+        // Outside min_chars..=max_chars (3 and 7 chars): no prefix postings.
+        Call::search(json!({"query": {"prefix": {"BIRTH": "195"}}, "size": 7})),
+        Call::search(json!({"query": {"prefix": {"BIRTH": "1955031"}}, "size": 7})),
         Call::json(
             Method::POST,
             "/big/_mget",
@@ -332,6 +335,19 @@ fn open(dir: &Path, id_maps_on_disk: bool) -> (Router, AppState) {
     assert_eq!(app.index_id_maps_on_disk("big"), id_maps_on_disk);
     assert_eq!(app.index_prefix_postings_on_disk("big"), id_maps_on_disk);
     (router, app)
+}
+
+fn meta_file(dir: &Path) -> PathBuf {
+    let index_dir = std::fs::read_dir(dir.join("indices"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.file_name().is_some_and(|name| name == "i-big"))
+        .expect("index directory");
+    std::fs::read_dir(index_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "meta"))
+        .expect("meta file")
 }
 
 fn ids_file(dir: &Path) -> PathBuf {
@@ -549,6 +565,112 @@ async fn id_maps_on_disk_answer_fail_and_write_like_the_heap() {
         &before[..5],
         &record(&router, aggs_only).await,
     );
+
+    // Memory lot M3: prefix postings on disk. A storage fault on the state
+    // file fails the prefix queries (generic 500, the failing `_msearch`
+    // item only), is never cached, and the answers match the heap under a
+    // cache of 0 and of 64 MiB, cold and warm, with concurrent queries.
+    let prefixed: Vec<usize> = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, call)| call.body.contains("BIRTH"))
+        .map(|(at, _)| at)
+        .collect();
+    let prefix_calls: Vec<Call> = prefixed.iter().map(|&at| calls[at].clone()).collect();
+    let prefix_before: Vec<(u16, Vec<u8>)> =
+        prefixed.iter().map(|&at| before[at].clone()).collect();
+    assert_eq!(prefix_calls.len(), 5, "prefix calls of the battery");
+    let m3_dir = TestDir::new("m3");
+    {
+        let (router, _app) = open(m3_dir.path(), false);
+        load(&router).await;
+    }
+    let (router, app) = open(m3_dir.path(), true);
+    let meta = meta_file(m3_dir.path());
+    let original = std::fs::read(&meta).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&meta)
+        .unwrap()
+        .set_len(64)
+        .unwrap();
+    let in_postings = Call::search(json!({"query": {"prefix": {"BIRTH": "1955"}}, "size": 7}));
+    let (status, body) = send(&router, &in_postings).await;
+    let body = String::from_utf8_lossy(&body).into_owned();
+    assert_eq!(
+        status, 500,
+        "prefix query on a truncated state file: {body}"
+    );
+    assert!(
+        !body.contains(&m3_dir.path().display().to_string()),
+        "no server path in the answer: {body}"
+    );
+    let msearch = Call {
+        method: Method::POST,
+        path: "/_msearch".to_owned(),
+        body: concat!(
+            "{\"index\":\"big\"}\n",
+            "{\"query\":{\"prefix\":{\"BIRTH\":\"1956\"}},\"size\":3}\n",
+            "{\"index\":\"big\"}\n",
+            "{\"query\":{\"term\":{\"GEN\":\"second\"}},\"size\":3}\n"
+        )
+        .to_owned(),
+        ndjson: true,
+    };
+    let (status, body) = send(&router, &msearch).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let items = serde_json::from_slice::<Value>(&body).unwrap()["responses"].clone();
+    assert_eq!(items[0]["status"], json!(500), "failing item: {items}");
+    assert_eq!(
+        items[1]["status"],
+        json!(200),
+        "other item answers: {items}"
+    );
+    // Same inode written back: the next query reads it, the failure was not
+    // cached, and the store lock is still usable.
+    {
+        use std::io::{Seek, Write};
+        let mut file = std::fs::OpenOptions::new().write(true).open(&meta).unwrap();
+        file.seek(std::io::SeekFrom::Start(0)).unwrap();
+        file.write_all(&original).unwrap();
+    }
+    for (label, cache_mb) in [
+        ("cache 0", Some(0)),
+        ("cache 64 cold", Some(64)),
+        ("cache 64 warm", Some(64)),
+    ] {
+        surch_index::document_index::set_prefix_cache_override(cache_mb);
+        assert_same(
+            label,
+            &prefix_calls,
+            &prefix_before,
+            &record(&router, &prefix_calls).await,
+        );
+    }
+    let mut readers = Vec::new();
+    for _ in 0..8 {
+        let router = router.clone();
+        let prefix_calls = prefix_calls.clone();
+        readers.push(tokio::spawn(
+            async move { record(&router, &prefix_calls).await },
+        ));
+    }
+    for reader in readers {
+        let answers = reader.await.expect("reader task");
+        assert_same(
+            "concurrent prefix queries",
+            &prefix_calls,
+            &prefix_before,
+            &answers,
+        );
+    }
+    assert!(
+        app.index_prefix_postings_on_disk("big"),
+        "reads leave them on disk"
+    );
+    surch_index::document_index::set_prefix_cache_override(None);
+    drop(router);
+    drop(app);
     surch_api::state::set_idmap_disk_override(None);
     surch_api::state::set_prefix_disk_override(None);
 }

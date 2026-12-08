@@ -6602,8 +6602,7 @@ struct SearchScoringContext<'a> {
     /// Link lot 2: per `prefix` clause that [`prefix_is_exact`] accepts
     /// (keyed by [`prefix_clause_key`]), its postings (`None`: no document
     /// holds the prefix). A non-required such clause scores by membership.
-    exact_prefixes:
-        HashMap<String, Option<std::borrow::Cow<'a, surch_index::roaring::RoaringDocSet>>>,
+    exact_prefixes: HashMap<String, Option<surch_index::document_index::PrefixSet<'a>>>,
     /// L7: the scoring plan of the query the context was built for, and
     /// that query's address (see [`Self::plan_for`]).
     plan: Option<ScorePlan>,
