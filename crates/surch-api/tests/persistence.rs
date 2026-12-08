@@ -374,9 +374,17 @@ fn assert_same(label: &str, calls: &[Call], before: &[(u16, Vec<u8>)], after: &[
     }
 }
 
+/// The id-map mode override is process-wide: the two round trips below
+/// set it explicitly and never overlap, so each exercises its own mode
+/// (review P1.4).
+static ID_MAP_MODE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn reopen_serves_byte_identical_responses() {
+    let _mode = ID_MAP_MODE.lock().await;
+    surch_api::state::set_idmap_disk_override(Some(false));
     round_trip("roundtrip", false).await;
+    surch_api::state::set_idmap_disk_override(None);
 }
 
 /// Memory lot M4: the same gate with the id maps read from their persisted
@@ -384,6 +392,7 @@ async fn reopen_serves_byte_identical_responses() {
 /// reopen meanwhile read from disk too, which must not change a response.
 #[tokio::test]
 async fn reopen_with_id_maps_on_disk_serves_byte_identical_responses() {
+    let _mode = ID_MAP_MODE.lock().await;
     surch_api::state::set_idmap_disk_override(Some(true));
     round_trip("roundtrip-idmap-disk", true).await;
     surch_api::state::set_idmap_disk_override(None);
@@ -427,9 +436,11 @@ async fn round_trip(tag: &str, id_maps_on_disk: bool) {
         segments,
         "segment layout survives"
     );
-    if id_maps_on_disk {
-        assert!(app.index_id_maps_on_disk("deces"), "deces reopened on disk");
-    }
+    assert_eq!(
+        app.index_id_maps_on_disk("deces"),
+        id_maps_on_disk,
+        "deces reopened in the expected mode"
+    );
     let after = record(&router, &calls).await;
     assert_same("first reopen", &calls, &before, &after);
     // Proof that nothing was re-analysed: no term dictionary was built by

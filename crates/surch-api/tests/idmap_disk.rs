@@ -9,6 +9,8 @@
 //! The id-map mode override is process-wide, so every scenario runs in one
 //! test, in sequence, in its own test binary.
 
+#![cfg(unix)]
+
 use std::path::{Path, PathBuf};
 
 use axum::{
