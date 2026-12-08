@@ -186,6 +186,7 @@ fn doc(i: usize, generation: &str) -> String {
             "SEXE": if i.is_multiple_of(2) { "M" } else { "F" },
             "DEP": format!("{:02}", i % 37),
             "DATE": format!("19{:02}{:02}{:02}", 20 + i % 60, 1 + i % 12, 1 + i % 28),
+            "BIRTH": format!("19{:02}{:02}{:02}", 20 + i % 60, 1 + i % 12, 1 + i % 28),
             "AGE": i % 101,
             "GEN": generation,
         })
@@ -206,7 +207,8 @@ async fn load(router: &Router) {
                     "NOM": {"type": "text"},
                     "SEXE": {"type": "keyword"},
                     "DEP": {"type": "keyword"},
-                    "DATE": {"type": "date", "format": "yyyyMMdd",
+                    "DATE": {"type": "date", "format": "yyyyMMdd"},
+                    "BIRTH": {"type": "text",
                         "index_prefixes": {"min_chars": 4, "max_chars": 6}},
                     "AGE": {"type": "integer"},
                     "GEN": {"type": "keyword"}
@@ -275,12 +277,12 @@ fn battery() -> Vec<Call> {
             "sort": [{"AGE": "desc"}, {"DEP": "asc"}]})),
         Call::search(json!({"query": {"match_all": {}}, "size": 10, "from": 2_900})),
         Call::search(json!({"query": {"term": {"GEN": "second"}}, "size": 30})),
-        Call::search(json!({"query": {"prefix": {"DATE": "1955"}}, "size": 7})),
+        Call::search(json!({"query": {"prefix": {"BIRTH": "1955"}}, "size": 7})),
         Call::search(
             json!({"query": {"bool": {"must": [{"match": {"NOM": "petit"}}],
-            "filter": [{"prefix": {"DATE": "195503"}}]}}, "size": 7}),
+            "filter": [{"prefix": {"BIRTH": "195503"}}]}}, "size": 7}),
         ),
-        Call::search(json!({"size": 0, "query": {"prefix": {"DATE": "1960"}},
+        Call::search(json!({"size": 0, "query": {"prefix": {"BIRTH": "1960"}},
             "aggs": {"sexe": {"terms": {"field": "SEXE"}}}})),
         Call::json(
             Method::POST,
