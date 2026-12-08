@@ -332,6 +332,15 @@ fn composite_sets() -> Vec<Vec<(&'static str, &'static str)>> {
             ("sex", "SEXE"),
             ("lastName", "NOM.raw"),
         ],
+        // deces-backend `agg_last_sex_birthdate`: each source field also
+        // carries a `cardinality` (page 0), read once per request.
+        vec![("sex", "SEXE"), ("birthDate", "DATE_NAISSANCE_NORM")],
+        // `agg_q_departments` shape (the corpus has no birth department).
+        vec![
+            ("deathDepartment", "DEPARTEMENT_DECES"),
+            ("deathAge", "AGE_DECES"),
+            ("sex", "SEXE"),
+        ],
     ]
 }
 
@@ -375,6 +384,103 @@ async fn doc_values_aggregations_equal_the_source_path() {
     for layout in LAYOUTS {
         let state = build(layout, &docs, &[]).await;
         assert_paths_agree(&state, layout, true).await;
+    }
+}
+
+/// A composite aggregation body over `(name, field)` sources (`_NORM`
+/// fields by month, others by terms).
+fn composite_agg(sources: &[(&str, &str)]) -> Value {
+    let mut aggs = composite(sources, None);
+    aggs["bucketResults"].take()
+}
+
+/// Requests whose aggregations share fields across composites and other
+/// aggregations, in several orders (the per-request walk memo keeps,
+/// strips or drops per-document ordinals between them).
+fn memo_shapes() -> Vec<Value> {
+    let card = |field: &str| json!({"cardinality": {"field": field}});
+    vec![
+        // Two disjoint composites (no ordinals kept between them).
+        json!({
+            "a": composite_agg(&[("sex", "SEXE"), ("birthDate", "DATE_NAISSANCE_NORM")]),
+            "b": composite_agg(&[("deathDepartment", "DEPARTEMENT_DECES"), ("deathAge", "AGE_DECES")]),
+        }),
+        // Cardinalities before the composite, then after it.
+        json!({
+            "c1": card("SEXE"), "c2": card("DATE_NAISSANCE_NORM"),
+            "b": composite_agg(&[("sex", "SEXE"), ("birthDate", "DATE_NAISSANCE_NORM")]),
+        }),
+        json!({
+            "b": composite_agg(&[("sex", "SEXE"), ("birthDate", "DATE_NAISSANCE_NORM")]),
+            "c1": card("SEXE"), "c2": card("DATE_NAISSANCE_NORM"),
+        }),
+        // One field under several transformations: month and terms
+        // composite sources, a histogram, terms and a cardinality.
+        json!({
+            "h": histogram("DATE_DECES_NORM"),
+            "m": composite_agg(&[("deathDate", "DATE_DECES_NORM")]),
+            "t": {"terms": {"field": "DATE_DECES_NORM", "size": 5}},
+            "s": composite_agg(&[("sex", "SEXE"), ("deathDate", "DATE_DECES_NORM")]),
+            "c": card("DATE_DECES_NORM"),
+        }),
+        // A terms composite source, then a monthly one, on the same field.
+        json!({
+            "t": {"composite": {"size": 7, "sources": [
+                {"deathDay": {"terms": {"field": "DATE_DECES_NORM"}}}
+            ]}},
+            "m": composite_agg(&[("deathDate", "DATE_DECES_NORM")]),
+            "c": card("DATE_DECES_NORM"),
+        }),
+        // More fields needing ordinals later than the budget (largest
+        // composite: 2 sources) and a composite that drops foreign ones.
+        json!({
+            "c1": card("SEXE"), "c2": card("AGE_DECES"), "c3": card("DEPARTEMENT_DECES"),
+            "x": composite_agg(&[("sex", "SEXE")]),
+            "y": composite_agg(&[("deathAge", "AGE_DECES"), ("deathDepartment", "DEPARTEMENT_DECES")]),
+            "z": composite_agg(&[("sex", "SEXE"), ("deathAge", "AGE_DECES")]),
+        }),
+    ]
+}
+
+#[tokio::test]
+async fn the_walk_memo_answers_like_the_source_path_in_any_aggregation_order() {
+    let docs = corpus(700);
+    for layout in LAYOUTS {
+        let state = build(layout, &docs, &[]).await;
+        // Walks (kept, refused) per budget, over every criterion.
+        let mut admissions = [(0usize, 0usize); 3];
+        // `criteria()` includes a `min_score` that keeps no document.
+        for (label, matched, min_score) in criteria() {
+            // Default byte budget, none (nothing kept), and one that keeps
+            // some walks and refuses others.
+            for (slot, budget) in [None, Some(0), Some(4096)].into_iter().enumerate() {
+                super::doc_values_aggs::set_memo_max_bytes_override(budget);
+                super::doc_values_aggs::take_memo_admissions();
+                for aggs in memo_shapes() {
+                    let mut body = agg_body(matched.clone(), min_score, aggs);
+                    if matched.is_null() {
+                        body.as_object_mut().expect("object").remove("query");
+                    }
+                    let (reference, fast, served) = both_paths(&state, &body);
+                    assert_eq!(fast, reference, "{layout:?} {label} {budget:?}: {body}");
+                    assert!(served, "{layout:?} {label} {budget:?}: {body}");
+                }
+                let (kept, refused) = super::doc_values_aggs::take_memo_admissions();
+                admissions[slot].0 += kept;
+                admissions[slot].1 += refused;
+            }
+            super::doc_values_aggs::set_memo_max_bytes_override(None);
+        }
+        let [default, none, partial] = admissions;
+        assert!(
+            default.0 > 0 && default.1 == 0,
+            "{layout:?} default budget: {default:?}"
+        );
+        assert_eq!(none.0, 0, "{layout:?} no budget keeps nothing: {none:?}");
+        assert!(
+            partial.0 > 0 && partial.1 > 0,
+            "{layout:?} partial budget: {partial:?}"
+        );
     }
 }
 

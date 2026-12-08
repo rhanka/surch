@@ -778,6 +778,20 @@ Owner decisions relayed by matchid (2026-11-16):
         once bit-packed), u16 for the date (52 583 <= 65 535; per-segment
         dicts are subsets). Columns ~174 MB on disk. Missing-value counts
         not read (`missing` aggregation not implemented in Surch).
+      - [x] Prior lever found while sizing: each aggregation re-walked its
+        field (agg_last 4 walks, agg_q 6; one full walk ~200-250 ms) and
+        each composite source allocated a dense `u32` per index document.
+        Branch `agg-shared-walk` (`236ff45`): one walk per field per
+        request, ordinals only for composite fields, once per field.
+        Per request (50 rows, warm): agg_last p95 1 474 -> 730 ms,
+        agg_q 976 -> 512 ms. Load test, 3 valid interleaved pairs (load
+        guard: start < 20, in-run pause > 24, paused runs discarded):
+        search p95 base 2 992 / 3 333 / 2 524 ms vs branch 1 462 / 1 725 /
+        1 376 ms; agg_last p95 3.4-4.1 s -> 1.9-2.2 s, agg_q 3.6-3.8 s ->
+        1.6-2.7 s; link base 15.0 / 44.6 / 47.9 vs branch 41.6 / 42.1 /
+        42.5 rows/s (link path untouched; base spread is host noise);
+        no OOM, anon end 2.37-2.42 GB. Absolute gates met by the branch.
+      - [ ] Code review GO, merge; columns lot re-measured on top of it.
       - [ ] Branch `agg-columns`: write-time columns (seal, merge, spill,
         reload, META), narrowed codes, setting `index.surch.agg_columns`.
       - [ ] Sparse reader (pages touched -> sparse / merged / sequential)
