@@ -476,7 +476,7 @@ impl FramedReader {
         unit: usize,
         mut visit: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
-        if unit == 0 || IO_BUF % unit != 0 || len % unit as u64 != 0 {
+        if unit == 0 || !IO_BUF.is_multiple_of(unit) || !len.is_multiple_of(unit as u64) {
             return Err(self.corrupt("region length is not a whole number of values"));
         }
         if len > self.remaining {
