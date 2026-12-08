@@ -447,12 +447,15 @@ async fn the_walk_memo_answers_like_the_source_path_in_any_aggregation_order() {
     let docs = corpus(700);
     for layout in LAYOUTS {
         let state = build(layout, &docs, &[]).await;
+        // Walks (kept, refused) per budget, over every criterion.
+        let mut admissions = [(0usize, 0usize); 3];
         // `criteria()` includes a `min_score` that keeps no document.
         for (label, matched, min_score) in criteria() {
-            // Default value budget, none (nothing kept), and one that
-            // keeps some fields and evicts others.
-            for budget in [None, Some(0), Some(150)] {
-                super::doc_values_aggs::set_memo_max_values_override(budget);
+            // Default byte budget, none (nothing kept), and one that keeps
+            // some walks and refuses others.
+            for (slot, budget) in [None, Some(0), Some(4096)].into_iter().enumerate() {
+                super::doc_values_aggs::set_memo_max_bytes_override(budget);
+                super::doc_values_aggs::take_memo_admissions();
                 for aggs in memo_shapes() {
                     let mut body = agg_body(matched.clone(), min_score, aggs);
                     if matched.is_null() {
@@ -462,9 +465,22 @@ async fn the_walk_memo_answers_like_the_source_path_in_any_aggregation_order() {
                     assert_eq!(fast, reference, "{layout:?} {label} {budget:?}: {body}");
                     assert!(served, "{layout:?} {label} {budget:?}: {body}");
                 }
+                let (kept, refused) = super::doc_values_aggs::take_memo_admissions();
+                admissions[slot].0 += kept;
+                admissions[slot].1 += refused;
             }
-            super::doc_values_aggs::set_memo_max_values_override(None);
+            super::doc_values_aggs::set_memo_max_bytes_override(None);
         }
+        let [default, none, partial] = admissions;
+        assert!(
+            default.0 > 0 && default.1 == 0,
+            "{layout:?} default budget: {default:?}"
+        );
+        assert_eq!(none.0, 0, "{layout:?} no budget keeps nothing: {none:?}");
+        assert!(
+            partial.0 > 0 && partial.1 > 0,
+            "{layout:?} partial budget: {partial:?}"
+        );
     }
 }
 

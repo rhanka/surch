@@ -47,26 +47,40 @@ const DOC_VALUES_MIN_MATCHED: u64 = 2_048;
 /// in a `u128`).
 const MAX_COMPOSITE_SOURCES: usize = 4;
 
-/// Re-review P0: distinct values (with their counts) the walk memo of one
-/// request keeps between aggregations, all fields together: about 60 MB at
-/// 1 Mi values. A walk that would exceed it is not kept (walked again).
-const MEMO_MAX_VALUES: usize = 1 << 20;
+/// Re-review P0: bytes the walk memo of one request keeps between
+/// aggregations, all fields together, counting the value and count tables
+/// and the string bytes of the values ([`FieldWalk::memo_bytes`]). A walk
+/// that would exceed it is not kept (walked again).
+const MEMO_MAX_BYTES: usize = 64 << 20;
 
 thread_local! {
-    static MEMO_MAX_VALUES_OVERRIDE: std::cell::Cell<Option<usize>> =
+    static MEMO_MAX_BYTES_OVERRIDE: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
 }
 
-fn memo_max_values() -> usize {
-    MEMO_MAX_VALUES_OVERRIDE
+fn memo_max_bytes() -> usize {
+    MEMO_MAX_BYTES_OVERRIDE
         .with(std::cell::Cell::get)
-        .unwrap_or(MEMO_MAX_VALUES)
+        .unwrap_or(MEMO_MAX_BYTES)
 }
 
-/// Test hook: the value budget of the walk memo on this thread.
+/// Test hook: the byte budget of the walk memo on this thread.
 #[cfg(test)]
-pub(crate) fn set_memo_max_values_override(budget: Option<usize>) {
-    MEMO_MAX_VALUES_OVERRIDE.with(|cell| cell.set(budget));
+pub(crate) fn set_memo_max_bytes_override(budget: Option<usize>) {
+    MEMO_MAX_BYTES_OVERRIDE.with(|cell| cell.set(budget));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// (walks kept, walks refused by the budget) on this thread.
+    static MEMO_ADMISSIONS: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Test hook: walks kept and refused by the budget since the last call.
+#[cfg(test)]
+pub(crate) fn take_memo_admissions() -> (usize, usize) {
+    MEMO_ADMISSIONS.with(|cell| cell.replace((0, 0)))
 }
 
 /// Dense tuple-count table bound for a composite (`product of per-source key
@@ -318,6 +332,22 @@ struct FieldWalk {
 }
 
 impl FieldWalk {
+    /// Heap bytes of the value and count tables, string bytes included
+    /// (the dense ordinals have their own bound).
+    fn memo_bytes(&self) -> usize {
+        let strings: usize = self
+            .values
+            .iter()
+            .map(|value| match value {
+                Value::String(text) => text.capacity(),
+                _ => 0,
+            })
+            .sum();
+        self.values.capacity() * std::mem::size_of::<Value>()
+            + strings
+            + self.counts.capacity() * std::mem::size_of::<u64>()
+    }
+
     fn without_ordinals(&self) -> Self {
         Self {
             values: Rc::clone(&self.values),
@@ -345,7 +375,7 @@ struct FieldReads {
 /// `max_kept_ordinals` (the largest composite's source count) are kept
 /// between aggregations, and those of fields a composite does not read are
 /// dropped before it counts. A field over the budget is walked again.
-/// The value tables kept (all fields) stay within [`MEMO_MAX_VALUES`].
+/// The value tables kept (all fields) stay within [`MEMO_MAX_BYTES`].
 /// The bound is per request: concurrent requests each hold their own
 /// arrays, as the unmemoised path already did.
 struct FieldWalks<'r> {
@@ -387,12 +417,8 @@ impl<'r> FieldWalks<'r> {
     }
 
     /// Distinct values held by the memo, all fields together.
-    fn kept_values(&self) -> usize {
-        self.done
-            .borrow()
-            .values()
-            .map(|walk| walk.values.len())
-            .sum()
+    fn kept_bytes(&self) -> usize {
+        self.done.borrow().values().map(FieldWalk::memo_bytes).sum()
     }
 
     /// Dense ordinal arrays held by the memo.
@@ -444,7 +470,21 @@ fn field_walk<'s>(
             walk_field(reader, field, source, scope, ordinals)?
         }
     };
-    if left.total > 0 && walks.kept_values() + walk.values.len() <= memo_max_values() {
+    let budget = memo_max_bytes();
+    // A budget of 0 keeps nothing, even an empty walk.
+    let fits = budget > 0 && walks.kept_bytes() + walk.memo_bytes() <= budget;
+    #[cfg(test)]
+    if left.total > 0 {
+        MEMO_ADMISSIONS.with(|cell| {
+            let (kept, refused) = cell.get();
+            cell.set(if fits {
+                (kept + 1, refused)
+            } else {
+                (kept, refused + 1)
+            });
+        });
+    }
+    if left.total > 0 && fits {
         let keep_ordinals = walk.doc_ordinals.is_some()
             && left.composite > 0
             && walks.kept_ordinals() < walks.max_kept_ordinals;
