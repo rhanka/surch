@@ -646,6 +646,20 @@ Owner decisions relayed by matchid (2026-11-16):
       35-36.5 vs 44-48.5 rows/s; with cache A/B in progress (pair 1 link
       47.1 vs 37.6). Floor, agg burst, replay parity at 28.9 M, review.
       Deadline 12/09 20:00 Paris (digest or abandon).
+    - [ ] M3 fixes after the matchid review (`mem-m3` `508ff2a`): shared
+      `Arc` sets, single fill per key, block reads, install identity
+      (`Arc::ptr_eq`), isolated `_msearch` item faults, reopen log; CI and
+      es-oracle 48173123575 (flags on) green; 28.9 M gates (parity 4-6
+      chars cold/warm cache 0/64, floor 1792/1536 with pgmajfault, agg
+      burst) and GPT review #12.67 pending.
+  - [ ] Out-of-bounds prefix on `index_prefixes` fields (3 or 7 chars on
+    DATE_NAISSANCE / DATE_DECES) OOMs every image at 28.9 M under 4608
+    (4a578ce heap: killed in 8-10 s): the decline falls back to the
+    `_source` scan. Reachable from deces-backend (queries.ts:202 any date
+    shorter than 8 chars, buildRequest.ts:54). Migration blocker, separate
+    lot after the confirmation VM: expand on the field term dictionary
+    (ES term expansion), bounded fallback, es-oracle cases, 28.9 M
+    non-regression under 4608.
   - [ ] Test temp dirs fix coded (`test-tempdir-cleanup` `b158d59`), build
     pending.
   - [ ] Bulk-link 22x below ES (1.36-2.16 rows/s vs 30.5 on vm1).
