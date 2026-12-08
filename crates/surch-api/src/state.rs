@@ -1960,6 +1960,38 @@ fn idmap_disk_enabled() -> bool {
 /// `0` = follow `SURCH_IDMAP_DISK`, `1` = off, `2` = on.
 static IDMAP_DISK_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+/// Memory lot M3: whether a reopened index leaves its `index_prefixes`
+/// postings in its meta file and reads them per query (`SURCH_PREFIX_DISK=1`)
+/// instead of decoding them into the heap. Read at each reopen.
+fn prefix_disk_enabled() -> bool {
+    if !cfg!(unix) {
+        return false;
+    }
+    match PREFIX_DISK_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    std::env::var("SURCH_PREFIX_DISK")
+        .ok()
+        .is_some_and(|value| value.trim() == "1")
+}
+
+/// `0` = follow `SURCH_PREFIX_DISK`, `1` = off, `2` = on.
+static PREFIX_DISK_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Test hook: forces the prefix postings mode of later reopens in this
+/// process (`None` = follow `SURCH_PREFIX_DISK`).
+#[doc(hidden)]
+pub fn set_prefix_disk_override(mode: Option<bool>) {
+    let value = match mode {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    PREFIX_DISK_OVERRIDE.store(value, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Test hook: forces the id-map decode mode of later reopens in this
 /// process (`None` = follow `SURCH_IDMAP_DISK`).
 #[doc(hidden)]
@@ -4954,7 +4986,7 @@ impl<'a> IndexReader<'a> {
         &self,
         field: &str,
         value: &str,
-    ) -> Option<Option<&'a RoaringDocSet>> {
+    ) -> Option<Option<std::borrow::Cow<'a, RoaringDocSet>>> {
         prefix_is_exact(&self.data.mapping, field, value)
             .then(|| self.data.index.prefix_postings(field, value))
     }
@@ -5558,6 +5590,19 @@ impl AppState {
             .indices
             .get(index)
             .is_some_and(|data| data.dense.disk.is_some())
+    }
+
+    /// Memory lot M3: whether the named index reads its prefix postings from
+    /// its meta file (a reopen under `SURCH_PREFIX_DISK=1`, before any write).
+    pub fn index_prefix_postings_on_disk(&self, index: &str) -> bool {
+        let store = self
+            .store
+            .read()
+            .expect("in-memory API state lock should not be poisoned");
+        store
+            .indices
+            .get(index)
+            .is_some_and(|data| data.index.prefix_postings_on_disk())
     }
 
     /// Plan segments S2: number of sealed/active segments currently held
@@ -8269,8 +8314,12 @@ impl InMemoryIndex {
         let next_doc_id = meta.get_u32()?;
         let live_count = meta.get_u32()?;
         let blocks = meta.get_u64s()?;
+        // Memory lot M3: under `SURCH_PREFIX_DISK=1` the prefix postings stay
+        // in this meta file, read per query.
+        let meta_path = dir.join(&manifest.meta.name);
+        let prefix_file = prefix_disk_enabled().then_some(meta_path.as_path());
         let (index, segment_cache) =
-            DocumentIndex::open_persisted(dir, &manifest.segments, &mut meta)?;
+            DocumentIndex::open_persisted_with(dir, &manifest.segments, &mut meta, prefix_file)?;
         let value_kinds = if has_kinds {
             let unknown = meta.get_u8()? != 0;
             let count = meta.get_u32()?;
