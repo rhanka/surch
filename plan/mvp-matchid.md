@@ -618,10 +618,22 @@ Owner decisions relayed by matchid (2026-11-16):
     - [x] M4 coded (`mem-m4` `902d840`): `SURCH_IDMAP_DISK=1` keeps the id
       maps of a reopened index in `ids-*.ids` (streamed, hashed, checked
       at open), `pread` per hit, forward FST lazy, heap again on write.
-    - [ ] Build + tests + clippy (blocked: owner build freeze while the
-      disk is under 50 GB free).
-    - [ ] 28.9 M reopen anon and OOM floor at 4608 / 2560 / 2048, A/B vs
-      `4a578ce` (p95, link), then review and figures to matchid.
+    - [x] CI (GitHub, no local build under the disk freeze): fmt, clippy,
+      tests green on `mem-m2`, `mem-m4`, `agg-shared-walk` once main's CI
+      break (Rust 1.100 `fetch_update` deprecation) is fixed on
+      `ci-rust-1-100` (PR #25, review pending).
+    - [x] Candidate `mem-candidate` `16512bb` (fix + walk + M2 + M4), image
+      built by GitHub. Reopen anon (28.9 M, 4608): 4a578ce 2.40 GB, M2
+      1.90 GB, M2+M4 1.16 GB. Load A/B, 3 valid pairs vs 4a578ce: p95
+      1 842 / 2 142 / 2 177 -> 1 431 / 1 235 / 1 384 ms, p50 243 / 237 / 245
+      -> 335 / 251 / 347 ms (+30-60 ms on light forms, M4 pread per hit
+      suspected), link ~50 -> 46.6-49.9 rows/s, anon end ~2 370 ->
+      1 182-1 244 MiB. OOM floor under full load: PASS 2560, 2048, 1792
+      (p95 1 236 ms), OOM 1536.
+    - [ ] Reviews: walk re-review #12.15, M2 #12.16, M4 #12.17, CI fix
+      #12.11; p50 cause isolated (run without `SURCH_IDMAP_DISK`).
+    - [ ] Floor under 1.5 GiB: M3 (prefix postings out of the heap,
+      format change, re-index) — decision asked to matchid / owner.
   - [ ] `agg-shared-walk` review 1 NO-GO (memory of the walk memo):
     fix coded `43350a9` (ordinals kept only for a later composite, at
     most the largest composite's source count, released before each
