@@ -718,6 +718,26 @@ Owner decisions relayed by matchid (2026-11-16):
       (certificate timing), each fixed; 1167 workspace tests green.
     - [ ] Next: `agg_last_sex_birthdate`, `adv_name_birthcity_sex`,
       `agg_q_departments` (p95 2.2-2.7 s each).
+      - [x] Diagnosis (2026-12-07, image `4a578ce`, 28.9 M, 1 CPU,
+        4 608 MiB, 50 load-corpus rows per form, one request at a time):
+        above `DOC_VALUES_MIN_MATCHED` (2 048) the doc-values aggregation
+        walks the field's whole postings, a fixed cost whatever the
+        matched count (warm ~1.4 s `agg_last_sex_birthdate`, ~0.9 s
+        `agg_q_departments`, 3.7 k as 430 k matched); below it the
+        general path answers in ~20 ms. `adv_name_birthcity_sex` is
+        fuzzy recall (generic path, 0.46 s recall + 0.15 s scoring per row).
+      - [x] Threshold raise rejected (branch `agg-threshold`, `f54be2f`,
+        deleted): isolated, `index/2048` (14 k) cut the warm medians
+        (1 404 -> 105 ms, 853 -> 128 ms) at an unchanged p95; under the
+        load test (same image, A/B by env, twice) search p95 2.28 / 2.48 s
+        at 2 048 vs 10.3 / 9.9 s at 14 k, agg forms p95 20-31 s: the
+        general path's random `_source` reads thrash the page cache at
+        4 608 MiB while the sequential walk stays cached. (Host load
+        16-31 from other sessions during the runs: A/B interleaved.)
+      - [ ] Next lever: make the walk proportional to the matched set
+        (per-document ordinals for the aggregated keyword / date fields,
+        memory cost to size against the 0.5 x ES budget) or skip postings
+        blocks with no matched document; to be designed before coding.
     - [x] Candidate image sent to matchid (2026-12-07): main `4a578ce`,
       `ghcr.io/rhanka/surch@sha256:e6d4355b…`; confirmation replay on the
       exact image: search p95 2.07 s, p99 2.75 s, link 50.4 rows/s, anon
