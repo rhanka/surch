@@ -47,6 +47,28 @@ const DOC_VALUES_MIN_MATCHED: u64 = 2_048;
 /// in a `u128`).
 const MAX_COMPOSITE_SOURCES: usize = 4;
 
+/// Re-review P0: distinct values (with their counts) the walk memo of one
+/// request keeps between aggregations, all fields together: about 60 MB at
+/// 1 Mi values. A walk that would exceed it is not kept (walked again).
+const MEMO_MAX_VALUES: usize = 1 << 20;
+
+thread_local! {
+    static MEMO_MAX_VALUES_OVERRIDE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn memo_max_values() -> usize {
+    MEMO_MAX_VALUES_OVERRIDE
+        .with(std::cell::Cell::get)
+        .unwrap_or(MEMO_MAX_VALUES)
+}
+
+/// Test hook: the value budget of the walk memo on this thread.
+#[cfg(test)]
+pub(crate) fn set_memo_max_values_override(budget: Option<usize>) {
+    MEMO_MAX_VALUES_OVERRIDE.with(|cell| cell.set(budget));
+}
+
 /// Dense tuple-count table bound for a composite (`product of per-source key
 /// counts`); above it the counts go to a hash map.
 const MAX_DENSE_COMPOSITE_CELLS: usize = 1 << 22;
@@ -323,6 +345,7 @@ struct FieldReads {
 /// `max_kept_ordinals` (the largest composite's source count) are kept
 /// between aggregations, and those of fields a composite does not read are
 /// dropped before it counts. A field over the budget is walked again.
+/// The value tables kept (all fields) stay within [`MEMO_MAX_VALUES`].
 /// The bound is per request: concurrent requests each hold their own
 /// arrays, as the unmemoised path already did.
 struct FieldWalks<'r> {
@@ -361,6 +384,15 @@ impl<'r> FieldWalks<'r> {
             done: RefCell::new(BTreeMap::new()),
             max_kept_ordinals,
         }
+    }
+
+    /// Distinct values held by the memo, all fields together.
+    fn kept_values(&self) -> usize {
+        self.done
+            .borrow()
+            .values()
+            .map(|walk| walk.values.len())
+            .sum()
     }
 
     /// Dense ordinal arrays held by the memo.
@@ -412,7 +444,7 @@ fn field_walk<'s>(
             walk_field(reader, field, source, scope, ordinals)?
         }
     };
-    if left.total > 0 {
+    if left.total > 0 && walks.kept_values() + walk.values.len() <= memo_max_values() {
         let keep_ordinals = walk.doc_ordinals.is_some()
             && left.composite > 0
             && walks.kept_ordinals() < walks.max_kept_ordinals;

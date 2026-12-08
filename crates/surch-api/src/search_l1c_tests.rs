@@ -423,6 +423,14 @@ fn memo_shapes() -> Vec<Value> {
             "s": composite_agg(&[("sex", "SEXE"), ("deathDate", "DATE_DECES_NORM")]),
             "c": card("DATE_DECES_NORM"),
         }),
+        // A terms composite source, then a monthly one, on the same field.
+        json!({
+            "t": {"composite": {"size": 7, "sources": [
+                {"deathDay": {"terms": {"field": "DATE_DECES_NORM"}}}
+            ]}},
+            "m": composite_agg(&[("deathDate", "DATE_DECES_NORM")]),
+            "c": card("DATE_DECES_NORM"),
+        }),
         // More fields needing ordinals later than the budget (largest
         // composite: 2 sources) and a composite that drops foreign ones.
         json!({
@@ -441,15 +449,21 @@ async fn the_walk_memo_answers_like_the_source_path_in_any_aggregation_order() {
         let state = build(layout, &docs, &[]).await;
         // `criteria()` includes a `min_score` that keeps no document.
         for (label, matched, min_score) in criteria() {
-            for aggs in memo_shapes() {
-                let mut body = agg_body(matched.clone(), min_score, aggs);
-                if matched.is_null() {
-                    body.as_object_mut().expect("object").remove("query");
+            // Default value budget, none (nothing kept), and one that
+            // keeps some fields and evicts others.
+            for budget in [None, Some(0), Some(150)] {
+                super::doc_values_aggs::set_memo_max_values_override(budget);
+                for aggs in memo_shapes() {
+                    let mut body = agg_body(matched.clone(), min_score, aggs);
+                    if matched.is_null() {
+                        body.as_object_mut().expect("object").remove("query");
+                    }
+                    let (reference, fast, served) = both_paths(&state, &body);
+                    assert_eq!(fast, reference, "{layout:?} {label} {budget:?}: {body}");
+                    assert!(served, "{layout:?} {label} {budget:?}: {body}");
                 }
-                let (reference, fast, served) = both_paths(&state, &body);
-                assert_eq!(fast, reference, "{layout:?} {label}: {body}");
-                assert!(served, "{layout:?} {label}: {body}");
             }
+            super::doc_values_aggs::set_memo_max_values_override(None);
         }
     }
 }
