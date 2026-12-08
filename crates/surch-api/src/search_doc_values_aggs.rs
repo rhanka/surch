@@ -323,6 +323,8 @@ struct FieldReads {
 /// `max_kept_ordinals` (the largest composite's source count) are kept
 /// between aggregations, and those of fields a composite does not read are
 /// dropped before it counts. A field over the budget is walked again.
+/// The bound is per request: concurrent requests each hold their own
+/// arrays, as the unmemoised path already did.
 struct FieldWalks<'r> {
     left: RefCell<BTreeMap<&'r str, FieldReads>>,
     done: RefCell<BTreeMap<&'r str, FieldWalk>>,
@@ -341,7 +343,11 @@ impl<'r> FieldWalks<'r> {
                     left.entry(field.as_str()).or_default().total += 1;
                 }
                 AggSpec::Composite { sources, .. } => {
-                    max_kept_ordinals = max_kept_ordinals.max(sources.len());
+                    // Review P2: a composite over more sources than the
+                    // doc-values path counts never uses the memo's
+                    // ordinals; the budget stays within the path's bound.
+                    max_kept_ordinals =
+                        max_kept_ordinals.max(sources.len().min(MAX_COMPOSITE_SOURCES));
                     for source in sources {
                         let reads = left.entry(source_field(source)).or_default();
                         reads.total += 1;
