@@ -6,7 +6,23 @@ use serde_json::{json, Value};
 use surch_api::app_router;
 use tower::ServiceExt;
 
-fn tempdir(label: &str) -> std::path::PathBuf {
+/// A temporary directory removed when the test ends (pass or panic).
+struct TempDir(std::path::PathBuf);
+
+impl std::ops::Deref for TempDir {
+    type Target = std::path::PathBuf;
+    fn deref(&self) -> &std::path::PathBuf {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn tempdir(label: &str) -> TempDir {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -18,7 +34,7 @@ fn tempdir(label: &str) -> std::path::PathBuf {
         nanos,
     ));
     std::fs::create_dir_all(&dir).expect("temp dir creation");
-    dir
+    TempDir(dir)
 }
 
 async fn read_json(response: axum::response::Response<Body>) -> (StatusCode, Value) {

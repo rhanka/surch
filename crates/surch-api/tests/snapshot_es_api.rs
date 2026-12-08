@@ -15,7 +15,23 @@ use std::path::PathBuf;
 use surch_api::app_router;
 use tower::ServiceExt;
 
-fn tempdir(label: &str) -> PathBuf {
+/// A temporary directory removed when the test ends (pass or panic).
+struct TempDir(PathBuf);
+
+impl std::ops::Deref for TempDir {
+    type Target = PathBuf;
+    fn deref(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn tempdir(label: &str) -> TempDir {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -27,7 +43,7 @@ fn tempdir(label: &str) -> PathBuf {
         nanos,
     ));
     std::fs::create_dir_all(&dir).expect("temp dir creation");
-    dir
+    TempDir(dir)
 }
 
 async fn read_json(response: axum::response::Response<Body>) -> (StatusCode, Value) {
