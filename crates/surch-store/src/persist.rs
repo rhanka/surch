@@ -462,6 +462,12 @@ impl FramedReader {
     /// Absolute file offset of the next payload byte to be consumed (the
     /// start of the next value), for callers that read a region back
     /// later by `pread` instead of keeping it decoded.
+    /// A second handle on the file being read (same open file description),
+    /// for readers that keep reading regions after [`Self::finish`].
+    pub fn try_clone_file(&self) -> std::io::Result<File> {
+        self.input.get_ref().try_clone()
+    }
+
     pub fn file_offset(&self) -> u64 {
         FRAME_HEADER_LEN + (self.payload_len - self.remaining)
     }
