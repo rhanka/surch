@@ -4942,6 +4942,24 @@ impl InMemoryIndex {
     /// deces `bool`/`function_score` tail, which scales with the (high-`df`)
     /// candidate-set size. Skipped ids (deleted/unknown) carry no pair, so the
     /// `(doc_id, doc)` alignment is always exact (no positional assumption).
+    /// M4 review P1: [`Self::documents_with_internal_ids`] without the
+    /// public `_id` (same documents: live uid and stored `_source`).
+    fn sources_with_internal_ids(&self, internal_ids: &[u32]) -> Vec<(u32, Arc<Value>)> {
+        internal_ids
+            .iter()
+            .filter_map(|&doc_id| {
+                if !self.is_live_document(doc_id) {
+                    return None;
+                }
+                let blob = self.blob_for_doc_id(doc_id)?;
+                Some((
+                    doc_id,
+                    Arc::new(parse_source_blob(&blob, &self.source_store)),
+                ))
+            })
+            .collect()
+    }
+
     fn documents_with_internal_ids(
         &self,
         index: &str,
@@ -7744,6 +7762,24 @@ impl AppState {
             .expect("in-memory API state lock should not be poisoned");
         store.indices.get(index).map_or_else(Vec::new, |data| {
             data.documents_with_internal_ids(index, internal_ids)
+        })
+    }
+
+    /// M4 review P1: the `_source` of the documents
+    /// [`Self::documents_with_internal_ids`] would return, without their
+    /// public `_id` (no id-map read: liveness comes from the bitsets), for
+    /// callers that only filter or key on `_source`.
+    pub fn sources_with_internal_ids(
+        &self,
+        index: &str,
+        internal_ids: &[u32],
+    ) -> Vec<(u32, Arc<Value>)> {
+        let store = self
+            .store
+            .read()
+            .expect("in-memory API state lock should not be poisoned");
+        store.indices.get(index).map_or_else(Vec::new, |data| {
+            data.sources_with_internal_ids(internal_ids)
         })
     }
 
