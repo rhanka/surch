@@ -672,11 +672,13 @@ Owner decisions relayed by matchid (2026-11-16):
       refusal tested, disk mode Unix-only, counted cohort tests; PR #27
       (`06a826d`) and PR #28 (`784000f`), GPT reviews #13.66 and #13.70 GO,
       no code obstacle left to default-on.
-    - [ ] Before default-on, measures: interleaved A/B at 1792 on a calm
+    - [x] Before default-on, measures: interleaved A/B at 1792 on a calm
       machine (load gate fixed: it compared loads as strings under the
       French locale). Round 1: 508ff2a p95 2157 ms, link 32.8; 13ec69a p95
       1808 ms, link 32.9, open 30 s (the 7452 ms run was machine load).
-      Round 2 pending; then a default-on decision with matchid.
+      Round 2: 508ff2a p95 1484 ms, link 40.6; 13ec69a p95 1329 ms, link
+      42.1, open 28 s. All runs PASS (0 error, 0 OOM): the digest checks cost
+      nothing measurable. Next: the default-on decision with matchid.
   - [ ] Heap mode (no flags) on in-bounds date prefixes at 28.9 M: peak
     10 GB on the parity replay, OOM under 4608 (DATE_DECES prefixes; the
     campaign corpus only sends 4-char DATE_NAISSANCE). M3 serves the same
