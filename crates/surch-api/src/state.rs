@@ -1987,6 +1987,38 @@ fn idmap_disk_enabled() -> bool {
 /// `0` = follow `SURCH_IDMAP_DISK`, `1` = off, `2` = on.
 static IDMAP_DISK_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+/// Memory lot M3: whether a reopened index leaves its `index_prefixes`
+/// postings in its meta file and reads them per query (`SURCH_PREFIX_DISK=1`)
+/// instead of decoding them into the heap. Read at each reopen.
+fn prefix_disk_enabled() -> bool {
+    if !cfg!(unix) {
+        return false;
+    }
+    match PREFIX_DISK_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    std::env::var("SURCH_PREFIX_DISK")
+        .ok()
+        .is_some_and(|value| value.trim() == "1")
+}
+
+/// `0` = follow `SURCH_PREFIX_DISK`, `1` = off, `2` = on.
+static PREFIX_DISK_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Test hook: forces the prefix postings mode of later reopens in this
+/// process (`None` = follow `SURCH_PREFIX_DISK`).
+#[doc(hidden)]
+pub fn set_prefix_disk_override(mode: Option<bool>) {
+    let value = match mode {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    PREFIX_DISK_OVERRIDE.store(value, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Test hook: forces the id-map decode mode of later reopens in this
 /// process (`None` = follow `SURCH_IDMAP_DISK`).
 #[doc(hidden)]
@@ -5093,7 +5125,7 @@ impl<'a> IndexReader<'a> {
         &self,
         field: &str,
         value: &str,
-    ) -> Option<Option<&'a RoaringDocSet>> {
+    ) -> Option<Option<surch_index::document_index::PrefixSet<'a>>> {
         prefix_is_exact(&self.data.mapping, field, value)
             .then(|| self.data.index.prefix_postings(field, value))
     }
@@ -5693,32 +5725,39 @@ impl AppState {
     /// serving from disk. Materializations run one at a time (review P0):
     /// concurrent first writes wait for the first one, then find the maps
     /// already in the heap, so at most one copy of the tables is built.
+    /// Memory lot M3: the prefix postings left on disk (`SURCH_PREFIX_DISK=1`)
+    /// are read back the same way.
     fn bring_id_maps_to_heap(&self, index: &str) {
         static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
         // Cheap check first: an index in the heap never waits.
-        if !self.index_id_maps_on_disk(index) {
+        if !self.index_id_maps_on_disk(index) && !self.index_prefix_postings_on_disk(index) {
             return;
         }
         let _one = ONE_AT_A_TIME
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (heap, read_from) = {
+        let (ids, prefixes) = {
             let store = self
                 .store
                 .read()
                 .expect("in-memory API state lock should not be poisoned");
-            let Some(disk) = store
-                .indices
-                .get(index)
-                .and_then(|data| data.dense.disk.as_ref())
-            else {
+            let Some(data) = store.indices.get(index) else {
                 return;
             };
-            let heap = disk.to_heap().unwrap_or_else(|error| {
-                panic!("{}: id maps unreadable: {error}", disk.path.display())
+            let ids = data.dense.disk.as_ref().map(|disk| {
+                let heap = disk.to_heap().unwrap_or_else(|error| {
+                    panic!("{}: id maps unreadable: {error}", disk.path.display())
+                });
+                ID_MAP_MATERIALIZATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                (heap, disk.path.clone())
             });
-            ID_MAP_MATERIALIZATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            (heap, disk.path.clone())
+            let prefixes = data.index.prefix_postings_read_back().map(|heap| {
+                heap.unwrap_or_else(|error| panic!("prefix postings unreadable: {error}"))
+            });
+            if ids.is_none() && prefixes.is_none() {
+                return;
+            }
+            (ids, prefixes)
         };
         let mut store = self
             .store
@@ -5727,15 +5766,48 @@ impl AppState {
         if let Some(data) = store.indices.get_mut(index) {
             // Installed only into the maps it was read from (review P1:
             // never into an index replaced in the meantime).
-            if data
-                .dense
-                .disk
-                .as_ref()
-                .is_some_and(|disk| disk.path == read_from)
-            {
-                data.dense.install(heap);
+            if let Some((heap, read_from)) = ids {
+                if data
+                    .dense
+                    .disk
+                    .as_ref()
+                    .is_some_and(|disk| disk.path == read_from)
+                {
+                    data.dense.install(heap);
+                }
+            }
+            if let Some(heap) = prefixes {
+                data.index.install_prefix_postings(heap);
             }
         }
+    }
+
+    /// The store write lock for a write to `indices`, taken once their
+    /// prefix postings are in the heap. [`Self::bring_id_maps_to_heap`]
+    /// normally did it already; an index replaced in between (a reopen) is
+    /// read back here, and a failed read back refuses the write before any
+    /// mutation: the lock is released first, then the request fails (500
+    /// from the router's panic layer) without poisoning the lock (memory lot
+    /// M3, GPT review P0-1).
+    fn write_store_for<'a>(
+        &self,
+        indices: impl IntoIterator<Item = &'a str>,
+    ) -> std::sync::RwLockWriteGuard<'_, MemoryStore> {
+        let mut store = self
+            .store
+            .write()
+            .expect("in-memory API state lock should not be poisoned");
+        for index in indices {
+            let refused = store
+                .indices
+                .get_mut(index)
+                .is_some_and(|data| data.index.materialize_prefix_postings().is_err());
+            if refused {
+                drop(store);
+                panic!("prefix postings cannot be read back; write refused");
+            }
+        }
+        store
     }
 
     /// Memory lot M4: id map tables read back from disk into the heap since
@@ -5755,6 +5827,19 @@ impl AppState {
             .indices
             .get(index)
             .is_some_and(|data| data.dense.disk.is_some())
+    }
+
+    /// Memory lot M3: whether the named index reads its prefix postings from
+    /// its meta file (a reopen under `SURCH_PREFIX_DISK=1`, before any write).
+    pub fn index_prefix_postings_on_disk(&self, index: &str) -> bool {
+        let store = self
+            .store
+            .read()
+            .expect("in-memory API state lock should not be poisoned");
+        store
+            .indices
+            .get(index)
+            .is_some_and(|data| data.index.prefix_postings_on_disk())
     }
 
     /// Plan segments S2: number of sealed/active segments currently held
@@ -5863,10 +5948,7 @@ impl AppState {
 
     pub fn index_document(&self, index: &str, id: &str, source: Value) {
         self.bring_id_maps_to_heap(index);
-        let mut store = self
-            .store
-            .write()
-            .expect("in-memory API state lock should not be poisoned");
+        let mut store = self.write_store_for([index]);
 
         create_index_if_missing(
             &mut store,
@@ -5887,10 +5969,7 @@ impl AppState {
 
     pub fn create_document(&self, index: &str, id: &str, source: Value) -> bool {
         self.bring_id_maps_to_heap(index);
-        let mut store = self
-            .store
-            .write()
-            .expect("in-memory API state lock should not be poisoned");
+        let mut store = self.write_store_for([index]);
 
         create_index_if_missing(
             &mut store,
@@ -5916,10 +5995,7 @@ impl AppState {
 
     pub fn set_mapping(&self, index: &str, mapping: IndexMapping) {
         self.bring_id_maps_to_heap(index);
-        let mut store = self
-            .store
-            .write()
-            .expect("in-memory API state lock should not be poisoned");
+        let mut store = self.write_store_for([index]);
         store
             .indices
             .entry(index.to_owned())
@@ -5945,10 +6021,7 @@ impl AppState {
         new_fields: &[(String, FieldMapping)],
     ) -> Result<(), String> {
         self.bring_id_maps_to_heap(index);
-        let mut store = self
-            .store
-            .write()
-            .expect("in-memory API state lock should not be poisoned");
+        let mut store = self.write_store_for([index]);
         let Some(data) = store.indices.get_mut(index) else {
             return Err(format!("index [{index}] missing"));
         };
@@ -5977,10 +6050,7 @@ impl AppState {
 
     pub fn delete_document(&self, index: &str, id: &str) {
         self.bring_id_maps_to_heap(index);
-        let mut store = self
-            .store
-            .write()
-            .expect("in-memory API state lock should not be poisoned");
+        let mut store = self.write_store_for([index]);
         if let Some(data) = store.indices.get_mut(index) {
             data.delete_document(id);
         }
@@ -6001,13 +6071,10 @@ impl AppState {
                 | DocumentWriteOperation::Delete { index, .. } => index.as_str(),
             })
             .collect();
-        for index in written {
+        for index in &written {
             self.bring_id_maps_to_heap(index);
         }
-        let mut store = self
-            .store
-            .write()
-            .expect("in-memory API state lock should not be poisoned");
+        let mut store = self.write_store_for(written.iter().copied());
         let mut touched = BTreeSet::new();
         // Track A `wp-a-perf-followups.md` Lot 1: bulk batches that only
         // insert fresh doc ids skip the cumulative `rebuild_index()` via
@@ -8500,8 +8567,12 @@ impl InMemoryIndex {
         let next_doc_id = meta.get_u32()?;
         let live_count = meta.get_u32()?;
         let blocks = meta.get_u64s()?;
+        // Memory lot M3: under `SURCH_PREFIX_DISK=1` the prefix postings stay
+        // in this meta file, read per query.
+        let meta_path = dir.join(&manifest.meta.name);
+        let prefix_file = prefix_disk_enabled().then_some(meta_path.as_path());
         let (index, segment_cache) =
-            DocumentIndex::open_persisted(dir, &manifest.segments, &mut meta)?;
+            DocumentIndex::open_persisted_with(dir, &manifest.segments, &mut meta, prefix_file)?;
         let value_kinds = if has_kinds {
             let unknown = meta.get_u8()? != 0;
             let count = meta.get_u32()?;
@@ -8539,6 +8610,15 @@ impl InMemoryIndex {
             decode_id_maps_in_heap(&mut ids, next_doc_id, &slot_in_bounds)?
         };
         ids.finish()?;
+        // Memory lots M3 / M4: which tables a reopened index left on disk
+        // (checked in the server log by an operator after a restore).
+        tracing::info!(
+            target: "surch_api",
+            dir = %dir.display(),
+            prefix_postings_on_disk = index.prefix_postings_on_disk(),
+            id_maps_on_disk = decoded.maps.disk.is_some(),
+            "index reopened"
+        );
         // Structural checks before anything dereferences these tables
         // (reported after the payload hash, as before M4).
         if !decoded.shape_ok || live_count > next_doc_id {

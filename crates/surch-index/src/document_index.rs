@@ -30,6 +30,10 @@ pub enum DocumentIndexError {
     StoredFields(#[from] StoredFieldsError),
     #[error(transparent)]
     Postings(#[from] PostingsError),
+    /// Memory lot M3: the prefix postings left on disk could not be read
+    /// back before a write (detail logged; no server path in the message).
+    #[error("prefix postings cannot be read back")]
+    PrefixPostingsUnreadable,
 }
 
 /// Lot C Phase 1 lever A: dense bit-vector backing `Segment::live_docs`.
@@ -338,8 +342,37 @@ use subfield_segment::SubfieldSegment;
 
 mod persist;
 mod segment_list;
-pub use persist::{PersistedSegment, SegmentPersistCache, SEGMENT_FORMAT_VERSION};
+pub use persist::{
+    set_prefix_cache_override, PersistedSegment, SegmentPersistCache, SEGMENT_FORMAT_VERSION,
+};
 use segment_list::SegmentList;
+
+/// Memory lot M3: a prefix posting borrowed from the heap, or shared with
+/// the read cache of postings left on disk (never copied per lookup).
+#[derive(Debug, Clone)]
+pub enum PrefixSet<'a> {
+    Heap(&'a RoaringDocSet),
+    Disk(Arc<RoaringDocSet>),
+}
+
+impl std::ops::Deref for PrefixSet<'_> {
+    type Target = RoaringDocSet;
+
+    fn deref(&self) -> &RoaringDocSet {
+        match self {
+            PrefixSet::Heap(set) => set,
+            PrefixSet::Disk(set) => set,
+        }
+    }
+}
+
+/// Memory lot M3: prefix postings read back from disk for a writer, with
+/// the on-disk postings they came from.
+#[derive(Debug)]
+pub struct PrefixReadBack {
+    sets: BTreeMap<String, BTreeMap<String, RoaringDocSet>>,
+    from: Arc<persist::PrefixPostingsOnDisk>,
+}
 
 #[derive(Debug, Clone)]
 pub struct DocumentIndex {
@@ -381,6 +414,11 @@ pub struct DocumentIndex {
     /// same as before this refactor (a documented, deliberately narrow
     /// scope decision — see the S1 write-up).
     prefix_postings: BTreeMap<String, BTreeMap<String, RoaringDocSet>>,
+    /// Memory lot M3: the prefix postings of an index reopened with its
+    /// state file as `prefix_file` stay in that file and are read per
+    /// query; `prefix_postings` is then empty. Any write reads them back
+    /// into `prefix_postings` first ([`Self::materialize_prefix_postings`]).
+    prefix_disk: Option<Arc<persist::PrefixPostingsOnDisk>>,
     /// Track A `wp-a-perf-followups.md` Lot 1.6: deferred-FST-build flag.
     /// `true` when `postings_builder` has accumulated writes that the
     /// `terms` FST does not yet reflect. A subsequent
@@ -693,6 +731,7 @@ impl Default for DocumentIndex {
             segments: vec![Arc::new(Segment::default())].into(),
             postings_builder: PostingsBuilder::new(),
             prefix_postings: BTreeMap::new(),
+            prefix_disk: None,
             terms_dirty: false,
             terms_build_count: Arc::new(AtomicU64::new(0)),
             postings_disk_enabled_override: None,
@@ -2249,6 +2288,7 @@ impl DocumentIndex {
     /// of how many segments a prior budget flush / `_refresh` had sealed.
     pub fn clear(&mut self) {
         self.postings_builder = PostingsBuilder::new();
+        self.prefix_disk = None;
         self.prefix_postings.clear();
         // The fresh `TermDictionary::default()` is in sync with the
         // fresh `PostingsBuilder::new()` (both empty), so the index is
@@ -2867,8 +2907,11 @@ impl DocumentIndex {
     }
 
     /// Returns the in-memory prefix-postings side table. Empty for fields
-    /// that did not declare `index_prefixes`. Used by the memory
-    /// accounting helper.
+    /// that did not declare `index_prefixes`, and empty while the postings
+    /// stay on disk (memory lot M3): it lists heap sets, not which prefixes
+    /// exist (see [`Self::field_has_prefix_postings`] and
+    /// [`Self::prefix_postings`]). Its one caller, the memory accounting
+    /// helper, counts heap bytes, so 0 there is the resident heap.
     pub fn prefix_postings_map(&self) -> &BTreeMap<String, BTreeMap<String, RoaringDocSet>> {
         &self.prefix_postings
     }
@@ -2879,8 +2922,71 @@ impl DocumentIndex {
     /// `index_prefixes` AND `prefix` has a length (in chars) within
     /// `[min_chars..=max_chars]` of that mapping. Callers that fall outside
     /// the bounds must fall back to the source-scan path.
-    pub fn prefix_postings(&self, field: &str, prefix: &str) -> Option<&RoaringDocSet> {
-        self.prefix_postings.get(field)?.get(prefix)
+    ///
+    /// Memory lot M3: borrowed from the heap, or read from the state file
+    /// when the index was reopened with its prefix postings on disk (shared
+    /// with the read cache; a read failure panics, see
+    /// `PrefixPostingsOnDisk::get`).
+    pub fn prefix_postings(&self, field: &str, prefix: &str) -> Option<PrefixSet<'_>> {
+        if let Some(disk) = &self.prefix_disk {
+            return disk.get(field, prefix).map(PrefixSet::Disk);
+        }
+        self.prefix_postings
+            .get(field)?
+            .get(prefix)
+            .map(PrefixSet::Heap)
+    }
+
+    /// Memory lot M3: whether the prefix postings are read from the state
+    /// file rather than held in the heap.
+    pub fn prefix_postings_on_disk(&self) -> bool {
+        self.prefix_disk.is_some()
+    }
+
+    /// Memory lot M3: the prefix postings left on disk read back into heap
+    /// sets (`None` when they are already in the heap), for a writer that
+    /// reads them before taking its write lock.
+    pub fn prefix_postings_read_back(
+        &self,
+    ) -> Option<surch_store::persist::Result<PrefixReadBack>> {
+        self.prefix_disk.as_ref().map(|disk| {
+            disk.to_heap().map(|sets| PrefixReadBack {
+                sets,
+                from: Arc::clone(disk),
+            })
+        })
+    }
+
+    /// Memory lot M3: installs [`Self::prefix_postings_read_back`]'s sets,
+    /// only into the very postings they were read from (never into an index
+    /// replaced or written in the meantime).
+    pub fn install_prefix_postings(&mut self, read_back: PrefixReadBack) {
+        if self
+            .prefix_disk
+            .as_ref()
+            .is_some_and(|disk| Arc::ptr_eq(disk, &read_back.from))
+        {
+            self.prefix_disk = None;
+            self.prefix_postings = read_back.sets;
+        }
+    }
+
+    /// Memory lot M3: read prefix postings left on disk back into the heap,
+    /// before a write mutates them. The disk postings are dropped only once
+    /// the read back succeeded: on failure the write is refused with
+    /// [`DocumentIndexError::PrefixPostingsUnreadable`] (no panic under the
+    /// caller's write lock) and the index keeps serving its postings.
+    pub fn materialize_prefix_postings(&mut self) -> Result<()> {
+        let Some(disk) = self.prefix_disk.as_ref() else {
+            return Ok(());
+        };
+        let heap = disk.to_heap().map_err(|error| {
+            tracing::error!(%error, "prefix postings cannot be read back; write refused");
+            DocumentIndexError::PrefixPostingsUnreadable
+        })?;
+        self.prefix_postings = heap;
+        self.prefix_disk = None;
+        Ok(())
     }
 
     /// Whether `field` carries an `index_prefixes` write-time postings list.
@@ -2888,6 +2994,10 @@ impl DocumentIndex {
     /// and the source-scan fallback.
     pub fn field_has_prefix_postings(&self, field: &str) -> bool {
         self.prefix_postings.contains_key(field)
+            || self
+                .prefix_disk
+                .as_ref()
+                .is_some_and(|disk| disk.has_field(field))
     }
 
     /// A6 phase 3: union of doc ids across every term of `field` whose
@@ -3081,6 +3191,7 @@ impl DocumentIndex {
     /// `0`, so `local_doc_id == doc_id` and every write below is
     /// byte-for-byte the S1 behaviour.
     fn merge_analyzed(&mut self, document: AnalyzedDocument) -> Result<()> {
+        self.materialize_prefix_postings()?;
         let doc_id = document.doc_id;
         let local_doc_id = doc_id.checked_sub(self.active_segment().doc_base).expect(
             "doc_id must be >= the active segment's doc_base (monotonic, \

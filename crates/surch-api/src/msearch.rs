@@ -49,12 +49,17 @@ async fn run_msearch_blocking(
     .await
     {
         Ok(response) => response,
-        Err(error) => OpenSearchError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "exception",
-            format!("msearch worker failed: {error}"),
-        )
-        .into_response(),
+        Err(error) => {
+            // The detail (a storage fault names files) stays in the server
+            // log; the client gets the generic reason of the panic layer.
+            tracing::error!(target: "surch_api", %error, "msearch worker failed");
+            OpenSearchError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "exception",
+                "internal server error",
+            )
+            .into_response()
+        }
     }
 }
 
@@ -74,7 +79,7 @@ fn handle_msearch(
             // `collect` keeps the request order of `responses`.
             let responses: Vec<Value> = pairs
                 .into_par_iter()
-                .map(|pair| build_pair_response(state, pair))
+                .map(|pair| isolated_pair_response(state, pair))
                 .collect();
             // L2b: ES 8.6.1 `MultiSearchResponse.toXContent`
             // (MultiSearchResponse.java:153-171) writes `took` (whole
@@ -178,6 +183,34 @@ fn resolve_header(header: &str, default_index: Option<&str>) -> Result<String, O
 
     validate_index_name(&resolved)?;
     Ok(resolved)
+}
+
+/// One search of the batch; a panic in it (a storage fault on a reopened
+/// index) answers that item with a generic 500 instead of failing every
+/// search of the batch, as ES answers a failed search per item. The
+/// detail stays in the server log. Read paths hold no write lock, so no
+/// lock is left poisoned.
+fn isolated_pair_response(state: &AppState, pair: PairResolution) -> Value {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        build_pair_response(state, pair)
+    }))
+    .unwrap_or_else(|panic| {
+        let reason = panic
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| {
+                panic
+                    .downcast_ref::<&str>()
+                    .map(|reason| (*reason).to_owned())
+            })
+            .unwrap_or_default();
+        tracing::error!(target: "surch_api", %reason, "msearch item panicked");
+        error_to_value(&OpenSearchError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "exception",
+            "internal server error",
+        ))
+    })
 }
 
 fn build_pair_response(state: &AppState, pair: PairResolution) -> Value {
