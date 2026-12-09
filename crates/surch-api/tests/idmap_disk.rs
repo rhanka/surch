@@ -188,6 +188,7 @@ fn doc(i: usize, generation: &str) -> String {
             "SEXE": if i.is_multiple_of(2) { "M" } else { "F" },
             "DEP": format!("{:02}", i % 37),
             "DATE": format!("19{:02}{:02}{:02}", 20 + i % 60, 1 + i % 12, 1 + i % 28),
+            "BIRTH": format!("19{:02}{:02}{:02}", 20 + i % 60, 1 + i % 12, 1 + i % 28),
             "AGE": i % 101,
             "GEN": generation,
         })
@@ -209,6 +210,8 @@ async fn load(router: &Router) {
                     "SEXE": {"type": "keyword"},
                     "DEP": {"type": "keyword"},
                     "DATE": {"type": "date", "format": "yyyyMMdd"},
+                    "BIRTH": {"type": "text",
+                        "index_prefixes": {"min_chars": 4, "max_chars": 6}},
                     "AGE": {"type": "integer"},
                     "GEN": {"type": "keyword"}
                 }}
@@ -276,6 +279,24 @@ fn battery() -> Vec<Call> {
             "sort": [{"AGE": "desc"}, {"DEP": "asc"}]})),
         Call::search(json!({"query": {"match_all": {}}, "size": 10, "from": 2_900})),
         Call::search(json!({"query": {"term": {"GEN": "second"}}, "size": 30})),
+        Call::search(json!({"query": {"prefix": {"BIRTH": "1955"}}, "size": 7})),
+        Call::search(
+            json!({"query": {"bool": {"must": [{"match": {"NOM": "petit"}}],
+            "filter": [{"prefix": {"BIRTH": "195503"}}]}}, "size": 7}),
+        ),
+        Call::search(json!({"size": 0, "query": {"prefix": {"BIRTH": "1960"}},
+            "aggs": {"sexe": {"terms": {"field": "SEXE"}}}})),
+        // Positive 6-char prefix (the generator gives 1955 the month 12).
+        Call::search(json!({"query": {"prefix": {"BIRTH": "195512"}}, "size": 7})),
+        // A non-mandatory boosted prefix clause scores through the postings.
+        Call::search(
+            json!({"query": {"bool": {"must": [{"match": {"NOM": "martin"}}],
+            "should": [{"prefix": {"BIRTH": {"value": "1955", "boost": 3.0}}}]}}, "size": 7}),
+        ),
+        // Outside min_chars..=max_chars (3 and 7 chars): no prefix postings.
+        Call::search(json!({"query": {"prefix": {"BIRTH": "195"}}, "size": 7})),
+        Call::search(json!({"query": {"prefix": {"BIRTH": "1955031"}}, "size": 7})),
+        Call::search(json!({"query": {"prefix": {"BIRTH": "1955121"}}, "size": 7})),
         Call::json(
             Method::POST,
             "/big/_mget",
@@ -311,14 +332,35 @@ fn late() -> Call {
 }
 
 fn open(dir: &Path, id_maps_on_disk: bool) -> (Router, AppState) {
+    // Memory lot M3 rides along: prefix postings on disk with the id maps.
+    open_modes(dir, id_maps_on_disk, id_maps_on_disk)
+}
+
+/// [`open`] with each memory lot set on its own (M4 id maps, M3 prefixes).
+fn open_modes(dir: &Path, id_maps_on_disk: bool, prefixes_on_disk: bool) -> (Router, AppState) {
     surch_api::state::set_idmap_disk_override(Some(id_maps_on_disk));
+    surch_api::state::set_prefix_disk_override(Some(prefixes_on_disk));
     let app = AppState::open_with_data_dir(dir).expect("data directory opens");
     let router = app_router_with_state(AppRouterState {
         app: app.clone(),
         ..Default::default()
     });
     assert_eq!(app.index_id_maps_on_disk("big"), id_maps_on_disk);
+    assert_eq!(app.index_prefix_postings_on_disk("big"), prefixes_on_disk);
     (router, app)
+}
+
+fn meta_file(dir: &Path) -> PathBuf {
+    let index_dir = std::fs::read_dir(dir.join("indices"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.file_name().is_some_and(|name| name == "i-big"))
+        .expect("index directory");
+    std::fs::read_dir(index_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "meta"))
+        .expect("meta file")
 }
 
 fn ids_file(dir: &Path) -> PathBuf {
@@ -342,13 +384,15 @@ async fn id_maps_on_disk_answer_fail_and_write_like_the_heap() {
     // Two identical data directories: one reopened in the heap, one on disk.
     let heap_dir = TestDir::new("heap");
     let disk_dir = TestDir::new("disk");
+    let mixed_dir = TestDir::new("mixed");
     let mut before = Vec::new();
-    for dir in [&heap_dir, &disk_dir] {
+    for dir in [&heap_dir, &disk_dir, &mixed_dir] {
         let (router, _app) = open(dir.path(), false);
         load(&router).await;
         before.push(record(&router, &calls).await);
     }
     assert_same("two identical builds", &calls, &before[0], &before[1]);
+    assert_same("three identical builds", &calls, &before[0], &before[2]);
     let before = before.remove(0);
     for (call, (status, body)) in calls.iter().zip(&before) {
         assert!(
@@ -356,6 +400,32 @@ async fn id_maps_on_disk_answer_fail_and_write_like_the_heap() {
             "{} -> {status}: {}",
             call.path,
             String::from_utf8_lossy(body)
+        );
+    }
+    // The positive prefix cases do match documents (6 chars in bounds, 7
+    // chars out of bounds, the boosted should clause).
+    for value in ["195512", "1955121", "\"boost\""] {
+        let (call, (_, body)) = calls
+            .iter()
+            .zip(&before)
+            .find(|(call, _)| call.body.contains(value))
+            .expect("battery case");
+        let hits: Value = serde_json::from_slice(body).unwrap();
+        assert!(
+            hits["hits"]["total"]["value"].as_u64().unwrap_or(0) > 0,
+            "{value}: {}",
+            call.body
+        );
+    }
+
+    // Each memory lot on its own (M4 without M3, M3 without M4): same answers.
+    for (ids, prefixes) in [(true, false), (false, true)] {
+        let (router, _app) = open_modes(mixed_dir.path(), ids, prefixes);
+        assert_same(
+            &format!("id maps on disk {ids}, prefixes on disk {prefixes}"),
+            &calls,
+            &before,
+            &record(&router, &calls).await,
         );
     }
 
@@ -536,5 +606,135 @@ async fn id_maps_on_disk_answer_fail_and_write_like_the_heap() {
         &before[..5],
         &record(&router, aggs_only).await,
     );
+
+    // Memory lot M3: prefix postings on disk. A storage fault on the state
+    // file fails the prefix queries (generic 500, the failing `_msearch`
+    // item only), is never cached, and the answers match the heap under a
+    // cache of 0 and of 64 MiB, cold and warm, with concurrent queries.
+    let prefixed: Vec<usize> = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, call)| call.body.contains("BIRTH"))
+        .map(|(at, _)| at)
+        .collect();
+    let prefix_calls: Vec<Call> = prefixed.iter().map(|&at| calls[at].clone()).collect();
+    let prefix_before: Vec<(u16, Vec<u8>)> =
+        prefixed.iter().map(|&at| before[at].clone()).collect();
+    assert_eq!(prefix_calls.len(), 8, "prefix calls of the battery");
+    let m3_dir = TestDir::new("m3");
+    {
+        let (router, _app) = open(m3_dir.path(), false);
+        load(&router).await;
+    }
+    let (router, app) = open(m3_dir.path(), true);
+    let meta = meta_file(m3_dir.path());
+    let original = std::fs::read(&meta).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&meta)
+        .unwrap()
+        .set_len(64)
+        .unwrap();
+    let in_postings = Call::search(json!({"query": {"prefix": {"BIRTH": "1955"}}, "size": 7}));
+    let (status, body) = send(&router, &in_postings).await;
+    let body = String::from_utf8_lossy(&body).into_owned();
+    assert_eq!(
+        status, 500,
+        "prefix query on a truncated state file: {body}"
+    );
+    assert!(
+        !body.contains(&m3_dir.path().display().to_string()),
+        "no server path in the answer: {body}"
+    );
+    let msearch = Call {
+        method: Method::POST,
+        path: "/_msearch".to_owned(),
+        body: concat!(
+            "{\"index\":\"big\"}\n",
+            "{\"query\":{\"prefix\":{\"BIRTH\":\"1956\"}},\"size\":3}\n",
+            "{\"index\":\"big\"}\n",
+            "{\"query\":{\"term\":{\"GEN\":\"second\"}},\"size\":3}\n"
+        )
+        .to_owned(),
+        ndjson: true,
+    };
+    let (status, body) = send(&router, &msearch).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let items = serde_json::from_slice::<Value>(&body).unwrap()["responses"].clone();
+    assert_eq!(items[0]["status"], json!(500), "failing item: {items}");
+    assert_eq!(
+        items[1]["status"],
+        json!(200),
+        "other item answers: {items}"
+    );
+    // A write needs the prefix postings back in the heap: refused (500,
+    // no path) before any mutation; the store lock stays usable and the
+    // postings stay on disk (GPT review P0-1).
+    let (status, body) = send(&router, &late()).await;
+    let body = String::from_utf8_lossy(&body).into_owned();
+    assert_eq!(status, 500, "write on an unreadable state file: {body}");
+    assert!(
+        !body.contains(&m3_dir.path().display().to_string()),
+        "no server path in the answer: {body}"
+    );
+    let (status, _) = send(
+        &router,
+        &Call::json(Method::GET, "/big/_count", Value::Null),
+    )
+    .await;
+    assert_eq!(status, 200, "the store lock is not poisoned");
+    assert!(app.index_prefix_postings_on_disk("big"), "postings kept");
+    // Same inode written back: the next query reads it, the failure was not
+    // cached, and the store lock is still usable.
+    {
+        use std::io::{Seek, Write};
+        let mut file = std::fs::OpenOptions::new().write(true).open(&meta).unwrap();
+        file.seek(std::io::SeekFrom::Start(0)).unwrap();
+        file.write_all(&original).unwrap();
+    }
+    for (label, cache_mb) in [
+        ("cache 0", Some(0)),
+        ("cache 64 cold", Some(64)),
+        ("cache 64 warm", Some(64)),
+    ] {
+        surch_index::document_index::set_prefix_cache_override(cache_mb);
+        assert_same(
+            label,
+            &prefix_calls,
+            &prefix_before,
+            &record(&router, &prefix_calls).await,
+        );
+    }
+    let mut readers = Vec::new();
+    for _ in 0..8 {
+        let router = router.clone();
+        let prefix_calls = prefix_calls.clone();
+        readers.push(tokio::spawn(
+            async move { record(&router, &prefix_calls).await },
+        ));
+    }
+    for reader in readers {
+        let answers = reader.await.expect("reader task");
+        assert_same(
+            "concurrent prefix queries",
+            &prefix_calls,
+            &prefix_before,
+            &answers,
+        );
+    }
+    assert!(
+        app.index_prefix_postings_on_disk("big"),
+        "reads leave them on disk"
+    );
+    // The bytes back, the refused write goes through.
+    must(&router, late()).await;
+    assert!(
+        !app.index_prefix_postings_on_disk("big"),
+        "a write reads them back"
+    );
+    surch_index::document_index::set_prefix_cache_override(None);
+    drop(router);
+    drop(app);
     surch_api::state::set_idmap_disk_override(None);
+    surch_api::state::set_prefix_disk_override(None);
 }

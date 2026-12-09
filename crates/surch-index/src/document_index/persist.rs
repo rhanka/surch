@@ -22,7 +22,7 @@
 //! reused by another segment).
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
 use surch_store::persist::{
@@ -366,6 +366,9 @@ impl DocumentIndex {
     /// (the `index_prefixes` side postings and the next doc-id hint).
     pub fn encode_index_state(&self, out: &mut FramedWriter) -> Result<()> {
         out.put_u32(self.next_doc_id_hint)?;
+        if let Some(disk) = &self.prefix_disk {
+            return disk.encode(out);
+        }
         out.put_u64(self.prefix_postings.len() as u64)?;
         for (field, prefixes) in &self.prefix_postings {
             out.put_str(field)?;
@@ -388,23 +391,86 @@ impl DocumentIndex {
         segments: &[PersistedSegment],
         state: &mut FramedReader,
     ) -> Result<(Self, SegmentPersistCache)> {
+        Self::open_persisted_with(dir, segments, state, None)
+    }
+
+    /// [`Self::open_persisted`], with memory lot M3: given `prefix_file`
+    /// (the file `state` reads), the prefix postings are checked exactly
+    /// as before (hashed, strictly ascending) but left in that file; only
+    /// their offsets stay resident and each lookup reads its list back.
+    pub fn open_persisted_with(
+        dir: &Path,
+        segments: &[PersistedSegment],
+        state: &mut FramedReader,
+        prefix_file: Option<&Path>,
+    ) -> Result<(Self, SegmentPersistCache)> {
         let next_doc_id_hint = state.get_u32()?;
         let field_count = state.get_count(8)?;
         let mut prefix_postings = BTreeMap::new();
+        let mut regions = BTreeMap::new();
         for _ in 0..field_count {
             let field = state.get_str()?;
             let prefix_count = state.get_count(8)?;
             let mut prefixes = BTreeMap::new();
+            let mut on_disk = BTreeMap::new();
             for _ in 0..prefix_count {
                 let prefix = state.get_str()?;
+                if prefix_file.is_some() {
+                    let count = state.get_count(4)? as u64;
+                    let at = state.file_offset();
+                    let mut last: Option<u32> = None;
+                    let mut ascending = true;
+                    let mut hasher = blake3::Hasher::new();
+                    state.visit_raw(count * 4, 4, |chunk| {
+                        hasher.update(chunk);
+                        for bytes in chunk.as_chunks::<4>().0 {
+                            let id = u32::from_le_bytes(*bytes);
+                            if last.is_some_and(|previous| previous >= id) {
+                                ascending = false;
+                            }
+                            last = Some(id);
+                        }
+                        Ok(())
+                    })?;
+                    if !ascending {
+                        return Err(
+                            state.corrupt("prefix posting doc_ids are not strictly ascending")
+                        );
+                    }
+                    on_disk.insert(
+                        prefix,
+                        PrefixRegion {
+                            at,
+                            count,
+                            digest: region_digest(hasher),
+                        },
+                    );
+                    continue;
+                }
                 let raw_ids = state.get_u32s()?;
                 if raw_ids.windows(2).any(|pair| pair[0] >= pair[1]) {
                     return Err(state.corrupt("prefix posting doc_ids are not strictly ascending"));
                 }
                 prefixes.insert(prefix, RoaringDocSet::from_sorted(&raw_ids));
             }
-            prefix_postings.insert(field, prefixes);
+            if prefix_file.is_some() {
+                regions.insert(field, on_disk);
+            } else {
+                prefix_postings.insert(field, prefixes);
+            }
         }
+        let prefix_disk = match prefix_file {
+            None => None,
+            // The descriptor whose bytes were just hashed, not a reopen by path.
+            Some(path) => Some(Arc::new(PrefixPostingsOnDisk {
+                file: state
+                    .try_clone_file()
+                    .map_err(|error| PersistError::io(path, error))?,
+                path: path.to_path_buf(),
+                regions,
+                cache: std::sync::Mutex::new(PrefixCache::default()),
+            })),
+        };
 
         if segments.is_empty() {
             return Err(state.corrupt("an index manifest must list at least one segment"));
@@ -429,11 +495,398 @@ impl DocumentIndex {
         let index = DocumentIndex {
             segments: loaded.into(),
             prefix_postings,
+            prefix_disk,
             next_doc_id_hint,
             ..DocumentIndex::default()
         };
         Ok((index, cache))
     }
+}
+
+/// Memory lot M3: the prefix postings of a reopened index, left in the
+/// hash-verified state file (kept open, so a later generation's garbage
+/// collection cannot pull it away): per field and prefix, the file offset
+/// of the first doc id and the doc id count.
+///
+/// The whole-file hash is checked once, at open; the file then stays open
+/// for the life of the index. Each list's own digest, taken while those
+/// same bytes were hashed at open, is checked on every read back, so bytes
+/// changed afterwards (same size, `pread` succeeds) fail the read instead
+/// of answering 200 with other documents or being re-encoded under a new
+/// valid hash.
+#[derive(Debug)]
+pub(super) struct PrefixPostingsOnDisk {
+    file: std::fs::File,
+    path: PathBuf,
+    regions: BTreeMap<String, BTreeMap<String, PrefixRegion>>,
+    /// Recently read sets, bounded by `prefix_cache_budget()` bytes: a
+    /// prefix that comes back (a birth year in a matchID link run) is
+    /// not read and decoded again.
+    cache: std::sync::Mutex<PrefixCache>,
+}
+
+/// Where one prefix list sits in the state file, and the digest of its
+/// bytes as hashed at open.
+#[derive(Debug, Clone, Copy)]
+struct PrefixRegion {
+    at: u64,
+    count: u64,
+    digest: [u8; 16],
+}
+
+/// The first 16 bytes of a list's blake3 hash: enough to catch a changed
+/// byte, half the resident size of the full hash.
+fn region_digest(hasher: blake3::Hasher) -> [u8; 16] {
+    let mut digest = [0u8; 16];
+    digest.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
+    digest
+}
+
+/// Byte budget of the on-disk prefix postings cache, per index:
+/// `SURCH_PREFIX_CACHE_MB` (default 64; 0 disables it). An unreadable value
+/// is logged and the default applies.
+static PREFIX_CACHE_OVERRIDE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// Test hook: the cache budget in MiB (`None` = `SURCH_PREFIX_CACHE_MB`).
+pub fn set_prefix_cache_override(mb: Option<usize>) {
+    PREFIX_CACHE_OVERRIDE.store(
+        mb.map_or(usize::MAX, |mb| mb.min(usize::MAX - 1)),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+fn prefix_cache_budget() -> usize {
+    let forced = PREFIX_CACHE_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
+    if forced != usize::MAX {
+        return forced.saturating_mul(1 << 20);
+    }
+    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        const DEFAULT_MB: usize = 64;
+        let mb = match std::env::var("SURCH_PREFIX_CACHE_MB") {
+            Err(_) => DEFAULT_MB,
+            Ok(value) => value.trim().parse::<usize>().unwrap_or_else(|_| {
+                tracing::warn!(
+                    target: "surch_index",
+                    %value,
+                    "SURCH_PREFIX_CACHE_MB is not a whole number of MiB; using {DEFAULT_MB}"
+                );
+                DEFAULT_MB
+            }),
+        };
+        mb.saturating_mul(1 << 20)
+    })
+}
+
+/// A cached set: filled once (concurrent misses on the same key wait for
+/// the first reader instead of each reading the list), then shared.
+type PrefixSlot = Arc<std::sync::OnceLock<Arc<RoaringDocSet>>>;
+
+#[derive(Debug)]
+struct PrefixCacheEntry {
+    slot: PrefixSlot,
+    /// Bytes counted against the budget once the slot is filled (0 before).
+    size: usize,
+    tick: u64,
+}
+
+/// Removes a slot left empty by a fill that unwound (see
+/// [`PrefixCache::forget_empty`]); disarmed once the fill returned.
+struct ForgetEmptySlot<'a> {
+    cache: &'a std::sync::Mutex<PrefixCache>,
+    field: &'a str,
+    prefix: &'a str,
+    slot: &'a PrefixSlot,
+    armed: bool,
+}
+
+impl Drop for ForgetEmptySlot<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .forget_empty(self.field, self.prefix, self.slot);
+        }
+    }
+}
+
+/// Least-recently-used sets keyed by field, then prefix (looked up by
+/// `&str`, no allocation on a hit).
+#[derive(Debug, Default)]
+struct PrefixCache {
+    sets: std::collections::HashMap<String, std::collections::HashMap<String, PrefixCacheEntry>>,
+    bytes: usize,
+    tick: u64,
+}
+
+impl PrefixCache {
+    /// The slot of `(field, prefix)`, created empty on a miss.
+    fn slot(&mut self, field: &str, prefix: &str) -> PrefixSlot {
+        self.tick += 1;
+        let tick = self.tick;
+        if !self.sets.contains_key(field) {
+            self.sets.insert(field.to_owned(), Default::default());
+        }
+        let prefixes = self.sets.get_mut(field).expect("field inserted above");
+        if let Some(entry) = prefixes.get_mut(prefix) {
+            entry.tick = tick;
+            return Arc::clone(&entry.slot);
+        }
+        let slot = PrefixSlot::default();
+        prefixes.insert(
+            prefix.to_owned(),
+            PrefixCacheEntry {
+                slot: Arc::clone(&slot),
+                size: 0,
+                tick,
+            },
+        );
+        slot
+    }
+
+    /// Counts a slot just filled by its reader, then evicts the least
+    /// recently used sets until the budget holds. A set larger than a
+    /// quarter of the budget is not kept.
+    fn filled(&mut self, field: &str, prefix: &str, slot: &PrefixSlot, size: usize, budget: usize) {
+        let Some(entry) = self
+            .sets
+            .get_mut(field)
+            .and_then(|prefixes| prefixes.get_mut(prefix))
+            .filter(|entry| Arc::ptr_eq(&entry.slot, slot) && entry.size == 0)
+        else {
+            return;
+        };
+        if size.saturating_mul(4) > budget {
+            self.remove(field, prefix);
+            return;
+        }
+        entry.size = size;
+        self.bytes += size;
+        while self.bytes > budget {
+            // Only counted (filled) sets are evicted: a slot still being
+            // filled stays, so a new reader of that key waits on the same
+            // fill instead of starting a second read.
+            let oldest = self
+                .sets
+                .iter()
+                .flat_map(|(field, prefixes)| {
+                    prefixes
+                        .iter()
+                        .filter(|(_, entry)| entry.size > 0)
+                        .map(move |(prefix, entry)| (entry.tick, field, prefix))
+                })
+                .min()
+                .map(|(_, field, prefix)| (field.clone(), prefix.clone()));
+            let Some((field, prefix)) = oldest else {
+                break;
+            };
+            self.remove(&field, &prefix);
+        }
+    }
+
+    /// Drops `slot` if it is still the entry of `(field, prefix)` and was
+    /// never filled (its fill unwound).
+    fn forget_empty(&mut self, field: &str, prefix: &str, slot: &PrefixSlot) {
+        let empty = self
+            .sets
+            .get(field)
+            .and_then(|prefixes| prefixes.get(prefix))
+            .is_some_and(|entry| {
+                Arc::ptr_eq(&entry.slot, slot) && entry.size == 0 && entry.slot.get().is_none()
+            });
+        if empty {
+            self.remove(field, prefix);
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.sets.values().map(|prefixes| prefixes.len()).sum()
+    }
+
+    fn remove(&mut self, field: &str, prefix: &str) {
+        if let Some(prefixes) = self.sets.get_mut(field) {
+            if let Some(entry) = prefixes.remove(prefix) {
+                self.bytes -= entry.size;
+            }
+            if prefixes.is_empty() {
+                self.sets.remove(field);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn contains(&self, field: &str, prefix: &str) -> bool {
+        self.sets
+            .get(field)
+            .and_then(|prefixes| prefixes.get(prefix))
+            .is_some_and(|entry| entry.slot.get().is_some())
+    }
+}
+
+impl PrefixPostingsOnDisk {
+    /// A list whose bytes no longer hash to the digest taken at open.
+    fn changed(region: &PrefixRegion) -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "prefix list at offset {} changed since the index was opened",
+                region.at
+            ),
+        )
+    }
+
+    /// The doc ids of `region` as one vector (re-encoding a list),
+    /// checked against its digest.
+    fn ids(&self, region: &PrefixRegion) -> std::io::Result<Vec<u32>> {
+        let len = region
+            .count
+            .checked_mul(4)
+            .and_then(|len| usize::try_from(len).ok())
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "region too large")
+            })?;
+        let mut buf = vec![0u8; len];
+        read_exact_at(&self.file, &mut buf, region.at)?;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&buf);
+        if region_digest(hasher) != region.digest {
+            return Err(Self::changed(region));
+        }
+        Ok(buf
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|bytes| u32::from_le_bytes(*bytes))
+            .collect())
+    }
+
+    /// The ascending doc ids of `region`, read by 256 KiB blocks straight
+    /// into the set (no copy of the whole list next to it), checked
+    /// against its digest before the set is handed out.
+    fn read_set(&self, region: &PrefixRegion) -> std::io::Result<RoaringDocSet> {
+        const BLOCK_IDS: u64 = 1 << 16;
+        let count = region.count;
+        let mut set = RoaringDocSet::default();
+        let mut hasher = blake3::Hasher::new();
+        let mut buf = vec![0u8; (BLOCK_IDS.min(count) as usize) * 4];
+        let mut done = 0u64;
+        while done < count {
+            let take = BLOCK_IDS.min(count - done) as usize;
+            let bytes = &mut buf[..take * 4];
+            read_exact_at(&self.file, bytes, region.at + done * 4)?;
+            hasher.update(bytes);
+            for chunk in bytes.as_chunks::<4>().0 {
+                set.insert(u32::from_le_bytes(*chunk));
+            }
+            done += take as u64;
+        }
+        if region_digest(hasher) != region.digest {
+            return Err(Self::changed(region));
+        }
+        Ok(set)
+    }
+
+    /// [`Self::read_set`], a failure being a storage fault: a failed or
+    /// changed read of the hash-verified file is never "no document holds
+    /// the prefix"; the request fails (500 from the API's panic layer; read
+    /// paths hold no write lock) and nothing is cached.
+    fn read_or_fail(&self, field: &str, prefix: &str, region: &PrefixRegion) -> RoaringDocSet {
+        self.read_set(region).unwrap_or_else(|error| {
+            panic!(
+                "{}: prefix postings {field}:{prefix} unreadable: {error}",
+                self.path.display()
+            )
+        })
+    }
+
+    pub(super) fn has_field(&self, field: &str) -> bool {
+        self.regions.contains_key(field)
+    }
+
+    pub(super) fn get(&self, field: &str, prefix: &str) -> Option<Arc<RoaringDocSet>> {
+        let region = *self.regions.get(field)?.get(prefix)?;
+        let budget = prefix_cache_budget();
+        if budget == 0 {
+            return Some(Arc::new(self.read_or_fail(field, prefix, &region)));
+        }
+        let slot = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .slot(field, prefix);
+        // A fill that panics leaves its slot empty: drop it from the cache
+        // so failed prefixes do not pile up as uncounted empty entries.
+        let mut forget = ForgetEmptySlot {
+            cache: &self.cache,
+            field,
+            prefix,
+            slot: &slot,
+            armed: true,
+        };
+        let mut filled_here = None;
+        let set = Arc::clone(slot.get_or_init(|| {
+            let set = Arc::new(self.read_or_fail(field, prefix, &region));
+            filled_here = Some(set.memory_bytes());
+            set
+        }));
+        forget.armed = false;
+        if let Some(size) = filled_here {
+            self.cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .filled(field, prefix, &slot, size, budget);
+        }
+        Some(set)
+    }
+
+    pub(super) fn to_heap(&self) -> Result<BTreeMap<String, BTreeMap<String, RoaringDocSet>>> {
+        let mut heap = BTreeMap::new();
+        for (field, prefixes) in &self.regions {
+            let mut sets = BTreeMap::new();
+            for (prefix, region) in prefixes {
+                let set = self
+                    .read_set(region)
+                    .map_err(|error| PersistError::io(&self.path, error))?;
+                sets.insert(prefix.clone(), set);
+            }
+            heap.insert(field.clone(), sets);
+        }
+        Ok(heap)
+    }
+
+    /// The `encode_index_state` bytes of these postings, read back from disk.
+    pub(super) fn encode(&self, out: &mut FramedWriter) -> Result<()> {
+        out.put_u64(self.regions.len() as u64)?;
+        for (field, prefixes) in &self.regions {
+            out.put_str(field)?;
+            out.put_u64(prefixes.len() as u64)?;
+            for (prefix, region) in prefixes {
+                out.put_str(prefix)?;
+                let ids = self
+                    .ids(region)
+                    .map_err(|error| PersistError::io(&self.path, error))?;
+                out.put_u32s(&ids)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn read_exact_at(file: &std::fs::File, buf: &mut [u8], at: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, at)
+}
+
+#[cfg(not(unix))]
+fn read_exact_at(_file: &std::fs::File, _buf: &mut [u8], _at: u64) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "prefix postings on disk need pread",
+    ))
 }
 
 #[cfg(test)]
@@ -622,6 +1075,326 @@ mod tests {
             }
             std::fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    fn flat_prefixes(
+        map: &BTreeMap<String, BTreeMap<String, RoaringDocSet>>,
+    ) -> Vec<(String, String, Vec<u32>)> {
+        map.iter()
+            .flat_map(|(field, prefixes)| {
+                prefixes
+                    .iter()
+                    .map(move |(prefix, set)| (field.clone(), prefix.clone(), set.iter().collect()))
+            })
+            .collect()
+    }
+
+    /// Memory lot M3: the read cache shares one slot per key, keeps at most
+    /// its byte budget and evicts the least recently used set first.
+    #[test]
+    fn prefix_cache_stays_within_its_budget_and_evicts_the_oldest() {
+        let set = |base: u32| RoaringDocSet::from_sorted(&(base..base + 100).collect::<Vec<_>>());
+        let size = set(0).memory_bytes();
+        let budget = size * 4;
+        let mut cache = PrefixCache::default();
+        let fill = |cache: &mut PrefixCache, prefix: &str, base: u32, budget: usize| {
+            let slot = cache.slot("F", prefix);
+            assert!(
+                slot.set(Arc::new(set(base))).is_ok(),
+                "{prefix} filled once"
+            );
+            cache.filled("F", prefix, &slot, size, budget);
+        };
+        // Concurrent misses on one key share the slot the first one fills.
+        let first = cache.slot("F", "a");
+        assert!(Arc::ptr_eq(&first, &cache.slot("F", "a")));
+        assert!(first.set(Arc::new(set(0))).is_ok());
+        cache.filled("F", "a", &first, size, budget);
+        for (i, prefix) in ["b", "c", "d"].iter().enumerate() {
+            fill(&mut cache, prefix, (i as u32 + 1) * 1000, budget);
+        }
+        assert_eq!(cache.bytes, size * 4);
+        // "a" is used again, so "b" is the oldest when "e" comes in.
+        let _ = cache.slot("F", "a");
+        fill(&mut cache, "e", 9000, budget);
+        assert!(cache.bytes <= budget);
+        assert!(!cache.contains("F", "b"), "oldest evicted");
+        for prefix in ["a", "c", "d", "e"] {
+            assert!(cache.contains("F", prefix), "{prefix} kept");
+        }
+        let e = cache.slot("F", "e");
+        assert_eq!(
+            e.get().expect("filled").iter().collect::<Vec<_>>(),
+            (9000..9100).collect::<Vec<_>>()
+        );
+        // A set larger than a quarter of the budget is never kept.
+        fill(&mut cache, "big", 0, size * 3);
+        assert!(!cache.contains("F", "big"));
+        // A slot whose reader failed stays empty: the next lookup reads again.
+        let failed = cache.slot("F", "z");
+        assert!(failed.get().is_none());
+        assert!(Arc::ptr_eq(&failed, &cache.slot("F", "z")));
+        assert!(!cache.contains("F", "z"));
+        // ... and the reader that failed drops it (no uncounted empty entries).
+        let entries = cache.len();
+        cache.forget_empty("F", "z", &failed);
+        assert_eq!(cache.len(), entries - 1);
+        // A slot still being filled is never the one evicted.
+        let filling = cache.slot("F", "w");
+        fill(&mut cache, "v", 20_000, budget);
+        fill(&mut cache, "u", 30_000, budget);
+        fill(&mut cache, "t", 40_000, budget);
+        fill(&mut cache, "s", 50_000, budget);
+        assert!(
+            Arc::ptr_eq(&filling, &cache.slot("F", "w")),
+            "filling slot kept"
+        );
+        // A slot evicted while being filled is not counted when it lands.
+        let stale = cache.slot("F", "y");
+        cache.remove("F", "y");
+        assert!(stale.set(Arc::new(set(0))).is_ok());
+        let bytes = cache.bytes;
+        cache.filled("F", "y", &stale, size, budget);
+        assert_eq!(cache.bytes, bytes);
+        assert!(!cache.contains("F", "y"));
+    }
+
+    /// Memory lot M3: prefix postings left in the state file answer, encode
+    /// and materialize exactly like the heap ones.
+    #[test]
+    fn prefix_postings_left_on_disk_read_back_like_the_heap() {
+        let dir = scratch("prefix-disk");
+        let index = build(false);
+        let mut next = 1;
+        let (segments, _) = persist(&index, &dir, &SegmentPersistCache::default(), &mut next);
+        let heap = flat_prefixes(index.prefix_postings_map());
+        assert!(heap.len() > 4, "the test index must carry prefix postings");
+        let state_path = dir.join("STATE");
+        let open_on_disk = || {
+            let mut state = FramedReader::open(&state_path, STATE_KIND, 1).unwrap();
+            let (reopened, _) =
+                DocumentIndex::open_persisted_with(&dir, &segments, &mut state, Some(&state_path))
+                    .unwrap();
+            state.finish().unwrap();
+            reopened
+        };
+
+        let mut reopened = open_on_disk();
+        assert!(reopened.prefix_postings_on_disk());
+        assert!(reopened.prefix_postings_map().is_empty());
+        assert!(reopened.field_has_prefix_postings("PRENOM"));
+        assert!(!reopened.field_has_prefix_postings("NOM"));
+        for (field, prefix, ids) in &heap {
+            let got = reopened
+                .prefix_postings(field, prefix)
+                .expect("listed prefix");
+            assert_eq!(&got.iter().collect::<Vec<_>>(), ids, "{field}:{prefix}");
+        }
+        // A second pass is served by the read cache, with the same sets.
+        for (field, prefix, ids) in &heap {
+            let got = reopened
+                .prefix_postings(field, prefix)
+                .expect("listed prefix");
+            assert_eq!(
+                &got.iter().collect::<Vec<_>>(),
+                ids,
+                "cached {field}:{prefix}"
+            );
+        }
+        assert!(reopened.prefix_postings("PRENOM", "zz").is_none());
+        assert!(reopened.prefix_postings("NOM", "du").is_none());
+
+        // Re-encoding from disk writes the bytes the heap writes.
+        let encode = |index: &DocumentIndex, name: &str| {
+            atomic_replace_framed(&dir, name, STATE_KIND, 1, |out| {
+                index.encode_index_state(out)
+            })
+            .unwrap();
+            std::fs::read(dir.join(name)).unwrap()
+        };
+        assert_eq!(
+            encode(&reopened, "STATE-DISK"),
+            encode(&index, "STATE-HEAP")
+        );
+
+        // Read back from one open, installed into another (the index was
+        // replaced in between): not installed, still on disk.
+        let other = open_on_disk();
+        let read_back = other
+            .prefix_postings_read_back()
+            .expect("on disk")
+            .expect("readable");
+        let mut replaced = open_on_disk();
+        replaced.install_prefix_postings(read_back);
+        assert!(replaced.prefix_postings_on_disk(), "not the postings read");
+        let read_back = replaced
+            .prefix_postings_read_back()
+            .expect("on disk")
+            .expect("readable");
+        replaced.install_prefix_postings(read_back);
+        assert!(!replaced.prefix_postings_on_disk());
+        assert_eq!(flat_prefixes(replaced.prefix_postings_map()), heap);
+
+        reopened
+            .materialize_prefix_postings()
+            .expect("readable postings");
+        assert!(!reopened.prefix_postings_on_disk());
+        assert_eq!(flat_prefixes(reopened.prefix_postings_map()), heap);
+
+        // A write reads them back first, then adds to them.
+        let mut written = open_on_disk();
+        written
+            .add_documents_with_mapping_deferred(
+                vec![(6_000, vec![("PRENOM".to_owned(), "Marie".to_owned())])],
+                &mapping(),
+            )
+            .expect("write after reopen");
+        assert!(!written.prefix_postings_on_disk());
+        let mut expected: Vec<u32> = heap
+            .iter()
+            .find(|(field, prefix, _)| field == "PRENOM" && prefix == "ma")
+            .map(|(_, _, ids)| ids.clone())
+            .expect("prefix ma indexed");
+        expected.push(6_000);
+        assert_eq!(
+            written
+                .prefix_postings("PRENOM", "ma")
+                .expect("ma")
+                .iter()
+                .collect::<Vec<_>>(),
+            expected
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Memory lot M3 (GPT review P2): concurrent cold misses on one prefix
+    /// share one read — every reader gets the very same set.
+    #[test]
+    fn concurrent_cold_misses_share_one_read() {
+        let dir = scratch("prefix-cold");
+        let index = build(false);
+        let mut next = 1;
+        let (segments, _) = persist(&index, &dir, &SegmentPersistCache::default(), &mut next);
+        let state_path = dir.join("STATE");
+        let mut state = FramedReader::open(&state_path, STATE_KIND, 1).unwrap();
+        let (reopened, _) =
+            DocumentIndex::open_persisted_with(&dir, &segments, &mut state, Some(&state_path))
+                .unwrap();
+        state.finish().unwrap();
+        if prefix_cache_budget() == 0 {
+            // `SURCH_PREFIX_CACHE_MB=0` in the environment: nothing shared.
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+        let barrier = std::sync::Barrier::new(8);
+        let sets: Vec<Arc<RoaringDocSet>> = std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        match reopened.prefix_postings("PRENOM", "ma") {
+                            Some(crate::document_index::PrefixSet::Disk(set)) => set,
+                            _ => panic!("a disk set"),
+                        }
+                    })
+                })
+                .collect();
+            readers
+                .into_iter()
+                .map(|reader| reader.join().unwrap())
+                .collect()
+        });
+        assert!(
+            sets.iter().all(|set| Arc::ptr_eq(set, &sets[0])),
+            "one read, one set"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Memory lot M3 (GPT review P0-1, P0-2): bytes of a prefix list changed
+    /// after open (same size, `pread` succeeds) fail every read back — the
+    /// query, the re-encode and a write — instead of answering other
+    /// documents; the refused write keeps the disk postings, and the index
+    /// answers again once the bytes are back.
+    #[cfg(unix)]
+    #[test]
+    fn prefix_postings_on_disk_refuse_bytes_changed_after_open() {
+        use std::os::unix::fs::FileExt;
+        let dir = scratch("prefix-changed");
+        let index = build(false);
+        let mut next = 1;
+        let (segments, _) = persist(&index, &dir, &SegmentPersistCache::default(), &mut next);
+        let heap = flat_prefixes(index.prefix_postings_map());
+        let state_path = dir.join("STATE");
+        let mut state = FramedReader::open(&state_path, STATE_KIND, 1).unwrap();
+        let (mut reopened, _) =
+            DocumentIndex::open_persisted_with(&dir, &segments, &mut state, Some(&state_path))
+                .unwrap();
+        state.finish().unwrap();
+        let disk = Arc::clone(reopened.prefix_disk.as_ref().expect("on disk"));
+        let (field, prefix, region) = disk
+            .regions
+            .iter()
+            .flat_map(|(field, prefixes)| {
+                prefixes
+                    .iter()
+                    .map(move |(prefix, region)| (field.clone(), prefix.clone(), *region))
+            })
+            .find(|(_, _, region)| region.count > 1)
+            .expect("a list of two ids or more");
+
+        // Change one byte of the list in place: same inode, same size.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&state_path)
+            .unwrap();
+        let mut original = [0u8; 4];
+        file.read_exact_at(&mut original, region.at).unwrap();
+        let mut changed = original;
+        changed[0] ^= 0x01;
+        file.write_all_at(&changed, region.at).unwrap();
+
+        let query = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            reopened
+                .prefix_postings(&field, &prefix)
+                .map(|set| set.len())
+        }));
+        assert!(query.is_err(), "a changed list must not answer");
+        assert_eq!(disk.cache.lock().unwrap().len(), 0, "failed fill not kept");
+        assert!(
+            atomic_replace_framed(&dir, "STATE-CHANGED", STATE_KIND, 1, |out| {
+                reopened.encode_index_state(out)
+            })
+            .is_err(),
+            "a changed list must not be re-encoded under a new hash"
+        );
+        let refused = reopened.add_documents_with_mapping_deferred(
+            vec![(6_000, vec![("PRENOM".to_owned(), "Marie".to_owned())])],
+            &mapping(),
+        );
+        assert!(matches!(
+            refused,
+            Err(crate::document_index::DocumentIndexError::PrefixPostingsUnreadable)
+        ));
+        assert!(reopened.prefix_postings_on_disk(), "disk postings kept");
+
+        // Same bytes back: same answers, and the write goes through.
+        file.write_all_at(&original, region.at).unwrap();
+        for (field, prefix, ids) in &heap {
+            let got = reopened
+                .prefix_postings(field, prefix)
+                .expect("listed prefix");
+            assert_eq!(&got.iter().collect::<Vec<_>>(), ids, "{field}:{prefix}");
+        }
+        reopened
+            .add_documents_with_mapping_deferred(
+                vec![(6_000, vec![("PRENOM".to_owned(), "Marie".to_owned())])],
+                &mapping(),
+            )
+            .expect("write once the bytes are back");
+        assert!(!reopened.prefix_postings_on_disk());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
