@@ -404,6 +404,9 @@ impl DocumentIndex {
         state: &mut FramedReader,
         prefix_file: Option<&Path>,
     ) -> Result<(Self, SegmentPersistCache)> {
+        // The lists are read back with positional reads (`pread`): elsewhere
+        // they are loaded into the heap as before.
+        let prefix_file = prefix_file.filter(|_| cfg!(unix));
         let next_doc_id_hint = state.get_u32()?;
         let field_count = state.get_count(8)?;
         let mut prefix_postings = BTreeMap::new();
@@ -579,9 +582,14 @@ fn prefix_cache_budget() -> usize {
     })
 }
 
+/// One read of a list: the set, or the failure every reader waiting on
+/// that read gets (published once, so waiting readers fail with it instead
+/// of each reading again).
+type PrefixFill = std::result::Result<Arc<RoaringDocSet>, Arc<str>>;
+
 /// A cached set: filled once (concurrent misses on the same key wait for
 /// the first reader instead of each reading the list), then shared.
-type PrefixSlot = Arc<std::sync::OnceLock<Arc<RoaringDocSet>>>;
+type PrefixSlot = Arc<std::sync::OnceLock<PrefixFill>>;
 
 #[derive(Debug)]
 struct PrefixCacheEntry {
@@ -589,27 +597,6 @@ struct PrefixCacheEntry {
     /// Bytes counted against the budget once the slot is filled (0 before).
     size: usize,
     tick: u64,
-}
-
-/// Removes a slot left empty by a fill that unwound (see
-/// [`PrefixCache::forget_empty`]); disarmed once the fill returned.
-struct ForgetEmptySlot<'a> {
-    cache: &'a std::sync::Mutex<PrefixCache>,
-    field: &'a str,
-    prefix: &'a str,
-    slot: &'a PrefixSlot,
-    armed: bool,
-}
-
-impl Drop for ForgetEmptySlot<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            self.cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .forget_empty(self.field, self.prefix, self.slot);
-        }
-    }
 }
 
 /// Least-recently-used sets keyed by field, then prefix (looked up by
@@ -686,17 +673,18 @@ impl PrefixCache {
         }
     }
 
-    /// Drops `slot` if it is still the entry of `(field, prefix)` and was
-    /// never filled (its fill unwound).
-    fn forget_empty(&mut self, field: &str, prefix: &str, slot: &PrefixSlot) {
-        let empty = self
+    /// Drops `slot` if it is still the entry of `(field, prefix)` and holds
+    /// a failed read (every reader of that read calls it; the first drops
+    /// it, so the next lookup reads the list again).
+    fn forget_failed(&mut self, field: &str, prefix: &str, slot: &PrefixSlot) {
+        let failed = self
             .sets
             .get(field)
             .and_then(|prefixes| prefixes.get(prefix))
             .is_some_and(|entry| {
-                Arc::ptr_eq(&entry.slot, slot) && entry.size == 0 && entry.slot.get().is_none()
+                Arc::ptr_eq(&entry.slot, slot) && entry.slot.get().is_some_and(|fill| fill.is_err())
             });
-        if empty {
+        if failed {
             self.remove(field, prefix);
         }
     }
@@ -722,7 +710,7 @@ impl PrefixCache {
         self.sets
             .get(field)
             .and_then(|prefixes| prefixes.get(prefix))
-            .is_some_and(|entry| entry.slot.get().is_some())
+            .is_some_and(|entry| entry.slot.get().is_some_and(|fill| fill.is_ok()))
     }
 }
 
@@ -817,29 +805,41 @@ impl PrefixPostingsOnDisk {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .slot(field, prefix);
-        // A fill that panics leaves its slot empty: drop it from the cache
-        // so failed prefixes do not pile up as uncounted empty entries.
-        let mut forget = ForgetEmptySlot {
-            cache: &self.cache,
-            field,
-            prefix,
-            slot: &slot,
-            armed: true,
-        };
         let mut filled_here = None;
-        let set = Arc::clone(slot.get_or_init(|| {
-            let set = Arc::new(self.read_or_fail(field, prefix, &region));
-            filled_here = Some(set.memory_bytes());
-            set
-        }));
-        forget.armed = false;
-        if let Some(size) = filled_here {
-            self.cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .filled(field, prefix, &slot, size, budget);
+        let fill = slot
+            .get_or_init(|| match self.read_set(&region) {
+                Ok(set) => {
+                    let set = Arc::new(set);
+                    filled_here = Some(set.memory_bytes());
+                    Ok(set)
+                }
+                Err(error) => Err(Arc::from(format!(
+                    "{}: prefix postings {field}:{prefix} unreadable: {error}",
+                    self.path.display()
+                ))),
+            })
+            .clone();
+        match fill {
+            Ok(set) => {
+                if let Some(size) = filled_here {
+                    self.cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .filled(field, prefix, &slot, size, budget);
+                }
+                Some(set)
+            }
+            Err(message) => {
+                // Every reader of this read fails with it (500 from the API's
+                // panic layer), and the failed slot leaves the cache: the
+                // next lookup reads the list again.
+                self.cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .forget_failed(field, prefix, &slot);
+                panic!("{message}");
+            }
         }
-        Some(set)
     }
 
     pub(super) fn to_heap(&self) -> Result<BTreeMap<String, BTreeMap<String, RoaringDocSet>>> {
@@ -1100,7 +1100,7 @@ mod tests {
         let fill = |cache: &mut PrefixCache, prefix: &str, base: u32, budget: usize| {
             let slot = cache.slot("F", prefix);
             assert!(
-                slot.set(Arc::new(set(base))).is_ok(),
+                slot.set(Ok(Arc::new(set(base)))).is_ok(),
                 "{prefix} filled once"
             );
             cache.filled("F", prefix, &slot, size, budget);
@@ -1108,7 +1108,7 @@ mod tests {
         // Concurrent misses on one key share the slot the first one fills.
         let first = cache.slot("F", "a");
         assert!(Arc::ptr_eq(&first, &cache.slot("F", "a")));
-        assert!(first.set(Arc::new(set(0))).is_ok());
+        assert!(first.set(Ok(Arc::new(set(0)))).is_ok());
         cache.filled("F", "a", &first, size, budget);
         for (i, prefix) in ["b", "c", "d"].iter().enumerate() {
             fill(&mut cache, prefix, (i as u32 + 1) * 1000, budget);
@@ -1124,21 +1124,26 @@ mod tests {
         }
         let e = cache.slot("F", "e");
         assert_eq!(
-            e.get().expect("filled").iter().collect::<Vec<_>>(),
+            e.get()
+                .expect("filled")
+                .as_ref()
+                .expect("read")
+                .iter()
+                .collect::<Vec<_>>(),
             (9000..9100).collect::<Vec<_>>()
         );
         // A set larger than a quarter of the budget is never kept.
         fill(&mut cache, "big", 0, size * 3);
         assert!(!cache.contains("F", "big"));
-        // A slot whose reader failed stays empty: the next lookup reads again.
+        // A failed read is published in its slot (readers waiting on it get
+        // the failure), never counted, and dropped: the next lookup reads again.
         let failed = cache.slot("F", "z");
-        assert!(failed.get().is_none());
-        assert!(Arc::ptr_eq(&failed, &cache.slot("F", "z")));
+        assert!(failed.set(Err(Arc::from("unreadable"))).is_ok());
         assert!(!cache.contains("F", "z"));
-        // ... and the reader that failed drops it (no uncounted empty entries).
         let entries = cache.len();
-        cache.forget_empty("F", "z", &failed);
+        cache.forget_failed("F", "z", &failed);
         assert_eq!(cache.len(), entries - 1);
+        assert!(!Arc::ptr_eq(&failed, &cache.slot("F", "z")), "a fresh slot");
         // A slot still being filled is never the one evicted.
         let filling = cache.slot("F", "w");
         fill(&mut cache, "v", 20_000, budget);
@@ -1152,7 +1157,7 @@ mod tests {
         // A slot evicted while being filled is not counted when it lands.
         let stale = cache.slot("F", "y");
         cache.remove("F", "y");
-        assert!(stale.set(Arc::new(set(0))).is_ok());
+        assert!(stale.set(Ok(Arc::new(set(0)))).is_ok());
         let bytes = cache.bytes;
         cache.filled("F", "y", &stale, size, budget);
         assert_eq!(cache.bytes, bytes);
@@ -1161,6 +1166,7 @@ mod tests {
 
     /// Memory lot M3: prefix postings left in the state file answer, encode
     /// and materialize exactly like the heap ones.
+    #[cfg(unix)]
     #[test]
     fn prefix_postings_left_on_disk_read_back_like_the_heap() {
         let dir = scratch("prefix-disk");
@@ -1269,6 +1275,7 @@ mod tests {
 
     /// Memory lot M3 (GPT review P2): concurrent cold misses on one prefix
     /// share one read — every reader gets the very same set.
+    #[cfg(unix)]
     #[test]
     fn concurrent_cold_misses_share_one_read() {
         let dir = scratch("prefix-cold");
@@ -1307,6 +1314,81 @@ mod tests {
         assert!(
             sets.iter().all(|set| Arc::ptr_eq(set, &sets[0])),
             "one read, one set"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Memory lot M3 (GPT re-review P1-1): readers waiting on a read that
+    /// fails all fail with that read (none reads again on its own), the
+    /// failed slot leaves the cache, and once the bytes are back concurrent
+    /// readers share one new read.
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_readers_of_a_failed_read_fail_together_then_recover() {
+        use std::os::unix::fs::FileExt;
+        let dir = scratch("prefix-failed-together");
+        let index = build(false);
+        let mut next = 1;
+        let (segments, _) = persist(&index, &dir, &SegmentPersistCache::default(), &mut next);
+        let state_path = dir.join("STATE");
+        let mut state = FramedReader::open(&state_path, STATE_KIND, 1).unwrap();
+        let (reopened, _) =
+            DocumentIndex::open_persisted_with(&dir, &segments, &mut state, Some(&state_path))
+                .unwrap();
+        state.finish().unwrap();
+        if prefix_cache_budget() == 0 {
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+        let disk = Arc::clone(reopened.prefix_disk.as_ref().expect("on disk"));
+        let region = disk.regions["PRENOM"]["ma"];
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&state_path)
+            .unwrap();
+        let mut original = [0u8; 4];
+        file.read_exact_at(&mut original, region.at).unwrap();
+        let mut changed = original;
+        changed[0] ^= 0x01;
+        file.write_all_at(&changed, region.at).unwrap();
+
+        let read_all = || {
+            let barrier = std::sync::Barrier::new(8);
+            std::thread::scope(|scope| {
+                let readers: Vec<_> = (0..8)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            barrier.wait();
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                || match reopened.prefix_postings("PRENOM", "ma") {
+                                    Some(crate::document_index::PrefixSet::Disk(set)) => set,
+                                    _ => panic!("a disk set"),
+                                },
+                            ))
+                        })
+                    })
+                    .collect();
+                readers
+                    .into_iter()
+                    .map(|reader| reader.join().unwrap())
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert!(
+            read_all().iter().all(|answer| answer.is_err()),
+            "every reader fails"
+        );
+        assert_eq!(disk.cache.lock().unwrap().len(), 0, "failed slot dropped");
+
+        file.write_all_at(&original, region.at).unwrap();
+        let sets: Vec<Arc<RoaringDocSet>> = read_all()
+            .into_iter()
+            .map(|answer| answer.expect("readable again"))
+            .collect();
+        assert!(
+            sets.iter().all(|set| Arc::ptr_eq(set, &sets[0])),
+            "one new read, one set"
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
