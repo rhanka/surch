@@ -3187,6 +3187,45 @@ impl DocumentIndex {
             .collect()
     }
 
+    /// Checked passthrough of [`Self::postings_with_block_metas`] for the
+    /// single RAM segment. Callers gate on `!postings_disk_backed()`
+    /// (which implies one segment, see that method), exactly like the
+    /// lossy form.
+    pub fn postings_with_block_metas_checked(
+        &self,
+        field: &str,
+        term: &str,
+    ) -> CheckedPostings<PostingsList<'_>> {
+        self.segment()
+            .terms
+            .postings_with_block_metas_checked(field, term)
+    }
+
+    /// Checked form of [`Self::term_doc_ids`]: `Ok` carries the full
+    /// ascending doc-id list (empty when the term is absent from every
+    /// segment); a resolved-but-unreadable term is
+    /// [`PostingsReadError`], never a partial or empty list. Disk-backed
+    /// and multi-segment layouts decode through
+    /// [`Self::decode_from_segment_checked`]; the single RAM segment
+    /// validates its resident channels through
+    /// [`Self::postings_with_block_metas_checked`].
+    pub fn term_doc_ids_checked(
+        &self,
+        field: &str,
+        term: &str,
+    ) -> core::result::Result<Vec<u32>, PostingsReadError> {
+        if self.postings_disk_backed() {
+            return Ok(self
+                .decode_from_segment_checked(field, term)?
+                .map(|(doc_ids, _freqs)| doc_ids)
+                .unwrap_or_default());
+        }
+        Ok(self
+            .postings_with_block_metas_checked(field, term)?
+            .map(|list| list.doc_ids().to_vec())
+            .unwrap_or_default())
+    }
+
     /// MVP L1: the full doc-id list of `(field, term)` whatever the layout —
     /// the zero-copy RAM channel when the index is a single RAM segment,
     /// otherwise the merged owned decode ([`Self::decode_from_segment`]).

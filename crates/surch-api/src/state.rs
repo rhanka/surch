@@ -4140,6 +4140,30 @@ impl InMemoryIndex {
             .collect()
     }
 
+    /// Checked form of [`Self::term_hits_internal`] for paths that
+    /// declare their result exact (exact count / candidate
+    /// intersections, PR #29 review #13.92 P0-1): a failed postings read
+    /// is [`PostingsReadError`], never the empty set the lossy disk
+    /// branch substitutes. Every layout goes through
+    /// [`DocumentIndex::term_doc_ids_checked`].
+    fn term_hits_internal_checked(
+        &self,
+        field: &str,
+        value: &str,
+    ) -> Result<Vec<u32>, PostingsReadError> {
+        if field.trim().is_empty() || value.is_empty() {
+            return Ok(Vec::new());
+        }
+        let token = normalized_term_for_field(value, field, &self.mapping);
+        if token.is_empty() {
+            return Ok(Vec::new());
+        }
+        if consume_term_read_error_injection() {
+            return Err(PostingsReadError::Io);
+        }
+        self.index.term_doc_ids_checked(field, &token)
+    }
+
     /// A6 phases 2 & 3: postings-backed prefix lookup.
     ///
     /// Three branches, in priority order:
@@ -4488,6 +4512,39 @@ impl InMemoryIndex {
         }
     }
 
+    /// Checked form of [`Self::term_scoring_view`] (single RAM segment
+    /// only, like the lossy form's callers): an inconsistent resident
+    /// table after the term resolved is [`PostingsReadError`], not an
+    /// empty view scored as a zero term frequency.
+    fn term_scoring_view_checked(
+        &self,
+        field: &str,
+        term: &str,
+    ) -> Result<TermScoringView<'_>, PostingsReadError> {
+        match self.index.postings_with_block_metas_checked(field, term)? {
+            Some(list) => {
+                let doc_ids = list.doc_ids();
+                let freqs = list.freqs();
+                let block_metas = list.block_metas();
+                debug_assert_eq!(
+                    block_metas.len(),
+                    doc_ids.len().div_ceil(128),
+                    "block_metas alignment with postings chunks broken \
+                     (field={field}, term={term}, postings={}, metas={})",
+                    doc_ids.len(),
+                    block_metas.len(),
+                );
+                Ok(TermScoringView {
+                    doc_freq: doc_ids.len() as u64,
+                    doc_ids,
+                    freqs,
+                    block_metas,
+                })
+            }
+            None => Ok(TermScoringView::empty()),
+        }
+    }
+
     fn match_hits(&self, field: &str, value: &str, require_all_terms: bool) -> Vec<String> {
         self.match_hits_internal(field, value, require_all_terms)
             .into_iter()
@@ -4560,6 +4617,56 @@ impl InMemoryIndex {
         matches.unwrap_or_default().into_iter().collect()
     }
 
+    /// Checked form of [`Self::match_hits_internal`] for exact candidate
+    /// resolution (P0-1): every analysed term reads through
+    /// [`DocumentIndex::term_doc_ids_checked`], so one unreadable term
+    /// fails the whole clause instead of silently contributing an
+    /// empty set to the OR/AND combination. Same result as the lossy
+    /// form on every healthy layout.
+    fn match_hits_internal_checked(
+        &self,
+        field: &str,
+        value: &str,
+        require_all_terms: bool,
+    ) -> Result<Vec<u32>, PostingsReadError> {
+        if field.trim().is_empty() || value.is_empty() {
+            return Ok(Vec::new());
+        }
+        let terms = normalized_terms_for_field(value, field, &self.mapping);
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        if consume_term_read_error_injection() {
+            return Err(PostingsReadError::Io);
+        }
+        if terms.len() == 1 {
+            return self.index.term_doc_ids_checked(field, &terms[0]);
+        }
+        let mut matches: Option<BTreeSet<u32>> = None;
+        for term in terms {
+            let current = self
+                .index
+                .term_doc_ids_checked(field, &term)?
+                .into_iter()
+                .collect::<BTreeSet<_>>();
+            matches = Some(match matches {
+                None => current,
+                Some(mut previous) if require_all_terms => {
+                    previous.retain(|doc_id| current.contains(doc_id));
+                    previous
+                }
+                Some(mut previous) => {
+                    previous.extend(current);
+                    previous
+                }
+            });
+            if require_all_terms && matches.as_ref().is_some_and(BTreeSet::is_empty) {
+                break;
+            }
+        }
+        Ok(matches.unwrap_or_default().into_iter().collect())
+    }
+
     /// Lot C `C1b` sous-pas 2: disk-backed counterpart of
     /// [`Self::match_hits_internal`]'s RAM path, byte-for-byte the same
     /// shape (single-token fast path, then OR/AND accumulation), sourced
@@ -4629,8 +4736,16 @@ impl InMemoryIndex {
             .map(|token| {
                 let terms = match fuzzy_token_plan(&token, config.fuzziness, config.prefix_length) {
                     Ok(plan) if plan.max_edits == 0 => {
-                        // Lucene `SingleTermsEnum`: exact term only.
-                        if self.index.term_doc_ids(field, &token).is_empty() {
+                        // Lucene `SingleTermsEnum`: exact term only. An
+                        // unreadable term counts as present here: the
+                        // checked candidate/scoring reads of the kept
+                        // term then surface the failure (P0-1) instead
+                        // of this expansion silently dropping it.
+                        if self
+                            .index
+                            .term_doc_ids_checked(field, &token)
+                            .is_ok_and(|ids| ids.is_empty())
+                        {
                             Vec::new()
                         } else {
                             vec![ScoredFuzzyTerm {
@@ -4720,6 +4835,46 @@ impl InMemoryIndex {
             }
         }
         matches.unwrap_or_default()
+    }
+
+    /// Checked form of [`Self::fuzzy_hits_from_expansions`] for exact
+    /// candidate resolution (P0-1): every expanded term reads through
+    /// [`DocumentIndex::term_doc_ids_checked`].
+    fn fuzzy_hits_from_expansions_checked(
+        &self,
+        field: &str,
+        expansions: &[FuzzyTokenExpansion],
+        require_all_terms: bool,
+        within: Option<&[u32]>,
+    ) -> Result<Vec<u32>, PostingsReadError> {
+        if expansions.is_empty() {
+            return Ok(Vec::new());
+        }
+        if consume_term_read_error_injection() {
+            return Err(PostingsReadError::Io);
+        }
+        let mut matches: Option<Vec<u32>> = None;
+        for expansion in expansions {
+            let mut current: Vec<u32> = Vec::new();
+            for scored in &expansion.terms {
+                let ids = self.index.term_doc_ids_checked(field, &scored.term)?;
+                match within {
+                    Some(within) => current.extend(sorted_intersection(&ids, within)),
+                    None => current.extend_from_slice(&ids),
+                }
+            }
+            current.sort_unstable();
+            current.dedup();
+            matches = Some(match matches {
+                None => current,
+                Some(previous) if require_all_terms => sorted_intersection(&previous, &current),
+                Some(previous) => sorted_union(&previous, &current),
+            });
+            if require_all_terms && matches.as_ref().is_some_and(Vec::is_empty) {
+                break;
+            }
+        }
+        Ok(matches.unwrap_or_default())
     }
 
     /// Optimisation #11 (beat-ES): leapfrog/galloping intersection of several
@@ -5157,6 +5312,11 @@ pub struct FuzzyTokenExpansion {
 }
 
 impl<'a> IndexReader<'a> {
+    /// The name of the index this reader borrows (for error shaping).
+    pub(crate) fn index_name(&self) -> &'a str {
+        self.index
+    }
+
     /// The index mapping (borrowed). Threading this avoids the separate
     /// `index_mapping` read-lock acquisition the scoring context used to
     /// take.
@@ -5240,6 +5400,27 @@ impl<'a> IndexReader<'a> {
         self.data.index.decode_from_segment(field, term)
     }
 
+    /// Checked form of [`Self::decode_term_for_scoring`] for the scoring
+    /// context (P1-4): a resolved-but-unreadable term is
+    /// [`PostingsReadError`], never a missing term scored as absent.
+    #[allow(clippy::type_complexity)]
+    pub fn decode_term_for_scoring_checked(
+        &self,
+        field: &str,
+        term: &str,
+    ) -> Result<Option<(Vec<u32>, Vec<u32>)>, PostingsReadError> {
+        self.data.index.decode_from_segment_checked(field, term)
+    }
+
+    /// Checked form of [`Self::term_scoring_view`] (single RAM segment).
+    pub fn term_scoring_view_checked(
+        &self,
+        field: &str,
+        term: &str,
+    ) -> Result<TermScoringView<'a>, PostingsReadError> {
+        self.data.term_scoring_view_checked(field, term)
+    }
+
     /// Chantier C2 : top-K d'un `match` mono-terme en une seule lecture
     /// streamée, lu à travers le même garde partagé que le reste de la
     /// requête. `None` = déclin, la référence reprend la requête. Voir
@@ -5264,6 +5445,17 @@ impl<'a> IndexReader<'a> {
     ) -> Vec<u32> {
         self.data
             .match_hits_internal(field, value, require_all_terms)
+    }
+
+    /// Checked form of [`Self::match_hits_internal`] for exact paths.
+    pub fn match_hits_internal_checked(
+        &self,
+        field: &str,
+        value: &str,
+        require_all_terms: bool,
+    ) -> Result<Vec<u32>, PostingsReadError> {
+        self.data
+            .match_hits_internal_checked(field, value, require_all_terms)
     }
 
     /// MVP L1: fuzzy expansions of `(field, value)` per analysed token,
@@ -6805,6 +6997,25 @@ impl AppState {
             .map_or_else(Vec::new, |data| data.term_hits_internal(field, value))
     }
 
+    /// Checked form of [`Self::documents_for_term_internal`] for exact
+    /// count / candidate intersections (P0-1).
+    pub fn documents_for_term_internal_checked(
+        &self,
+        index: &str,
+        field: &str,
+        value: &str,
+    ) -> Result<Vec<u32>, PostingsReadError> {
+        self.ensure_terms_ready(index);
+        let store = self
+            .store
+            .read()
+            .expect("in-memory API state lock should not be poisoned");
+        match store.indices.get(index) {
+            Some(data) => data.term_hits_internal_checked(field, value),
+            None => Ok(Vec::new()),
+        }
+    }
+
     /// Sort lot 1: the first `limit` documents of `candidates` (ascending
     /// internal ids) in the order of `field`'s index terms (bytes order,
     /// reversed when `descending`), ties by ascending id, then the
@@ -6868,7 +7079,14 @@ impl AppState {
             if read > max_postings as u64 {
                 return None;
             }
-            let postings = data.index.term_doc_ids(field, term);
+            // Checked (P0-1): an unreadable term declines the walk
+            // (the caller keeps its `_source` key path, which answers
+            // correctly) instead of placing its documents in the
+            // missing-values tail of a wrong window.
+            let postings = match data.index.term_doc_ids_checked(field, term) {
+                Ok(postings) => postings,
+                Err(_) => return None,
+            };
             let mut group: Vec<u32> = postings
                 .into_iter()
                 .filter(|id| candidates.binary_search(id).is_ok())
@@ -7047,6 +7265,26 @@ impl AppState {
         })
     }
 
+    /// Checked form of [`Self::documents_for_match_internal`] for exact
+    /// candidate resolution (P0-1).
+    pub fn documents_for_match_internal_checked(
+        &self,
+        index: &str,
+        field: &str,
+        value: &str,
+        require_all_terms: bool,
+    ) -> Result<Vec<u32>, PostingsReadError> {
+        self.ensure_terms_ready(index);
+        let store = self
+            .store
+            .read()
+            .expect("in-memory API state lock should not be poisoned");
+        match store.indices.get(index) {
+            Some(data) => data.match_hits_internal_checked(field, value, require_all_terms),
+            None => Ok(Vec::new()),
+        }
+    }
+
     /// MVP L1: internal doc ids of a fuzzy clause (`fuzzy` query or
     /// `match`+`fuzziness`), served from the postings of the expanded terms
     /// — never a `_source` scan. Exact w.r.t. the Lucene top-terms
@@ -7102,6 +7340,40 @@ impl AppState {
         };
         let ids = data.fuzzy_hits_from_expansions(field, &expansions, require_all_terms, within);
         (ids, computed.then_some(expansions))
+    }
+
+    /// Checked form of [`Self::documents_for_fuzzy_prepared`] for exact
+    /// candidate resolution (P0-1).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn documents_for_fuzzy_prepared_checked(
+        &self,
+        index: &str,
+        field: &str,
+        value: &str,
+        config: FuzzyQueryConfig,
+        require_all_terms: bool,
+        within: Option<&[u32]>,
+        prepared: Option<std::sync::Arc<Vec<FuzzyTokenExpansion>>>,
+    ) -> Result<(Vec<u32>, Option<std::sync::Arc<Vec<FuzzyTokenExpansion>>>), PostingsReadError>
+    {
+        self.ensure_terms_ready(index);
+        let store = self
+            .store
+            .read()
+            .expect("in-memory API state lock should not be poisoned");
+        let Some(data) = store.indices.get(index) else {
+            return Ok((Vec::new(), None));
+        };
+        let (expansions, computed) = match prepared {
+            Some(expansions) => (expansions, false),
+            None => (
+                std::sync::Arc::new(data.fuzzy_expansions(field, value, config)),
+                true,
+            ),
+        };
+        let ids =
+            data.fuzzy_hits_from_expansions_checked(field, &expansions, require_all_terms, within)?;
+        Ok((ids, computed.then_some(expansions)))
     }
 
     /// MVP L1b: internal doc ids of every document holding at least one term
@@ -7171,6 +7443,67 @@ impl AppState {
                 })
                 .collect(),
         })
+    }
+
+    /// Checked form of [`Self::documents_for_term_scan_internal`] for
+    /// exact candidate resolution (P0-1): every accepted term reads
+    /// through [`DocumentIndex::term_doc_ids_checked`]; the decline
+    /// (`accept` returning `None`) is preserved as `Ok(None)`.
+    pub fn documents_for_term_scan_internal_checked(
+        &self,
+        index: &str,
+        field: &str,
+        lower: std::ops::Bound<&[u8]>,
+        upper: std::ops::Bound<&[u8]>,
+        accept: &mut dyn FnMut(&str) -> Option<bool>,
+        within: Option<&BTreeSet<u32>>,
+    ) -> Result<Option<BTreeSet<u32>>, PostingsReadError> {
+        self.ensure_terms_ready(index);
+        let store = self
+            .store
+            .read()
+            .expect("in-memory API state lock should not be poisoned");
+        let Some(data) = store.indices.get(index) else {
+            return Ok(Some(BTreeSet::new()));
+        };
+        if consume_term_read_error_injection() {
+            return Err(PostingsReadError::Io);
+        }
+        let mut accepted = Vec::new();
+        for term in data.index.range_terms(field, lower, upper) {
+            match accept(&term) {
+                None => return Ok(None),
+                Some(true) => accepted.push(term),
+                Some(false) => {}
+            }
+        }
+        let mut bits: Vec<u64> = Vec::new();
+        for term in &accepted {
+            for doc_id in data.index.term_doc_ids_checked(field, term)? {
+                let word = (doc_id >> 6) as usize;
+                if word >= bits.len() {
+                    bits.resize(word + 1, 0);
+                }
+                bits[word] |= 1_u64 << (doc_id & 63);
+            }
+        }
+        let is_set = |doc_id: u32| {
+            bits.get((doc_id >> 6) as usize)
+                .is_some_and(|word| word & (1_u64 << (doc_id & 63)) != 0)
+        };
+        Ok(Some(match within {
+            Some(within) => within.iter().copied().filter(|&id| is_set(id)).collect(),
+            None => bits
+                .iter()
+                .enumerate()
+                .flat_map(|(word_idx, &word)| {
+                    let base = (word_idx as u32) << 6;
+                    (0..64_u32)
+                        .filter(move |bit| word & (1_u64 << bit) != 0)
+                        .map(move |bit| base + bit)
+                })
+                .collect(),
+        }))
     }
 
     /// Optimisation #11: leapfrog conjunction over single-term clauses.
@@ -9622,10 +9955,32 @@ thread_local! {
     /// instead of falling back to an unbounded `_source` scan.
     static PREFIX_READ_ERROR_INJECTED: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// PR #29 review #13.92 (P0-1, test only): the next checked term
+    /// postings read on this thread fails as if unreadable, on every
+    /// layout (RAM included, where no real I/O error exists to inject).
+    static TERM_READ_ERROR_INJECTED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
     /// PR #29 re-review (P2-1, test only): out-of-window exact prefix sets
     /// actually built (term dictionary unions) on this thread.
     static EXACT_PREFIX_CONSTRUCTIONS: std::cell::Cell<u64> =
         const { std::cell::Cell::new(0) };
+}
+
+/// Test hook: make the next checked term postings read on this thread fail.
+#[cfg(test)]
+pub(crate) fn inject_term_read_error_for_test() {
+    TERM_READ_ERROR_INJECTED.with(|cell| cell.set(true));
+}
+
+fn consume_term_read_error_injection() -> bool {
+    #[cfg(test)]
+    {
+        TERM_READ_ERROR_INJECTED.with(|cell| cell.replace(false))
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
 }
 
 /// Test hook: make the next exact-prefix postings read on this thread fail.

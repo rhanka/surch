@@ -38,7 +38,7 @@ use super::{
 use crate::{
     app_router_with_state,
     state::{
-        inject_prefix_read_error_for_test, prefix_is_exact,
+        inject_prefix_read_error_for_test, inject_term_read_error_for_test, prefix_is_exact,
         take_exact_prefix_constructions_for_test, take_fuzzy_expansions_for_test, AppState,
     },
     AppRouterState,
@@ -2633,6 +2633,377 @@ fn duplicate_prefix_clauses_build_the_set_once() {
                     Some(want),
                     "{layout:?}: optional score for {id}"
                 );
+            }
+        });
+    }
+}
+
+/// Shared shape of the ES-shaped 500 a failed postings read answers.
+fn assert_read_error_500(status: axum::http::StatusCode, body: &Value, needle: &str, label: &str) {
+    assert_eq!(
+        status,
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+        "{label}: {body}"
+    );
+    assert_eq!(body["status"], 500, "{label}: {body}");
+    assert_eq!(
+        body["error"]["type"], "search_phase_execution_exception",
+        "{label}: {body}"
+    );
+    assert_eq!(
+        body["error"]["reason"], "all shards failed",
+        "{label}: {body}"
+    );
+    let reason = body["error"]["failed_shards"][0]["reason"]["reason"]
+        .as_str()
+        .expect("shard reason");
+    assert!(reason.contains(needle), "{label}: {reason}");
+}
+
+/// PR #29 review #13.92 (P0-1): a failed `term`/`match` postings read in
+/// an exact count or candidate intersection answers the explicit 500 —
+/// never a partial count or set with 200 — on the RAM, disk-backed and
+/// multi-segment layouts alike. The injection is consumed: the next
+/// healthy read answers 200 again.
+#[test]
+fn injected_term_read_error_answers_500_in_count_and_search() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let docs = corpus(600);
+    for layout in [Layout::SingleRam, Layout::MultiSegment, Layout::DiskBacked] {
+        runtime.block_on(async {
+            let (router, state) = build(layout, &docs).await;
+            let count_uri = format!("/{INDEX}/_count");
+            let search_uri = format!("/{INDEX}/_search?request_cache=false");
+            let needle = "failed to read postings for term";
+
+            // Healthy baselines.
+            let bool_count = json!({"query": {"bool": {"must": [
+                {"term": {"NOM": "DUPONT"}},
+                {"prefix": {"DATE_NAISSANCE": "19"}},
+            ]}}});
+            let expected = brute_force(
+                &state,
+                &json!({"bool": {"must": [
+                    {"term": {"NOM": "DUPONT"}},
+                    {"prefix": {"DATE_NAISSANCE": "19"}},
+                ]}}),
+            )
+            .len() as u64;
+            assert!(expected > 0, "{layout:?}: bool count oracle");
+            let (status, body) =
+                send_status(&router, Method::POST, &count_uri, bool_count.to_string()).await;
+            assert_eq!(status, axum::http::StatusCode::OK, "{layout:?}: {body}");
+            assert_eq!(body["count"], expected, "{layout:?}: healthy bool count");
+
+            // `/_count` bool: the `term` read fails beside a good prefix.
+            inject_term_read_error_for_test();
+            let (status, body) =
+                send_status(&router, Method::POST, &count_uri, bool_count.to_string()).await;
+            assert_read_error_500(status, &body, needle, "count bool term");
+
+            // `/_count` root `term`.
+            inject_term_read_error_for_test();
+            let (status, body) = send_status(
+                &router,
+                Method::POST,
+                &count_uri,
+                json!({"query": {"term": {"NOM": "DUPONT"}}}).to_string(),
+            )
+            .await;
+            assert_read_error_500(status, &body, needle, "count root term");
+
+            // Search candidate intersection: `prefix` + `match`.
+            inject_term_read_error_for_test();
+            let (status, body) = send_status(
+                &router,
+                Method::POST,
+                &search_uri,
+                json!({"query": {"bool": {"must": [
+                    {"prefix": {"DATE_NAISSANCE": "19"}},
+                    {"match": {"NOM": "dupont"}},
+                ]}}, "size": 10})
+                .to_string(),
+            )
+            .await;
+            assert_read_error_500(status, &body, needle, "search bool match");
+
+            // Search root `term` (general path).
+            inject_term_read_error_for_test();
+            let (status, body) = send_status(
+                &router,
+                Method::POST,
+                &search_uri,
+                json!({"query": {"term": {"NOM": "DUPONT"}}, "size": 10}).to_string(),
+            )
+            .await;
+            assert_read_error_500(status, &body, needle, "search root term");
+
+            // Injection consumed: healthy reads answer again.
+            let (status, body) =
+                send_status(&router, Method::POST, &count_uri, bool_count.to_string()).await;
+            assert_eq!(
+                status,
+                axum::http::StatusCode::OK,
+                "{layout:?}: recovery {body}"
+            );
+            assert_eq!(body["count"], expected, "{layout:?}: recovery count");
+        });
+    }
+}
+
+/// PR #29 review #13.92 (P1-4): an exact prefix that candidate
+/// resolution never prepares (optional `should`,
+/// `minimum_should_match: 0`) fails during scoring-context
+/// construction — that failure is the explicit 500, with no fallback
+/// that hydrates the `must` candidates and retries the read.
+#[test]
+fn injected_prefix_read_error_in_optional_should_answers_500() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let docs = corpus(600);
+    for layout in [Layout::SingleRam, Layout::MultiSegment, Layout::DiskBacked] {
+        runtime.block_on(async {
+            let (router, _state) = build(layout, &docs).await;
+            let search_uri = format!("/{INDEX}/_search?request_cache=false");
+            let body = json!({"query": {"bool": {
+                "must": [{"match": {"NOM": "dupont"}}],
+                "should": [{"prefix": {"DATE_NAISSANCE": "19"}}],
+                "minimum_should_match": 0,
+            }}, "size": 10})
+            .to_string();
+
+            let (status, resp) =
+                send_status(&router, Method::POST, &search_uri, body.clone()).await;
+            assert_eq!(
+                status,
+                axum::http::StatusCode::OK,
+                "{layout:?}: baseline {resp}"
+            );
+            assert!(!resp["hits"]["hits"].as_array().expect("hits").is_empty());
+
+            inject_prefix_read_error_for_test();
+            take_full_scan_fallbacks_for_test();
+            let (status, resp) =
+                send_status(&router, Method::POST, &search_uri, body.clone()).await;
+            assert_read_error_500(
+                status,
+                &resp,
+                "failed to read postings for exact prefix",
+                "optional should prefix",
+            );
+            assert_eq!(
+                take_full_scan_fallbacks_for_test(),
+                0,
+                "{layout:?}: no full-scan retry after the scoring failure"
+            );
+
+            let (status, resp) = send_status(&router, Method::POST, &search_uri, body).await;
+            assert_eq!(
+                status,
+                axum::http::StatusCode::OK,
+                "{layout:?}: recovery {resp}"
+            );
+        });
+    }
+}
+
+/// PR #29 review #13.92 (P1-3): a mixed `/_count` keeps the resolvable
+/// intersection and evaluates the remaining clauses only on those
+/// candidates (proved by the single exact-prefix construction and the
+/// exact totals), in both clause orders; a bool with no resolvable
+/// clause keeps its previous whole-index answer.
+#[test]
+fn mixed_count_evaluates_remaining_clauses_on_the_candidates() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let docs = corpus(600);
+    for layout in [Layout::SingleRam, Layout::MultiSegment, Layout::DiskBacked] {
+        runtime.block_on(async {
+            let (router, state) = build(layout, &docs).await;
+            let count_uri = format!("/{INDEX}/_count");
+            let count = |body: Value| {
+                let router_ref = &router;
+                let uri = count_uri.clone();
+                async move { send_status(router_ref, Method::POST, &uri, body.to_string()).await }
+            };
+
+            // `prefix` (resolvable) + `exists` (remaining): every corpus
+            // document carries NOM, so the count is the prefix count.
+            let query = json!({"bool": {"must": [
+                {"prefix": {"DATE_NAISSANCE": "19"}},
+                {"exists": {"field": "NOM"}},
+            ]}});
+            let expected = brute_force(&state, &query).len() as u64;
+            assert!(expected > 0, "{layout:?}: mixed exists oracle");
+            take_exact_prefix_constructions_for_test();
+            let (status, body) = count(json!({"query": query})).await;
+            assert_eq!(status, axum::http::StatusCode::OK, "{layout:?}: {body}");
+            assert_eq!(body["count"], expected, "{layout:?}: prefix+exists count");
+            assert_eq!(
+                take_exact_prefix_constructions_for_test(),
+                1,
+                "{layout:?}: counted from the candidate set, not the whole index"
+            );
+
+            // `range` (remaining) BEFORE the prefix, and a capped total.
+            let query = json!({"bool": {"must": [
+                {"range": {"AGE_DECES": {"gte": 50}}},
+                {"prefix": {"DATE_NAISSANCE": "19"}},
+            ]}});
+            let expected = brute_force(&state, &query).len() as u64;
+            assert!(
+                expected > 0 && expected < 600,
+                "{layout:?}: mixed range oracle"
+            );
+            let (status, body) = count(json!({"query": query})).await;
+            assert_eq!(status, axum::http::StatusCode::OK, "{layout:?}: {body}");
+            assert_eq!(body["count"], expected, "{layout:?}: range+prefix count");
+            let (status, body) = count(json!({"query": query, "track_total_hits": 5})).await;
+            assert_eq!(status, axum::http::StatusCode::OK, "{layout:?}: {body}");
+            assert_eq!(body["count"], 5, "{layout:?}: capped mixed count");
+
+            // No resolvable clause: previous whole-index path, same answer.
+            let query = json!({"bool": {"must": [
+                {"exists": {"field": "NOM"}},
+                {"range": {"AGE_DECES": {"gte": 50}}},
+            ]}});
+            let expected = brute_force(&state, &query).len() as u64;
+            let (status, body) = count(json!({"query": query})).await;
+            assert_eq!(status, axum::http::StatusCode::OK, "{layout:?}: {body}");
+            assert_eq!(
+                body["count"], expected,
+                "{layout:?}: unresolvable bool count"
+            );
+        });
+    }
+}
+
+/// PR #29 review #13.92 (tests): the root-prefix field-sort top-K under
+/// descending order, ties, missing/null sort values and `from`/`size`
+/// pagination — identical hits to the general path on every layout.
+#[test]
+fn root_prefix_field_sort_descending_ties_missing_and_pagination() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    // 48 documents matching DATE_NAISSANCE prefix "195"; the sort field
+    // is tied on two values, single-valued otherwise, and missing or
+    // null on every fifth / seventh document.
+    let docs: Vec<(String, Value)> = (0..48)
+        .map(|i| {
+            let id = format!("uid{i:03}");
+            let mut source = json!({
+                "NOM": "DUPONT",
+                "DATE_NAISSANCE": format!("195{:02}{:02}", i % 12 + 1, i % 28 + 1),
+                "AGE_DECES": 50,
+            });
+            match i % 5 {
+                0 => {}
+                1 => {
+                    source["DATE_NAISSANCE_NORM"] = json!("19500101");
+                }
+                3 if i % 7 == 3 => {
+                    source["DATE_NAISSANCE_NORM"] = Value::Null;
+                }
+                _ => {
+                    source["DATE_NAISSANCE_NORM"] = json!(format!("19{:02}0101", 50 + i));
+                }
+            }
+            (id, source)
+        })
+        .collect();
+    let sort_value = |doc: &Value| doc["DATE_NAISSANCE_NORM"].as_str().map(str::to_owned);
+    let expected_order = |descending: bool| {
+        let mut rows: Vec<(String, Option<String>)> = docs
+            .iter()
+            .map(|(id, doc)| (id.clone(), sort_value(doc)))
+            .collect();
+        rows.sort_by(|(id_a, value_a), (id_b, value_b)| {
+            match (value_a, value_b) {
+                (Some(a), Some(b)) => {
+                    if descending {
+                        b.cmp(a)
+                    } else {
+                        a.cmp(b)
+                    }
+                }
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            }
+            .then_with(|| id_a.cmp(id_b))
+        });
+        rows.into_iter().map(|(id, _)| id).collect::<Vec<_>>()
+    };
+    let present = docs
+        .iter()
+        .filter(|(_, doc)| sort_value(doc).is_some())
+        .count();
+    let indices = [INDEX.to_owned()];
+    for layout in [Layout::SingleRam, Layout::MultiSegment, Layout::DiskBacked] {
+        runtime.block_on(async {
+            let (_router, state) = build(layout, &docs).await;
+            for descending in [false, true] {
+                let order = if descending { "desc" } else { "asc" };
+                let expected = expected_order(descending);
+                // Missing/null sort values last, in both directions.
+                let tail = &expected[present..];
+                assert!(
+                    tail.iter().all(|id| {
+                        let doc = docs.iter().find(|(doc_id, _)| doc_id == id).expect("doc");
+                        sort_value(&doc.1).is_none()
+                    }),
+                    "{layout:?} {order}: missing values last"
+                );
+                for (from, size) in [(0usize, 100usize), (0, 10), (7, 13), (40, 100), (0, 0)] {
+                    let body = json!({
+                        "query": {"prefix": {"DATE_NAISSANCE": "195"}},
+                        "from": from, "size": size,
+                        "sort": [{"DATE_NAISSANCE_NORM": {"order": order}}],
+                        "track_total_hits": true,
+                    });
+                    let request = parse_search_request(&body.to_string()).expect("parses");
+                    take_field_sort_topk_served_for_test();
+                    let fast =
+                        serde_json::to_value(run_search(&state, &indices, &request)).expect("json");
+                    assert_eq!(
+                        take_field_sort_topk_served_for_test(),
+                        1,
+                        "{layout:?} {order} from={from} size={size}: not on the field-sort path"
+                    );
+                    assert_eq!(
+                        fast["hits"]["total"]["value"], 48,
+                        "{layout:?} {order} from={from} size={size}: total"
+                    );
+                    let got: Vec<String> = fast["hits"]["hits"]
+                        .as_array()
+                        .expect("hits")
+                        .iter()
+                        .map(|hit| hit["_id"].as_str().expect("id").to_owned())
+                        .collect();
+                    let end = (from + size).min(expected.len());
+                    assert_eq!(
+                        got,
+                        expected[from..end],
+                        "{layout:?} {order} from={from} size={size}: window"
+                    );
+                    set_field_sort_topk_disabled_for_test(true);
+                    let reference =
+                        serde_json::to_value(run_search(&state, &indices, &request)).expect("json");
+                    set_field_sort_topk_disabled_for_test(false);
+                    assert_eq!(
+                        fast["hits"], reference["hits"],
+                        "{layout:?} {order} from={from} size={size}: general-path parity"
+                    );
+                }
             }
         });
     }

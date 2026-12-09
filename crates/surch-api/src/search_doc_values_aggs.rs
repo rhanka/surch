@@ -224,89 +224,102 @@ pub(super) fn run_doc_values_aggregations(
         _ => None,
     };
 
-    let served = state.with_search_reader(index, |reader| -> Option<SearchResponse> {
-        let reader = reader?;
-        if !reader.index_covers_live_documents() {
-            return None;
-        }
-        let mut sources: BTreeMap<&str, DocValuesSource> = BTreeMap::new();
-        for (_, spec) in &request.aggs {
-            for field in agg_fields(spec) {
-                sources.insert(field, doc_values_source(&reader, field)?);
+    let served = state.with_search_reader(
+        index,
+        |reader| -> Result<Option<SearchResponse>, OpenSearchError> {
+            let Some(reader) = reader else {
+                return Ok(None);
+            };
+            if !reader.index_covers_live_documents() {
+                return Ok(None);
             }
-        }
-        let mut matched = match &candidates {
-            None => reader.live_doc_bitset(),
-            Some(candidates) => reader.live_bitset_of(candidates.ids.iter().copied()),
-        };
-        if !forced && matched.count() <= DOC_VALUES_MIN_MATCHED {
-            return None;
-        }
-
-        if let Some(min) = min_score {
-            match (constant_score, query) {
-                (Some(constant), _) => {
-                    if below_min_score(constant, min) {
-                        matched = DocBitSet::with_len(matched.len());
-                    }
+            let mut sources: BTreeMap<&str, DocValuesSource> = BTreeMap::new();
+            for (_, spec) in &request.aggs {
+                for field in agg_fields(spec) {
+                    let Some(source) = doc_values_source(&reader, field) else {
+                        return Ok(None);
+                    };
+                    sources.insert(field, source);
                 }
-                (None, Some(query)) => {
-                    let ids: Vec<u32> = matched.iter().collect();
-                    let mut arena = ScoringArena::default();
-                    let mut scoring_context = SearchScoringContext::new_prepared(
-                        &reader,
-                        query,
-                        &mut arena,
-                        Some(&ctx.fuzzy_expansions.borrow()),
-                        Some(&ctx.exact_prefix_terms.borrow()),
-                    );
-                    // Link lot 2 (review F3): `ctx` and the reader each read the mapping;
-                    // decline unless every prefix `ctx` declared exact is scorable here.
-                    if !scoring_context.holds_exact_prefixes(query, &ctx) {
-                        return None;
-                    }
-                    scoring_context.prepare_batch(query, &ids);
-                    let mut kept = DocBitSet::with_len(matched.len());
-                    for (slot, &id) in ids.iter().enumerate() {
-                        scoring_context.set_batch_slot(slot);
-                        let score = score_for_query(query, id, &scoring_context, None);
-                        if !below_min_score(score, min) {
-                            kept.insert(id);
+            }
+            let mut matched = match &candidates {
+                None => reader.live_doc_bitset(),
+                Some(candidates) => reader.live_bitset_of(candidates.ids.iter().copied()),
+            };
+            if !forced && matched.count() <= DOC_VALUES_MIN_MATCHED {
+                return Ok(None);
+            }
+
+            if let Some(min) = min_score {
+                match (constant_score, query) {
+                    (Some(constant), _) => {
+                        if below_min_score(constant, min) {
+                            matched = DocBitSet::with_len(matched.len());
                         }
                     }
-                    matched = kept;
+                    (None, Some(query)) => {
+                        let ids: Vec<u32> = matched.iter().collect();
+                        let mut arena = ScoringArena::default();
+                        // P1-4: fallible — a failed exact-prefix read is the
+                        // 500, propagated out of this path (no decline + retry).
+                        let mut scoring_context = SearchScoringContext::new_prepared(
+                            &reader,
+                            query,
+                            &mut arena,
+                            Some(&ctx.fuzzy_expansions.borrow()),
+                            Some(&ctx.exact_prefix_terms.borrow()),
+                        )?;
+                        // Link lot 2 (review F3): `ctx` and the reader each read the mapping;
+                        // decline unless every prefix `ctx` declared exact is scorable here.
+                        if !scoring_context.holds_exact_prefixes(query, &ctx) {
+                            return Ok(None);
+                        }
+                        scoring_context.prepare_batch(query, &ids);
+                        let mut kept = DocBitSet::with_len(matched.len());
+                        for (slot, &id) in ids.iter().enumerate() {
+                            scoring_context.set_batch_slot(slot);
+                            let score = score_for_query(query, id, &scoring_context, None);
+                            if !below_min_score(score, min) {
+                                kept.insert(id);
+                            }
+                        }
+                        matched = kept;
+                    }
+                    (None, None) => {}
                 }
-                (None, None) => {}
             }
-        }
 
-        // Every document the index holds is matched: a top-level field's
-        // per-value counts are its terms' document frequencies.
-        let scope = Scope {
-            matched: &matched,
-            whole_index: candidates.is_none()
-                && !matched.is_empty()
-                && matched.count() == reader.index_live_doc_count(),
-            walks: FieldWalks::for_request(request),
-        };
-        let mapping = reader.mapping();
-        let mut results: Vec<(String, AggResult)> = Vec::with_capacity(request.aggs.len());
-        for (name, spec) in &request.aggs {
-            let result = aggregate(&reader, spec, &sources, &scope, mapping)?;
-            results.push((name.clone(), result));
-        }
+            // Every document the index holds is matched: a top-level field's
+            // per-value counts are its terms' document frequencies.
+            let scope = Scope {
+                matched: &matched,
+                whole_index: candidates.is_none()
+                    && !matched.is_empty()
+                    && matched.count() == reader.index_live_doc_count(),
+                walks: FieldWalks::for_request(request),
+            };
+            let mapping = reader.mapping();
+            let mut results: Vec<(String, AggResult)> = Vec::with_capacity(request.aggs.len());
+            for (name, spec) in &request.aggs {
+                let Some(result) = aggregate(&reader, spec, &sources, &scope, mapping) else {
+                    return Ok(None);
+                };
+                results.push((name.clone(), result));
+            }
 
-        record_served();
-        let total = matched.count();
-        let mut response = build_search_response_with_total(
-            Vec::new(),
-            resolve_total_hits(total, request.track_total_hits.as_ref()),
-            started_at.elapsed().as_millis() as u64,
-        );
-        response.hits.max_score = None;
-        response.aggregations = Some(AggregationResults(results));
-        Some(response)
-    });
+            record_served();
+            let total = matched.count();
+            let mut response = build_search_response_with_total(
+                Vec::new(),
+                resolve_total_hits(total, request.track_total_hits.as_ref()),
+                started_at.elapsed().as_millis() as u64,
+            );
+            response.hits.max_score = None;
+            response.aggregations = Some(AggregationResults(results));
+            Ok(Some(response))
+        },
+    );
+    let served = served?;
     if served.is_none() {
         *resolved =
             candidates.map(|candidates| (candidates, ctx.exact_prefix_terms.borrow().clone()));
