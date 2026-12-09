@@ -4175,17 +4175,24 @@ impl InMemoryIndex {
             let prefix_len = normalized.chars().count();
             if prefix_len < bounds.min_chars || prefix_len > bounds.max_chars {
                 // Out-of-bounds prefix lot: the base field's terms, as
-                // Elasticsearch, where they hold the exact match set.
-                return prefix_is_exact(&self.mapping, field, prefix).then(|| {
-                    self.index
-                        .term_prefix_doc_set(field, &normalized)
-                        .iter()
-                        .filter_map(|doc_id| {
-                            self.uid_for_doc_id(doc_id)
-                                .map(std::borrow::Cow::into_owned)
-                        })
-                        .collect()
-                });
+                // Elasticsearch, where they hold the exact match set. A
+                // failed postings read declines (`None`) instead of
+                // publishing a partial set as exact (PR #29 review, P0).
+                if !prefix_is_exact(&self.mapping, field, prefix) {
+                    return None;
+                }
+                return self
+                    .index
+                    .term_prefix_doc_set(field, &normalized)
+                    .ok()
+                    .map(|set| {
+                        set.iter()
+                            .filter_map(|doc_id| {
+                                self.uid_for_doc_id(doc_id)
+                                    .map(std::borrow::Cow::into_owned)
+                            })
+                            .collect()
+                    });
             }
 
             let hits = self
@@ -4217,15 +4224,20 @@ impl InMemoryIndex {
                 if normalized.is_empty() {
                     return None;
                 }
-                let doc_ids = self.index.term_prefix_doc_ids(field, &normalized);
-                let hits = doc_ids
-                    .iter()
-                    .filter_map(|&doc_id| {
-                        self.uid_for_doc_id(doc_id)
-                            .map(std::borrow::Cow::into_owned)
+                // Same union as `term_prefix_doc_ids`, built straight into
+                // a roaring set and checked: a failed read declines instead
+                // of returning a partial set as exact (PR #29 review, P0).
+                self.index
+                    .term_prefix_doc_set(field, &normalized)
+                    .ok()
+                    .map(|set| {
+                        set.iter()
+                            .filter_map(|doc_id| {
+                                self.uid_for_doc_id(doc_id)
+                                    .map(std::borrow::Cow::into_owned)
+                            })
+                            .collect::<Vec<_>>()
                     })
-                    .collect::<Vec<_>>();
-                Some(hits)
             }
             _ => None,
         }
@@ -4250,12 +4262,16 @@ impl InMemoryIndex {
                 // runs the prefix on the base field's terms; where they hold
                 // the exact match set, so does this (no `_source` scan of the
                 // whole index, which ran out of memory on 28.9 M documents).
-                return prefix_is_exact(&self.mapping, field, prefix).then(|| {
-                    self.index
-                        .term_prefix_doc_set(field, &normalized)
-                        .iter()
-                        .collect()
-                });
+                // A failed postings read declines (`None`) instead of
+                // publishing a partial set as exact (PR #29 review, P0).
+                if !prefix_is_exact(&self.mapping, field, prefix) {
+                    return None;
+                }
+                return self
+                    .index
+                    .term_prefix_doc_set(field, &normalized)
+                    .ok()
+                    .map(|set| set.iter().collect());
             }
             let hits = self
                 .index
@@ -4270,15 +4286,37 @@ impl InMemoryIndex {
                 if normalized.is_empty() {
                     return None;
                 }
-                Some(
-                    self.index
-                        .term_prefix_doc_ids(field, &normalized)
-                        .into_iter()
-                        .collect(),
-                )
+                // Checked compact union (see `prefix_hits`'s keyword branch).
+                self.index
+                    .term_prefix_doc_set(field, &normalized)
+                    .ok()
+                    .map(|set| set.iter().collect())
             }
             _ => None,
         }
+    }
+
+    /// PR #29 review (P1): the out-of-window exact prefix set of `field`,
+    /// built ONCE and shared (`Arc`) between candidate resolution and
+    /// scoring within one query — see `CandidateCtx`'s prepared exact
+    /// prefixes in `search.rs`, modelled on `PreparedFuzzyExpansions`.
+    /// `None` when the prefix is not exact-out-of-window (in-window sets
+    /// are borrowed from the index instead) or when a postings read fails
+    /// (decline: no partial set is ever shared as exact).
+    fn exact_term_prefix_set(&self, field: &str, prefix: &str) -> Option<Arc<RoaringDocSet>> {
+        if !prefix_is_exact(&self.mapping, field, prefix)
+            || prefix_in_window(&self.mapping, field, prefix)
+        {
+            return None;
+        }
+        let normalized = normalized_term_for_field(prefix, field, &self.mapping);
+        if normalized.is_empty() {
+            return None;
+        }
+        self.index
+            .term_prefix_doc_set(field, &normalized)
+            .ok()
+            .map(Arc::new)
     }
 
     fn field_scoring_stats(&self, field: &str) -> Option<FieldScoringStats<'_>> {
@@ -5152,9 +5190,16 @@ impl<'a> IndexReader<'a> {
         if prefix_in_window(&self.data.mapping, field, value) {
             return Some(self.data.index.prefix_postings(field, value));
         }
-        // Out-of-bounds prefix lot: the base field's terms.
+        // Out-of-bounds prefix lot: the base field's terms. Checked
+        // (PR #29 review, P0): a failed read makes the whole prefix
+        // inexact here (`None` outer), so no partial set is ever scored
+        // as the exact match set — the caller declines to the `_source`
+        // path. The already-built set (candidate resolution, via
+        // `AppState::exact_term_prefix_set`) is reused by the scoring
+        // context without a rebuild when the caller prepared one.
+        let set = self.data.index.term_prefix_doc_set(field, value).ok()?;
         Some(Some(surch_index::document_index::PrefixSet::Terms(
-            std::sync::Arc::new(self.data.index.term_prefix_doc_set(field, value)),
+            Arc::new(set),
         )))
     }
 
@@ -6844,12 +6889,33 @@ impl AppState {
             .and_then(|data| data.prefix_hits_internal(field, prefix))
     }
 
-    /// A6 phase 2: postings-backed prefix lookup. Returns `Some(ids)` iff
-    /// `field` declares `index_prefixes` AND the prefix length falls in the
-    /// `[min_chars..=max_chars]` window — in that case the result is the
-    /// exact set of matching document ids. Returns `None` when the
-    /// accelerated path is not applicable, in which case the caller must
-    /// fall back to the source-scan path.
+    /// PR #29 review (P1): the shared out-of-window exact prefix set (see
+    /// `InMemoryIndex::exact_term_prefix_set`), built under this index's
+    /// read guard for candidate resolution to cache per query.
+    pub fn exact_term_prefix_set(
+        &self,
+        index: &str,
+        field: &str,
+        prefix: &str,
+    ) -> Option<Arc<RoaringDocSet>> {
+        self.ensure_terms_ready(index);
+        let store = self
+            .store
+            .read()
+            .expect("in-memory API state lock should not be poisoned");
+        store
+            .indices
+            .get(index)
+            .and_then(|data| data.exact_term_prefix_set(field, prefix))
+    }
+
+    /// A6 phase 2: postings-backed prefix lookup. Returns `Some(ids)` with
+    /// the exact match set when the field's postings provably hold it:
+    /// `index_prefixes` inside its `[min_chars..=max_chars]` window, an
+    /// exact out-of-window prefix on the base field's terms (PR #29), or a
+    /// keyword/date field's term dictionary. Returns `None` when no
+    /// postings path applies or a postings read failed (never a partial
+    /// set); the caller then falls back to the source-scan path.
     pub fn documents_for_prefix(
         &self,
         index: &str,

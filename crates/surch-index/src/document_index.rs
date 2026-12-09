@@ -3041,12 +3041,26 @@ impl DocumentIndex {
     /// Out-of-bounds prefix lot: the documents holding a term of `field`
     /// that starts with `prefix`, as one set. Elasticsearch answers a
     /// `prefix` query outside a field's `index_prefixes` window with a
-    /// prefix query on the base field's terms; this is that set. Built from
-    /// a sorted id list rather than [`Self::term_prefix_doc_ids`]'s
-    /// `BTreeSet`, whose nodes cost several times the ids on a prefix
-    /// matching millions of documents.
-    pub fn term_prefix_doc_set(&self, field: &str, prefix: &str) -> RoaringDocSet {
-        let mut ids: Vec<u32> = Vec::new();
+    /// prefix query on the base field's terms; this is that set. The union
+    /// is folded DIRECTLY into a [`RoaringDocSet`] — no `Vec<u32>` of every
+    /// matching id and no `BTreeSet` (on a prefix matching millions of
+    /// documents the `Vec` alone is ~110 MiB at 28.9 M ids, the `BTreeSet`
+    /// several times that; the roaring bitmap is compact until the
+    /// candidate path's own representation).
+    ///
+    /// Checked (PR #29 review, P0): on a disk-backed or multi-segment
+    /// layout every term's postings go through
+    /// [`Self::decode_from_segment_checked`], and one unreadable term
+    /// fails the WHOLE build — a partial union must never be published as
+    /// the exact prefix set. Callers decline (no exact set) on `Err`.
+    /// The RAM path reads the resident `doc_ids_flat` channel, which has
+    /// no read error to propagate.
+    pub fn term_prefix_doc_set(
+        &self,
+        field: &str,
+        prefix: &str,
+    ) -> core::result::Result<RoaringDocSet, PostingsReadError> {
+        let mut set = RoaringDocSet::default();
         if self.postings_disk_backed() {
             let upper = crate::postings::prefix_upper_bound(prefix.as_bytes());
             let upper = match upper.as_deref() {
@@ -3055,16 +3069,18 @@ impl DocumentIndex {
             };
             for term in self.range_terms(field, std::ops::Bound::Included(prefix.as_bytes()), upper)
             {
-                ids.extend(self.term_doc_ids(field, &term));
+                if let Some((doc_ids, _freqs)) = self.decode_from_segment_checked(field, &term)? {
+                    for doc_id in doc_ids {
+                        set.insert(doc_id);
+                    }
+                }
             }
         } else {
             for segment in &self.segments {
-                ids.extend(segment.terms.prefix_doc_ids(field, prefix));
+                segment.terms.extend_prefix_doc_set(field, prefix, &mut set);
             }
         }
-        ids.sort_unstable();
-        ids.dedup();
-        RoaringDocSet::from_sorted(&ids)
+        Ok(set)
     }
 
     /// MVP L1b: terms of `field` in the byte range `(lower, upper)` across
@@ -4961,6 +4977,39 @@ mod tests {
             Err(crate::postings::PostingsReadError::MissingCoverage),
             "un segment illisible ne doit pas publier les segments lus avant lui"
         );
+    }
+
+    /// PR #29 review (P0): the prefix union built from the term
+    /// dictionary is checked — one unreadable term (here the second
+    /// disk segment's whole postings segment removed) fails the WHOLE
+    /// build, and the healthy index returns the full union. A partial
+    /// set must never come back as if it were the exact prefix set.
+    #[test]
+    fn term_prefix_doc_set_refuse_un_segment_illisible_sans_union_partielle() {
+        let (index, _mapping) = multi_segment_index_with_disk(true);
+        let set = index
+            .term_prefix_doc_set("BODY", "com")
+            .expect("healthy union");
+        assert_eq!(set.len(), 4, "every document holds BODY=commun");
+        for doc_id in 0..4 {
+            assert!(set.contains(doc_id), "doc {doc_id} in the union");
+        }
+        assert!(
+            index
+                .term_prefix_doc_set("BODY", "zzz")
+                .expect("absent prefix reads fine")
+                .is_empty(),
+            "no term starts with zzz"
+        );
+
+        let (mut index, _mapping) = multi_segment_index_with_disk(true);
+        Arc::make_mut(&mut index.segments[1])
+            .terms
+            .test_remove_postings_segment();
+        let error = index
+            .term_prefix_doc_set("BODY", "com")
+            .expect_err("one unreadable term must fail the whole prefix set");
+        assert_eq!(error, crate::postings::PostingsReadError::MissingCoverage);
     }
 
     #[test]

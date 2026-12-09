@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Instant;
 use surch_index::mapping::{exceeds_ignore_above, FieldType, IndexMapping, ResolvedAnalyzer};
 use surch_index::postings::{BlockMeta, BLOCK_SIZE};
+use surch_index::roaring::RoaringDocSet;
 use surch_search::fuzzy::{
     bounded_damerau_levenshtein, edits_for_term_len, fuzzy_token_plan, parse_fuzziness, Fuzziness,
     FuzzyQueryConfig, DEFAULT_MAX_EXPANSIONS,
@@ -755,10 +756,25 @@ struct CandidateCtx<'a> {
     /// is expanded once per query (the expansion was ~56 of ~72 ms of CPU
     /// per bulk-link row, computed twice).
     fuzzy_expansions: std::cell::RefCell<PreparedFuzzyExpansions>,
+    /// PR #29 review (P1): the out-of-window exact prefix sets candidate
+    /// resolution built, per `(field, value)` clause, handed to the
+    /// scoring context so the (potentially wide) term-dictionary union is
+    /// built once per query instead of once per phase — modelled on
+    /// `fuzzy_expansions` above.
+    exact_prefix_terms: std::cell::RefCell<PreparedExactPrefixes>,
 }
 
 /// Link lot 3: fuzzy expansions per [`fuzzy_clause_key`].
 type PreparedFuzzyExpansions = HashMap<FuzzyClauseKey, std::sync::Arc<Vec<FuzzyTokenExpansion>>>;
+
+/// PR #29 review (P1): out-of-window exact prefix sets per clause
+/// `(field, value)`, shared between candidate resolution and scoring.
+type PreparedExactPrefixes = HashMap<(String, String), std::sync::Arc<RoaringDocSet>>;
+
+/// Candidate set already resolved by the doc-values aggregation path,
+/// with the exact prefix sets that resolution built (shared onward to
+/// scoring instead of rebuilt).
+type ResolvedCandidates = (Candidates, PreparedExactPrefixes);
 
 impl<'a> CandidateCtx<'a> {
     fn new(state: &'a AppState, index: &'a str) -> Self {
@@ -767,6 +783,7 @@ impl<'a> CandidateCtx<'a> {
             index,
             mapping: std::cell::OnceCell::new(),
             fuzzy_expansions: std::cell::RefCell::default(),
+            exact_prefix_terms: std::cell::RefCell::default(),
         }
     }
 
@@ -781,6 +798,27 @@ impl<'a> CandidateCtx<'a> {
     fn prefix_is_exact(&self, field: &str, value: &str) -> bool {
         self.mapping()
             .is_some_and(|mapping| prefix_is_exact(mapping, field, value))
+    }
+
+    /// PR #29 review (P1): the shared out-of-window exact set of this
+    /// clause — built once per query (repeat clauses reuse it) and kept
+    /// for the scoring context. `None` for an in-window or inexact prefix
+    /// (served by the borrowed index postings / the re-checked path) and
+    /// on a failed postings read (decline, never a partial set).
+    fn exact_term_prefix_set(
+        &self,
+        field: &str,
+        value: &str,
+    ) -> Option<std::sync::Arc<RoaringDocSet>> {
+        let key = (field.to_owned(), value.to_owned());
+        if let Some(set) = self.exact_prefix_terms.borrow().get(&key) {
+            return Some(std::sync::Arc::clone(set));
+        }
+        let set = self.state.exact_term_prefix_set(self.index, field, value)?;
+        self.exact_prefix_terms
+            .borrow_mut()
+            .insert(key, std::sync::Arc::clone(&set));
+        Some(set)
     }
 }
 
@@ -993,20 +1031,41 @@ fn posting_candidates(
                 *operator == MatchOperator::And,
             ),
         ))),
-        // A6 phase 2: `index_prefixes` write-time prefix postings turn a
-        // length-bounded `prefix` query into a direct lookup. Outside the
-        // declared `[min_chars..=max_chars]` window (or absent mapping)
-        // we return `None` so the candidate-set path falls back to the
-        // full-scan `query_matches` (which still uses `prefix_field_matches`).
-        // Declared exact only where [`prefix_is_exact`] proves the postings
-        // hold the ES match set (link lot 2: the deces birth-year prefix);
-        // otherwise `prefix_field_matches` re-checks the `_source`.
-        SearchQuery::Prefix { field, value } => state
-            .documents_for_prefix_internal(index, field, value)
-            .map(|ids| Candidates {
-                ids: restrict(ids),
-                exact: ctx.prefix_is_exact(field, value),
-            }),
+        // A6 phase 2 / out-of-bounds prefix lot: an exact `prefix`
+        // resolves from postings — inside the `index_prefixes` window
+        // from the write-time table, outside it from the base field's
+        // terms as one shared roaring set (built once per query by
+        // `ctx`, reused by scoring; walk the smaller side against
+        // `within` so a wide prefix next to a selective clause never
+        // materialises its whole match set). Declared exact only where
+        // [`prefix_is_exact`] proves the postings hold the ES match set;
+        // otherwise `prefix_field_matches` re-checks the `_source`. A
+        // failed postings read yields no candidates here (PR #29
+        // review, P0) — never a partial set declared exact.
+        SearchQuery::Prefix { field, value } => {
+            if let Some(set) = ctx.exact_term_prefix_set(field, value) {
+                let ids: Vec<u32> = match within_ids() {
+                    Some(within) if within.len() < set.len() => within
+                        .iter()
+                        .copied()
+                        .filter(|id| set.contains(*id))
+                        .collect(),
+                    Some(within) => set
+                        .iter()
+                        .filter(|id| within.binary_search(id).is_ok())
+                        .collect(),
+                    None => set.iter().collect(),
+                };
+                Some(Candidates::exact(ids.into_iter().collect()))
+            } else {
+                state
+                    .documents_for_prefix_internal(index, field, value)
+                    .map(|ids| Candidates {
+                        ids: restrict(ids),
+                        exact: ctx.prefix_is_exact(field, value),
+                    })
+            }
+        }
         SearchQuery::MultiMatch {
             query,
             fields,
@@ -2421,7 +2480,7 @@ fn run_search_paths(
     // the index (sub-field columns, term dictionary x postings) over the
     // matched ids, without hydrating a single `_source`. A candidate set it
     // resolved before declining is reused below (single index only).
-    let mut resolved_candidates: Option<Candidates> = None;
+    let mut resolved_candidates: Option<ResolvedCandidates> = None;
     if !request.aggs.is_empty() {
         if let Some(response) = doc_values_aggs::run_doc_values_aggregations(
             state,
@@ -2440,6 +2499,23 @@ fn run_search_paths(
     // document (not just the top-K window) so the bucket counts cover
     // the full match set. Skip the top-K shortcut in that case.
     if request.aggs.is_empty() {
+        // PR #29 review (P1): a root exact `prefix` (in- or out-of-window)
+        // takes its own top-K path straight off the roaring set — the
+        // general path hydrated every matching `_source` before
+        // pagination, which OOM-killed a wide root prefix (`19`, size 10)
+        // on 28.9 M documents. `size: 0` counts from the set alone.
+        #[cfg(test)]
+        let exact_prefix_topk = !EXACT_PREFIX_TOPK_DISABLED.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let exact_prefix_topk = true;
+        if let Some(response) = exact_prefix_topk
+            .then(|| run_topk_exact_prefix(state, indices, request, started_at))
+            .flatten()
+        {
+            #[cfg(test)]
+            EXACT_PREFIX_TOPK_SERVED.with(|cell| cell.set(cell.get().saturating_add(1)));
+            return response;
+        }
         if let Some(response) =
             run_topk_search(state, indices, request, scoring_enabled, started_at)
         {
@@ -3662,6 +3738,78 @@ fn clause_needs_source(query: &SearchQuery, required: bool, ctx: &CandidateCtx<'
     }
 }
 
+/// PR #29 review (P1): top-K for a ROOT exact `prefix` at the default
+/// score sort, served straight off the prefix's roaring set. The
+/// specialised top-K paths decline a root `Prefix` (`run_topk_search`
+/// takes only `match`, [`run_topk_exact_bool`] only
+/// `bool`/`function_score`/`fuzzy`, and a bare prefix is not a scoring
+/// query), so the general path hydrated EVERY matching `_source` before
+/// paginating — millions of documents for `prefix DATE_NAISSANCE=19`
+/// with `size: 10`, OOM-killed at 4608 MiB on 28.9 M documents.
+///
+/// Parity with the general path: the window is the same ascending-id
+/// order (every score is the prefix constant, so the stable score sort
+/// keeps candidate order), `total` is the full match count through
+/// [`resolve_total_hits`], `_score`/`max_score` stay `null` (a root
+/// prefix is not scoring-enabled there either), and `size: 0` hydrates
+/// nothing. Only the `from..from+size` window is hydrated. Declines
+/// (general path) on a non-exact prefix or a failed postings read —
+/// never a partial set.
+fn run_topk_exact_prefix(
+    state: &AppState,
+    indices: &[String],
+    request: &SearchRequest,
+    started_at: Instant,
+) -> Option<SearchResponse> {
+    if indices.len() != 1 || !is_default_score_sort(&request.sort) || request.highlight.is_some() {
+        return None;
+    }
+    let query = request.query.as_ref()?;
+    let SearchQuery::Prefix { field, value } = query else {
+        return None;
+    };
+    let ctx = CandidateCtx::new(state, &indices[0]);
+    if !ctx.prefix_is_exact(field, value) {
+        return None;
+    }
+    let from = usize::try_from(request.from.unwrap_or(0)).unwrap_or(usize::MAX);
+    let size = usize::try_from(request.size.unwrap_or(10)).unwrap_or(usize::MAX);
+    state.with_search_reader(&indices[0], |reader| -> Option<SearchResponse> {
+        let reader = reader?;
+        // Outer `None` = not exact here (incl. a failed read): decline.
+        let postings = reader.exact_prefix_postings(field, value)?;
+        let total = postings.as_ref().map_or(0, |set| set.len() as u64);
+        let window_ids: Vec<u32> = postings
+            .as_ref()
+            .map_or_else(Vec::new, |set| set.iter().skip(from).take(size).collect());
+        let hydrated = if window_ids.is_empty() {
+            Vec::new()
+        } else {
+            reader.documents_by_internal_ids(&window_ids)
+        };
+        let hits: Vec<_> = hydrated
+            .iter()
+            .map(|doc| {
+                build_hit(
+                    doc,
+                    request.source.as_ref(),
+                    None,
+                    request.highlight.as_ref(),
+                    request.query.as_ref(),
+                )
+            })
+            .collect();
+        let total_summary = resolve_total_hits(total, request.track_total_hits.as_ref());
+        let mut response = build_search_response_with_total(
+            hits,
+            total_summary,
+            started_at.elapsed().as_millis() as u64,
+        );
+        response.hits.max_score = None;
+        Some(response)
+    })
+}
+
 /// Top-K shortcut for an EXACT `bool`/`function_score` query whose scoring does
 /// not read `_source`. This is the deces `function_score{bool{should msm:2}}`
 /// shape, which `run_topk_search` declines (it carries `min_score` /
@@ -3797,6 +3945,7 @@ fn run_topk_exact_bool(
             query,
             &mut arena,
             Some(&ctx.fuzzy_expansions.borrow()),
+            Some(&ctx.exact_prefix_terms.borrow()),
         );
         // Link lot 2 (review F3): `ctx` and the reader each read the mapping;
         // decline unless every prefix `ctx` declared exact is scorable here.
@@ -3902,6 +4051,25 @@ thread_local! {
     /// requests it served.
     static EXACT_BOOL_TOPK_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static EXACT_BOOL_TOPK_SERVED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// PR #29 review (P1): test-only switches of [`run_topk_exact_prefix`]
+    /// as called by `run_search`: disable it (general-path reference) and
+    /// count the requests it served.
+    static EXACT_PREFIX_TOPK_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static EXACT_PREFIX_TOPK_SERVED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_exact_prefix_topk_disabled_for_test(disabled: bool) {
+    EXACT_PREFIX_TOPK_DISABLED.with(|cell| cell.set(disabled));
+}
+
+#[cfg(test)]
+pub(crate) fn take_exact_prefix_topk_served_for_test() -> u64 {
+    EXACT_PREFIX_TOPK_SERVED.with(|cell| cell.replace(0))
 }
 
 #[cfg(test)]
@@ -4072,6 +4240,7 @@ fn run_topk_field_sort(
             query,
             &mut arena,
             Some(&ctx.fuzzy_expansions.borrow()),
+            Some(&ctx.exact_prefix_terms.borrow()),
         );
         // Link lot 2 (review F3): `ctx` and the reader each read the mapping;
         // decline unless every prefix `ctx` declared exact is scorable here.
@@ -5224,8 +5393,8 @@ fn candidate_set_is_exact(query: &SearchQuery, ctx: &CandidateCtx<'_>) -> bool {
                 || ((*minimum_should_match as usize == should.len() || *minimum_should_match == 1)
                     && should.iter().all(exact))
         }
-        // prefix may be a superset outside the index_prefixes window; everything
-        // else is not postings-backed (skipped -> superset) or needs the filter.
+        // Everything else is not postings-backed (skipped -> superset) or
+        // needs the `_source` filter.
         _ => false,
     }
 }
@@ -5237,7 +5406,7 @@ fn match_documents_for_index_reusing(
     state: &AppState,
     index: &str,
     query: Option<&SearchQuery>,
-    resolved: Option<Candidates>,
+    resolved: Option<ResolvedCandidates>,
 ) -> Vec<ScoredDocument> {
     let mapping = state.index_mapping(index).unwrap_or_default();
     // Each arm yields the candidate documents plus, when candidate resolution
@@ -5245,17 +5414,21 @@ fn match_documents_for_index_reusing(
     // documents — so `score_documents` scores by internal id without the
     // per-doc public-`_id` hashmap round-trip. `None` means "derive them"
     // (full-scan / match_all fallbacks).
-    let (plain, known_ids): (Vec<StoredDocument>, Option<Vec<u32>>) = match query {
-        None => (state.documents(index), None),
+    let (plain, known_ids, prepared_prefixes): (
+        Vec<StoredDocument>,
+        Option<Vec<u32>>,
+        Option<PreparedExactPrefixes>,
+    ) = match query {
+        None => (state.documents(index), None, None),
         Some(query) => match query {
             SearchQuery::Term { field, value } => {
-                (documents_by_term(state, index, field, value), None)
+                (documents_by_term(state, index, field, value), None, None)
             }
             // MVP L1b: `match_all` and every shape equivalent to it (empty
             // `bool`, `bool.must:[match_all]`, `function_score` over one of
             // those — deces-backend's `/agg` without criteria) select every
             // live document; nothing to evaluate per document.
-            _ if matches_every_document(query) => (state.documents(index), None),
+            _ if matches_every_document(query) => (state.documents(index), None, None),
             // Every other clause resolves from the postings when it can
             // (MVP L1b: root `function_score`, `range`, geo filters, `prefix`
             // and `bool` alike). When the candidate set is PROVABLY the exact
@@ -5268,7 +5441,16 @@ fn match_documents_for_index_reusing(
             // ES).
             _ => {
                 let ctx = CandidateCtx::new(state, index);
-                let candidates = resolved.or_else(|| posting_candidates(&ctx, query, None));
+                // PR #29 review (P1): candidate resolution's built prefix
+                // sets (or the doc-values path's, when reusing its set)
+                // are handed to scoring so the union is built once.
+                let (candidates, prepared) = match resolved {
+                    Some((candidates, prepared)) => (Some(candidates), Some(prepared)),
+                    None => (
+                        posting_candidates(&ctx, query, None),
+                        Some(ctx.exact_prefix_terms.borrow().clone()),
+                    ),
+                };
                 if let Some(candidates) = candidates {
                     let ids = candidates.ids.into_iter().collect::<Vec<u32>>();
                     let pairs = state.documents_with_internal_ids(index, &ids);
@@ -5286,14 +5468,25 @@ fn match_documents_for_index_reusing(
                             .map(|(id, document)| (document, id))
                             .unzip()
                     };
-                    (docs, Some(kept))
+                    (docs, Some(kept), prepared)
                 } else {
-                    (full_scan_documents(state, index, query, &mapping), None)
+                    (
+                        full_scan_documents(state, index, query, &mapping),
+                        None,
+                        prepared,
+                    )
                 }
             }
         },
     };
-    score_documents(state, index, query, plain, known_ids)
+    score_documents(
+        state,
+        index,
+        query,
+        plain,
+        known_ids,
+        prepared_prefixes.as_ref(),
+    )
 }
 
 #[cfg(test)]
@@ -5364,6 +5557,7 @@ fn score_documents(
     query: Option<&SearchQuery>,
     documents: Vec<StoredDocument>,
     known_ids: Option<Vec<u32>>,
+    prepared_prefixes: Option<&PreparedExactPrefixes>,
 ) -> Vec<ScoredDocument> {
     let Some(query) = query else {
         return documents
@@ -5388,7 +5582,8 @@ fn score_documents(
         };
 
         let mut arena = ScoringArena::default();
-        let mut scoring_context = SearchScoringContext::new(&reader, query, &mut arena);
+        let mut scoring_context =
+            SearchScoringContext::new_prepared(&reader, query, &mut arena, None, prepared_prefixes);
 
         // When candidate resolution already produced the internal ids (Bool /
         // Match candidate paths), they are aligned with `documents` — score
@@ -6629,22 +6824,40 @@ impl<'a> SearchScoringContext<'a> {
     /// below never touches it, so callers under the default (flag-off)
     /// engine pay nothing beyond an empty `Vec`'s stack slots for it.
     fn new(reader: &IndexReader<'a>, query: &SearchQuery, arena: &'a mut ScoringArena) -> Self {
-        Self::new_prepared(reader, query, arena, None)
+        Self::new_prepared(reader, query, arena, None, None)
     }
 
     /// Link lot 3: [`Self::new`] reusing the fuzzy expansions candidate
     /// resolution already computed for this query (`prepared`, keyed by
     /// [`fuzzy_clause_key`]); a clause missing from it is expanded here.
+    /// PR #29 review (P1): likewise `prepared_prefixes` carries the
+    /// out-of-window exact prefix sets candidate resolution built, so
+    /// scoring reuses the one shared `Arc` instead of rebuilding the
+    /// union; a clause missing from it falls back to
+    /// [`IndexReader::exact_prefix_postings`] (checked: a failed read
+    /// leaves the clause unexact here, never scored by a partial set).
     fn new_prepared(
         reader: &IndexReader<'a>,
         query: &SearchQuery,
         arena: &'a mut ScoringArena,
         prepared: Option<&PreparedFuzzyExpansions>,
+        prepared_prefixes: Option<&PreparedExactPrefixes>,
     ) -> Self {
         let mut context = Self::load(reader, query, arena, prepared);
         let mut prefixes = Vec::new();
         collect_prefix_clauses(query, &mut prefixes);
         for (field, value) in prefixes {
+            if let Some(set) = prepared_prefixes
+                .and_then(|prepared| prepared.get(&(field.to_owned(), value.to_owned())))
+            {
+                context.exact_prefixes.insert(
+                    prefix_clause_key(field, value),
+                    Some(surch_index::document_index::PrefixSet::Terms(
+                        std::sync::Arc::clone(set),
+                    )),
+                );
+                continue;
+            }
             if let Some(postings) = reader.exact_prefix_postings(field, value) {
                 context
                     .exact_prefixes

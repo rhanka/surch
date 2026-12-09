@@ -29,8 +29,9 @@ use tower::ServiceExt;
 
 use super::{
     parse_search_request, prefix_field_matches, query_matches, run_search,
-    set_exact_bool_topk_disabled_for_test, set_term_scan_source_check_max_for_test,
-    take_exact_bool_topk_served_for_test, take_full_scan_fallbacks_for_test, MatchOperator,
+    set_exact_bool_topk_disabled_for_test, set_exact_prefix_topk_disabled_for_test,
+    set_term_scan_source_check_max_for_test, take_exact_bool_topk_served_for_test,
+    take_exact_prefix_topk_served_for_test, take_full_scan_fallbacks_for_test, MatchOperator,
     SearchQuery,
 };
 use crate::{
@@ -1658,14 +1659,413 @@ fn birth_date_prefix_outside_the_window_reads_the_terms() {
                     serde_json::to_value(run_search(&state, &indices, &request)).expect("json");
                 let hits = response["hits"]["hits"].as_array().expect("hits");
                 assert_eq!(hits.len(), docs.len(), "{layout:?} {prefix}: every doc");
-                let boosted: BTreeSet<String> = hits
-                    .iter()
-                    .filter(|hit| hit["_score"].as_f64().is_some_and(|score| score > 1.5))
-                    .map(|hit| hit["_id"].as_str().expect("id").to_owned())
-                    .collect();
+                // Exact scores (PR #29 review, P2): the optional clause
+                // adds exactly its constant 1.0 on a match.
+                let mut boosted: BTreeSet<String> = BTreeSet::new();
+                for hit in hits {
+                    let id = hit["_id"].as_str().expect("id").to_owned();
+                    let score = hit["_score"].as_f64().expect("score");
+                    if expected.contains(&id) {
+                        assert_eq!(score, 2.0, "{layout:?} {prefix}: matched score");
+                        boosted.insert(id);
+                    } else {
+                        assert_eq!(score, 1.0, "{layout:?} {prefix}: unmatched score");
+                    }
+                }
                 assert_eq!(boosted, expected, "{layout:?} {prefix}: scored set");
             }
             assert!(matched > 20, "{layout:?}: prefixes matching something");
+        });
+    }
+}
+
+async fn refresh_index(router: &axum::Router) {
+    send(
+        router,
+        Method::POST,
+        &format!("/{INDEX}/_refresh"),
+        String::new(),
+    )
+    .await;
+}
+
+async fn bulk_index_one(router: &axum::Router, id: &str, source: &Value) {
+    let ndjson = format!("{{\"index\":{{\"_id\":\"{id}\"}}}}\n{source}\n");
+    let body = send(router, Method::POST, &format!("/{INDEX}/_bulk"), ndjson).await;
+    assert_eq!(body["errors"], false, "bulk one {id}: {body:?}");
+    refresh_index(router).await;
+}
+
+/// Every listed out-of-window prefix on `DATE_NAISSANCE` returns exactly
+/// the brute-force match set and never reaches the `_source` full scan.
+async fn assert_out_of_window_prefixes(state: &AppState, prefixes: &[&str], layout: Layout) {
+    let indices = [INDEX.to_owned()];
+    for prefix in prefixes {
+        let query = json!({"prefix": {"DATE_NAISSANCE": prefix}});
+        let request = parse_search_request(
+            &json!({"query": query, "size": 10_000, "track_total_hits": true}).to_string(),
+        )
+        .expect("prefix request parses");
+        take_full_scan_fallbacks_for_test();
+        let response = serde_json::to_value(run_search(state, &indices, &request)).expect("json");
+        assert_eq!(
+            take_full_scan_fallbacks_for_test(),
+            0,
+            "{layout:?} prefix {prefix}: full scan"
+        );
+        assert_eq!(
+            hit_ids(&response),
+            brute_force(state, &query),
+            "{layout:?} prefix {prefix}"
+        );
+    }
+}
+
+/// PR #29 review (P1): a wide ROOT prefix (`19`, size 10 — the shape that
+/// OOM-killed the 28.9 M probe through the general path's full
+/// hydration) is served by the exact top-K path: only the requested
+/// window is hydrated, `size: 0` counts without a single hit, and both
+/// agree hit-for-hit with the general path (test-switch reference).
+#[test]
+fn root_wide_prefix_window_and_count_take_the_exact_topk_path() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let docs = corpus(600);
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for (_, doc) in &docs {
+        if let Some(date) = doc["DATE_NAISSANCE"].as_str() {
+            *counts.entry(date[..3].to_owned()).or_default() += 1;
+        }
+    }
+    let (prefix, wide) = counts
+        .iter()
+        .max_by_key(|(_, count)| *count)
+        .expect("birth dates");
+    assert!(*wide >= 50, "wide prefix {prefix}: {wide} docs");
+    let indices = [INDEX.to_owned()];
+    for layout in [Layout::SingleRam, Layout::MultiSegment, Layout::DiskBacked] {
+        runtime.block_on(async {
+            let (_router, state) = build(layout, &docs).await;
+            let query = json!({"prefix": {"DATE_NAISSANCE": prefix}});
+            let expected: Vec<String> = brute_force(&state, &query).into_iter().collect();
+            assert_eq!(expected.len(), *wide, "{layout:?}: oracle size");
+
+            let window = |from: u64, size: u64| {
+                parse_search_request(
+                    &json!({"query": query, "from": from, "size": size,
+                            "track_total_hits": true})
+                    .to_string(),
+                )
+                .expect("window parses")
+            };
+            let run = |state: &AppState, request: &super::SearchRequest| {
+                serde_json::to_value(run_search(state, &indices, request)).expect("json")
+            };
+            let hit_order = |response: &Value| -> Vec<String> {
+                response["hits"]["hits"]
+                    .as_array()
+                    .expect("hits")
+                    .iter()
+                    .map(|hit| hit["_id"].as_str().expect("id").to_owned())
+                    .collect()
+            };
+
+            // Window at the root: served by the exact prefix top-K.
+            take_exact_prefix_topk_served_for_test();
+            take_full_scan_fallbacks_for_test();
+            let fast = run(&state, &window(0, 10));
+            assert_eq!(
+                take_exact_prefix_topk_served_for_test(),
+                1,
+                "{layout:?} prefix {prefix}: not on the exact top-K path"
+            );
+            assert_eq!(
+                take_full_scan_fallbacks_for_test(),
+                0,
+                "{layout:?}: full scan"
+            );
+            assert_eq!(hit_order(&fast), expected[..10], "{layout:?}: first window");
+            assert_eq!(
+                fast["hits"]["total"]["value"], *wide as u64,
+                "{layout:?}: total"
+            );
+            assert_eq!(fast["hits"]["total"]["relation"], "eq", "{layout:?}: total");
+
+            // `from` offset window, still ascending internal order.
+            let paged = run(&state, &window(5, 10));
+            assert_eq!(
+                hit_order(&paged),
+                expected[5..15],
+                "{layout:?}: paged window"
+            );
+
+            // `size: 0` counts from the set: no hits, exact total.
+            take_exact_prefix_topk_served_for_test();
+            let counted = run(
+                &state,
+                &parse_search_request(
+                    &json!({"query": query, "size": 0, "track_total_hits": true}).to_string(),
+                )
+                .expect("count parses"),
+            );
+            assert_eq!(
+                take_exact_prefix_topk_served_for_test(),
+                1,
+                "{layout:?}: count path"
+            );
+            assert!(counted["hits"]["hits"]
+                .as_array()
+                .is_some_and(Vec::is_empty));
+            assert_eq!(
+                counted["hits"]["total"]["value"], *wide as u64,
+                "{layout:?}: count"
+            );
+
+            // General-path reference (dedicated path disabled): identical
+            // hits and totals for the window and the count.
+            set_exact_prefix_topk_disabled_for_test(true);
+            let reference = run(&state, &window(0, 10));
+            let reference_count = run(
+                &state,
+                &parse_search_request(
+                    &json!({"query": query, "size": 0, "track_total_hits": true}).to_string(),
+                )
+                .expect("count parses"),
+            );
+            set_exact_prefix_topk_disabled_for_test(false);
+            assert_eq!(fast["hits"], reference["hits"], "{layout:?}: window parity");
+            assert_eq!(
+                counted["hits"], reference_count["hits"],
+                "{layout:?}: count parity"
+            );
+        });
+    }
+}
+
+/// PR #29 review (P2): the out-of-window prefix set tracks deletes,
+/// updates (old terms gone, new terms in) and reinsertion, and a
+/// multi-valued document matching through several terms is counted
+/// once. Every phase re-checks every prefix against brute force.
+#[test]
+fn out_of_window_prefix_tracks_delete_update_reinsert_and_multi_valued_docs() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let dated = |id: &str, birth: Value, birth_norm: &str| {
+        (
+            id.to_owned(),
+            json!({
+                "UID": id, "NOM": "DUPONT", "SEXE": "M",
+                "DATE_NAISSANCE": birth, "DATE_NAISSANCE_NORM": birth_norm,
+                "DATE_DECES": "20000101", "DATE_DECES_NORM": "20000101",
+            }),
+        )
+    };
+    let docs = vec![
+        dated("u1", json!("19450101"), "19450101"),
+        // Multi-valued: two birth dates, both under prefix `194`.
+        dated("u2", json!(["19450101", "19460202"]), "19460101"),
+        dated("u3", json!("19460101"), "19460101"),
+        dated("u4", json!("19500101"), "19500101"),
+        (
+            "u5".to_owned(),
+            json!({"UID": "u5", "NOM": "MARTIN", "SEXE": "F"}),
+        ),
+    ];
+    let prefixes = [
+        "1", "194", "1945", "1946", "1945010", "19450101", "195", "180",
+    ];
+    for layout in [Layout::SingleRam, Layout::MultiSegment, Layout::DiskBacked] {
+        runtime.block_on(async {
+            let (router, state) = build(layout, &docs).await;
+            assert_out_of_window_prefixes(&state, &prefixes, layout).await;
+
+            // Delete the multi-valued document: it leaves every prefix.
+            send(
+                &router,
+                Method::DELETE,
+                &format!("/{INDEX}/_doc/u2"),
+                String::new(),
+            )
+            .await;
+            refresh_index(&router).await;
+            assert_out_of_window_prefixes(&state, &prefixes, layout).await;
+
+            // Update u3 onto a new decade prefix: `194` loses it, `195` gains it.
+            bulk_index_one(&router, "u3", &dated("u3", json!("19510101"), "19510101").1).await;
+            assert_out_of_window_prefixes(&state, &prefixes, layout).await;
+
+            // Reinsert u2 under a previously absent prefix.
+            bulk_index_one(&router, "u2", &dated("u2", json!("18000101"), "18000101").1).await;
+            assert_out_of_window_prefixes(&state, &prefixes, layout).await;
+        });
+    }
+}
+
+/// PR #29 review (P2): a selective clause ANDed with a very wide
+/// out-of-window prefix (both orders), exact required/duplicate prefix
+/// scores (1.0 / 2.0), and the same prefix under a terms aggregation, an
+/// explicit field sort and `size: 0` counting — all against brute force.
+#[test]
+fn wide_prefix_beside_selective_clause_exact_scores_aggs_sort_and_count() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let docs = corpus(600);
+    let mut name_counts: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    for (_, doc) in &docs {
+        if let Some(nom) = doc["NOM"].as_str() {
+            *name_counts.entry(nom.to_owned()).or_default() += 1;
+        }
+    }
+    let rare_nom = name_counts
+        .iter()
+        .min_by_key(|(_, count)| *count)
+        .expect("names")
+        .0
+        .to_lowercase();
+    let prefix3 = docs[0].1["DATE_NAISSANCE"].as_str().expect("birth date")[..3].to_owned();
+    let indices = [INDEX.to_owned()];
+    for layout in [Layout::SingleRam, Layout::MultiSegment, Layout::DiskBacked] {
+        runtime.block_on(async {
+            let (_router, state) = build(layout, &docs).await;
+            let run = |body: &Value| {
+                let request = parse_search_request(&body.to_string()).expect("parses");
+                serde_json::to_value(run_search(&state, &indices, &request)).expect("json")
+            };
+
+            // Selective `match` AND wide prefix `19`, in both clause orders.
+            for must in [
+                json!([{"prefix": {"DATE_NAISSANCE": "19"}}, {"match": {"NOM": rare_nom}}]),
+                json!([{"match": {"NOM": rare_nom}}, {"prefix": {"DATE_NAISSANCE": "19"}}]),
+            ] {
+                let query = json!({"bool": {"must": must}});
+                take_full_scan_fallbacks_for_test();
+                let response = run(&json!({"query": query, "size": 10_000,
+                                            "track_total_hits": true}));
+                assert_eq!(
+                    take_full_scan_fallbacks_for_test(),
+                    0,
+                    "{layout:?}: full scan"
+                );
+                assert_eq!(
+                    hit_ids(&response),
+                    brute_force(&state, &query),
+                    "{layout:?}: selective AND wide"
+                );
+            }
+
+            // Required prefix: every hit scores exactly 1.0.
+            let query = json!({"bool": {"must": [{"prefix": {"DATE_NAISSANCE": prefix3}}]}});
+            let response = run(&json!({"query": query, "size": 10_000}));
+            let expected = brute_force(&state, &query);
+            assert!(!expected.is_empty(), "{layout:?}: prefix matches");
+            assert_eq!(hit_ids(&response), expected, "{layout:?}: must prefix");
+            for hit in response["hits"]["hits"].as_array().expect("hits") {
+                assert_eq!(hit["_score"].as_f64(), Some(1.0), "{layout:?}: must score");
+            }
+
+            // The same clause twice: scores sum to exactly 2.0 (and the
+            // shared set is built once — scores prove the reuse).
+            let query = json!({"bool": {"must": [
+                {"prefix": {"DATE_NAISSANCE": prefix3}},
+                {"prefix": {"DATE_NAISSANCE": prefix3}},
+            ]}});
+            let response = run(&json!({"query": query, "size": 10_000}));
+            assert_eq!(
+                hit_ids(&response),
+                expected,
+                "{layout:?}: duplicated prefix"
+            );
+            for hit in response["hits"]["hits"].as_array().expect("hits") {
+                assert_eq!(
+                    hit["_score"].as_f64(),
+                    Some(2.0),
+                    "{layout:?}: duplicate score"
+                );
+            }
+
+            // Aggregations over the prefix match set + exact count.
+            let query = json!({"prefix": {"DATE_NAISSANCE": prefix3}});
+            let response = run(&json!({
+                "query": query, "size": 0, "track_total_hits": true,
+                "aggs": {"sexes": {"terms": {"field": "SEXE", "size": 10}}},
+            }));
+            let parsed = parse_search_request(&json!({"query": query}).to_string())
+                .expect("oracle parses")
+                .query
+                .expect("query present");
+            let mapping = state.index_mapping(INDEX).expect("mapping");
+            let mut sexes: std::collections::BTreeMap<String, u64> =
+                std::collections::BTreeMap::new();
+            for document in state
+                .documents(INDEX)
+                .into_iter()
+                .filter(|document| query_matches(&parsed, &document.source, &mapping))
+            {
+                if let Some(sexe) = document.source["SEXE"].as_str() {
+                    *sexes.entry(sexe.to_owned()).or_default() += 1;
+                }
+            }
+            assert_eq!(
+                response["hits"]["total"]["value"],
+                expected.len() as u64,
+                "{layout:?}: agg total"
+            );
+            let mut buckets: std::collections::BTreeMap<String, u64> =
+                std::collections::BTreeMap::new();
+            for bucket in response["aggregations"]["sexes"]["buckets"]
+                .as_array()
+                .expect("buckets")
+            {
+                buckets.insert(
+                    bucket["key"].as_str().expect("key").to_owned(),
+                    bucket["doc_count"].as_u64().expect("doc_count"),
+                );
+            }
+            assert_eq!(buckets, sexes, "{layout:?}: terms agg over prefix");
+
+            // Explicit field sort over the prefix match set: ascending
+            // birth date, ties in ascending internal order.
+            let response = run(&json!({
+                "query": query, "size": 10_000,
+                "sort": [{"DATE_NAISSANCE_NORM": {"order": "asc"}}],
+            }));
+            let mut sorted: Vec<String> = state
+                .documents(INDEX)
+                .into_iter()
+                .filter(|document| query_matches(&parsed, &document.source, &mapping))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|document| document.id)
+                .collect();
+            // Order by the sort key over the stored sources (stable).
+            let sources: std::collections::BTreeMap<String, String> = state
+                .documents(INDEX)
+                .into_iter()
+                .map(|document| {
+                    (
+                        document.id.clone(),
+                        document.source["DATE_NAISSANCE_NORM"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned(),
+                    )
+                })
+                .collect();
+            sorted.sort_by(|left, right| sources[left].cmp(&sources[right]));
+            let got: Vec<String> = response["hits"]["hits"]
+                .as_array()
+                .expect("hits")
+                .iter()
+                .map(|hit| hit["_id"].as_str().expect("id").to_owned())
+                .collect();
+            assert_eq!(got, sorted, "{layout:?}: field-sorted prefix");
         });
     }
 }
