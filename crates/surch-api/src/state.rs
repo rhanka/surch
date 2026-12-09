@@ -9488,7 +9488,16 @@ mod write_store_for_tests {
         let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             drop(app.write_store_for(["big"]));
         }));
-        assert!(refused.is_err(), "the write is refused");
+        let panic = refused.expect_err("the write is refused");
+        let message = panic
+            .downcast_ref::<&str>()
+            .map(|text| text.to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        assert!(
+            message.contains("write refused"),
+            "refused by write_store_for: {message}"
+        );
         assert!(!app.store.is_poisoned(), "the lock is released first");
         assert!(app.index_prefix_postings_on_disk("big"), "postings kept");
 
