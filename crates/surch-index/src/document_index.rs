@@ -30,6 +30,10 @@ pub enum DocumentIndexError {
     StoredFields(#[from] StoredFieldsError),
     #[error(transparent)]
     Postings(#[from] PostingsError),
+    /// Memory lot M3: the prefix postings left on disk could not be read
+    /// back before a write (detail logged; no server path in the message).
+    #[error("prefix postings cannot be read back")]
+    PrefixPostingsUnreadable,
 }
 
 /// Lot C Phase 1 lever A: dense bit-vector backing `Segment::live_docs`.
@@ -2903,8 +2907,11 @@ impl DocumentIndex {
     }
 
     /// Returns the in-memory prefix-postings side table. Empty for fields
-    /// that did not declare `index_prefixes`. Used by the memory
-    /// accounting helper.
+    /// that did not declare `index_prefixes`, and empty while the postings
+    /// stay on disk (memory lot M3): it lists heap sets, not which prefixes
+    /// exist (see [`Self::field_has_prefix_postings`] and
+    /// [`Self::prefix_postings`]). Its one caller, the memory accounting
+    /// helper, counts heap bytes, so 0 there is the resident heap.
     pub fn prefix_postings_map(&self) -> &BTreeMap<String, BTreeMap<String, RoaringDocSet>> {
         &self.prefix_postings
     }
@@ -2965,14 +2972,21 @@ impl DocumentIndex {
     }
 
     /// Memory lot M3: read prefix postings left on disk back into the heap,
-    /// before a write mutates them. Panics if the file cannot be read: the
-    /// write would otherwise drop every persisted prefix posting.
-    fn materialize_prefix_postings(&mut self) {
-        if let Some(disk) = self.prefix_disk.take() {
-            self.prefix_postings = disk
-                .to_heap()
-                .unwrap_or_else(|error| panic!("prefix postings cannot be read back: {error}"));
-        }
+    /// before a write mutates them. The disk postings are dropped only once
+    /// the read back succeeded: on failure the write is refused with
+    /// [`DocumentIndexError::PrefixPostingsUnreadable`] (no panic under the
+    /// caller's write lock) and the index keeps serving its postings.
+    pub fn materialize_prefix_postings(&mut self) -> Result<()> {
+        let Some(disk) = self.prefix_disk.as_ref() else {
+            return Ok(());
+        };
+        let heap = disk.to_heap().map_err(|error| {
+            tracing::error!(%error, "prefix postings cannot be read back; write refused");
+            DocumentIndexError::PrefixPostingsUnreadable
+        })?;
+        self.prefix_postings = heap;
+        self.prefix_disk = None;
+        Ok(())
     }
 
     /// Whether `field` carries an `index_prefixes` write-time postings list.
@@ -3177,7 +3191,7 @@ impl DocumentIndex {
     /// `0`, so `local_doc_id == doc_id` and every write below is
     /// byte-for-byte the S1 behaviour.
     fn merge_analyzed(&mut self, document: AnalyzedDocument) -> Result<()> {
-        self.materialize_prefix_postings();
+        self.materialize_prefix_postings()?;
         let doc_id = document.doc_id;
         let local_doc_id = doc_id.checked_sub(self.active_segment().doc_base).expect(
             "doc_id must be >= the active segment's doc_base (monotonic, \

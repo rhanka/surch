@@ -5782,6 +5782,34 @@ impl AppState {
         }
     }
 
+    /// The store write lock for a write to `indices`, taken once their
+    /// prefix postings are in the heap. [`Self::bring_id_maps_to_heap`]
+    /// normally did it already; an index replaced in between (a reopen) is
+    /// read back here, and a failed read back refuses the write before any
+    /// mutation: the lock is released first, then the request fails (500
+    /// from the router's panic layer) without poisoning the lock (memory lot
+    /// M3, GPT review P0-1).
+    fn write_store_for<'a>(
+        &self,
+        indices: impl IntoIterator<Item = &'a str>,
+    ) -> std::sync::RwLockWriteGuard<'_, MemoryStore> {
+        let mut store = self
+            .store
+            .write()
+            .expect("in-memory API state lock should not be poisoned");
+        for index in indices {
+            let refused = store
+                .indices
+                .get_mut(index)
+                .is_some_and(|data| data.index.materialize_prefix_postings().is_err());
+            if refused {
+                drop(store);
+                panic!("prefix postings cannot be read back; write refused");
+            }
+        }
+        store
+    }
+
     /// Memory lot M4: id map tables read back from disk into the heap since
     /// the process started (tests check concurrent first writes build one).
     pub fn id_map_materializations() -> usize {
@@ -5920,10 +5948,7 @@ impl AppState {
 
     pub fn index_document(&self, index: &str, id: &str, source: Value) {
         self.bring_id_maps_to_heap(index);
-        let mut store = self
-            .store
-            .write()
-            .expect("in-memory API state lock should not be poisoned");
+        let mut store = self.write_store_for([index]);
 
         create_index_if_missing(
             &mut store,
@@ -5944,10 +5969,7 @@ impl AppState {
 
     pub fn create_document(&self, index: &str, id: &str, source: Value) -> bool {
         self.bring_id_maps_to_heap(index);
-        let mut store = self
-            .store
-            .write()
-            .expect("in-memory API state lock should not be poisoned");
+        let mut store = self.write_store_for([index]);
 
         create_index_if_missing(
             &mut store,
@@ -5973,10 +5995,7 @@ impl AppState {
 
     pub fn set_mapping(&self, index: &str, mapping: IndexMapping) {
         self.bring_id_maps_to_heap(index);
-        let mut store = self
-            .store
-            .write()
-            .expect("in-memory API state lock should not be poisoned");
+        let mut store = self.write_store_for([index]);
         store
             .indices
             .entry(index.to_owned())
@@ -6002,10 +6021,7 @@ impl AppState {
         new_fields: &[(String, FieldMapping)],
     ) -> Result<(), String> {
         self.bring_id_maps_to_heap(index);
-        let mut store = self
-            .store
-            .write()
-            .expect("in-memory API state lock should not be poisoned");
+        let mut store = self.write_store_for([index]);
         let Some(data) = store.indices.get_mut(index) else {
             return Err(format!("index [{index}] missing"));
         };
@@ -6034,10 +6050,7 @@ impl AppState {
 
     pub fn delete_document(&self, index: &str, id: &str) {
         self.bring_id_maps_to_heap(index);
-        let mut store = self
-            .store
-            .write()
-            .expect("in-memory API state lock should not be poisoned");
+        let mut store = self.write_store_for([index]);
         if let Some(data) = store.indices.get_mut(index) {
             data.delete_document(id);
         }
@@ -6058,13 +6071,10 @@ impl AppState {
                 | DocumentWriteOperation::Delete { index, .. } => index.as_str(),
             })
             .collect();
-        for index in written {
+        for index in &written {
             self.bring_id_maps_to_heap(index);
         }
-        let mut store = self
-            .store
-            .write()
-            .expect("in-memory API state lock should not be poisoned");
+        let mut store = self.write_store_for(written.iter().copied());
         let mut touched = BTreeSet::new();
         // Track A `wp-a-perf-followups.md` Lot 1: bulk batches that only
         // insert fresh doc ids skip the cumulative `rebuild_index()` via
