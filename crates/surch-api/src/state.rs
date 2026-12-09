@@ -9429,3 +9429,75 @@ thread_local! {
 pub(crate) fn take_fuzzy_expansions_for_test() -> u64 {
     FUZZY_EXPANSIONS.with(|cell| cell.replace(0))
 }
+
+/// Memory lot M3 (GPT re-review P1-2): the refusal under the write lock.
+/// [`AppState::write_store_for`] is the path a write takes when its index
+/// was replaced after [`AppState::bring_id_maps_to_heap`] ran; here it is
+/// called directly on an index whose prefix postings became unreadable.
+#[cfg(all(test, unix))]
+mod write_store_for_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_refused_write_releases_the_lock_and_keeps_the_disk_postings() {
+        let dir = std::env::temp_dir().join(format!(
+            "surch-write-store-for-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mapping = IndexMapping::from_properties_value(&json!({
+            "BIRTH": {"type": "text", "index_prefixes": {"min_chars": 4, "max_chars": 6}}
+        }))
+        .unwrap();
+        {
+            set_prefix_disk_override(Some(false));
+            let app = AppState::open_with_data_dir(&dir).unwrap();
+            app.create_index("big", Some(mapping), json!({}), BTreeMap::new());
+            for i in 0..50 {
+                app.index_document(
+                    "big",
+                    &format!("d{i}"),
+                    json!({"BIRTH": format!("19{:02}0101", 20 + i)}),
+                );
+            }
+            app.refresh_index("big");
+        }
+        set_prefix_disk_override(Some(true));
+        let app = AppState::open_with_data_dir(&dir).unwrap();
+        set_prefix_disk_override(None);
+        assert!(app.index_prefix_postings_on_disk("big"));
+        let index_dir = dir.join("indices").join("i-big");
+        let meta = std::fs::read_dir(&index_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "meta"))
+            .expect("meta file");
+        let original = std::fs::read(&meta).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&meta)
+            .unwrap()
+            .set_len(64)
+            .unwrap();
+
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(app.write_store_for(["big"]));
+        }));
+        assert!(refused.is_err(), "the write is refused");
+        assert!(!app.store.is_poisoned(), "the lock is released first");
+        assert!(app.index_prefix_postings_on_disk("big"), "postings kept");
+
+        std::fs::write(&meta, &original).unwrap();
+        drop(app.write_store_for(["big"]));
+        assert!(
+            !app.index_prefix_postings_on_disk("big"),
+            "read back once readable"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
