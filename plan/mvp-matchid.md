@@ -646,7 +646,7 @@ Owner decisions relayed by matchid (2026-11-16):
       35-36.5 vs 44-48.5 rows/s; with cache A/B in progress (pair 1 link
       47.1 vs 37.6). Floor, agg burst, replay parity at 28.9 M, review.
       Deadline 12/09 20:00 Paris (digest or abandon).
-    - [ ] M3 fixes after the matchid review (`mem-m3` `508ff2a`): shared
+    - [x] M3 fixes after the matchid review (`mem-m3` `508ff2a`): shared
       `Arc` sets, single fill per key, block reads, install identity
       (`Arc::ptr_eq`), isolated `_msearch` item faults, reopen log; CI and
       es-oracle 48173123575 (flags on) green; 28.9 M gates (parity 4-6
@@ -658,6 +658,20 @@ Owner decisions relayed by matchid (2026-11-16):
       (revision label 508ff2a) handed to matchid for the read-only
       confirmation VM after its own review (READY); GPT review #12.87
       (#12.67 failed at launch) still required for merge / default-on.
+    - [x] GPT review of 508ff2a NO-GO (P0: destructive materialization on
+      a failed read back, bytes changed after open served or re-encoded);
+      fixed in `13ec69a` (per-list blake3 digest checked on every read
+      back, typed error and lock released before the 500 on a refused
+      write, filling slots never evicted, failed slots dropped, new tests);
+      re-review #13.13 GO; merged in `5729a2f` (flag off by default). On
+      the 13ec69a image: CI and es-oracle 48234284053 (flags on) = main,
+      parity 920/920 byte-identical to heap mode, open time no slower than
+      508ff2a (interleaved: 24 s and 22 s vs 48 s and 28 s at equal load).
+    - [ ] Before default-on (re-review P1/P2): cache race after a failed
+      fill (publish the error to waiting readers), test of an index
+      replaced between the two locks, `#[cfg(unix)]` on two tests, p95 and
+      link at 1792 on the final commit on a calm machine (the 13ec69a run
+      under load 30-43 gave p95 7452 ms, link 10.5: not comparable).
   - [ ] Heap mode (no flags) on in-bounds date prefixes at 28.9 M: peak
     10 GB on the parity replay, OOM under 4608 (DATE_DECES prefixes; the
     campaign corpus only sends 4-char DATE_NAISSANCE). M3 serves the same
