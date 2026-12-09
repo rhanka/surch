@@ -14,8 +14,8 @@ use crate::{
     search::{
         exists_field_matches, multi_match_matches, parse_exists_clause, parse_multi_match_clause,
         parse_prefix_clause, parse_range_bounds, parse_terms_clause, parse_wildcard_clause,
-        prefix_field_matches, prefix_read_error, range_field_matches, wildcard_field_matches,
-        MatchOperator, RangeBounds, TrackTotalHits,
+        prefix_field_matches, prefix_read_error, range_field_matches, term_read_error,
+        wildcard_field_matches, MatchOperator, RangeBounds, TrackTotalHits,
     },
     state::AppState,
     OpenSearchError,
@@ -193,26 +193,11 @@ fn count_query_matches(
         // Ces deux formes lisent un compteur déjà tenu : il n'y a aucun
         // parcours à interrompre, le plafond n'aurait rien à économiser.
         CountQuery::MatchAll => Ok(state.count(index)),
-        CountQuery::Term { field, value } => {
-            Ok(state.term_matches_count(index, field, value) as u64)
-        }
-        CountQuery::BoolMust(clauses) => {
-            // P1-3: a bool of postings-resolvable clauses (terms, exact
-            // prefixes, nested such bools) counts from the intersected
-            // candidate roaring sets; any other clause keeps the current
-            // `_source` path below. A failed exact-prefix read is an
-            // explicit 500 (P1-4), never the whole-index hydrate.
-            if let Some(count) = intersect_candidate_clauses(state, index, clauses)? {
-                return Ok(count);
-            }
-            let documents = state.documents(index);
-            Ok(compter_avec_plafond(
-                documents
-                    .into_iter()
-                    .filter(|document| query_matches(query, &document.source, &mapping)),
-                plafond,
-            ))
-        }
+        CountQuery::Term { field, value } => state
+            .documents_for_term_internal_checked(index, field, value)
+            .map(|ids| ids.len() as u64)
+            .map_err(|error| term_read_error(index, field, value, error)),
+        CountQuery::BoolMust(clauses) => count_bool_must(state, index, clauses, plafond, &mapping),
         // P1-3: an exact prefix counts straight off its roaring set; a
         // non-exact prefix keeps the current `_source` path.
         CountQuery::Prefix { field, value } => {
@@ -253,7 +238,12 @@ fn resolve_count_clause(
 ) -> Result<Option<RoaringDocSet>, OpenSearchError> {
     match clause {
         CountQuery::Term { field, value } => {
-            let mut ids = state.documents_for_term_internal(index, field, value);
+            // P0-1: checked read — a failed `term` postings read in an
+            // exact intersection is the ES-shaped 500, never a partial
+            // count answered with 200.
+            let mut ids = state
+                .documents_for_term_internal_checked(index, field, value)
+                .map_err(|error| term_read_error(index, field, value, error))?;
             ids.sort_unstable();
             ids.dedup();
             Ok(Some(RoaringDocSet::from_sorted(&ids)))
@@ -301,14 +291,76 @@ fn intersect_candidate_sets(
     Ok(Some(RoaringDocSet::from_sorted(&ids)))
 }
 
-/// P1-3: count of the intersection of `clauses`' candidate sets (see
-/// [`intersect_candidate_sets`]), `None` when any clause declines.
-fn intersect_candidate_clauses(
+/// Candidates hydrated at a time by the mixed-count path below: the
+/// transient `_source` footprint stays bounded whatever the candidate
+/// count (the whole-index `documents(index)` hydrate is what OOM-killed
+/// the 28.9 M probe).
+const COUNT_CANDIDATE_BATCH: usize = 4096;
+
+/// PR #29 review #13.92 (P1-3): count a `bool.must`. The postings-
+/// resolvable clauses (`term`, exact `prefix`, nested such bools) keep
+/// their intersected candidate set; the remaining clauses are evaluated
+/// ONLY on those candidates, hydrated in bounded batches — never
+/// `state.documents(index)` over the whole index while any resolvable
+/// clause exists. With no resolvable clause the `_source` path below is
+/// the only option left. A failed read in a resolvable clause
+/// propagates as the 500 (P0-1) before any counting.
+fn count_bool_must(
     state: &AppState,
     index: &str,
     clauses: &[CountQuery],
-) -> Result<Option<u64>, OpenSearchError> {
-    Ok(intersect_candidate_sets(state, index, clauses)?.map(|set| set.len() as u64))
+    plafond: Option<u64>,
+    mapping: &IndexMapping,
+) -> Result<u64, OpenSearchError> {
+    let mut sets: Vec<RoaringDocSet> = Vec::new();
+    let mut remaining: Vec<&CountQuery> = Vec::new();
+    for clause in clauses {
+        match resolve_count_clause(state, index, clause)? {
+            Some(set) => sets.push(set),
+            None => remaining.push(clause),
+        }
+    }
+    if sets.is_empty() {
+        let whole = CountQuery::BoolMust(clauses.to_vec());
+        return Ok(compter_avec_plafond(
+            state
+                .documents(index)
+                .into_iter()
+                .filter(|document| query_matches(&whole, &document.source, mapping)),
+            plafond,
+        ));
+    }
+    sets.sort_by_key(RoaringDocSet::len);
+    let (smallest, rest) = sets.split_first().expect("sets is non-empty");
+    if remaining.is_empty() {
+        // Pure resolvable bool: count the intersection cardinality
+        // directly off the smallest set (P2) — no intermediate id Vec.
+        return Ok(compter_avec_plafond(
+            smallest
+                .iter()
+                .filter(|id| rest.iter().all(|set| set.contains(*id))),
+            plafond,
+        ));
+    }
+    let candidate_ids: Vec<u32> = smallest
+        .iter()
+        .filter(|id| rest.iter().all(|set| set.contains(*id)))
+        .collect();
+    let mut count: u64 = 0;
+    'batches: for chunk in candidate_ids.chunks(COUNT_CANDIDATE_BATCH) {
+        for (_, source) in state.sources_with_internal_ids(index, chunk) {
+            if remaining
+                .iter()
+                .all(|clause| query_matches(clause, &source, mapping))
+            {
+                count += 1;
+                if plafond.is_some_and(|limit| count >= limit) {
+                    break 'batches;
+                }
+            }
+        }
+    }
+    Ok(count)
 }
 
 fn parse_count_request(body: &str) -> Result<CountRequest, OpenSearchError> {

@@ -693,22 +693,6 @@ pub fn resolve_total_hits(total: u64, mode: Option<&TrackTotalHits>) -> Option<S
     }
 }
 
-fn documents_by_term(
-    state: &AppState,
-    index: &str,
-    field: &str,
-    value: &str,
-) -> Vec<StoredDocument> {
-    documents_for_ids(state, index, &state.documents_for_term(index, field, value))
-}
-
-fn documents_for_ids(state: &AppState, index: &str, ids: &[String]) -> Vec<StoredDocument> {
-    if ids.is_empty() {
-        return Vec::new();
-    }
-    state.documents_by_ids(index, ids)
-}
-
 /// MVP L1: runtime fuzzy configuration of a parsed `SearchQuery::Fuzzy`
 /// (values already validated at parse time).
 fn fuzzy_config(
@@ -762,6 +746,23 @@ pub(crate) fn prefix_read_error(
         index,
         "exception",
         &format!("failed to read postings for exact prefix [{field}={value}]: {error:?}"),
+    )
+}
+
+/// PR #29 review #13.92 (P0-1/P1-4): a `term`/`match`/term-scan clause
+/// taking part in an exact intersection whose postings read failed, as
+/// the same ES-shaped 500. Never a partial result answered with 200.
+pub(crate) fn term_read_error(
+    index: &str,
+    field: &str,
+    value: &str,
+    error: PostingsReadError,
+) -> OpenSearchError {
+    OpenSearchError::query_shard_failure(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        index,
+        "exception",
+        &format!("failed to read postings for term [{field}={value}]: {error:?}"),
     )
 }
 
@@ -1073,19 +1074,23 @@ fn posting_candidates(
     // 87 ms residual). Public ids are resolved only for the final top-K window.
     match query {
         SearchQuery::Term { field, value } => Ok(Some(Candidates::exact(restrict(
-            state.documents_for_term_internal(index, field, value),
+            state
+                .documents_for_term_internal_checked(index, field, value)
+                .map_err(|error| term_read_error(index, field, value, error))?,
         )))),
         SearchQuery::Match {
             field,
             value,
             operator,
         } => Ok(Some(Candidates::exact(restrict(
-            state.documents_for_match_internal(
-                index,
-                field,
-                value,
-                *operator == MatchOperator::And,
-            ),
+            state
+                .documents_for_match_internal_checked(
+                    index,
+                    field,
+                    value,
+                    *operator == MatchOperator::And,
+                )
+                .map_err(|error| term_read_error(index, field, value, error))?,
         )))),
         // A6 phase 2 / out-of-bounds prefix lot: an exact `prefix`
         // resolves from postings — inside the `index_prefixes` window
@@ -1130,12 +1135,16 @@ fn posting_candidates(
         } => {
             let mut matches = BTreeSet::new();
             for field in fields {
-                matches.extend(state.documents_for_match_internal(
-                    index,
-                    field,
-                    query,
-                    *operator == MatchOperator::And,
-                ));
+                matches.extend(
+                    state
+                        .documents_for_match_internal_checked(
+                            index,
+                            field,
+                            query,
+                            *operator == MatchOperator::And,
+                        )
+                        .map_err(|error| term_read_error(index, field, query, error))?,
+                );
             }
             Ok(Some(Candidates::exact(matches)))
         }
@@ -1156,15 +1165,17 @@ fn posting_candidates(
                 return Ok(None);
             };
             let prepared = ctx.fuzzy_expansions.borrow().get(&key).cloned();
-            let (ids, expansions) = state.documents_for_fuzzy_prepared(
-                index,
-                field,
-                value,
-                fuzzy_config(*fuzziness, *prefix_length, *max_expansions, *transpositions),
-                *operator == MatchOperator::And,
-                within_ids(),
-                prepared,
-            );
+            let (ids, expansions) = state
+                .documents_for_fuzzy_prepared_checked(
+                    index,
+                    field,
+                    value,
+                    fuzzy_config(*fuzziness, *prefix_length, *max_expansions, *transpositions),
+                    *operator == MatchOperator::And,
+                    within_ids(),
+                    prepared,
+                )
+                .map_err(|error| term_read_error(index, field, value, error))?;
             if let Some(expansions) = expansions {
                 ctx.fuzzy_expansions.borrow_mut().insert(key, expansions);
             }
@@ -1209,14 +1220,17 @@ fn posting_candidates(
                 return Ok(Some(Candidates::exact(BTreeSet::new())));
             }
             let (lower, upper) = plan.fst_bounds();
-            let Some(ids) = state.documents_for_term_scan_internal(
-                index,
-                field,
-                lower,
-                upper,
-                &mut |term| Some(plan.accepts(term)),
-                within,
-            ) else {
+            let Some(ids) = state
+                .documents_for_term_scan_internal_checked(
+                    index,
+                    field,
+                    lower,
+                    upper,
+                    &mut |term| Some(plan.accepts(term)),
+                    within,
+                )
+                .map_err(|error| term_read_error(index, field, "", error))?
+            else {
                 return Ok(None);
             };
             Ok(Some(Candidates::exact(ids)))
@@ -1584,18 +1598,22 @@ fn geo_candidates(
     if !is_geo_point {
         return Ok(None);
     }
-    let Some(ids) = ctx.state.documents_for_term_scan_internal(
-        ctx.index,
-        field,
-        Bound::Unbounded,
-        Bound::Unbounded,
-        &mut |term| match geo_term_point(term) {
-            GeoTerm::Point(lat, lon) => Some(inside(lat, lon)),
-            GeoTerm::Invalid => Some(false),
-            GeoTerm::Ambiguous => None,
-        },
-        within,
-    ) else {
+    let Some(ids) = ctx
+        .state
+        .documents_for_term_scan_internal_checked(
+            ctx.index,
+            field,
+            Bound::Unbounded,
+            Bound::Unbounded,
+            &mut |term| match geo_term_point(term) {
+                GeoTerm::Point(lat, lon) => Some(inside(lat, lon)),
+                GeoTerm::Invalid => Some(false),
+                GeoTerm::Ambiguous => None,
+            },
+            within,
+        )
+        .map_err(|error| term_read_error(ctx.index, field, "", error))?
+    else {
         return Ok(None);
     };
     Ok(Some(Candidates::exact(ids)))
@@ -2599,7 +2617,7 @@ fn run_search_paths(
     // size 1) served from the term dictionaries instead of hydrating and
     // sorting the whole index.
     if request.aggs.is_empty() {
-        if let Some(response) = run_sorted_match_all_top(state, indices, request, started_at) {
+        if let Some(response) = run_sorted_match_all_top(state, indices, request, started_at)? {
             return Ok(response);
         }
     }
@@ -2644,7 +2662,7 @@ fn run_search_paths(
             }
         }
         if let Some(response) =
-            run_topk_search(state, indices, request, scoring_enabled, started_at)
+            run_topk_search(state, indices, request, scoring_enabled, started_at)?
         {
             return Ok(response);
         }
@@ -3532,32 +3550,41 @@ fn run_sorted_match_all_top(
     indices: &[String],
     request: &SearchRequest,
     started_at: Instant,
-) -> Option<SearchResponse> {
+) -> Result<Option<SearchResponse>, OpenSearchError> {
     if indices.len() != 1
         || is_default_score_sort(&request.sort)
         || request.highlight.is_some()
         || request.min_score.is_some()
     {
-        return None;
+        return Ok(None);
     }
     match request.query.as_ref() {
         None | Some(SearchQuery::MatchAll { .. }) => {}
-        Some(_) => return None,
+        Some(_) => return Ok(None),
     }
     let index = &indices[0];
-    let mapping = state.index_mapping(index)?;
+    let Some(mapping) = state.index_mapping(index) else {
+        return Ok(None);
+    };
     for clause in &request.sort {
-        if clause.field == "_score"
-            || mapping.resolve_field(&clause.field)?.field_type != FieldType::Keyword
-        {
-            return None;
+        let Some(resolved) = mapping.resolve_field(&clause.field) else {
+            return Ok(None);
+        };
+        if clause.field == "_score" || resolved.field_type != FieldType::Keyword {
+            return Ok(None);
         }
     }
-    let from = usize::try_from(request.from.unwrap_or(0)).ok()?;
-    let size = usize::try_from(request.size.unwrap_or(10)).ok()?;
-    let window = from.checked_add(size)?;
+    let Ok(from) = usize::try_from(request.from.unwrap_or(0)) else {
+        return Ok(None);
+    };
+    let Ok(size) = usize::try_from(request.size.unwrap_or(10)) else {
+        return Ok(None);
+    };
+    let Some(window) = from.checked_add(size) else {
+        return Ok(None);
+    };
     if window > SORTED_TOP_MAX_WINDOW {
-        return None;
+        return Ok(None);
     }
 
     let mut walk = SortedTermWalk {
@@ -3568,6 +3595,7 @@ fn run_sorted_match_all_top(
         window,
         prefix: Vec::with_capacity(request.sort.len()),
         out: Vec::with_capacity(window),
+        read_error: None,
     };
     for clause in &request.sort {
         let mut terms = Vec::new();
@@ -3585,7 +3613,15 @@ fn run_sorted_match_all_top(
         walk.terms.push(terms);
     }
     if window > 0 {
-        walk.descend(0, None)?;
+        let descended = walk.descend(0, None);
+        // P0-1: a failed postings read mid-walk is the explicit 500,
+        // never a window built on an empty posting list.
+        if let Some(error) = walk.read_error {
+            return Err(error);
+        }
+        if descended.is_none() {
+            return Ok(None);
+        }
     }
 
     let hits: Vec<Value> = walk
@@ -3601,11 +3637,11 @@ fn run_sorted_match_all_top(
         .collect();
     let total = state.document_count(index);
     let total_summary = resolve_total_hits(total, request.track_total_hits.as_ref());
-    Some(build_search_response_with_total(
+    Ok(Some(build_search_response_with_total(
         hits,
         total_summary,
         started_at.elapsed().as_millis() as u64,
-    ))
+    )))
 }
 
 /// State of [`run_sorted_match_all_top`]'s depth-first term walk.
@@ -3619,6 +3655,8 @@ struct SortedTermWalk<'a> {
     /// Sort values of the enclosing levels.
     prefix: Vec<Value>,
     out: Vec<(StoredDocument, Vec<Value>)>,
+    /// P0-1: the first failed postings read of the walk, if any.
+    read_error: Option<OpenSearchError>,
 }
 
 impl SortedTermWalk<'_> {
@@ -3652,9 +3690,18 @@ impl SortedTermWalk<'_> {
                 SortOrder::Desc => count - 1 - step,
             };
             let term = self.terms[level][position].clone();
-            let postings = self
-                .state
-                .documents_for_term_internal(self.index, &clause.field, &term);
+            let postings = match self.state.documents_for_term_internal_checked(
+                self.index,
+                &clause.field,
+                &term,
+            ) {
+                Ok(postings) => postings,
+                Err(error) => {
+                    self.read_error =
+                        Some(term_read_error(self.index, &clause.field, &term, error));
+                    return None;
+                }
+            };
             let matched = match candidates {
                 None => postings,
                 Some(candidates) => intersect_sorted_ids(candidates, &postings),
@@ -3722,20 +3769,22 @@ fn run_topk_search(
     request: &SearchRequest,
     scoring_enabled: bool,
     started_at: Instant,
-) -> Option<SearchResponse> {
+) -> Result<Option<SearchResponse>, OpenSearchError> {
     if indices.len() != 1 || !is_default_score_sort(&request.sort) {
-        return None;
+        return Ok(None);
     }
     if request.highlight.is_some() {
-        return None;
+        return Ok(None);
     }
     // min_score requires scoring every candidate to know the post-filter
     // total; the top-K shortcut can't deliver that cheaply, so we hand
     // off to the full-scan path.
     if request.min_score.is_some() {
-        return None;
+        return Ok(None);
     }
-    let query = request.query.as_ref()?;
+    let Some(query) = request.query.as_ref() else {
+        return Ok(None);
+    };
 
     // `match_all` is a non-scoring query whose result set is the whole
     // index in stable order — no candidate resolution, no scoring loop,
@@ -3745,14 +3794,14 @@ fn run_topk_search(
     // dominated the bench wall clock (~7 ms on 5 k docs). Short-circuit
     // here so we only clone the `from..from+size` window.
     if let SearchQuery::MatchAll { .. } = query {
-        return Some(run_topk_match_all(
+        return Ok(Some(run_topk_match_all(
             state,
             &indices[0],
             request,
             scoring_enabled,
             constant_match_all_score(query).unwrap_or(1.0),
             started_at,
-        ));
+        )));
     }
 
     if !scoring_enabled
@@ -3761,14 +3810,16 @@ fn run_topk_search(
             SearchQuery::Match { .. } | SearchQuery::MultiMatch { .. }
         )
     {
-        return None;
+        return Ok(None);
     }
 
     let from = usize::try_from(request.from.unwrap_or(0)).unwrap_or(usize::MAX);
     let size = usize::try_from(request.size.unwrap_or(10)).unwrap_or(usize::MAX);
     let limit = requested_hit_window_limit(from, size);
 
-    let (scored, total) = topk_scored_documents(state, &indices[0], query, limit)?;
+    let Some((scored, total)) = topk_scored_documents(state, &indices[0], query, limit)? else {
+        return Ok(None);
+    };
 
     let max_score = compute_max_score(&scored, scoring_enabled);
     let hits = scored
@@ -3793,7 +3844,7 @@ fn run_topk_search(
         started_at.elapsed().as_millis() as u64,
     );
     response.hits.max_score = max_score;
-    Some(response)
+    Ok(Some(response))
 }
 
 fn is_default_score_sort(sort: &[SortClause]) -> bool {
@@ -4095,22 +4146,27 @@ fn run_topk_exact_bool(
     metrics::histogram!("surch_dbg_generic_ids").record(ids.len() as f64);
     let t_gscore = std::time::Instant::now();
 
-    state
-        .with_search_reader(&indices[0], |reader| -> Option<SearchResponse> {
-            let reader = reader?;
+    state.with_search_reader(
+        &indices[0],
+        |reader| -> Result<Option<SearchResponse>, OpenSearchError> {
+            let Some(reader) = reader else {
+                return Ok(None);
+            };
             let mut arena = ScoringArena::default();
             // Review F3: the borrow ends with the constructor (it clones).
+            // P1-4: a failed exact-prefix read here is the explicit 500,
+            // propagated — never a decline into hydration + retry.
             let mut scoring_context = SearchScoringContext::new_prepared(
                 &reader,
                 query,
                 &mut arena,
                 Some(&ctx.fuzzy_expansions.borrow()),
                 Some(&ctx.exact_prefix_terms.borrow()),
-            );
+            )?;
             // Link lot 2 (review F3): `ctx` and the reader each read the mapping;
             // decline unless every prefix `ctx` declared exact is scorable here.
             if !scoring_context.holds_exact_prefixes(query, &ctx) {
-                return None;
+                return Ok(None);
             }
             // MVP L1c: fuzzy clauses scored in one merged pass over the batch.
             scoring_context.prepare_batch(query, &ids);
@@ -4169,9 +4225,9 @@ fn run_topk_exact_bool(
             response.hits.max_score = (total > 0).then_some(max_score);
             metrics::histogram!("surch_dbg_generic_score_us")
                 .record(t_gscore.elapsed().as_micros() as f64);
-            Some(response)
-        })
-        .map_or(Ok(None), |response| Ok(Some(response)))
+            Ok(Some(response))
+        },
+    )
 }
 
 #[cfg(test)]
@@ -4403,32 +4459,39 @@ fn run_topk_field_sort(
     // Two parallel vectors, 12 bytes per match, instead of `(u32, f64)`
     // pairs (16 bytes with padding) next to `ids`.
     let mut ids = ids;
-    let mut scores: Vec<f64> = match state.with_search_reader(index, |reader| -> Option<Vec<f64>> {
-        let reader = reader?;
-        let mut arena = ScoringArena::default();
-        // Review F3: the borrow ends with the constructor (it clones).
-        let mut scoring_context = SearchScoringContext::new_prepared(
-            &reader,
-            query,
-            &mut arena,
-            Some(&ctx.fuzzy_expansions.borrow()),
-            Some(&ctx.exact_prefix_terms.borrow()),
-        );
-        // Link lot 2 (review F3): `ctx` and the reader each read the mapping;
-        // decline unless every prefix `ctx` declared exact is scorable here.
-        if !scoring_context.holds_exact_prefixes(query, &ctx) {
-            return None;
-        }
-        scoring_context.prepare_batch(query, &ids);
-        let mut scores = Vec::with_capacity(ids.len());
-        for (slot, &id) in ids.iter().enumerate() {
-            scoring_context.set_batch_slot(slot);
-            scores.push(score_for_query(query, id, &scoring_context, None));
-        }
-        Some(scores)
-    }) {
-        Some(scores) => scores,
-        None => return Ok(None),
+    let mut scores: Vec<f64> = match state.with_search_reader(
+        index,
+        |reader| -> Result<Option<Vec<f64>>, OpenSearchError> {
+            let Some(reader) = reader else {
+                return Ok(None);
+            };
+            let mut arena = ScoringArena::default();
+            // Review F3: the borrow ends with the constructor (it clones).
+            // P1-4: a failed exact-prefix read propagates as the 500.
+            let mut scoring_context = SearchScoringContext::new_prepared(
+                &reader,
+                query,
+                &mut arena,
+                Some(&ctx.fuzzy_expansions.borrow()),
+                Some(&ctx.exact_prefix_terms.borrow()),
+            )?;
+            // Link lot 2 (review F3): `ctx` and the reader each read the mapping;
+            // decline unless every prefix `ctx` declared exact is scorable here.
+            if !scoring_context.holds_exact_prefixes(query, &ctx) {
+                return Ok(None);
+            }
+            scoring_context.prepare_batch(query, &ids);
+            let mut scores = Vec::with_capacity(ids.len());
+            for (slot, &id) in ids.iter().enumerate() {
+                scoring_context.set_batch_slot(slot);
+                scores.push(score_for_query(query, id, &scoring_context, None));
+            }
+            Ok(Some(scores))
+        },
+    ) {
+        Ok(Some(scores)) => scores,
+        Ok(None) => return Ok(None),
+        Err(error) => return Err(error),
     };
     // `min_score`, applied in place (the general path retains after scoring,
     // before sorting).
@@ -4567,6 +4630,13 @@ fn run_topk_field_sort(
                 })
                 .collect()
         };
+        // P2: `size: 0` (empty window) still owes the total, counted over
+        // the readable matches — but no sort key is extracted and no
+        // candidate is ranked.
+        if size == 0 {
+            total += hydrated.len() as u64;
+            continue;
+        }
         for (id, doc) in hydrated {
             let Ok(position) = chunk_ids.binary_search(&id) else {
                 continue;
@@ -5061,7 +5131,7 @@ fn topk_scored_documents(
     index: &str,
     query: &SearchQuery,
     limit: usize,
-) -> Option<(Vec<ScoredDocument>, u64)> {
+) -> Result<Option<(Vec<ScoredDocument>, u64)>, OpenSearchError> {
     // Optimisations #7 + #8: the entire top-K query — candidate
     // resolution, scoring-context construction (with zero-copy borrowed
     // term stats), the scoring loop, and `_source` hydration — runs under
@@ -5070,7 +5140,9 @@ fn topk_scored_documents(
     // races a deferred-build write, and nothing inside the closure takes a
     // second lock.
     state.with_search_reader(index, |reader| {
-        let reader = reader?;
+        let Some(reader) = reader else {
+            return Ok(None);
+        };
         topk_scored_documents_inner(&reader, query, limit)
     })
 }
@@ -5084,7 +5156,7 @@ fn topk_scored_documents_inner(
     reader: &IndexReader<'_>,
     query: &SearchQuery,
     limit: usize,
-) -> Option<(Vec<ScoredDocument>, u64)> {
+) -> Result<Option<(Vec<ScoredDocument>, u64)>, OpenSearchError> {
     // `AND` mono-champ ne passe pas par `maxscore_match` mais par la boucle
     // générique `score_for_query` : hors périmètre, on n'y touche pas.
     let streame = match query {
@@ -5097,7 +5169,7 @@ fn topk_scored_documents_inner(
     };
     if let Some((fenetre, total)) = streame {
         metrics::counter!("surch_dbg_c2_single_term_stream_total").increment(1);
-        return hydrate_topk(reader, fenetre, total);
+        return Ok(hydrate_topk(reader, fenetre, total));
     }
     topk_scored_documents_reference(reader, query, limit)
 }
@@ -5110,13 +5182,15 @@ fn topk_scored_documents_reference(
     reader: &IndexReader<'_>,
     query: &SearchQuery,
     limit: usize,
-) -> Option<(Vec<ScoredDocument>, u64)> {
+) -> Result<Option<(Vec<ScoredDocument>, u64)>, OpenSearchError> {
     let candidates: Vec<u32> = match query {
         SearchQuery::Match {
             field,
             value,
             operator,
-        } => reader.match_hits_internal(field, value, *operator == MatchOperator::And),
+        } => reader
+            .match_hits_internal_checked(field, value, *operator == MatchOperator::And)
+            .map_err(|error| term_read_error(reader.index_name(), field, value, error))?,
         SearchQuery::MultiMatch {
             query,
             fields,
@@ -5124,24 +5198,26 @@ fn topk_scored_documents_reference(
         } => {
             let mut matches = BTreeSet::new();
             for field in fields {
-                matches.extend(reader.match_hits_internal(
-                    field,
-                    query,
-                    *operator == MatchOperator::And,
-                ));
+                matches.extend(
+                    reader
+                        .match_hits_internal_checked(field, query, *operator == MatchOperator::And)
+                        .map_err(|error| {
+                            term_read_error(reader.index_name(), field, query, error)
+                        })?,
+                );
             }
             matches.into_iter().collect()
         }
-        _ => return None,
+        _ => return Ok(None),
     };
 
     let total = candidates.len() as u64;
     if limit == 0 || candidates.is_empty() {
-        return Some((Vec::new(), total));
+        return Ok(Some((Vec::new(), total)));
     }
 
     let mut arena = ScoringArena::default();
-    let scoring_context = SearchScoringContext::new(reader, query, &mut arena);
+    let scoring_context = SearchScoringContext::new(reader, query, &mut arena)?;
 
     // MaxScore-style skipping for OR-Match queries: iterate tokens from
     // highest to lowest max BM25 contribution. Once the top-K threshold
@@ -5159,7 +5235,7 @@ fn topk_scored_documents_reference(
             if let Some(scored_pairs) =
                 maxscore_match(field, value, limit, &scoring_context, total, true)
             {
-                return finalize_topk(reader, scored_pairs, total, limit);
+                return Ok(finalize_topk(reader, scored_pairs, total, limit));
             }
         }
         SearchQuery::MultiMatch {
@@ -5169,7 +5245,7 @@ fn topk_scored_documents_reference(
         } if *operator != MatchOperator::And => {
             if let Some(scored_pairs) = maxscore_multi_match(fields, value, limit, &scoring_context)
             {
-                return finalize_topk(reader, scored_pairs, total, limit);
+                return Ok(finalize_topk(reader, scored_pairs, total, limit));
             }
         }
         _ => {}
@@ -5187,7 +5263,7 @@ fn topk_scored_documents_reference(
         })
         .collect();
 
-    finalize_topk(reader, scored, total, limit)
+    Ok(finalize_topk(reader, scored, total, limit))
 }
 
 /// LE comparateur du top-K scoré : score décroissant, puis `doc_id`
@@ -5607,7 +5683,17 @@ fn match_documents_for_index_reusing(
         None => (state.documents(index), None, None),
         Some(query) => match query {
             SearchQuery::Term { field, value } => {
-                (documents_by_term(state, index, field, value), None, None)
+                // P0-1: the root `term` set is exact — a failed postings
+                // read is the 500, never an empty result with 200.
+                let ids = state
+                    .documents_for_term_internal_checked(index, field, value)
+                    .map_err(|error| term_read_error(index, field, value, error))?;
+                let docs = state
+                    .documents_with_internal_ids(index, &ids)
+                    .into_iter()
+                    .map(|(_, document)| document)
+                    .collect();
+                (docs, None, None)
             }
             // MVP L1b: `match_all` and every shape equivalent to it (empty
             // `bool`, `bool.must:[match_all]`, `function_score` over one of
@@ -5664,14 +5750,14 @@ fn match_documents_for_index_reusing(
             }
         },
     };
-    Ok(score_documents(
+    score_documents(
         state,
         index,
         query,
         plain,
         known_ids,
         prepared_prefixes.as_ref(),
-    ))
+    )
 }
 
 #[cfg(test)]
@@ -5743,12 +5829,12 @@ fn score_documents(
     documents: Vec<StoredDocument>,
     known_ids: Option<Vec<u32>>,
     prepared_prefixes: Option<&PreparedExactPrefixes>,
-) -> Vec<ScoredDocument> {
+) -> Result<Vec<ScoredDocument>, OpenSearchError> {
     let Some(query) = query else {
-        return documents
+        return Ok(documents
             .into_iter()
             .map(|doc| ScoredDocument { doc, score: 1.0 })
-            .collect();
+            .collect());
     };
 
     // Optimisations #7 + #8: build the scoring context (zero-copy borrowed
@@ -5758,59 +5844,69 @@ fn score_documents(
     // `documents` are already hydrated by the caller's candidate resolution;
     // an absent index yields a `None` reader and the all-1.0 fallback
     // (matching the prior `internal_doc_ids` → `vec![None; …]` behaviour).
-    state.with_search_reader(index, |reader| -> Vec<ScoredDocument> {
-        let Some(reader) = reader else {
-            return documents
-                .into_iter()
-                .map(|doc| ScoredDocument { doc, score: 1.0 })
-                .collect();
-        };
+    state.with_search_reader(
+        index,
+        |reader| -> Result<Vec<ScoredDocument>, OpenSearchError> {
+            let Some(reader) = reader else {
+                return Ok(documents
+                    .into_iter()
+                    .map(|doc| ScoredDocument { doc, score: 1.0 })
+                    .collect());
+            };
 
-        let mut arena = ScoringArena::default();
-        let mut scoring_context =
-            SearchScoringContext::new_prepared(&reader, query, &mut arena, None, prepared_prefixes);
+            let mut arena = ScoringArena::default();
+            // P1-4: fallible — a failed exact-prefix read is the 500,
+            // never a rescore of the hydrated candidates without it.
+            let mut scoring_context = SearchScoringContext::new_prepared(
+                &reader,
+                query,
+                &mut arena,
+                None,
+                prepared_prefixes,
+            )?;
 
-        // When candidate resolution already produced the internal ids (Bool /
-        // Match candidate paths), they are aligned with `documents` — score
-        // straight from them. The internal id equals what a public-`_id`
-        // round-trip would derive (the id↔public_id map is bijective), so the
-        // score is bit-identical, without the per-doc String-hashmap lookup
-        // that dominated the high-`df` deces `bool`/`function_score` tail.
-        if let Some(ids) = known_ids {
-            // MVP L1c: fuzzy clauses scored in one merged pass over the batch.
-            scoring_context.prepare_batch(query, &ids);
-            return documents
+            // When candidate resolution already produced the internal ids (Bool /
+            // Match candidate paths), they are aligned with `documents` — score
+            // straight from them. The internal id equals what a public-`_id`
+            // round-trip would derive (the id↔public_id map is bijective), so the
+            // score is bit-identical, without the per-doc String-hashmap lookup
+            // that dominated the high-`df` deces `bool`/`function_score` tail.
+            if let Some(ids) = known_ids {
+                // MVP L1c: fuzzy clauses scored in one merged pass over the batch.
+                scoring_context.prepare_batch(query, &ids);
+                return Ok(documents
+                    .into_iter()
+                    .zip(ids)
+                    .enumerate()
+                    .map(|(slot, (doc, id))| {
+                        scoring_context.set_batch_slot(slot);
+                        let score =
+                            score_for_query(query, id, &scoring_context, Some(doc.source.as_ref()));
+                        ScoredDocument { doc, score }
+                    })
+                    .collect());
+            }
+
+            let public_ids = documents
+                .iter()
+                .map(|doc| doc.id.as_str())
+                .collect::<Vec<_>>();
+            let internal_ids = reader.internal_doc_ids(&public_ids);
+
+            Ok(documents
                 .into_iter()
-                .zip(ids)
-                .enumerate()
-                .map(|(slot, (doc, id))| {
-                    scoring_context.set_batch_slot(slot);
-                    let score =
-                        score_for_query(query, id, &scoring_context, Some(doc.source.as_ref()));
+                .zip(internal_ids)
+                .map(|(doc, internal_id)| {
+                    let score = internal_id
+                        .map(|id| {
+                            score_for_query(query, id, &scoring_context, Some(doc.source.as_ref()))
+                        })
+                        .unwrap_or(1.0);
                     ScoredDocument { doc, score }
                 })
-                .collect();
-        }
-
-        let public_ids = documents
-            .iter()
-            .map(|doc| doc.id.as_str())
-            .collect::<Vec<_>>();
-        let internal_ids = reader.internal_doc_ids(&public_ids);
-
-        documents
-            .into_iter()
-            .zip(internal_ids)
-            .map(|(doc, internal_id)| {
-                let score = internal_id
-                    .map(|id| {
-                        score_for_query(query, id, &scoring_context, Some(doc.source.as_ref()))
-                    })
-                    .unwrap_or(1.0);
-                ScoredDocument { doc, score }
-            })
-            .collect()
-    })
+                .collect())
+        },
+    )
 }
 
 /// `_score` of a document the caller already knows matches `query` (a
@@ -7008,7 +7104,11 @@ impl<'a> SearchScoringContext<'a> {
     /// [`IndexReader::postings_disk_backed`] is `true` — the RAM branch
     /// below never touches it, so callers under the default (flag-off)
     /// engine pay nothing beyond an empty `Vec`'s stack slots for it.
-    fn new(reader: &IndexReader<'a>, query: &SearchQuery, arena: &'a mut ScoringArena) -> Self {
+    fn new(
+        reader: &IndexReader<'a>,
+        query: &SearchQuery,
+        arena: &'a mut ScoringArena,
+    ) -> Result<Self, OpenSearchError> {
         Self::new_prepared(reader, query, arena, None, None)
     }
 
@@ -7018,17 +7118,23 @@ impl<'a> SearchScoringContext<'a> {
     /// PR #29 review (P1): likewise `prepared_prefixes` carries the
     /// out-of-window exact prefix sets candidate resolution built, so
     /// scoring reuses the one shared `Arc` instead of rebuilding the
-    /// union; a clause missing from it falls back to
-    /// [`IndexReader::exact_prefix_postings`] (checked: a failed read
-    /// leaves the clause unexact here, never scored by a partial set).
+    /// union; a clause missing from it reads through
+    /// [`IndexReader::exact_prefix_postings_checked`].
+    ///
+    /// PR #29 review #13.92 (P1-4): construction is FALLIBLE. An exact
+    /// prefix (or scoring term) whose postings read fails propagates
+    /// as the ES-shaped 500 ([`prefix_read_error`] /
+    /// [`term_read_error`]) — never `.ok()`/`.flatten()` into an
+    /// unexact clause, and never a decline that hydrates the
+    /// candidates and retries the same read.
     fn new_prepared(
         reader: &IndexReader<'a>,
         query: &SearchQuery,
         arena: &'a mut ScoringArena,
         prepared: Option<&PreparedFuzzyExpansions>,
         prepared_prefixes: Option<&PreparedExactPrefixes>,
-    ) -> Self {
-        let mut context = Self::load(reader, query, arena, prepared);
+    ) -> Result<Self, OpenSearchError> {
+        let mut context = Self::load(reader, query, arena, prepared)?;
         let mut prefixes = Vec::new();
         collect_prefix_clauses(query, &mut prefixes);
         // P2-1: identical clauses load once (a repeated optional `should`
@@ -7050,16 +7156,22 @@ impl<'a> SearchScoringContext<'a> {
                 );
                 continue;
             }
-            if let Some(postings) = reader.exact_prefix_postings(field, value) {
-                context
-                    .exact_prefixes
-                    .insert(prefix_clause_key(field, value), postings);
+            match reader.exact_prefix_postings_checked(field, value) {
+                Ok(Some(postings)) => {
+                    context
+                        .exact_prefixes
+                        .insert(prefix_clause_key(field, value), postings);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    return Err(prefix_read_error(reader.index_name(), field, value, error));
+                }
             }
         }
         // L7: compile the query once (Lucene rewrite + weights).
         context.plan = Some(ScorePlan::build(query, &context, true));
         context.plan_query = std::ptr::from_ref(query) as usize;
-        context
+        Ok(context)
     }
 
     /// The statistics [`Self::new`] scores with: field stats, the postings
@@ -7069,7 +7181,7 @@ impl<'a> SearchScoringContext<'a> {
         query: &SearchQuery,
         arena: &'a mut ScoringArena,
         prepared: Option<&PreparedFuzzyExpansions>,
-    ) -> Self {
+    ) -> Result<Self, OpenSearchError> {
         let mapping = reader.mapping();
         let mut field_tokens = BTreeMap::<String, BTreeSet<String>>::new();
         collect_scoring_field_tokens(query, mapping, &mut field_tokens);
@@ -7114,11 +7226,11 @@ impl<'a> SearchScoringContext<'a> {
         }
         field_tokens.retain(|_, tokens| !tokens.is_empty());
         if field_tokens.is_empty() {
-            return Self {
+            return Ok(Self {
                 mapping: Some(mapping),
                 fuzzy_expansions,
                 ..Self::default()
-            };
+            });
         }
 
         let mut field_stats_by_field = BTreeMap::new();
@@ -7144,7 +7256,11 @@ impl<'a> SearchScoringContext<'a> {
             let mut pending: Vec<(String, String, usize)> = Vec::new();
             for (field, tokens) in &field_tokens {
                 for token in tokens {
-                    let Some((doc_ids, freqs)) = reader.decode_term_for_scoring(field, token)
+                    let Some((doc_ids, freqs)) = reader
+                        .decode_term_for_scoring_checked(field, token)
+                        .map_err(|error| {
+                            term_read_error(reader.index_name(), field, token, error)
+                        })?
                     else {
                         continue;
                     };
@@ -7181,19 +7297,24 @@ impl<'a> SearchScoringContext<'a> {
             for (field, tokens) in field_tokens {
                 let token_stats = term_stats_by_field.entry(field.clone()).or_default();
                 for token in tokens {
-                    let view = reader.term_scoring_view(&field, &token);
+                    let view =
+                        reader
+                            .term_scoring_view_checked(&field, &token)
+                            .map_err(|error| {
+                                term_read_error(reader.index_name(), &field, &token, error)
+                            })?;
                     token_stats.insert(token, view);
                 }
             }
         }
 
-        Self {
+        Ok(Self {
             mapping: Some(mapping),
             field_stats_by_field,
             term_stats_by_field,
             fuzzy_expansions,
             ..Self::default()
-        }
+        })
     }
 
     /// MVP L1c: sum the term leaves of every disjunction of the plan (the
@@ -12803,8 +12924,11 @@ mod c2_lecture_streamee_tests {
                 }
                 _ => false,
             };
-            let streame = empreinte(topk_scored_documents_inner(&reader, query, limit));
-            let reference = empreinte(topk_scored_documents_reference(&reader, query, limit));
+            let streame =
+                empreinte(topk_scored_documents_inner(&reader, query, limit).expect("top-K read"));
+            let reference = empreinte(
+                topk_scored_documents_reference(&reader, query, limit).expect("top-K read"),
+            );
             assert_eq!(
                 streame, reference,
                 "équivalence rompue à limit={limit} pour {query:?}"
@@ -12994,6 +13118,7 @@ mod c2_lecture_streamee_tests {
         let total = state.with_search_reader(index, |reader| {
             let reader = reader.expect("index présent");
             topk_scored_documents_inner(&reader, &query, 0)
+                .expect("top-K read")
                 .expect("le chemin top-K doit répondre")
                 .1
         });
@@ -13131,7 +13256,8 @@ mod c1_terminaison_anticipee_tests {
             return Some((Vec::new(), total));
         }
         let mut arena = ScoringArena::default();
-        let contexte = SearchScoringContext::new(reader, query, &mut arena);
+        let contexte =
+            SearchScoringContext::new(reader, query, &mut arena).expect("scoring context");
         let mut scored: Vec<(f64, u32)> = candidates
             .iter()
             .map(|internal_id| {
@@ -13162,9 +13288,12 @@ mod c1_terminaison_anticipee_tests {
             let reader = reader.expect("l'index de test doit exister");
             let attendu = oracle(&reader, query, limit);
             let _ = prendre_elagage_c1_pour_test();
-            let streame = empreinte(topk_scored_documents_inner(&reader, query, limit));
+            let streame =
+                empreinte(topk_scored_documents_inner(&reader, query, limit).expect("top-K read"));
             let (_, elagues) = prendre_elagage_c1_pour_test();
-            let reference = empreinte(topk_scored_documents_reference(&reader, query, limit));
+            let reference = empreinte(
+                topk_scored_documents_reference(&reader, query, limit).expect("top-K read"),
+            );
             assert_eq!(
                 streame, attendu,
                 "chemin streamé ≠ oracle à limit={limit} pour {query:?}"

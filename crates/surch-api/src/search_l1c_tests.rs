@@ -623,7 +623,8 @@ fn candidate_scores(state: &AppState, query: &super::SearchQuery, batch: bool) -
     let scores = state.with_search_reader(INDEX, |reader| {
         let reader = reader.expect("index");
         let mut arena = ScoringArena::default();
-        let mut scoring = SearchScoringContext::new(&reader, query, &mut arena);
+        let mut scoring =
+            SearchScoringContext::new(&reader, query, &mut arena).expect("scoring context");
         scoring.prepare_batch(query, &ids);
         // L7: a plan without a disjunction of two term leaves (a fuzzy
         // token with a single expansion) has nothing to merge.
