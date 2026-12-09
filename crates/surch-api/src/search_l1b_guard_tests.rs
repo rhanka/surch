@@ -1515,12 +1515,12 @@ fn birth_year_prefix_is_exact_and_the_link_block_takes_the_topk_path() {
             let (_router, state) = build(layout, &docs).await;
             let mapping = state.index_mapping(INDEX).expect("mapping");
             assert!(
-                !prefix_is_exact(&mapping, "DATE_NAISSANCE", "194"),
-                "below min_chars"
+                prefix_is_exact(&mapping, "DATE_NAISSANCE", "194"),
+                "below min_chars: the base field's terms"
             );
             assert!(
-                !prefix_is_exact(&mapping, "DATE_NAISSANCE", "1945031"),
-                "above max_chars"
+                prefix_is_exact(&mapping, "DATE_NAISSANCE", "1945031"),
+                "above max_chars: the base field's terms"
             );
             assert!(
                 !prefix_is_exact(&mapping, "NOM", "dupo"),
@@ -1585,6 +1585,87 @@ fn birth_year_prefix_is_exact_and_the_link_block_takes_the_topk_path() {
                     "{label} ({layout:?}) matched nothing"
                 );
             }
+        });
+    }
+}
+
+/// Out-of-bounds prefix lot: a birth-date `prefix` outside the
+/// `index_prefixes{4,6}` window (1-3 or 7+ characters) is answered from the
+/// base field's terms, as Elasticsearch does, instead of scanning every
+/// `_source` (which ran out of memory on 28.9 M documents). On every
+/// layout: no full scan, the match set equals the `query_matches` brute
+/// force, and as an optional clause it scores by membership.
+#[test]
+fn birth_date_prefix_outside_the_window_reads_the_terms() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let docs = corpus(600);
+    let dates: Vec<String> = docs
+        .iter()
+        .filter_map(|(_, doc)| doc["DATE_NAISSANCE"].as_str())
+        .filter(|date| date.len() == 8)
+        .map(str::to_owned)
+        .collect();
+    assert!(dates.len() > 100, "corpus birth dates");
+    let mut prefixes: BTreeSet<String> = dates.iter().map(|date| date[..3].to_owned()).collect();
+    prefixes.extend(dates.iter().take(20).map(|date| date[..7].to_owned()));
+    prefixes.extend(dates.iter().take(5).cloned());
+    for absent in ["1", "19", "179", "1799123", "179912310"] {
+        prefixes.insert(absent.to_owned());
+    }
+    let indices = [INDEX.to_owned()];
+    for layout in [Layout::SingleRam, Layout::MultiSegment, Layout::DiskBacked] {
+        runtime.block_on(async {
+            let (_router, state) = build(layout, &docs).await;
+            let mapping = state.index_mapping(INDEX).expect("mapping");
+            let mut matched = 0;
+            for prefix in &prefixes {
+                assert!(
+                    prefix_is_exact(&mapping, "DATE_NAISSANCE", prefix),
+                    "{prefix}"
+                );
+                let query = json!({"prefix": {"DATE_NAISSANCE": prefix}});
+                let request = parse_search_request(
+                    &json!({"query": query, "size": 10_000, "track_total_hits": true}).to_string(),
+                )
+                .expect("prefix request parses");
+                take_full_scan_fallbacks_for_test();
+                let response =
+                    serde_json::to_value(run_search(&state, &indices, &request)).expect("json");
+                assert_eq!(
+                    take_full_scan_fallbacks_for_test(),
+                    0,
+                    "{layout:?} prefix {prefix}: full scan"
+                );
+                let expected = brute_force(&state, &query);
+                matched += usize::from(!expected.is_empty());
+                assert_eq!(hit_ids(&response), expected, "{layout:?} prefix {prefix}");
+
+                // Optional clause (matchID sends no boost on `prefix`): 2 on a
+                // match, 1 otherwise.
+                let scored = json!({
+                    "query": {"bool": {
+                        "must": [{"match_all": {}}],
+                        "should": [{"prefix": {"DATE_NAISSANCE": prefix}}]
+                    }},
+                    "size": 10_000,
+                    "track_total_hits": true
+                });
+                let request = parse_search_request(&scored.to_string()).expect("parses");
+                let response =
+                    serde_json::to_value(run_search(&state, &indices, &request)).expect("json");
+                let hits = response["hits"]["hits"].as_array().expect("hits");
+                assert_eq!(hits.len(), docs.len(), "{layout:?} {prefix}: every doc");
+                let boosted: BTreeSet<String> = hits
+                    .iter()
+                    .filter(|hit| hit["_score"].as_f64().is_some_and(|score| score > 1.5))
+                    .map(|hit| hit["_id"].as_str().expect("id").to_owned())
+                    .collect();
+                assert_eq!(boosted, expected, "{layout:?} {prefix}: scored set");
+            }
+            assert!(matched > 20, "{layout:?}: prefixes matching something");
         });
     }
 }

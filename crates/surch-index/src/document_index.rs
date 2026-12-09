@@ -353,6 +353,10 @@ use segment_list::SegmentList;
 pub enum PrefixSet<'a> {
     Heap(&'a RoaringDocSet),
     Disk(Arc<RoaringDocSet>),
+    /// Out-of-bounds prefix lot: built from the term dictionary for a
+    /// prefix outside the `index_prefixes` window
+    /// ([`DocumentIndex::term_prefix_doc_set`]).
+    Terms(Arc<RoaringDocSet>),
 }
 
 impl std::ops::Deref for PrefixSet<'_> {
@@ -361,7 +365,7 @@ impl std::ops::Deref for PrefixSet<'_> {
     fn deref(&self) -> &RoaringDocSet {
         match self {
             PrefixSet::Heap(set) => set,
-            PrefixSet::Disk(set) => set,
+            PrefixSet::Disk(set) | PrefixSet::Terms(set) => set,
         }
     }
 }
@@ -3032,6 +3036,35 @@ impl DocumentIndex {
             .iter()
             .flat_map(|segment| segment.terms.prefix_doc_ids(field, prefix))
             .collect()
+    }
+
+    /// Out-of-bounds prefix lot: the documents holding a term of `field`
+    /// that starts with `prefix`, as one set. Elasticsearch answers a
+    /// `prefix` query outside a field's `index_prefixes` window with a
+    /// prefix query on the base field's terms; this is that set. Built from
+    /// a sorted id list rather than [`Self::term_prefix_doc_ids`]'s
+    /// `BTreeSet`, whose nodes cost several times the ids on a prefix
+    /// matching millions of documents.
+    pub fn term_prefix_doc_set(&self, field: &str, prefix: &str) -> RoaringDocSet {
+        let mut ids: Vec<u32> = Vec::new();
+        if self.postings_disk_backed() {
+            let upper = crate::postings::prefix_upper_bound(prefix.as_bytes());
+            let upper = match upper.as_deref() {
+                Some(bytes) => std::ops::Bound::Excluded(bytes),
+                None => std::ops::Bound::Unbounded,
+            };
+            for term in self.range_terms(field, std::ops::Bound::Included(prefix.as_bytes()), upper)
+            {
+                ids.extend(self.term_doc_ids(field, &term));
+            }
+        } else {
+            for segment in &self.segments {
+                ids.extend(segment.terms.prefix_doc_ids(field, prefix));
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        RoaringDocSet::from_sorted(&ids)
     }
 
     /// MVP L1b: terms of `field` in the byte range `(lower, upper)` across

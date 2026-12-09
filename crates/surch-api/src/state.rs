@@ -4174,7 +4174,18 @@ impl InMemoryIndex {
             }
             let prefix_len = normalized.chars().count();
             if prefix_len < bounds.min_chars || prefix_len > bounds.max_chars {
-                return None;
+                // Out-of-bounds prefix lot: the base field's terms, as
+                // Elasticsearch, where they hold the exact match set.
+                return prefix_is_exact(&self.mapping, field, prefix).then(|| {
+                    self.index
+                        .term_prefix_doc_set(field, &normalized)
+                        .iter()
+                        .filter_map(|doc_id| {
+                            self.uid_for_doc_id(doc_id)
+                                .map(std::borrow::Cow::into_owned)
+                        })
+                        .collect()
+                });
             }
 
             let hits = self
@@ -4235,7 +4246,16 @@ impl InMemoryIndex {
             }
             let prefix_len = normalized.chars().count();
             if prefix_len < bounds.min_chars || prefix_len > bounds.max_chars {
-                return None;
+                // Out-of-bounds prefix lot: outside the window, Elasticsearch
+                // runs the prefix on the base field's terms; where they hold
+                // the exact match set, so does this (no `_source` scan of the
+                // whole index, which ran out of memory on 28.9 M documents).
+                return prefix_is_exact(&self.mapping, field, prefix).then(|| {
+                    self.index
+                        .term_prefix_doc_set(field, &normalized)
+                        .iter()
+                        .collect()
+                });
             }
             let hits = self
                 .index
@@ -5126,8 +5146,16 @@ impl<'a> IndexReader<'a> {
         field: &str,
         value: &str,
     ) -> Option<Option<surch_index::document_index::PrefixSet<'a>>> {
-        prefix_is_exact(&self.data.mapping, field, value)
-            .then(|| self.data.index.prefix_postings(field, value))
+        if !prefix_is_exact(&self.data.mapping, field, value) {
+            return None;
+        }
+        if prefix_in_window(&self.data.mapping, field, value) {
+            return Some(self.data.index.prefix_postings(field, value));
+        }
+        // Out-of-bounds prefix lot: the base field's terms.
+        Some(Some(surch_index::document_index::PrefixSet::Terms(
+            std::sync::Arc::new(self.data.index.term_prefix_doc_set(field, value)),
+        )))
     }
 
     /// Lot C `C1b` sous-pas 2: decode `(field, term)`'s full postings
@@ -9399,13 +9427,18 @@ pub(crate) fn sorted_union(left: &[u32], right: &[u32]) -> Vec<u32> {
 /// (`term_query_value`, `normalize_text`) are the identity. That covers
 /// the deces birth-year prefix; any other prefix keeps the re-checked
 /// path.
+///
+/// Out-of-bounds prefix lot: any length, not only the window. Outside it
+/// Elasticsearch runs the prefix on the base field's terms, which for such
+/// a field and value hold the same match set; the postings are then built
+/// from the term dictionary (see [`prefix_in_window`]).
 pub(crate) fn prefix_is_exact(mapping: &IndexMapping, field: &str, value: &str) -> bool {
     let Some(field_mapping) = mapping.field(field) else {
         return false;
     };
-    let Some(bounds) = field_mapping.index_prefixes else {
+    if field_mapping.index_prefixes.is_none() {
         return false;
-    };
+    }
     let standard = |analyzer: ResolvedAnalyzer| {
         matches!(analyzer, ResolvedAnalyzer::Builtin(AnalyzerName::Standard))
     };
@@ -9414,7 +9447,16 @@ pub(crate) fn prefix_is_exact(mapping: &IndexMapping, field: &str, value: &str) 
         && standard(mapping.search_analyzer(field))
         && !value.is_empty()
         && value.bytes().all(|byte| byte.is_ascii_digit())
-        && (bounds.min_chars..=bounds.max_chars).contains(&value.len())
+}
+
+/// Out-of-bounds prefix lot: whether the prefix postings of `field` hold
+/// `value` (its length is inside the `index_prefixes` window); outside it,
+/// an exact prefix is answered from the term dictionary.
+pub(crate) fn prefix_in_window(mapping: &IndexMapping, field: &str, value: &str) -> bool {
+    mapping
+        .field(field)
+        .and_then(|field_mapping| field_mapping.index_prefixes)
+        .is_some_and(|bounds| (bounds.min_chars..=bounds.max_chars).contains(&value.len()))
 }
 
 #[cfg(test)]
