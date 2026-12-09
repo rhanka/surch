@@ -472,6 +472,8 @@ impl DocumentIndex {
                 path: path.to_path_buf(),
                 regions,
                 cache: std::sync::Mutex::new(PrefixCache::default()),
+                #[cfg(test)]
+                hooks: ReadHooks::default(),
             })),
         };
 
@@ -526,6 +528,9 @@ pub(super) struct PrefixPostingsOnDisk {
     /// prefix that comes back (a birth year in a matchID link run) is
     /// not read and decoded again.
     cache: std::sync::Mutex<PrefixCache>,
+    /// Test only: physical reads, injected faults, readers held back.
+    #[cfg(test)]
+    hooks: ReadHooks,
 }
 
 /// Where one prefix list sits in the state file, and the digest of its
@@ -582,6 +587,19 @@ fn prefix_cache_budget() -> usize {
     })
 }
 
+/// Test only: what the prefix reads did and what they are told to do.
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct ReadHooks {
+    /// Physical reads of a list (`read_set` calls).
+    reads: std::sync::atomic::AtomicUsize,
+    /// The next reads panic (an unexpected failure, not an I/O error).
+    panic: std::sync::atomic::AtomicBool,
+    /// A read waits until this many slots were handed out, so a cohort of
+    /// readers all hold the slot before its read ends.
+    hold_until_slots: std::sync::atomic::AtomicUsize,
+}
+
 /// One read of a list: the set, or the failure every reader waiting on
 /// that read gets (published once, so waiting readers fail with it instead
 /// of each reading again).
@@ -606,11 +624,18 @@ struct PrefixCache {
     sets: std::collections::HashMap<String, std::collections::HashMap<String, PrefixCacheEntry>>,
     bytes: usize,
     tick: u64,
+    /// Test only: slots handed out (each lookup takes one).
+    #[cfg(test)]
+    slot_calls: usize,
 }
 
 impl PrefixCache {
     /// The slot of `(field, prefix)`, created empty on a miss.
     fn slot(&mut self, field: &str, prefix: &str) -> PrefixSlot {
+        #[cfg(test)]
+        {
+            self.slot_calls += 1;
+        }
         self.tick += 1;
         let tick = self.tick;
         if !self.sets.contains_key(field) {
@@ -755,6 +780,8 @@ impl PrefixPostingsOnDisk {
     /// into the set (no copy of the whole list next to it), checked
     /// against its digest before the set is handed out.
     fn read_set(&self, region: &PrefixRegion) -> std::io::Result<RoaringDocSet> {
+        #[cfg(test)]
+        self.read_hook();
         const BLOCK_IDS: u64 = 1 << 16;
         let count = region.count;
         let mut set = RoaringDocSet::default();
@@ -775,6 +802,32 @@ impl PrefixPostingsOnDisk {
             return Err(Self::changed(region));
         }
         Ok(set)
+    }
+
+    /// Test only: count the read, hold it until the expected readers hold
+    /// the slot, and fail it if told to.
+    #[cfg(test)]
+    fn read_hook(&self) {
+        use std::sync::atomic::Ordering;
+        self.hooks.reads.fetch_add(1, Ordering::SeqCst);
+        let hold = self.hooks.hold_until_slots.load(Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .slot_calls
+            < hold
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "readers never arrived"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        if self.hooks.panic.load(Ordering::SeqCst) {
+            panic!("injected read panic");
+        }
     }
 
     /// [`Self::read_set`], a failure being a storage fault: a failed or
@@ -807,16 +860,30 @@ impl PrefixPostingsOnDisk {
             .slot(field, prefix);
         let mut filled_here = None;
         let fill = slot
-            .get_or_init(|| match self.read_set(&region) {
-                Ok(set) => {
-                    let set = Arc::new(set);
-                    filled_here = Some(set.memory_bytes());
-                    Ok(set)
+            .get_or_init(|| {
+                // Any failure of the read, a panic included, is published to
+                // the readers of this slot: none of them reads again, and the
+                // slot then leaves the cache (no uncounted empty entries).
+                let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.read_set(&region).map(|set| {
+                        let set = Arc::new(set);
+                        (set.memory_bytes(), set)
+                    })
+                }));
+                match read {
+                    Ok(Ok((size, set))) => {
+                        filled_here = Some(size);
+                        Ok(set)
+                    }
+                    Ok(Err(error)) => Err(Arc::from(format!(
+                        "{}: prefix postings {field}:{prefix} unreadable: {error}",
+                        self.path.display()
+                    ))),
+                    Err(_) => Err(Arc::from(format!(
+                        "{}: prefix postings {field}:{prefix}: the read panicked",
+                        self.path.display()
+                    ))),
                 }
-                Err(error) => Err(Arc::from(format!(
-                    "{}: prefix postings {field}:{prefix} unreadable: {error}",
-                    self.path.display()
-                ))),
             })
             .clone();
         match fill {
@@ -1288,11 +1355,8 @@ mod tests {
             DocumentIndex::open_persisted_with(&dir, &segments, &mut state, Some(&state_path))
                 .unwrap();
         state.finish().unwrap();
-        if prefix_cache_budget() == 0 {
-            // `SURCH_PREFIX_CACHE_MB=0` in the environment: nothing shared.
-            std::fs::remove_dir_all(&dir).unwrap();
-            return;
-        }
+        // The default budget, whatever `SURCH_PREFIX_CACHE_MB` says.
+        set_prefix_cache_override(Some(64));
         let barrier = std::sync::Barrier::new(8);
         let sets: Vec<Arc<RoaringDocSet>> = std::thread::scope(|scope| {
             let readers: Vec<_> = (0..8)
@@ -1318,15 +1382,17 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Memory lot M3 (GPT re-review P1-1): readers waiting on a read that
-    /// fails all fail with that read (none reads again on its own), the
-    /// failed slot leaves the cache, and once the bytes are back concurrent
-    /// readers share one new read.
+    /// Memory lot M3 (GPT re-reviews P1-1, P1): a cohort of readers holding
+    /// one slot shares one physical read, whether it fails (changed bytes),
+    /// panics or succeeds; a failed slot leaves the cache and the next
+    /// cohort reads once again.
     #[cfg(unix)]
     #[test]
-    fn concurrent_readers_of_a_failed_read_fail_together_then_recover() {
+    fn a_cohort_of_readers_shares_one_read_failed_panicked_or_good() {
         use std::os::unix::fs::FileExt;
-        let dir = scratch("prefix-failed-together");
+        use std::sync::atomic::Ordering;
+        set_prefix_cache_override(Some(64));
+        let dir = scratch("prefix-cohort");
         let index = build(false);
         let mut next = 1;
         let (segments, _) = persist(&index, &dir, &SegmentPersistCache::default(), &mut next);
@@ -1336,27 +1402,20 @@ mod tests {
             DocumentIndex::open_persisted_with(&dir, &segments, &mut state, Some(&state_path))
                 .unwrap();
         state.finish().unwrap();
-        if prefix_cache_budget() == 0 {
-            std::fs::remove_dir_all(&dir).unwrap();
-            return;
-        }
         let disk = Arc::clone(reopened.prefix_disk.as_ref().expect("on disk"));
-        let region = disk.regions["PRENOM"]["ma"];
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&state_path)
-            .unwrap();
-        let mut original = [0u8; 4];
-        file.read_exact_at(&mut original, region.at).unwrap();
-        let mut changed = original;
-        changed[0] ^= 0x01;
-        file.write_all_at(&changed, region.at).unwrap();
-
-        let read_all = || {
-            let barrier = std::sync::Barrier::new(8);
-            std::thread::scope(|scope| {
-                let readers: Vec<_> = (0..8)
+        const READERS: usize = 8;
+        // Eight readers start together; the read they share waits until all
+        // eight hold the slot. Returns each reader's answer and the number of
+        // physical reads.
+        let cohort = || {
+            let slots = disk.cache.lock().unwrap().slot_calls;
+            disk.hooks
+                .hold_until_slots
+                .store(slots + READERS, Ordering::SeqCst);
+            let reads = disk.hooks.reads.load(Ordering::SeqCst);
+            let barrier = std::sync::Barrier::new(READERS);
+            let answers = std::thread::scope(|scope| {
+                let readers: Vec<_> = (0..READERS)
                     .map(|_| {
                         scope.spawn(|| {
                             barrier.wait();
@@ -1373,23 +1432,45 @@ mod tests {
                     .into_iter()
                     .map(|reader| reader.join().unwrap())
                     .collect::<Vec<_>>()
-            })
+            });
+            disk.hooks.hold_until_slots.store(0, Ordering::SeqCst);
+            (answers, disk.hooks.reads.load(Ordering::SeqCst) - reads)
         };
-        assert!(
-            read_all().iter().all(|answer| answer.is_err()),
-            "every reader fails"
-        );
+
+        // Changed bytes: one read, every reader fails, the slot is dropped.
+        let region = disk.regions["PRENOM"]["ma"];
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&state_path)
+            .unwrap();
+        let mut original = [0u8; 4];
+        file.read_exact_at(&mut original, region.at).unwrap();
+        let mut changed = original;
+        changed[0] ^= 0x01;
+        file.write_all_at(&changed, region.at).unwrap();
+        let (answers, reads) = cohort();
+        assert!(answers.iter().all(|answer| answer.is_err()), "all fail");
+        assert_eq!(reads, 1, "one read for the failing cohort");
         assert_eq!(disk.cache.lock().unwrap().len(), 0, "failed slot dropped");
 
+        // A read that panics: published the same way.
         file.write_all_at(&original, region.at).unwrap();
-        let sets: Vec<Arc<RoaringDocSet>> = read_all()
+        disk.hooks.panic.store(true, Ordering::SeqCst);
+        let (answers, reads) = cohort();
+        disk.hooks.panic.store(false, Ordering::SeqCst);
+        assert!(answers.iter().all(|answer| answer.is_err()), "all fail");
+        assert_eq!(reads, 1, "one read for the panicking cohort");
+        assert_eq!(disk.cache.lock().unwrap().len(), 0, "panicked slot dropped");
+
+        // Readable again: one read, one shared set.
+        let (answers, reads) = cohort();
+        let sets: Vec<Arc<RoaringDocSet>> = answers
             .into_iter()
             .map(|answer| answer.expect("readable again"))
             .collect();
-        assert!(
-            sets.iter().all(|set| Arc::ptr_eq(set, &sets[0])),
-            "one new read, one set"
-        );
+        assert_eq!(reads, 1, "one read for the recovering cohort");
+        assert!(sets.iter().all(|set| Arc::ptr_eq(set, &sets[0])), "one set");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
