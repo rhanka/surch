@@ -165,7 +165,7 @@ pub(super) fn run_doc_values_aggregations(
     constant_score: Option<f64>,
     scoring_enabled: bool,
     started_at: Instant,
-    resolved: &mut Option<Candidates>,
+    resolved: &mut Option<super::ResolvedCandidates>,
 ) -> Option<SearchResponse> {
     let forced = match override_mode() {
         Some(false) => return None,
@@ -214,7 +214,7 @@ pub(super) fn run_doc_values_aggregations(
         Some(query) if !every_document => {
             let candidates = posting_candidates(&ctx, query, None)?;
             if !candidates.exact {
-                *resolved = Some(candidates);
+                *resolved = Some((candidates, ctx.exact_prefix_terms.borrow().clone()));
                 return None;
             }
             Some(candidates)
@@ -256,6 +256,7 @@ pub(super) fn run_doc_values_aggregations(
                         query,
                         &mut arena,
                         Some(&ctx.fuzzy_expansions.borrow()),
+                        Some(&ctx.exact_prefix_terms.borrow()),
                     );
                     // Link lot 2 (review F3): `ctx` and the reader each read the mapping;
                     // decline unless every prefix `ctx` declared exact is scorable here.
@@ -305,7 +306,8 @@ pub(super) fn run_doc_values_aggregations(
         Some(response)
     });
     if served.is_none() {
-        *resolved = candidates;
+        *resolved =
+            candidates.map(|candidates| (candidates, ctx.exact_prefix_terms.borrow().clone()));
     }
     served
 }
