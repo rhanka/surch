@@ -651,7 +651,18 @@ Owner decisions relayed by matchid (2026-11-16):
       (`Arc::ptr_eq`), isolated `_msearch` item faults, reopen log; CI and
       es-oracle 48173123575 (flags on) green; 28.9 M gates (parity 4-6
       chars cold/warm cache 0/64, floor 1792/1536 with pgmajfault, agg
-      burst) and GPT review #12.67 pending.
+      burst) passed on 508ff2a: parity 920/920 byte-identical to heap mode
+      (cache 64 and cache 0), floor 1792 PASS (p95 1553 ms, link 32.2) and
+      1536 PASS (p95 1901 ms, link 24.5), agg burst 0 error / 0 OOM. Image
+      `sha256:cfffb16dc26aa23b5cf81498108d990fff90d8d858b06ea6a3165d4563d869b1`
+      (revision label 508ff2a) handed to matchid for the read-only
+      confirmation VM after its own review (READY); GPT review #12.87
+      (#12.67 failed at launch) still required for merge / default-on.
+  - [ ] Heap mode (no flags) on in-bounds date prefixes at 28.9 M: peak
+    10 GB on the parity replay, OOM under 4608 (DATE_DECES prefixes; the
+    campaign corpus only sends 4-char DATE_NAISSANCE). M3 serves the same
+    replay under 4608: M3 required for migration if the backend sends date
+    prefixes.
   - [ ] Out-of-bounds prefix on `index_prefixes` fields (3 or 7 chars on
     DATE_NAISSANCE / DATE_DECES) OOMs every image at 28.9 M under 4608
     (4a578ce heap: killed in 8-10 s): the decline falls back to the
