@@ -34,8 +34,8 @@ use super::{
     finish_terms_aggregation, matches_every_document, posting_candidates, record_terms_count,
     resolve_total_hits, round_days_to_interval, score_for_query, scoring_needs_source, AggResult,
     AggSpec, AggregationResults, CandidateCtx, Candidates, CompositeCounts, CompositeSource,
-    CompositeSourceKind, FieldValueView, ScoringArena, SearchRequest, SearchResponse,
-    SearchScoringContext, SubfieldProjections, TermsKey, MILLIS_PER_DAY,
+    CompositeSourceKind, FieldValueView, OpenSearchError, ScoringArena, SearchRequest,
+    SearchResponse, SearchScoringContext, SubfieldProjections, TermsKey, MILLIS_PER_DAY,
 };
 use crate::state::{AppState, DocBitSet, DocValueKind, IndexReader};
 
@@ -166,14 +166,14 @@ pub(super) fn run_doc_values_aggregations(
     scoring_enabled: bool,
     started_at: Instant,
     resolved: &mut Option<super::ResolvedCandidates>,
-) -> Option<SearchResponse> {
+) -> Result<Option<SearchResponse>, OpenSearchError> {
     let forced = match override_mode() {
-        Some(false) => return None,
+        Some(false) => return Ok(None),
         Some(true) => true,
         None => false,
     };
     if indices.len() != 1 || request.aggs.is_empty() || request.size != Some(0) {
-        return None;
+        return Ok(None);
     }
     let index = indices[0].as_str();
     let query = request.query.as_ref();
@@ -181,11 +181,11 @@ pub(super) fn run_doc_values_aggregations(
     let every_document = query.is_none_or(matches_every_document);
     let ctx = CandidateCtx::new(state, index);
     if !every_document && !query.is_some_and(|query| candidate_set_is_exact(query, &ctx)) {
-        return None;
+        return Ok(None);
     }
     let score_each = min_score.is_some() && constant_score.is_none();
     if score_each && query.is_some_and(|query| scoring_needs_source(query, &ctx)) {
-        return None;
+        return Ok(None);
     }
     // A source-independent score is a sum of non-negative terms (boosts
     // are parsed `>= 0`, BM25 weights and fuzzy similarities are clamped
@@ -206,16 +206,18 @@ pub(super) fn run_doc_values_aggregations(
             })
     });
     if !servable {
-        return None;
+        return Ok(None);
     }
 
     // Candidate ids (internal), `None` = every live document.
     let candidates: Option<Candidates> = match query {
         Some(query) if !every_document => {
-            let candidates = posting_candidates(&ctx, query, None)?;
+            let Some(candidates) = posting_candidates(&ctx, query, None)? else {
+                return Ok(None);
+            };
             if !candidates.exact {
                 *resolved = Some((candidates, ctx.exact_prefix_terms.borrow().clone()));
-                return None;
+                return Ok(None);
             }
             Some(candidates)
         }
@@ -309,7 +311,7 @@ pub(super) fn run_doc_values_aggregations(
         *resolved =
             candidates.map(|candidates| (candidates, ctx.exact_prefix_terms.borrow().clone()));
     }
-    served
+    Ok(served)
 }
 
 /// The matched documents of one request.

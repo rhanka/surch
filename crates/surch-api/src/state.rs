@@ -21,7 +21,9 @@ use surch_index::{
         AnalysisSettings, AnalyzerName, FieldMapping, FieldType, IndexMapping, ResolvedAnalyzer,
     },
     memory::{document_index_memory_usage, MemoryUsage},
-    postings::{BlockMeta, BlockedEncodeStats, PostingsBlockSkipIter, PostingsList},
+    postings::{
+        BlockMeta, BlockedEncodeStats, PostingsBlockSkipIter, PostingsList, PostingsReadError,
+    },
     roaring::RoaringDocSet,
 };
 use surch_search::fuzzy::{
@@ -4299,24 +4301,34 @@ impl InMemoryIndex {
     /// PR #29 review (P1): the out-of-window exact prefix set of `field`,
     /// built ONCE and shared (`Arc`) between candidate resolution and
     /// scoring within one query — see `CandidateCtx`'s prepared exact
-    /// prefixes in `search.rs`, modelled on `PreparedFuzzyExpansions`.
-    /// `None` when the prefix is not exact-out-of-window (in-window sets
-    /// are borrowed from the index instead) or when a postings read fails
-    /// (decline: no partial set is ever shared as exact).
-    fn exact_term_prefix_set(&self, field: &str, prefix: &str) -> Option<Arc<RoaringDocSet>> {
+    /// prefixes in `search.rs`, modelled on `PreparedFuzzyExpansions`:
+    /// `Ok(None)` when the
+    /// prefix is not an out-of-window exact prefix (not exact, or in-window
+    /// where the borrowed prefix postings serve), `Err` when its term
+    /// dictionary read failed — the caller must surface that failure
+    /// instead of treating the clause as unresolvable (PR #29 re-review
+    /// P1-4: the unbounded `_source` fallback is what OOM-killed the
+    /// 28.9 M probe).
+    fn exact_term_prefix_set_checked(
+        &self,
+        field: &str,
+        prefix: &str,
+    ) -> Result<Option<Arc<RoaringDocSet>>, PostingsReadError> {
         if !prefix_is_exact(&self.mapping, field, prefix)
             || prefix_in_window(&self.mapping, field, prefix)
         {
-            return None;
+            return Ok(None);
         }
         let normalized = normalized_term_for_field(prefix, field, &self.mapping);
         if normalized.is_empty() {
-            return None;
+            return Ok(None);
         }
-        self.index
-            .term_prefix_doc_set(field, &normalized)
-            .ok()
-            .map(Arc::new)
+        if consume_prefix_read_error_injection() {
+            return Err(PostingsReadError::Io);
+        }
+        let set = self.index.term_prefix_doc_set(field, &normalized)?;
+        record_exact_prefix_construction();
+        Ok(Some(Arc::new(set)))
     }
 
     fn field_scoring_stats(&self, field: &str) -> Option<FieldScoringStats<'_>> {
@@ -5184,23 +5196,40 @@ impl<'a> IndexReader<'a> {
         field: &str,
         value: &str,
     ) -> Option<Option<surch_index::document_index::PrefixSet<'a>>> {
+        self.exact_prefix_postings_checked(field, value)
+            .ok()
+            .flatten()
+    }
+
+    /// Checked form of [`Self::exact_prefix_postings`]: outer `Ok(None)`
+    /// when the prefix is not exact, `Err` when an exact prefix's postings
+    /// read failed. Callers on a search path propagate that failure as a
+    /// server error instead of declining to an unbounded `_source` scan
+    /// (PR #29 re-review P1-4); the already-built set from candidate
+    /// resolution is reused by the scoring context without a rebuild when
+    /// the caller prepared one.
+    pub fn exact_prefix_postings_checked(
+        &self,
+        field: &str,
+        value: &str,
+    ) -> Result<Option<Option<surch_index::document_index::PrefixSet<'a>>>, PostingsReadError> {
         if !prefix_is_exact(&self.data.mapping, field, value) {
-            return None;
+            return Ok(None);
         }
         if prefix_in_window(&self.data.mapping, field, value) {
-            return Some(self.data.index.prefix_postings(field, value));
+            return Ok(Some(self.data.index.prefix_postings(field, value)));
         }
         // Out-of-bounds prefix lot: the base field's terms. Checked
-        // (PR #29 review, P0): a failed read makes the whole prefix
-        // inexact here (`None` outer), so no partial set is ever scored
-        // as the exact match set — the caller declines to the `_source`
-        // path. The already-built set (candidate resolution, via
-        // `AppState::exact_term_prefix_set`) is reused by the scoring
-        // context without a rebuild when the caller prepared one.
-        let set = self.data.index.term_prefix_doc_set(field, value).ok()?;
-        Some(Some(surch_index::document_index::PrefixSet::Terms(
+        // (PR #29 review, P0): a failed read fails the whole prefix here,
+        // so no partial set is ever scored as the exact match set.
+        if consume_prefix_read_error_injection() {
+            return Err(PostingsReadError::Io);
+        }
+        let set = self.data.index.term_prefix_doc_set(field, value)?;
+        record_exact_prefix_construction();
+        Ok(Some(Some(surch_index::document_index::PrefixSet::Terms(
             Arc::new(set),
-        )))
+        ))))
     }
 
     /// Lot C `C1b` sous-pas 2: decode `(field, term)`'s full postings
@@ -6898,15 +6927,62 @@ impl AppState {
         field: &str,
         prefix: &str,
     ) -> Option<Arc<RoaringDocSet>> {
+        self.exact_term_prefix_set_checked(index, field, prefix)
+            .ok()
+            .flatten()
+    }
+
+    /// Checked form of [`Self::exact_term_prefix_set`] (see
+    /// `InMemoryIndex::exact_term_prefix_set_checked`).
+    pub fn exact_term_prefix_set_checked(
+        &self,
+        index: &str,
+        field: &str,
+        prefix: &str,
+    ) -> Result<Option<Arc<RoaringDocSet>>, PostingsReadError> {
         self.ensure_terms_ready(index);
         let store = self
             .store
             .read()
             .expect("in-memory API state lock should not be poisoned");
-        store
-            .indices
-            .get(index)
-            .and_then(|data| data.exact_term_prefix_set(field, prefix))
+        match store.indices.get(index) {
+            Some(data) => data.exact_term_prefix_set_checked(field, prefix),
+            None => Ok(None),
+        }
+    }
+
+    /// PR #29 re-review (P1-3): the owned exact-prefix doc set of `index`
+    /// (in-window borrowed postings cloned, or the out-of-window term
+    /// union), for `/_count` to count and intersect roaring sets directly
+    /// instead of hydrating the whole index. `Ok(None)` when the prefix
+    /// is not exact here; `Err` on a failed postings read.
+    pub(crate) fn exact_prefix_doc_set(
+        &self,
+        index: &str,
+        field: &str,
+        prefix: &str,
+    ) -> Result<Option<RoaringDocSet>, PostingsReadError> {
+        self.with_search_reader(index, |reader| {
+            let Some(reader) = reader else {
+                return Ok(None);
+            };
+            match reader.exact_prefix_postings_checked(field, prefix)? {
+                Some(Some(set)) => {
+                    let owned = match &set {
+                        surch_index::document_index::PrefixSet::Heap(borrowed) => {
+                            (**borrowed).clone()
+                        }
+                        surch_index::document_index::PrefixSet::Disk(shared)
+                        | surch_index::document_index::PrefixSet::Terms(shared) => {
+                            (**shared).clone()
+                        }
+                    };
+                    Ok(Some(owned))
+                }
+                Some(None) => Ok(Some(RoaringDocSet::default())),
+                None => Ok(None),
+            }
+        })
     }
 
     /// A6 phase 2: postings-backed prefix lookup. Returns `Some(ids)` with
@@ -9536,6 +9612,48 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn take_fuzzy_expansions_for_test() -> u64 {
     FUZZY_EXPANSIONS.with(|cell| cell.replace(0))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// PR #29 re-review (P1-4, test only): the next exact-prefix term
+    /// dictionary read fails as if its postings could not be read, so an
+    /// API-level test can prove the request answers an explicit 500
+    /// instead of falling back to an unbounded `_source` scan.
+    static PREFIX_READ_ERROR_INJECTED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// PR #29 re-review (P2-1, test only): out-of-window exact prefix sets
+    /// actually built (term dictionary unions) on this thread.
+    static EXACT_PREFIX_CONSTRUCTIONS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Test hook: make the next exact-prefix postings read on this thread fail.
+#[cfg(test)]
+pub(crate) fn inject_prefix_read_error_for_test() {
+    PREFIX_READ_ERROR_INJECTED.with(|cell| cell.set(true));
+}
+
+/// Test hook: exact-prefix set constructions on this thread since last call.
+#[cfg(test)]
+pub(crate) fn take_exact_prefix_constructions_for_test() -> u64 {
+    EXACT_PREFIX_CONSTRUCTIONS.with(|cell| cell.replace(0))
+}
+
+fn consume_prefix_read_error_injection() -> bool {
+    #[cfg(test)]
+    {
+        PREFIX_READ_ERROR_INJECTED.with(|cell| cell.replace(false))
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+fn record_exact_prefix_construction() {
+    #[cfg(test)]
+    EXACT_PREFIX_CONSTRUCTIONS.with(|cell| cell.set(cell.get().saturating_add(1)));
 }
 
 /// Memory lot M3 (GPT re-review P1-2): the refusal under the write lock.
