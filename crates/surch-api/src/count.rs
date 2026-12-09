@@ -6,16 +6,16 @@ use axum::{
 };
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::BTreeSet;
 use surch_index::mapping::IndexMapping;
+use surch_index::roaring::RoaringDocSet;
 
 use crate::{
     index::validate_index_name,
     search::{
         exists_field_matches, multi_match_matches, parse_exists_clause, parse_multi_match_clause,
         parse_prefix_clause, parse_range_bounds, parse_terms_clause, parse_wildcard_clause,
-        prefix_field_matches, range_field_matches, wildcard_field_matches, MatchOperator,
-        RangeBounds, TrackTotalHits,
+        prefix_field_matches, prefix_read_error, range_field_matches, wildcard_field_matches,
+        MatchOperator, RangeBounds, TrackTotalHits,
     },
     state::AppState,
     OpenSearchError,
@@ -115,10 +115,13 @@ pub async fn count_handler(
             // `min(S', limit) == min(S, limit)` — si `S <= limit` aucun
             // plafond ne se déclenche et `S' == S`, sinon `S' >= limit` donc
             // les deux minimums valent `limit`.
-            let count: u64 = indices
-                .iter()
-                .map(|index| count_matches(&state, index, &request, plafond))
-                .sum();
+            let mut count: u64 = 0;
+            for index in &indices {
+                match count_matches(&state, index, &request, plafond) {
+                    Ok(index_count) => count += index_count,
+                    Err(error) => return error.into_response(),
+                }
+            }
             let count = valeur_rapportee(count, request.track_total_hits.as_ref());
 
             (StatusCode::OK, Json(build_count_response(count))).into_response()
@@ -172,9 +175,9 @@ fn count_matches(
     index: &str,
     request: &CountRequest,
     plafond: Option<u64>,
-) -> u64 {
+) -> Result<u64, OpenSearchError> {
     match request.query.as_ref() {
-        None => state.count(index),
+        None => Ok(state.count(index)),
         Some(query) => count_query_matches(state, index, query, plafond),
     }
 }
@@ -184,62 +187,128 @@ fn count_query_matches(
     index: &str,
     query: &CountQuery,
     plafond: Option<u64>,
-) -> u64 {
+) -> Result<u64, OpenSearchError> {
     let mapping = state.index_mapping(index).unwrap_or_default();
     match query {
         // Ces deux formes lisent un compteur déjà tenu : il n'y a aucun
         // parcours à interrompre, le plafond n'aurait rien à économiser.
-        CountQuery::MatchAll => state.count(index),
-        CountQuery::Term { field, value } => state.term_matches_count(index, field, value) as u64,
+        CountQuery::MatchAll => Ok(state.count(index)),
+        CountQuery::Term { field, value } => {
+            Ok(state.term_matches_count(index, field, value) as u64)
+        }
         CountQuery::BoolMust(clauses) => {
-            if let Some(documents) = intersect_term_clauses(state, index, clauses) {
-                documents.len() as u64
-            } else {
-                let documents = state.documents(index);
-                compter_avec_plafond(
-                    documents
+            // P1-3: a bool of postings-resolvable clauses (terms, exact
+            // prefixes, nested such bools) counts from the intersected
+            // candidate roaring sets; any other clause keeps the current
+            // `_source` path below. A failed exact-prefix read is an
+            // explicit 500 (P1-4), never the whole-index hydrate.
+            if let Some(count) = intersect_candidate_clauses(state, index, clauses)? {
+                return Ok(count);
+            }
+            let documents = state.documents(index);
+            Ok(compter_avec_plafond(
+                documents
+                    .into_iter()
+                    .filter(|document| query_matches(query, &document.source, &mapping)),
+                plafond,
+            ))
+        }
+        // P1-3: an exact prefix counts straight off its roaring set; a
+        // non-exact prefix keeps the current `_source` path.
+        CountQuery::Prefix { field, value } => {
+            match state.exact_prefix_doc_set(index, field, value) {
+                Ok(Some(set)) => Ok(set.len() as u64),
+                Ok(None) => Ok(compter_avec_plafond(
+                    state
+                        .documents(index)
                         .into_iter()
                         .filter(|document| query_matches(query, &document.source, &mapping)),
                     plafond,
-                )
+                )),
+                Err(error) => Err(prefix_read_error(index, field, value, error)),
             }
         }
         CountQuery::Range { .. }
         | CountQuery::Exists { .. }
         | CountQuery::Terms { .. }
-        | CountQuery::Prefix { .. }
         | CountQuery::Wildcard { .. }
-        | CountQuery::MultiMatch { .. } => compter_avec_plafond(
+        | CountQuery::MultiMatch { .. } => Ok(compter_avec_plafond(
             state
                 .documents(index)
                 .into_iter()
                 .filter(|document| query_matches(query, &document.source, &mapping)),
             plafond,
-        ),
+        )),
     }
 }
 
-fn intersect_term_clauses(
+/// P1-3: the exact candidate set of one `_count` clause as a roaring set,
+/// when the clause is postings-resolvable (`term`, exact `prefix`, or a
+/// `bool.must` of those). `Ok(None)` = not resolvable here (the caller
+/// keeps its current path); `Err` = a failed exact-prefix read (P1-4).
+fn resolve_count_clause(
+    state: &AppState,
+    index: &str,
+    clause: &CountQuery,
+) -> Result<Option<RoaringDocSet>, OpenSearchError> {
+    match clause {
+        CountQuery::Term { field, value } => {
+            let mut ids = state.documents_for_term_internal(index, field, value);
+            ids.sort_unstable();
+            ids.dedup();
+            Ok(Some(RoaringDocSet::from_sorted(&ids)))
+        }
+        CountQuery::Prefix { field, value } => {
+            match state.exact_prefix_doc_set(index, field, value) {
+                Ok(set) => Ok(set),
+                Err(error) => Err(prefix_read_error(index, field, value, error)),
+            }
+        }
+        CountQuery::BoolMust(nested) => intersect_candidate_sets(state, index, nested),
+        _ => Ok(None),
+    }
+}
+
+/// The intersection of the candidate sets of `clauses` as one roaring set,
+/// or `None` when any clause is not postings-resolvable. The smallest set
+/// drives the membership tests, so a wide prefix beside a selective term
+/// never materialises beyond its compact bitmap.
+fn intersect_candidate_sets(
     state: &AppState,
     index: &str,
     clauses: &[CountQuery],
-) -> Option<Vec<String>> {
-    let mut matches: Option<BTreeSet<String>> = None;
+) -> Result<Option<RoaringDocSet>, OpenSearchError> {
+    let mut sets: Vec<RoaringDocSet> = Vec::with_capacity(clauses.len());
     for clause in clauses {
-        match clause {
-            CountQuery::Term { field, value } => {
-                let ids = state.documents_for_term(index, field, value);
-                let current = ids.into_iter().collect::<BTreeSet<_>>();
-                matches = Some(match matches {
-                    Some(previous) => previous.intersection(&current).cloned().collect(),
-                    None => current,
-                });
-            }
-            _ => return None,
+        match resolve_count_clause(state, index, clause)? {
+            Some(set) => sets.push(set),
+            None => return Ok(None),
         }
     }
+    if sets.len() == 1 {
+        // One clause (`bool.must` of one resolvable clause): its set IS
+        // the intersection — no id vec just to recount it.
+        return Ok(sets.pop());
+    }
+    sets.sort_by_key(RoaringDocSet::len);
+    let Some((smallest, rest)) = sets.split_first() else {
+        return Ok(None);
+    };
+    let ids: Vec<u32> = smallest
+        .iter()
+        .filter(|id| rest.iter().all(|set| set.contains(*id)))
+        .collect();
+    Ok(Some(RoaringDocSet::from_sorted(&ids)))
+}
 
-    matches.map(|ids: BTreeSet<String>| ids.into_iter().collect())
+/// P1-3: count of the intersection of `clauses`' candidate sets (see
+/// [`intersect_candidate_sets`]), `None` when any clause declines.
+fn intersect_candidate_clauses(
+    state: &AppState,
+    index: &str,
+    clauses: &[CountQuery],
+) -> Result<Option<u64>, OpenSearchError> {
+    Ok(intersect_candidate_sets(state, index, clauses)?.map(|set| set.len() as u64))
 }
 
 fn parse_count_request(body: &str) -> Result<CountRequest, OpenSearchError> {
@@ -600,11 +669,13 @@ mod c1_comptage_tests {
         let state = etat(index, total as usize);
         for query in requetes() {
             // Oracle : le comptage exhaustif, celui d'avant C1.
-            let exhaustif = count_query_matches(&state, index, &query, None);
+            let exhaustif =
+                count_query_matches(&state, index, &query, None).expect("count succeeds");
             assert!(exhaustif > 0, "oracle exhaustif vide pour {query:?}");
             for mode in modes(total) {
                 let plafond = plafond_de_comptage(mode.as_ref());
-                let plafonne = count_query_matches(&state, index, &query, plafond);
+                let plafonne =
+                    count_query_matches(&state, index, &query, plafond).expect("count succeeds");
                 assert_eq!(
                     valeur_rapportee(plafonne, mode.as_ref()),
                     valeur_rapportee(exhaustif, mode.as_ref()),
@@ -643,7 +714,7 @@ mod c1_comptage_tests {
             field: "nom".to_owned(),
         };
         let plafond = plafond_de_comptage(Some(&TrackTotalHits::Exact));
-        let compte = count_query_matches(&state, index, &query, plafond);
+        let compte = count_query_matches(&state, index, &query, plafond).expect("count succeeds");
         assert_eq!(compte, total, "le mode Exact ne doit jamais s'arrêter tôt");
         assert_eq!(
             valeur_rapportee(compte, Some(&TrackTotalHits::Exact)),
@@ -661,7 +732,7 @@ mod c1_comptage_tests {
         let query = CountQuery::Exists {
             field: "nom".to_owned(),
         };
-        let compte = count_query_matches(&state, index, &query, Some(10));
+        let compte = count_query_matches(&state, index, &query, Some(10)).expect("count succeeds");
         assert_eq!(
             compte, 10,
             "le balayage doit cesser au plafond, pas compter les {total} documents"
