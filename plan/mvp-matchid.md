@@ -684,14 +684,58 @@ Owner decisions relayed by matchid (2026-11-16):
     campaign corpus only sends 4-char DATE_NAISSANCE). M3 serves the same
     replay under 4608: M3 required for migration if the backend sends date
     prefixes.
-  - [ ] Out-of-bounds prefix on `index_prefixes` fields (3 or 7 chars on
+  - [x] Out-of-bounds prefix on `index_prefixes` fields (3 or 7 chars on
     DATE_NAISSANCE / DATE_DECES) OOMs every image at 28.9 M under 4608
     (4a578ce heap: killed in 8-10 s): the decline falls back to the
     `_source` scan. Reachable from deces-backend (queries.ts:202 any date
-    shorter than 8 chars, buildRequest.ts:54). Migration blocker, separate
-    lot after the confirmation VM: expand on the field term dictionary
-    (ES term expansion), bounded fallback, es-oracle cases, 28.9 M
-    non-regression under 4608.
+    shorter than 8 chars, buildRequest.ts:54). Migration blocker, fixed
+    as PR #29.
+    - [x] Branch `prefix-out-of-bounds`, merged in `55c56be`
+      (2026-12-10) on deepseek review GO, after six GPT rounds (#13.73,
+      #13.85, #13.92, #13.94, #14.19 NO-GO; #14.28 one P1, fixed in
+      `bbcc398`).
+    - [x] Content: a date prefix outside the `index_prefixes` window
+      reads the base field's terms (ES term expansion); checked reads
+      with an ES-shaped 500 on read errors; root exact prefix: bounded
+      top-K (score 1.0, as ES), bounded count, bounded field sort; the
+      mixed `/_count` keeps main's path; the term dictionary is
+      re-checked under the read guard (bounded retry) so a concurrent
+      delete cannot answer a wrong count.
+    - [x] Proof at 28.9 M, 4608 MiB, 1 CPU, flags IDMAP+PREFIX on
+      `bbcc398`: deces-backend shapes all 200, 0 OOM (prefix + sort
+      2.4 s, `/_count` prefix 180 ms); prefixes of 1, 2, 3 and 7 chars
+      identical to the previous round; parity 920/920 without diff (root
+      prefix `_score` null -> 1.0, as ES).
+  - [x] Keyword field sort OOM (matchID run D, 2026-12-10): the replay
+    of real production queries killed `508ff2a` at 4608 MiB on a
+    name-sorted conjunction with an empty result (match SEXE + exact
+    birth date + birth code + names, sort [NOM.raw, PRENOM.raw]; ES:
+    0 hits in 28 ms; Surch 1.0 -> 4.5 GiB in 22 s). Cause: whole-index
+    per-document sort maps built before the query intersection, plus
+    `_source` hydration.
+    - [x] Branch `keyword-sort-topk`, merged in `1fd9812` on deepseek
+      review GO (round 1 NO-GO: quadratic column re-read, fixed).
+    - [x] Content: sort after the full matching set, empty set answered
+      at once, from+size top-N from the write-time keyword columns, each
+      column read once per request; requests without a keyword sort keep
+      main's path.
+    - [x] Proof at 28.9 M, 4608 MiB vs main `bbcc398`: run D shape OOM
+      -> 7 ms, sex sorted by name OOM -> 2.9 s, birthDate sorted by name
+      23.5 s -> 0.22 s, deep page 25 s -> 0.29 s, shapes without a name
+      sort unchanged (birthDate alone 5 ms, birthDate+names 1.0 s);
+      parity 920/920 without diff; at 1792 and 1536 MiB the 12 measured
+      shapes answer 200 without OOM (date sorts 3.5-6x slower at 1536).
+  - [ ] Run E (matchid confirmation VM, 2026-12-10 night): image
+    `sha256:ade659383dca591e4d587304228cd66bda6a03faffab2abe638e0454d349cb22`
+    (revision `1fd9812`), flags IDMAP+PREFIX, caps 1792 / 4608 / 10240
+    (1536 optional); verdict by matchid on 2026-12-11 18:00 Paris; image
+    frozen until then.
+  - [ ] Composite aggregation latency (low priority): each page of a
+    multi-page composite (sex x lastName) recomputes over the whole index
+    (surch 8.6 s per page vs ES 1.96 s). Unfiltered single-page
+    aggregations are fine (85-190 ms at 28.9 M). A search with
+    aggregations and size > 0 without filter OOMs at 4608 MiB
+    (deces-backend does not send it: `/agg` forces size 0); separate lot.
   - [ ] Test temp dirs fix coded (`test-tempdir-cleanup` `b158d59`), build
     pending.
   - [ ] Bulk-link 22x below ES (1.36-2.16 rows/s vs 30.5 on vm1).
