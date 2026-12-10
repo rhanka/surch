@@ -3355,9 +3355,18 @@ fn compute_composite_aggregation(
         })
         .collect();
 
-    // Collect bucket counts keyed by the composite tuple. Each entry
-    // stores both the per-source response `Value` and the count.
+    // Bounded page: only the `size` smallest composite keys strictly
+    // greater than `after` are kept (the BTreeMap holds at most `size`
+    // entries; its greatest key is the admission threshold). A key
+    // evicted or refused is greater than the threshold, which never
+    // grows once the map is full, so it can never enter the page later
+    // and every kept key is counted from its first occurrence: the
+    // counts are exact with one pass over the documents.
+    let after_key_terms = composite_after_terms(sources, &views, after);
     let mut counts: BTreeMap<Vec<TermsKey>, (Vec<Value>, u64)> = BTreeMap::new();
+    if size == 0 {
+        return finish_composite_aggregation(counts, sources, &views, size, after);
+    }
     for scored in matched_documents {
         let mut composite_key: Vec<TermsKey> = Vec::with_capacity(sources.len());
         let mut composite_values: Vec<Value> = Vec::with_capacity(sources.len());
@@ -3371,19 +3380,26 @@ fn compute_composite_aggregation(
             // across array elements per source. The MVP collapses to
             // the first element (matchID only emits composite over
             // scalar keyword / date fields).
-            let scalar = match &value {
-                Value::Array(items) => items.iter().find(|v| !matches!(v, Value::Null)),
-                Value::Null => None,
-                other => Some(other),
-            };
-            let Some(scalar) = scalar else {
-                all_present = false;
-                break;
+            let scalar = match value {
+                Value::Array(items) => {
+                    match items.into_iter().find(|v| !matches!(v, Value::Null)) {
+                        Some(item) => item,
+                        None => {
+                            all_present = false;
+                            break;
+                        }
+                    }
+                }
+                Value::Null => {
+                    all_present = false;
+                    break;
+                }
+                other => other,
             };
             match &source.kind {
                 CompositeSourceKind::Terms { .. } => {
-                    composite_key.push(TermsKey::from_value(scalar));
-                    composite_values.push(scalar.clone());
+                    composite_key.push(TermsKey::from_value(&scalar));
+                    composite_values.push(scalar);
                 }
                 CompositeSourceKind::DateHistogram {
                     calendar_interval,
@@ -3391,7 +3407,7 @@ fn compute_composite_aggregation(
                     ..
                 } => {
                     let field_format = view.date_format_or_default();
-                    let Some(days) = date_value_epoch_days(scalar, field_format) else {
+                    let Some(days) = date_value_epoch_days(&scalar, field_format) else {
                         all_present = false;
                         break;
                     };
@@ -3409,10 +3425,32 @@ fn compute_composite_aggregation(
         if !all_present {
             continue;
         }
-        let entry = counts
-            .entry(composite_key)
-            .or_insert_with(|| (composite_values, 0));
-        entry.1 += 1;
+        if let Some(cursor) = &after_key_terms {
+            if composite_key.as_slice() <= cursor.as_slice() {
+                continue;
+            }
+        }
+        // A key above the full map's greatest key is neither kept nor
+        // admittable: refuse it without the tree lookup.
+        if counts.len() >= size {
+            if let Some((max_key, _)) = counts.last_key_value() {
+                if composite_key.as_slice() > max_key.as_slice() {
+                    continue;
+                }
+            }
+        }
+        if let Some(entry) = counts.get_mut(&composite_key) {
+            entry.1 += 1;
+            continue;
+        }
+        if counts.len() < size {
+            counts.insert(composite_key, (composite_values, 1));
+        } else if let Some((max_key, _)) = counts.last_key_value() {
+            if composite_key.as_slice() < max_key.as_slice() {
+                counts.pop_last();
+                counts.insert(composite_key, (composite_values, 1));
+            }
+        }
     }
     finish_composite_aggregation(counts, sources, &views, size, after)
 }
@@ -3421,19 +3459,15 @@ fn compute_composite_aggregation(
 /// values and the document count.
 type CompositeCounts = BTreeMap<Vec<TermsKey>, (Vec<Value>, u64)>;
 
-/// A12.4 / L1c: the `composite` page (`after` cursor, `size`, `after_key`)
-/// from the per-key counts, shared by the `_source` and the doc-values
-/// paths.
-fn finish_composite_aggregation(
-    counts: CompositeCounts,
+/// The `after` cursor as one `TermsKey` per source (strict `>` filter on
+/// the composite key). A missing source name lex-compares as JSON `null`.
+/// Shared by the `_source` and doc-values composite executors.
+fn composite_after_terms(
     sources: &[CompositeSource],
     views: &[FieldValueView<'_>],
-    size: usize,
     after: Option<&BTreeMap<String, Value>>,
-) -> AggResult {
-    // Apply `after` as a strict `>` filter on the composite key. A
-    // missing source name lex-compares as JSON `null`.
-    let after_key_terms: Option<Vec<TermsKey>> = after.map(|cursor| {
+) -> Option<Vec<TermsKey>> {
+    after.map(|cursor| {
         sources
             .iter()
             .zip(views)
@@ -3460,7 +3494,21 @@ fn finish_composite_aggregation(
                 }
             })
             .collect()
-    });
+    })
+}
+
+/// A12.4 / L1c: the `composite` page (`after` cursor, `size`, `after_key`)
+/// from the per-key counts, shared by the `_source` and the doc-values
+/// paths.
+fn finish_composite_aggregation(
+    counts: CompositeCounts,
+    sources: &[CompositeSource],
+    views: &[FieldValueView<'_>],
+    size: usize,
+    after: Option<&BTreeMap<String, Value>>,
+) -> AggResult {
+    // Apply `after` as a strict `>` filter on the composite key.
+    let after_key_terms = composite_after_terms(sources, views, after);
 
     let buckets: Vec<AggBucket> = counts
         .into_iter()

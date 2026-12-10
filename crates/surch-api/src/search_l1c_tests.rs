@@ -1501,3 +1501,339 @@ async fn keyword_sort_size_zero_reads_no_column() {
         );
     }
 }
+
+/// Documents whose composite keys cycle in descending order, so a
+/// bounded page must evict admitted keys and refuse reappearing ones:
+/// the exact-count guarantee of the bounded selection.
+fn descending_docs() -> Vec<(String, Value)> {
+    const NAMES: &[&str] = &[
+        "ZUBER", "WAGNER", "VOGEL", "ULRICH", "STEINER", "SCHMIDT", "ROTH", "REUTER", "QUAST",
+        "PFEIFFER", "OSWALD", "NAUMANN",
+    ];
+    (0..300)
+        .map(|n| {
+            let sexe = ["M", "F", "X"][n % 3];
+            let departement = ["75", "42", "01", "69"][(n / 5) % 4];
+            let mut source = json!({
+                "UID": format!("e{n:04}"),
+                "SEXE": sexe,
+                "DEPARTEMENT_DECES": departement,
+            });
+            if n % 17 == 0 {
+                source.as_object_mut().expect("object").remove("SEXE");
+            }
+            if n % 19 != 0 {
+                source["NOM"] = json!(NAMES[n % NAMES.len()]);
+            }
+            if n % 23 == 0 {
+                source
+                    .as_object_mut()
+                    .expect("object")
+                    .remove("DEPARTEMENT_DECES");
+            }
+            (format!("e{n:04}"), source)
+        })
+        .collect()
+}
+
+fn terms_sources(list: &[(&str, &str)]) -> Value {
+    Value::Array(
+        list.iter()
+            .map(|(name, field)| json!({*name: {"terms": {"field": field}}}))
+            .collect(),
+    )
+}
+
+fn composite_page_body(sources: &Value, size: u64, after: Option<&Value>) -> Value {
+    let mut composite = json!({"size": size, "sources": sources});
+    if let Some(after) = after {
+        composite["after"] = after.clone();
+    }
+    json!({
+        "query": {"match_all": {}},
+        "size": 0,
+        "track_total_hits": true,
+        "aggs": {"bucketResults": {"composite": composite}},
+    })
+}
+
+/// Both paths on `body`; asserts they serve and agree byte for byte and
+/// returns the parsed fast response.
+fn agree_parsed(state: &AppState, body: &Value) -> Value {
+    let (reference, fast, served) = both_paths(state, body);
+    assert_eq!(fast, reference, "{body}");
+    assert!(served, "doc values did not serve {body}");
+    serde_json::from_str(&fast).expect("json")
+}
+
+fn composite_buckets_of(parsed: &Value) -> Vec<Value> {
+    parsed["aggregations"]["bucketResults"]["buckets"]
+        .as_array()
+        .expect("buckets array")
+        .clone()
+}
+
+/// Lexicographic comparison of two composite key objects over string or
+/// numeric components (the brute-force oracle for `after` filtering).
+fn key_cmp(key: &Value, after: &Value, names: &[&str]) -> std::cmp::Ordering {
+    for name in names {
+        let ordering = match (&key[*name], &after[*name]) {
+            (Value::String(left), Value::String(right)) => left.cmp(right),
+            (Value::Number(left), Value::Number(right)) => left
+                .as_i64()
+                .zip(right.as_i64())
+                .map_or(std::cmp::Ordering::Equal, |(l, r)| l.cmp(&r)),
+            _ => std::cmp::Ordering::Equal,
+        };
+        if ordering != std::cmp::Ordering::Equal {
+            return ordering;
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+/// One bounded page must equal the brute-force slice of the full
+/// enumeration (size larger than the bucket count) strictly after
+/// `after`, with `after_key` on the last returned bucket only.
+fn assert_page(
+    state: &AppState,
+    sources: &Value,
+    names: &[&str],
+    full: &[Value],
+    size: u64,
+    after: Option<&Value>,
+) {
+    let body = composite_page_body(sources, size, after);
+    let parsed = agree_parsed(state, &body);
+    let expected: Vec<Value> = match after {
+        None => full.to_vec(),
+        Some(after) => full
+            .iter()
+            .filter(|bucket| key_cmp(&bucket["key"], after, names) == std::cmp::Ordering::Greater)
+            .cloned()
+            .collect(),
+    };
+    let expected: Vec<Value> = expected.into_iter().take(size as usize).collect();
+    assert_eq!(composite_buckets_of(&parsed), expected, "{body}");
+    match expected.last() {
+        Some(bucket) => assert_eq!(
+            parsed["aggregations"]["bucketResults"]["after_key"], bucket["key"],
+            "{body}"
+        ),
+        None => assert!(
+            parsed["aggregations"]["bucketResults"]
+                .get("after_key")
+                .is_none(),
+            "{body}"
+        ),
+    }
+}
+
+/// Paging a bounded composite (sizes 1, 2, 7 and more than the bucket
+/// count) through every `after` position — start, middle, last key,
+/// beyond the last key, an absent cursor component — reproduces the
+/// full enumeration exactly (buckets, order, counts, `after_key`), on
+/// RAM-with-deletes and disk multi-segment layouts, over documents
+/// with missing source values and descending key cycles.
+#[tokio::test]
+async fn composite_bounded_pages_match_full_enumeration() {
+    let mut docs = corpus(700);
+    docs.extend(descending_docs());
+    for layout in [Layout::SingleRamWithDeletes, Layout::DiskMultiSegment] {
+        let state = build(layout, &docs, &[]).await;
+        for (names, fields) in [
+            (
+                &["sex", "lastName"][..],
+                &[("sex", "SEXE"), ("lastName", "NOM.raw")][..],
+            ),
+            (
+                &["sex", "lastName", "deathDepartment"][..],
+                &[
+                    ("sex", "SEXE"),
+                    ("lastName", "NOM.raw"),
+                    ("deathDepartment", "DEPARTEMENT_DECES"),
+                ][..],
+            ),
+        ] {
+            let sources = terms_sources(fields);
+            let full = composite_buckets_of(&agree_parsed(
+                &state,
+                &composite_page_body(&sources, 10_000, None),
+            ));
+            assert!(full.len() > 20, "{layout:?} {names:?}: {:?}", full.len());
+            // A page of size 0 is empty, without `after_key`, on both paths.
+            assert_page(&state, &sources, names, &full, 0, None);
+            // Page through at small sizes: concatenation is the full list.
+            for page_size in [1u64, 2, 7] {
+                let mut after: Option<Value> = None;
+                let mut seen: Vec<Value> = Vec::new();
+                let mut terminated = false;
+                for _ in 0..(full.len() + 2) {
+                    let parsed = agree_parsed(
+                        &state,
+                        &composite_page_body(&sources, page_size, after.as_ref()),
+                    );
+                    let buckets = composite_buckets_of(&parsed);
+                    if buckets.is_empty() {
+                        assert!(
+                            parsed["aggregations"]["bucketResults"]
+                                .get("after_key")
+                                .is_none(),
+                            "{layout:?} {names:?} page {page_size}"
+                        );
+                        terminated = true;
+                        break;
+                    }
+                    seen.extend(buckets);
+                    after = Some(parsed["aggregations"]["bucketResults"]["after_key"].clone());
+                }
+                assert!(
+                    terminated,
+                    "{layout:?} {names:?} page {page_size} never ended"
+                );
+                assert_eq!(seen, full, "{layout:?} {names:?} page {page_size}");
+            }
+            // `after` at the start, middle, last key and beyond it;
+            // size 1, a middle size, and larger than the bucket count.
+            let last = full.last().expect("full list")["key"].clone();
+            let mut beyond = last.clone();
+            let last_name = names[names.len() - 1];
+            beyond[last_name] = json!(format!(
+                "{}~",
+                beyond[last_name].as_str().expect("key text")
+            ));
+            for after in [
+                Some(full[0]["key"].clone()),
+                Some(full[full.len() / 2]["key"].clone()),
+                Some(last.clone()),
+                Some(beyond),
+                // Absent cursor components (values no document carries):
+                // between the sexes, and before every last name.
+                Some(json!({"sex": "F0", "lastName": "dupont0", "deathDepartment": "00"})),
+            ] {
+                for size in [1u64, 3, 10_000] {
+                    assert_page(&state, &sources, names, &full, size, after.as_ref());
+                }
+            }
+            // A cursor missing a source name: the paths must agree
+            // (the missing component compares as JSON null, which the
+            // brute-force string oracle does not model).
+            let body = composite_page_body(&sources, 3, Some(&json!({"sex": "F"})));
+            let (reference, fast, served) = both_paths(&state, &body);
+            assert_eq!(fast, reference, "{layout:?} {names:?}: {body}");
+            assert!(served, "{layout:?} {names:?}: {body}");
+        }
+    }
+}
+
+/// A single `date_histogram` composite source (numeric epoch-millis
+/// keys): bounded pages against the full enumeration, `after` as a
+/// middle/last/beyond numeric cursor, and an unparsable string cursor
+/// (both paths agree; the page is empty).
+#[tokio::test]
+async fn composite_bounded_date_source_pages_match_full_enumeration() {
+    let docs = corpus(700);
+    for layout in [Layout::SingleRamWithDeletes, Layout::DiskMultiSegment] {
+        let state = build(layout, &docs, &[]).await;
+        let sources = json!([{"deathDate": {"date_histogram": {
+            "field": "DATE_DECES_NORM", "calendar_interval": "month",
+        }}}]);
+        let names = &["deathDate"][..];
+        let full = composite_buckets_of(&agree_parsed(
+            &state,
+            &composite_page_body(&sources, 10_000, None),
+        ));
+        assert!(full.len() > 12, "{layout:?}: {:?}", full.len());
+        for after in [
+            Some(full[full.len() / 2]["key"].clone()),
+            Some(full.last().expect("full list")["key"].clone()),
+        ] {
+            for size in [1u64, 3, 10_000] {
+                assert_page(&state, &sources, names, &full, size, after.as_ref());
+            }
+        }
+        let last_millis = full.last().expect("full list")["key"]["deathDate"]
+            .as_i64()
+            .expect("millis");
+        assert_page(
+            &state,
+            &sources,
+            names,
+            &full,
+            5,
+            Some(&json!({"deathDate": last_millis + 40 * 86_400_000})),
+        );
+        // Paging through at size 3 reproduces the full list.
+        let mut after: Option<Value> = None;
+        let mut seen: Vec<Value> = Vec::new();
+        for _ in 0..(full.len() + 2) {
+            let parsed = agree_parsed(&state, &composite_page_body(&sources, 3, after.as_ref()));
+            let buckets = composite_buckets_of(&parsed);
+            if buckets.is_empty() {
+                break;
+            }
+            seen.extend(buckets);
+            after = Some(parsed["aggregations"]["bucketResults"]["after_key"].clone());
+        }
+        assert_eq!(seen, full, "{layout:?}");
+        let body = composite_page_body(&sources, 3, Some(&json!({"deathDate": "19621301"})));
+        let parsed = agree_parsed(&state, &body);
+        assert!(composite_buckets_of(&parsed).is_empty(), "{layout:?}");
+    }
+}
+
+/// Aggregations with `size > 0` on a whole-index match (constant score,
+/// default `_score` sort): the doc-values path serves hits + aggs and
+/// matches the general path byte for byte — windows, `_source` filter,
+/// totals, `max_score`, `min_score` above the constant, `from` past
+/// the end. A field sort keeps the general path.
+#[tokio::test]
+async fn aggregations_with_hits_on_whole_index_match_agree() {
+    let mut docs = corpus(400);
+    docs.extend(descending_docs());
+    let aggs = json!({
+        "sex": {"terms": {"field": "SEXE", "size": 10}},
+        "bucketResults": {"composite": {"size": 3, "sources": [
+            {"sex": {"terms": {"field": "SEXE"}}},
+            {"lastName": {"terms": {"field": "NOM.raw"}}},
+        ]}},
+    });
+    for layout in [Layout::SingleRamWithDeletes, Layout::DiskMultiSegment] {
+        let state = build(layout, &docs, &[]).await;
+        let served_bodies = [
+            json!({"query": {"match_all": {}}, "sort": [{"_score": "desc"}],
+                   "size": 20, "from": 0, "track_total_hits": true,
+                   "_source": ["UID", "NOM"], "aggs": aggs}),
+            json!({"query": {"match_all": {}}, "sort": [{"_score": "desc"}],
+                   "size": 7, "from": 5, "track_total_hits": true,
+                   "_source": ["UID", "NOM"], "aggs": aggs}),
+            json!({"size": 3, "track_total_hits": true, "aggs": aggs}),
+            json!({"query": {"match_all": {}}, "sort": [{"_score": "desc"}],
+                   "size": 20, "min_score": 2.0, "track_total_hits": true,
+                   "_source": ["UID", "NOM"], "aggs": aggs}),
+            json!({"query": {"match_all": {}}, "sort": [{"_score": "desc"}],
+                   "size": 20, "from": 900, "track_total_hits": true,
+                   "_source": ["UID", "NOM"], "aggs": aggs}),
+            json!({"query": {"match_all": {}}, "sort": [{"_score": "desc"}],
+                   "size": 3, "track_total_hits": true, "_source": false, "aggs": aggs}),
+        ];
+        for body in &served_bodies {
+            let (reference, fast, served) = both_paths(&state, body);
+            assert_eq!(fast, reference, "{layout:?}: {body}");
+            assert!(served, "{layout:?}: doc values did not serve {body}");
+        }
+        // The empty-function_score whole-index shape (deces-backend
+        // `/agg` with criteria) with hits: byte-identical either way.
+        let body = json!({"query": no_criteria(), "sort": [{"_score": "desc"}],
+                         "size": 5, "track_total_hits": true,
+                         "_source": ["UID", "NOM"], "aggs": aggs});
+        let (reference, fast, _served) = both_paths(&state, &body);
+        assert_eq!(fast, reference, "{layout:?}: {body}");
+        // A field sort with aggregations keeps the general path.
+        let body = json!({"query": {"match_all": {}}, "sort": [{"NOM.raw": "asc"}],
+                         "size": 20, "track_total_hits": true, "aggs": aggs});
+        let (reference, fast, served) = both_paths(&state, &body);
+        assert_eq!(fast, reference, "{layout:?}: {body}");
+        assert!(!served, "{layout:?}: doc values served {body}");
+    }
+}
