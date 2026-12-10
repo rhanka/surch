@@ -90,6 +90,9 @@ caps, S3 restore time and artefact size measured.
   blended rewrite, `function_score`, Java-float `_score` text — on branch
   `worktree-agent-a3c9adc9e9b4682ab` (`07264ec`, not merged); ES gate
   (`docs/wp-d-matchid/l7-score-parity-gate.md`) and tie-order reindex open.
+- [x] Migration blockers found by the matchID replays fixed on main:
+  out-of-window date prefixes (PR #29, `55c56be`) and keyword field sort
+  (PR #30, `1fd9812`); run E confirmation pending (`plan/mvp-matchid.md`).
 
 ## Track A - Perf / Optimisation
 
