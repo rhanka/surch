@@ -5661,25 +5661,6 @@ impl<'a> IndexReader<'a> {
             }
         }
     }
-
-    /// Round-4 P0-2: every term of `field`'s dictionary, but only when
-    /// the dictionary holds at most `max_terms` terms over all segments
-    /// (counted from the resident offsets, no walk) and its term table
-    /// reads cleanly. `None` = too large or unreadable here: the caller
-    /// must not enumerate it.
-    pub(crate) fn dictionary_terms_up_to(
-        &self,
-        field: &str,
-        max_terms: usize,
-    ) -> Option<Vec<String>> {
-        if self.data.index.field_dictionary_len(field) > max_terms {
-            return None;
-        }
-        self.data
-            .index
-            .term_doc_freqs(field)
-            .map(|pairs| pairs.into_iter().map(|(term, _)| term).collect())
-    }
 }
 
 /// One action of a `POST /_aliases` batch, applied atomically by
@@ -7263,53 +7244,6 @@ impl AppState {
                 }
                 Some(None) => Ok(Some(RoaringDocSet::default())),
                 None => Ok(None),
-            }
-        })
-    }
-
-    /// Round-4 P0-2: the dictionary terms of `field` in `index`, bounded
-    /// to `max_terms` over all segments. `None` when the index is
-    /// missing, the dictionary is larger, or its term table cannot be
-    /// read — the `/_count` equivalence gate then declines to resolve
-    /// the clause by postings.
-    pub(crate) fn dictionary_terms_up_to(
-        &self,
-        index: &str,
-        field: &str,
-        max_terms: usize,
-    ) -> Option<Vec<String>> {
-        self.with_search_reader(index, |reader| {
-            reader?.dictionary_terms_up_to(field, max_terms)
-        })
-    }
-
-    /// Round-4 P0-2 (hardened): whether every indexed value of `field`
-    /// reached the dictionary as the `_source` predicates read the stored
-    /// value — a doc-value field whose values rebuild exactly from their
-    /// single term ([`IndexReader::doc_value_kind`]), or a shape-only
-    /// tracked field (text & co) that never carried an object or a
-    /// non-scalar array. An array/object value breaks the dictionary-term
-    /// proof of the `/_count` gate (the postings flatten it element-wise
-    /// while e.g. the `term` predicate reads no text from it), so the gate
-    /// declines unless this proves the shape. `false` also when the index
-    /// is missing or the kinds are unknown.
-    pub(crate) fn count_resolution_shape_proven(&self, index: &str, field: &str) -> bool {
-        self.with_search_reader(index, |reader| {
-            let Some(reader) = reader else {
-                return false;
-            };
-            match reader.doc_value_kind(field) {
-                Some(doc_values::DocValueKind::String | doc_values::DocValueKind::Integer) => true,
-                Some(doc_values::DocValueKind::NoValue) => {
-                    reader.data.index.field_dictionary_len(field) == 0
-                }
-                None => {
-                    let Some(mapped) = reader.data.mapping.field(field) else {
-                        return false;
-                    };
-                    !doc_values::is_doc_value_type(mapped.field_type)
-                        && reader.data.value_kinds.has_non_scalar_shape(field) == Some(false)
-                }
             }
         })
     }

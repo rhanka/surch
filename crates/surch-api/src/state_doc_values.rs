@@ -26,13 +26,6 @@ pub(crate) const KIND_INTEGER: u8 = 2;
 /// Anything else: array, object, boolean, float, a string analysed to zero
 /// or several terms, ...
 pub(crate) const KIND_OTHER: u8 = 4;
-/// Shape-only tracking (fields that are not doc-value types, e.g. `text`):
-/// a scalar value, or a flat array of scalars (indexed element-wise, which
-/// is how the `_source` predicates read them). Only the presence of this
-/// bit vs [`KIND_OTHER`] is read, via
-/// [`FieldValueKinds::has_non_scalar_shape`]; [`FieldValueKinds::kind`]
-/// never reports it as a rebuildable kind.
-pub(crate) const KIND_SCALAR_SHAPE: u8 = 8;
 
 /// Largest integer magnitude a `terms` key keeps distinct: keys compare as
 /// `f64` (`TermsKey::Number`), so two integers beyond `2^53` may collide.
@@ -84,24 +77,9 @@ impl FieldValueKinds {
         &self.by_field
     }
 
-    /// Whether a shape-only tracked field (not a doc-value type) ever
-    /// carried a non-scalar value (object, nested array, array holding a
-    /// non-scalar): `Some(false)` proves every indexed value reached the
-    /// dictionary exactly as the `_source` predicates read it, `Some(true)`
-    /// says one did not, `None` = unknown here (never tracked, or the
-    /// kinds predate this tracking). Meaningless for doc-value types,
-    /// whose [`KIND_OTHER`] bit also covers booleans, floats and
-    /// multi-term strings.
-    pub(crate) fn has_non_scalar_shape(&self, field: &str) -> Option<bool> {
-        if self.unknown {
-            return None;
-        }
-        self.by_field.get(field).map(|bits| bits & KIND_OTHER != 0)
-    }
-
     /// OR the per-document bits produced by `tracker` into the table.
     pub(crate) fn merge(&mut self, tracker: &KindTracker, bits: &[u8]) {
-        for ((field, _, _, _, _), &bit) in tracker.fields.iter().zip(bits) {
+        for ((field, _, _, _), &bit) in tracker.fields.iter().zip(bits) {
             if bit != 0 {
                 *self.by_field.entry((*field).to_owned()).or_insert(0) |= bit;
             }
@@ -143,21 +121,17 @@ pub(crate) fn is_doc_value_type(field_type: FieldType) -> bool {
 
 /// The fields of one mapping whose value kinds are tracked, with the index
 /// analyzer each one is indexed with. Built once per indexing batch.
-/// Doc-value types get the exact rebuild classification; every other
-/// mapped field is shape-only tracked (scalar / flat-scalar-array vs
-/// anything else), which the mixed `/_count` equivalence gate reads to
-/// prove dictionary terms reach a document exactly as its `_source`
-/// predicate reads the stored value.
 pub(crate) struct KindTracker<'m> {
     /// `(field, index analyzer, keyword normalizer applies on read,
-    /// keyword `ignore_above`, shape-only)`.
-    fields: Vec<(&'m str, ResolvedAnalyzer, bool, Option<i32>, bool)>,
+    /// keyword `ignore_above`)`.
+    fields: Vec<(&'m str, ResolvedAnalyzer, bool, Option<i32>)>,
 }
 
 impl<'m> KindTracker<'m> {
     pub(crate) fn new(mapping: &'m IndexMapping) -> Self {
         let fields = mapping
             .fields()
+            .filter(|(_, field)| is_doc_value_type(field.field_type))
             .map(|(name, field)| {
                 let normalized =
                     field.field_type == FieldType::Keyword && field.normalizer_name().is_some();
@@ -169,7 +143,6 @@ impl<'m> KindTracker<'m> {
                     field.index_analyzer(mapping.analysis()),
                     normalized,
                     ignore_above,
-                    !is_doc_value_type(field.field_type),
                 )
             })
             .collect();
@@ -189,13 +162,8 @@ impl<'m> KindTracker<'m> {
         self.fields
             .iter()
             .map(
-                |(name, analyzer, normalized, ignore_above, shape_only)| match object.get(*name) {
+                |(name, analyzer, normalized, ignore_above)| match object.get(*name) {
                     None | Some(Value::Null) => 0,
-                    // Shape-only fields: scalar vs anything the `_source`
-                    // predicates cannot read element-wise (object, nested
-                    // array, array holding a non-scalar). A flat scalar
-                    // array is indexed element-wise and read element-wise.
-                    Some(value) if *shape_only => scalar_shape_bit(value),
                     // A value above `ignore_above` is not indexed: the document
                     // has no term, i.e. no doc value, for the field.
                     Some(Value::String(text))
@@ -247,21 +215,6 @@ impl<'m> KindTracker<'m> {
                 },
             )
             .collect()
-    }
-}
-
-/// The shape bit of one value of a shape-only tracked field.
-fn scalar_shape_bit(value: &Value) -> u8 {
-    match value {
-        Value::String(_) | Value::Number(_) | Value::Bool(_) => KIND_SCALAR_SHAPE,
-        Value::Array(items)
-            if items.iter().all(|item| {
-                matches!(item, Value::String(_) | Value::Number(_) | Value::Bool(_))
-            }) =>
-        {
-            KIND_SCALAR_SHAPE
-        }
-        _ => KIND_OTHER,
     }
 }
 
@@ -406,25 +359,7 @@ mod tests {
         }
         assert_eq!(kinds.kind("SEXE"), Some(DocValueKind::String));
         assert_eq!(kinds.kind("AGE"), Some(DocValueKind::Integer));
-        // `TITLE` (text) is shape-only tracked: never a rebuildable kind,
-        // but its scalar shape is proven.
-        assert_eq!(kinds.kind("TITLE"), None);
-        assert_eq!(kinds.has_non_scalar_shape("TITLE"), Some(false));
-        assert_eq!(kinds.has_non_scalar_shape("SEXE"), Some(false));
-        assert_eq!(kinds.has_non_scalar_shape("MISSING"), None);
-        let mut kinds = FieldValueKinds::default();
-        kinds.merge(&tracker, &tracker.classify(&json!({"TITLE": ["a", "b"]})));
-        assert_eq!(kinds.has_non_scalar_shape("TITLE"), Some(false));
-        for source in [
-            json!({"TITLE": {"a": 1}}),
-            json!({"TITLE": [["a"]]}),
-            json!({"TITLE": [{"a": 1}]}),
-        ] {
-            let mut kinds = FieldValueKinds::default();
-            kinds.merge(&tracker, &tracker.classify(&json!({"TITLE": "a b"})));
-            kinds.merge(&tracker, &tracker.classify(&source));
-            assert_eq!(kinds.has_non_scalar_shape("TITLE"), Some(true), "{source}");
-        }
+        assert_eq!(kinds.kind("TITLE"), Some(DocValueKind::NoValue));
         for (source, field) in [
             (json!({"SEXE": ""}), "SEXE"),
             (json!({"SEXE": ["M"]}), "SEXE"),
