@@ -22,13 +22,13 @@ use super::doc_values_aggs::{
     set_doc_values_aggs_override_for_test, take_doc_values_aggs_served_for_test,
 };
 use super::{
-    parse_search_request, posting_candidates, run_search, run_search_result, score_for_query,
+    parse_search_request, posting_candidates, run_search, run_search_checked, score_for_query,
     set_field_sort_key_chunk_for_test, set_field_sort_topk_disabled_for_test,
     set_fuzzy_batch_disabled_for_test, set_keyword_sort_topk_disabled_for_test,
     set_ordered_sort_disabled_for_test, set_ordered_sort_max_postings_for_test,
-    set_sorted_match_all_top_disabled_for_test, take_field_sort_topk_served_for_test,
-    take_keyword_sort_topk_served_for_test, take_ordered_sort_served_for_test, CandidateCtx,
-    ScoringArena, SearchScoringContext,
+    set_sorted_match_all_top_disabled_for_test, take_exact_bool_topk_served_for_test,
+    take_field_sort_topk_served_for_test, take_keyword_sort_topk_served_for_test,
+    take_ordered_sort_served_for_test, CandidateCtx, ScoringArena, SearchScoringContext,
 };
 use crate::{
     app_router_with_state,
@@ -621,13 +621,16 @@ async fn value_kinds_survive_a_restart_from_the_data_directory() {
 /// generic exact path, with or without the merged fuzzy pass.
 fn candidate_scores(state: &AppState, query: &super::SearchQuery, batch: bool) -> Vec<(u32, u32)> {
     let ctx = CandidateCtx::new(state, INDEX);
-    let candidates = posting_candidates(&ctx, query, None).expect("postings-backed");
+    let candidates = posting_candidates(&ctx, query, None)
+        .expect("candidate resolution succeeds")
+        .expect("postings-backed");
     let ids: Vec<u32> = candidates.ids.into_iter().collect();
     set_fuzzy_batch_disabled_for_test(!batch);
     let scores = state.with_search_reader(INDEX, |reader| {
         let reader = reader.expect("index");
         let mut arena = ScoringArena::default();
-        let mut scoring = SearchScoringContext::new(&reader, query, &mut arena);
+        let mut scoring =
+            SearchScoringContext::new(&reader, query, &mut arena).expect("scoring context");
         scoring.prepare_batch(query, &ids);
         // L7: a plan without a disjunction of two term leaves (a fuzzy
         // token with a single expansion) has nothing to merge.
@@ -1117,7 +1120,7 @@ async fn keyword_sort_empty_conjunction_reads_no_column() {
             set_subfield_read_fail_for_test(true);
             take_subfield_reads_for_test();
             take_keyword_sort_topk_served_for_test();
-            let response = run_search_result(&state, &indices, &request)
+            let response = run_search_checked(&state, &indices, &request)
                 .expect("an empty result needs no column read");
             set_subfield_read_fail_for_test(false);
             assert_eq!(take_subfield_reads_for_test(), 0, "{layout:?}: {body}");
@@ -1139,7 +1142,7 @@ async fn keyword_sort_empty_conjunction_reads_no_column() {
 
 /// A stored column that cannot be read back answers the ES-shaped 500
 /// (`search_phase_execution_exception`, status 500), never a partial
-/// 200 — through `run_search_result` and through the HTTP handler.
+/// 200 — through `run_search_checked` and through the HTTP handler.
 #[tokio::test]
 async fn keyword_sort_unreadable_column_answers_es_500() {
     let docs = corpus(120);
@@ -1150,7 +1153,7 @@ async fn keyword_sort_unreadable_column_answers_es_500() {
                       "sort": [{"NOM.raw": "asc"}, {"PRENOM.raw": "asc"}]});
     let request = parse_search_request(&body.to_string()).expect("valid");
     set_subfield_read_fail_for_test(true);
-    let error = run_search_result(&state, &indices, &request)
+    let error = run_search_checked(&state, &indices, &request)
         .expect_err("an unreadable column must fail the search");
     assert_eq!(error.status, 500);
     let value = serde_json::to_value(&error).expect("json");
@@ -1195,7 +1198,7 @@ async fn keyword_sort_unreadable_column_answers_es_500() {
     assert!(http_value.get("hits").is_none(), "{http_value}");
     set_subfield_read_fail_for_test(false);
     // The same request succeeds once the column reads again.
-    assert!(run_search_result(&state, &indices, &request).is_ok());
+    assert!(run_search_checked(&state, &indices, &request).is_ok());
 }
 
 /// Multi-valued keyword field, ES rule: ascending sorts by the minimum
@@ -1328,4 +1331,173 @@ async fn keyword_sort_s1_s2_s3_shapes() {
         );
     }
     set_sorted_match_all_top_disabled_for_test(false);
+}
+
+/// Regression (measured at 28.9 M documents, main vs the first
+/// keyword-sort round): a request without a keyword sort clause must
+/// take exactly main's path. The bounded keyword path must not
+/// intercept a `_score` sort (birth4 / bfl shapes: a prefix under
+/// `function_score` under `bool`, sorted by `_score`) nor a date sort
+/// (b4sortbirth shape: the same query sorted by
+/// `DATE_NAISSANCE_NORM`), which main's prefix-aware score and
+/// field-sort paths serve. Path counters prove which path answered.
+#[tokio::test]
+async fn keyword_sort_path_declines_score_and_date_sorts() {
+    let docs = corpus(300);
+    let state = build(Layout::SingleRamWithDeletes, &docs, &[]).await;
+    let indices = vec![INDEX.to_owned()];
+    let prefix_query = json!({"bool": {"must": [{"function_score": {"query":
+        {"bool": {"must": [{"prefix": {"DATE_NAISSANCE": "1950"}}]}}}}]}});
+    // `_score` sorts: the keyword path serves none of them; the first
+    // two (birth4 / bfl-like) are served by main's exact-bool top-K.
+    for (body, exact_bool) in [
+        (
+            json!({"query": prefix_query, "sort": [{"_score": "desc"}],
+                   "size": 20, "min_score": 0, "track_total_hits": true}),
+            true,
+        ),
+        (
+            json!({"query": {"bool": {"must": [{"function_score": {"query": {"bool": {"must": [
+                {"prefix": {"DATE_NAISSANCE": "1950"}}, {"match": {"NOM": "DUPONT"}}]}}}}]}},
+                   "sort": [{"_score": "desc"}],
+                   "size": 20, "min_score": 0, "track_total_hits": true}),
+            true,
+        ),
+        // A pure ascending `_score` sort has no keyword clause either.
+        (
+            json!({"query": {"prefix": {"DATE_NAISSANCE": "1950"}},
+                   "sort": [{"_score": "asc"}], "size": 20, "track_total_hits": true}),
+            false,
+        ),
+    ] {
+        let request = parse_search_request(&body.to_string()).expect("valid");
+        take_keyword_sort_topk_served_for_test();
+        take_exact_bool_topk_served_for_test();
+        let fast = serialized(run_search(&state, &indices, &request));
+        assert_eq!(
+            take_keyword_sort_topk_served_for_test(),
+            0,
+            "the keyword path intercepted a non-keyword sort: {body}"
+        );
+        if exact_bool {
+            assert_eq!(take_exact_bool_topk_served_for_test(), 1, "{body}");
+        }
+        assert_eq!(
+            fast,
+            general_serialized(&state, &indices, &request),
+            "{body}"
+        );
+    }
+    // Date sorts keep main's field-sort path (including the production
+    // mixed shape `[date asc, NOM.raw asc]`).
+    for sort in [
+        json!([{"DATE_NAISSANCE_NORM": "asc"}]),
+        json!([{"DATE_NAISSANCE_NORM": "asc"}, {"NOM.raw": "asc"}]),
+    ] {
+        let body = json!({"query": prefix_query, "sort": sort,
+                         "size": 20, "track_total_hits": true});
+        let request = parse_search_request(&body.to_string()).expect("valid");
+        take_keyword_sort_topk_served_for_test();
+        take_field_sort_topk_served_for_test();
+        let fast = serialized(run_search(&state, &indices, &request));
+        assert_eq!(take_keyword_sort_topk_served_for_test(), 0, "{body}");
+        assert_eq!(take_field_sort_topk_served_for_test(), 1, "{body}");
+        assert_eq!(
+            fast,
+            general_serialized(&state, &indices, &request),
+            "{body}"
+        );
+    }
+}
+
+/// P1 (review): a chunked sort must materialise each touched segment
+/// column at most once per request, not once per chunk. With a 7-doc
+/// chunk over many candidates, the mixed keyword sort reads its one
+/// column exactly once, and the field-sort path reads its column once
+/// for ranking plus once for the window's sort values.
+#[tokio::test]
+async fn chunked_field_sorts_read_each_column_once_per_request() {
+    let docs = corpus(300);
+    let indices = vec![INDEX.to_owned()];
+    set_field_sort_key_chunk_for_test(Some(7));
+    for layout in [Layout::SingleRamWithDeletes, Layout::DiskBackedWithDeletes] {
+        let state = build(layout, &docs, &[]).await;
+        // Mixed keyword sort: stored column `NOM.raw` + `_source` clause
+        // `SEXE`, over far more candidates than one chunk.
+        let body = json!({"query": {"match": {"SEXE": "F"}},
+                         "sort": [{"NOM.raw": "asc"}, {"SEXE": "asc"}],
+                         "size": 10, "track_total_hits": true});
+        let request = parse_search_request(&body.to_string()).expect("valid");
+        take_keyword_sort_topk_served_for_test();
+        take_subfield_reads_for_test();
+        let fast = serialized(run_search(&state, &indices, &request));
+        assert_eq!(take_keyword_sort_topk_served_for_test(), 1, "{layout:?}");
+        assert_eq!(
+            take_subfield_reads_for_test(),
+            1,
+            "{layout:?}: one column, materialised once per request"
+        );
+        assert_eq!(
+            fast,
+            general_serialized(&state, &indices, &request),
+            "{layout:?}"
+        );
+
+        // Field-sort path: the date clause declines the keyword path.
+        let body = json!({"query": fuzzy_should("NOM", "DUPONT"),
+                         "sort": [{"NOM.raw": "asc"}, {"DATE_NAISSANCE_NORM": "asc"}],
+                         "size": 10, "track_total_hits": true});
+        let request = parse_search_request(&body.to_string()).expect("valid");
+        take_field_sort_topk_served_for_test();
+        take_subfield_reads_for_test();
+        let fast = serialized(run_search(&state, &indices, &request));
+        assert_eq!(take_field_sort_topk_served_for_test(), 1, "{layout:?}");
+        assert_eq!(
+            take_subfield_reads_for_test(),
+            2,
+            "{layout:?}: ranking snapshot + window values, never per chunk"
+        );
+        assert_eq!(
+            fast,
+            general_serialized(&state, &indices, &request),
+            "{layout:?}"
+        );
+    }
+    set_field_sort_key_chunk_for_test(None);
+}
+
+/// P2: `size: 0` on the keyword path extracts no key, reads no column
+/// and hydrates no `_source` for keys — proven by forcing every column
+/// read to fail while the answer (all matches as `total`) succeeds.
+#[tokio::test]
+async fn keyword_sort_size_zero_reads_no_column() {
+    let docs = corpus(300);
+    let state = build(Layout::DiskBackedWithDeletes, &docs, &[]).await;
+    let indices = vec![INDEX.to_owned()];
+    for body in [
+        // Streaming shape (every clause a stored column).
+        json!({"query": {"match": {"SEXE": "F"}},
+               "sort": [{"NOM.raw": "asc"}, {"PRENOM.raw": "asc"}],
+               "size": 0, "track_total_hits": true}),
+        // Mixed shape (stored column + `_source` clause, `min_score`).
+        json!({"query": {"match": {"SEXE": "F"}},
+               "sort": [{"NOM.raw": "asc"}, {"SEXE": "asc"}],
+               "size": 0, "min_score": 0, "track_total_hits": true}),
+    ] {
+        let request = parse_search_request(&body.to_string()).expect("valid");
+        set_subfield_read_fail_for_test(true);
+        take_subfield_reads_for_test();
+        take_keyword_sort_topk_served_for_test();
+        let response =
+            run_search_checked(&state, &indices, &request).expect("size 0 needs no column read");
+        set_subfield_read_fail_for_test(false);
+        assert_eq!(take_subfield_reads_for_test(), 0, "{body}");
+        assert_eq!(take_keyword_sort_topk_served_for_test(), 1, "{body}");
+        let fast = serialized(response);
+        assert_eq!(
+            fast,
+            general_serialized(&state, &indices, &request),
+            "{body}"
+        );
+    }
 }

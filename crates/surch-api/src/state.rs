@@ -21,7 +21,9 @@ use surch_index::{
         AnalysisSettings, AnalyzerName, FieldMapping, FieldType, IndexMapping, ResolvedAnalyzer,
     },
     memory::{document_index_memory_usage, MemoryUsage},
-    postings::{BlockMeta, BlockedEncodeStats, PostingsBlockSkipIter, PostingsList},
+    postings::{
+        BlockMeta, BlockedEncodeStats, PostingsBlockSkipIter, PostingsList, PostingsReadError,
+    },
     roaring::RoaringDocSet,
 };
 use surch_search::fuzzy::{
@@ -1678,6 +1680,14 @@ pub struct AppState {
 }
 
 const SEARCH_CACHE_CAPACITY: usize = 256;
+
+/// PR #29 review #14.28 (P1): how many materialise/read rounds
+/// [`AppState::with_materialized_terms_reader`] performs before it gives up
+/// on observing a materialised term dictionary under its own read guard.
+/// Each round re-materialises, so exhausting this means a write kept
+/// landing in the (sub-microsecond) window between the materialisation and
+/// the guard — the caller's non-dictionary path answers instead.
+const TERMS_READY_RETRY_BOUND: usize = 3;
 
 #[derive(Default)]
 struct IndexSearchCache {
@@ -4138,6 +4148,30 @@ impl InMemoryIndex {
             .collect()
     }
 
+    /// Checked form of [`Self::term_hits_internal`] for paths that
+    /// declare their result exact (exact count / candidate
+    /// intersections, PR #29 review #13.92 P0-1): a failed postings read
+    /// is [`PostingsReadError`], never the empty set the lossy disk
+    /// branch substitutes. Every layout goes through
+    /// [`DocumentIndex::term_doc_ids_checked`].
+    fn term_hits_internal_checked(
+        &self,
+        field: &str,
+        value: &str,
+    ) -> Result<Vec<u32>, PostingsReadError> {
+        if field.trim().is_empty() || value.is_empty() {
+            return Ok(Vec::new());
+        }
+        let token = normalized_term_for_field(value, field, &self.mapping);
+        if token.is_empty() {
+            return Ok(Vec::new());
+        }
+        if consume_term_read_error_injection() {
+            return Err(PostingsReadError::Io);
+        }
+        self.index.term_doc_ids_checked(field, &token)
+    }
+
     /// A6 phases 2 & 3: postings-backed prefix lookup.
     ///
     /// Three branches, in priority order:
@@ -4174,7 +4208,25 @@ impl InMemoryIndex {
             }
             let prefix_len = normalized.chars().count();
             if prefix_len < bounds.min_chars || prefix_len > bounds.max_chars {
-                return None;
+                // Out-of-bounds prefix lot: the base field's terms, as
+                // Elasticsearch, where they hold the exact match set. A
+                // failed postings read declines (`None`) instead of
+                // publishing a partial set as exact (PR #29 review, P0).
+                if !prefix_is_exact(&self.mapping, field, prefix) {
+                    return None;
+                }
+                return self
+                    .index
+                    .term_prefix_doc_set(field, &normalized)
+                    .ok()
+                    .map(|set| {
+                        set.iter()
+                            .filter_map(|doc_id| {
+                                self.uid_for_doc_id(doc_id)
+                                    .map(std::borrow::Cow::into_owned)
+                            })
+                            .collect()
+                    });
             }
 
             let hits = self
@@ -4206,15 +4258,20 @@ impl InMemoryIndex {
                 if normalized.is_empty() {
                     return None;
                 }
-                let doc_ids = self.index.term_prefix_doc_ids(field, &normalized);
-                let hits = doc_ids
-                    .iter()
-                    .filter_map(|&doc_id| {
-                        self.uid_for_doc_id(doc_id)
-                            .map(std::borrow::Cow::into_owned)
+                // Same union as `term_prefix_doc_ids`, built straight into
+                // a roaring set and checked: a failed read declines instead
+                // of returning a partial set as exact (PR #29 review, P0).
+                self.index
+                    .term_prefix_doc_set(field, &normalized)
+                    .ok()
+                    .map(|set| {
+                        set.iter()
+                            .filter_map(|doc_id| {
+                                self.uid_for_doc_id(doc_id)
+                                    .map(std::borrow::Cow::into_owned)
+                            })
+                            .collect::<Vec<_>>()
                     })
-                    .collect::<Vec<_>>();
-                Some(hits)
             }
             _ => None,
         }
@@ -4235,7 +4292,20 @@ impl InMemoryIndex {
             }
             let prefix_len = normalized.chars().count();
             if prefix_len < bounds.min_chars || prefix_len > bounds.max_chars {
-                return None;
+                // Out-of-bounds prefix lot: outside the window, Elasticsearch
+                // runs the prefix on the base field's terms; where they hold
+                // the exact match set, so does this (no `_source` scan of the
+                // whole index, which ran out of memory on 28.9 M documents).
+                // A failed postings read declines (`None`) instead of
+                // publishing a partial set as exact (PR #29 review, P0).
+                if !prefix_is_exact(&self.mapping, field, prefix) {
+                    return None;
+                }
+                return self
+                    .index
+                    .term_prefix_doc_set(field, &normalized)
+                    .ok()
+                    .map(|set| set.iter().collect());
             }
             let hits = self
                 .index
@@ -4250,15 +4320,47 @@ impl InMemoryIndex {
                 if normalized.is_empty() {
                     return None;
                 }
-                Some(
-                    self.index
-                        .term_prefix_doc_ids(field, &normalized)
-                        .into_iter()
-                        .collect(),
-                )
+                // Checked compact union (see `prefix_hits`'s keyword branch).
+                self.index
+                    .term_prefix_doc_set(field, &normalized)
+                    .ok()
+                    .map(|set| set.iter().collect())
             }
             _ => None,
         }
+    }
+
+    /// PR #29 review (P1): the out-of-window exact prefix set of `field`,
+    /// built ONCE and shared (`Arc`) between candidate resolution and
+    /// scoring within one query — see `CandidateCtx`'s prepared exact
+    /// prefixes in `search.rs`, modelled on `PreparedFuzzyExpansions`:
+    /// `Ok(None)` when the
+    /// prefix is not an out-of-window exact prefix (not exact, or in-window
+    /// where the borrowed prefix postings serve), `Err` when its term
+    /// dictionary read failed — the caller must surface that failure
+    /// instead of treating the clause as unresolvable (PR #29 re-review
+    /// P1-4: the unbounded `_source` fallback is what OOM-killed the
+    /// 28.9 M probe).
+    fn exact_term_prefix_set_checked(
+        &self,
+        field: &str,
+        prefix: &str,
+    ) -> Result<Option<Arc<RoaringDocSet>>, PostingsReadError> {
+        if !prefix_is_exact(&self.mapping, field, prefix)
+            || prefix_in_window(&self.mapping, field, prefix)
+        {
+            return Ok(None);
+        }
+        let normalized = normalized_term_for_field(prefix, field, &self.mapping);
+        if normalized.is_empty() {
+            return Ok(None);
+        }
+        if consume_prefix_read_error_injection() {
+            return Err(PostingsReadError::Io);
+        }
+        let set = self.index.term_prefix_doc_set(field, &normalized)?;
+        record_exact_prefix_construction();
+        Ok(Some(Arc::new(set)))
     }
 
     fn field_scoring_stats(&self, field: &str) -> Option<FieldScoringStats<'_>> {
@@ -4418,6 +4520,39 @@ impl InMemoryIndex {
         }
     }
 
+    /// Checked form of [`Self::term_scoring_view`] (single RAM segment
+    /// only, like the lossy form's callers): an inconsistent resident
+    /// table after the term resolved is [`PostingsReadError`], not an
+    /// empty view scored as a zero term frequency.
+    fn term_scoring_view_checked(
+        &self,
+        field: &str,
+        term: &str,
+    ) -> Result<TermScoringView<'_>, PostingsReadError> {
+        match self.index.postings_with_block_metas_checked(field, term)? {
+            Some(list) => {
+                let doc_ids = list.doc_ids();
+                let freqs = list.freqs();
+                let block_metas = list.block_metas();
+                debug_assert_eq!(
+                    block_metas.len(),
+                    doc_ids.len().div_ceil(128),
+                    "block_metas alignment with postings chunks broken \
+                     (field={field}, term={term}, postings={}, metas={})",
+                    doc_ids.len(),
+                    block_metas.len(),
+                );
+                Ok(TermScoringView {
+                    doc_freq: doc_ids.len() as u64,
+                    doc_ids,
+                    freqs,
+                    block_metas,
+                })
+            }
+            None => Ok(TermScoringView::empty()),
+        }
+    }
+
     fn match_hits(&self, field: &str, value: &str, require_all_terms: bool) -> Vec<String> {
         self.match_hits_internal(field, value, require_all_terms)
             .into_iter()
@@ -4490,6 +4625,56 @@ impl InMemoryIndex {
         matches.unwrap_or_default().into_iter().collect()
     }
 
+    /// Checked form of [`Self::match_hits_internal`] for exact candidate
+    /// resolution (P0-1): every analysed term reads through
+    /// [`DocumentIndex::term_doc_ids_checked`], so one unreadable term
+    /// fails the whole clause instead of silently contributing an
+    /// empty set to the OR/AND combination. Same result as the lossy
+    /// form on every healthy layout.
+    fn match_hits_internal_checked(
+        &self,
+        field: &str,
+        value: &str,
+        require_all_terms: bool,
+    ) -> Result<Vec<u32>, PostingsReadError> {
+        if field.trim().is_empty() || value.is_empty() {
+            return Ok(Vec::new());
+        }
+        let terms = normalized_terms_for_field(value, field, &self.mapping);
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        if consume_term_read_error_injection() {
+            return Err(PostingsReadError::Io);
+        }
+        if terms.len() == 1 {
+            return self.index.term_doc_ids_checked(field, &terms[0]);
+        }
+        let mut matches: Option<BTreeSet<u32>> = None;
+        for term in terms {
+            let current = self
+                .index
+                .term_doc_ids_checked(field, &term)?
+                .into_iter()
+                .collect::<BTreeSet<_>>();
+            matches = Some(match matches {
+                None => current,
+                Some(mut previous) if require_all_terms => {
+                    previous.retain(|doc_id| current.contains(doc_id));
+                    previous
+                }
+                Some(mut previous) => {
+                    previous.extend(current);
+                    previous
+                }
+            });
+            if require_all_terms && matches.as_ref().is_some_and(BTreeSet::is_empty) {
+                break;
+            }
+        }
+        Ok(matches.unwrap_or_default().into_iter().collect())
+    }
+
     /// Lot C `C1b` sous-pas 2: disk-backed counterpart of
     /// [`Self::match_hits_internal`]'s RAM path, byte-for-byte the same
     /// shape (single-token fast path, then OR/AND accumulation), sourced
@@ -4548,19 +4733,22 @@ impl InMemoryIndex {
         field: &str,
         value: &str,
         config: FuzzyQueryConfig,
-    ) -> Vec<FuzzyTokenExpansion> {
+    ) -> Result<Vec<FuzzyTokenExpansion>, PostingsReadError> {
         if field.trim().is_empty() || value.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         #[cfg(test)]
         FUZZY_EXPANSIONS.with(|cell| cell.set(cell.get().saturating_add(1)));
         normalized_terms_for_field(value, field, &self.mapping)
             .into_iter()
-            .map(|token| {
+            .map(|token| -> Result<FuzzyTokenExpansion, PostingsReadError> {
                 let terms = match fuzzy_token_plan(&token, config.fuzziness, config.prefix_length) {
                     Ok(plan) if plan.max_edits == 0 => {
-                        // Lucene `SingleTermsEnum`: exact term only.
-                        if self.index.term_doc_ids(field, &token).is_empty() {
+                        // Lucene `SingleTermsEnum`: exact term only. A
+                        // failed read of the exact term propagates at
+                        // once (round-4 P2) instead of being absorbed
+                        // here and left for a second read to detect.
+                        if self.index.term_doc_ids_checked(field, &token)?.is_empty() {
                             Vec::new()
                         } else {
                             vec![ScoredFuzzyTerm {
@@ -4589,7 +4777,7 @@ impl InMemoryIndex {
                     }
                     Err(_) => Vec::new(),
                 };
-                FuzzyTokenExpansion { token, terms }
+                Ok(FuzzyTokenExpansion { token, terms })
             })
             .collect()
     }
@@ -4605,7 +4793,11 @@ impl InMemoryIndex {
         require_all_terms: bool,
         within: Option<&[u32]>,
     ) -> Vec<u32> {
-        let expansions = self.fuzzy_expansions(field, value, config);
+        // Lossy form: an unreadable exact term expands to nothing, as
+        // its lossy postings read below would have read empty anyway.
+        let expansions = self
+            .fuzzy_expansions(field, value, config)
+            .unwrap_or_default();
         self.fuzzy_hits_from_expansions(field, &expansions, require_all_terms, within)
     }
 
@@ -4650,6 +4842,46 @@ impl InMemoryIndex {
             }
         }
         matches.unwrap_or_default()
+    }
+
+    /// Checked form of [`Self::fuzzy_hits_from_expansions`] for exact
+    /// candidate resolution (P0-1): every expanded term reads through
+    /// [`DocumentIndex::term_doc_ids_checked`].
+    fn fuzzy_hits_from_expansions_checked(
+        &self,
+        field: &str,
+        expansions: &[FuzzyTokenExpansion],
+        require_all_terms: bool,
+        within: Option<&[u32]>,
+    ) -> Result<Vec<u32>, PostingsReadError> {
+        if expansions.is_empty() {
+            return Ok(Vec::new());
+        }
+        if consume_term_read_error_injection() {
+            return Err(PostingsReadError::Io);
+        }
+        let mut matches: Option<Vec<u32>> = None;
+        for expansion in expansions {
+            let mut current: Vec<u32> = Vec::new();
+            for scored in &expansion.terms {
+                let ids = self.index.term_doc_ids_checked(field, &scored.term)?;
+                match within {
+                    Some(within) => current.extend(sorted_intersection(&ids, within)),
+                    None => current.extend_from_slice(&ids),
+                }
+            }
+            current.sort_unstable();
+            current.dedup();
+            matches = Some(match matches {
+                None => current,
+                Some(previous) if require_all_terms => sorted_intersection(&previous, &current),
+                Some(previous) => sorted_union(&previous, &current),
+            });
+            if require_all_terms && matches.as_ref().is_some_and(Vec::is_empty) {
+                break;
+            }
+        }
+        Ok(matches.unwrap_or_default())
     }
 
     /// Optimisation #11 (beat-ES): leapfrog/galloping intersection of several
@@ -5087,6 +5319,11 @@ pub struct FuzzyTokenExpansion {
 }
 
 impl<'a> IndexReader<'a> {
+    /// The name of the index this reader borrows (for error shaping).
+    pub(crate) fn index_name(&self) -> &'a str {
+        self.index
+    }
+
     /// The index mapping (borrowed). Threading this avoids the separate
     /// `index_mapping` read-lock acquisition the scoring context used to
     /// take.
@@ -5126,8 +5363,59 @@ impl<'a> IndexReader<'a> {
         field: &str,
         value: &str,
     ) -> Option<Option<surch_index::document_index::PrefixSet<'a>>> {
-        prefix_is_exact(&self.data.mapping, field, value)
-            .then(|| self.data.index.prefix_postings(field, value))
+        self.exact_prefix_postings_checked(field, value)
+            .ok()
+            .flatten()
+    }
+
+    /// Checked form of [`Self::exact_prefix_postings`]: outer `Ok(None)`
+    /// when the prefix is not exact, `Err` when an exact prefix's postings
+    /// read failed. Callers on a search path propagate that failure as a
+    /// server error instead of declining to an unbounded `_source` scan
+    /// (PR #29 re-review P1-4); the already-built set from candidate
+    /// resolution is reused by the scoring context without a rebuild when
+    /// the caller prepared one.
+    pub fn exact_prefix_postings_checked(
+        &self,
+        field: &str,
+        value: &str,
+    ) -> Result<Option<Option<surch_index::document_index::PrefixSet<'a>>>, PostingsReadError> {
+        if !prefix_is_exact(&self.data.mapping, field, value) {
+            return Ok(None);
+        }
+        if prefix_in_window(&self.data.mapping, field, value) {
+            // Round-7 P2: the in-window table can live on disk, and a failed
+            // read of it is the typed `prefix_read_error` 500 — never the
+            // panic the infallible form raises (the router's panic layer only
+            // answers a generic 500).
+            return Ok(Some(self.data.index.prefix_postings_checked(field, value)?));
+        }
+        // Out-of-bounds prefix lot: the base field's terms. Checked
+        // (PR #29 review, P0): a failed read fails the whole prefix here,
+        // so no partial set is ever scored as the exact match set.
+        if consume_prefix_read_error_injection() {
+            return Err(PostingsReadError::Io);
+        }
+        let set = self.data.index.term_prefix_doc_set(field, value)?;
+        record_exact_prefix_construction();
+        Ok(Some(Some(surch_index::document_index::PrefixSet::Terms(
+            Arc::new(set),
+        ))))
+    }
+
+    /// PR #29 review #14.28 (P1): the owned out-of-window exact prefix set
+    /// read through this reader's borrow (see
+    /// `InMemoryIndex::exact_term_prefix_set_checked`). Reading it through a
+    /// reader obtained from
+    /// [`AppState::with_materialized_terms_reader`] is what makes the union
+    /// exact: the dictionary cannot be emptied by a write between the check
+    /// and this read.
+    pub fn exact_term_prefix_set_checked(
+        &self,
+        field: &str,
+        prefix: &str,
+    ) -> Result<Option<Arc<RoaringDocSet>>, PostingsReadError> {
+        self.data.exact_term_prefix_set_checked(field, prefix)
     }
 
     /// Lot C `C1b` sous-pas 2: decode `(field, term)`'s full postings
@@ -5136,6 +5424,27 @@ impl<'a> IndexReader<'a> {
     /// field/term is unknown or carries no disk coverage.
     pub fn decode_term_for_scoring(&self, field: &str, term: &str) -> Option<(Vec<u32>, Vec<u32>)> {
         self.data.index.decode_from_segment(field, term)
+    }
+
+    /// Checked form of [`Self::decode_term_for_scoring`] for the scoring
+    /// context (P1-4): a resolved-but-unreadable term is
+    /// [`PostingsReadError`], never a missing term scored as absent.
+    #[allow(clippy::type_complexity)]
+    pub fn decode_term_for_scoring_checked(
+        &self,
+        field: &str,
+        term: &str,
+    ) -> Result<Option<(Vec<u32>, Vec<u32>)>, PostingsReadError> {
+        self.data.index.decode_from_segment_checked(field, term)
+    }
+
+    /// Checked form of [`Self::term_scoring_view`] (single RAM segment).
+    pub fn term_scoring_view_checked(
+        &self,
+        field: &str,
+        term: &str,
+    ) -> Result<TermScoringView<'a>, PostingsReadError> {
+        self.data.term_scoring_view_checked(field, term)
     }
 
     /// Chantier C2 : top-K d'un `match` mono-terme en une seule lecture
@@ -5164,6 +5473,17 @@ impl<'a> IndexReader<'a> {
             .match_hits_internal(field, value, require_all_terms)
     }
 
+    /// Checked form of [`Self::match_hits_internal`] for exact paths.
+    pub fn match_hits_internal_checked(
+        &self,
+        field: &str,
+        value: &str,
+        require_all_terms: bool,
+    ) -> Result<Vec<u32>, PostingsReadError> {
+        self.data
+            .match_hits_internal_checked(field, value, require_all_terms)
+    }
+
     /// MVP L1: fuzzy expansions of `(field, value)` per analysed token,
     /// read through the shared guard (scoring context). See
     /// `InMemoryIndex::fuzzy_expansions`.
@@ -5172,7 +5492,7 @@ impl<'a> IndexReader<'a> {
         field: &str,
         value: &str,
         config: FuzzyQueryConfig,
-    ) -> Vec<FuzzyTokenExpansion> {
+    ) -> Result<Vec<FuzzyTokenExpansion>, PostingsReadError> {
         self.data.fuzzy_expansions(field, value, config)
     }
 
@@ -5284,13 +5604,20 @@ impl<'a> IndexReader<'a> {
     /// (`Some(kind)`, from [`Self::doc_value_kind`]). Returns the value of
     /// each ordinal, or `None` when a term does not rebuild a value (the
     /// caller then keeps the `_source` path).
+    ///
+    /// Round-4 P0-1: postings are read through
+    /// [`DocumentIndex::term_doc_ids_checked`]; a failed read is the
+    /// Elasticsearch-shaped 500 ([`crate::search::term_read_error`]),
+    /// never the partial posting list the lossy form substitutes —
+    /// counting the surviving terms would answer a partial bucket
+    /// with HTTP 200.
     pub(crate) fn for_each_doc_value(
         &self,
         field: &str,
         kind: Option<DocValueKind>,
         matched: &DocBitSet,
         mut visit: impl FnMut(u32, u32),
-    ) -> Option<Vec<Value>> {
+    ) -> Result<Option<Vec<Value>>, crate::OpenSearchError> {
         let mut values: Vec<Value> = Vec::new();
         match kind {
             None => {
@@ -5320,7 +5647,7 @@ impl<'a> IndexReader<'a> {
                         }
                     },
                 );
-                found.then_some(values)
+                Ok(found.then_some(values))
             }
             Some(kind) => {
                 let terms = self.data.index.range_terms(
@@ -5329,15 +5656,35 @@ impl<'a> IndexReader<'a> {
                     std::ops::Bound::Unbounded,
                 );
                 for term in terms {
+                    let Some(value) = doc_values::value_from_term(&term, kind) else {
+                        return Ok(None);
+                    };
                     let ordinal = values.len() as u32;
-                    values.push(doc_values::value_from_term(&term, kind)?);
-                    for doc in self.data.index.term_doc_ids(field, &term) {
+                    values.push(value);
+                    if consume_term_read_error_injection()
+                        || consume_term_read_error_injection_for_field(field)
+                    {
+                        return Err(crate::search::term_read_error(
+                            self.index,
+                            field,
+                            &term,
+                            PostingsReadError::Io,
+                        ));
+                    }
+                    let docs =
+                        self.data
+                            .index
+                            .term_doc_ids_checked(field, &term)
+                            .map_err(|error| {
+                                crate::search::term_read_error(self.index, field, &term, error)
+                            })?;
+                    for doc in docs {
                         if matched.contains(doc) {
                             visit(doc, ordinal);
                         }
                     }
                 }
-                Some(values)
+                Ok(Some(values))
             }
         }
     }
@@ -6324,6 +6671,39 @@ impl AppState {
         data.index.subfield_values_for_ids(field_path, ids)
     }
 
+    /// Bounded keyword-sort reader, once per request: an owned
+    /// snapshot of `field_path`'s column over the segments `ids`
+    /// reaches into (each touched segment column materialised exactly
+    /// once), for chunked callers. `Ok(None)` iff the path has no
+    /// column; a spilled column that cannot be read back is an error.
+    pub(crate) fn subfield_snapshot_for_ids(
+        &self,
+        index: &str,
+        field_path: &str,
+        ids: &[u32],
+    ) -> Result<
+        Option<surch_index::document_index::SubfieldValuesSnapshot>,
+        surch_index::document_index::SubfieldColumnReadError,
+    > {
+        #[cfg(test)]
+        if SUBFIELD_READ_FAIL_FOR_TEST.with(std::cell::Cell::get) {
+            return Err(surch_index::document_index::SubfieldColumnReadError {
+                field_path: field_path.to_owned(),
+            });
+        }
+        #[cfg(test)]
+        SUBFIELD_READS_FOR_TEST.with(|cell| cell.set(cell.get().saturating_add(1)));
+        self.ensure_terms_ready(index);
+        let store = self
+            .store
+            .read()
+            .expect("in-memory API state lock should not be poisoned");
+        let Some(data) = store.indices.get(index) else {
+            return Ok(None);
+        };
+        data.index.subfield_snapshot_for_ids(field_path, ids)
+    }
+
     /// Bounded keyword-sort reader, multi-field: visit every id of
     /// `ids` (ascending) with its stored sub-field values, each touched
     /// segment column read exactly once. The store read lock is held
@@ -6782,6 +7162,25 @@ impl AppState {
             .map_or_else(Vec::new, |data| data.term_hits_internal(field, value))
     }
 
+    /// Checked form of [`Self::documents_for_term_internal`] for exact
+    /// count / candidate intersections (P0-1).
+    pub fn documents_for_term_internal_checked(
+        &self,
+        index: &str,
+        field: &str,
+        value: &str,
+    ) -> Result<Vec<u32>, PostingsReadError> {
+        self.ensure_terms_ready(index);
+        let store = self
+            .store
+            .read()
+            .expect("in-memory API state lock should not be poisoned");
+        match store.indices.get(index) {
+            Some(data) => data.term_hits_internal_checked(field, value),
+            None => Ok(Vec::new()),
+        }
+    }
+
     /// Sort lot 1: the first `limit` documents of `candidates` (ascending
     /// internal ids) in the order of `field`'s index terms (bytes order,
     /// reversed when `descending`), ties by ascending id, then the
@@ -6791,7 +7190,9 @@ impl AppState {
     /// the window would mix two states of the index), when the term table
     /// cannot be read, or before decoding a term that would take the walk
     /// past `max_postings` posting entries (bounded by the term metadata's
-    /// document frequencies, read without the postings).
+    /// document frequencies, read without the postings). A failed
+    /// postings read during the walk is `Err` (the ES-shaped 500 the
+    /// caller propagates), never a decline (round-4 P2).
     ///
     /// The caller proves that each document's sort key is its single term
     /// ([`Self::doc_value_kind`]); this only orders by terms.
@@ -6803,23 +7204,27 @@ impl AppState {
         candidates: &[u32],
         limit: usize,
         max_postings: usize,
-    ) -> Option<Vec<u32>> {
+    ) -> Result<Option<Vec<u32>>, crate::OpenSearchError> {
         self.ensure_terms_ready(index);
         let store = self
             .store
             .read()
             .expect("in-memory API state lock should not be poisoned");
-        let data = store.indices.get(index)?;
+        let Some(data) = store.indices.get(index) else {
+            return Ok(None);
+        };
         // Third review P0-2: the certificate as of this very read, after the
         // candidates were built (a document is classified when indexed, so
         // every candidate is covered), whatever was indexed since the
         // caller's own check.
-        let mapped = data.mapping.field(field)?;
+        let Some(mapped) = data.mapping.field(field) else {
+            return Ok(None);
+        };
         if !doc_values::is_doc_value_type(mapped.field_type)
             || mapped.index_prefixes.is_some()
             || data.value_kinds.kind(field) != Some(DocValueKind::String)
         {
-            return None;
+            return Ok(None);
         }
         // Review B1: one state of the index for the total and the window,
         // `size: 0` included (the caller counts `candidates`).
@@ -6827,14 +7232,16 @@ impl AppState {
             .iter()
             .any(|&id| data.uid_for_doc_id(id).is_none())
         {
-            return None;
+            return Ok(None);
         }
         let mut out: Vec<u32> = Vec::with_capacity(limit.min(candidates.len()));
         if limit == 0 || candidates.is_empty() {
-            return Some(out);
+            return Ok(Some(out));
         }
         // Each term once, bytes order, across every segment (disjoint ids).
-        let mut terms = data.index.term_doc_freqs(field)?;
+        let Some(mut terms) = data.index.term_doc_freqs(field) else {
+            return Ok(None);
+        };
         if descending {
             terms.reverse();
         }
@@ -6843,9 +7250,27 @@ impl AppState {
         for (term, doc_freq) in &terms {
             read = read.saturating_add(*doc_freq);
             if read > max_postings as u64 {
-                return None;
+                return Ok(None);
             }
-            let postings = data.index.term_doc_ids(field, term);
+            // Checked (round-4 P2): a failed read during the walk is
+            // the Elasticsearch-shaped 500, propagated at once — never
+            // the `_source` sort-key fallback (which would answer a
+            // request whose exact read just failed, masking it), and
+            // never a missing-values tail built from a partial walk.
+            if consume_term_read_error_injection()
+                || consume_term_read_error_injection_for_field(field)
+            {
+                return Err(crate::search::term_read_error(
+                    index,
+                    field,
+                    term,
+                    PostingsReadError::Io,
+                ));
+            }
+            let postings = data
+                .index
+                .term_doc_ids_checked(field, term)
+                .map_err(|error| crate::search::term_read_error(index, field, term, error))?;
             let mut group: Vec<u32> = postings
                 .into_iter()
                 .filter(|id| candidates.binary_search(id).is_ok())
@@ -6858,7 +7283,7 @@ impl AppState {
             let need = limit - out.len();
             if group.len() >= need {
                 out.extend_from_slice(&group[..need]);
-                return Some(out);
+                return Ok(Some(out));
             }
             out.extend_from_slice(&group);
             with_term.extend_from_slice(&group);
@@ -6874,7 +7299,7 @@ impl AppState {
                 out.push(id);
             }
         }
-        Some(out)
+        Ok(Some(out))
     }
 
     /// Optimisation #10: internal `u32` doc-ids for a prefix (no `String` clone).
@@ -6895,12 +7320,96 @@ impl AppState {
             .and_then(|data| data.prefix_hits_internal(field, prefix))
     }
 
-    /// A6 phase 2: postings-backed prefix lookup. Returns `Some(ids)` iff
-    /// `field` declares `index_prefixes` AND the prefix length falls in the
-    /// `[min_chars..=max_chars]` window — in that case the result is the
-    /// exact set of matching document ids. Returns `None` when the
-    /// accelerated path is not applicable, in which case the caller must
-    /// fall back to the source-scan path.
+    /// PR #29 review (P1): the shared out-of-window exact prefix set (see
+    /// `InMemoryIndex::exact_term_prefix_set`), built under this index's
+    /// read guard for candidate resolution to cache per query.
+    pub fn exact_term_prefix_set(
+        &self,
+        index: &str,
+        field: &str,
+        prefix: &str,
+    ) -> Option<Arc<RoaringDocSet>> {
+        self.exact_term_prefix_set_checked(index, field, prefix)
+            .ok()
+            .flatten()
+    }
+
+    /// Checked form of [`Self::exact_term_prefix_set`] (see
+    /// `InMemoryIndex::exact_term_prefix_set_checked`).
+    ///
+    /// Read through [`Self::with_materialized_terms_reader`] (PR #29 review
+    /// #14.28, P1): the out-of-window set IS a term dictionary union, so a
+    /// write landing between the materialisation and the read guard would
+    /// make it empty. Every round losing that race is `Err` — the typed 500
+    /// — never a set the live writes contradict.
+    pub fn exact_term_prefix_set_checked(
+        &self,
+        index: &str,
+        field: &str,
+        prefix: &str,
+    ) -> Result<Option<Arc<RoaringDocSet>>, PostingsReadError> {
+        match self.with_materialized_terms_reader(index, |reader| match reader {
+            Some(reader) => reader.exact_term_prefix_set_checked(field, prefix),
+            None => Ok(None),
+        }) {
+            Some(result) => result,
+            None => Err(PostingsReadError::Io),
+        }
+    }
+
+    /// PR #29 re-review (P1-3): the owned exact-prefix doc set of `index`
+    /// (in-window borrowed postings cloned, or the out-of-window term
+    /// union), for `/_count` to count and intersect roaring sets directly
+    /// instead of hydrating the whole index. `Ok(None)` when the prefix
+    /// is not exact here, or when the term dictionary never settled (round-7
+    /// P1) — both fall back to `main`'s `_source` count; `Err` on a failed
+    /// postings read.
+    pub(crate) fn exact_prefix_doc_set(
+        &self,
+        index: &str,
+        field: &str,
+        prefix: &str,
+    ) -> Result<Option<RoaringDocSet>, PostingsReadError> {
+        let read = self.with_materialized_terms_reader(
+            index,
+            |reader| -> Result<Option<RoaringDocSet>, PostingsReadError> {
+                let Some(reader) = reader else {
+                    return Ok(None);
+                };
+                match reader.exact_prefix_postings_checked(field, prefix)? {
+                    Some(Some(set)) => {
+                        let owned = match &set {
+                            surch_index::document_index::PrefixSet::Heap(borrowed) => {
+                                (**borrowed).clone()
+                            }
+                            surch_index::document_index::PrefixSet::Disk(shared)
+                            | surch_index::document_index::PrefixSet::Terms(shared) => {
+                                (**shared).clone()
+                            }
+                        };
+                        Ok(Some(owned))
+                    }
+                    Some(None) => Ok(Some(RoaringDocSet::default())),
+                    None => Ok(None),
+                }
+            },
+        );
+        match read {
+            Some(result) => result,
+            // Still dirty after the bound: decline the dictionary count so
+            // `/_count` takes `main`'s `_source` path for this request
+            // instead of counting a set the writes no longer hold.
+            None => Ok(None),
+        }
+    }
+
+    /// A6 phase 2: postings-backed prefix lookup. Returns `Some(ids)` with
+    /// the exact match set when the field's postings provably hold it:
+    /// `index_prefixes` inside its `[min_chars..=max_chars]` window, an
+    /// exact out-of-window prefix on the base field's terms (PR #29), or a
+    /// keyword/date field's term dictionary. Returns `None` when no
+    /// postings path applies or a postings read failed (never a partial
+    /// set); the caller then falls back to the source-scan path.
     pub fn documents_for_prefix(
         &self,
         index: &str,
@@ -6956,6 +7465,26 @@ impl AppState {
         })
     }
 
+    /// Checked form of [`Self::documents_for_match_internal`] for exact
+    /// candidate resolution (P0-1).
+    pub fn documents_for_match_internal_checked(
+        &self,
+        index: &str,
+        field: &str,
+        value: &str,
+        require_all_terms: bool,
+    ) -> Result<Vec<u32>, PostingsReadError> {
+        self.ensure_terms_ready(index);
+        let store = self
+            .store
+            .read()
+            .expect("in-memory API state lock should not be poisoned");
+        match store.indices.get(index) {
+            Some(data) => data.match_hits_internal_checked(field, value, require_all_terms),
+            None => Ok(Vec::new()),
+        }
+    }
+
     /// MVP L1: internal doc ids of a fuzzy clause (`fuzzy` query or
     /// `match`+`fuzziness`), served from the postings of the expanded terms
     /// — never a `_source` scan. Exact w.r.t. the Lucene top-terms
@@ -7005,12 +7534,49 @@ impl AppState {
         let (expansions, computed) = match prepared {
             Some(expansions) => (expansions, false),
             None => (
-                std::sync::Arc::new(data.fuzzy_expansions(field, value, config)),
+                std::sync::Arc::new(
+                    data.fuzzy_expansions(field, value, config)
+                        .unwrap_or_default(),
+                ),
                 true,
             ),
         };
         let ids = data.fuzzy_hits_from_expansions(field, &expansions, require_all_terms, within);
         (ids, computed.then_some(expansions))
+    }
+
+    /// Checked form of [`Self::documents_for_fuzzy_prepared`] for exact
+    /// candidate resolution (P0-1).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn documents_for_fuzzy_prepared_checked(
+        &self,
+        index: &str,
+        field: &str,
+        value: &str,
+        config: FuzzyQueryConfig,
+        require_all_terms: bool,
+        within: Option<&[u32]>,
+        prepared: Option<std::sync::Arc<Vec<FuzzyTokenExpansion>>>,
+    ) -> Result<(Vec<u32>, Option<std::sync::Arc<Vec<FuzzyTokenExpansion>>>), PostingsReadError>
+    {
+        self.ensure_terms_ready(index);
+        let store = self
+            .store
+            .read()
+            .expect("in-memory API state lock should not be poisoned");
+        let Some(data) = store.indices.get(index) else {
+            return Ok((Vec::new(), None));
+        };
+        let (expansions, computed) = match prepared {
+            Some(expansions) => (expansions, false),
+            None => (
+                std::sync::Arc::new(data.fuzzy_expansions(field, value, config)?),
+                true,
+            ),
+        };
+        let ids =
+            data.fuzzy_hits_from_expansions_checked(field, &expansions, require_all_terms, within)?;
+        Ok((ids, computed.then_some(expansions)))
     }
 
     /// MVP L1b: internal doc ids of every document holding at least one term
@@ -7080,6 +7646,67 @@ impl AppState {
                 })
                 .collect(),
         })
+    }
+
+    /// Checked form of [`Self::documents_for_term_scan_internal`] for
+    /// exact candidate resolution (P0-1): every accepted term reads
+    /// through [`DocumentIndex::term_doc_ids_checked`]; the decline
+    /// (`accept` returning `None`) is preserved as `Ok(None)`.
+    pub fn documents_for_term_scan_internal_checked(
+        &self,
+        index: &str,
+        field: &str,
+        lower: std::ops::Bound<&[u8]>,
+        upper: std::ops::Bound<&[u8]>,
+        accept: &mut dyn FnMut(&str) -> Option<bool>,
+        within: Option<&BTreeSet<u32>>,
+    ) -> Result<Option<BTreeSet<u32>>, PostingsReadError> {
+        self.ensure_terms_ready(index);
+        let store = self
+            .store
+            .read()
+            .expect("in-memory API state lock should not be poisoned");
+        let Some(data) = store.indices.get(index) else {
+            return Ok(Some(BTreeSet::new()));
+        };
+        if consume_term_read_error_injection() {
+            return Err(PostingsReadError::Io);
+        }
+        let mut accepted = Vec::new();
+        for term in data.index.range_terms(field, lower, upper) {
+            match accept(&term) {
+                None => return Ok(None),
+                Some(true) => accepted.push(term),
+                Some(false) => {}
+            }
+        }
+        let mut bits: Vec<u64> = Vec::new();
+        for term in &accepted {
+            for doc_id in data.index.term_doc_ids_checked(field, term)? {
+                let word = (doc_id >> 6) as usize;
+                if word >= bits.len() {
+                    bits.resize(word + 1, 0);
+                }
+                bits[word] |= 1_u64 << (doc_id & 63);
+            }
+        }
+        let is_set = |doc_id: u32| {
+            bits.get((doc_id >> 6) as usize)
+                .is_some_and(|word| word & (1_u64 << (doc_id & 63)) != 0)
+        };
+        Ok(Some(match within {
+            Some(within) => within.iter().copied().filter(|&id| is_set(id)).collect(),
+            None => bits
+                .iter()
+                .enumerate()
+                .flat_map(|(word_idx, &word)| {
+                    let base = (word_idx as u32) << 6;
+                    (0..64_u32)
+                        .filter(move |bit| word & (1_u64 << bit) != 0)
+                        .map(move |bit| base + bit)
+                })
+                .collect(),
+        }))
     }
 
     /// Optimisation #11: leapfrog conjunction over single-term clauses.
@@ -8057,6 +8684,84 @@ impl AppState {
             .get(index)
             .map(|data| IndexReader { index, data });
         f(reader)
+    }
+
+    /// PR #29 review #14.28 (P1): run `f` against a reader whose term
+    /// dictionary was observed materialised UNDER the very read guard `f`
+    /// reads through.
+    ///
+    /// [`Self::ensure_terms_ready`] alone does not make a
+    /// dictionary-dependent read exact: it materialises BEFORE the read
+    /// guard is taken, and a write landing in between (a delete or an
+    /// update — both `rebuild_index()` the index) EMPTIES the dictionary
+    /// and leaves its rebuild deferred (`terms_dirty`). The read then walks
+    /// an empty dictionary and answers 0 for a prefix whose documents exist
+    /// before and after the write. So the pair is tied together here: no
+    /// writer can run while the guard is held (writers take the write guard
+    /// first), hence a dictionary seen clean under this guard is exactly the
+    /// one `f` reads. When the guard shows `terms_dirty`, the write landed
+    /// after the materialisation: the guard is released, the dictionary
+    /// re-materialised, and the read retried — at most
+    /// [`TERMS_READY_RETRY_BOUND`] rounds, each one short.
+    ///
+    /// `None` means every round lost that race. The caller must then take
+    /// its own non-dictionary path (or fail) rather than read a dictionary a
+    /// concurrent write no longer holds — the point of this helper is to
+    /// never answer a number or a set that the live writes contradict.
+    pub(crate) fn with_materialized_terms_reader<R>(
+        &self,
+        index: &str,
+        f: impl FnOnce(Option<IndexReader<'_>>) -> R,
+    ) -> Option<R> {
+        for _ in 0..TERMS_READY_RETRY_BOUND {
+            // May write-lock: MUST stay outside the read guard (the lock is
+            // non-reentrant and writer-preferring).
+            self.ensure_terms_ready(index);
+            // Round-7 P1 test hook: an unrelated write lands in exactly the
+            // window this loop closes (no lock is held here).
+            #[cfg(test)]
+            self.run_terms_ready_transition_for_test(index);
+            let store = self
+                .store
+                .read()
+                .expect("in-memory API state lock should not be poisoned");
+            if store
+                .indices
+                .get(index)
+                .is_some_and(|data| data.index.terms_dirty())
+            {
+                // A write landed between the materialisation above and this
+                // guard: its rebuild emptied the dictionary. Drop the guard
+                // and materialise again.
+                drop(store);
+                continue;
+            }
+            let reader = store
+                .indices
+                .get(index)
+                .map(|data| IndexReader { index, data });
+            return Some(f(reader));
+        }
+        None
+    }
+
+    /// Round-7 P1 (test only): fire the armed transition of
+    /// [`Self::with_materialized_terms_reader`] — a delete landing between
+    /// the term-dictionary materialisation and the read guard. It goes
+    /// through the ordinary write path, so the index is emptied and left
+    /// deferred exactly as a genuinely concurrent delete leaves it (the
+    /// bulk write path deliberately skips the gauge refresh that would
+    /// materialise straight away). No lock is held here: the write takes the
+    /// write guard as it would in production.
+    #[cfg(test)]
+    fn run_terms_ready_transition_for_test(&self, index: &str) {
+        let Some(id) = TERMS_READY_TRANSITION.with(|cell| cell.borrow_mut().pop_front()) else {
+            return;
+        };
+        self.apply_document_writes(vec![DocumentWriteOperation::Delete {
+            index: index.to_owned(),
+            id,
+        }]);
     }
 
     /// Approximate memory usage for `index`. Returns `None` when the
@@ -9478,13 +10183,18 @@ pub(crate) fn sorted_union(left: &[u32], right: &[u32]) -> Vec<u32> {
 /// (`term_query_value`, `normalize_text`) are the identity. That covers
 /// the deces birth-year prefix; any other prefix keeps the re-checked
 /// path.
+///
+/// Out-of-bounds prefix lot: any length, not only the window. Outside it
+/// Elasticsearch runs the prefix on the base field's terms, which for such
+/// a field and value hold the same match set; the postings are then built
+/// from the term dictionary (see [`prefix_in_window`]).
 pub(crate) fn prefix_is_exact(mapping: &IndexMapping, field: &str, value: &str) -> bool {
     let Some(field_mapping) = mapping.field(field) else {
         return false;
     };
-    let Some(bounds) = field_mapping.index_prefixes else {
+    if field_mapping.index_prefixes.is_none() {
         return false;
-    };
+    }
     let standard = |analyzer: ResolvedAnalyzer| {
         matches!(analyzer, ResolvedAnalyzer::Builtin(AnalyzerName::Standard))
     };
@@ -9493,7 +10203,16 @@ pub(crate) fn prefix_is_exact(mapping: &IndexMapping, field: &str, value: &str) 
         && standard(mapping.search_analyzer(field))
         && !value.is_empty()
         && value.bytes().all(|byte| byte.is_ascii_digit())
-        && (bounds.min_chars..=bounds.max_chars).contains(&value.len())
+}
+
+/// Out-of-bounds prefix lot: whether the prefix postings of `field` hold
+/// `value` (its length is inside the `index_prefixes` window); outside it,
+/// an exact prefix is answered from the term dictionary.
+pub(crate) fn prefix_in_window(mapping: &IndexMapping, field: &str, value: &str) -> bool {
+    mapping
+        .field(field)
+        .and_then(|field_mapping| field_mapping.index_prefixes)
+        .is_some_and(|bounds| (bounds.min_chars..=bounds.max_chars).contains(&value.len()))
 }
 
 #[cfg(test)]
@@ -9524,6 +10243,119 @@ pub(crate) fn take_subfield_reads_for_test() -> u64 {
 #[cfg(test)]
 pub(crate) fn take_fuzzy_expansions_for_test() -> u64 {
     FUZZY_EXPANSIONS.with(|cell| cell.replace(0))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// PR #29 re-review (P1-4, test only): the next exact-prefix term
+    /// dictionary read fails as if its postings could not be read, so an
+    /// API-level test can prove the request answers an explicit 500
+    /// instead of falling back to an unbounded `_source` scan.
+    static PREFIX_READ_ERROR_INJECTED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// PR #29 review #13.92 (P0-1, test only): the next checked term
+    /// postings read on this thread fails as if unreadable, on every
+    /// layout (RAM included, where no real I/O error exists to inject).
+    static TERM_READ_ERROR_INJECTED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// Round-4 P0-1 (test only): the next checked read of THIS field's
+    /// postings fails, so a test can break the aggregated field without
+    /// touching the queried field's reads earlier in the same request.
+    static TERM_READ_ERROR_FIELD: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// PR #29 re-review (P2-1, test only): out-of-window exact prefix sets
+    /// actually built (term dictionary unions) on this thread.
+    static EXACT_PREFIX_CONSTRUCTIONS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+    /// PR #29 review #14.28 (P1, test only): the document ids whose delete
+    /// must land BETWEEN the term-dictionary materialisation and the read
+    /// guard, one per materialise/read round — the exact window
+    /// [`AppState::with_materialized_terms_reader`] closes. Empty disarms.
+    static TERMS_READY_TRANSITION: RefCell<VecDeque<String>> = const { RefCell::new(VecDeque::new()) };
+}
+
+/// Test hook: let a delete of each id land between the materialisation and
+/// the read guard of the next dictionary-dependent reads (a root
+/// exact-prefix `/_count`, a search prefix set), one id per round, in
+/// order. Synchronous and single-shot — no sleep, no thread: the write
+/// happens inside the window it has to disturb, and arming `k` ids makes
+/// the first `k` rounds lose the race.
+#[cfg(test)]
+pub(crate) fn arm_terms_ready_transitions_for_test(ids: &[&str]) {
+    TERMS_READY_TRANSITION.with(|cell| {
+        cell.borrow_mut()
+            .extend(ids.iter().map(|id| (*id).to_owned()))
+    });
+}
+
+/// Test hook: make the next checked term postings read on this thread fail.
+#[cfg(test)]
+pub(crate) fn inject_term_read_error_for_test() {
+    TERM_READ_ERROR_INJECTED.with(|cell| cell.set(true));
+}
+
+/// Test hook: make the next checked read of `field`'s postings fail.
+#[cfg(test)]
+pub(crate) fn inject_term_read_error_for_field_for_test(field: &str) {
+    TERM_READ_ERROR_FIELD.with(|cell| *cell.borrow_mut() = Some(field.to_owned()));
+}
+
+fn consume_term_read_error_injection_for_field(field: &str) -> bool {
+    #[cfg(test)]
+    {
+        TERM_READ_ERROR_FIELD.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.as_deref() == Some(field) {
+                *slot = None;
+                true
+            } else {
+                false
+            }
+        })
+    }
+    #[cfg(not(test))]
+    {
+        let _ = field;
+        false
+    }
+}
+
+fn consume_term_read_error_injection() -> bool {
+    #[cfg(test)]
+    {
+        TERM_READ_ERROR_INJECTED.with(|cell| cell.replace(false))
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+/// Test hook: make the next exact-prefix postings read on this thread fail.
+#[cfg(test)]
+pub(crate) fn inject_prefix_read_error_for_test() {
+    PREFIX_READ_ERROR_INJECTED.with(|cell| cell.set(true));
+}
+
+/// Test hook: exact-prefix set constructions on this thread since last call.
+#[cfg(test)]
+pub(crate) fn take_exact_prefix_constructions_for_test() -> u64 {
+    EXACT_PREFIX_CONSTRUCTIONS.with(|cell| cell.replace(0))
+}
+
+fn consume_prefix_read_error_injection() -> bool {
+    #[cfg(test)]
+    {
+        PREFIX_READ_ERROR_INJECTED.with(|cell| cell.replace(false))
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+fn record_exact_prefix_construction() {
+    #[cfg(test)]
+    EXACT_PREFIX_CONSTRUCTIONS.with(|cell| cell.set(cell.get().saturating_add(1)));
 }
 
 /// Memory lot M3 (GPT re-review P1-2): the refusal under the write lock.
