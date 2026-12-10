@@ -4725,27 +4725,22 @@ impl InMemoryIndex {
         field: &str,
         value: &str,
         config: FuzzyQueryConfig,
-    ) -> Vec<FuzzyTokenExpansion> {
+    ) -> Result<Vec<FuzzyTokenExpansion>, PostingsReadError> {
         if field.trim().is_empty() || value.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         #[cfg(test)]
         FUZZY_EXPANSIONS.with(|cell| cell.set(cell.get().saturating_add(1)));
         normalized_terms_for_field(value, field, &self.mapping)
             .into_iter()
-            .map(|token| {
+            .map(|token| -> Result<FuzzyTokenExpansion, PostingsReadError> {
                 let terms = match fuzzy_token_plan(&token, config.fuzziness, config.prefix_length) {
                     Ok(plan) if plan.max_edits == 0 => {
-                        // Lucene `SingleTermsEnum`: exact term only. An
-                        // unreadable term counts as present here: the
-                        // checked candidate/scoring reads of the kept
-                        // term then surface the failure (P0-1) instead
-                        // of this expansion silently dropping it.
-                        if self
-                            .index
-                            .term_doc_ids_checked(field, &token)
-                            .is_ok_and(|ids| ids.is_empty())
-                        {
+                        // Lucene `SingleTermsEnum`: exact term only. A
+                        // failed read of the exact term propagates at
+                        // once (round-4 P2) instead of being absorbed
+                        // here and left for a second read to detect.
+                        if self.index.term_doc_ids_checked(field, &token)?.is_empty() {
                             Vec::new()
                         } else {
                             vec![ScoredFuzzyTerm {
@@ -4774,7 +4769,7 @@ impl InMemoryIndex {
                     }
                     Err(_) => Vec::new(),
                 };
-                FuzzyTokenExpansion { token, terms }
+                Ok(FuzzyTokenExpansion { token, terms })
             })
             .collect()
     }
@@ -4790,7 +4785,11 @@ impl InMemoryIndex {
         require_all_terms: bool,
         within: Option<&[u32]>,
     ) -> Vec<u32> {
-        let expansions = self.fuzzy_expansions(field, value, config);
+        // Lossy form: an unreadable exact term expands to nothing, as
+        // its lossy postings read below would have read empty anyway.
+        let expansions = self
+            .fuzzy_expansions(field, value, config)
+            .unwrap_or_default();
         self.fuzzy_hits_from_expansions(field, &expansions, require_all_terms, within)
     }
 
@@ -5466,7 +5465,7 @@ impl<'a> IndexReader<'a> {
         field: &str,
         value: &str,
         config: FuzzyQueryConfig,
-    ) -> Vec<FuzzyTokenExpansion> {
+    ) -> Result<Vec<FuzzyTokenExpansion>, PostingsReadError> {
         self.data.fuzzy_expansions(field, value, config)
     }
 
@@ -5578,13 +5577,20 @@ impl<'a> IndexReader<'a> {
     /// (`Some(kind)`, from [`Self::doc_value_kind`]). Returns the value of
     /// each ordinal, or `None` when a term does not rebuild a value (the
     /// caller then keeps the `_source` path).
+    ///
+    /// Round-4 P0-1: postings are read through
+    /// [`DocumentIndex::term_doc_ids_checked`]; a failed read is the
+    /// Elasticsearch-shaped 500 ([`crate::search::term_read_error`]),
+    /// never the partial posting list the lossy form substitutes —
+    /// counting the surviving terms would answer a partial bucket
+    /// with HTTP 200.
     pub(crate) fn for_each_doc_value(
         &self,
         field: &str,
         kind: Option<DocValueKind>,
         matched: &DocBitSet,
         mut visit: impl FnMut(u32, u32),
-    ) -> Option<Vec<Value>> {
+    ) -> Result<Option<Vec<Value>>, crate::OpenSearchError> {
         let mut values: Vec<Value> = Vec::new();
         match kind {
             None => {
@@ -5614,7 +5620,7 @@ impl<'a> IndexReader<'a> {
                         }
                     },
                 );
-                found.then_some(values)
+                Ok(found.then_some(values))
             }
             Some(kind) => {
                 let terms = self.data.index.range_terms(
@@ -5623,17 +5629,56 @@ impl<'a> IndexReader<'a> {
                     std::ops::Bound::Unbounded,
                 );
                 for term in terms {
+                    let Some(value) = doc_values::value_from_term(&term, kind) else {
+                        return Ok(None);
+                    };
                     let ordinal = values.len() as u32;
-                    values.push(doc_values::value_from_term(&term, kind)?);
-                    for doc in self.data.index.term_doc_ids(field, &term) {
+                    values.push(value);
+                    if consume_term_read_error_injection()
+                        || consume_term_read_error_injection_for_field(field)
+                    {
+                        return Err(crate::search::term_read_error(
+                            self.index,
+                            field,
+                            &term,
+                            PostingsReadError::Io,
+                        ));
+                    }
+                    let docs =
+                        self.data
+                            .index
+                            .term_doc_ids_checked(field, &term)
+                            .map_err(|error| {
+                                crate::search::term_read_error(self.index, field, &term, error)
+                            })?;
+                    for doc in docs {
                         if matched.contains(doc) {
                             visit(doc, ordinal);
                         }
                     }
                 }
-                Some(values)
+                Ok(Some(values))
             }
         }
+    }
+
+    /// Round-4 P0-2: every term of `field`'s dictionary, but only when
+    /// the dictionary holds at most `max_terms` terms over all segments
+    /// (counted from the resident offsets, no walk) and its term table
+    /// reads cleanly. `None` = too large or unreadable here: the caller
+    /// must not enumerate it.
+    pub(crate) fn dictionary_terms_up_to(
+        &self,
+        field: &str,
+        max_terms: usize,
+    ) -> Option<Vec<String>> {
+        if self.data.index.field_dictionary_len(field) > max_terms {
+            return None;
+        }
+        self.data
+            .index
+            .term_doc_freqs(field)
+            .map(|pairs| pairs.into_iter().map(|(term, _)| term).collect())
     }
 }
 
@@ -7025,7 +7070,9 @@ impl AppState {
     /// the window would mix two states of the index), when the term table
     /// cannot be read, or before decoding a term that would take the walk
     /// past `max_postings` posting entries (bounded by the term metadata's
-    /// document frequencies, read without the postings).
+    /// document frequencies, read without the postings). A failed
+    /// postings read during the walk is `Err` (the ES-shaped 500 the
+    /// caller propagates), never a decline (round-4 P2).
     ///
     /// The caller proves that each document's sort key is its single term
     /// ([`Self::doc_value_kind`]); this only orders by terms.
@@ -7037,23 +7084,27 @@ impl AppState {
         candidates: &[u32],
         limit: usize,
         max_postings: usize,
-    ) -> Option<Vec<u32>> {
+    ) -> Result<Option<Vec<u32>>, crate::OpenSearchError> {
         self.ensure_terms_ready(index);
         let store = self
             .store
             .read()
             .expect("in-memory API state lock should not be poisoned");
-        let data = store.indices.get(index)?;
+        let Some(data) = store.indices.get(index) else {
+            return Ok(None);
+        };
         // Third review P0-2: the certificate as of this very read, after the
         // candidates were built (a document is classified when indexed, so
         // every candidate is covered), whatever was indexed since the
         // caller's own check.
-        let mapped = data.mapping.field(field)?;
+        let Some(mapped) = data.mapping.field(field) else {
+            return Ok(None);
+        };
         if !doc_values::is_doc_value_type(mapped.field_type)
             || mapped.index_prefixes.is_some()
             || data.value_kinds.kind(field) != Some(DocValueKind::String)
         {
-            return None;
+            return Ok(None);
         }
         // Review B1: one state of the index for the total and the window,
         // `size: 0` included (the caller counts `candidates`).
@@ -7061,14 +7112,16 @@ impl AppState {
             .iter()
             .any(|&id| data.uid_for_doc_id(id).is_none())
         {
-            return None;
+            return Ok(None);
         }
         let mut out: Vec<u32> = Vec::with_capacity(limit.min(candidates.len()));
         if limit == 0 || candidates.is_empty() {
-            return Some(out);
+            return Ok(Some(out));
         }
         // Each term once, bytes order, across every segment (disjoint ids).
-        let mut terms = data.index.term_doc_freqs(field)?;
+        let Some(mut terms) = data.index.term_doc_freqs(field) else {
+            return Ok(None);
+        };
         if descending {
             terms.reverse();
         }
@@ -7077,16 +7130,27 @@ impl AppState {
         for (term, doc_freq) in &terms {
             read = read.saturating_add(*doc_freq);
             if read > max_postings as u64 {
-                return None;
+                return Ok(None);
             }
-            // Checked (P0-1): an unreadable term declines the walk
-            // (the caller keeps its `_source` key path, which answers
-            // correctly) instead of placing its documents in the
-            // missing-values tail of a wrong window.
-            let postings = match data.index.term_doc_ids_checked(field, term) {
-                Ok(postings) => postings,
-                Err(_) => return None,
-            };
+            // Checked (round-4 P2): a failed read during the walk is
+            // the Elasticsearch-shaped 500, propagated at once — never
+            // the `_source` sort-key fallback (which would answer a
+            // request whose exact read just failed, masking it), and
+            // never a missing-values tail built from a partial walk.
+            if consume_term_read_error_injection()
+                || consume_term_read_error_injection_for_field(field)
+            {
+                return Err(crate::search::term_read_error(
+                    index,
+                    field,
+                    term,
+                    PostingsReadError::Io,
+                ));
+            }
+            let postings = data
+                .index
+                .term_doc_ids_checked(field, term)
+                .map_err(|error| crate::search::term_read_error(index, field, term, error))?;
             let mut group: Vec<u32> = postings
                 .into_iter()
                 .filter(|id| candidates.binary_search(id).is_ok())
@@ -7099,7 +7163,7 @@ impl AppState {
             let need = limit - out.len();
             if group.len() >= need {
                 out.extend_from_slice(&group[..need]);
-                return Some(out);
+                return Ok(Some(out));
             }
             out.extend_from_slice(&group);
             with_term.extend_from_slice(&group);
@@ -7115,7 +7179,7 @@ impl AppState {
                 out.push(id);
             }
         }
-        Some(out)
+        Ok(Some(out))
     }
 
     /// Optimisation #10: internal `u32` doc-ids for a prefix (no `String` clone).
@@ -7199,6 +7263,53 @@ impl AppState {
                 }
                 Some(None) => Ok(Some(RoaringDocSet::default())),
                 None => Ok(None),
+            }
+        })
+    }
+
+    /// Round-4 P0-2: the dictionary terms of `field` in `index`, bounded
+    /// to `max_terms` over all segments. `None` when the index is
+    /// missing, the dictionary is larger, or its term table cannot be
+    /// read — the `/_count` equivalence gate then declines to resolve
+    /// the clause by postings.
+    pub(crate) fn dictionary_terms_up_to(
+        &self,
+        index: &str,
+        field: &str,
+        max_terms: usize,
+    ) -> Option<Vec<String>> {
+        self.with_search_reader(index, |reader| {
+            reader?.dictionary_terms_up_to(field, max_terms)
+        })
+    }
+
+    /// Round-4 P0-2 (hardened): whether every indexed value of `field`
+    /// reached the dictionary as the `_source` predicates read the stored
+    /// value — a doc-value field whose values rebuild exactly from their
+    /// single term ([`IndexReader::doc_value_kind`]), or a shape-only
+    /// tracked field (text & co) that never carried an object or a
+    /// non-scalar array. An array/object value breaks the dictionary-term
+    /// proof of the `/_count` gate (the postings flatten it element-wise
+    /// while e.g. the `term` predicate reads no text from it), so the gate
+    /// declines unless this proves the shape. `false` also when the index
+    /// is missing or the kinds are unknown.
+    pub(crate) fn count_resolution_shape_proven(&self, index: &str, field: &str) -> bool {
+        self.with_search_reader(index, |reader| {
+            let Some(reader) = reader else {
+                return false;
+            };
+            match reader.doc_value_kind(field) {
+                Some(doc_values::DocValueKind::String | doc_values::DocValueKind::Integer) => true,
+                Some(doc_values::DocValueKind::NoValue) => {
+                    reader.data.index.field_dictionary_len(field) == 0
+                }
+                None => {
+                    let Some(mapped) = reader.data.mapping.field(field) else {
+                        return false;
+                    };
+                    !doc_values::is_doc_value_type(mapped.field_type)
+                        && reader.data.value_kinds.has_non_scalar_shape(field) == Some(false)
+                }
             }
         })
     }
@@ -7334,7 +7445,10 @@ impl AppState {
         let (expansions, computed) = match prepared {
             Some(expansions) => (expansions, false),
             None => (
-                std::sync::Arc::new(data.fuzzy_expansions(field, value, config)),
+                std::sync::Arc::new(
+                    data.fuzzy_expansions(field, value, config)
+                        .unwrap_or_default(),
+                ),
                 true,
             ),
         };
@@ -7367,7 +7481,7 @@ impl AppState {
         let (expansions, computed) = match prepared {
             Some(expansions) => (expansions, false),
             None => (
-                std::sync::Arc::new(data.fuzzy_expansions(field, value, config)),
+                std::sync::Arc::new(data.fuzzy_expansions(field, value, config)?),
                 true,
             ),
         };
@@ -9960,6 +10074,10 @@ thread_local! {
     /// layout (RAM included, where no real I/O error exists to inject).
     static TERM_READ_ERROR_INJECTED: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// Round-4 P0-1 (test only): the next checked read of THIS field's
+    /// postings fails, so a test can break the aggregated field without
+    /// touching the queried field's reads earlier in the same request.
+    static TERM_READ_ERROR_FIELD: RefCell<Option<String>> = const { RefCell::new(None) };
     /// PR #29 re-review (P2-1, test only): out-of-window exact prefix sets
     /// actually built (term dictionary unions) on this thread.
     static EXACT_PREFIX_CONSTRUCTIONS: std::cell::Cell<u64> =
@@ -9970,6 +10088,32 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn inject_term_read_error_for_test() {
     TERM_READ_ERROR_INJECTED.with(|cell| cell.set(true));
+}
+
+/// Test hook: make the next checked read of `field`'s postings fail.
+#[cfg(test)]
+pub(crate) fn inject_term_read_error_for_field_for_test(field: &str) {
+    TERM_READ_ERROR_FIELD.with(|cell| *cell.borrow_mut() = Some(field.to_owned()));
+}
+
+fn consume_term_read_error_injection_for_field(field: &str) -> bool {
+    #[cfg(test)]
+    {
+        TERM_READ_ERROR_FIELD.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.as_deref() == Some(field) {
+                *slot = None;
+                true
+            } else {
+                false
+            }
+        })
+    }
+    #[cfg(not(test))]
+    {
+        let _ = field;
+        false
+    }
 }
 
 fn consume_term_read_error_injection() -> bool {

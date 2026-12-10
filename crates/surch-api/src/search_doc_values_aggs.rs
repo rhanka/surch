@@ -301,7 +301,12 @@ pub(super) fn run_doc_values_aggregations(
             let mapping = reader.mapping();
             let mut results: Vec<(String, AggResult)> = Vec::with_capacity(request.aggs.len());
             for (name, spec) in &request.aggs {
-                let Some(result) = aggregate(&reader, spec, &sources, &scope, mapping) else {
+                // Round-4 P0-1: a failed read of an aggregated field's
+                // postings propagates as the 500 out of this path —
+                // never a partial bucket with 200, and never the
+                // general `_source` hydration as a retry (the caller
+                // propagates the error the same way).
+                let Some(result) = aggregate(&reader, spec, &sources, &scope, mapping)? else {
                     return Ok(None);
                 };
                 results.push((name.clone(), result));
@@ -461,13 +466,16 @@ impl<'r> FieldWalks<'r> {
 /// Per ordinal value of `field` over the matched documents, with its
 /// document count (and the per-document ordinals for a composite source),
 /// walked once per request within the memo budget of [`FieldWalks`].
+/// `Err` is a failed postings read of the aggregated field (round-4
+/// P0-1): the caller answers the 500, never a partial bucket and never
+/// a `_source` retry after the error.
 fn field_walk<'s>(
     reader: &IndexReader<'_>,
     field: &'s str,
     source: DocValuesSource,
     scope: &Scope<'s>,
     composite: bool,
-) -> Option<FieldWalk> {
+) -> Result<Option<FieldWalk>, OpenSearchError> {
     let walks = &scope.walks;
     let left = {
         let mut all = walks.left.borrow_mut();
@@ -484,7 +492,10 @@ fn field_walk<'s>(
         _ => {
             let ordinals = composite
                 || (left.composite > 0 && walks.kept_ordinals() < walks.max_kept_ordinals);
-            walk_field(reader, field, source, scope, ordinals)?
+            let Some(walk) = walk_field(reader, field, source, scope, ordinals)? else {
+                return Ok(None);
+            };
+            walk
         }
     };
     let budget = memo_max_bytes();
@@ -512,7 +523,7 @@ fn field_walk<'s>(
         };
         walks.done.borrow_mut().insert(field, kept);
     }
-    Some(walk)
+    Ok(Some(walk))
 }
 
 fn walk_field(
@@ -521,29 +532,29 @@ fn walk_field(
     source: DocValuesSource,
     scope: &Scope<'_>,
     with_ordinals: bool,
-) -> Option<FieldWalk> {
+) -> Result<Option<FieldWalk>, OpenSearchError> {
     let matched = scope.matched;
     if matched.is_empty() {
         // Nothing to count (e.g. every candidate under `min_score`): the
         // `_source` path sees no document either.
-        return Some(FieldWalk {
+        return Ok(Some(FieldWalk {
             values: Rc::new(Vec::new()),
             counts: Rc::new(Vec::new()),
             doc_ordinals: with_ordinals.then(|| Rc::new(Vec::new())),
-        });
+        }));
     }
     if let (true, false, Some(kind)) = (scope.whole_index, with_ordinals, source) {
         if let Some((values, counts)) = reader.doc_value_frequencies(field, kind) {
-            return Some(FieldWalk {
+            return Ok(Some(FieldWalk {
                 values: Rc::new(values),
                 counts: Rc::new(counts),
                 doc_ordinals: None,
-            });
+            }));
         }
     }
     let mut counts: Vec<u64> = Vec::new();
     let mut doc_ordinals = with_ordinals.then(|| vec![0u32; matched.len() as usize]);
-    let values = reader.for_each_doc_value(field, source, matched, |doc, ordinal| {
+    let Some(values) = reader.for_each_doc_value(field, source, matched, |doc, ordinal| {
         let slot = ordinal as usize;
         if slot >= counts.len() {
             counts.resize(slot + 1, 0);
@@ -552,13 +563,16 @@ fn walk_field(
         if let Some(doc_ordinals) = doc_ordinals.as_mut() {
             doc_ordinals[doc as usize] = ordinal + 1;
         }
-    })?;
+    })?
+    else {
+        return Ok(None);
+    };
     counts.resize(values.len(), 0);
-    Some(FieldWalk {
+    Ok(Some(FieldWalk {
         values: Rc::new(values),
         counts: Rc::new(counts),
         doc_ordinals: doc_ordinals.map(Rc::new),
-    })
+    }))
 }
 
 fn aggregate<'s>(
@@ -567,18 +581,23 @@ fn aggregate<'s>(
     sources: &BTreeMap<&str, DocValuesSource>,
     scope: &Scope<'s>,
     mapping: &IndexMapping,
-) -> Option<AggResult> {
+) -> Result<Option<AggResult>, OpenSearchError> {
     let no_projections = SubfieldProjections::default();
     match spec {
         AggSpec::Terms { field, size } => {
-            let walk = field_walk(reader, field, *sources.get(field.as_str())?, scope, false)?;
+            let Some(source) = sources.get(field.as_str()).copied() else {
+                return Ok(None);
+            };
+            let Some(walk) = field_walk(reader, field, source, scope, false)? else {
+                return Ok(None);
+            };
             let mut by_key: BTreeMap<TermsKey, (Value, u64)> = BTreeMap::new();
             for (value, &count) in walk.values.iter().zip(walk.counts.iter()) {
                 if count > 0 {
                     record_terms_count(&mut by_key, value, count);
                 }
             }
-            Some(finish_terms_aggregation(by_key, *size))
+            Ok(Some(finish_terms_aggregation(by_key, *size)))
         }
         AggSpec::DateHistogram {
             field,
@@ -587,7 +606,12 @@ fn aggregate<'s>(
         } => {
             let view = FieldValueView::new(field, Some(mapping), &no_projections);
             let field_format = view.date_format_or_default().to_owned();
-            let walk = field_walk(reader, field, *sources.get(field.as_str())?, scope, false)?;
+            let Some(source) = sources.get(field.as_str()).copied() else {
+                return Ok(None);
+            };
+            let Some(walk) = field_walk(reader, field, source, scope, false)? else {
+                return Ok(None);
+            };
             let mut by_bucket: BTreeMap<i64, u64> = BTreeMap::new();
             for (value, &count) in walk.values.iter().zip(walk.counts.iter()) {
                 if count == 0 {
@@ -599,14 +623,19 @@ fn aggregate<'s>(
                         .or_insert(0) += count;
                 }
             }
-            Some(finish_date_histogram_aggregation(
+            Ok(Some(finish_date_histogram_aggregation(
                 &by_bucket,
                 *calendar_interval,
                 format.as_deref().unwrap_or(&field_format),
-            ))
+            )))
         }
         AggSpec::Cardinality { field } => {
-            let walk = field_walk(reader, field, *sources.get(field.as_str())?, scope, false)?;
+            let Some(source) = sources.get(field.as_str()).copied() else {
+                return Ok(None);
+            };
+            let Some(walk) = field_walk(reader, field, source, scope, false)? else {
+                return Ok(None);
+            };
             let distinct: BTreeSet<TermsKey> = walk
                 .values
                 .iter()
@@ -614,9 +643,9 @@ fn aggregate<'s>(
                 .filter(|(value, count)| **count > 0 && !value.is_null())
                 .map(|(value, _)| TermsKey::from_value(value))
                 .collect();
-            Some(AggResult::Value {
+            Ok(Some(AggResult::Value {
                 value: Value::from(distinct.len() as u64),
-            })
+            }))
         }
         AggSpec::Composite {
             sources: composite_sources,
@@ -661,9 +690,13 @@ fn source_keys<'s>(
     doc_values: DocValuesSource,
     view: &FieldValueView<'_>,
     scope: &Scope<'s>,
-) -> Option<SourceKeys> {
-    let walk = field_walk(reader, source_field(source), doc_values, scope, true)?;
-    let doc_ordinals = walk.doc_ordinals.clone()?;
+) -> Result<Option<SourceKeys>, OpenSearchError> {
+    let Some(walk) = field_walk(reader, source_field(source), doc_values, scope, true)? else {
+        return Ok(None);
+    };
+    let Some(doc_ordinals) = walk.doc_ordinals.clone() else {
+        return Ok(None);
+    };
     let values = &walk.values;
     // Ordinal -> key id + 1 (`0`: no key, e.g. an unparsable date). Two
     // ordinals with the same key (dates of one month) share a key id.
@@ -700,11 +733,11 @@ fn source_keys<'s>(
             }
         });
     }
-    Some(SourceKeys {
+    Ok(Some(SourceKeys {
         keys,
         ordinal_keys,
         doc_ordinals,
-    })
+    }))
 }
 
 fn composite<'s>(
@@ -715,10 +748,10 @@ fn composite<'s>(
     sources: &BTreeMap<&str, DocValuesSource>,
     scope: &Scope<'s>,
     mapping: &IndexMapping,
-) -> Option<AggResult> {
+) -> Result<Option<AggResult>, OpenSearchError> {
     let matched = scope.matched;
     if composite_sources.is_empty() || composite_sources.len() > MAX_COMPOSITE_SOURCES {
-        return None;
+        return Ok(None);
     }
     let no_projections = SubfieldProjections::default();
     let views: Vec<FieldValueView<'_>> = composite_sources
@@ -726,20 +759,25 @@ fn composite<'s>(
         .map(|source| FieldValueView::new(source_field(source), Some(mapping), &no_projections))
         .collect();
     if matched.is_empty() {
-        return Some(finish_composite_aggregation(
+        return Ok(Some(finish_composite_aggregation(
             CompositeCounts::new(),
             composite_sources,
             &views,
             size,
             after,
-        ));
+        )));
     }
     let fields: Vec<&str> = composite_sources.iter().map(source_field).collect();
     scope.walks.release_ordinals_except(&fields);
     let mut per_source: Vec<SourceKeys> = Vec::with_capacity(composite_sources.len());
     for (source, view) in composite_sources.iter().zip(&views) {
-        let doc_values = *sources.get(source_field(source))?;
-        per_source.push(source_keys(reader, source, doc_values, view, scope)?);
+        let Some(doc_values) = sources.get(source_field(source)).copied() else {
+            return Ok(None);
+        };
+        let Some(keys) = source_keys(reader, source, doc_values, view, scope)? else {
+            return Ok(None);
+        };
+        per_source.push(keys);
     }
 
     // Count each tuple of key ids: dense table when small, hash map else.
@@ -803,11 +841,11 @@ fn composite<'s>(
         }
         counts.entry(key).or_insert_with(|| (shown, 0)).1 += count;
     }
-    Some(finish_composite_aggregation(
+    Ok(Some(finish_composite_aggregation(
         counts,
         composite_sources,
         &views,
         size,
         after,
-    ))
+    )))
 }

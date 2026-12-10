@@ -6,7 +6,7 @@ use axum::{
 };
 use serde::Serialize;
 use serde_json::Value;
-use surch_index::mapping::IndexMapping;
+use surch_index::mapping::{AnalyzerName, FieldType, IndexMapping, ResolvedAnalyzer};
 use surch_index::roaring::RoaringDocSet;
 
 use crate::{
@@ -231,13 +231,23 @@ fn count_query_matches(
 /// when the clause is postings-resolvable (`term`, exact `prefix`, or a
 /// `bool.must` of those). `Ok(None)` = not resolvable here (the caller
 /// keeps its current path); `Err` = a failed exact-prefix read (P1-4).
+///
+/// Round-4 P0-2: a clause is resolved by its postings only when they
+/// provably equal the [`query_matches`] `_source` predicate the plain
+/// path evaluates (see [`term_clause_fully_resolved`] /
+/// [`prefix_clause_fully_resolved`]). Otherwise the clause stays a
+/// residual check on the candidates and no postings are read for it.
 fn resolve_count_clause(
     state: &AppState,
     index: &str,
     clause: &CountQuery,
+    mapping: &IndexMapping,
 ) -> Result<Option<RoaringDocSet>, OpenSearchError> {
     match clause {
         CountQuery::Term { field, value } => {
+            if !term_clause_fully_resolved(state, index, mapping, field, value) {
+                return Ok(None);
+            }
             // P0-1: checked read — a failed `term` postings read in an
             // exact intersection is the ES-shaped 500, never a partial
             // count answered with 200.
@@ -249,14 +259,168 @@ fn resolve_count_clause(
             Ok(Some(RoaringDocSet::from_sorted(&ids)))
         }
         CountQuery::Prefix { field, value } => {
+            if !prefix_clause_fully_resolved(state, index, mapping, field, value) {
+                return Ok(None);
+            }
             match state.exact_prefix_doc_set(index, field, value) {
                 Ok(set) => Ok(set),
                 Err(error) => Err(prefix_read_error(index, field, value, error)),
             }
         }
-        CountQuery::BoolMust(nested) => intersect_candidate_sets(state, index, nested),
+        CountQuery::BoolMust(nested) => intersect_candidate_sets(state, index, nested, mapping),
         _ => Ok(None),
     }
+}
+
+/// Largest field dictionary the P0-2 equivalence gate enumerates to
+/// prove a clause's postings equal its `_source` predicate over the
+/// actual stored values. Above it the clause stays residual.
+const COUNT_DICTIONARY_MAX_TERMS: usize = 262_144;
+
+/// Whether the postings of `term {field, value}` provably equal
+/// [`term_field_matches`] over every `_source` in the index, so a mixed
+/// count may drop the clause's residual check (round-4 P0-2).
+///
+/// The postings lookup term is `term_query_value` — on a `text` field
+/// the FIRST analysed token, so `term NOM "dupont martin"` reads the
+/// `dupont` postings while the `_source` predicate, comparing whole
+/// normalized tokens, matches nothing (the review scenario: main and
+/// Elasticsearch count 0, the ungated mixed count counted 1). Case and
+/// accents diverge the same way whenever the index analyzer and
+/// `normalize_text` fold differently, and a normalizer rewrites stored
+/// values before indexing, so dictionary terms no longer are the
+/// stored values. The gate therefore admits only verbatim-indexed
+/// scalar types (keyword / date / numeric / boolean) with the builtin
+/// keyword analyzer, no normalizer and no `ignore_above`, a value that
+/// is already its own normalized single token and its own posting
+/// term — and then still proves, over the actual dictionary (which for
+/// these fields IS the set of stored values), that the predicate and
+/// the postings agree on every term: a stored `M` beside a query `m`
+/// declines here, as does any multi-token stored value.
+fn term_clause_fully_resolved(
+    state: &AppState,
+    index: &str,
+    mapping: &IndexMapping,
+    field: &str,
+    value: &str,
+) -> bool {
+    if field.contains('.') {
+        return false;
+    }
+    let Some(fm) = mapping.resolve_field(field) else {
+        return false;
+    };
+    if !matches!(
+        fm.field_type,
+        FieldType::Keyword
+            | FieldType::Date
+            | FieldType::Integer
+            | FieldType::Long
+            | FieldType::Short
+            | FieldType::Byte
+            | FieldType::Float
+            | FieldType::Double
+            | FieldType::Boolean
+    ) {
+        return false;
+    }
+    if fm.normalizer.is_some() || fm.custom_normalizer.is_some() || fm.ignore_above.is_some() {
+        return false;
+    }
+    if !matches!(
+        mapping.index_analyzer(field),
+        ResolvedAnalyzer::Builtin(AnalyzerName::Keyword)
+    ) {
+        return false;
+    }
+    let posting_term = mapping.term_query_value(field, value);
+    let source_query = normalize_text(value);
+    if posting_term != value || source_query != posting_term {
+        return false;
+    }
+    if tokenize_for_search(value) != [source_query.clone()] {
+        return false;
+    }
+    if mapping.ignores_value(field, value) {
+        return false;
+    }
+    // Doc-level shape: the dictionary proof below is per term, so it is
+    // sound only when every stored value produced exactly the term(s)
+    // the predicate reads — no array/object value flattened element-wise
+    // into the postings while `term_field_matches` reads no text from it.
+    if !state.count_resolution_shape_proven(index, field) {
+        return false;
+    }
+    let Some(terms) = state.dictionary_terms_up_to(index, field, COUNT_DICTIONARY_MAX_TERMS) else {
+        return false;
+    };
+    terms.iter().all(|term| {
+        tokenize_for_search(term)
+            .iter()
+            .any(|token| token == &source_query)
+            == (term == &posting_term)
+    })
+}
+
+/// Whether the exact-prefix postings of `prefix {field, value}`
+/// provably equal [`prefix_field_matches`] over every `_source` in the
+/// index (round-4 P0-2, the prefix twin of
+/// [`term_clause_fully_resolved`]): the normalized prefix must be its
+/// own posting prefix and a single token, the field must carry no
+/// normalizer / `ignore_above` and a builtin index analyzer, and every
+/// dictionary term must agree — the predicate sees a token starting
+/// with the prefix exactly when the term does. A multi-token or
+/// punctuation-bearing prefix, an accented prefix on an analyzer that
+/// keeps accents, or a stored value whose tokens straddle the prefix
+/// all decline here and stay residual checks.
+fn prefix_clause_fully_resolved(
+    state: &AppState,
+    index: &str,
+    mapping: &IndexMapping,
+    field: &str,
+    prefix: &str,
+) -> bool {
+    if field.contains('.') {
+        return false;
+    }
+    let Some(fm) = mapping.resolve_field(field) else {
+        return false;
+    };
+    if matches!(
+        fm.field_type,
+        FieldType::GeoPoint | FieldType::Object | FieldType::Array | FieldType::Unknown
+    ) {
+        return false;
+    }
+    if fm.normalizer.is_some() || fm.custom_normalizer.is_some() || fm.ignore_above.is_some() {
+        return false;
+    }
+    if !matches!(mapping.index_analyzer(field), ResolvedAnalyzer::Builtin(_)) {
+        return false;
+    }
+    let source_prefix = normalize_text(prefix);
+    let posting_prefix = mapping.term_query_value(field, prefix);
+    if source_prefix.is_empty() || posting_prefix != source_prefix {
+        return false;
+    }
+    if tokenize_for_search(prefix) != [source_prefix.clone()] {
+        return false;
+    }
+    // Doc-level shape, as in [`term_clause_fully_resolved`]: no object or
+    // non-scalar-array value whose flattened terms the predicate cannot
+    // read back element-wise.
+    if !state.count_resolution_shape_proven(index, field) {
+        return false;
+    }
+    let Some(terms) = state.dictionary_terms_up_to(index, field, COUNT_DICTIONARY_MAX_TERMS) else {
+        return false;
+    };
+    terms.iter().all(|term| {
+        tokenize_for_search(term)
+            .iter()
+            .any(|token| token.starts_with(&source_prefix))
+            == term.starts_with(&posting_prefix)
+    })
 }
 
 /// The intersection of the candidate sets of `clauses` as one roaring set,
@@ -267,10 +431,11 @@ fn intersect_candidate_sets(
     state: &AppState,
     index: &str,
     clauses: &[CountQuery],
+    mapping: &IndexMapping,
 ) -> Result<Option<RoaringDocSet>, OpenSearchError> {
     let mut sets: Vec<RoaringDocSet> = Vec::with_capacity(clauses.len());
     for clause in clauses {
-        match resolve_count_clause(state, index, clause)? {
+        match resolve_count_clause(state, index, clause, mapping)? {
             Some(set) => sets.push(set),
             None => return Ok(None),
         }
@@ -298,9 +463,11 @@ fn intersect_candidate_sets(
 const COUNT_CANDIDATE_BATCH: usize = 4096;
 
 /// PR #29 review #13.92 (P1-3): count a `bool.must`. The postings-
-/// resolvable clauses (`term`, exact `prefix`, nested such bools) keep
-/// their intersected candidate set; the remaining clauses are evaluated
-/// ONLY on those candidates, hydrated in bounded batches — never
+/// resolvable clauses (`term`, exact `prefix`, nested such bools —
+/// each only when its postings provably equal its `_source` predicate,
+/// round-4 P0-2) keep their intersected candidate set; the remaining
+/// clauses are evaluated ONLY on those candidates, hydrated in
+/// bounded batches streamed from the intersection — never
 /// `state.documents(index)` over the whole index while any resolvable
 /// clause exists. With no resolvable clause the `_source` path below is
 /// the only option left. A failed read in a resolvable clause
@@ -315,7 +482,7 @@ fn count_bool_must(
     let mut sets: Vec<RoaringDocSet> = Vec::new();
     let mut remaining: Vec<&CountQuery> = Vec::new();
     for clause in clauses {
-        match resolve_count_clause(state, index, clause)? {
+        match resolve_count_clause(state, index, clause, mapping)? {
             Some(set) => sets.push(set),
             None => remaining.push(clause),
         }
@@ -342,25 +509,59 @@ fn count_bool_must(
             plafond,
         ));
     }
-    let candidate_ids: Vec<u32> = smallest
+    // Round-4 P2: stream the candidates out of the intersection
+    // iterator into one bounded hydration batch at a time — never a
+    // full `Vec<u32>` of every candidate (28.9 M ids were ~110 MiB).
+    let mut count: u64 = 0;
+    let mut batch: Vec<u32> = Vec::with_capacity(COUNT_CANDIDATE_BATCH);
+    let mut stop = false;
+    for id in smallest
         .iter()
         .filter(|id| rest.iter().all(|set| set.contains(*id)))
-        .collect();
-    let mut count: u64 = 0;
-    'batches: for chunk in candidate_ids.chunks(COUNT_CANDIDATE_BATCH) {
-        for (_, source) in state.sources_with_internal_ids(index, chunk) {
-            if remaining
-                .iter()
-                .all(|clause| query_matches(clause, &source, mapping))
-            {
-                count += 1;
-                if plafond.is_some_and(|limit| count >= limit) {
-                    break 'batches;
-                }
+    {
+        batch.push(id);
+        if batch.len() == COUNT_CANDIDATE_BATCH {
+            stop = count_residual_batch(
+                state, index, &batch, &remaining, mapping, plafond, &mut count,
+            );
+            batch.clear();
+            if stop {
+                break;
             }
         }
     }
+    if !stop && !batch.is_empty() {
+        count_residual_batch(
+            state, index, &batch, &remaining, mapping, plafond, &mut count,
+        );
+    }
     Ok(count)
+}
+
+/// Hydrate one bounded batch of mixed-count candidates and count those
+/// satisfying every residual clause. Returns `true` once the plafond
+/// is reached (the caller stops streaming).
+fn count_residual_batch(
+    state: &AppState,
+    index: &str,
+    batch: &[u32],
+    remaining: &[&CountQuery],
+    mapping: &IndexMapping,
+    plafond: Option<u64>,
+    count: &mut u64,
+) -> bool {
+    for (_, source) in state.sources_with_internal_ids(index, batch) {
+        if remaining
+            .iter()
+            .all(|clause| query_matches(clause, &source, mapping))
+        {
+            *count += 1;
+            if plafond.is_some_and(|limit| *count >= limit) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn parse_count_request(body: &str) -> Result<CountRequest, OpenSearchError> {
@@ -789,5 +990,286 @@ mod c1_comptage_tests {
             compte, 10,
             "le balayage doit cesser au plafond, pas compter les {total} documents"
         );
+    }
+}
+
+/// Round-4 P0-2: a mixed `/_count` (resolvable clauses + residual
+/// clauses) must give the same nominal result as the plain whole-index
+/// `_source` count (the `main` behaviour, which is also Elasticsearch
+/// on the review scenario): a clause counts as resolved by its
+/// postings only when they provably equal the `_source` predicate
+/// ([`super::query_matches`]), otherwise it stays a residual check on
+/// the candidates. Every case is asserted against that brute force.
+#[cfg(test)]
+mod p0_2_mixed_count_tests {
+    use serde_json::{json, Value};
+
+    use super::{
+        count_query_matches, prefix_clause_fully_resolved, query_matches,
+        term_clause_fully_resolved, CountQuery,
+    };
+    use crate::state::{AppState, DocumentWriteOperation};
+
+    fn etat(index: &str, docs: Vec<Value>) -> AppState {
+        let mapping = surch_index::mapping::IndexMapping::from_properties_value(&json!({
+            "NOM": {"type": "text"},
+            "PRENOM": {"type": "text"},
+            "DATE_NAISSANCE": {"type": "text", "index_prefixes": {"min_chars": 4, "max_chars": 6}},
+            "SEXE": {"type": "keyword"},
+            "CODE": {"type": "keyword", "normalizer": "norm"},
+            "PAYS": {"type": "keyword"},
+        }))
+        .expect("valid mapping");
+        let state = AppState::default();
+        state.create_index(index, Some(mapping), json!({}), Default::default());
+        let mut operations = Vec::with_capacity(docs.len());
+        for (id, source) in docs.into_iter().enumerate() {
+            operations.push(DocumentWriteOperation::Index {
+                index: index.to_owned(),
+                id: id.to_string(),
+                source,
+                status: 201,
+            });
+        }
+        for chunk in operations.chunks(1_500) {
+            state.apply_document_writes(chunk.to_vec());
+        }
+        state.refresh_index(index);
+        state
+    }
+
+    fn brute_force(state: &AppState, index: &str, query: &CountQuery) -> u64 {
+        let mapping = state.index_mapping(index).expect("mapping");
+        state
+            .documents(index)
+            .iter()
+            .filter(|document| query_matches(query, &document.source, &mapping))
+            .count() as u64
+    }
+
+    fn mixed(clause: CountQuery) -> CountQuery {
+        CountQuery::BoolMust(vec![
+            clause,
+            CountQuery::Prefix {
+                field: "DATE_NAISSANCE".to_owned(),
+                value: "19".to_owned(),
+            },
+            CountQuery::Exists {
+                field: "PRENOM".to_owned(),
+            },
+        ])
+    }
+
+    #[test]
+    fn mixed_term_clauses_match_the_brute_force() {
+        let index = "mixed-count-p0-2";
+        let docs = vec![
+            json!({"NOM": "dupont", "PRENOM": "jean", "DATE_NAISSANCE": "19500101", "SEXE": "M", "CODE": "Émile", "PAYS": "france"}),
+            json!({"NOM": "martin", "PRENOM": "jean", "DATE_NAISSANCE": "19500101", "SEXE": "F", "CODE": "émile", "PAYS": "espagne"}),
+            json!({"NOM": "Émile", "PRENOM": "jean", "DATE_NAISSANCE": "19600101", "SEXE": "M", "CODE": "durand", "PAYS": "france"}),
+            json!({"NOM": "dupont martin", "PRENOM": "marie", "DATE_NAISSANCE": "19500101", "SEXE": "F", "CODE": "petit", "PAYS": "france"}),
+            json!({"NOM": "DUPONT", "DATE_NAISSANCE": "20000101", "SEXE": "M", "CODE": "petit", "PAYS": "france"}),
+            json!({"NOM": "durand", "DATE_NAISSANCE": "19500101", "SEXE": "F", "CODE": "petit", "PAYS": "espagne"}),
+        ];
+        let state = etat(index, docs);
+        let mapping = state.index_mapping(index).expect("mapping");
+
+        // The gate itself: only the lowercase-keyword identity resolves.
+        for (field, value, expected) in [
+            ("NOM", "dupont", false),
+            ("NOM", "dupont martin", false),
+            ("SEXE", "M", false),
+            ("SEXE", "m", false),
+            ("CODE", "emile", false),
+            ("PAYS", "france", true),
+            ("PAYS", "France", false),
+        ] {
+            assert_eq!(
+                term_clause_fully_resolved(&state, index, &mapping, field, value),
+                expected,
+                "term gate {field}={value:?}"
+            );
+        }
+        for (field, value, expected) in [
+            ("DATE_NAISSANCE", "19", true),
+            ("NOM", "em", false),
+            ("NOM", "ém", false),
+            ("NOM", "dupont martin", false),
+            ("SEXE", "m", false),
+            ("SEXE", "M", false),
+        ] {
+            assert_eq!(
+                prefix_clause_fully_resolved(&state, index, &mapping, field, value),
+                expected,
+                "prefix gate {field}={value:?}"
+            );
+        }
+
+        let term = |field: &str, value: &str| CountQuery::Term {
+            field: field.to_owned(),
+            value: value.to_owned(),
+        };
+        // (clause, expected brute-force count over the mixed bool)
+        let cases: Vec<(CountQuery, u64)> = vec![
+            // Review scenario: multi-token value on a text field.
+            (term("NOM", "dupont martin"), 0),
+            // Case, on text and on keyword (both directions).
+            (term("NOM", "DUPONT"), 2),
+            (term("NOM", "dupont"), 2),
+            (term("SEXE", "M"), 2),
+            (term("SEXE", "m"), 2),
+            // Accents, on text and on a normalizer keyword.
+            (term("NOM", "emile"), 1),
+            (term("NOM", "émile"), 1),
+            (term("CODE", "emile"), 2),
+            (term("CODE", "ÉMILE"), 2),
+            // Keyword without normalizer, resolved by postings.
+            (term("PAYS", "france"), 3),
+            (term("PAYS", "France"), 3),
+        ];
+        for (clause, expected) in cases {
+            let query = mixed(clause);
+            let brute = brute_force(&state, index, &query);
+            assert_eq!(brute, expected, "brute force {query:?}");
+            let counted =
+                count_query_matches(&state, index, &query, None).expect("mixed count succeeds");
+            assert_eq!(counted, brute, "mixed count {query:?}");
+        }
+
+        // An accented prefix on a text field, beside a resolved term:
+        // residual on the term's candidates, brute-force result.
+        let query = CountQuery::BoolMust(vec![
+            CountQuery::Prefix {
+                field: "NOM".to_owned(),
+                value: "em".to_owned(),
+            },
+            term("PAYS", "france"),
+            CountQuery::Exists {
+                field: "PRENOM".to_owned(),
+            },
+        ]);
+        let brute = brute_force(&state, index, &query);
+        assert_eq!(brute, 1, "accented prefix brute force");
+        assert_eq!(
+            count_query_matches(&state, index, &query, None).expect("mixed count succeeds"),
+            brute,
+            "accented prefix mixed count"
+        );
+    }
+
+    /// Round-4 P2: the mixed count streams its candidates into bounded
+    /// 4096 batches (no full id vector); 9 000 candidates cross several
+    /// batches, residual included, and a plafond stops mid-stream.
+    #[test]
+    fn mixed_count_streams_across_several_batches() {
+        let index = "mixed-count-batches";
+        let docs: Vec<Value> = (0..9_000)
+            .map(|i| {
+                json!({
+                    "NOM": "dupont",
+                    "PRENOM": "jean",
+                    "DATE_NAISSANCE": format!("19{:02}0101", i % 90 + 10),
+                    "SEXE": if i % 2 == 0 { "M" } else { "F" },
+                    "CODE": "petit",
+                    "PAYS": "france",
+                })
+            })
+            .collect();
+        let state = etat(index, docs);
+
+        let all = CountQuery::BoolMust(vec![
+            CountQuery::Prefix {
+                field: "DATE_NAISSANCE".to_owned(),
+                value: "19".to_owned(),
+            },
+            CountQuery::Exists {
+                field: "PRENOM".to_owned(),
+            },
+        ]);
+        assert_eq!(brute_force(&state, index, &all), 9_000);
+        assert_eq!(
+            count_query_matches(&state, index, &all, None).expect("count succeeds"),
+            9_000,
+            "9000 candidates over several 4096 batches"
+        );
+        assert_eq!(
+            count_query_matches(&state, index, &all, Some(5_000)).expect("count succeeds"),
+            5_000,
+            "plafond stops the stream across batches"
+        );
+
+        // A residual term clause evaluated on every streamed batch.
+        let with_term = |value: &str| {
+            CountQuery::BoolMust(vec![
+                CountQuery::Term {
+                    field: "NOM".to_owned(),
+                    value: value.to_owned(),
+                },
+                CountQuery::Prefix {
+                    field: "DATE_NAISSANCE".to_owned(),
+                    value: "19".to_owned(),
+                },
+                CountQuery::Exists {
+                    field: "PRENOM".to_owned(),
+                },
+            ])
+        };
+        assert_eq!(
+            count_query_matches(&state, index, &with_term("dupont martin"), None)
+                .expect("count succeeds"),
+            0,
+            "multi-token residual over several batches"
+        );
+        assert_eq!(
+            count_query_matches(&state, index, &with_term("dupont"), None).expect("count succeeds"),
+            9_000,
+            "single-token residual over several batches"
+        );
+    }
+
+    /// Round-4 P0-2 (shape hardening): the per-term dictionary proof is
+    /// not doc-level sound when a value is an array — indexing flattens
+    /// it element-wise into the postings while the `term` `_source`
+    /// predicate reads no text from an array. The mixed count must keep
+    /// such a clause residual and match the brute force; a flat scalar
+    /// array on the prefix field still resolves, because the `prefix`
+    /// predicate reads arrays element-wise like the postings.
+    #[test]
+    fn mixed_count_array_values_stay_residual() {
+        let index = "mixed-count-arrays";
+        let docs = vec![
+            json!({"NOM": "dupont", "PRENOM": "jean", "DATE_NAISSANCE": "19500101", "SEXE": "M", "CODE": "petit", "PAYS": "france"}),
+            json!({"NOM": "dupont", "PRENOM": "jean", "DATE_NAISSANCE": "19500101", "SEXE": "M", "CODE": "petit", "PAYS": ["france"]}),
+            json!({"NOM": "dupont", "PRENOM": "jean", "DATE_NAISSANCE": ["19500101"], "SEXE": "M", "CODE": "petit", "PAYS": ["espagne"]}),
+        ];
+        let state = etat(index, docs);
+        let mapping = state.index_mapping(index).expect("mapping");
+
+        assert!(
+            !term_clause_fully_resolved(&state, index, &mapping, "PAYS", "france"),
+            "array-carrying keyword field must not resolve by postings"
+        );
+        assert!(
+            prefix_clause_fully_resolved(&state, index, &mapping, "DATE_NAISSANCE", "19"),
+            "flat scalar array on the text prefix field still resolves"
+        );
+
+        let term = |field: &str, value: &str| CountQuery::Term {
+            field: field.to_owned(),
+            value: value.to_owned(),
+        };
+        for clause in [term("PAYS", "france"), term("PAYS", "espagne")] {
+            let query = mixed(clause);
+            let brute = brute_force(&state, index, &query);
+            assert_eq!(
+                count_query_matches(&state, index, &query, None).expect("mixed count succeeds"),
+                brute,
+                "array term mixed count {query:?}"
+            );
+        }
+        // The scalar doc counts, the array doc does not (brute force),
+        // and the DATE flat-array doc is a prefix candidate either way.
+        let query = mixed(term("PAYS", "france"));
+        assert_eq!(brute_force(&state, index, &query), 1);
     }
 }
