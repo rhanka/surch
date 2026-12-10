@@ -147,6 +147,7 @@ async fn sorted_match_all_walk_equals_the_general_path() {
             let request = parse_search_request(shape).expect("parses");
             let fast =
                 run_sorted_match_all_top(&state, &indices, &request, std::time::Instant::now())
+                    .expect("walk read")
                     .unwrap_or_else(|| panic!("{layout:?}: the walk declined {shape}"));
             // `min_score` makes the walk decline; every hit scores the
             // `match_all` constant 1.0 >= 0, so the general path answers
@@ -159,9 +160,10 @@ async fn sorted_match_all_walk_equals_the_general_path() {
                 &general_request,
                 std::time::Instant::now()
             )
+            .expect("walk read")
             .is_none());
             let general = run_search_paths(&state, &indices, &general_request)
-                .expect("the general path answers");
+                .expect("general path succeeds");
             assert_eq!(serialized(fast), serialized(general), "{layout:?}: {shape}");
         }
     }
@@ -184,6 +186,7 @@ async fn sorted_match_all_walk_declines_other_shapes() {
         let request = parse_search_request(shape).expect("parses");
         assert!(
             run_sorted_match_all_top(&state, &indices, &request, std::time::Instant::now())
+                .expect("walk read")
                 .is_none(),
             "{shape}"
         );

@@ -163,6 +163,24 @@ async fn record(router: &Router, calls: &[Call]) -> Vec<(u16, Vec<u8>)> {
     out
 }
 
+/// An in-window prefix read fault must surface as the typed
+/// `prefix_read_error` 500 (`search_phase_execution_exception` naming the
+/// field and the prefix), never as a caught panic and never as a 200.
+fn assert_typed_prefix_read_error(error: &Value, body: &str) {
+    assert_eq!(
+        error["type"],
+        json!("search_phase_execution_exception"),
+        "typed prefix read error: {body}"
+    );
+    let reason = error["failed_shards"][0]["reason"]["reason"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        reason.contains("failed to read postings for exact prefix [BIRTH="),
+        "typed prefix read reason: {body}"
+    );
+}
+
 fn assert_same(label: &str, calls: &[Call], left: &[(u16, Vec<u8>)], right: &[(u16, Vec<u8>)]) {
     assert_eq!(left.len(), right.len());
     for ((call, left), right) in calls.iter().zip(left).zip(right) {
@@ -608,9 +626,10 @@ async fn id_maps_on_disk_answer_fail_and_write_like_the_heap() {
     );
 
     // Memory lot M3: prefix postings on disk. A storage fault on the state
-    // file fails the prefix queries (generic 500, the failing `_msearch`
-    // item only), is never cached, and the answers match the heap under a
-    // cache of 0 and of 64 MiB, cold and warm, with concurrent queries.
+    // file fails the prefix queries with the typed `prefix_read_error` 500
+    // (the failing `_msearch` item only), is never cached, and the answers
+    // match the heap under a cache of 0 and of 64 MiB, cold and warm, with
+    // concurrent queries.
     let prefixed: Vec<usize> = calls
         .iter()
         .enumerate()
@@ -637,11 +656,13 @@ async fn id_maps_on_disk_answer_fail_and_write_like_the_heap() {
         .unwrap();
     let in_postings = Call::search(json!({"query": {"prefix": {"BIRTH": "1955"}}, "size": 7}));
     let (status, body) = send(&router, &in_postings).await;
+    let answer = serde_json::from_slice::<Value>(&body).unwrap();
     let body = String::from_utf8_lossy(&body).into_owned();
     assert_eq!(
         status, 500,
         "prefix query on a truncated state file: {body}"
     );
+    assert_typed_prefix_read_error(&answer["error"], &body);
     assert!(
         !body.contains(&m3_dir.path().display().to_string()),
         "no server path in the answer: {body}"
@@ -660,8 +681,10 @@ async fn id_maps_on_disk_answer_fail_and_write_like_the_heap() {
     };
     let (status, body) = send(&router, &msearch).await;
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let body_text = String::from_utf8_lossy(&body).into_owned();
     let items = serde_json::from_slice::<Value>(&body).unwrap()["responses"].clone();
     assert_eq!(items[0]["status"], json!(500), "failing item: {items}");
+    assert_typed_prefix_read_error(&items[0]["error"], &body_text);
     assert_eq!(
         items[1]["status"],
         json!(200),
