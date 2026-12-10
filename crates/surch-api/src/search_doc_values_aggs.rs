@@ -34,8 +34,8 @@ use super::{
     finish_terms_aggregation, matches_every_document, posting_candidates, record_terms_count,
     resolve_total_hits, round_days_to_interval, score_for_query, scoring_needs_source, AggResult,
     AggSpec, AggregationResults, CandidateCtx, Candidates, CompositeCounts, CompositeSource,
-    CompositeSourceKind, FieldValueView, ScoringArena, SearchRequest, SearchResponse,
-    SearchScoringContext, SubfieldProjections, TermsKey, MILLIS_PER_DAY,
+    CompositeSourceKind, FieldValueView, OpenSearchError, ScoringArena, SearchRequest,
+    SearchResponse, SearchScoringContext, SubfieldProjections, TermsKey, MILLIS_PER_DAY,
 };
 use crate::state::{AppState, DocBitSet, DocValueKind, IndexReader};
 
@@ -165,15 +165,15 @@ pub(super) fn run_doc_values_aggregations(
     constant_score: Option<f64>,
     scoring_enabled: bool,
     started_at: Instant,
-    resolved: &mut Option<Candidates>,
-) -> Option<SearchResponse> {
+    resolved: &mut Option<super::ResolvedCandidates>,
+) -> Result<Option<SearchResponse>, OpenSearchError> {
     let forced = match override_mode() {
-        Some(false) => return None,
+        Some(false) => return Ok(None),
         Some(true) => true,
         None => false,
     };
     if indices.len() != 1 || request.aggs.is_empty() || request.size != Some(0) {
-        return None;
+        return Ok(None);
     }
     let index = indices[0].as_str();
     let query = request.query.as_ref();
@@ -181,11 +181,11 @@ pub(super) fn run_doc_values_aggregations(
     let every_document = query.is_none_or(matches_every_document);
     let ctx = CandidateCtx::new(state, index);
     if !every_document && !query.is_some_and(|query| candidate_set_is_exact(query, &ctx)) {
-        return None;
+        return Ok(None);
     }
     let score_each = min_score.is_some() && constant_score.is_none();
     if score_each && query.is_some_and(|query| scoring_needs_source(query, &ctx)) {
-        return None;
+        return Ok(None);
     }
     // A source-independent score is a sum of non-negative terms (boosts
     // are parsed `>= 0`, BM25 weights and fuzzy similarities are clamped
@@ -206,108 +206,130 @@ pub(super) fn run_doc_values_aggregations(
             })
     });
     if !servable {
-        return None;
+        return Ok(None);
     }
 
     // Candidate ids (internal), `None` = every live document.
     let candidates: Option<Candidates> = match query {
         Some(query) if !every_document => {
-            let candidates = posting_candidates(&ctx, query, None)?;
+            let Some(candidates) = posting_candidates(&ctx, query, None)? else {
+                return Ok(None);
+            };
             if !candidates.exact {
-                *resolved = Some(candidates);
-                return None;
+                *resolved = Some((candidates, ctx.exact_prefix_terms.borrow().clone()));
+                return Ok(None);
             }
             Some(candidates)
         }
         _ => None,
     };
 
-    let served = state.with_search_reader(index, |reader| -> Option<SearchResponse> {
-        let reader = reader?;
-        if !reader.index_covers_live_documents() {
-            return None;
-        }
-        let mut sources: BTreeMap<&str, DocValuesSource> = BTreeMap::new();
-        for (_, spec) in &request.aggs {
-            for field in agg_fields(spec) {
-                sources.insert(field, doc_values_source(&reader, field)?);
+    let served = state.with_search_reader(
+        index,
+        |reader| -> Result<Option<SearchResponse>, OpenSearchError> {
+            let Some(reader) = reader else {
+                return Ok(None);
+            };
+            if !reader.index_covers_live_documents() {
+                return Ok(None);
             }
-        }
-        let mut matched = match &candidates {
-            None => reader.live_doc_bitset(),
-            Some(candidates) => reader.live_bitset_of(candidates.ids.iter().copied()),
-        };
-        if !forced && matched.count() <= DOC_VALUES_MIN_MATCHED {
-            return None;
-        }
-
-        if let Some(min) = min_score {
-            match (constant_score, query) {
-                (Some(constant), _) => {
-                    if below_min_score(constant, min) {
-                        matched = DocBitSet::with_len(matched.len());
-                    }
+            let mut sources: BTreeMap<&str, DocValuesSource> = BTreeMap::new();
+            for (_, spec) in &request.aggs {
+                for field in agg_fields(spec) {
+                    let Some(source) = doc_values_source(&reader, field) else {
+                        return Ok(None);
+                    };
+                    sources.insert(field, source);
                 }
-                (None, Some(query)) => {
-                    let ids: Vec<u32> = matched.iter().collect();
-                    let mut arena = ScoringArena::default();
-                    let mut scoring_context = SearchScoringContext::new_prepared(
-                        &reader,
-                        query,
-                        &mut arena,
-                        Some(&ctx.fuzzy_expansions.borrow()),
-                    );
-                    // Link lot 2 (review F3): `ctx` and the reader each read the mapping;
-                    // decline unless every prefix `ctx` declared exact is scorable here.
-                    if !scoring_context.holds_exact_prefixes(query, &ctx) {
-                        return None;
-                    }
-                    scoring_context.prepare_batch(query, &ids);
-                    let mut kept = DocBitSet::with_len(matched.len());
-                    for (slot, &id) in ids.iter().enumerate() {
-                        scoring_context.set_batch_slot(slot);
-                        let score = score_for_query(query, id, &scoring_context, None);
-                        if !below_min_score(score, min) {
-                            kept.insert(id);
+            }
+            let mut matched = match &candidates {
+                None => reader.live_doc_bitset(),
+                Some(candidates) => reader.live_bitset_of(candidates.ids.iter().copied()),
+            };
+            if !forced && matched.count() <= DOC_VALUES_MIN_MATCHED {
+                return Ok(None);
+            }
+
+            if let Some(min) = min_score {
+                match (constant_score, query) {
+                    (Some(constant), _) => {
+                        if below_min_score(constant, min) {
+                            matched = DocBitSet::with_len(matched.len());
                         }
                     }
-                    matched = kept;
+                    (None, Some(query)) => {
+                        let ids: Vec<u32> = matched.iter().collect();
+                        let mut arena = ScoringArena::default();
+                        // P1-4: fallible — a failed exact-prefix read is the
+                        // 500, propagated out of this path (no decline + retry).
+                        let mut scoring_context = SearchScoringContext::new_prepared(
+                            &reader,
+                            query,
+                            &mut arena,
+                            Some(&ctx.fuzzy_expansions.borrow()),
+                            Some(&ctx.exact_prefix_terms.borrow()),
+                        )?;
+                        // Link lot 2 (review F3): `ctx` and the reader each read the mapping;
+                        // decline unless every prefix `ctx` declared exact is scorable here.
+                        if !scoring_context.holds_exact_prefixes(query, &ctx) {
+                            return Ok(None);
+                        }
+                        scoring_context.prepare_batch(query, &ids);
+                        let mut kept = DocBitSet::with_len(matched.len());
+                        for (slot, &id) in ids.iter().enumerate() {
+                            scoring_context.set_batch_slot(slot);
+                            let score = score_for_query(query, id, &scoring_context, None);
+                            if !below_min_score(score, min) {
+                                kept.insert(id);
+                            }
+                        }
+                        matched = kept;
+                    }
+                    (None, None) => {}
                 }
-                (None, None) => {}
             }
-        }
 
-        // Every document the index holds is matched: a top-level field's
-        // per-value counts are its terms' document frequencies.
-        let scope = Scope {
-            matched: &matched,
-            whole_index: candidates.is_none()
-                && !matched.is_empty()
-                && matched.count() == reader.index_live_doc_count(),
-            walks: FieldWalks::for_request(request),
-        };
-        let mapping = reader.mapping();
-        let mut results: Vec<(String, AggResult)> = Vec::with_capacity(request.aggs.len());
-        for (name, spec) in &request.aggs {
-            let result = aggregate(&reader, spec, &sources, &scope, mapping)?;
-            results.push((name.clone(), result));
-        }
+            // Every document the index holds is matched: a top-level field's
+            // per-value counts are its terms' document frequencies.
+            let scope = Scope {
+                matched: &matched,
+                whole_index: candidates.is_none()
+                    && !matched.is_empty()
+                    && matched.count() == reader.index_live_doc_count(),
+                walks: FieldWalks::for_request(request),
+            };
+            let mapping = reader.mapping();
+            let mut results: Vec<(String, AggResult)> = Vec::with_capacity(request.aggs.len());
+            for (name, spec) in &request.aggs {
+                // Round-4 P0-1: a failed read of an aggregated field's
+                // postings propagates as the 500 out of this path —
+                // never a partial bucket with 200, and never the
+                // general `_source` hydration as a retry (the caller
+                // propagates the error the same way).
+                let Some(result) = aggregate(&reader, spec, &sources, &scope, mapping)? else {
+                    return Ok(None);
+                };
+                results.push((name.clone(), result));
+            }
 
-        record_served();
-        let total = matched.count();
-        let mut response = build_search_response_with_total(
-            Vec::new(),
-            resolve_total_hits(total, request.track_total_hits.as_ref()),
-            started_at.elapsed().as_millis() as u64,
-        );
-        response.hits.max_score = None;
-        response.aggregations = Some(AggregationResults(results));
-        Some(response)
-    });
+            record_served();
+            let total = matched.count();
+            let mut response = build_search_response_with_total(
+                Vec::new(),
+                resolve_total_hits(total, request.track_total_hits.as_ref()),
+                started_at.elapsed().as_millis() as u64,
+            );
+            response.hits.max_score = None;
+            response.aggregations = Some(AggregationResults(results));
+            Ok(Some(response))
+        },
+    );
+    let served = served?;
     if served.is_none() {
-        *resolved = candidates;
+        *resolved =
+            candidates.map(|candidates| (candidates, ctx.exact_prefix_terms.borrow().clone()));
     }
-    served
+    Ok(served)
 }
 
 /// The matched documents of one request.
@@ -444,13 +466,16 @@ impl<'r> FieldWalks<'r> {
 /// Per ordinal value of `field` over the matched documents, with its
 /// document count (and the per-document ordinals for a composite source),
 /// walked once per request within the memo budget of [`FieldWalks`].
+/// `Err` is a failed postings read of the aggregated field (round-4
+/// P0-1): the caller answers the 500, never a partial bucket and never
+/// a `_source` retry after the error.
 fn field_walk<'s>(
     reader: &IndexReader<'_>,
     field: &'s str,
     source: DocValuesSource,
     scope: &Scope<'s>,
     composite: bool,
-) -> Option<FieldWalk> {
+) -> Result<Option<FieldWalk>, OpenSearchError> {
     let walks = &scope.walks;
     let left = {
         let mut all = walks.left.borrow_mut();
@@ -467,7 +492,10 @@ fn field_walk<'s>(
         _ => {
             let ordinals = composite
                 || (left.composite > 0 && walks.kept_ordinals() < walks.max_kept_ordinals);
-            walk_field(reader, field, source, scope, ordinals)?
+            let Some(walk) = walk_field(reader, field, source, scope, ordinals)? else {
+                return Ok(None);
+            };
+            walk
         }
     };
     let budget = memo_max_bytes();
@@ -495,7 +523,7 @@ fn field_walk<'s>(
         };
         walks.done.borrow_mut().insert(field, kept);
     }
-    Some(walk)
+    Ok(Some(walk))
 }
 
 fn walk_field(
@@ -504,29 +532,29 @@ fn walk_field(
     source: DocValuesSource,
     scope: &Scope<'_>,
     with_ordinals: bool,
-) -> Option<FieldWalk> {
+) -> Result<Option<FieldWalk>, OpenSearchError> {
     let matched = scope.matched;
     if matched.is_empty() {
         // Nothing to count (e.g. every candidate under `min_score`): the
         // `_source` path sees no document either.
-        return Some(FieldWalk {
+        return Ok(Some(FieldWalk {
             values: Rc::new(Vec::new()),
             counts: Rc::new(Vec::new()),
             doc_ordinals: with_ordinals.then(|| Rc::new(Vec::new())),
-        });
+        }));
     }
     if let (true, false, Some(kind)) = (scope.whole_index, with_ordinals, source) {
         if let Some((values, counts)) = reader.doc_value_frequencies(field, kind) {
-            return Some(FieldWalk {
+            return Ok(Some(FieldWalk {
                 values: Rc::new(values),
                 counts: Rc::new(counts),
                 doc_ordinals: None,
-            });
+            }));
         }
     }
     let mut counts: Vec<u64> = Vec::new();
     let mut doc_ordinals = with_ordinals.then(|| vec![0u32; matched.len() as usize]);
-    let values = reader.for_each_doc_value(field, source, matched, |doc, ordinal| {
+    let Some(values) = reader.for_each_doc_value(field, source, matched, |doc, ordinal| {
         let slot = ordinal as usize;
         if slot >= counts.len() {
             counts.resize(slot + 1, 0);
@@ -535,13 +563,16 @@ fn walk_field(
         if let Some(doc_ordinals) = doc_ordinals.as_mut() {
             doc_ordinals[doc as usize] = ordinal + 1;
         }
-    })?;
+    })?
+    else {
+        return Ok(None);
+    };
     counts.resize(values.len(), 0);
-    Some(FieldWalk {
+    Ok(Some(FieldWalk {
         values: Rc::new(values),
         counts: Rc::new(counts),
         doc_ordinals: doc_ordinals.map(Rc::new),
-    })
+    }))
 }
 
 fn aggregate<'s>(
@@ -550,18 +581,23 @@ fn aggregate<'s>(
     sources: &BTreeMap<&str, DocValuesSource>,
     scope: &Scope<'s>,
     mapping: &IndexMapping,
-) -> Option<AggResult> {
+) -> Result<Option<AggResult>, OpenSearchError> {
     let no_projections = SubfieldProjections::default();
     match spec {
         AggSpec::Terms { field, size } => {
-            let walk = field_walk(reader, field, *sources.get(field.as_str())?, scope, false)?;
+            let Some(source) = sources.get(field.as_str()).copied() else {
+                return Ok(None);
+            };
+            let Some(walk) = field_walk(reader, field, source, scope, false)? else {
+                return Ok(None);
+            };
             let mut by_key: BTreeMap<TermsKey, (Value, u64)> = BTreeMap::new();
             for (value, &count) in walk.values.iter().zip(walk.counts.iter()) {
                 if count > 0 {
                     record_terms_count(&mut by_key, value, count);
                 }
             }
-            Some(finish_terms_aggregation(by_key, *size))
+            Ok(Some(finish_terms_aggregation(by_key, *size)))
         }
         AggSpec::DateHistogram {
             field,
@@ -570,7 +606,12 @@ fn aggregate<'s>(
         } => {
             let view = FieldValueView::new(field, Some(mapping), &no_projections);
             let field_format = view.date_format_or_default().to_owned();
-            let walk = field_walk(reader, field, *sources.get(field.as_str())?, scope, false)?;
+            let Some(source) = sources.get(field.as_str()).copied() else {
+                return Ok(None);
+            };
+            let Some(walk) = field_walk(reader, field, source, scope, false)? else {
+                return Ok(None);
+            };
             let mut by_bucket: BTreeMap<i64, u64> = BTreeMap::new();
             for (value, &count) in walk.values.iter().zip(walk.counts.iter()) {
                 if count == 0 {
@@ -582,14 +623,19 @@ fn aggregate<'s>(
                         .or_insert(0) += count;
                 }
             }
-            Some(finish_date_histogram_aggregation(
+            Ok(Some(finish_date_histogram_aggregation(
                 &by_bucket,
                 *calendar_interval,
                 format.as_deref().unwrap_or(&field_format),
-            ))
+            )))
         }
         AggSpec::Cardinality { field } => {
-            let walk = field_walk(reader, field, *sources.get(field.as_str())?, scope, false)?;
+            let Some(source) = sources.get(field.as_str()).copied() else {
+                return Ok(None);
+            };
+            let Some(walk) = field_walk(reader, field, source, scope, false)? else {
+                return Ok(None);
+            };
             let distinct: BTreeSet<TermsKey> = walk
                 .values
                 .iter()
@@ -597,9 +643,9 @@ fn aggregate<'s>(
                 .filter(|(value, count)| **count > 0 && !value.is_null())
                 .map(|(value, _)| TermsKey::from_value(value))
                 .collect();
-            Some(AggResult::Value {
+            Ok(Some(AggResult::Value {
                 value: Value::from(distinct.len() as u64),
-            })
+            }))
         }
         AggSpec::Composite {
             sources: composite_sources,
@@ -644,9 +690,13 @@ fn source_keys<'s>(
     doc_values: DocValuesSource,
     view: &FieldValueView<'_>,
     scope: &Scope<'s>,
-) -> Option<SourceKeys> {
-    let walk = field_walk(reader, source_field(source), doc_values, scope, true)?;
-    let doc_ordinals = walk.doc_ordinals.clone()?;
+) -> Result<Option<SourceKeys>, OpenSearchError> {
+    let Some(walk) = field_walk(reader, source_field(source), doc_values, scope, true)? else {
+        return Ok(None);
+    };
+    let Some(doc_ordinals) = walk.doc_ordinals.clone() else {
+        return Ok(None);
+    };
     let values = &walk.values;
     // Ordinal -> key id + 1 (`0`: no key, e.g. an unparsable date). Two
     // ordinals with the same key (dates of one month) share a key id.
@@ -683,11 +733,11 @@ fn source_keys<'s>(
             }
         });
     }
-    Some(SourceKeys {
+    Ok(Some(SourceKeys {
         keys,
         ordinal_keys,
         doc_ordinals,
-    })
+    }))
 }
 
 fn composite<'s>(
@@ -698,10 +748,10 @@ fn composite<'s>(
     sources: &BTreeMap<&str, DocValuesSource>,
     scope: &Scope<'s>,
     mapping: &IndexMapping,
-) -> Option<AggResult> {
+) -> Result<Option<AggResult>, OpenSearchError> {
     let matched = scope.matched;
     if composite_sources.is_empty() || composite_sources.len() > MAX_COMPOSITE_SOURCES {
-        return None;
+        return Ok(None);
     }
     let no_projections = SubfieldProjections::default();
     let views: Vec<FieldValueView<'_>> = composite_sources
@@ -709,20 +759,25 @@ fn composite<'s>(
         .map(|source| FieldValueView::new(source_field(source), Some(mapping), &no_projections))
         .collect();
     if matched.is_empty() {
-        return Some(finish_composite_aggregation(
+        return Ok(Some(finish_composite_aggregation(
             CompositeCounts::new(),
             composite_sources,
             &views,
             size,
             after,
-        ));
+        )));
     }
     let fields: Vec<&str> = composite_sources.iter().map(source_field).collect();
     scope.walks.release_ordinals_except(&fields);
     let mut per_source: Vec<SourceKeys> = Vec::with_capacity(composite_sources.len());
     for (source, view) in composite_sources.iter().zip(&views) {
-        let doc_values = *sources.get(source_field(source))?;
-        per_source.push(source_keys(reader, source, doc_values, view, scope)?);
+        let Some(doc_values) = sources.get(source_field(source)).copied() else {
+            return Ok(None);
+        };
+        let Some(keys) = source_keys(reader, source, doc_values, view, scope)? else {
+            return Ok(None);
+        };
+        per_source.push(keys);
     }
 
     // Count each tuple of key ids: dense table when small, hash map else.
@@ -786,11 +841,11 @@ fn composite<'s>(
         }
         counts.entry(key).or_insert_with(|| (shown, 0)).1 += count;
     }
-    Some(finish_composite_aggregation(
+    Ok(Some(finish_composite_aggregation(
         counts,
         composite_sources,
         &views,
         size,
         after,
-    ))
+    )))
 }

@@ -14,8 +14,8 @@ use crate::{
     search::{
         exists_field_matches, multi_match_matches, parse_exists_clause, parse_multi_match_clause,
         parse_prefix_clause, parse_range_bounds, parse_terms_clause, parse_wildcard_clause,
-        prefix_field_matches, range_field_matches, wildcard_field_matches, MatchOperator,
-        RangeBounds, TrackTotalHits,
+        prefix_field_matches, prefix_read_error, range_field_matches, wildcard_field_matches,
+        MatchOperator, RangeBounds, TrackTotalHits,
     },
     state::AppState,
     OpenSearchError,
@@ -115,10 +115,13 @@ pub async fn count_handler(
             // `min(S', limit) == min(S, limit)` — si `S <= limit` aucun
             // plafond ne se déclenche et `S' == S`, sinon `S' >= limit` donc
             // les deux minimums valent `limit`.
-            let count: u64 = indices
-                .iter()
-                .map(|index| count_matches(&state, index, &request, plafond))
-                .sum();
+            let mut count: u64 = 0;
+            for index in &indices {
+                match count_matches(&state, index, &request, plafond) {
+                    Ok(index_count) => count += index_count,
+                    Err(error) => return error.into_response(),
+                }
+            }
             let count = valeur_rapportee(count, request.track_total_hits.as_ref());
 
             (StatusCode::OK, Json(build_count_response(count))).into_response()
@@ -172,9 +175,9 @@ fn count_matches(
     index: &str,
     request: &CountRequest,
     plafond: Option<u64>,
-) -> u64 {
+) -> Result<u64, OpenSearchError> {
     match request.query.as_ref() {
-        None => state.count(index),
+        None => Ok(state.count(index)),
         Some(query) => count_query_matches(state, index, query, plafond),
     }
 }
@@ -184,14 +187,16 @@ fn count_query_matches(
     index: &str,
     query: &CountQuery,
     plafond: Option<u64>,
-) -> u64 {
+) -> Result<u64, OpenSearchError> {
     let mapping = state.index_mapping(index).unwrap_or_default();
     match query {
         // Ces deux formes lisent un compteur déjà tenu : il n'y a aucun
         // parcours à interrompre, le plafond n'aurait rien à économiser.
-        CountQuery::MatchAll => state.count(index),
-        CountQuery::Term { field, value } => state.term_matches_count(index, field, value) as u64,
-        CountQuery::BoolMust(clauses) => {
+        CountQuery::MatchAll => Ok(state.count(index)),
+        CountQuery::Term { field, value } => {
+            Ok(state.term_matches_count(index, field, value) as u64)
+        }
+        CountQuery::BoolMust(clauses) => Ok(
             if let Some(documents) = intersect_term_clauses(state, index, clauses) {
                 documents.len() as u64
             } else {
@@ -202,20 +207,39 @@ fn count_query_matches(
                         .filter(|document| query_matches(query, &document.source, &mapping)),
                     plafond,
                 )
+            },
+        ),
+        // The one departure from `main`: a single root exact prefix
+        // (decided by `prefix_is_exact`, in or out of the
+        // `index_prefixes` window) counts straight off its checked
+        // term/prefix set — no `_source` hydration — and a failed read
+        // answers the Elasticsearch-shaped 500 instead of a partial
+        // count. Every other query shape, this prefix included when
+        // it is not exact, takes exactly `main`'s path.
+        CountQuery::Prefix { field, value } => {
+            match state.exact_prefix_doc_set(index, field, value) {
+                Ok(Some(set)) => Ok(set.len() as u64),
+                Ok(None) => Ok(compter_avec_plafond(
+                    state
+                        .documents(index)
+                        .into_iter()
+                        .filter(|document| query_matches(query, &document.source, &mapping)),
+                    plafond,
+                )),
+                Err(error) => Err(prefix_read_error(index, field, value, error)),
             }
         }
         CountQuery::Range { .. }
         | CountQuery::Exists { .. }
         | CountQuery::Terms { .. }
-        | CountQuery::Prefix { .. }
         | CountQuery::Wildcard { .. }
-        | CountQuery::MultiMatch { .. } => compter_avec_plafond(
+        | CountQuery::MultiMatch { .. } => Ok(compter_avec_plafond(
             state
                 .documents(index)
                 .into_iter()
                 .filter(|document| query_matches(query, &document.source, &mapping)),
             plafond,
-        ),
+        )),
     }
 }
 
@@ -600,11 +624,13 @@ mod c1_comptage_tests {
         let state = etat(index, total as usize);
         for query in requetes() {
             // Oracle : le comptage exhaustif, celui d'avant C1.
-            let exhaustif = count_query_matches(&state, index, &query, None);
+            let exhaustif =
+                count_query_matches(&state, index, &query, None).expect("count succeeds");
             assert!(exhaustif > 0, "oracle exhaustif vide pour {query:?}");
             for mode in modes(total) {
                 let plafond = plafond_de_comptage(mode.as_ref());
-                let plafonne = count_query_matches(&state, index, &query, plafond);
+                let plafonne =
+                    count_query_matches(&state, index, &query, plafond).expect("count succeeds");
                 assert_eq!(
                     valeur_rapportee(plafonne, mode.as_ref()),
                     valeur_rapportee(exhaustif, mode.as_ref()),
@@ -643,7 +669,7 @@ mod c1_comptage_tests {
             field: "nom".to_owned(),
         };
         let plafond = plafond_de_comptage(Some(&TrackTotalHits::Exact));
-        let compte = count_query_matches(&state, index, &query, plafond);
+        let compte = count_query_matches(&state, index, &query, plafond).expect("count succeeds");
         assert_eq!(compte, total, "le mode Exact ne doit jamais s'arrêter tôt");
         assert_eq!(
             valeur_rapportee(compte, Some(&TrackTotalHits::Exact)),
@@ -661,10 +687,197 @@ mod c1_comptage_tests {
         let query = CountQuery::Exists {
             field: "nom".to_owned(),
         };
-        let compte = count_query_matches(&state, index, &query, Some(10));
+        let compte = count_query_matches(&state, index, &query, Some(10)).expect("count succeeds");
         assert_eq!(
             compte, 10,
             "le balayage doit cesser au plafond, pas compter les {total} documents"
+        );
+    }
+}
+
+/// Round-6 scope reduction (review #14.19): only a single root exact
+/// `prefix` counts off its checked term/prefix set; every other
+/// `/_count` shape takes exactly `main`'s path. The mixed cases below
+/// therefore assert the plain `_source` brute force (which is
+/// `main`'s fallback for a bool whose clauses are not all `term`),
+/// and the root cases assert the exact-set count in and out of the
+/// `index_prefixes` window, with a failed read answering the
+/// Elasticsearch-shaped 500. The three-layout root-prefix count over
+/// HTTP lives in `search_l1b_guard_tests`.
+#[cfg(test)]
+mod root_prefix_count_tests {
+    use serde_json::{json, Value};
+
+    use super::{count_query_matches, query_matches, CountQuery};
+    use crate::state::{
+        inject_prefix_read_error_for_test, take_exact_prefix_constructions_for_test, AppState,
+        DocumentWriteOperation,
+    };
+
+    fn etat(index: &str, docs: Vec<Value>) -> AppState {
+        let mapping = surch_index::mapping::IndexMapping::from_properties_value(&json!({
+            "NOM": {"type": "text"},
+            "PRENOM": {"type": "text"},
+            "DATE_NAISSANCE": {"type": "text", "index_prefixes": {"min_chars": 4, "max_chars": 6}},
+        }))
+        .expect("valid mapping");
+        let state = AppState::default();
+        state.create_index(index, Some(mapping), json!({}), Default::default());
+        let operations = docs
+            .into_iter()
+            .enumerate()
+            .map(|(id, source)| DocumentWriteOperation::Index {
+                index: index.to_owned(),
+                id: id.to_string(),
+                source,
+                status: 201,
+            })
+            .collect();
+        state.apply_document_writes(operations);
+        state.refresh_index(index);
+        state
+    }
+
+    fn docs() -> Vec<Value> {
+        vec![
+            json!({"NOM": "dupont", "PRENOM": "jean", "DATE_NAISSANCE": "19500101"}),
+            json!({"NOM": "martin", "PRENOM": "jean", "DATE_NAISSANCE": "19500101"}),
+            json!({"NOM": "durand", "PRENOM": "jean", "DATE_NAISSANCE": "19600101"}),
+            json!({"NOM": "dupont martin", "PRENOM": "marie", "DATE_NAISSANCE": "20000101"}),
+            json!({"NOM": "DUPONT", "DATE_NAISSANCE": "19500101"}),
+            json!({"NOM": "petit", "PRENOM": "jean"}),
+        ]
+    }
+
+    fn brute_force(state: &AppState, index: &str, query: &CountQuery) -> u64 {
+        let mapping = state.index_mapping(index).expect("mapping");
+        state
+            .documents(index)
+            .iter()
+            .filter(|document| query_matches(query, &document.source, &mapping))
+            .count() as u64
+    }
+
+    fn prefix(field: &str, value: &str) -> CountQuery {
+        CountQuery::Prefix {
+            field: field.to_owned(),
+            value: value.to_owned(),
+        }
+    }
+
+    #[test]
+    fn root_exact_prefix_counts_match_the_brute_force() {
+        let index = "count-root-prefix";
+        let state = etat(index, docs());
+        // (prefix, expected) — out of window below ("19", "195"), in
+        // window ("1950", "195001"), out above ("19500101", "20"), and
+        // one non-exact prefix (NOM has no `index_prefixes`), which
+        // keeps `main`'s `_source` path and answer.
+        for (query, expected) in [
+            (prefix("DATE_NAISSANCE", "19"), 4),
+            (prefix("DATE_NAISSANCE", "195"), 3),
+            (prefix("DATE_NAISSANCE", "1950"), 3),
+            (prefix("DATE_NAISSANCE", "195001"), 3),
+            (prefix("DATE_NAISSANCE", "19500101"), 3),
+            (prefix("DATE_NAISSANCE", "20"), 1),
+            (prefix("NOM", "dupo"), 3),
+        ] {
+            assert_eq!(
+                brute_force(&state, index, &query),
+                expected,
+                "brute force {query:?}"
+            );
+            assert_eq!(
+                count_query_matches(&state, index, &query, None).expect("count succeeds"),
+                expected,
+                "root prefix count {query:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_counts_take_main_path_and_match_the_brute_force() {
+        let index = "count-mixed-main";
+        let state = etat(index, docs());
+        for (query, expected) in [
+            (
+                CountQuery::BoolMust(vec![
+                    prefix("DATE_NAISSANCE", "19"),
+                    CountQuery::Exists {
+                        field: "PRENOM".to_owned(),
+                    },
+                ]),
+                3,
+            ),
+            (
+                CountQuery::BoolMust(vec![
+                    CountQuery::Term {
+                        field: "NOM".to_owned(),
+                        value: "dupont martin".to_owned(),
+                    },
+                    prefix("DATE_NAISSANCE", "19"),
+                    CountQuery::Exists {
+                        field: "PRENOM".to_owned(),
+                    },
+                ]),
+                0,
+            ),
+            (
+                CountQuery::BoolMust(vec![
+                    CountQuery::Term {
+                        field: "NOM".to_owned(),
+                        value: "dupont".to_owned(),
+                    },
+                    prefix("DATE_NAISSANCE", "19"),
+                ]),
+                2,
+            ),
+        ] {
+            assert_eq!(
+                brute_force(&state, index, &query),
+                expected,
+                "brute force {query:?}"
+            );
+            // `main`'s bool path builds no exact-prefix set: a clause
+            // that is not `term` declines the term intersection and
+            // the whole-index `_source` scan answers.
+            take_exact_prefix_constructions_for_test();
+            assert_eq!(
+                count_query_matches(&state, index, &query, None).expect("count succeeds"),
+                expected,
+                "mixed count {query:?}"
+            );
+            assert_eq!(
+                take_exact_prefix_constructions_for_test(),
+                0,
+                "mixed count must not build an exact-prefix set {query:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn root_exact_prefix_read_error_answers_500() {
+        let index = "count-root-prefix-500";
+        let state = etat(index, docs());
+        let query = prefix("DATE_NAISSANCE", "19");
+        inject_prefix_read_error_for_test();
+        let error = count_query_matches(&state, index, &query, None)
+            .expect_err("a failed exact-prefix read must propagate, not fall back");
+        assert_eq!(error.status, 500, "{error:?}");
+        let body = serde_json::to_value(&error).expect("error body");
+        assert_eq!(body["error"]["type"], "search_phase_execution_exception");
+        assert_eq!(body["error"]["reason"], "all shards failed");
+        let reason = body["error"]["failed_shards"][0]["reason"]["reason"]
+            .as_str()
+            .expect("shard reason");
+        assert!(
+            reason.contains("failed to read postings for exact prefix"),
+            "{reason}"
+        );
+        // The injection is consumed: the healthy recount answers again.
+        assert_eq!(
+            count_query_matches(&state, index, &query, None).expect("count succeeds"),
+            brute_force(&state, index, &query)
         );
     }
 }

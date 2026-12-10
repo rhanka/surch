@@ -615,13 +615,16 @@ async fn value_kinds_survive_a_restart_from_the_data_directory() {
 /// generic exact path, with or without the merged fuzzy pass.
 fn candidate_scores(state: &AppState, query: &super::SearchQuery, batch: bool) -> Vec<(u32, u32)> {
     let ctx = CandidateCtx::new(state, INDEX);
-    let candidates = posting_candidates(&ctx, query, None).expect("postings-backed");
+    let candidates = posting_candidates(&ctx, query, None)
+        .expect("candidate resolution succeeds")
+        .expect("postings-backed");
     let ids: Vec<u32> = candidates.ids.into_iter().collect();
     set_fuzzy_batch_disabled_for_test(!batch);
     let scores = state.with_search_reader(INDEX, |reader| {
         let reader = reader.expect("index");
         let mut arena = ScoringArena::default();
-        let mut scoring = SearchScoringContext::new(&reader, query, &mut arena);
+        let mut scoring =
+            SearchScoringContext::new(&reader, query, &mut arena).expect("scoring context");
         scoring.prepare_batch(query, &ids);
         // L7: a plan without a disjunction of two term leaves (a fuzzy
         // token with a single expansion) has nothing to merge.
