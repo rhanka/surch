@@ -407,6 +407,26 @@ Preferences:
   disponible pour surch depuis le 2026-11-16
 - ne jamais utiliser de commande destructive sans ordre explicite
 
+## Revue avant fusion
+
+- une seule revue rapide avant fusion vers `main`, pas de boucle de
+  revues
+- lots codes par une lane de build (Muse Ember ou Vibe): la porte de
+  fusion est une relecture en lecture seule du diff par
+  `deepseek-4.1-flash` (lane Vibe headless); verdict GO / NO-GO avec
+  constats classes P0 / P1 / P2
+- la revue GPT est reservee aux conceptions (design, specs) et aux
+  diffs a risque: securite, exactitude des donnees (P0 de donnees),
+  `unsafe`. Une seule fois par lot
+- les conductors ne codent pas et ne modifient pas les plans: le code
+  passe par des lanes de build; le conductor pilote (CI, revue,
+  mesures, fusion sur GO, messages)
+- garde-fous de build sur le poste de l'owner: `ionice -c3 nice -n 19`,
+  `CARGO_BUILD_JOBS=4`, `CARGO_INCREMENTAL=0`,
+  `CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_PROFILE_TEST_DEBUG=0`, une seule
+  compilation Rust a la fois; arret de la lane et suppression de son
+  `target` si le disque libre passe sous 45 Go
+
 ## Verification minimale avant de clore
 
 Avant d'annoncer qu'un travail est fait:
