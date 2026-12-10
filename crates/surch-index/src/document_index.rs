@@ -3104,17 +3104,6 @@ impl DocumentIndex {
         merged.into_iter().collect()
     }
 
-    /// Total number of dictionary terms of `field` over every segment
-    /// (a term present in several segments counts once per segment),
-    /// from the resident offsets tables alone. Cheap enough to gate an
-    /// enumeration of the dictionary on.
-    pub fn field_dictionary_len(&self, field: &str) -> usize {
-        self.segments
-            .iter()
-            .map(|segment| segment.terms.field_dictionary_len(field))
-            .sum()
-    }
-
     /// MVP L1c: every term of `field` across EVERY sealed segment with its
     /// total postings count (the sum of the per-segment document
     /// frequencies — segments cover disjoint doc ids), sorted by bytes, from

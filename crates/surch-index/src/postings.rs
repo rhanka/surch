@@ -3980,16 +3980,6 @@ impl TermDictionary {
         }
     }
 
-    /// Number of terms of `field` in this segment's dictionary, from the
-    /// resident offsets table alone (no FST walk, no postings read).
-    /// `0` when the field is unknown here.
-    pub fn field_dictionary_len(&self, field: &str) -> usize {
-        self.fields
-            .get(field)
-            .map(|field_postings| field_postings.offsets.len().saturating_sub(1))
-            .unwrap_or(0)
-    }
-
     pub fn range_terms(
         &self,
         field: &str,

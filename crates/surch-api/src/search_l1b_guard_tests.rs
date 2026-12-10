@@ -2405,11 +2405,13 @@ fn root_prefix_scores_its_constant_and_honours_min_score() {
     }
 }
 
-/// PR #29 re-review (P1-3): `/_count` on an exact prefix (and on a bool of
-/// exact prefixes) counts from the candidate roaring sets — proved by the
-/// construction counter (the term union is built, no `_source` scan of the
-/// whole index serves the count) — while a non-exact prefix keeps the
-/// current path and answer.
+/// PR #29 re-review (P1-3), reduced in round 6 (review #14.19): only
+/// `/_count` on a single root exact prefix counts from the checked
+/// term/prefix set — proved by the construction counter (the term
+/// union is built, no `_source` scan of the whole index serves the
+/// count) — on all three layouts. A bool of exact prefixes and a
+/// non-exact prefix take exactly `main`'s path (no set built, same
+/// answer as the brute force).
 #[test]
 fn count_endpoint_counts_exact_prefix_from_candidates() {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -2417,7 +2419,7 @@ fn count_endpoint_counts_exact_prefix_from_candidates() {
         .build()
         .expect("runtime");
     let docs = corpus(600);
-    for layout in [Layout::SingleRam, Layout::DiskBacked] {
+    for layout in [Layout::SingleRam, Layout::MultiSegment, Layout::DiskBacked] {
         runtime.block_on(async {
             let (router, state) = build(layout, &docs).await;
             let count = |body: Value| {
@@ -2441,16 +2443,24 @@ fn count_endpoint_counts_exact_prefix_from_candidates() {
                 "{layout:?}: counted from the built candidate set"
             );
 
-            // Bool of two exact prefixes (wide AND narrow): the narrower
-            // set bounds the count.
+            // Bool of two exact prefixes (wide AND narrow): not a
+            // single root prefix, so exactly `main`'s path answers —
+            // no exact-prefix set is built and the count is the brute
+            // force.
             let bool_query = json!({"bool": {"must": [
                 {"prefix": {"DATE_NAISSANCE": "19"}},
                 {"prefix": {"DATE_NAISSANCE": "194"}},
             ]}});
             let expected = brute_force(&state, &bool_query).len() as u64;
+            take_exact_prefix_constructions_for_test();
             let (status, body) = count(json!({"query": bool_query})).await;
             assert_eq!(status, axum::http::StatusCode::OK, "{layout:?}: {body}");
             assert_eq!(body["count"], expected, "{layout:?}: bool prefix count");
+            assert_eq!(
+                take_exact_prefix_constructions_for_test(),
+                0,
+                "{layout:?}: bool prefix count must not build an exact-prefix set"
+            );
 
             // Non-exact prefix (NOM has no index_prefixes): current path,
             // same answer as brute force.
@@ -2662,12 +2672,16 @@ fn assert_read_error_500(status: axum::http::StatusCode, body: &Value, needle: &
 }
 
 /// PR #29 review #13.92 (P0-1): a failed `term`/`match` postings read in
-/// an exact count or candidate intersection answers the explicit 500 —
-/// never a partial count or set with 200 — on the RAM, disk-backed and
-/// multi-segment layouts alike. The injection is consumed: the next
-/// healthy read answers 200 again.
+/// an exact candidate intersection answers the explicit 500 — never a
+/// partial set with 200 — on the RAM, disk-backed and multi-segment
+/// layouts alike. The injection is consumed: the next healthy read
+/// answers 200 again. (`/_count` is out of this test's scope since
+/// round 6: only its root exact-prefix case reads checked postings —
+/// see `injected_prefix_read_error_answers_500_at_the_api` and
+/// `count::root_prefix_count_tests` — every other count shape takes
+/// exactly `main`'s path, the `term` count included.)
 #[test]
-fn injected_term_read_error_answers_500_in_count_and_search() {
+fn injected_term_read_error_answers_500_in_search() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -2699,26 +2713,14 @@ fn injected_term_read_error_answers_500_in_count_and_search() {
             assert_eq!(status, axum::http::StatusCode::OK, "{layout:?}: {body}");
             assert_eq!(body["count"], expected, "{layout:?}: healthy bool count");
 
-            // `/_count` bool: the `term` clause is residual since
-            // round-4 P0-2 (its postings do not provably equal the
-            // `_source` predicate on this text field), so the mixed
-            // count reads no term postings to fail — it still answers
-            // the exact count beside the good prefix.
+            // `/_count` bool: not a single root exact prefix, so it
+            // takes exactly `main`'s path — the term intersection
+            // declines at the `prefix` clause and the `_source` scan
+            // answers the exact count.
             let (status, body) =
                 send_status(&router, Method::POST, &count_uri, bool_count.to_string()).await;
             assert_eq!(status, axum::http::StatusCode::OK, "{layout:?}: {body}");
-            assert_eq!(body["count"], expected, "{layout:?}: residual term count");
-
-            // `/_count` root `term`.
-            inject_term_read_error_for_test();
-            let (status, body) = send_status(
-                &router,
-                Method::POST,
-                &count_uri,
-                json!({"query": {"term": {"NOM": "DUPONT"}}}).to_string(),
-            )
-            .await;
-            assert_read_error_500(status, &body, needle, "count root term");
+            assert_eq!(body["count"], expected, "{layout:?}: main-path bool count");
 
             // Search candidate intersection: `prefix` + `match`.
             inject_term_read_error_for_test();
@@ -2831,13 +2833,13 @@ fn injected_prefix_read_error_in_optional_should_answers_500() {
     }
 }
 
-/// PR #29 review #13.92 (P1-3): a mixed `/_count` keeps the resolvable
-/// intersection and evaluates the remaining clauses only on those
-/// candidates (proved by the single exact-prefix construction and the
-/// exact totals), in both clause orders; a bool with no resolvable
-/// clause keeps its previous whole-index answer.
+/// Round 6 (review #14.19): the mixed `/_count` resolution is
+/// removed. A bool count is not a single root exact prefix, so it
+/// takes exactly `main`'s path on every layout — no exact-prefix set
+/// is built (construction counter stays at 0) and the answer is the
+/// whole-index brute force, whatever the clause order.
 #[test]
-fn mixed_count_evaluates_remaining_clauses_on_the_candidates() {
+fn mixed_count_takes_main_path_without_building_a_prefix_set() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -2853,8 +2855,9 @@ fn mixed_count_evaluates_remaining_clauses_on_the_candidates() {
                 async move { send_status(router_ref, Method::POST, &uri, body.to_string()).await }
             };
 
-            // `prefix` (resolvable) + `exists` (remaining): every corpus
-            // document carries NOM, so the count is the prefix count.
+            // `prefix` + `exists`: every corpus document carries NOM,
+            // so the count is the prefix count — answered by `main`'s
+            // whole-index path, with no exact-prefix set built.
             let query = json!({"bool": {"must": [
                 {"prefix": {"DATE_NAISSANCE": "19"}},
                 {"exists": {"field": "NOM"}},
@@ -2867,11 +2870,11 @@ fn mixed_count_evaluates_remaining_clauses_on_the_candidates() {
             assert_eq!(body["count"], expected, "{layout:?}: prefix+exists count");
             assert_eq!(
                 take_exact_prefix_constructions_for_test(),
-                1,
-                "{layout:?}: counted from the candidate set, not the whole index"
+                0,
+                "{layout:?}: mixed count must not build an exact-prefix set"
             );
 
-            // `range` (remaining) BEFORE the prefix, and a capped total.
+            // `range` BEFORE the prefix, and a capped total.
             let query = json!({"bool": {"must": [
                 {"range": {"AGE_DECES": {"gte": 50}}},
                 {"prefix": {"DATE_NAISSANCE": "19"}},
@@ -2888,7 +2891,7 @@ fn mixed_count_evaluates_remaining_clauses_on_the_candidates() {
             assert_eq!(status, axum::http::StatusCode::OK, "{layout:?}: {body}");
             assert_eq!(body["count"], 5, "{layout:?}: capped mixed count");
 
-            // No resolvable clause: previous whole-index path, same answer.
+            // No prefix clause at all: same whole-index path, same answer.
             let query = json!({"bool": {"must": [
                 {"exists": {"field": "NOM"}},
                 {"range": {"AGE_DECES": {"gte": 50}}},
@@ -2904,12 +2907,12 @@ fn mixed_count_evaluates_remaining_clauses_on_the_candidates() {
     }
 }
 
-/// Round-4 P0-2 (review #13.94 scenario): a mixed `/_count` whose
-/// `term` clause carries a multi-token value on a text field counts 0,
-/// exactly like `main` (whole-index `_source` predicate) and
-/// Elasticsearch — the ungated mixed count read the first-token
-/// postings and counted the `dupont` documents. Single-token values
-/// still count exactly the brute-force set.
+/// Round-4 P0-2 (review #13.94 scenario), kept under round 6: a bool
+/// `/_count` whose `term` clause carries a multi-token value on a
+/// text field counts 0 — exactly `main`'s path (the term intersection
+/// declines at the `prefix` clause, the `_source` predicate answers),
+/// as Elasticsearch does. Single-token values count exactly the
+/// brute-force set the same way.
 #[test]
 fn mixed_count_multi_token_term_on_text_counts_zero() {
     let runtime = tokio::runtime::Builder::new_current_thread()
