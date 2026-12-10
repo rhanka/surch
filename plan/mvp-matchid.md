@@ -730,12 +730,22 @@ Owner decisions relayed by matchid (2026-11-16):
     (revision `1fd9812`), flags IDMAP+PREFIX, caps 1792 / 4608 / 10240
     (1536 optional); verdict by matchid on 2026-12-11 18:00 Paris; image
     frozen until then.
-  - [ ] Composite aggregation latency (low priority): each page of a
-    multi-page composite (sex x lastName) recomputes over the whole index
-    (surch 8.6 s per page vs ES 1.96 s). Unfiltered single-page
-    aggregations are fine (85-190 ms at 28.9 M). A search with
-    aggregations and size > 0 without filter OOMs at 4608 MiB
-    (deces-backend does not send it: `/agg` forces size 0); separate lot.
+  - [x] Composite aggregation page bounded by the page size: PR #31
+    (branch `composite-agg-page`), merged in `1225552` on deepseek review
+    GO. One page keeps only the `size` smallest keys after `after`
+    (integer ranks packed into a u128, bounded hash table and max-heap)
+    instead of counting every key combination; a search with
+    aggregations and `size > 0` on `match_all` is served from doc values
+    with only the hit window loaded. Proof at 28.9 M, 4608 MiB, sex x
+    lastName, 85 pages: p50 7.4 s -> 3.9 s, p95 10.0 s -> 4.0 s, max
+    12.7 s -> 5.8 s; `match_all` + aggs + 20 hits OOM -> 65 ms; parity
+    920/920 without diff.
+  - [ ] Composite page still about 2x Elasticsearch (3.9 s vs 1.96 s per
+    page): each page still scans every matching document; low priority.
+  - [ ] Empty `function_score` (deces-backend shape) with aggregations
+    and `size > 0` still OOMs at 4608 MiB at 28.9 M (the `match_all`
+    shortcut does not see through `function_score`); deces-backend does
+    not send it (`/agg` forces size 0); low priority.
   - [ ] Test temp dirs fix coded (`test-tempdir-cleanup` `b158d59`), build
     pending.
   - [ ] Bulk-link 22x below ES (1.36-2.16 rows/s vs 30.5 on vm1).
