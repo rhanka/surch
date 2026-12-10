@@ -18,7 +18,7 @@
 //! disk-backed postings), through `_search` and `_msearch`, and its match
 //! set is compared with `query_matches` over every stored document.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use axum::{
     body::{to_bytes, Body},
@@ -38,8 +38,9 @@ use super::{
 use crate::{
     app_router_with_state,
     state::{
-        inject_prefix_read_error_for_test, inject_term_read_error_for_test, prefix_is_exact,
-        take_exact_prefix_constructions_for_test, take_fuzzy_expansions_for_test, AppState,
+        inject_prefix_read_error_for_test, inject_term_read_error_for_field_for_test,
+        inject_term_read_error_for_test, prefix_is_exact, take_exact_prefix_constructions_for_test,
+        take_fuzzy_expansions_for_test, AppState,
     },
     AppRouterState,
 };
@@ -2698,11 +2699,15 @@ fn injected_term_read_error_answers_500_in_count_and_search() {
             assert_eq!(status, axum::http::StatusCode::OK, "{layout:?}: {body}");
             assert_eq!(body["count"], expected, "{layout:?}: healthy bool count");
 
-            // `/_count` bool: the `term` read fails beside a good prefix.
-            inject_term_read_error_for_test();
+            // `/_count` bool: the `term` clause is residual since
+            // round-4 P0-2 (its postings do not provably equal the
+            // `_source` predicate on this text field), so the mixed
+            // count reads no term postings to fail — it still answers
+            // the exact count beside the good prefix.
             let (status, body) =
                 send_status(&router, Method::POST, &count_uri, bool_count.to_string()).await;
-            assert_read_error_500(status, &body, needle, "count bool term");
+            assert_eq!(status, axum::http::StatusCode::OK, "{layout:?}: {body}");
+            assert_eq!(body["count"], expected, "{layout:?}: residual term count");
 
             // `/_count` root `term`.
             inject_term_read_error_for_test();
@@ -2740,6 +2745,20 @@ fn injected_term_read_error_answers_500_in_count_and_search() {
             )
             .await;
             assert_read_error_500(status, &body, needle, "search root term");
+
+            // Root exact `fuzzy` (fuzziness 0, round-4 P2): the failed
+            // read surfaces as the 500 instead of being absorbed by
+            // the no-edits expansion and rediscovered on a second read.
+            inject_term_read_error_for_test();
+            let (status, body) = send_status(
+                &router,
+                Method::POST,
+                &search_uri,
+                json!({"query": {"fuzzy": {"NOM": {"value": "dupont", "fuzziness": 0}}}, "size": 10})
+                    .to_string(),
+            )
+            .await;
+            assert_read_error_500(status, &body, needle, "search root fuzzy exact");
 
             // Injection consumed: healthy reads answer again.
             let (status, body) =
@@ -2880,6 +2899,237 @@ fn mixed_count_evaluates_remaining_clauses_on_the_candidates() {
             assert_eq!(
                 body["count"], expected,
                 "{layout:?}: unresolvable bool count"
+            );
+        });
+    }
+}
+
+/// Round-4 P0-2 (review #13.94 scenario): a mixed `/_count` whose
+/// `term` clause carries a multi-token value on a text field counts 0,
+/// exactly like `main` (whole-index `_source` predicate) and
+/// Elasticsearch — the ungated mixed count read the first-token
+/// postings and counted the `dupont` documents. Single-token values
+/// still count exactly the brute-force set.
+#[test]
+fn mixed_count_multi_token_term_on_text_counts_zero() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let docs = corpus(600);
+    for layout in [Layout::SingleRam, Layout::MultiSegment, Layout::DiskBacked] {
+        runtime.block_on(async {
+            let (router, state) = build(layout, &docs).await;
+            let count_uri = format!("/{INDEX}/_count");
+
+            let query = json!({"bool": {"must": [
+                {"term": {"NOM": "dupont martin"}},
+                {"prefix": {"DATE_NAISSANCE": "19"}},
+                {"exists": {"field": "NOM"}},
+            ]}});
+            let (status, body) = send_status(
+                &router,
+                Method::POST,
+                &count_uri,
+                json!({"query": query}).to_string(),
+            )
+            .await;
+            assert_eq!(status, axum::http::StatusCode::OK, "{layout:?}: {body}");
+            assert_eq!(
+                body["count"], 0,
+                "{layout:?}: multi-token term on text must count 0 (main/ES)"
+            );
+
+            let query = json!({"bool": {"must": [
+                {"term": {"NOM": "dupont"}},
+                {"prefix": {"DATE_NAISSANCE": "19"}},
+                {"exists": {"field": "NOM"}},
+            ]}});
+            let expected = brute_force(&state, &query).len() as u64;
+            assert!(expected > 0, "{layout:?}: single-token oracle");
+            let (status, body) = send_status(
+                &router,
+                Method::POST,
+                &count_uri,
+                json!({"query": query}).to_string(),
+            )
+            .await;
+            assert_eq!(status, axum::http::StatusCode::OK, "{layout:?}: {body}");
+            assert_eq!(
+                body["count"], expected,
+                "{layout:?}: single-token mixed count"
+            );
+        });
+    }
+}
+
+/// Round-4 P0-1 (review #13.94): an out-of-window prefix query with
+/// `size: 0`, more than 2048 matches and a `terms` aggregation whose
+/// AGGREGATED field's postings fail to read answers the
+/// Elasticsearch-shaped 500 — never a partial bucket with 200, and
+/// never a full `_source` hydration after the error. The failure is
+/// injected on `SEXE` (the aggregated field), not on the queried
+/// `DATE_NAISSANCE`.
+#[test]
+fn doc_values_agg_read_error_on_aggregated_field_answers_500() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let docs = corpus(2_100);
+    let mut expected_buckets: BTreeMap<String, u64> = BTreeMap::new();
+    for (_, source) in &docs {
+        *expected_buckets
+            .entry(source["SEXE"].as_str().expect("SEXE").to_owned())
+            .or_default() += 1;
+    }
+    for layout in [Layout::SingleRam, Layout::MultiSegment, Layout::DiskBacked] {
+        runtime.block_on(async {
+            let (router, _state) = build(layout, &docs).await;
+            let search_uri = format!("/{INDEX}/_search?request_cache=false");
+            let body = json!({
+                "query": {"prefix": {"DATE_NAISSANCE": "19"}},
+                "size": 0,
+                "track_total_hits": true,
+                "aggs": {"sexes": {"terms": {"field": "SEXE", "size": 10}}},
+            })
+            .to_string();
+
+            // Healthy baseline: served by the doc-values path (> 2048
+            // matches) with the exact buckets.
+            super::doc_values_aggs::take_doc_values_aggs_served_for_test();
+            let (status, resp) =
+                send_status(&router, Method::POST, &search_uri, body.clone()).await;
+            assert_eq!(status, axum::http::StatusCode::OK, "{layout:?}: {resp}");
+            assert_eq!(
+                super::doc_values_aggs::take_doc_values_aggs_served_for_test(),
+                1,
+                "{layout:?}: baseline must be served by doc values"
+            );
+            assert_eq!(
+                resp["hits"]["total"]["value"], 2_100,
+                "{layout:?}: agg total"
+            );
+            let mut buckets: BTreeMap<String, u64> = BTreeMap::new();
+            for bucket in resp["aggregations"]["sexes"]["buckets"]
+                .as_array()
+                .expect("buckets")
+            {
+                buckets.insert(
+                    bucket["key"].as_str().expect("key").to_owned(),
+                    bucket["doc_count"].as_u64().expect("doc_count"),
+                );
+            }
+            assert_eq!(buckets, expected_buckets, "{layout:?}: baseline buckets");
+
+            // The aggregated field's postings fail: the 500, no
+            // partial bucket, no `_source` hydration retry.
+            inject_term_read_error_for_field_for_test("SEXE");
+            super::doc_values_aggs::take_doc_values_aggs_served_for_test();
+            take_full_scan_fallbacks_for_test();
+            let (status, resp) =
+                send_status(&router, Method::POST, &search_uri, body.clone()).await;
+            assert_read_error_500(
+                status,
+                &resp,
+                "failed to read postings for term [SEXE=",
+                "agg aggregated field read",
+            );
+            assert_eq!(
+                super::doc_values_aggs::take_doc_values_aggs_served_for_test(),
+                0,
+                "{layout:?}: failed walk must not serve a response"
+            );
+            assert_eq!(
+                take_full_scan_fallbacks_for_test(),
+                0,
+                "{layout:?}: no full hydration after the agg read error"
+            );
+
+            // Injection consumed: healthy reads answer again.
+            let (status, resp) = send_status(&router, Method::POST, &search_uri, body).await;
+            assert_eq!(
+                status,
+                axum::http::StatusCode::OK,
+                "{layout:?}: recovery {resp}"
+            );
+        });
+    }
+}
+
+/// Round-4 P2 (ordered walk): a failed read while walking the sort
+/// field's terms answers the 500, not the bounded `_source` sort-key
+/// fallback the walk used to decline into.
+#[test]
+fn ordered_walk_read_error_answers_500_not_source_fallback() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let docs: Vec<(String, Value)> = (0..48)
+        .map(|i| {
+            let id = format!("uid{i:03}");
+            let source = json!({
+                "NOM": "DUPONT",
+                "DATE_NAISSANCE": format!("195{:02}{:02}", i % 12 + 1, i % 28 + 1),
+                "DATE_NAISSANCE_NORM": format!("19{:02}0101", 50 + i),
+                "SEXE": "M",
+            });
+            (id, source)
+        })
+        .collect();
+    for layout in [Layout::SingleRam, Layout::MultiSegment, Layout::DiskBacked] {
+        runtime.block_on(async {
+            let (router, _state) = build(layout, &docs).await;
+            let search_uri = format!("/{INDEX}/_search?request_cache=false");
+            let body = json!({
+                "query": {"prefix": {"DATE_NAISSANCE": "195"}},
+                "size": 10,
+                "sort": [{"DATE_NAISSANCE_NORM": {"order": "asc"}}],
+                "track_total_hits": true,
+            })
+            .to_string();
+
+            take_field_sort_topk_served_for_test();
+            let (status, resp) =
+                send_status(&router, Method::POST, &search_uri, body.clone()).await;
+            assert_eq!(
+                status,
+                axum::http::StatusCode::OK,
+                "{layout:?}: baseline {resp}"
+            );
+            assert_eq!(
+                take_field_sort_topk_served_for_test(),
+                1,
+                "{layout:?}: baseline must take the ordered walk"
+            );
+
+            inject_term_read_error_for_field_for_test("DATE_NAISSANCE_NORM");
+            take_field_sort_topk_served_for_test();
+            let (status, resp) =
+                send_status(&router, Method::POST, &search_uri, body.clone()).await;
+            assert_read_error_500(
+                status,
+                &resp,
+                "failed to read postings for term [DATE_NAISSANCE_NORM=",
+                "ordered walk read",
+            );
+            assert_eq!(
+                take_field_sort_topk_served_for_test(),
+                0,
+                "{layout:?}: failed walk must not serve a response"
+            );
+
+            let (status, resp) = send_status(&router, Method::POST, &search_uri, body).await;
+            assert_eq!(
+                status,
+                axum::http::StatusCode::OK,
+                "{layout:?}: recovery {resp}"
+            );
+            assert_eq!(
+                take_field_sort_topk_served_for_test(),
+                1,
+                "{layout:?}: recovery takes the ordered walk again"
             );
         });
     }

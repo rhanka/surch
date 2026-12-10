@@ -4541,18 +4541,24 @@ fn run_topk_field_sort(
     // Sort lot 1: a single clause on a field whose every value is one
     // verbatim term is ordered by walking its terms (no `_source` read
     // per match); otherwise every match's key is read from `_source`.
-    let walked = ordered_sort_field(state, index, request).and_then(|(field, descending)| {
-        #[allow(unused_mut)]
-        let mut max_postings = ids
-            .len()
-            .saturating_mul(ORDERED_SORT_POSTINGS_PER_MATCH)
-            .max(1 << 20);
-        #[cfg(test)]
-        if let Some(max) = ORDERED_SORT_MAX_POSTINGS.with(std::cell::Cell::get) {
-            max_postings = max;
+    let walked = match ordered_sort_field(state, index, request) {
+        Some((field, descending)) => {
+            #[allow(unused_mut)]
+            let mut max_postings = ids
+                .len()
+                .saturating_mul(ORDERED_SORT_POSTINGS_PER_MATCH)
+                .max(1 << 20);
+            #[cfg(test)]
+            if let Some(max) = ORDERED_SORT_MAX_POSTINGS.with(std::cell::Cell::get) {
+                max_postings = max;
+            }
+            // Round-4 P2: a failed read during the ordered walk is the
+            // 500 (propagated by `ordered_term_window`), not a decline
+            // to the `_source` sort-key path below.
+            state.ordered_term_window(index, field, descending, &ids, limit, max_postings)?
         }
-        state.ordered_term_window(index, field, descending, &ids, limit, max_postings)
-    });
+        None => None,
+    };
     if let Some(order) = walked {
         // Every walked id is one of `ids`; otherwise keep the key path.
         let window: Option<Vec<FieldSortRanked>> = order
@@ -7212,11 +7218,13 @@ impl<'a> SearchScoringContext<'a> {
             }
             let expansions = match prepared.and_then(|prepared| prepared.get(&key)) {
                 Some(expansions) => expansions.as_ref().clone(),
-                None => reader.fuzzy_expansions(
-                    field,
-                    value,
-                    fuzzy_config(*fuzziness, *prefix_length, *max_expansions, *transpositions),
-                ),
+                None => reader
+                    .fuzzy_expansions(
+                        field,
+                        value,
+                        fuzzy_config(*fuzziness, *prefix_length, *max_expansions, *transpositions),
+                    )
+                    .map_err(|error| term_read_error(reader.index_name(), field, value, error))?,
             };
             let terms = field_tokens.entry(field.clone()).or_default();
             for expansion in &expansions {
