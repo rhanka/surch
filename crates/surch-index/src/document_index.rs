@@ -982,6 +982,30 @@ struct SubfieldColumnDisk {
     codes_len: u32,
 }
 
+/// A spilled sub-field column could not be read back (`pread` failure or
+/// a truncated/corrupt segment file). The best-effort readers
+/// ([`SubfieldColumn::materialized`], [`DocumentIndex::subfield_projection`])
+/// degrade such a column to EMPTY; the bounded keyword-sort reader
+/// propagates this error instead so the query side can answer an
+/// Elasticsearch-shaped 500 rather than a partial 200.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubfieldColumnReadError {
+    /// Qualified sub-field path whose column failed to read (`NOM.raw`).
+    pub field_path: String,
+}
+
+impl std::fmt::Display for SubfieldColumnReadError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "failed to read sub-field column [{}]",
+            self.field_path
+        )
+    }
+}
+
+impl std::error::Error for SubfieldColumnReadError {}
+
 impl SubfieldColumn {
     /// Sentinel `codes` entry meaning "no value for this doc_id".
     pub const ABSENT: u32 = u32::MAX;
@@ -1207,13 +1231,28 @@ impl SubfieldColumn {
         &self,
         store: Option<&subfield_segment::SubfieldSegment>,
     ) -> Cow<'_, SubfieldColumn> {
+        self.materialized_result(store, "")
+            .unwrap_or_else(|_| Cow::Owned(SubfieldColumn::default()))
+    }
+
+    /// Fallible counterpart of [`Self::materialized`]: a spilled column
+    /// whose blob cannot be read back (no store, `pread` failure, corrupt
+    /// lengths) is an [`SubfieldColumnReadError`] naming `field_path`,
+    /// never a silently emptied column. A resident column never fails.
+    fn materialized_result(
+        &self,
+        store: Option<&subfield_segment::SubfieldSegment>,
+        field_path: &str,
+    ) -> std::result::Result<Cow<'_, SubfieldColumn>, SubfieldColumnReadError> {
         let Some(disk) = self.disk else {
-            return Cow::Borrowed(self);
+            return Ok(Cow::Borrowed(self));
         };
         let rebuilt = store
             .and_then(|store| Self::read_spilled(disk, store))
-            .unwrap_or_default();
-        Cow::Owned(rebuilt)
+            .ok_or_else(|| SubfieldColumnReadError {
+                field_path: field_path.to_owned(),
+            })?;
+        Ok(Cow::Owned(rebuilt))
     }
 
     /// Plan segments S3b (`docs/paper/design-segments-pic-borne-2026-07-05.md`
@@ -3387,6 +3426,126 @@ impl DocumentIndex {
             }
         }
         found.then_some(projection)
+    }
+
+    /// Bounded keyword-sort reader: the stored value of `field_path` for
+    /// every id of `ids`, aligned with `ids` (`None` element = the
+    /// document carries no value). `Ok(None)` iff no segment ever
+    /// declared the path (the caller keeps its legacy fallback); a
+    /// spilled column that cannot be read back is an
+    /// [`SubfieldColumnReadError`], never a silently emptied value.
+    /// Each segment's column is materialized at most once here, and only
+    /// when `ids` actually reaches into that segment — the caller keeps
+    /// this bounded by calling it per chunk of candidate ids.
+    pub fn subfield_values_for_ids(
+        &self,
+        field_path: &str,
+        ids: &[u32],
+    ) -> std::result::Result<Option<Vec<Option<String>>>, SubfieldColumnReadError> {
+        if !self.has_subfield_values(field_path) {
+            return Ok(None);
+        }
+        let mut values = vec![None; ids.len()];
+        for (position, segment) in self.segments.iter().enumerate() {
+            let Some(column) = segment.subfield_values.get(field_path) else {
+                continue;
+            };
+            let end = self
+                .segments
+                .get(position + 1)
+                .map_or(u32::MAX, |next| next.doc_base);
+            if !ids.iter().any(|id| *id >= segment.doc_base && *id < end) {
+                continue;
+            }
+            let materialized =
+                column.materialized_result(segment.subfield_segment.as_deref(), field_path)?;
+            for (slot, &id) in ids.iter().enumerate() {
+                if id >= segment.doc_base && id < end {
+                    values[slot] = materialized.get(id - segment.doc_base).map(str::to_string);
+                }
+            }
+        }
+        Ok(Some(values))
+    }
+
+    /// Bounded keyword-sort reader, multi-field: `visit(global_doc_id,
+    /// values)` once per id of `ids` (ascending, deduplicated), where
+    /// `values[i]` is the stored value of `field_paths[i]` for that
+    /// document (`None` = no value, or the owning segment never declared
+    /// the path). Segments are visited in ascending order and each
+    /// segment's columns are materialized at most once, so the whole
+    /// pass over `ids` reads every touched column exactly once. Returns
+    /// one `found` flag per path (`true` iff some segment declares it);
+    /// a spilled column that cannot be read back aborts the pass with
+    /// [`SubfieldColumnReadError`] — values already visited must be
+    /// discarded by the caller, never answered partially.
+    pub fn for_each_subfield_values(
+        &self,
+        field_paths: &[&str],
+        ids: &[u32],
+        mut visit: impl FnMut(u32, &[Option<&str>]),
+    ) -> std::result::Result<Vec<bool>, SubfieldColumnReadError> {
+        debug_assert!(
+            ids.windows(2).all(|pair| pair[0] < pair[1]),
+            "for_each_subfield_values expects ascending unique ids"
+        );
+        let mut found = vec![false; field_paths.len()];
+        let mut next = 0_usize;
+        for (position, segment) in self.segments.iter().enumerate() {
+            let end = self
+                .segments
+                .get(position + 1)
+                .map_or(u32::MAX, |next| next.doc_base);
+            while next < ids.len() && ids[next] < segment.doc_base {
+                // An id below this segment belongs to no segment (only
+                // possible before the first): report every path missing.
+                visit(ids[next], &vec![None; field_paths.len()]);
+                next += 1;
+            }
+            let slice_end = ids[next..]
+                .iter()
+                .position(|id| *id >= end)
+                .map_or(ids.len(), |offset| next + offset);
+            let mut columns: Vec<Option<Cow<'_, SubfieldColumn>>> =
+                Vec::with_capacity(field_paths.len());
+            for (slot, path) in field_paths.iter().enumerate() {
+                match segment.subfield_values.get(*path) {
+                    Some(column) => {
+                        found[slot] = true;
+                        // A segment no candidate reaches into is never
+                        // read: its column cannot fail this query.
+                        let materialized = (next < slice_end).then(|| {
+                            column.materialized_result(segment.subfield_segment.as_deref(), path)
+                        });
+                        columns.push(match materialized {
+                            Some(materialized) => Some(materialized?),
+                            None => None,
+                        });
+                    }
+                    None => columns.push(None),
+                }
+            }
+            let mut values: Vec<Option<&str>> = vec![None; field_paths.len()];
+            for &id in &ids[next..slice_end] {
+                for (slot, column) in columns.iter().enumerate() {
+                    values[slot] = column
+                        .as_deref()
+                        .and_then(|column| column.get(id - segment.doc_base));
+                }
+                visit(id, &values);
+            }
+            next = slice_end;
+            if next >= ids.len() {
+                break;
+            }
+        }
+        // Ids past the last segment's range (cannot happen for live ids,
+        // whose segments cover every assigned doc id): report missing.
+        while next < ids.len() {
+            visit(ids[next], &vec![None; field_paths.len()]);
+            next += 1;
+        }
+        Ok(found)
     }
 }
 
@@ -5782,5 +5941,123 @@ mod tests {
             index.subfield_value("NOM.full", 1).as_deref(),
             Some("abcdef")
         );
+    }
+
+    /// Bounded keyword-sort readers (`subfield_values_for_ids` /
+    /// `for_each_subfield_values`) agree with the per-doc accessor on
+    /// every layout: single resident segment, sealed resident segments,
+    /// spilled disk segments and merged disk segments. Missing values
+    /// stay missing, an undeclared path reports not-found, and a
+    /// truncated spilled segment file is an error, never empty values.
+    #[test]
+    fn bounded_subfield_readers_match_subfield_value_on_every_layout() {
+        let mapping = nom_multi_field_mapping();
+        const DOC_COUNT: u32 = 30;
+        let build_single = |disk_enabled: bool| {
+            let mut index = DocumentIndex::new();
+            index.set_flush_budget_bytes_override(None);
+            index.set_merge_fanin_override(0);
+            index.set_postings_disk_enabled(disk_enabled);
+            for doc_id in 0..DOC_COUNT {
+                let fields: Vec<(&str, &str)> = if doc_id % 3 == 2 {
+                    vec![("BODY", "commun")]
+                } else {
+                    let nom = match doc_id % 5 {
+                        0 => "Dupont",
+                        1 => "Durand",
+                        2 => "Bernard",
+                        3 => "Petit",
+                        _ => "Martin",
+                    };
+                    vec![("NOM", nom), ("BODY", "commun")]
+                };
+                index
+                    .add_documents_with_mapping_deferred([(doc_id, fields)], &mapping)
+                    .expect("doc indexes");
+            }
+            index.materialize_terms_and_finalize_postings();
+            index
+        };
+        let layouts: Vec<(&str, DocumentIndex)> = vec![
+            ("single-ram", build_single(false)),
+            ("single-disk", build_single(true)),
+            ("multi-ram", build_merge_test_index(DOC_COUNT, 0, false).0),
+            ("multi-disk", build_merge_test_index(DOC_COUNT, 0, true).0),
+            ("merged-disk", build_merge_test_index(DOC_COUNT, 3, true).0),
+        ];
+        let ids: Vec<u32> = (0..DOC_COUNT).step_by(2).collect();
+        for (name, index) in &layouts {
+            let expected: Vec<Option<String>> = ids
+                .iter()
+                .map(|&id| index.subfield_value("NOM.raw", id))
+                .collect();
+            assert_eq!(
+                index.subfield_values_for_ids("NOM.raw", &ids),
+                Ok(Some(expected.clone())),
+                "{name}"
+            );
+            let mut streamed: Vec<Option<String>> = Vec::new();
+            let found = index
+                .for_each_subfield_values(&["NOM.raw", "NOM.absent"], &ids, |_id, values| {
+                    streamed.push(values[0].map(str::to_string));
+                    assert_eq!(values[1], None, "{name}: undeclared path stays missing");
+                })
+                .expect("bounded reader succeeds");
+            assert_eq!(found, vec![true, false], "{name}");
+            assert_eq!(streamed, expected, "{name}");
+            assert_eq!(
+                index.subfield_values_for_ids("NOM.absent", &ids),
+                Ok(None),
+                "{name}: undeclared path is not found"
+            );
+            assert_eq!(
+                index.subfield_values_for_ids("NOM.raw", &[]),
+                Ok(Some(Vec::new())),
+                "{name}: no ids, no values"
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_subfield_reader_errors_on_a_truncated_spilled_column() {
+        let mapping = nom_multi_field_mapping();
+        let mut index = DocumentIndex::new();
+        index.set_flush_budget_bytes_override(None);
+        index.set_merge_fanin_override(0);
+        index.set_postings_disk_enabled(true);
+        for doc_id in 0..8_u32 {
+            index
+                .add_documents_with_mapping_deferred([(doc_id, [("NOM", "Dupont")])], &mapping)
+                .expect("doc indexes");
+        }
+        index.materialize_terms_and_finalize_postings();
+        let segment = &index.segments[0];
+        let column = segment
+            .subfield_values
+            .get("NOM.raw")
+            .expect("NOM.raw column present");
+        assert!(column.disk.is_some(), "sanity: column must be spilled");
+        let path = segment
+            .subfield_segment
+            .as_ref()
+            .and_then(|store| store.backing_path())
+            .expect("spilled segment backing path")
+            .to_path_buf();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("segment file opens")
+            .set_len(4)
+            .expect("segment file truncates");
+
+        let error = index
+            .subfield_values_for_ids("NOM.raw", &[0, 1])
+            .expect_err("a truncated spilled column must error, not answer empty");
+        assert_eq!(error.field_path, "NOM.raw");
+        let streamed = index.for_each_subfield_values(&["NOM.raw"], &[0, 1], |_id, _values| {});
+        assert_eq!(streamed.expect_err("streamed reader must error too"), error);
+        // The best-effort contract is unchanged: the historical reader
+        // still degrades to an empty column instead of failing.
+        assert_eq!(index.subfield_projection("NOM.raw"), Some(BTreeMap::new()));
     }
 }

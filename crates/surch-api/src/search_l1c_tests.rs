@@ -22,13 +22,19 @@ use super::doc_values_aggs::{
     set_doc_values_aggs_override_for_test, take_doc_values_aggs_served_for_test,
 };
 use super::{
-    parse_search_request, posting_candidates, run_search, score_for_query,
+    parse_search_request, posting_candidates, run_search, run_search_result, score_for_query,
     set_field_sort_key_chunk_for_test, set_field_sort_topk_disabled_for_test,
-    set_fuzzy_batch_disabled_for_test, set_ordered_sort_disabled_for_test,
-    set_ordered_sort_max_postings_for_test, take_field_sort_topk_served_for_test,
-    take_ordered_sort_served_for_test, CandidateCtx, ScoringArena, SearchScoringContext,
+    set_fuzzy_batch_disabled_for_test, set_keyword_sort_topk_disabled_for_test,
+    set_ordered_sort_disabled_for_test, set_ordered_sort_max_postings_for_test,
+    set_sorted_match_all_top_disabled_for_test, take_field_sort_topk_served_for_test,
+    take_keyword_sort_topk_served_for_test, take_ordered_sort_served_for_test, CandidateCtx,
+    ScoringArena, SearchScoringContext,
 };
-use crate::{app_router_with_state, state::AppState, AppRouterState};
+use crate::{
+    app_router_with_state,
+    state::{set_subfield_read_fail_for_test, take_subfield_reads_for_test, AppState},
+    AppRouterState,
+};
 
 const DECES_INDEX_REAL: &str =
     include_str!("../../../tests/matchid_compat/deces/mapping_real.json");
@@ -997,4 +1003,329 @@ async fn frequent_term_conjunction_answers_alike_with_and_without_roaring_tables
         assert_eq!(from_ram, from_disk, "{body}");
         assert!(from_ram.contains("\"total\""), "{from_ram}");
     }
+}
+
+/// Brute-force reference: every bounded sort path disabled, the general
+/// path (hydrate every match, stable-sort) answers.
+fn general_serialized(
+    state: &AppState,
+    indices: &[String],
+    request: &super::SearchRequest,
+) -> String {
+    set_keyword_sort_topk_disabled_for_test(true);
+    set_field_sort_topk_disabled_for_test(true);
+    set_ordered_sort_disabled_for_test(true);
+    set_sorted_match_all_top_disabled_for_test(true);
+    let reference = serialized(run_search(state, indices, request));
+    set_keyword_sort_topk_disabled_for_test(false);
+    set_field_sort_topk_disabled_for_test(false);
+    set_ordered_sort_disabled_for_test(false);
+    set_sorted_match_all_top_disabled_for_test(false);
+    reference
+}
+
+/// Bounded keyword field sort vs the brute-force general path: several
+/// keys, both directions, missing values, ties on equal names, a
+/// `_score` clause, `from` beyond the hits, `size: 0`, `min_score`,
+/// deletes, on every layout — including the s1/s2/s3 shapes and the
+/// empty-conjunction shape that OOMed the matchID replay.
+#[tokio::test]
+async fn keyword_field_sort_topk_equals_the_general_path() {
+    let docs = corpus(700);
+    let sort_name = json!([{"NOM.raw": "asc"}, {"PRENOM.raw": "asc"}]);
+    let queries = [
+        // s2 shape: one broad clause under a bool.
+        json!({"bool": {"must": [{"match": {"SEXE": "F"}}]}}),
+        // s3 shape: a conjunction with an empty result.
+        json!({"bool": {"must": [{"match": {"SEXE": "F"}},
+                                  {"match": {"DATE_NAISSANCE.raw": "18000101"}}]}}),
+        // sexsortname shape: the broad clause alone, root match.
+        json!({"match": {"SEXE": "M"}}),
+        // s1 shapes: match_all, and no query at all.
+        json!({"match_all": {}}),
+        fuzzy_should("NOM", "DUPONT"),
+        // The run-D shape: broad musts + every-should-required names.
+        json!({"bool": {
+            "must": [{"match": {"SEXE": "M"}},
+                     {"match": {"DATE_NAISSANCE.raw": "19500101"}}],
+            "should": [{"match": {"PRENOM": "Jean"}}, {"match": {"NOM": "Dupont"}}],
+            "minimum_should_match": 2}}),
+    ];
+    let sorts = [
+        sort_name.clone(),
+        json!([{"NOM.raw": "desc"}]),
+        json!([{"PRENOM.raw": "asc"}, {"NOM.raw": "desc"}]),
+        json!([{"NOM.raw": "asc"}, {"_score": "desc"}]),
+        json!([{"SEXE": "asc"}, {"NOM.raw": "asc"}]),
+    ];
+    let windows = [(0, 10), (7, 20), (0, 0), (2000, 10)];
+    for (layout, chunk) in LAYOUTS
+        .into_iter()
+        .flat_map(|layout| [(layout, Some(7)), (layout, None)])
+    {
+        set_field_sort_key_chunk_for_test(chunk);
+        let state = build(layout, &docs, &[]).await;
+        let indices = vec![INDEX.to_owned()];
+        for query in &queries {
+            for sort in &sorts {
+                for (from, size) in windows {
+                    for min_score in [None, Some(0.0)] {
+                        let mut body = json!({
+                            "query": query, "sort": sort, "from": from, "size": size,
+                            "track_total_hits": true,
+                        });
+                        if let Some(min) = min_score {
+                            body["min_score"] = json!(min);
+                        }
+                        if *sort == sort_name && query == &json!({"match_all": {}}) {
+                            body.as_object_mut().expect("object").remove("query");
+                        }
+                        let request = parse_search_request(&body.to_string()).expect("valid");
+                        let reference = general_serialized(&state, &indices, &request);
+                        let fast = serialized(run_search(&state, &indices, &request));
+                        assert_eq!(fast, reference, "{layout:?}: {body}");
+                    }
+                }
+            }
+        }
+    }
+    set_field_sort_key_chunk_for_test(None);
+}
+
+/// The mandatory root-cause shape: an empty conjunction sorted by name
+/// answers at once and builds NO per-document sort structure — proven
+/// by forcing every stored-column read to fail: the empty answer must
+/// still succeed, with zero column reads.
+#[tokio::test]
+async fn keyword_sort_empty_conjunction_reads_no_column() {
+    let docs = corpus(300);
+    for layout in [Layout::SingleRamWithDeletes, Layout::DiskBackedWithDeletes] {
+        let state = build(layout, &docs, &[]).await;
+        let indices = vec![INDEX.to_owned()];
+        for body in [
+            // s3.json: 0 hits.
+            json!({"track_total_hits": true, "size": 10, "from": 0,
+                   "query": {"bool": {"must": [{"match": {"SEXE": "F"}},
+                                                {"match": {"DATE_NAISSANCE.raw": "18000101"}}]}},
+                   "sort": [{"NOM.raw": "asc"}, {"PRENOM.raw": "asc"}]}),
+            // s2 shape filtered away entirely by min_score.
+            json!({"track_total_hits": true, "size": 10, "from": 0, "min_score": 999.0,
+                   "query": {"bool": {"must": [{"match": {"SEXE": "F"}}]}},
+                   "sort": [{"NOM.raw": "asc"}, {"PRENOM.raw": "asc"}]}),
+        ] {
+            let request = parse_search_request(&body.to_string()).expect("valid");
+            set_subfield_read_fail_for_test(true);
+            take_subfield_reads_for_test();
+            take_keyword_sort_topk_served_for_test();
+            let response = run_search_result(&state, &indices, &request)
+                .expect("an empty result needs no column read");
+            set_subfield_read_fail_for_test(false);
+            assert_eq!(take_subfield_reads_for_test(), 0, "{layout:?}: {body}");
+            assert_eq!(
+                take_keyword_sort_topk_served_for_test(),
+                1,
+                "{layout:?}: {body}"
+            );
+            let value = serde_json::to_value(&response).expect("json");
+            assert_eq!(value["hits"]["hits"], json!([]), "{layout:?}: {body}");
+            assert_eq!(
+                value["hits"]["total"],
+                json!({"value": 0, "relation": "eq"})
+            );
+            assert_eq!(value["hits"]["max_score"], Value::Null);
+        }
+    }
+}
+
+/// A stored column that cannot be read back answers the ES-shaped 500
+/// (`search_phase_execution_exception`, status 500), never a partial
+/// 200 — through `run_search_result` and through the HTTP handler.
+#[tokio::test]
+async fn keyword_sort_unreadable_column_answers_es_500() {
+    let docs = corpus(120);
+    let state = build(Layout::SingleRamWithDeletes, &docs, &[]).await;
+    let indices = vec![INDEX.to_owned()];
+    let body = json!({"track_total_hits": true, "size": 10, "from": 0,
+                      "query": {"bool": {"must": [{"match": {"SEXE": "F"}}]}},
+                      "sort": [{"NOM.raw": "asc"}, {"PRENOM.raw": "asc"}]});
+    let request = parse_search_request(&body.to_string()).expect("valid");
+    set_subfield_read_fail_for_test(true);
+    let error = run_search_result(&state, &indices, &request)
+        .expect_err("an unreadable column must fail the search");
+    assert_eq!(error.status, 500);
+    let value = serde_json::to_value(&error).expect("json");
+    assert_eq!(value["error"]["type"], "search_phase_execution_exception");
+    assert_eq!(value["error"]["reason"], "all shards failed");
+    assert_eq!(value["error"]["failed_shards"][0]["index"], INDEX);
+    assert!(
+        value["error"]["caused_by"]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("NOM.raw")),
+        "{value}"
+    );
+    // Through the router: HTTP 500, no hits payload.
+    let router = app_router_with_state(AppRouterState {
+        app: state.clone(),
+        ..Default::default()
+    });
+    let response = router
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/{INDEX}/_search"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("request builds"),
+        )
+        .await
+        .expect("router responds");
+    assert_eq!(
+        response.status(),
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR
+    );
+    let bytes = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let http_value: Value = serde_json::from_slice(&bytes).expect("json");
+    assert_eq!(http_value["status"], 500);
+    assert_eq!(
+        http_value["error"]["type"],
+        "search_phase_execution_exception"
+    );
+    assert!(http_value.get("hits").is_none(), "{http_value}");
+    set_subfield_read_fail_for_test(false);
+    // The same request succeeds once the column reads again.
+    assert!(run_search_result(&state, &indices, &request).is_ok());
+}
+
+/// Multi-valued keyword field, ES rule: ascending sorts by the minimum
+/// value, descending by the maximum; missing (absent or explicit
+/// `null`) sorts last in both orders; the reported `sort` value is the
+/// same min/max. (The general path compares arrays as equal, so this
+/// asserts the ES expectation directly, computed by hand here.)
+#[tokio::test]
+async fn keyword_sort_multi_valued_uses_min_asc_max_desc() {
+    let docs = vec![
+        (
+            "m0".to_owned(),
+            json!({"NOM": "DUPONT", "SEXE": ["M", "F"]}),
+        ),
+        ("m1".to_owned(), json!({"NOM": "DUPONT", "SEXE": ["M"]})),
+        (
+            "m2".to_owned(),
+            json!({"NOM": "DUPONT", "SEXE": ["Z", "A"]}),
+        ),
+        ("m3".to_owned(), json!({"NOM": "DUPONT"})),
+        (
+            "m4".to_owned(),
+            json!({"NOM": "DUPONT", "SEXE": ["M", "M"]}),
+        ),
+        ("m5".to_owned(), json!({"NOM": "DUPONT", "SEXE": null})),
+    ];
+    let state = build(Layout::SingleRamWithDeletes, &docs, &[]).await;
+    let indices = vec![INDEX.to_owned()];
+    // The match_all term walk would place a multi-valued document in
+    // several term groups; the bounded path must serve this instead.
+    set_sorted_match_all_top_disabled_for_test(true);
+    let cases = [
+        ("asc", vec!["m2", "m0", "m1", "m4", "m3", "m5"]),
+        ("desc", vec!["m2", "m0", "m1", "m4", "m3", "m5"]),
+    ];
+    for (order, expected) in cases {
+        let body = json!({"query": {"match_all": {}}, "sort": [{"SEXE": order}],
+                          "size": 10, "track_total_hits": true});
+        let request = parse_search_request(&body.to_string()).expect("valid");
+        take_keyword_sort_topk_served_for_test();
+        let value = serde_json::to_value(run_search(&state, &indices, &request)).expect("json");
+        assert_eq!(take_keyword_sort_topk_served_for_test(), 1, "{body}");
+        let ids: Vec<&str> = value["hits"]["hits"]
+            .as_array()
+            .expect("hits")
+            .iter()
+            .map(|hit| hit["_id"].as_str().expect("id"))
+            .collect();
+        assert_eq!(ids, expected, "{body}");
+        let sort_of = |id: &str| {
+            value["hits"]["hits"]
+                .as_array()
+                .expect("hits")
+                .iter()
+                .find(|hit| hit["_id"] == id)
+                .expect("hit")["sort"][0]
+                .clone()
+        };
+        if order == "asc" {
+            assert_eq!(sort_of("m0"), json!("F"));
+            assert_eq!(sort_of("m2"), json!("A"));
+        } else {
+            assert_eq!(sort_of("m0"), json!("M"));
+            assert_eq!(sort_of("m2"), json!("Z"));
+        }
+        assert_eq!(sort_of("m3"), Value::Null);
+        assert_eq!(sort_of("m5"), Value::Null);
+        assert_eq!(
+            value["hits"]["total"],
+            json!({"value": 6, "relation": "eq"})
+        );
+    }
+    set_sorted_match_all_top_disabled_for_test(false);
+}
+
+/// The three synthetic shapes of the brief (sd/s1.json, s2.json,
+/// s3.json) on a small index: the bounded path serves each, s3 reads
+/// no column at all. Timings are printed for the report (run with
+/// `--nocapture`); correctness is asserted.
+#[tokio::test]
+async fn keyword_sort_s1_s2_s3_shapes() {
+    let docs = corpus(3000);
+    let state = build(Layout::SingleRamWithDeletes, &docs, &[]).await;
+    let indices = vec![INDEX.to_owned()];
+    set_sorted_match_all_top_disabled_for_test(true);
+    for (name, body) in [
+        (
+            "s1",
+            json!({"track_total_hits": true, "size": 10, "from": 0,
+                      "query": {"match_all": {}},
+                      "sort": [{"NOM.raw": "asc"}, {"PRENOM.raw": "asc"}]}),
+        ),
+        (
+            "s2",
+            json!({"track_total_hits": true, "size": 10, "from": 0, "min_score": 0,
+                      "query": {"bool": {"must": [{"match": {"SEXE": "F"}}]}},
+                      "sort": [{"NOM.raw": "asc"}, {"PRENOM.raw": "asc"}]}),
+        ),
+        (
+            "s3",
+            json!({"track_total_hits": true, "size": 10, "from": 0,
+                      "query": {"bool": {"must": [{"match": {"SEXE": "F"}},
+                                                    {"match": {"DATE_NAISSANCE.raw": "18000101"}}]}},
+                      "sort": [{"NOM.raw": "asc"}, {"PRENOM.raw": "asc"}]}),
+        ),
+    ] {
+        let request = parse_search_request(&body.to_string()).expect("valid");
+        take_keyword_sort_topk_served_for_test();
+        take_subfield_reads_for_test();
+        let started = std::time::Instant::now();
+        let response = run_search(&state, &indices, &request);
+        let elapsed = started.elapsed();
+        let served = take_keyword_sort_topk_served_for_test();
+        let reads = take_subfield_reads_for_test();
+        println!("keyword-sort {name}: {elapsed:?} served={served} column_reads={reads}");
+        assert_eq!(served, 1, "{body}");
+        assert_eq!(response.hits.hits.len(), if name == "s3" { 0 } else { 10 });
+        if name == "s3" {
+            assert_eq!(
+                reads, 0,
+                "s3 must not build any per-document sort structure"
+            );
+            assert_eq!(response.hits.total.map(|total| total.value), Some(0));
+        }
+        // The bounded answer is the brute-force answer.
+        assert_eq!(
+            serialized(run_search(&state, &indices, &request)),
+            general_serialized(&state, &indices, &request),
+            "{body}"
+        );
+    }
+    set_sorted_match_all_top_disabled_for_test(false);
 }
