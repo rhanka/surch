@@ -3295,6 +3295,17 @@ impl FieldPostings {
     /// `BTreeSet` when no term matches.
     fn collect_prefix_doc_ids(&self, prefix: &[u8]) -> BTreeSet<u32> {
         let mut out = BTreeSet::new();
+        self.for_each_prefix_doc_id(prefix, |doc_id| {
+            out.insert(doc_id);
+        });
+        out
+    }
+
+    /// The FST range walk behind [`Self::collect_prefix_doc_ids`], reporting
+    /// every doc id of every term starting with `prefix` (with duplicates
+    /// across terms) to `f` — the caller folds them into its own compact
+    /// structure instead of a `BTreeSet` node per id.
+    fn for_each_prefix_doc_id(&self, prefix: &[u8], mut f: impl FnMut(u32)) {
         let mut builder = self.fst.range().ge(prefix);
         // Upper bound: smallest byte string lexicographically greater than
         // every `prefix.<suffix>`. We increment the rightmost byte that can
@@ -3312,9 +3323,10 @@ impl FieldPostings {
             let Some(term_doc_ids) = self.doc_ids_flat.get(start as usize..end as usize) else {
                 continue;
             };
-            out.extend(term_doc_ids.iter().copied());
+            for &doc_id in term_doc_ids {
+                f(doc_id);
+            }
         }
-        out
     }
 }
 
@@ -3930,6 +3942,24 @@ impl TermDictionary {
             .get(field)
             .map(|field_postings| field_postings.collect_prefix_doc_ids(prefix.as_bytes()))
             .unwrap_or_default()
+    }
+
+    /// Fold every doc id of `field`'s terms starting with `prefix` directly
+    /// into `set` — the compact-union counterpart of [`Self::prefix_doc_ids`],
+    /// which materializes a `BTreeSet` node per id (several hundred MiB on a
+    /// prefix matching millions of documents). RAM layout only: the
+    /// `doc_ids_flat` channel this walk reads is empty on a disk-backed
+    /// dictionary, whose per-term reads go through the checked decode.
+    pub fn extend_prefix_doc_set(&self, field: &str, prefix: &str, set: &mut RoaringDocSet) {
+        debug_assert!(
+            !self.disk_backed(),
+            "extend_prefix_doc_set reads the RAM channel; branch on disk_backed first"
+        );
+        if let Some(field_postings) = self.fields.get(field) {
+            field_postings.for_each_prefix_doc_id(prefix.as_bytes(), |doc_id| {
+                set.insert(doc_id);
+            });
+        }
     }
 
     /// MVP L1b: every term of `field` whose bytes fall in `(lower, upper)`

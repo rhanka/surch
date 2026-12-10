@@ -34,7 +34,9 @@ use super::{
     DocumentIndex, FieldLengthStats, LiveDocsBitset, Segment, SubfieldColumn, SubfieldColumnDisk,
     SubfieldSegment,
 };
-use crate::postings::{decode_term_dictionary, encode_term_dictionary, postings_file_for_persist};
+use crate::postings::{
+    decode_term_dictionary, encode_term_dictionary, postings_file_for_persist, PostingsReadError,
+};
 use crate::roaring::RoaringDocSet;
 
 /// Version of the `SEGM` framed file (and of the `.pst`/`.sub` layouts it
@@ -600,10 +602,12 @@ struct ReadHooks {
     hold_until_slots: std::sync::atomic::AtomicUsize,
 }
 
-/// One read of a list: the set, or the failure every reader waiting on
-/// that read gets (published once, so waiting readers fail with it instead
-/// of each reading again).
-type PrefixFill = std::result::Result<Arc<RoaringDocSet>, Arc<str>>;
+/// One read of a list: the set, or the typed failure every reader waiting
+/// on that read gets (published once, so waiting readers fail with it
+/// instead of each reading again). Round-7 P2: the failure carries the
+/// [`PostingsReadError`] the API turns into its typed `prefix_read_error`
+/// 500 instead of a caught panic.
+type PrefixFill = std::result::Result<Arc<RoaringDocSet>, PostingsReadError>;
 
 /// A cached set: filled once (concurrent misses on the same key wait for
 /// the first reader instead of each reading the list), then shared.
@@ -832,14 +836,21 @@ impl PrefixPostingsOnDisk {
 
     /// [`Self::read_set`], a failure being a storage fault: a failed or
     /// changed read of the hash-verified file is never "no document holds
-    /// the prefix"; the request fails (500 from the API's panic layer; read
-    /// paths hold no write lock) and nothing is cached.
-    fn read_or_fail(&self, field: &str, prefix: &str, region: &PrefixRegion) -> RoaringDocSet {
-        self.read_set(region).unwrap_or_else(|error| {
-            panic!(
-                "{}: prefix postings {field}:{prefix} unreadable: {error}",
-                self.path.display()
-            )
+    /// the prefix", so it is the typed [`PostingsReadError`] — a changed
+    /// list is [`PostingsReadError::Corrupt`], a failed `pread` the
+    /// [`PostingsReadError::Io`] (round-7 P2: the API answers its
+    /// `prefix_read_error` 500 for both, instead of the panic layer's
+    /// generic one).
+    fn read_checked(
+        &self,
+        region: &PrefixRegion,
+    ) -> std::result::Result<RoaringDocSet, PostingsReadError> {
+        self.read_set(region).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::InvalidData {
+                PostingsReadError::Corrupt
+            } else {
+                PostingsReadError::Io
+            }
         })
     }
 
@@ -847,11 +858,19 @@ impl PrefixPostingsOnDisk {
         self.regions.contains_key(field)
     }
 
-    pub(super) fn get(&self, field: &str, prefix: &str) -> Option<Arc<RoaringDocSet>> {
+    /// Checked form of [`Self::get`] (round-7 P2): `None` when no list of
+    /// `field` holds `prefix` (no document can match it), `Some(Err)` when
+    /// the list itself could not be read — the caller answers the typed 500
+    /// rather than declining to a wrong answer.
+    pub(super) fn get_checked(
+        &self,
+        field: &str,
+        prefix: &str,
+    ) -> Option<std::result::Result<Arc<RoaringDocSet>, PostingsReadError>> {
         let region = *self.regions.get(field)?.get(prefix)?;
         let budget = prefix_cache_budget();
         if budget == 0 {
-            return Some(Arc::new(self.read_or_fail(field, prefix, &region)));
+            return Some(self.read_checked(&region).map(Arc::new));
         }
         let slot = self
             .cache
@@ -865,7 +884,7 @@ impl PrefixPostingsOnDisk {
                 // the readers of this slot: none of them reads again, and the
                 // slot then leaves the cache (no uncounted empty entries).
                 let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    self.read_set(&region).map(|set| {
+                    self.read_checked(&region).map(|set| {
                         let set = Arc::new(set);
                         (set.memory_bytes(), set)
                     })
@@ -875,14 +894,8 @@ impl PrefixPostingsOnDisk {
                         filled_here = Some(size);
                         Ok(set)
                     }
-                    Ok(Err(error)) => Err(Arc::from(format!(
-                        "{}: prefix postings {field}:{prefix} unreadable: {error}",
-                        self.path.display()
-                    ))),
-                    Err(_) => Err(Arc::from(format!(
-                        "{}: prefix postings {field}:{prefix}: the read panicked",
-                        self.path.display()
-                    ))),
+                    Ok(Err(error)) => Err(error),
+                    Err(_) => Err(PostingsReadError::Io),
                 }
             })
             .clone();
@@ -894,19 +907,32 @@ impl PrefixPostingsOnDisk {
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .filled(field, prefix, &slot, size, budget);
                 }
-                Some(set)
+                Some(Ok(set))
             }
-            Err(message) => {
-                // Every reader of this read fails with it (500 from the API's
-                // panic layer), and the failed slot leaves the cache: the
-                // next lookup reads the list again.
+            Err(error) => {
+                // Every reader of this read fails with it, and the failed
+                // slot leaves the cache: the next lookup reads the list again.
                 self.cache
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .forget_failed(field, prefix, &slot);
-                panic!("{message}");
+                Some(Err(error))
             }
         }
+    }
+
+    /// Infallible form of [`Self::get_checked`], for the readers that cannot
+    /// answer an error (prefix sort keys, memory accounting): a failed read
+    /// is a storage fault, answered as the router's generic 500.
+    pub(super) fn get(&self, field: &str, prefix: &str) -> Option<Arc<RoaringDocSet>> {
+        self.get_checked(field, prefix).map(|read| {
+            read.unwrap_or_else(|error| {
+                panic!(
+                    "{}: prefix postings {field}:{prefix} unreadable: {error:?}",
+                    self.path.display()
+                )
+            })
+        })
     }
 
     pub(super) fn to_heap(&self) -> Result<BTreeMap<String, BTreeMap<String, RoaringDocSet>>> {
@@ -1205,7 +1231,7 @@ mod tests {
         // A failed read is published in its slot (readers waiting on it get
         // the failure), never counted, and dropped: the next lookup reads again.
         let failed = cache.slot("F", "z");
-        assert!(failed.set(Err(Arc::from("unreadable"))).is_ok());
+        assert!(failed.set(Err(PostingsReadError::Corrupt)).is_ok());
         assert!(!cache.contains("F", "z"));
         let entries = cache.len();
         cache.forget_failed("F", "z", &failed);
