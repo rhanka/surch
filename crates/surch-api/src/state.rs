@@ -1681,6 +1681,14 @@ pub struct AppState {
 
 const SEARCH_CACHE_CAPACITY: usize = 256;
 
+/// PR #29 review #14.28 (P1): how many materialise/read rounds
+/// [`AppState::with_materialized_terms_reader`] performs before it gives up
+/// on observing a materialised term dictionary under its own read guard.
+/// Each round re-materialises, so exhausting this means a write kept
+/// landing in the (sub-microsecond) window between the materialisation and
+/// the guard — the caller's non-dictionary path answers instead.
+const TERMS_READY_RETRY_BOUND: usize = 3;
+
 #[derive(Default)]
 struct IndexSearchCache {
     entries: HashMap<u64, SearchCacheEntry>,
@@ -5376,7 +5384,11 @@ impl<'a> IndexReader<'a> {
             return Ok(None);
         }
         if prefix_in_window(&self.data.mapping, field, value) {
-            return Ok(Some(self.data.index.prefix_postings(field, value)));
+            // Round-7 P2: the in-window table can live on disk, and a failed
+            // read of it is the typed `prefix_read_error` 500 — never the
+            // panic the infallible form raises (the router's panic layer only
+            // answers a generic 500).
+            return Ok(Some(self.data.index.prefix_postings_checked(field, value)?));
         }
         // Out-of-bounds prefix lot: the base field's terms. Checked
         // (PR #29 review, P0): a failed read fails the whole prefix here,
@@ -5389,6 +5401,21 @@ impl<'a> IndexReader<'a> {
         Ok(Some(Some(surch_index::document_index::PrefixSet::Terms(
             Arc::new(set),
         ))))
+    }
+
+    /// PR #29 review #14.28 (P1): the owned out-of-window exact prefix set
+    /// read through this reader's borrow (see
+    /// `InMemoryIndex::exact_term_prefix_set_checked`). Reading it through a
+    /// reader obtained from
+    /// [`AppState::with_materialized_terms_reader`] is what makes the union
+    /// exact: the dictionary cannot be emptied by a write between the check
+    /// and this read.
+    pub fn exact_term_prefix_set_checked(
+        &self,
+        field: &str,
+        prefix: &str,
+    ) -> Result<Option<Arc<RoaringDocSet>>, PostingsReadError> {
+        self.data.exact_term_prefix_set_checked(field, prefix)
     }
 
     /// Lot C `C1b` sous-pas 2: decode `(field, term)`'s full postings
@@ -7197,20 +7224,24 @@ impl AppState {
 
     /// Checked form of [`Self::exact_term_prefix_set`] (see
     /// `InMemoryIndex::exact_term_prefix_set_checked`).
+    ///
+    /// Read through [`Self::with_materialized_terms_reader`] (PR #29 review
+    /// #14.28, P1): the out-of-window set IS a term dictionary union, so a
+    /// write landing between the materialisation and the read guard would
+    /// make it empty. Every round losing that race is `Err` — the typed 500
+    /// — never a set the live writes contradict.
     pub fn exact_term_prefix_set_checked(
         &self,
         index: &str,
         field: &str,
         prefix: &str,
     ) -> Result<Option<Arc<RoaringDocSet>>, PostingsReadError> {
-        self.ensure_terms_ready(index);
-        let store = self
-            .store
-            .read()
-            .expect("in-memory API state lock should not be poisoned");
-        match store.indices.get(index) {
-            Some(data) => data.exact_term_prefix_set_checked(field, prefix),
+        match self.with_materialized_terms_reader(index, |reader| match reader {
+            Some(reader) => reader.exact_term_prefix_set_checked(field, prefix),
             None => Ok(None),
+        }) {
+            Some(result) => result,
+            None => Err(PostingsReadError::Io),
         }
     }
 
@@ -7218,34 +7249,46 @@ impl AppState {
     /// (in-window borrowed postings cloned, or the out-of-window term
     /// union), for `/_count` to count and intersect roaring sets directly
     /// instead of hydrating the whole index. `Ok(None)` when the prefix
-    /// is not exact here; `Err` on a failed postings read.
+    /// is not exact here, or when the term dictionary never settled (round-7
+    /// P1) — both fall back to `main`'s `_source` count; `Err` on a failed
+    /// postings read.
     pub(crate) fn exact_prefix_doc_set(
         &self,
         index: &str,
         field: &str,
         prefix: &str,
     ) -> Result<Option<RoaringDocSet>, PostingsReadError> {
-        self.with_search_reader(index, |reader| {
-            let Some(reader) = reader else {
-                return Ok(None);
-            };
-            match reader.exact_prefix_postings_checked(field, prefix)? {
-                Some(Some(set)) => {
-                    let owned = match &set {
-                        surch_index::document_index::PrefixSet::Heap(borrowed) => {
-                            (**borrowed).clone()
-                        }
-                        surch_index::document_index::PrefixSet::Disk(shared)
-                        | surch_index::document_index::PrefixSet::Terms(shared) => {
-                            (**shared).clone()
-                        }
-                    };
-                    Ok(Some(owned))
+        let read = self.with_materialized_terms_reader(
+            index,
+            |reader| -> Result<Option<RoaringDocSet>, PostingsReadError> {
+                let Some(reader) = reader else {
+                    return Ok(None);
+                };
+                match reader.exact_prefix_postings_checked(field, prefix)? {
+                    Some(Some(set)) => {
+                        let owned = match &set {
+                            surch_index::document_index::PrefixSet::Heap(borrowed) => {
+                                (**borrowed).clone()
+                            }
+                            surch_index::document_index::PrefixSet::Disk(shared)
+                            | surch_index::document_index::PrefixSet::Terms(shared) => {
+                                (**shared).clone()
+                            }
+                        };
+                        Ok(Some(owned))
+                    }
+                    Some(None) => Ok(Some(RoaringDocSet::default())),
+                    None => Ok(None),
                 }
-                Some(None) => Ok(Some(RoaringDocSet::default())),
-                None => Ok(None),
-            }
-        })
+            },
+        );
+        match read {
+            Some(result) => result,
+            // Still dirty after the bound: decline the dictionary count so
+            // `/_count` takes `main`'s `_source` path for this request
+            // instead of counting a set the writes no longer hold.
+            None => Ok(None),
+        }
     }
 
     /// A6 phase 2: postings-backed prefix lookup. Returns `Some(ids)` with
@@ -8529,6 +8572,84 @@ impl AppState {
             .get(index)
             .map(|data| IndexReader { index, data });
         f(reader)
+    }
+
+    /// PR #29 review #14.28 (P1): run `f` against a reader whose term
+    /// dictionary was observed materialised UNDER the very read guard `f`
+    /// reads through.
+    ///
+    /// [`Self::ensure_terms_ready`] alone does not make a
+    /// dictionary-dependent read exact: it materialises BEFORE the read
+    /// guard is taken, and a write landing in between (a delete or an
+    /// update — both `rebuild_index()` the index) EMPTIES the dictionary
+    /// and leaves its rebuild deferred (`terms_dirty`). The read then walks
+    /// an empty dictionary and answers 0 for a prefix whose documents exist
+    /// before and after the write. So the pair is tied together here: no
+    /// writer can run while the guard is held (writers take the write guard
+    /// first), hence a dictionary seen clean under this guard is exactly the
+    /// one `f` reads. When the guard shows `terms_dirty`, the write landed
+    /// after the materialisation: the guard is released, the dictionary
+    /// re-materialised, and the read retried — at most
+    /// [`TERMS_READY_RETRY_BOUND`] rounds, each one short.
+    ///
+    /// `None` means every round lost that race. The caller must then take
+    /// its own non-dictionary path (or fail) rather than read a dictionary a
+    /// concurrent write no longer holds — the point of this helper is to
+    /// never answer a number or a set that the live writes contradict.
+    pub(crate) fn with_materialized_terms_reader<R>(
+        &self,
+        index: &str,
+        f: impl FnOnce(Option<IndexReader<'_>>) -> R,
+    ) -> Option<R> {
+        for _ in 0..TERMS_READY_RETRY_BOUND {
+            // May write-lock: MUST stay outside the read guard (the lock is
+            // non-reentrant and writer-preferring).
+            self.ensure_terms_ready(index);
+            // Round-7 P1 test hook: an unrelated write lands in exactly the
+            // window this loop closes (no lock is held here).
+            #[cfg(test)]
+            self.run_terms_ready_transition_for_test(index);
+            let store = self
+                .store
+                .read()
+                .expect("in-memory API state lock should not be poisoned");
+            if store
+                .indices
+                .get(index)
+                .is_some_and(|data| data.index.terms_dirty())
+            {
+                // A write landed between the materialisation above and this
+                // guard: its rebuild emptied the dictionary. Drop the guard
+                // and materialise again.
+                drop(store);
+                continue;
+            }
+            let reader = store
+                .indices
+                .get(index)
+                .map(|data| IndexReader { index, data });
+            return Some(f(reader));
+        }
+        None
+    }
+
+    /// Round-7 P1 (test only): fire the armed transition of
+    /// [`Self::with_materialized_terms_reader`] — a delete landing between
+    /// the term-dictionary materialisation and the read guard. It goes
+    /// through the ordinary write path, so the index is emptied and left
+    /// deferred exactly as a genuinely concurrent delete leaves it (the
+    /// bulk write path deliberately skips the gauge refresh that would
+    /// materialise straight away). No lock is held here: the write takes the
+    /// write guard as it would in production.
+    #[cfg(test)]
+    fn run_terms_ready_transition_for_test(&self, index: &str) {
+        let Some(id) = TERMS_READY_TRANSITION.with(|cell| cell.borrow_mut().pop_front()) else {
+            return;
+        };
+        self.apply_document_writes(vec![DocumentWriteOperation::Delete {
+            index: index.to_owned(),
+            id,
+        }]);
     }
 
     /// Approximate memory usage for `index`. Returns `None` when the
@@ -10016,6 +10137,25 @@ thread_local! {
     /// actually built (term dictionary unions) on this thread.
     static EXACT_PREFIX_CONSTRUCTIONS: std::cell::Cell<u64> =
         const { std::cell::Cell::new(0) };
+    /// PR #29 review #14.28 (P1, test only): the document ids whose delete
+    /// must land BETWEEN the term-dictionary materialisation and the read
+    /// guard, one per materialise/read round — the exact window
+    /// [`AppState::with_materialized_terms_reader`] closes. Empty disarms.
+    static TERMS_READY_TRANSITION: RefCell<VecDeque<String>> = const { RefCell::new(VecDeque::new()) };
+}
+
+/// Test hook: let a delete of each id land between the materialisation and
+/// the read guard of the next dictionary-dependent reads (a root
+/// exact-prefix `/_count`, a search prefix set), one id per round, in
+/// order. Synchronous and single-shot — no sleep, no thread: the write
+/// happens inside the window it has to disturb, and arming `k` ids makes
+/// the first `k` rounds lose the race.
+#[cfg(test)]
+pub(crate) fn arm_terms_ready_transitions_for_test(ids: &[&str]) {
+    TERMS_READY_TRANSITION.with(|cell| {
+        cell.borrow_mut()
+            .extend(ids.iter().map(|id| (*id).to_owned()))
+    });
 }
 
 /// Test hook: make the next checked term postings read on this thread fail.
