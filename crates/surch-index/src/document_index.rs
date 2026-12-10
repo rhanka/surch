@@ -2941,6 +2941,29 @@ impl DocumentIndex {
             .map(PrefixSet::Heap)
     }
 
+    /// Checked form of [`Self::prefix_postings`] (round-7 P2): `Ok(None)` when
+    /// nothing holds the prefix, `Err` when the on-disk list could not be read
+    /// — where the infallible form panics through the router's panic layer, the
+    /// API answers its typed `prefix_read_error` 500 instead. The heap path has
+    /// no read failure to report.
+    pub fn prefix_postings_checked(
+        &self,
+        field: &str,
+        prefix: &str,
+    ) -> core::result::Result<Option<PrefixSet<'_>>, PostingsReadError> {
+        if let Some(disk) = &self.prefix_disk {
+            return match disk.get_checked(field, prefix) {
+                Some(read) => read.map(|set| Some(PrefixSet::Disk(set))),
+                None => Ok(None),
+            };
+        }
+        Ok(self
+            .prefix_postings
+            .get(field)
+            .and_then(|prefixes| prefixes.get(prefix))
+            .map(PrefixSet::Heap))
+    }
+
     /// Memory lot M3: whether the prefix postings are read from the state
     /// file rather than held in the heap.
     pub fn prefix_postings_on_disk(&self) -> bool {

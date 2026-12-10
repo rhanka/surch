@@ -38,9 +38,10 @@ use super::{
 use crate::{
     app_router_with_state,
     state::{
-        inject_prefix_read_error_for_test, inject_term_read_error_for_field_for_test,
-        inject_term_read_error_for_test, prefix_is_exact, take_exact_prefix_constructions_for_test,
-        take_fuzzy_expansions_for_test, AppState,
+        arm_terms_ready_transitions_for_test, inject_prefix_read_error_for_test,
+        inject_term_read_error_for_field_for_test, inject_term_read_error_for_test,
+        prefix_is_exact, take_exact_prefix_constructions_for_test, take_fuzzy_expansions_for_test,
+        AppState,
     },
     AppRouterState,
 };
@@ -2469,8 +2470,263 @@ fn count_endpoint_counts_exact_prefix_from_candidates() {
             let (status, body) = count(json!({"query": query})).await;
             assert_eq!(status, axum::http::StatusCode::OK, "{layout:?}: {body}");
             assert_eq!(body["count"], expected, "{layout:?}: inexact prefix count");
+
+            // Round-7 P2: the same root prefix count across a delete, a
+            // replace that leaves the set, a replace that re-enters it and a
+            // final recount — each compared with the brute force.
+            let query = json!({"prefix": {"DATE_NAISSANCE": "19"}});
+            let expected = brute_force(&state, &query).len() as u64;
+            assert!(expected > 2, "{layout:?}: prefix 19 matches");
+            let (deleted, replaced) = (docs[0].0.as_str(), docs[1].0.as_str());
+            assert!(
+                brute_force(&state, &query).contains(deleted),
+                "{layout:?}: {deleted} is in the prefix set"
+            );
+
+            // The document routes expose no `DELETE /{INDEX}/_doc/{id}`: a
+            // document is deleted through the bulk API.
+            let deleted_body = send(
+                &router,
+                Method::POST,
+                &format!("/{INDEX}/_bulk"),
+                format!("{{\"delete\":{{\"_id\":\"{deleted}\"}}}}\n"),
+            )
+            .await;
+            assert_eq!(
+                deleted_body["errors"], false,
+                "{layout:?}: bulk delete {deleted_body:?}"
+            );
+            refresh_index(&router).await;
+            let expected = expected - 1;
+            take_exact_prefix_constructions_for_test();
+            let (status, body) = count(json!({"query": query})).await;
+            assert_eq!(status, axum::http::StatusCode::OK, "{layout:?}: {body}");
+            assert_eq!(body["count"], expected, "{layout:?}: count after delete");
+            assert_eq!(
+                take_exact_prefix_constructions_for_test(),
+                1,
+                "{layout:?}: count after delete still reads the exact set"
+            );
+            assert_eq!(
+                brute_force(&state, &query).len() as u64,
+                expected,
+                "{layout:?}: brute force after delete"
+            );
+
+            let original = docs[1].1.clone();
+            let mut replaced_source = original.clone();
+            replaced_source["DATE_NAISSANCE"] = json!("20000101");
+            replaced_source["DATE_NAISSANCE_NORM"] = json!("20000101");
+            bulk_index_one(&router, replaced, &replaced_source).await;
+            let expected = expected - 1;
+            let (status, body) = count(json!({"query": query})).await;
+            assert_eq!(status, axum::http::StatusCode::OK, "{layout:?}: {body}");
+            assert_eq!(
+                body["count"], expected,
+                "{layout:?}: count after the replace left the set"
+            );
+
+            bulk_index_one(&router, replaced, &original).await;
+            let expected = expected + 1;
+            let (status, body) = count(json!({"query": query})).await;
+            assert_eq!(status, axum::http::StatusCode::OK, "{layout:?}: {body}");
+            assert_eq!(
+                body["count"], expected,
+                "{layout:?}: recount after the replace re-entered the set"
+            );
+            assert_eq!(
+                brute_force(&state, &query).len() as u64,
+                expected,
+                "{layout:?}: brute force after the recount"
+            );
         });
     }
+}
+
+/// PR #29 review #14.28 (P1): a write landing BETWEEN the term dictionary
+/// materialisation and the read guard used to make a root exact prefix
+/// answer an empty set — `/_count` a 200 with `count: 0`, `_search` a
+/// `total: 0` — for documents that exist before and after it. The
+/// transition is injected deterministically (no sleep, no thread): each
+/// armed id is deleted inside that window, and every phase must still
+/// answer the brute force.
+#[test]
+fn write_between_materialisation_and_read_guard_keeps_the_prefix_answer() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let docs = corpus(600);
+    for layout in [Layout::SingleRam, Layout::MultiSegment, Layout::DiskBacked] {
+        runtime.block_on(async {
+            let (router, state) = build(layout, &docs).await;
+            let query = json!({"prefix": {"DATE_NAISSANCE": "195"}});
+            let expected = brute_force(&state, &query);
+            assert!(!expected.is_empty(), "{layout:?}: prefix matches");
+            assert!(
+                expected.len() < docs.len() / 2,
+                "{layout:?}: the prefix leaves unrelated documents to delete"
+            );
+            let victims: Vec<&str> = docs
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .filter(|id| !expected.contains(*id))
+                .take(3)
+                .collect();
+            assert_eq!(victims.len(), 3, "{layout:?}: three unrelated documents");
+            let live = state.count(INDEX);
+            let count_uri = format!("/{INDEX}/_count");
+            let search_uri = format!("/{INDEX}/_search?request_cache=false");
+
+            // `/_count` on the root exact prefix: the checked dictionary
+            // union.
+            arm_terms_ready_transitions_for_test(&[victims[0]]);
+            let (status, body) = send_status(
+                &router,
+                Method::POST,
+                &count_uri,
+                json!({"query": query}).to_string(),
+            )
+            .await;
+            assert_eq!(status, axum::http::StatusCode::OK, "{layout:?}: {body}");
+            assert_eq!(
+                body["count"],
+                json!(expected.len()),
+                "{layout:?}: root prefix count"
+            );
+            assert_eq!(
+                state.count(INDEX),
+                live - 1,
+                "{layout:?}: the count transition fired"
+            );
+
+            // Root prefix `size: 0`: the total comes from the exact top-K
+            // path's roaring set.
+            arm_terms_ready_transitions_for_test(&[victims[1]]);
+            take_exact_prefix_topk_served_for_test();
+            let (status, body) = send_status(
+                &router,
+                Method::POST,
+                &search_uri,
+                json!({"query": query, "size": 0, "track_total_hits": true}).to_string(),
+            )
+            .await;
+            assert_eq!(status, axum::http::StatusCode::OK, "{layout:?}: {body}");
+            assert_eq!(
+                body["hits"]["total"]["value"],
+                json!(expected.len()),
+                "{layout:?}: root prefix total"
+            );
+            assert_eq!(
+                body["hits"]["total"]["relation"], "eq",
+                "{layout:?}: root prefix total is exact"
+            );
+            assert_eq!(
+                take_exact_prefix_topk_served_for_test(),
+                1,
+                "{layout:?}: the exact prefix top-K path served the count"
+            );
+            assert_eq!(
+                state.count(INDEX),
+                live - 2,
+                "{layout:?}: the total transition fired"
+            );
+
+            // Bool-wrapped prefix: candidate resolution's shared prefix set.
+            arm_terms_ready_transitions_for_test(&[victims[2]]);
+            let (status, body) = send_status(
+                &router,
+                Method::POST,
+                &search_uri,
+                json!({
+                    "query": {"bool": {"must": [query]}},
+                    "size": 0,
+                    "track_total_hits": true,
+                })
+                .to_string(),
+            )
+            .await;
+            assert_eq!(status, axum::http::StatusCode::OK, "{layout:?}: {body}");
+            assert_eq!(
+                body["hits"]["total"]["value"],
+                json!(expected.len()),
+                "{layout:?}: candidate prefix total"
+            );
+            assert_eq!(
+                state.count(INDEX),
+                live - 3,
+                "{layout:?}: the candidate transition fired"
+            );
+        });
+    }
+}
+
+/// PR #29 review #14.28 (P1): when every retry loses the race — three armed
+/// writes, the bound — the two dictionary readers take their declared
+/// non-dictionary outcome: `/_count` answers `main`'s `_source` count (no
+/// exact set built), the candidate path fails with the typed
+/// `prefix_read_error` 500. Neither ever answers the stale dictionary.
+#[test]
+fn exhausted_retries_fall_back_instead_of_answering_the_stale_dictionary() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let docs = corpus(600);
+    runtime.block_on(async {
+        // The fallback never touches the dictionary, so one layout proves
+        // it: single RAM segment.
+        let (router, state) = build(Layout::SingleRam, &docs).await;
+        let query = json!({"prefix": {"DATE_NAISSANCE": "195"}});
+        let expected = brute_force(&state, &query);
+        assert!(!expected.is_empty(), "prefix matches");
+        let victims: Vec<&str> = docs
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .filter(|id| !expected.contains(*id))
+            .take(6)
+            .collect();
+        assert_eq!(victims.len(), 6, "six unrelated documents");
+
+        // `/_count`: three lost rounds decline the dictionary count, and
+        // `main`'s `_source` path answers the same number.
+        arm_terms_ready_transitions_for_test(&victims[..3]);
+        take_exact_prefix_constructions_for_test();
+        let (status, body) = send_status(
+            &router,
+            Method::POST,
+            &format!("/{INDEX}/_count"),
+            json!({"query": query}).to_string(),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert_eq!(body["count"], json!(expected.len()), "count fallback");
+        assert_eq!(
+            take_exact_prefix_constructions_for_test(),
+            0,
+            "the count fallback must not build an exact-prefix set"
+        );
+
+        // Candidate resolution has no non-dictionary path for an
+        // out-of-window exact prefix: it answers the typed 500.
+        arm_terms_ready_transitions_for_test(&victims[3..]);
+        let (status, body) = send_status(
+            &router,
+            Method::POST,
+            &format!("/{INDEX}/_search?request_cache=false"),
+            json!({"query": {"bool": {"must": [query]}}, "size": 0}).to_string(),
+        )
+        .await;
+        assert_read_error_500(
+            status,
+            &body,
+            "failed to read postings for exact prefix",
+            "exhausted candidate prefix",
+        );
+
+        // Both armed writes landed: no retry was skipped to reach them.
+        assert_eq!(state.count(INDEX), docs.len() as u64 - 6, "writes landed");
+    });
 }
 
 /// PR #29 re-review (P1-4): an injected exact-prefix postings read error

@@ -3958,7 +3958,11 @@ fn run_topk_exact_prefix(
     }
     let from = usize::try_from(request.from.unwrap_or(0)).unwrap_or(usize::MAX);
     let size = usize::try_from(request.size.unwrap_or(10)).unwrap_or(usize::MAX);
-    state.with_search_reader(&indices[0], |reader| {
+    // PR #29 review #14.28 (P1): the prefix set is a term dictionary union
+    // out of the `index_prefixes` window, so it is read through the guard
+    // that OBSERVED the materialised dictionary — a write landing between
+    // the materialisation and the guard would otherwise make `total` 0.
+    let response = state.with_materialized_terms_reader(&indices[0], |reader| {
         let Some(reader) = reader else {
             return Ok(None);
         };
@@ -4013,7 +4017,15 @@ fn run_topk_exact_prefix(
         );
         response.hits.max_score = (total > 0).then_some(score);
         Ok(Some(response))
-    })
+    });
+    match response {
+        Some(response) => response,
+        // Every round lost the race against a write: decline the shortcut.
+        // The general path re-reads the prefix through its own checked guard
+        // (`CandidateCtx::exact_term_prefix_set`), so it answers the exact
+        // total instead of this path's stale one.
+        None => Ok(None),
+    }
 }
 
 /// Top-K shortcut for an EXACT `bool`/`function_score` query whose scoring does
