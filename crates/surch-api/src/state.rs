@@ -6625,6 +6625,118 @@ impl AppState {
         Some(projection)
     }
 
+    /// Whether `field_path` is a declared multi-field sub-field with a
+    /// write-time column (the bounded keyword-sort reader's eligibility
+    /// probe, without building the whole-index projection above).
+    pub fn has_subfield_column(&self, index: &str, field_path: &str) -> bool {
+        self.ensure_terms_ready(index);
+        let store = self
+            .store
+            .read()
+            .expect("in-memory API state lock should not be poisoned");
+        store
+            .indices
+            .get(index)
+            .is_some_and(|data| data.index.has_subfield_values(field_path))
+    }
+
+    /// Bounded keyword-sort reader: stored values of `field_path` for
+    /// `ids`, aligned with `ids` (`None` element = no value). `Ok(None)`
+    /// iff the path has no column; a spilled column that cannot be read
+    /// back is an error (the search layer answers the ES-shaped 500),
+    /// never silently emptied values.
+    pub(crate) fn subfield_values_for_ids(
+        &self,
+        index: &str,
+        field_path: &str,
+        ids: &[u32],
+    ) -> Result<Option<Vec<Option<String>>>, surch_index::document_index::SubfieldColumnReadError>
+    {
+        #[cfg(test)]
+        if SUBFIELD_READ_FAIL_FOR_TEST.with(std::cell::Cell::get) {
+            return Err(surch_index::document_index::SubfieldColumnReadError {
+                field_path: field_path.to_owned(),
+            });
+        }
+        #[cfg(test)]
+        SUBFIELD_READS_FOR_TEST.with(|cell| cell.set(cell.get().saturating_add(1)));
+        self.ensure_terms_ready(index);
+        let store = self
+            .store
+            .read()
+            .expect("in-memory API state lock should not be poisoned");
+        let Some(data) = store.indices.get(index) else {
+            return Ok(None);
+        };
+        data.index.subfield_values_for_ids(field_path, ids)
+    }
+
+    /// Bounded keyword-sort reader, once per request: an owned
+    /// snapshot of `field_path`'s column over the segments `ids`
+    /// reaches into (each touched segment column materialised exactly
+    /// once), for chunked callers. `Ok(None)` iff the path has no
+    /// column; a spilled column that cannot be read back is an error.
+    pub(crate) fn subfield_snapshot_for_ids(
+        &self,
+        index: &str,
+        field_path: &str,
+        ids: &[u32],
+    ) -> Result<
+        Option<surch_index::document_index::SubfieldValuesSnapshot>,
+        surch_index::document_index::SubfieldColumnReadError,
+    > {
+        #[cfg(test)]
+        if SUBFIELD_READ_FAIL_FOR_TEST.with(std::cell::Cell::get) {
+            return Err(surch_index::document_index::SubfieldColumnReadError {
+                field_path: field_path.to_owned(),
+            });
+        }
+        #[cfg(test)]
+        SUBFIELD_READS_FOR_TEST.with(|cell| cell.set(cell.get().saturating_add(1)));
+        self.ensure_terms_ready(index);
+        let store = self
+            .store
+            .read()
+            .expect("in-memory API state lock should not be poisoned");
+        let Some(data) = store.indices.get(index) else {
+            return Ok(None);
+        };
+        data.index.subfield_snapshot_for_ids(field_path, ids)
+    }
+
+    /// Bounded keyword-sort reader, multi-field: visit every id of
+    /// `ids` (ascending) with its stored sub-field values, each touched
+    /// segment column read exactly once. The store read lock is held
+    /// for the whole visit (the closure must only record values, never
+    /// call back into `AppState`). A read error aborts with
+    /// [`surch_index::document_index::SubfieldColumnReadError`]; values
+    /// already visited must be discarded.
+    pub(crate) fn for_each_subfield_values(
+        &self,
+        index: &str,
+        field_paths: &[&str],
+        ids: &[u32],
+        visit: impl FnMut(u32, &[Option<&str>]),
+    ) -> Result<Vec<bool>, surch_index::document_index::SubfieldColumnReadError> {
+        #[cfg(test)]
+        if SUBFIELD_READ_FAIL_FOR_TEST.with(std::cell::Cell::get) {
+            return Err(surch_index::document_index::SubfieldColumnReadError {
+                field_path: field_paths.first().copied().unwrap_or_default().to_owned(),
+            });
+        }
+        #[cfg(test)]
+        SUBFIELD_READS_FOR_TEST.with(|cell| cell.set(cell.get().saturating_add(1)));
+        self.ensure_terms_ready(index);
+        let store = self
+            .store
+            .read()
+            .expect("in-memory API state lock should not be poisoned");
+        let Some(data) = store.indices.get(index) else {
+            return Ok(vec![false; field_paths.len()]);
+        };
+        data.index.for_each_subfield_values(field_paths, ids, visit)
+    }
+
     pub fn index_metadata(&self, index: &str) -> Option<IndexMetadata> {
         let store = self
             .store
@@ -10107,6 +10219,23 @@ pub(crate) fn prefix_in_window(mapping: &IndexMapping, field: &str, value: &str)
 thread_local! {
     /// Link lot 3: fuzzy clause expansions computed (test only).
     static FUZZY_EXPANSIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Bounded keyword sort: force every stored-column read to fail
+    /// (test only), and count the column reads performed (test only).
+    static SUBFIELD_READ_FAIL_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SUBFIELD_READS_FOR_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Test only: make the bounded sub-field readers fail as a truncated
+/// spilled column would.
+#[cfg(test)]
+pub(crate) fn set_subfield_read_fail_for_test(fail: bool) {
+    SUBFIELD_READ_FAIL_FOR_TEST.with(|cell| cell.set(fail));
+}
+
+/// Test only: bounded sub-field reader calls since the last call.
+#[cfg(test)]
+pub(crate) fn take_subfield_reads_for_test() -> u64 {
+    SUBFIELD_READS_FOR_TEST.with(|cell| cell.replace(0))
 }
 
 /// Link lot 3 (test only): fuzzy clause expansions computed since the last

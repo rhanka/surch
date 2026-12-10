@@ -8,6 +8,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Instant;
+use surch_index::document_index::SubfieldValuesSnapshot;
 use surch_index::mapping::{exceeds_ignore_above, FieldType, IndexMapping, ResolvedAnalyzer};
 use surch_index::postings::{BlockMeta, PostingsReadError, BLOCK_SIZE};
 use surch_index::roaring::RoaringDocSet;
@@ -2572,10 +2573,11 @@ pub fn run_search(state: &AppState, indices: &[String], request: &SearchRequest)
         .expect("search execution fails only on a storage read fault")
 }
 
-/// Checked form of [`run_search`]: an exact-prefix postings read failure
-/// (P1-4) is an `Err` the HTTP layer answers as an explicit ES-shaped
-/// 500, instead of the process declining into an unbounded `_source`
-/// scan. [`run_search`] keeps the historical infallible signature for
+/// Checked form of [`run_search`]: a failed exact-prefix postings read
+/// (P1-4) or a stored keyword column that cannot be read back is an
+/// `Err` the HTTP layer answers as an explicit ES-shaped 500, instead
+/// of declining into an unbounded `_source` scan or a partial 200.
+/// [`run_search`] keeps the historical infallible signature for
 /// in-process callers (tests, benches), which panic on that fault as
 /// any other storage fault does.
 pub fn run_search_checked(
@@ -2688,6 +2690,20 @@ fn run_search_paths(
                 return Ok(response);
             }
         }
+        // Bounded keyword field sort: the exact candidate set is resolved
+        // FIRST (an empty conjunction answers at once, building no sort
+        // structure for its broad clauses), then sort keys stream from
+        // the write-time keyword columns into a `from + size` collector —
+        // never a whole-index projection map, never a full `_source`
+        // hydration. A column that cannot be read back is the ES-shaped
+        // 500, never a partial 200. Requests without a keyword sort
+        // clause (default `_score`, date or numeric sorts) decline
+        // inside and keep main's paths exactly.
+        if let Some(response) =
+            run_topk_keyword_sort(state, indices, request, constant_score, started_at)?
+        {
+            return Ok(response);
+        }
         // Field-sorted search on an exact candidate set: sort keys read in
         // bounded chunks, only the window hydrated (falls through when its
         // gates do not hold).
@@ -2736,8 +2752,14 @@ fn run_search_paths(
     // `lookup_sort_value`. Resolved against the first index, mirroring
     // `sort_mapping`; non-sub-field paths leave the map empty and fall
     // back to the legacy alias transparently.
-    let subfield_projections =
-        collect_subfield_projections(state, indices.first().map(String::as_str), request);
+    // An empty match set needs no per-document sort structure at all:
+    // building the whole-index projection maps for it was the matchID
+    // replay OOM (an empty conjunction sorting by `NOM.raw`).
+    let subfield_projections = if matched_documents.is_empty() {
+        SubfieldProjections::default()
+    } else {
+        collect_subfield_projections(state, indices.first().map(String::as_str), request)
+    };
     sort_scored_documents(
         &mut matched_documents,
         &request.sort,
@@ -3551,6 +3573,10 @@ fn run_sorted_match_all_top(
     request: &SearchRequest,
     started_at: Instant,
 ) -> Result<Option<SearchResponse>, OpenSearchError> {
+    #[cfg(test)]
+    if SORTED_MATCH_ALL_TOP_DISABLED.with(std::cell::Cell::get) {
+        return Ok(None);
+    }
     if indices.len() != 1
         || is_default_score_sort(&request.sort)
         || request.highlight.is_some()
@@ -4256,6 +4282,13 @@ thread_local! {
     static ORDERED_SORT_SERVED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static ORDERED_SORT_MAX_POSTINGS: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
+    /// Bounded keyword sort: disable it (the general path becomes the
+    /// reference) and count the requests it served.
+    static KEYWORD_SORT_TOPK_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static KEYWORD_SORT_TOPK_SERVED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Disable the sorted `match_all` term walk (test only).
+    static SORTED_MATCH_ALL_TOP_DISABLED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -4326,6 +4359,21 @@ pub(crate) fn take_field_sort_topk_served_for_test() -> u64 {
     FIELD_SORT_TOPK_SERVED.with(|cell| cell.replace(0))
 }
 
+#[cfg(test)]
+pub(crate) fn set_keyword_sort_topk_disabled_for_test(disabled: bool) {
+    KEYWORD_SORT_TOPK_DISABLED.with(|cell| cell.set(disabled));
+}
+
+#[cfg(test)]
+pub(crate) fn take_keyword_sort_topk_served_for_test() -> u64 {
+    KEYWORD_SORT_TOPK_SERVED.with(|cell| cell.replace(0))
+}
+
+#[cfg(test)]
+pub(crate) fn set_sorted_match_all_top_disabled_for_test(disabled: bool) {
+    SORTED_MATCH_ALL_TOP_DISABLED.with(|cell| cell.set(disabled));
+}
+
 /// Number of matches whose `_source` is read at a time by
 /// [`run_topk_field_sort`] to extract sort keys; bounds the transient memory
 /// of a field-sorted search to one chunk of sources plus the `from + size`
@@ -4354,13 +4402,18 @@ fn sort_key_for_clause(
     clause: &SortClause,
     normalizer: Option<&ResolvedAnalyzer>,
     ignore_above: Option<i32>,
-    subfield_projections: &SubfieldProjections,
+    // `Some(stored)` iff the clause field is a stored sub-field, whose
+    // already-analysed column value is `stored` (`None` = the document
+    // carries no value); `None` reads the key from `_source`. Read from
+    // the once-per-request column snapshot by internal id — never a
+    // whole-index projection map, never a re-read per chunk.
+    stored_value: Option<Option<&str>>,
 ) -> SortKey {
     if clause.field == "_score" {
         return SortKey::Score(document.score);
     }
-    if subfield_projections.is_stored_subfield(&clause.field) {
-        return SortKey::Field(subfield_projections.value(&clause.field, &document.doc.id));
+    if let Some(stored) = stored_value {
+        return SortKey::Field(stored.map(|text| Value::String(text.to_owned())));
     }
     let value = lookup_sort_value(&document.doc.source, &clause.field);
     let kept = ignore_above.map(|limit| value.and_then(|value| drop_ignored_values(value, limit)));
@@ -4408,6 +4461,21 @@ struct FieldSortRanked {
 /// general path's stable sort keeps, its exact candidates being
 /// id-ascending. `max_score` is `null`, `_score` and `sort` are written by
 /// the same rules as `paginate_hits`.
+/// The ES-shaped 500 of a stored keyword column that cannot be read
+/// back (bounded readers only): a query-phase shard failure, never a
+/// partial 200 with silently emptied sort keys.
+fn keyword_column_error(
+    index: &str,
+    error: &surch_index::document_index::SubfieldColumnReadError,
+) -> OpenSearchError {
+    OpenSearchError::query_shard_failure(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        index,
+        "io_exception",
+        &format!("failed to read keyword column [{}]", error.field_path),
+    )
+}
+
 fn run_topk_field_sort(
     state: &AppState,
     indices: &[String],
@@ -4525,7 +4593,15 @@ fn run_topk_field_sort(
     metrics::histogram!("surch_dbg_fsort_score_us").record(t_phase.elapsed().as_micros() as f64);
     let t_phase = Instant::now();
     let mapping = state.index_mapping(index);
-    let projections = collect_subfield_projections(state, Some(index.as_str()), request);
+    // Stored sub-field clauses read their key from the write-time column
+    // (once per request, by internal id) instead of a whole-index projection
+    // map keyed by public id: the map cost O(index) per query and was
+    // the matchID replay OOM even for an empty conjunction.
+    let stored_clauses: Vec<bool> = request
+        .sort
+        .iter()
+        .map(|clause| clause.field != "_score" && state.has_subfield_column(index, &clause.field))
+        .collect();
     let normalizers: Vec<(Option<ResolvedAnalyzer>, Option<i32>)> = request
         .sort
         .iter()
@@ -4598,12 +4674,12 @@ fn run_topk_field_sort(
             state,
             index,
             request,
-            &projections,
             mapping.as_ref(),
             window,
             total,
             started_at,
-        ) else {
+        )?
+        else {
             return Ok(None);
         };
         metrics::histogram!("surch_dbg_fsort_window_us")
@@ -4625,16 +4701,43 @@ fn run_topk_field_sort(
     // kind seen first).
     let mut clause_kinds: Vec<Option<u8>> = vec![None; clauses.len()];
     let chunk_len = field_sort_key_chunk();
-    // M4 review P1: the keys read `_source`, or a stored sub-field keyed by
-    // the public `_id`; only the latter needs the id of every candidate (the
-    // window is hydrated with its ids by `field_sort_response`).
-    let keys_need_ids = clauses
+    // `_source` is read only when a non-stored clause needs it; stored
+    // sub-field keys and `_score` keys come from the column / the scores.
+    let sources_needed = clauses
         .iter()
-        .any(|clause| projections.is_stored_subfield(&clause.field));
+        .zip(&stored_clauses)
+        .any(|(clause, stored)| clause.field != "_score" && !stored);
+    // P1: each stored column is materialised at most once per request
+    // (one codes+dict snapshot), however many chunks follow — never one
+    // whole-column read per chunk. A column that cannot be read back is
+    // the ES-shaped 500, never a decline to a path that would answer
+    // from silently emptied values. `size: 0` reads no column at all.
+    let mut stored_snapshots: Vec<Option<SubfieldValuesSnapshot>> =
+        Vec::with_capacity(clauses.len());
+    if size != 0 {
+        for (clause, stored) in clauses.iter().zip(&stored_clauses) {
+            if !stored {
+                stored_snapshots.push(None);
+                continue;
+            }
+            match state
+                .subfield_snapshot_for_ids(index, &clause.field, &ids)
+                .map_err(|error| keyword_column_error(index, &error))?
+            {
+                Some(snapshot) => stored_snapshots.push(Some(snapshot)),
+                None => return Ok(None),
+            }
+        }
+    }
     for (chunk_ids, chunk_scores) in ids.chunks(chunk_len).zip(scores.chunks(chunk_len)) {
-        let hydrated = if keys_need_ids {
-            state.documents_with_internal_ids(index, chunk_ids)
-        } else {
+        // `size: 0` (empty window) still owes the total — counted over
+        // the exact candidate chunk, with no key extraction, no column
+        // snapshot and no `_source` hydration.
+        if size == 0 {
+            total += chunk_ids.len() as u64;
+            continue;
+        }
+        let hydrated: Vec<(u32, StoredDocument)> = if sources_needed {
             state
                 .sources_with_internal_ids(index, chunk_ids)
                 .into_iter()
@@ -4647,14 +4750,21 @@ fn run_topk_field_sort(
                     (id, doc)
                 })
                 .collect()
+        } else {
+            chunk_ids
+                .iter()
+                .map(|&id| {
+                    (
+                        id,
+                        StoredDocument {
+                            index: index.to_owned(),
+                            id: String::new(),
+                            source: std::sync::Arc::new(Value::Null),
+                        },
+                    )
+                })
+                .collect()
         };
-        // P2: `size: 0` (empty window) still owes the total, counted over
-        // the readable matches — but no sort key is extracted and no
-        // candidate is ranked.
-        if size == 0 {
-            total += hydrated.len() as u64;
-            continue;
-        }
         for (id, doc) in hydrated {
             let Ok(position) = chunk_ids.binary_search(&id) else {
                 continue;
@@ -4664,15 +4774,18 @@ fn run_topk_field_sort(
                 score: chunk_scores[position],
             };
             let mut keys = Vec::with_capacity(clauses.len());
-            for ((clause, (normalizer, ignore_above)), seen) in
-                clauses.iter().zip(&normalizers).zip(&mut clause_kinds)
+            for (((clause, (normalizer, ignore_above)), seen), stored) in clauses
+                .iter()
+                .zip(&normalizers)
+                .zip(&mut clause_kinds)
+                .zip(&stored_snapshots)
             {
                 let key = sort_key_for_clause(
                     &document,
                     clause,
                     normalizer.as_ref(),
                     *ignore_above,
-                    &projections,
+                    stored.as_ref().map(|snapshot| snapshot.value_for_id(id)),
                 );
                 if let SortKey::Field(Some(value)) = &key {
                     let kind = match value {
@@ -4710,12 +4823,11 @@ fn run_topk_field_sort(
         state,
         index,
         request,
-        &projections,
         mapping.as_ref(),
         window,
         total,
         started_at,
-    );
+    )?;
     metrics::histogram!("surch_dbg_fsort_window_us").record(t_phase.elapsed().as_micros() as f64);
     Ok(response)
 }
@@ -4772,18 +4884,17 @@ fn ordered_sort_field<'r>(
 
 /// The page of a field-sorted top-K: hydrates only the window documents and
 /// builds the hits (sort values from `_source`, as the general path).
-/// `None` when a window document was deleted since it was ranked.
-#[allow(clippy::too_many_arguments)]
+/// `None` when a window document was deleted since it was ranked; a
+/// stored column that cannot be read back is the ES-shaped 500.
 fn field_sort_response(
     state: &AppState,
     index: &str,
     request: &SearchRequest,
-    projections: &SubfieldProjections,
     mapping: Option<&IndexMapping>,
     window: Vec<FieldSortRanked>,
     total: u64,
     started_at: Instant,
-) -> Option<SearchResponse> {
+) -> Result<Option<SearchResponse>, OpenSearchError> {
     let window_ids: Vec<u32> = window.iter().map(|ranked| ranked.id).collect();
     let mut documents: HashMap<u32, StoredDocument> = if window_ids.is_empty() {
         HashMap::new()
@@ -4797,10 +4908,14 @@ fn field_sort_response(
     // longer reflects one state of the index; let the general path answer
     // from a single read instead.
     if documents.len() != window_ids.len() {
-        return None;
+        return Ok(None);
     }
+    // Sort values read the stored sub-field projection of the WINDOW
+    // only (fetched by internal id, keyed back by public id for
+    // `SortValueContext`) — never a whole-index projection map.
+    let projections = window_subfield_projections(state, index, request, &window_ids, &documents)?;
     let show_score = request.sort.iter().any(|clause| clause.field == "_score");
-    let sort_values = SortValueContext::new(&request.sort, mapping, projections);
+    let sort_values = SortValueContext::new(&request.sort, mapping, &projections);
     let hits: Vec<Value> = window
         .iter()
         .filter_map(|ranked| {
@@ -4829,7 +4944,528 @@ fn field_sort_response(
         started_at.elapsed().as_millis() as u64,
     );
     response.hits.max_score = None;
-    Some(response)
+    Ok(Some(response))
+}
+
+/// The stored sub-field values of the hydrated window documents only,
+/// as a [`SubfieldProjections`] keyed by public id (the shape
+/// `SortValueContext` reads). One bounded column read per distinct
+/// dotted sort field; a read failure is the ES-shaped 500.
+fn window_subfield_projections(
+    state: &AppState,
+    index: &str,
+    request: &SearchRequest,
+    window_ids: &[u32],
+    documents: &HashMap<u32, StoredDocument>,
+) -> Result<SubfieldProjections, OpenSearchError> {
+    let mut projections = SubfieldProjections::default();
+    if window_ids.is_empty() {
+        return Ok(projections);
+    }
+    let mut fields: Vec<&str> = Vec::new();
+    for clause in &request.sort {
+        if clause.field != "_score"
+            && clause.field.contains('.')
+            && !fields.contains(&clause.field.as_str())
+        {
+            fields.push(clause.field.as_str());
+        }
+    }
+    for field in fields {
+        if !state.has_subfield_column(index, field) {
+            continue;
+        }
+        let values = state
+            .subfield_values_for_ids(index, field, window_ids)
+            .map_err(|error| keyword_column_error(index, &error))?;
+        if let Some(values) = values {
+            let mut by_public_id = BTreeMap::new();
+            for (id, value) in window_ids.iter().zip(values) {
+                if let Some(value) = value {
+                    if let Some(document) = documents.get(id) {
+                        by_public_id.insert(document.id.clone(), value);
+                    }
+                }
+            }
+            projections.by_field.insert(field.to_owned(), by_public_id);
+        }
+    }
+    Ok(projections)
+}
+
+/// Where one sort clause of [`run_topk_keyword_sort`] reads its key.
+enum KeywordClauseSource {
+    Score,
+    /// Index into the request's distinct stored column fields.
+    Column(usize),
+    /// Top-level keyword field: key read from `_source` (chunked),
+    /// normaliser and `ignore_above` applied, arrays reduced to the
+    /// ES min (asc) / max (desc).
+    Source {
+        normalizer: Option<ResolvedAnalyzer>,
+        ignore_above: Option<i32>,
+    },
+}
+
+/// The scalar key of a top-level keyword clause: `null` and empty
+/// arrays are missing, an array reduces to its minimum ascending /
+/// maximum descending (ES default `sort.mode`), every element passing
+/// the field normalizer first (the doc-value reading).
+fn picked_keyword_value(
+    raw: Option<&Value>,
+    order: SortOrder,
+    normalizer: Option<&ResolvedAnalyzer>,
+) -> Option<Value> {
+    let normalize = |value: &Value| match normalizer {
+        Some(analyzer) => normalize_sort_value(value, analyzer),
+        None => value.clone(),
+    };
+    match raw? {
+        Value::Null => None,
+        Value::Array(items) => items
+            .iter()
+            .filter(|item| !item.is_null())
+            .map(normalize)
+            .reduce(|best, item| {
+                let ordering = compare_values(&item, &best);
+                let better = match order {
+                    SortOrder::Asc => ordering.is_lt(),
+                    SortOrder::Desc => ordering.is_gt(),
+                };
+                if better {
+                    item
+                } else {
+                    best
+                }
+            }),
+        other => Some(normalize(other)),
+    }
+}
+
+fn empty_field_sort_response(
+    request: &SearchRequest,
+    total: u64,
+    started_at: Instant,
+) -> SearchResponse {
+    build_search_response_with_total(
+        Vec::new(),
+        resolve_total_hits(total, request.track_total_hits.as_ref()),
+        started_at.elapsed().as_millis() as u64,
+    )
+}
+
+/// Bounded top-K for a keyword field sort (the deces-backend
+/// `[{NOM.raw: asc}, {PRENOM.raw: asc}]` shape).
+///
+/// Root cause it fixes (matchID replay, run D): the sort used to build
+/// whole-index per-document structures — the stored sub-field
+/// projection maps (`collect_subfield_projections`: one
+/// `BTreeMap<String, String>` over every document per sort field) and,
+/// on the general path, a full `_source` hydration of every match —
+/// before or regardless of the query's own candidate intersection. A
+/// conjunction whose result is EMPTY therefore still materialised the
+/// broad clause's world and OOMed at 4608 MiB, where ES answers 0 hits
+/// in 28 ms.
+///
+/// This path inverts the order: the exact candidate set is resolved
+/// FIRST (postings intersection; an empty set answers at once, no
+/// column is read, no score is computed for sorting), `min_score` is
+/// applied, then sort keys stream into a `from + size` [`TopN`]: from
+/// the write-time keyword columns segment by segment when every
+/// clause is a stored sub-field (each touched column read exactly
+/// once, no `_source` hydration), or in bounded chunks (column values
+/// and the chunk's `_source`) for a mixed sort. Memory is
+/// O(from + size + per-key column) plus the candidate id set itself.
+///
+/// Ties break on the next clause, then ascending internal id (Lucene
+/// doc order); missing values sort last in both orders; a
+/// multi-valued top-level keyword reduces to its min/max. Scoring is
+/// computed only when a `_score` clause or `min_score` needs it, and
+/// only from internal ids exactly as [`run_topk_field_sort`] does. A
+/// column that cannot be read back is the ES-shaped 500.
+fn run_topk_keyword_sort(
+    state: &AppState,
+    indices: &[String],
+    request: &SearchRequest,
+    constant_score: Option<f64>,
+    started_at: Instant,
+) -> Result<Option<SearchResponse>, OpenSearchError> {
+    #[cfg(test)]
+    if KEYWORD_SORT_TOPK_DISABLED.with(std::cell::Cell::get) {
+        return Ok(None);
+    }
+    if indices.len() != 1
+        || request.sort.is_empty()
+        || is_default_score_sort(&request.sort)
+        || request.highlight.is_some()
+        || !request.aggs.is_empty()
+    {
+        return Ok(None);
+    }
+    let index = &indices[0];
+    let Some(mapping) = state.index_mapping(index) else {
+        return Ok(None);
+    };
+    let mut column_fields: Vec<String> = Vec::new();
+    let mut sources: Vec<KeywordClauseSource> = Vec::with_capacity(request.sort.len());
+    let mut has_column = false;
+    let mut has_score = false;
+    let mut has_source = false;
+    let mut has_keyword = false;
+    for clause in &request.sort {
+        if clause.field == "_score" {
+            sources.push(KeywordClauseSource::Score);
+            has_score = true;
+            continue;
+        }
+        let Some(resolved) = mapping.resolve_field(&clause.field) else {
+            return Ok(None);
+        };
+        if resolved.field_type != FieldType::Keyword {
+            return Ok(None);
+        }
+        has_keyword = true;
+        if state.has_subfield_column(index, &clause.field) {
+            let slot = match column_fields
+                .iter()
+                .position(|field| field == &clause.field)
+            {
+                Some(slot) => slot,
+                None => {
+                    column_fields.push(clause.field.clone());
+                    column_fields.len() - 1
+                }
+            };
+            sources.push(KeywordClauseSource::Column(slot));
+            has_column = true;
+        } else {
+            sources.push(KeywordClauseSource::Source {
+                normalizer: keyword_normalizer(&mapping, &clause.field),
+                ignore_above: keyword_ignore_above(&mapping, &clause.field),
+            });
+            has_source = true;
+        }
+    }
+    // A request without a keyword sort clause keeps main's path
+    // exactly: the default `_score` sort already declined above, and a
+    // pure `_score` sort (ascending, or several `_score` clauses) must
+    // not be intercepted here either — main's score paths
+    // (`run_topk_search` / exact-bool / exact-prefix / general, with
+    // their prefix-aware scoring) own it. Date and numeric clauses
+    // already declined per clause above, so date sorts keep
+    // [`run_topk_field_sort`]'s path as on main.
+    if !has_keyword {
+        return Ok(None);
+    }
+    let query = request.query.as_ref();
+    // A top-level-only sort under a bool/function_score/fuzzy root is
+    // [`run_topk_field_sort`]'s territory (ordered term walk, then
+    // chunked keys): this path serves it only for the query shapes
+    // that path declines, and every shape carrying a stored column.
+    if !has_column
+        && matches!(
+            query,
+            Some(
+                SearchQuery::Bool { .. }
+                    | SearchQuery::FunctionScore { .. }
+                    | SearchQuery::Fuzzy { .. }
+            )
+        )
+    {
+        return Ok(None);
+    }
+    let scoring_needed = has_score || request.min_score.is_some();
+    let ctx = CandidateCtx::new(state, index);
+    let effective_constant = constant_score
+        .or_else(|| query.and_then(constant_match_all_score))
+        .or_else(|| query.is_none().then_some(1.0));
+
+    // The matching set FIRST: postings intersection (or every live
+    // document for a match-everything query). Nothing per-document
+    // for sorting exists before this point.
+    let all_live = query.is_none() || query.is_some_and(matches_every_document);
+    let mut ids: Vec<u32> = if all_live {
+        state.with_search_reader(index, |reader| {
+            reader.map_or_else(Vec::new, |reader| reader.live_doc_bitset().iter().collect())
+        })
+    } else {
+        let Some(query) = query else {
+            return Ok(None);
+        };
+        if !candidate_set_is_exact(query, &ctx) {
+            return Ok(None);
+        }
+        let Some(candidates) = posting_candidates(&ctx, query, None)? else {
+            return Ok(None);
+        };
+        if !candidates.exact {
+            return Ok(None);
+        }
+        candidates.ids.into_iter().collect()
+    };
+    if ids.is_empty() {
+        #[cfg(test)]
+        KEYWORD_SORT_TOPK_SERVED.with(|cell| cell.set(cell.get().saturating_add(1)));
+        return Ok(Some(empty_field_sort_response(request, 0, started_at)));
+    }
+
+    // Scores only when the sort or `min_score` actually reads them.
+    let mut scores: Option<Vec<f64>> = if !scoring_needed {
+        None
+    } else if let Some(constant) = effective_constant.filter(|_| all_live) {
+        Some(vec![constant; ids.len()])
+    } else {
+        let Some(query) = query else {
+            return Ok(None);
+        };
+        if !is_scoring_query(query) || scoring_needs_source(query, &ctx) {
+            return Ok(None);
+        }
+        let scored = match state.with_search_reader(
+            index,
+            |reader| -> Result<Option<Vec<f64>>, OpenSearchError> {
+                let Some(reader) = reader else {
+                    return Ok(None);
+                };
+                let mut arena = ScoringArena::default();
+                // P1-4: a failed exact-prefix read propagates as the 500.
+                let mut scoring_context = SearchScoringContext::new_prepared(
+                    &reader,
+                    query,
+                    &mut arena,
+                    Some(&ctx.fuzzy_expansions.borrow()),
+                    Some(&ctx.exact_prefix_terms.borrow()),
+                )?;
+                if !scoring_context.holds_exact_prefixes(query, &ctx) {
+                    return Ok(None);
+                }
+                scoring_context.prepare_batch(query, &ids);
+                let mut scores = Vec::with_capacity(ids.len());
+                for (slot, &id) in ids.iter().enumerate() {
+                    scoring_context.set_batch_slot(slot);
+                    scores.push(score_for_query(query, id, &scoring_context, None));
+                }
+                Ok(Some(scores))
+            },
+        ) {
+            Ok(Some(scored)) => scored,
+            Ok(None) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        Some(scored)
+    };
+    if let Some(min) = request.min_score {
+        let scores = scores.as_mut().expect("min_score needs scores");
+        let mut kept = 0;
+        for position in 0..ids.len() {
+            if !below_min_score(scores[position], min) {
+                ids[kept] = ids[position];
+                scores[kept] = scores[position];
+                kept += 1;
+            }
+        }
+        ids.truncate(kept);
+        scores.truncate(kept);
+        ids.shrink_to_fit();
+        scores.shrink_to_fit();
+        if ids.is_empty() {
+            #[cfg(test)]
+            KEYWORD_SORT_TOPK_SERVED.with(|cell| cell.set(cell.get().saturating_add(1)));
+            return Ok(Some(empty_field_sort_response(request, 0, started_at)));
+        }
+    }
+    // `size: 0`: no key extraction, no column read, no `_source`
+    // hydration — the exact match count (after `min_score`) is the
+    // whole answer.
+    if request.size == Some(0) {
+        #[cfg(test)]
+        KEYWORD_SORT_TOPK_SERVED.with(|cell| cell.set(cell.get().saturating_add(1)));
+        return Ok(Some(empty_field_sort_response(
+            request,
+            ids.len() as u64,
+            started_at,
+        )));
+    }
+    let scores_ref: &[f64] = scores.as_deref().unwrap_or(&[]);
+    let score_at = |position: usize| scores_ref.get(position).copied().unwrap_or(0.0);
+
+    let from = usize::try_from(request.from.unwrap_or(0)).unwrap_or(usize::MAX);
+    let size = usize::try_from(request.size.unwrap_or(10)).unwrap_or(usize::MAX);
+    let limit = requested_hit_window_limit(from, size);
+    let clauses = &request.sort;
+    let ordering = |left: &FieldSortRanked, right: &FieldSortRanked| {
+        for ((clause, left), right) in clauses.iter().zip(&left.keys).zip(&right.keys) {
+            let ordering = compare_sort_keys(left, right, clause.order);
+            if ordering != std::cmp::Ordering::Equal {
+                return ordering;
+            }
+        }
+        left.id.cmp(&right.id)
+    };
+    let mut topn = TopN::new(limit, ordering);
+    let total: u64;
+    if has_source {
+        // Mixed sort: chunked `_source` keys, stored values from the
+        // columns. P1: each column is materialised at most once per
+        // request (one codes+dict snapshot before the chunk loop) —
+        // never one whole-column read per chunk.
+        let mut snapshots: Vec<SubfieldValuesSnapshot> = Vec::with_capacity(column_fields.len());
+        for field in &column_fields {
+            match state
+                .subfield_snapshot_for_ids(index, field, &ids)
+                .map_err(|error| keyword_column_error(index, &error))?
+            {
+                Some(snapshot) => snapshots.push(snapshot),
+                None => return Ok(None),
+            }
+        }
+        let mut clause_kinds: Vec<Option<u8>> = vec![None; clauses.len()];
+        let chunk_len = field_sort_key_chunk();
+        for (start, chunk_ids) in ids
+            .chunks(chunk_len)
+            .enumerate()
+            .map(|(index, chunk)| (index.saturating_mul(chunk_len), chunk))
+        {
+            for (id, source) in state.sources_with_internal_ids(index, chunk_ids) {
+                let Ok(position) = chunk_ids.binary_search(&id) else {
+                    continue;
+                };
+                let mut keys = Vec::with_capacity(clauses.len());
+                for (slot, (clause, source_kind)) in clauses.iter().zip(&sources).enumerate() {
+                    let key = match source_kind {
+                        KeywordClauseSource::Score => SortKey::Score(score_at(start + position)),
+                        KeywordClauseSource::Column(column) => SortKey::Field(
+                            snapshots[*column]
+                                .value_for_id(id)
+                                .map(|text| Value::String(text.to_owned())),
+                        ),
+                        KeywordClauseSource::Source {
+                            normalizer,
+                            ignore_above,
+                        } => {
+                            let raw = lookup_sort_value(&source, &clause.field);
+                            let kept = ignore_above.map(|limit| {
+                                raw.and_then(|value| drop_ignored_values(value, limit))
+                            });
+                            let raw = match &kept {
+                                Some(kept) => kept.as_ref(),
+                                None => raw,
+                            };
+                            let picked =
+                                picked_keyword_value(raw, clause.order, normalizer.as_ref());
+                            if let Some(value) = &picked {
+                                let kind = match value {
+                                    Value::Number(_) => 0,
+                                    Value::String(_) => 1,
+                                    Value::Bool(_) => 2,
+                                    _ => return Ok(None),
+                                };
+                                if *clause_kinds[slot].get_or_insert(kind) != kind {
+                                    return Ok(None);
+                                }
+                            }
+                            SortKey::Field(picked)
+                        }
+                    };
+                    keys.push(key);
+                }
+                topn.push(FieldSortRanked {
+                    keys,
+                    id,
+                    score: score_at(start + position),
+                });
+            }
+        }
+        // `total` counts every match (after `min_score`), not only the
+        // documents whose `_source` could be re-read for a key.
+        total = ids.len() as u64;
+    } else {
+        // Every clause is `_score` or a stored column: one streaming
+        // pass over the candidates, each touched segment column read
+        // exactly once, no `_source` hydration at all.
+        total = ids.len() as u64;
+        let column_refs: Vec<&str> = column_fields.iter().map(String::as_str).collect();
+        let mut position = 0_usize;
+        let found = state
+            .for_each_subfield_values(index, &column_refs, &ids, |id, values| {
+                let mut keys = Vec::with_capacity(sources.len());
+                for source_kind in &sources {
+                    keys.push(match source_kind {
+                        KeywordClauseSource::Score => SortKey::Score(score_at(position)),
+                        KeywordClauseSource::Column(column) => SortKey::Field(
+                            values[*column].map(|text| Value::String(text.to_owned())),
+                        ),
+                        KeywordClauseSource::Source { .. } => {
+                            unreachable!("the streaming pass has no _source clause")
+                        }
+                    });
+                }
+                topn.push(FieldSortRanked {
+                    keys,
+                    id,
+                    score: score_at(position),
+                });
+                position += 1;
+            })
+            .map_err(|error| keyword_column_error(index, &error))?;
+        if found.iter().any(|present| !present) {
+            return Ok(None);
+        }
+    }
+
+    let window: Vec<FieldSortRanked> = topn
+        .into_sorted_vec()
+        .into_iter()
+        .skip(from)
+        .take(size)
+        .collect();
+    let window_ids: Vec<u32> = window.iter().map(|ranked| ranked.id).collect();
+    let mut documents: HashMap<u32, StoredDocument> = if window_ids.is_empty() {
+        HashMap::new()
+    } else {
+        state
+            .documents_with_internal_ids(index, &window_ids)
+            .into_iter()
+            .collect()
+    };
+    if documents.len() != window_ids.len() {
+        // Deleted since ranking: let the general path answer from one
+        // read of the index.
+        return Ok(None);
+    }
+    let hits: Vec<Value> = window
+        .iter()
+        .map(|ranked| {
+            let document = documents
+                .remove(&ranked.id)
+                .expect("window documents checked above");
+            let mut hit = build_hit(
+                &document,
+                request.source.as_ref(),
+                has_score.then_some(ranked.score),
+                None,
+                query,
+            );
+            let sort_values: Vec<Value> = ranked
+                .keys
+                .iter()
+                .map(|key| match key {
+                    SortKey::Score(score) => Value::from(*score),
+                    SortKey::Field(value) => value.clone().unwrap_or(Value::Null),
+                })
+                .collect();
+            append_sort_values(&mut hit, sort_values);
+            hit
+        })
+        .collect();
+    metrics::counter!("surch_keyword_sort_topk_total").increment(1);
+    #[cfg(test)]
+    KEYWORD_SORT_TOPK_SERVED.with(|cell| cell.set(cell.get().saturating_add(1)));
+    Ok(Some(build_search_response_with_total(
+        hits,
+        resolve_total_hits(total, request.track_total_hits.as_ref()),
+        started_at.elapsed().as_millis() as u64,
+    )))
 }
 
 /// Réduit seulement une racine `bool.must` de deux `match` sans autre clause;
