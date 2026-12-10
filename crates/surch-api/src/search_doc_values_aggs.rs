@@ -21,7 +21,8 @@
 //! returns `None` and keeps the general path.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -29,11 +30,12 @@ use serde_json::Value;
 use surch_index::mapping::IndexMapping;
 
 use super::{
-    below_min_score, build_search_response_with_total, candidate_set_is_exact,
-    date_value_epoch_days, finish_composite_aggregation, finish_date_histogram_aggregation,
-    finish_terms_aggregation, matches_every_document, posting_candidates, record_terms_count,
-    resolve_total_hits, round_days_to_interval, score_for_query, scoring_needs_source, AggResult,
-    AggSpec, AggregationResults, CandidateCtx, Candidates, CompositeCounts, CompositeSource,
+    below_min_score, build_hit, build_search_response_with_total, candidate_set_is_exact,
+    composite_after_terms, date_value_epoch_days, finish_composite_aggregation,
+    finish_date_histogram_aggregation, finish_terms_aggregation, is_default_score_sort,
+    matches_every_document, posting_candidates, record_terms_count, resolve_total_hits,
+    round_days_to_interval, score_for_query, scoring_needs_source, AggResult, AggSpec,
+    AggregationResults, CandidateCtx, Candidates, CompositeCounts, CompositeSource,
     CompositeSourceKind, FieldValueView, OpenSearchError, ScoringArena, SearchRequest,
     SearchResponse, SearchScoringContext, SubfieldProjections, TermsKey, MILLIS_PER_DAY,
 };
@@ -83,9 +85,44 @@ pub(crate) fn take_memo_admissions() -> (usize, usize) {
     MEMO_ADMISSIONS.with(|cell| cell.replace((0, 0)))
 }
 
-/// Dense tuple-count table bound for a composite (`product of per-source key
-/// counts`); above it the counts go to a hash map.
-const MAX_DENSE_COMPOSITE_CELLS: usize = 1 << 22;
+/// FxHash-style hasher for the bounded composite page table (packed
+/// `u128` rank tuples): SipHash on 29 M integer lookups per page is
+/// wasted work, and the table never exceeds the page size.
+#[derive(Default)]
+struct PackedHasher(u64);
+
+impl PackedHasher {
+    fn add(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
+
+impl Hasher for PackedHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = 0u64;
+            for (i, &byte) in chunk.iter().enumerate() {
+                word |= u64::from(byte) << (8 * i);
+            }
+            self.add(word);
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.add(value);
+    }
+
+    fn write_u128(&mut self, value: u128) {
+        self.add(value as u64);
+        self.add((value >> 64) as u64);
+    }
+}
+
+type PackedCounts = HashMap<u128, u64, BuildHasherDefault<PackedHasher>>;
 
 #[cfg(test)]
 thread_local! {
@@ -153,8 +190,13 @@ fn source_field(source: &CompositeSource) -> &str {
     }
 }
 
-/// `size: 0` search with aggregations over one index, served without
-/// hydrating `_source`. `constant_score` / `scoring_enabled` are the ones
+/// Search with aggregations over one index, served without hydrating
+/// every matched `_source`: `size: 0` requests (the deces-backend `/agg`
+/// shape), and `size > 0` requests whose query matches every document
+/// with one constant score under the default `_score` sort (the hit
+/// window is then the first matched ids, hydrated only for the page —
+/// the general path materialised the whole index for such a request).
+/// `constant_score` / `scoring_enabled` are the ones
 /// [`super::run_search_paths`] computed for the request. When it declines
 /// after resolving the query's candidate set, that set is left in
 /// `resolved` for the general path to reuse (no second resolution).
@@ -172,13 +214,27 @@ pub(super) fn run_doc_values_aggregations(
         Some(true) => true,
         None => false,
     };
-    if indices.len() != 1 || request.aggs.is_empty() || request.size != Some(0) {
+    if indices.len() != 1 || request.aggs.is_empty() {
         return Ok(None);
     }
     let index = indices[0].as_str();
     let query = request.query.as_ref();
     let min_score = request.min_score.filter(|_| scoring_enabled);
     let every_document = query.is_none_or(matches_every_document);
+    // A request that returns hits is served here only when the hit order
+    // needs no scoring pass: whole-index match, one constant score (so
+    // every document ties and the page is the first matched ids in
+    // internal order, as the general path's stable sort leaves them),
+    // default `_score` sort, no highlight. Anything else keeps the
+    // general path unchanged.
+    if request.size != Some(0)
+        && !(every_document
+            && constant_score.is_some()
+            && is_default_score_sort(&request.sort)
+            && request.highlight.is_none())
+    {
+        return Ok(None);
+    }
     let ctx = CandidateCtx::new(state, index);
     if !every_document && !query.is_some_and(|query| candidate_set_is_exact(query, &ctx)) {
         return Ok(None);
@@ -314,12 +370,46 @@ pub(super) fn run_doc_values_aggregations(
 
             record_served();
             let total = matched.count();
+            // Hits (size > 0 gate above): every matched document carries
+            // the same constant score, so the general path's stable
+            // `_score` sort leaves them in matched (internal id) order
+            // and only the `[from, from+size)` window is hydrated.
+            let hits = if request.size == Some(0) {
+                Vec::new()
+            } else {
+                let from = usize::try_from(request.from.unwrap_or(0)).unwrap_or(usize::MAX);
+                let size = usize::try_from(request.size.unwrap_or(10)).unwrap_or(usize::MAX);
+                let score = match (scoring_enabled, constant_score) {
+                    (true, score) => score,
+                    (false, _) => None,
+                };
+                let ids: Vec<u32> = matched.iter().skip(from).take(size).collect();
+                reader
+                    .documents_by_internal_ids(&ids)
+                    .iter()
+                    .map(|doc| {
+                        build_hit(
+                            doc,
+                            request.source.as_ref(),
+                            score,
+                            request.highlight.as_ref(),
+                            request.query.as_ref(),
+                        )
+                    })
+                    .collect()
+            };
             let mut response = build_search_response_with_total(
-                Vec::new(),
+                hits,
                 resolve_total_hits(total, request.track_total_hits.as_ref()),
                 started_at.elapsed().as_millis() as u64,
             );
-            response.hits.max_score = None;
+            // As the general path: `max_score` over the whole matched
+            // set (here the constant score), `null` when scoring is off
+            // or nothing matched; `size: 0` keeps `null`.
+            response.hits.max_score = match (scoring_enabled, constant_score, total) {
+                (true, Some(score), total) if total > 0 && request.size != Some(0) => Some(score),
+                _ => None,
+            };
             response.aggregations = Some(AggregationResults(results));
             Ok(Some(response))
         },
@@ -664,18 +754,22 @@ fn aggregate<'s>(
 }
 
 /// One composite source read over the matched set: the distinct response
-/// keys and, per document, the key id plus one (`0` = the document has no
-/// key for this source and is dropped, ES `missing_bucket: false`).
+/// keys ordered by the composite key order (the source's contribution to
+/// the sort), and per document the key rank plus one (`0` = the document
+/// has no key for this source and is dropped, ES `missing_bucket:
+/// false`). Ranks compare as small integers, so a composite key packs
+/// into a `u128` whose integer order is the composite order.
 struct SourceKeys {
+    /// `(TermsKey, response value)` by rank (ascending `TermsKey`).
     keys: Vec<(TermsKey, Value)>,
-    /// Ordinal -> key id plus one (`0`: no key).
+    /// Ordinal -> rank plus one (`0`: no key).
     ordinal_keys: Vec<u32>,
     /// Per document, its ordinal plus one (`0`: no value).
     doc_ordinals: Rc<Vec<u32>>,
 }
 
 impl SourceKeys {
-    /// The document's key id plus one, `0` when it has none.
+    /// The document's rank plus one, `0` when it has none.
     fn doc_key(&self, doc: u32) -> u32 {
         match self.doc_ordinals.get(doc as usize) {
             Some(&ordinal) if ordinal != 0 => self.ordinal_keys[(ordinal - 1) as usize],
@@ -700,6 +794,9 @@ fn source_keys<'s>(
     let values = &walk.values;
     // Ordinal -> key id + 1 (`0`: no key, e.g. an unparsable date). Two
     // ordinals with the same key (dates of one month) share a key id.
+    // Key ids are then re-ranked by `TermsKey` order (the walk's ordinal
+    // order is the column's, which need not be the composite order for
+    // every value kind), so ranks compare in composite order.
     let mut key_ids: BTreeMap<TermsKey, u32> = BTreeMap::new();
     let mut keys: Vec<(TermsKey, Value)> = Vec::new();
     let mut ordinal_keys: Vec<u32> = Vec::with_capacity(values.len());
@@ -733,8 +830,21 @@ fn source_keys<'s>(
             }
         });
     }
+    let mut indexed: Vec<(usize, (TermsKey, Value))> = keys.into_iter().enumerate().collect();
+    indexed.sort_by(|left, right| left.1 .0.cmp(&right.1 .0));
+    let mut rank_of_id: Vec<u32> = vec![0; indexed.len()];
+    let mut keys_by_rank: Vec<(TermsKey, Value)> = Vec::with_capacity(indexed.len());
+    for (rank, (id, pair)) in indexed.into_iter().enumerate() {
+        rank_of_id[id] = rank as u32;
+        keys_by_rank.push(pair);
+    }
+    for ordinal_key in &mut ordinal_keys {
+        if *ordinal_key != 0 {
+            *ordinal_key = rank_of_id[(*ordinal_key - 1) as usize] + 1;
+        }
+    }
     Ok(Some(SourceKeys {
-        keys,
+        keys: keys_by_rank,
         ordinal_keys,
         doc_ordinals,
     }))
@@ -780,66 +890,105 @@ fn composite<'s>(
         per_source.push(keys);
     }
 
-    // Count each tuple of key ids: dense table when small, hash map else.
-    let cells = per_source.iter().try_fold(1usize, |acc, source| {
-        acc.checked_mul(source.keys.len().max(1))
-    });
-    let mut tuple_counts: Vec<(u128, u64)> = Vec::new();
-    match cells {
-        Some(cells) if cells <= MAX_DENSE_COMPOSITE_CELLS => {
-            let mut dense = vec![0u64; cells];
-            'docs: for doc in matched.iter() {
-                let mut cell = 0usize;
-                for source in &per_source {
-                    let key = source.doc_key(doc);
-                    if key == 0 {
-                        continue 'docs;
-                    }
-                    cell = cell * source.keys.len() + (key - 1) as usize;
-                }
-                dense[cell] += 1;
+    // Bounded page in one pass over the matched documents: a composite
+    // key packs its per-source ranks into a `u128` (source 0 most
+    // significant, at most [`MAX_COMPOSITE_SOURCES`] sources), so packed
+    // integer order is the composite order. Only the `size` smallest
+    // packed keys strictly greater than `after` are kept: the table
+    // holds at most `size` counts and a max-heap tracks the current
+    // greatest kept key (admission threshold). The threshold never
+    // grows once the table is full, so a key refused or evicted
+    // (greater than the threshold) can never be admitted later, and a
+    // kept key was admitted at its first occurrence: every kept count
+    // is exact. The `after` comparison runs on ranks: per source the
+    // cursor key's rank (or its insertion point when the cursor value
+    // is absent from the column) decides less/equal/greater at the
+    // first source where the document key differs from the cursor.
+    let after_terms = composite_after_terms(composite_sources, &views, after);
+    let cursor_ranks: Vec<(usize, bool)> = match &after_terms {
+        None => Vec::new(),
+        Some(terms) => terms
+            .iter()
+            .zip(&per_source)
+            .map(|(cursor_key, source)| {
+                let rank = source.keys.partition_point(|(key, _)| key < cursor_key);
+                let present = source
+                    .keys
+                    .get(rank)
+                    .is_some_and(|(key, _)| key == cursor_key);
+                (rank, present)
+            })
+            .collect(),
+    };
+    let has_cursor = after_terms.is_some();
+    let mut table: PackedCounts =
+        HashMap::with_capacity_and_hasher(size.min(4096), BuildHasherDefault::default());
+    let mut heap: BinaryHeap<u128> = BinaryHeap::new();
+    'docs: for doc in matched.iter() {
+        let mut packed: u128 = 0;
+        let mut greater = !has_cursor;
+        for (position, source) in per_source.iter().enumerate() {
+            let key = source.doc_key(doc);
+            if key == 0 {
+                continue 'docs;
             }
-            for (mut cell, count) in dense.into_iter().enumerate() {
-                if count == 0 {
-                    continue;
+            let rank = usize::try_from(key - 1).expect("rank fits usize");
+            packed |= u128::try_from(rank).expect("rank fits u128") << (32 * (3 - position));
+            if !greater {
+                let (cursor_rank, present) = cursor_ranks[position];
+                if rank < cursor_rank {
+                    continue 'docs;
                 }
-                let mut packed = 0u128;
-                for (position, source) in per_source.iter().enumerate().rev() {
-                    let width = source.keys.len();
-                    packed |= ((cell % width) as u128) << (32 * position);
-                    cell /= width;
+                if rank > cursor_rank || !present {
+                    greater = true;
                 }
-                tuple_counts.push((packed, count));
             }
         }
-        _ => {
-            let mut sparse: HashMap<u128, u64> = HashMap::new();
-            'docs: for doc in matched.iter() {
-                let mut packed = 0u128;
-                for (position, source) in per_source.iter().enumerate() {
-                    let key = source.doc_key(doc);
-                    if key == 0 {
-                        continue 'docs;
-                    }
-                    packed |= u128::from(key - 1) << (32 * position);
+        if !greater || size == 0 {
+            continue;
+        }
+        // The heap holds exactly the table's keys (one push per insert,
+        // the evicted maximum is popped), so its top is the admission
+        // threshold: a key above it is neither kept nor admittable, and
+        // is refused without a hash lookup (the common case once the
+        // page has filled with its smallest keys).
+        if table.len() >= size {
+            if let Some(&max) = heap.peek() {
+                if packed > max {
+                    continue;
                 }
-                *sparse.entry(packed).or_insert(0) += 1;
             }
-            tuple_counts.extend(sparse);
+        }
+        if let Some(count) = table.get_mut(&packed) {
+            *count += 1;
+            continue;
+        }
+        if table.len() < size {
+            table.insert(packed, 1);
+            heap.push(packed);
+            continue;
+        }
+        if let Some(&max) = heap.peek() {
+            if packed < max {
+                table.remove(&max);
+                heap.pop();
+                table.insert(packed, 1);
+                heap.push(packed);
+            }
         }
     }
 
     let mut counts: CompositeCounts = BTreeMap::new();
-    for (packed, count) in tuple_counts {
+    for (packed, count) in table {
         let mut key = Vec::with_capacity(per_source.len());
         let mut shown = Vec::with_capacity(per_source.len());
         for (position, source) in per_source.iter().enumerate() {
-            let id = ((packed >> (32 * position)) & u128::from(u32::MAX)) as usize;
-            let (terms_key, value) = &source.keys[id];
+            let rank = ((packed >> (32 * (3 - position))) & u128::from(u32::MAX)) as usize;
+            let (terms_key, value) = &source.keys[rank];
             key.push(terms_key.clone());
             shown.push(value.clone());
         }
-        counts.entry(key).or_insert_with(|| (shown, 0)).1 += count;
+        counts.insert(key, (shown, count));
     }
     Ok(Some(finish_composite_aggregation(
         counts,
