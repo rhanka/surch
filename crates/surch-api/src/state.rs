@@ -5621,32 +5621,49 @@ impl<'a> IndexReader<'a> {
         let mut values: Vec<Value> = Vec::new();
         match kind {
             None => {
+                #[cfg(test)]
+                if SUBFIELD_READ_FAIL_FOR_TEST.with(std::cell::Cell::get) {
+                    return Err(crate::search::keyword_column_error(
+                        self.index,
+                        &surch_index::document_index::SubfieldColumnReadError {
+                            field_path: field.to_owned(),
+                        },
+                    ));
+                }
                 let mut ordinals: HashMap<String, u32> = HashMap::new();
-                let found = self.data.index.for_each_subfield_column(
-                    field,
-                    |start, end| matched.any_in(start, end),
-                    |doc_base, column| {
-                        let codes: Vec<u32> = column
-                            .dict()
-                            .iter()
-                            .map(|value| {
-                                *ordinals.entry(value.to_string()).or_insert_with(|| {
-                                    values.push(Value::String(value.to_string()));
-                                    (values.len() - 1) as u32
+                // Fallible walk: a spilled column that cannot be read
+                // back is the ES-shaped 500 below, never the silently
+                // emptied column the lossy walk would count as a
+                // partial bucket.
+                let found = self
+                    .data
+                    .index
+                    .for_each_subfield_column_checked(
+                        field,
+                        |start, end| matched.any_in(start, end),
+                        |doc_base, column| {
+                            let codes: Vec<u32> = column
+                                .dict()
+                                .iter()
+                                .map(|value| {
+                                    *ordinals.entry(value.to_string()).or_insert_with(|| {
+                                        values.push(Value::String(value.to_string()));
+                                        (values.len() - 1) as u32
+                                    })
                                 })
-                            })
-                            .collect();
-                        for (local, &code) in column.codes().iter().enumerate() {
-                            if code == surch_index::document_index::SubfieldColumn::ABSENT {
-                                continue;
+                                .collect();
+                            for (local, &code) in column.codes().iter().enumerate() {
+                                if code == surch_index::document_index::SubfieldColumn::ABSENT {
+                                    continue;
+                                }
+                                let doc = doc_base + local as u32;
+                                if matched.contains(doc) {
+                                    visit(doc, codes[code as usize]);
+                                }
                             }
-                            let doc = doc_base + local as u32;
-                            if matched.contains(doc) {
-                                visit(doc, codes[code as usize]);
-                            }
-                        }
-                    },
-                );
+                        },
+                    )
+                    .map_err(|error| crate::search::keyword_column_error(self.index, &error))?;
                 Ok(found.then_some(values))
             }
             Some(kind) => {
@@ -6598,6 +6615,8 @@ impl AppState {
         index: &str,
         field_path: &str,
     ) -> Option<BTreeMap<String, String>> {
+        #[cfg(test)]
+        SUBFIELD_PROJECTIONS_FOR_TEST.with(|cell| cell.set(cell.get().saturating_add(1)));
         // Lot 1.6: the side-table is populated at write time, but a
         // pending deferred FST build must be materialised so reads see a
         // consistent post-write snapshot (mirrors the other read paths).
@@ -10223,6 +10242,9 @@ thread_local! {
     /// (test only), and count the column reads performed (test only).
     static SUBFIELD_READ_FAIL_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SUBFIELD_READS_FOR_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Whole-index projections built (test only): a matched-set request
+    /// must leave this at zero.
+    static SUBFIELD_PROJECTIONS_FOR_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Test only: make the bounded sub-field readers fail as a truncated
@@ -10236,6 +10258,13 @@ pub(crate) fn set_subfield_read_fail_for_test(fail: bool) {
 #[cfg(test)]
 pub(crate) fn take_subfield_reads_for_test() -> u64 {
     SUBFIELD_READS_FOR_TEST.with(|cell| cell.replace(0))
+}
+
+/// Test only: whole-index sub-field projections built since the last
+/// call ([`AppState::subfield_projection`]).
+#[cfg(test)]
+pub(crate) fn take_subfield_projections_for_test() -> u64 {
+    SUBFIELD_PROJECTIONS_FOR_TEST.with(|cell| cell.replace(0))
 }
 
 /// Link lot 3 (test only): fuzzy clause expansions computed since the last
