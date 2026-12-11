@@ -3550,6 +3550,39 @@ impl DocumentIndex {
         found
     }
 
+    /// Fallible counterpart of [`Self::for_each_subfield_column`]: a
+    /// disk-spilled column a `wanted` segment cannot read back is a
+    /// [`SubfieldColumnReadError`] naming `field_path`, never a silently
+    /// emptied column (which the aggregation doc-values path would
+    /// count as a partial bucket with HTTP 200). A segment `wanted`
+    /// rejects is skipped without any I/O and cannot fail. Returns
+    /// `false` iff no segment declares the path (same contract).
+    pub fn for_each_subfield_column_checked(
+        &self,
+        field_path: &str,
+        mut wanted: impl FnMut(u32, u32) -> bool,
+        mut visit: impl FnMut(u32, &SubfieldColumn),
+    ) -> std::result::Result<bool, SubfieldColumnReadError> {
+        let mut found = false;
+        for (position, segment) in self.segments.iter().enumerate() {
+            let Some(column) = segment.subfield_values.get(field_path) else {
+                continue;
+            };
+            found = true;
+            let end = self
+                .segments
+                .get(position + 1)
+                .map_or(u32::MAX, |next| next.doc_base);
+            if !wanted(segment.doc_base, end) {
+                continue;
+            }
+            let materialized =
+                column.materialized_result(segment.subfield_segment.as_deref(), field_path)?;
+            visit(segment.doc_base, &materialized);
+        }
+        Ok(found)
+    }
+
     pub fn subfield_projection(&self, field_path: &str) -> Option<BTreeMap<u32, String>> {
         let mut found = false;
         let mut projection = BTreeMap::new();

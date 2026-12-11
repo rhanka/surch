@@ -42,7 +42,15 @@ use super::{
 use crate::state::{AppState, DocBitSet, DocValueKind, IndexReader};
 
 /// Up to this many matched documents the general path (hydrate + read
-/// `_source`) is cheaper than walking a field's whole column / postings.
+/// `_source`) is cheaper than walking a field's whole column / postings
+/// — for fields read from the term dictionary x postings. Aggregations
+/// whose fields ALL have write-time sub-field columns bypass the
+/// threshold at every matched size: declining them sent small sets to
+/// the general path, which built a whole-index projection map per
+/// sub-field (28.9 M entries for the 509-document matchID `/agg`
+/// request — the fewer documents matched, the more memory it cost).
+/// The general path now reads those values per matched id, so either
+/// way a small set costs O(matched + buckets), never O(index).
 const DOC_VALUES_MIN_MATCHED: u64 = 2_048;
 
 /// Composite sources served here (the tuple of per-source key ids is packed
@@ -166,7 +174,7 @@ type DocValuesSource = Option<DocValueKind>;
 
 fn doc_values_source(reader: &IndexReader<'_>, field: &str) -> Option<DocValuesSource> {
     if field.contains('.') {
-        // `collect_subfield_projections`: only dotted paths are sub-fields;
+        // The general path's matched projections: only dotted paths are sub-fields;
         // without a column the general path reads the parent `_source`.
         return reader.has_subfield_column(field).then_some(None);
     }
@@ -302,7 +310,13 @@ pub(super) fn run_doc_values_aggregations(
                 None => reader.live_doc_bitset(),
                 Some(candidates) => reader.live_bitset_of(candidates.ids.iter().copied()),
             };
-            if !forced && matched.count() <= DOC_VALUES_MIN_MATCHED {
+            // Below the threshold the general path (hydrate the matched
+            // documents, read their values) is cheaper — except when
+            // every aggregated field has a write-time column: those
+            // walks read segment columns over the matched set only, and
+            // declining them used to cost a whole-index projection map.
+            let all_subfield_columns = sources.values().all(|source| source.is_none());
+            if !forced && !all_subfield_columns && matched.count() <= DOC_VALUES_MIN_MATCHED {
                 return Ok(None);
             }
 
@@ -434,8 +448,10 @@ struct Scope<'m> {
 }
 
 /// The values of one field over the matched documents: per ordinal value
-/// its document count and, for a composite source, each document's
-/// ordinal plus one (`0` = no value). Clones share the buffers.
+/// its document count and, for a composite source, each MATCHED
+/// document's ordinal plus one (`0` = no value), aligned with the
+/// matched ids in ascending order — one entry per matched document,
+/// never one per index document. Clones share the buffers.
 #[derive(Clone)]
 struct FieldWalk {
     values: Rc<Vec<Value>>,
@@ -445,7 +461,7 @@ struct FieldWalk {
 
 impl FieldWalk {
     /// Heap bytes of the value and count tables, string bytes included
-    /// (the dense ordinals have their own bound).
+    /// (the per-matched-document ordinals have their own bound).
     fn memo_bytes(&self) -> usize {
         let strings: usize = self
             .values
@@ -480,9 +496,10 @@ struct FieldReads {
 /// Per-request memo of [`FieldWalk`]s.
 ///
 /// A walk stays in the memo only while a later aggregation of the request
-/// reads its field, and keeps its per-document ordinals (one dense `u32`
-/// per index document) only while a later composite source reads it. The
-/// dense arrays alive at once never exceed the unmemoised path's peak (one
+/// reads its field, and keeps its per-matched-document ordinals (one
+/// `u32` per matched document) only while a later composite source
+/// reads it. The ordinal arrays alive at once never exceed the
+/// unmemoised path's peak (one
 /// per source of the composite being counted): at most
 /// `max_kept_ordinals` (the largest composite's source count) are kept
 /// between aggregations, and those of fields a composite does not read are
@@ -643,7 +660,16 @@ fn walk_field(
         }
     }
     let mut counts: Vec<u64> = Vec::new();
-    let mut doc_ordinals = with_ordinals.then(|| vec![0u32; matched.len() as usize]);
+    // Per-matched-document ordinals, aligned with the ascending matched
+    // ids: O(matched) entries, never one per index document (the dense
+    // by-doc-id array cost 4 bytes x index size per composite source,
+    // however few documents matched).
+    let matched_ids: Vec<u32> = if with_ordinals {
+        matched.iter().collect()
+    } else {
+        Vec::new()
+    };
+    let mut doc_ordinals = with_ordinals.then(|| vec![0u32; matched_ids.len()]);
     let Some(values) = reader.for_each_doc_value(field, source, matched, |doc, ordinal| {
         let slot = ordinal as usize;
         if slot >= counts.len() {
@@ -651,7 +677,9 @@ fn walk_field(
         }
         counts[slot] += 1;
         if let Some(doc_ordinals) = doc_ordinals.as_mut() {
-            doc_ordinals[doc as usize] = ordinal + 1;
+            if let Ok(slot) = matched_ids.binary_search(&doc) {
+                doc_ordinals[slot] = ordinal + 1;
+            }
         }
     })?
     else {
@@ -764,14 +792,16 @@ struct SourceKeys {
     keys: Vec<(TermsKey, Value)>,
     /// Ordinal -> rank plus one (`0`: no key).
     ordinal_keys: Vec<u32>,
-    /// Per document, its ordinal plus one (`0`: no value).
+    /// Per MATCHED document (ascending matched ids), its ordinal plus
+    /// one (`0`: no value).
     doc_ordinals: Rc<Vec<u32>>,
 }
 
 impl SourceKeys {
-    /// The document's rank plus one, `0` when it has none.
-    fn doc_key(&self, doc: u32) -> u32 {
-        match self.doc_ordinals.get(doc as usize) {
+    /// The matched document at `slot` (ascending matched ids)'s rank
+    /// plus one, `0` when it has none.
+    fn doc_key(&self, slot: usize) -> u32 {
+        match self.doc_ordinals.get(slot) {
             Some(&ordinal) if ordinal != 0 => self.ordinal_keys[(ordinal - 1) as usize],
             _ => 0,
         }
@@ -924,11 +954,11 @@ fn composite<'s>(
     let mut table: PackedCounts =
         HashMap::with_capacity_and_hasher(size.min(4096), BuildHasherDefault::default());
     let mut heap: BinaryHeap<u128> = BinaryHeap::new();
-    'docs: for doc in matched.iter() {
+    'docs: for (slot, _doc) in matched.iter().enumerate() {
         let mut packed: u128 = 0;
         let mut greater = !has_cursor;
         for (position, source) in per_source.iter().enumerate() {
-            let key = source.doc_key(doc);
+            let key = source.doc_key(slot);
             if key == 0 {
                 continue 'docs;
             }

@@ -32,7 +32,10 @@ use super::{
 };
 use crate::{
     app_router_with_state,
-    state::{set_subfield_read_fail_for_test, take_subfield_reads_for_test, AppState},
+    state::{
+        set_subfield_read_fail_for_test, take_subfield_projections_for_test,
+        take_subfield_reads_for_test, AppState,
+    },
     AppRouterState,
 };
 
@@ -559,6 +562,349 @@ async fn small_matched_sets_and_other_shapes_keep_the_general_path() {
         take_doc_values_aggs_served_for_test();
         run_search(&state, &indices, &request);
         assert_eq!(take_doc_values_aggs_served_for_test(), 0, "{body}");
+    }
+}
+
+/// Threshold docs: the first `matched` of `total` carry `NOM=DUPONT`
+/// (the only documents a `match NOM=dupont` selects), every document
+/// carries the sub-field columns the threshold bodies aggregate, with
+/// a few missing values. Ids avoid the delete list of `build`.
+fn threshold_docs(total: usize, matched: usize) -> Vec<(String, Value)> {
+    const COMMUNES: [&str; 4] = ["Paris", "Lyon", "Ajaccio", "Bastia"];
+    (0..total)
+        .map(|n| {
+            let mut source = json!({
+                "UID": format!("t{n:05}"),
+                "NOM": if n < matched {
+                    "DUPONT".to_owned()
+                } else {
+                    format!("ZULU{}", n % 9)
+                },
+                "PRENOM": "JEAN",
+                "SEXE": if n % 2 == 0 { "M" } else { "F" },
+                "DATE_NAISSANCE": format!("{}0101", 1950 + (n % 5)),
+                "DATE_NAISSANCE_NORM": format!("{}0101", 1950 + (n % 5)),
+                "DATE_DECES_NORM": format!("{}0601", 2000 + (n % 7)),
+            });
+            if n % 11 != 5 {
+                source["COMMUNE_NAISSANCE"] = json!(COMMUNES[n % COMMUNES.len()]);
+            }
+            if n % 13 != 6 {
+                source["DATE_NAISSANCE"] = json!(format!("{}0101", 1950 + (n % 5)));
+            }
+            (format!("t{n:05}"), source)
+        })
+        .collect()
+}
+
+/// All-subfield-column aggregations (composite + cardinalities +
+/// date_histogram + terms), paged by `after` when `after` is given.
+fn threshold_aggs(after: Option<&Value>) -> Value {
+    let mut composite_agg = json!({
+        "bucketResults": {"composite": {"size": 7, "sources": [
+            {"nom": {"terms": {"field": "NOM.raw"}}},
+            {"commune": {"terms": {"field": "COMMUNE_NAISSANCE.raw"}}},
+            {"birth": {"date_histogram": {"field": "DATE_NAISSANCE.raw",
+                                           "calendar_interval": "year"}}},
+        ]}},
+        "nom_card": {"cardinality": {"field": "NOM.raw"}},
+        "commune_card": {"cardinality": {"field": "COMMUNE_NAISSANCE.raw"}},
+        "birth_hist": {"date_histogram": {"field": "DATE_NAISSANCE.raw",
+                                           "calendar_interval": "year"}},
+        "names": {"terms": {"field": "NOM.raw", "size": 3}},
+    });
+    if let Some(after) = after {
+        composite_agg["bucketResults"]["composite"]["after"] = after.clone();
+    }
+    composite_agg
+}
+
+fn threshold_body(min_score: f64, after: Option<&Value>) -> Value {
+    json!({
+        "min_score": min_score, "track_total_hits": true, "size": 0,
+        "query": {"match": {"NOM": "dupont"}},
+        "sort": [{"_score": "desc"}],
+        "aggs": threshold_aggs(after),
+    })
+}
+
+/// Aggregations over matched sets of size 0, 1, a few, just under, at
+/// and just over `DOC_VALUES_MIN_MATCHED` (2 048), and the whole index:
+/// the sub-field-column bodies are served by the doc-values path at
+/// EVERY size (no whole-index projection on either path), and every
+/// answer — composite pages included, with and without `min_score` —
+/// is byte-identical to the general `_source` path.
+#[tokio::test]
+async fn subfield_aggs_at_every_matched_size_equal_the_source_path() {
+    let indices = vec![INDEX.to_owned()];
+    for (total, matched) in [
+        (300usize, 0usize),
+        (300, 1),
+        (300, 3),
+        (2_600, 2_047),
+        (2_600, 2_048),
+        (2_600, 2_049),
+        (2_100, 2_100),
+    ] {
+        let docs = threshold_docs(total, matched);
+        for layout in [Layout::SingleRamWithDeletes, Layout::DiskMultiSegment] {
+            let state = build(layout, &docs, &[]).await;
+            let mut after: Option<Value> = None;
+            for page in 0..50 {
+                let body = threshold_body(0.0, after.as_ref());
+                let (reference, fast, served) = both_paths(&state, &body);
+                assert_eq!(
+                    fast, reference,
+                    "{layout:?} matched={matched} page {page}: {body}"
+                );
+                assert!(
+                    served,
+                    "{layout:?} matched={matched}: forced doc values declined"
+                );
+                // Default routing (no override): still served, still
+                // identical, and still no whole-index projection.
+                let request = parse_search_request(&body.to_string()).expect("valid");
+                take_doc_values_aggs_served_for_test();
+                take_subfield_projections_for_test();
+                let default = serialized(run_search(&state, &indices, &request));
+                assert_eq!(
+                    default, reference,
+                    "{layout:?} matched={matched}: default routing"
+                );
+                assert_eq!(
+                    take_doc_values_aggs_served_for_test(),
+                    1,
+                    "{layout:?} matched={matched}: small sub-field sets must be served"
+                );
+                assert_eq!(
+                    take_subfield_projections_for_test(),
+                    0,
+                    "{layout:?} matched={matched}: whole-index projection built"
+                );
+                let parsed: Value = serde_json::from_str(&default).expect("json");
+                assert_eq!(
+                    parsed["hits"]["total"]["value"],
+                    json!(matched),
+                    "{layout:?} matched={matched} page {page}"
+                );
+                match parsed["aggregations"]["bucketResults"].get("after_key") {
+                    Some(key) => after = Some(key.clone()),
+                    None => break,
+                }
+                assert!(page < 49, "composite paging never ended");
+            }
+            // Same bodies under a `min_score` that keeps the set and
+            // one that empties it: identical either way.
+            for min_score in [0.5, 999.0] {
+                let body = threshold_body(min_score, None);
+                let (reference, fast, _) = both_paths(&state, &body);
+                assert_eq!(
+                    fast, reference,
+                    "{layout:?} matched={matched} min={min_score}"
+                );
+            }
+        }
+    }
+}
+
+/// Work-counting proof: a 3-document matched set over a 3 000-document
+/// index builds NO whole-index sub-field projection on either path —
+/// the general path (doc values forced off, sort + aggregations on
+/// sub-fields, hits requested) reads each column once through the
+/// bounded per-id reader, and the doc-values path answers the `size: 0`
+/// shape directly. With every column read forced to fail, both paths
+/// answer the ES-shaped 500 instead of a partial 200; an empty matched
+/// set reads no column at all and still answers.
+#[tokio::test]
+async fn small_matched_set_builds_no_whole_index_projection() {
+    let docs = threshold_docs(3_000, 3);
+    let indices = vec![INDEX.to_owned()];
+    for layout in [Layout::SingleRamWithDeletes, Layout::DiskMultiSegment] {
+        let state = build(layout, &docs, &[]).await;
+        // General path: field sort on `NOM.raw` + sub-field aggregations.
+        let body = json!({
+            "query": {"match": {"NOM": "dupont"}},
+            "sort": [{"NOM.raw": "asc"}], "size": 10, "track_total_hits": true,
+            "aggs": {
+                "names": {"terms": {"field": "NOM.raw"}},
+                "communes": {"cardinality": {"field": "COMMUNE_NAISSANCE.raw"}},
+            },
+        });
+        let request = parse_search_request(&body.to_string()).expect("valid");
+        set_doc_values_aggs_override_for_test(Some(false));
+        take_subfield_projections_for_test();
+        take_subfield_reads_for_test();
+        let response = run_search_checked(&state, &indices, &request)
+            .expect("the general path answers over the matched set");
+        assert_eq!(
+            take_subfield_projections_for_test(),
+            0,
+            "{layout:?}: whole-index projection built"
+        );
+        assert!(
+            take_subfield_reads_for_test() >= 2,
+            "{layout:?}: bounded per-id column reads expected"
+        );
+        let value = serde_json::to_value(&response).expect("json");
+        assert_eq!(
+            value["hits"]["total"],
+            json!({"value": 3, "relation": "eq"}),
+            "{value}"
+        );
+        let ids: Vec<&str> = value["hits"]["hits"]
+            .as_array()
+            .expect("hits")
+            .iter()
+            .map(|hit| hit["_id"].as_str().expect("id"))
+            .collect();
+        assert_eq!(ids, ["t00000", "t00001", "t00002"], "{layout:?}: {value}");
+        assert_eq!(
+            value["aggregations"]["names"]["buckets"],
+            json!([{"key": "dupont", "doc_count": 3}]),
+            "{layout:?}: {value}"
+        );
+        assert_eq!(
+            value["aggregations"]["communes"]["value"],
+            json!(3),
+            "{layout:?}: {value}"
+        );
+
+        // The same request with unreadable columns: ES-shaped 500.
+        set_subfield_read_fail_for_test(true);
+        let error = run_search_checked(&state, &indices, &request)
+            .expect_err("an unreadable column must fail the search");
+        set_subfield_read_fail_for_test(false);
+        set_doc_values_aggs_override_for_test(None);
+        assert_eq!(error.status, 500, "{layout:?}");
+        let error_value = serde_json::to_value(&error).expect("json");
+        assert_eq!(
+            error_value["error"]["type"],
+            "search_phase_execution_exception"
+        );
+        assert!(
+            error_value["error"]["caused_by"]["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("failed to read keyword column")),
+            "{layout:?}: {error_value}"
+        );
+
+        // Doc-values path (default routing, `size: 0`): served, no
+        // whole-index projection, and the same 500 on a read failure.
+        let body = threshold_body(0.0, None);
+        let request = parse_search_request(&body.to_string()).expect("valid");
+        take_subfield_projections_for_test();
+        let ok = run_search_checked(&state, &indices, &request)
+            .expect("the doc-values path answers over the matched set");
+        assert_eq!(take_subfield_projections_for_test(), 0, "{layout:?}");
+        assert_eq!(
+            serde_json::to_value(&ok).expect("json")["hits"]["total"],
+            json!({"value": 3, "relation": "eq"})
+        );
+        set_subfield_read_fail_for_test(true);
+        let error = run_search_checked(&state, &indices, &request)
+            .expect_err("an unreadable column must fail the aggregation");
+        set_subfield_read_fail_for_test(false);
+        assert_eq!(error.status, 500, "{layout:?}");
+        let error_value = serde_json::to_value(&error).expect("json");
+        assert_eq!(
+            error_value["error"]["type"],
+            "search_phase_execution_exception"
+        );
+        assert!(
+            error_value["error"]["caused_by"]["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("failed to read keyword column")),
+            "{layout:?}: {error_value}"
+        );
+
+        // Empty matched set: no column is read, even forced to fail.
+        let body = json!({
+            "size": 0, "track_total_hits": true,
+            "query": {"match": {"NOM": "qqqqzz"}},
+            "aggs": {"names": {"terms": {"field": "NOM.raw"}}},
+        });
+        let request = parse_search_request(&body.to_string()).expect("valid");
+        set_subfield_read_fail_for_test(true);
+        take_subfield_projections_for_test();
+        let empty = run_search_checked(&state, &indices, &request)
+            .expect("an empty matched set needs no column read");
+        set_subfield_read_fail_for_test(false);
+        assert_eq!(take_subfield_projections_for_test(), 0, "{layout:?}");
+        assert_eq!(
+            serde_json::to_value(&empty).expect("json")["hits"]["total"],
+            json!({"value": 0, "relation": "eq"})
+        );
+    }
+}
+
+/// The measured matchID shape (run E) on a small index: fuzzy `match`
+/// on the name under `function_score`/`bool`, `min_score: 0`,
+/// `size: 0`, `_score` sort, a composite over two keyword sub-fields
+/// plus the two cardinalities on the same fields. Byte-identical to
+/// the general path on every layout, served by doc values by default.
+#[tokio::test]
+async fn matchid_agg_shape_small_index_equals_the_source_path() {
+    const NAMES: [&str; 5] = ["DUPONT", "DUPOND", "MARTIN", "DURAND", "PETIT"];
+    const COMMUNES: [&str; 4] = ["Paris", "Saint-Étienne", "Ajaccio", "Lyon"];
+    let docs: Vec<(String, Value)> = (0..400)
+        .map(|n| {
+            let mut source = json!({
+                "UID": format!("m{n:04}"),
+                "NOM": NAMES[n % NAMES.len()],
+                "PRENOM": "JEAN",
+                "SEXE": if n % 2 == 0 { "M" } else { "F" },
+            });
+            if n % 9 != 4 {
+                source["COMMUNE_NAISSANCE"] = json!(COMMUNES[n % COMMUNES.len()]);
+                source["COMMUNE_DECES"] = json!(COMMUNES[(n + 1) % COMMUNES.len()]);
+            }
+            (format!("m{n:04}"), source)
+        })
+        .collect();
+    let query = json!({"function_score": {"query": {"bool": {"must": [
+        {"bool": {"should": [
+            {"match": {"NOM": {"query": "dupont", "fuzziness": "AUTO"}}},
+            {"match": {"NOM.raw": "dupont"}},
+        ], "minimum_should_match": 1}},
+    ]}}}});
+    for layout in LAYOUTS {
+        let state = build(layout, &docs, &[]).await;
+        for min_score in [0.0, 999.0] {
+            let body = json!({
+                "min_score": min_score, "track_total_hits": true,
+                "query": query, "sort": [{"_score": "desc"}], "size": 0,
+                "aggs": {
+                    "bucketResults": {"composite": {"size": 1000, "sources": [
+                        {"nom": {"terms": {"field": "NOM.raw"}}},
+                        {"commune": {"terms": {"field": "COMMUNE_NAISSANCE.raw"}}},
+                    ]}},
+                    "nom_card": {"cardinality": {"field": "NOM.raw"}},
+                    "commune_card": {"cardinality": {"field": "COMMUNE_NAISSANCE.raw"}},
+                },
+            });
+            let (reference, fast, served) = both_paths(&state, &body);
+            assert_eq!(fast, reference, "{layout:?} min={min_score}: {body}");
+            let request = parse_search_request(&body.to_string()).expect("valid");
+            take_doc_values_aggs_served_for_test();
+            let default = serialized(run_search(&state, &[INDEX.to_owned()], &request));
+            assert_eq!(
+                default, reference,
+                "{layout:?} min={min_score}: default routing"
+            );
+            assert_eq!(
+                take_doc_values_aggs_served_for_test(),
+                1,
+                "{layout:?} min={min_score}: the matchID shape must be served"
+            );
+            let parsed: Value = serde_json::from_str(&default).expect("json");
+            let total = parsed["hits"]["total"]["value"].as_u64().expect("total");
+            if min_score == 0.0 {
+                assert!(total > 0 && total < 400, "{layout:?}: total {total}");
+            } else {
+                assert_eq!(total, 0, "{layout:?}: min_score 999 keeps nothing");
+            }
+            assert!(served, "{layout:?} min={min_score}");
+        }
     }
 }
 

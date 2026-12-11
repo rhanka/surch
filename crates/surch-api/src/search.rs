@@ -2758,7 +2758,12 @@ fn run_search_paths(
     let subfield_projections = if matched_documents.is_empty() {
         SubfieldProjections::default()
     } else {
-        collect_subfield_projections(state, indices.first().map(String::as_str), request)
+        collect_matched_subfield_projections(
+            state,
+            indices.first().map(String::as_str),
+            request,
+            &matched_documents,
+        )?
     };
     sort_scored_documents(
         &mut matched_documents,
@@ -2807,7 +2812,8 @@ fn run_search_paths(
 /// projections, keyed by qualified field path (`"NOM.raw"`). Each inner
 /// map is `public _id -> stored value` (the sub-field's analysed token,
 /// already lowercased/asciifolded for a `.norm`/`.raw` keyword), built
-/// once from [`AppState::subfield_projection`].
+/// once per query over the matched documents only
+/// ([`collect_matched_subfield_projections`]).
 ///
 /// A path absent from the map (or whose lookup returned `None`) is NOT a
 /// stored sub-field, so sort/agg fall back to the legacy `_source` alias
@@ -2837,21 +2843,38 @@ impl SubfieldProjections {
 }
 
 /// A10 → A12 (Phase 4): gather the stored projection for every sub-field
-/// path referenced by the request's `sort` clauses or aggregations.
+/// path referenced by the request's `sort` clauses or aggregations, over
+/// the MATCHED documents only.
 ///
-/// One [`AppState::subfield_projection`] call per distinct path; paths
-/// that are not stored sub-fields (top-level fields, or sub-fields on an
-/// index without an explicit multi-field mapping) contribute nothing, so
-/// the resulting map only holds the paths the query side should resolve
-/// against the A10 storage.
-fn collect_subfield_projections(
+/// One bounded [`AppState::subfield_values_for_ids`] call per distinct
+/// dotted path, aligned with the matched documents' internal ids: the
+/// values read (and the map built) are O(matched), never O(index). The
+/// previous whole-index map (one entry per document of the index per
+/// path) OOMed a 509-document matchID `/agg` request on the 28.9 M
+/// deces index at 4608 MiB (the fewer documents match, the more memory
+/// it cost). Paths that are not stored sub-fields (top-level fields, or
+/// sub-fields on an index without an explicit multi-field mapping)
+/// contribute nothing, so the resulting map only holds the paths the
+/// query side should resolve against the A10 storage — and a stored
+/// path whose matched documents carry no value still gets its (empty)
+/// entry, preserving the "stored sub-field, no `_source` fallback"
+/// distinction the whole-index map had. A column that cannot be read
+/// back is the ES-shaped 500 ([`keyword_column_error`]), never a
+/// partial 200.
+///
+/// Resolved against the first index, mirroring `sort_mapping` (and the
+/// whole-index map it replaces): a matched document from another index
+/// resolves through the first index's public-id map exactly as it used
+/// to look the map up, so colliding ids keep the same answers.
+fn collect_matched_subfield_projections(
     state: &AppState,
     index: Option<&str>,
     request: &SearchRequest,
-) -> SubfieldProjections {
+    matched_documents: &[ScoredDocument],
+) -> Result<SubfieldProjections, OpenSearchError> {
     let mut projections = SubfieldProjections::default();
     let Some(index) = index else {
-        return projections;
+        return Ok(projections);
     };
 
     let mut paths: BTreeSet<&str> = BTreeSet::new();
@@ -2879,18 +2902,50 @@ fn collect_subfield_projections(
         }
     }
 
-    for path in paths {
-        // Only dotted paths can be multi-field sub-fields; skip the
-        // top-level field lookups entirely (they always return `None`).
-        if !path.contains('.') {
-            continue;
-        }
-        if let Some(projection) = state.subfield_projection(index, path) {
-            projections.by_field.insert(path.to_owned(), projection);
+    // Only dotted paths can be multi-field sub-fields, and only a path
+    // with a write-time column is read at all (the rest keep the legacy
+    // parent `_source` alias); both checks come before any column read.
+    let paths: Vec<&str> = paths
+        .into_iter()
+        .filter(|path| path.contains('.'))
+        .filter(|path| state.has_subfield_column(index, path))
+        .collect();
+    if paths.is_empty() {
+        return Ok(projections);
+    }
+    let public_ids: Vec<&str> = matched_documents
+        .iter()
+        .map(|document| document.doc.id.as_str())
+        .collect();
+    let internal_ids = state.internal_doc_ids(index, &public_ids);
+    // The compacted ids in matched order, and each matched document's
+    // slot in it (`None` = the public id does not resolve in the first
+    // index, exactly the documents the whole-index map never held).
+    let mut slots: Vec<Option<usize>> = Vec::with_capacity(internal_ids.len());
+    let mut matched_ids: Vec<u32> = Vec::with_capacity(internal_ids.len());
+    for internal_id in &internal_ids {
+        slots.push(internal_id.map(|_| matched_ids.len()));
+        if let Some(internal_id) = internal_id {
+            matched_ids.push(*internal_id);
         }
     }
+    for path in paths {
+        let Some(values) = state
+            .subfield_values_for_ids(index, path, &matched_ids)
+            .map_err(|error| keyword_column_error(index, &error))?
+        else {
+            continue;
+        };
+        let mut by_public_id = BTreeMap::new();
+        for (public_id, slot) in public_ids.iter().zip(slots.iter()) {
+            if let Some(Some(value)) = slot.map(|slot| &values[slot]) {
+                by_public_id.insert((*public_id).to_owned(), value.clone());
+            }
+        }
+        projections.by_field.insert(path.to_owned(), by_public_id);
+    }
 
-    projections
+    Ok(projections)
 }
 
 /// A12.1+A12.2+A12.3+A12.4: dispatch every declared aggregation against
@@ -4512,7 +4567,7 @@ struct FieldSortRanked {
 /// The ES-shaped 500 of a stored keyword column that cannot be read
 /// back (bounded readers only): a query-phase shard failure, never a
 /// partial 200 with silently emptied sort keys.
-fn keyword_column_error(
+pub(crate) fn keyword_column_error(
     index: &str,
     error: &surch_index::document_index::SubfieldColumnReadError,
 ) -> OpenSearchError {
@@ -5107,8 +5162,9 @@ fn empty_field_sort_response(
 ///
 /// Root cause it fixes (matchID replay, run D): the sort used to build
 /// whole-index per-document structures — the stored sub-field
-/// projection maps (`collect_subfield_projections`: one
-/// `BTreeMap<String, String>` over every document per sort field) and,
+/// projection maps (one `BTreeMap<String, String>` over every document
+/// per sort field; the general path now builds them over the matched
+/// documents only) and,
 /// on the general path, a full `_source` hydration of every match —
 /// before or regardless of the query's own candidate intersection. A
 /// conjunction whose result is EMPTY therefore still materialised the
