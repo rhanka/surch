@@ -19,7 +19,8 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use super::doc_values_aggs::{
-    set_doc_values_aggs_override_for_test, take_doc_values_aggs_served_for_test,
+    set_doc_values_aggs_override_for_test, take_doc_ordinal_layouts_for_test,
+    take_doc_values_aggs_served_for_test,
 };
 use super::{
     parse_search_request, posting_candidates, run_search, run_search_checked, score_for_query,
@@ -633,9 +634,12 @@ fn threshold_body(min_score: f64, after: Option<&Value>) -> Value {
 /// Aggregations over matched sets of size 0, 1, a few, just under, at
 /// and just over `DOC_VALUES_MIN_MATCHED` (2 048), and the whole index:
 /// the sub-field-column bodies are served by the doc-values path at
-/// EVERY size (no whole-index projection on either path), and every
-/// answer — composite pages included, with and without `min_score` —
-/// is byte-identical to the general `_source` path.
+/// EVERY size (the default routing below builds no whole-index
+/// projection), and every answer — composite pages included, with
+/// and without `min_score` — is byte-identical to the general path.
+/// PR #32 round 3: sizes at or below the threshold walk the columns
+/// selectively; sizes above it take main's walk (proven by counters
+/// in `large_dense_matched_set_takes_the_main_paths`).
 #[tokio::test]
 async fn subfield_aggs_at_every_matched_size_equal_the_source_path() {
     let indices = vec![INDEX.to_owned()];
@@ -845,7 +849,7 @@ async fn small_matched_set_builds_no_whole_index_projection() {
 /// value per unmatched document) reads no whole spilled column and —
 /// on the single-segment layout — no whole dictionary either, on BOTH
 /// the doc-values path (default routing) and the general path
-/// (streaming chunked projections). Answers stay byte-identical to
+/// (one-pass matched projections). Answers stay byte-identical to
 /// the other path. On the multi-segment layout the whole-dictionary
 /// counter is not asserted: a per-document segment's one-entry
 /// dictionary is legitimately O(matched in segment).
@@ -932,7 +936,7 @@ async fn sparse_matched_set_over_high_cardinality_column_reads_no_whole_dict_or_
         }
 
         // General path (doc values off, sort + agg on NOM.raw, hits):
-        // chunked streaming projections, still no whole reads.
+        // one-pass matched projections, still no whole reads.
         let body = json!({
             "query": {"match": {"NOM": "dupont"}},
             "sort": [{"NOM.raw": "asc"}], "size": 10, "track_total_hits": true,
@@ -974,6 +978,140 @@ async fn sparse_matched_set_over_high_cardinality_column_reads_no_whole_dict_or_
             value["aggregations"]["names"]["buckets"],
             json!([{"key": "dupont", "doc_count": 3}]),
             "{value}"
+        );
+    }
+}
+
+/// PR #32 round 3 gate proof, by counters: a large DENSE matched set
+/// (3 000 of 3 000) takes EXACTLY main's paths — the general path
+/// builds whole-index projections, the doc-values path materialises
+/// the spilled columns whole and lays composite ordinals out densely
+/// by doc id — while a 3-document set over the same index shape
+/// builds no whole-index projection, materialises no whole column,
+/// and lays its ordinals out compactly. Answers stay byte-identical
+/// across the two paths at both sizes.
+#[tokio::test]
+async fn large_dense_matched_set_takes_the_main_paths() {
+    let indices = vec![INDEX.to_owned()];
+    let body = threshold_body(0.0, None);
+    let request = parse_search_request(&body.to_string()).expect("valid");
+
+    // Large dense leg.
+    let state = build(
+        Layout::DiskBackedWithDeletes,
+        &threshold_docs(3_000, 3_000),
+        &[],
+    )
+    .await;
+    set_doc_values_aggs_override_for_test(Some(false));
+    take_subfield_projections_for_test();
+    let reference = serialized(run_search(&state, &indices, &request));
+    let projections = take_subfield_projections_for_test();
+    assert!(
+        projections >= 1,
+        "large general path must build main's whole-index projections, got {projections}"
+    );
+    take_doc_values_aggs_served_for_test();
+    take_doc_ordinal_layouts_for_test();
+    take_subfield_whole_column_reads_for_test();
+    take_subfield_projections_for_test();
+    set_doc_values_aggs_override_for_test(Some(true));
+    let fast = serialized(run_search(&state, &indices, &request));
+    set_doc_values_aggs_override_for_test(None);
+    assert_eq!(fast, reference, "large dense set: doc values vs general");
+    assert_eq!(take_doc_values_aggs_served_for_test(), 1);
+    let (dense, compact) = take_doc_ordinal_layouts_for_test();
+    assert!(
+        dense >= 1 && compact == 0,
+        "large composite must use main's dense ordinals, got dense={dense} compact={compact}"
+    );
+    assert!(
+        take_subfield_whole_column_reads_for_test() >= 1,
+        "large doc-values walk must materialise spilled columns whole (main)"
+    );
+    assert_eq!(take_subfield_projections_for_test(), 0);
+
+    // Small counterpart leg.
+    let state = build(
+        Layout::DiskBackedWithDeletes,
+        &threshold_docs(3_000, 3),
+        &[],
+    )
+    .await;
+    set_doc_values_aggs_override_for_test(Some(false));
+    take_subfield_projections_for_test();
+    let reference = serialized(run_search(&state, &indices, &request));
+    assert_eq!(
+        take_subfield_projections_for_test(),
+        0,
+        "small general path must not build a whole-index projection"
+    );
+    take_doc_values_aggs_served_for_test();
+    take_doc_ordinal_layouts_for_test();
+    take_subfield_whole_column_reads_for_test();
+    set_doc_values_aggs_override_for_test(Some(true));
+    let fast = serialized(run_search(&state, &indices, &request));
+    set_doc_values_aggs_override_for_test(None);
+    assert_eq!(fast, reference, "small set: doc values vs general");
+    assert_eq!(take_doc_values_aggs_served_for_test(), 1);
+    let (dense, compact) = take_doc_ordinal_layouts_for_test();
+    assert!(
+        compact >= 1 && dense == 0,
+        "small composite must use compact ordinals, got dense={dense} compact={compact}"
+    );
+    assert_eq!(
+        take_subfield_whole_column_reads_for_test(),
+        0,
+        "small doc-values walk must not materialise a whole spilled column"
+    );
+}
+
+/// PR #32 round 3 corruption: a dictionary code outside the
+/// dictionary answers the ES-shaped 500 on BOTH the doc-values path
+/// (default routing, `size: 0`) and the general path — never a
+/// partial 200 with the corrupt document read as missing. The same
+/// requests succeed before the corruption lands.
+#[tokio::test]
+async fn out_of_range_dictionary_code_answers_es_500() {
+    let docs = threshold_docs(300, 3);
+    let indices = vec![INDEX.to_owned()];
+    let shapes: [(&str, Value, Option<bool>); 2] = [
+        ("doc-values", threshold_body(0.0, None), None),
+        (
+            "general",
+            json!({
+                "track_total_hits": true, "size": 10,
+                "query": {"match": {"NOM": "dupont"}},
+                "sort": [{"_score": "desc"}],
+                "aggs": {"names": {"terms": {"field": "NOM.raw"}}},
+            }),
+            Some(false),
+        ),
+    ];
+    for (label, body, override_mode) in shapes {
+        let state = build(Layout::SingleRamWithDeletes, &docs, &[]).await;
+        let request = parse_search_request(&body.to_string()).expect("valid");
+        set_doc_values_aggs_override_for_test(override_mode);
+        run_search_checked(&state, &indices, &request)
+            .expect("the uncorrupted column answers normally");
+        assert!(
+            state.corrupt_subfield_code_for_test(INDEX, "NOM.raw", 0, 9_999),
+            "{label}: corruption hook must land on doc 0's resident code"
+        );
+        let error = run_search_checked(&state, &indices, &request)
+            .expect_err("an out-of-range dictionary code must fail the search");
+        set_doc_values_aggs_override_for_test(None);
+        assert_eq!(error.status, 500, "{label}");
+        let error_value = serde_json::to_value(&error).expect("json");
+        assert_eq!(
+            error_value["error"]["type"], "search_phase_execution_exception",
+            "{label}: {error_value}"
+        );
+        assert!(
+            error_value["error"]["caused_by"]["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("failed to read keyword column [NOM.raw]")),
+            "{label}: {error_value}"
         );
     }
 }

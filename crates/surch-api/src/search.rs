@@ -132,6 +132,14 @@ pub enum CompositeSourceKind {
     },
 }
 
+/// PR #32 round 3: matched-set size at and below which the matched-only
+/// (selective) aggregation and sort-projection readers run. Above it,
+/// every path is exactly main's (whole-index projections, whole-column
+/// readers, dense ordinals). This is the pre-existing
+/// `DOC_VALUES_MIN_MATCHED` threshold of the doc-values aggregation
+/// path, now the single small-set gate for rounds 1-2 code.
+pub(crate) const SMALL_MATCHED_SET_MAX: u64 = 2_048;
+
 const DEFAULT_COMPOSITE_AGG_SIZE: usize = 10;
 
 /// A12.2: calendar bucketing unit for `date_histogram`. matchID emits
@@ -2755,15 +2763,21 @@ fn run_search_paths(
     // An empty match set needs no per-document sort structure at all:
     // building the whole-index projection maps for it was the matchID
     // replay OOM (an empty conjunction sorting by `NOM.raw`).
+    // PR #32 round 3 gate: small matched sets read only the matched
+    // documents (one selective reader per segment and field for the
+    // whole projection); large/dense sets take EXACTLY main's
+    // whole-index projection path.
     let subfield_projections = if matched_documents.is_empty() {
         SubfieldProjections::default()
-    } else {
+    } else if (matched_documents.len() as u64) <= SMALL_MATCHED_SET_MAX {
         collect_matched_subfield_projections(
             state,
             indices.first().map(String::as_str),
             request,
             &matched_documents,
         )?
+    } else {
+        collect_subfield_projections(state, indices.first().map(String::as_str), request)
     };
     sort_scored_documents(
         &mut matched_documents,
@@ -2812,8 +2826,10 @@ fn run_search_paths(
 /// projections, keyed by qualified field path (`"NOM.raw"`). Each inner
 /// map is `public _id -> stored value` (the sub-field's analysed token,
 /// already lowercased/asciifolded for a `.norm`/`.raw` keyword), built
-/// once per query over the matched documents only
-/// ([`collect_matched_subfield_projections`]).
+/// once per query: over the matched documents only for small matched
+/// sets ([`collect_matched_subfield_projections`], PR #32 round 3), or
+/// over the whole index exactly as on main for large sets
+/// ([`collect_subfield_projections`]).
 ///
 /// A path absent from the map (or whose lookup returned `None`) is NOT a
 /// stored sub-field, so sort/agg fall back to the legacy `_source` alias
@@ -2843,22 +2859,85 @@ impl SubfieldProjections {
 }
 
 /// A10 → A12 (Phase 4): gather the stored projection for every sub-field
+/// path referenced by the request's `sort` clauses or aggregations.
+///
+/// One [`AppState::subfield_projection`] call per distinct path; paths
+/// that are not stored sub-fields (top-level fields, or sub-fields on an
+/// index without an explicit multi-field mapping) contribute nothing, so
+/// the resulting map only holds the paths the query side should resolve
+/// against the A10 storage.
+///
+/// PR #32 round 3: this whole-index collection is main's path, restored
+/// unchanged for LARGE matched sets (more than
+/// [`SMALL_MATCHED_SET_MAX`]); small sets use
+/// [`collect_matched_subfield_projections`] below.
+fn collect_subfield_projections(
+    state: &AppState,
+    index: Option<&str>,
+    request: &SearchRequest,
+) -> SubfieldProjections {
+    let mut projections = SubfieldProjections::default();
+    let Some(index) = index else {
+        return projections;
+    };
+
+    let mut paths: BTreeSet<&str> = BTreeSet::new();
+    for clause in &request.sort {
+        if clause.field != "_score" {
+            paths.insert(clause.field.as_str());
+        }
+    }
+    for (_, spec) in &request.aggs {
+        match spec {
+            AggSpec::Terms { field, .. }
+            | AggSpec::DateHistogram { field, .. }
+            | AggSpec::Cardinality { field } => {
+                paths.insert(field.as_str());
+            }
+            AggSpec::Composite { sources, .. } => {
+                for source in sources {
+                    let field = match &source.kind {
+                        CompositeSourceKind::Terms { field } => field,
+                        CompositeSourceKind::DateHistogram { field, .. } => field,
+                    };
+                    paths.insert(field.as_str());
+                }
+            }
+        }
+    }
+
+    for path in paths {
+        // Only dotted paths can be multi-field sub-fields; skip the
+        // top-level field lookups entirely (they always return `None`).
+        if !path.contains('.') {
+            continue;
+        }
+        if let Some(projection) = state.subfield_projection(index, path) {
+            projections.by_field.insert(path.to_owned(), projection);
+        }
+    }
+
+    projections
+}
+
+/// A10 → A12 (Phase 4): gather the stored projection for every sub-field
 /// path referenced by the request's `sort` clauses or aggregations, over
-/// the MATCHED documents only.
+/// the MATCHED documents only (PR #32 round 3: small matched sets —
+/// at most [`SMALL_MATCHED_SET_MAX`] documents — only; the caller
+/// gates).
 ///
 /// Fed directly by the streaming bounded reader
-/// ([`AppState::for_each_subfield_value_streaming`]), one pass per
-/// distinct dotted path over the matched documents in bounded chunks:
-/// the temporaries alive at once (the chunk's public ids, internal
-/// ids, sorted pairs; the reader's own capped code blocks) are
-/// O(chunk), and the only O(matched) structure is the returned map
-/// itself — one entry per matched document carrying a value, the same
-/// cost the pre-round-1 whole-index map had at a fully matched index,
-/// never the four id vectors plus a value vector per path that round
-/// 1 materialised simultaneously (~68 bytes per matched document on
-/// top of the map). The whole-index map it replaces OOMed a
-/// 509-document matchID `/agg` request on the 28.9 M deces index at
-/// 4608 MiB (the fewer documents match, the more memory it cost).
+/// ([`AppState::for_each_subfield_value_streaming`]), ONE pass per
+/// distinct dotted path over ALL matched documents: the caller gate
+/// bounds the matched set to [`SMALL_MATCHED_SET_MAX`], so the id
+/// temporaries are O(matched) with a small constant and each path's
+/// reader is built once per segment for the whole projection (no
+/// per-chunk rebuild of readers or dictionary caches — the dense-set
+/// regression of round 2). The only O(matched) structure beyond the
+/// gate is the returned map itself — one entry per matched document
+/// carrying a value. The whole-index map it avoids for small sets
+/// OOMed a 509-document matchID `/agg` request on the 28.9 M deces
+/// index at 4608 MiB (the fewer documents match, the more it cost).
 /// Paths that are not stored sub-fields (top-level fields, or
 /// sub-fields on an index without an explicit multi-field mapping)
 /// contribute nothing, so the resulting map only holds the paths the
@@ -2927,50 +3006,52 @@ fn collect_matched_subfield_projections(
             .by_field
             .insert((*path).to_owned(), BTreeMap::new());
     }
-    // Chunked: the id vectors below live for one chunk only and are
-    // dropped before the next, so their cost never scales with the
-    // matched set. Within a chunk, `(internal id, public id)` pairs
-    // are sorted (and deduplicated: two matched documents sharing a
-    // public id resolve to one internal id and one map entry, exactly
-    // as the map-keyed predecessors behaved) and each path streams
-    // its values over them in ascending order, inserted into the map
-    // as they arrive — no per-path value vector.
-    const PROJECTION_CHUNK_DOCS: usize = 8_192;
-    for chunk in matched_documents.chunks(PROJECTION_CHUNK_DOCS) {
-        let public_ids: Vec<&str> = chunk
-            .iter()
-            .map(|document| document.doc.id.as_str())
-            .collect();
-        let internal_ids = state.internal_doc_ids(index, &public_ids);
-        let mut pairs: Vec<(u32, &str)> = public_ids
-            .iter()
-            .zip(&internal_ids)
-            .filter_map(|(&public_id, internal_id)| internal_id.map(|id| (id, public_id)))
-            .collect();
-        if pairs.is_empty() {
-            continue;
-        }
-        pairs.sort_unstable_by_key(|pair| pair.0);
-        pairs.dedup_by_key(|pair| pair.0);
-        let ids: Vec<u32> = pairs.iter().map(|pair| pair.0).collect();
-        for path in &paths {
-            let mut slot = 0_usize;
-            let by_public_id = projections
-                .by_field
-                .get_mut(*path)
-                .expect("stored paths were inserted above");
-            state
-                .for_each_subfield_value_streaming(index, path, &ids, |doc, value| {
-                    while slot < pairs.len() && pairs[slot].0 < doc {
-                        slot += 1;
-                    }
-                    if slot < pairs.len() && pairs[slot].0 == doc {
-                        by_public_id.insert(pairs[slot].1.to_owned(), value.to_owned());
-                        slot += 1;
-                    }
-                })
-                .map_err(|error| keyword_column_error(index, &error))?;
-        }
+    // One pass over the whole (gated, small) matched set — no
+    // chunking, so each path's streaming call below builds exactly one
+    // selective reader per segment for the entire projection.
+    // `(internal id, public id)` pairs are sorted (and deduplicated:
+    // two matched documents sharing a public id resolve to one
+    // internal id and one map entry, exactly as the map-keyed
+    // predecessors behaved) and each path streams its values over
+    // them in ascending order, inserted into the map as they arrive —
+    // no per-path value vector.
+    debug_assert!(
+        (matched_documents.len() as u64) <= SMALL_MATCHED_SET_MAX,
+        "collect_matched_subfield_projections serves small matched sets only"
+    );
+    let public_ids: Vec<&str> = matched_documents
+        .iter()
+        .map(|document| document.doc.id.as_str())
+        .collect();
+    let internal_ids = state.internal_doc_ids(index, &public_ids);
+    let mut pairs: Vec<(u32, &str)> = public_ids
+        .iter()
+        .zip(&internal_ids)
+        .filter_map(|(&public_id, internal_id)| internal_id.map(|id| (id, public_id)))
+        .collect();
+    if pairs.is_empty() {
+        return Ok(projections);
+    }
+    pairs.sort_unstable_by_key(|pair| pair.0);
+    pairs.dedup_by_key(|pair| pair.0);
+    let ids: Vec<u32> = pairs.iter().map(|pair| pair.0).collect();
+    for path in &paths {
+        let mut slot = 0_usize;
+        let by_public_id = projections
+            .by_field
+            .get_mut(*path)
+            .expect("stored paths were inserted above");
+        state
+            .for_each_subfield_value_streaming(index, path, &ids, |doc, value| {
+                while slot < pairs.len() && pairs[slot].0 < doc {
+                    slot += 1;
+                }
+                if slot < pairs.len() && pairs[slot].0 == doc {
+                    by_public_id.insert(pairs[slot].1.to_owned(), value.to_owned());
+                    slot += 1;
+                }
+            })
+            .map_err(|error| keyword_column_error(index, &error))?;
     }
 
     Ok(projections)
@@ -5191,8 +5272,8 @@ fn empty_field_sort_response(
 /// Root cause it fixes (matchID replay, run D): the sort used to build
 /// whole-index per-document structures — the stored sub-field
 /// projection maps (one `BTreeMap<String, String>` over every document
-/// per sort field; the general path now builds them over the matched
-/// documents only) and,
+/// per sort field; the general path builds them over the matched
+/// documents only for small matched sets, PR #32 round 3) and,
 /// on the general path, a full `_source` hydration of every match —
 /// before or regardless of the query's own candidate intersection. A
 /// conjunction whose result is EMPTY therefore still materialised the

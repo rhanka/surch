@@ -5631,41 +5631,76 @@ impl<'a> IndexReader<'a> {
                     ));
                 }
                 let mut ordinals: HashMap<String, u32> = HashMap::new();
-                // Stream the matched ids through the selective reader:
-                // only the values of matched documents are interned
-                // here (a value outside the matched set never enters
-                // `ordinals`/`values`), codes are read in capped blocks
-                // and dictionary entries per distinct matched code —
-                // never a rebuild of a touched segment's whole
-                // dictionary before filtering (PR #32 round 2: a
-                // 509-document result over a 28.9 M segment must cost
-                // O(matched), not O(segment)). The lookup probes with
-                // the borrowed `&str` first, so a repeated value costs
-                // no per-document allocation. Fallible: a spilled
-                // column that cannot be read back is the ES-shaped 500
-                // below, never a partial bucket. Visits arrive in
-                // ascending doc order.
-                let found = self
-                    .data
-                    .index
-                    .for_each_subfield_value_streaming(
-                        field,
-                        |start, end| matched.count_in(start, end) as usize,
-                        matched.iter(),
-                        |doc, value| {
-                            let ordinal = match ordinals.get_mut(value) {
-                                Some(ordinal) => *ordinal,
-                                None => {
-                                    let ordinal = values.len() as u32;
-                                    ordinals.insert(value.to_owned(), ordinal);
-                                    values.push(Value::String(value.to_owned()));
-                                    ordinal
-                                }
-                            };
-                            visit(doc, ordinal);
-                        },
-                    )
-                    .map_err(|error| crate::search::keyword_column_error(self.index, &error))?;
+                // PR #32 round 3 gate on the matched set size: SMALL
+                // sets (at most `SMALL_MATCHED_SET_MAX`) stream the
+                // matched ids through the selective reader — only the
+                // values of matched documents are interned here (a
+                // value outside the matched set never enters
+                // `ordinals`/`values`), codes are read in capped
+                // blocks and dictionary entries per distinct matched
+                // code, never a rebuild of a touched segment's whole
+                // dictionary before filtering (a 509-document result
+                // over a 28.9 M segment costs O(matched), not
+                // O(segment)). The lookup probes with the borrowed
+                // `&str` first, so a repeated value costs no
+                // per-document allocation. Fallible: a spilled column
+                // that cannot be read back — or a code outside the
+                // dictionary — is the ES-shaped 500 below, never a
+                // partial bucket. Visits arrive in ascending doc order.
+                //
+                // LARGE sets keep main's walk exactly: the local
+                // code -> global ordinal mapping is built once per
+                // dictionary entry (integer lookups per document, no
+                // string hash per document).
+                if matched.count() <= crate::search::SMALL_MATCHED_SET_MAX {
+                    let found = self
+                        .data
+                        .index
+                        .for_each_subfield_value_streaming(
+                            field,
+                            |start, end| matched.count_in(start, end) as usize,
+                            matched.iter(),
+                            |doc, value| {
+                                let ordinal = match ordinals.get_mut(value) {
+                                    Some(ordinal) => *ordinal,
+                                    None => {
+                                        let ordinal = values.len() as u32;
+                                        ordinals.insert(value.to_owned(), ordinal);
+                                        values.push(Value::String(value.to_owned()));
+                                        ordinal
+                                    }
+                                };
+                                visit(doc, ordinal);
+                            },
+                        )
+                        .map_err(|error| crate::search::keyword_column_error(self.index, &error))?;
+                    return Ok(found.then_some(values));
+                }
+                let found = self.data.index.for_each_subfield_column(
+                    field,
+                    |start, end| matched.any_in(start, end),
+                    |doc_base, column| {
+                        let codes: Vec<u32> = column
+                            .dict()
+                            .iter()
+                            .map(|value| {
+                                *ordinals.entry(value.to_string()).or_insert_with(|| {
+                                    values.push(Value::String(value.to_string()));
+                                    (values.len() - 1) as u32
+                                })
+                            })
+                            .collect();
+                        for (local, &code) in column.codes().iter().enumerate() {
+                            if code == surch_index::document_index::SubfieldColumn::ABSENT {
+                                continue;
+                            }
+                            let doc = doc_base + local as u32;
+                            if matched.contains(doc) {
+                                visit(doc, codes[code as usize]);
+                            }
+                        }
+                    },
+                );
                 Ok(found.then_some(values))
             }
             Some(kind) => {
@@ -6689,7 +6724,15 @@ impl AppState {
         let Some(data) = store.indices.get(index) else {
             return Ok(None);
         };
-        data.index.subfield_values_for_ids(field_path, ids)
+        // PR #32 round 3 gate on the id-set size: small sets read
+        // selectively (one reader per segment for the whole call);
+        // large sets keep main's whole-column reader.
+        if (ids.len() as u64) <= crate::search::SMALL_MATCHED_SET_MAX {
+            data.index
+                .subfield_values_for_ids_selective(field_path, ids)
+        } else {
+            data.index.subfield_values_for_ids(field_path, ids)
+        }
     }
 
     /// Bounded keyword-sort reader, once per request: an owned
@@ -6755,13 +6798,25 @@ impl AppState {
         let Some(data) = store.indices.get(index) else {
             return Ok(vec![false; field_paths.len()]);
         };
-        data.index.for_each_subfield_values(field_paths, ids, visit)
+        // PR #32 round 3 gate on the id-set size: small sets read
+        // selectively (one reader per segment and field for the whole
+        // pass); large sets keep main's whole-column reader (values
+        // borrowed, no per-document string allocation).
+        if (ids.len() as u64) <= crate::search::SMALL_MATCHED_SET_MAX {
+            data.index
+                .for_each_subfield_values_selective(field_paths, ids, visit)
+        } else {
+            data.index.for_each_subfield_values(field_paths, ids, visit)
+        }
     }
 
-    /// Streaming bounded reader: visit `(id, value)` for every id of
+    /// Streaming bounded reader (PR #32 round 3: SMALL id sets only —
+    /// at most `SMALL_MATCHED_SET_MAX` ids, gated by every caller):
+    /// visit `(id, value)` for every id of
     /// `ids` (ascending, deduplicated — a debug-asserted contract of
     /// the index-level iterator this wraps) that carries a stored
-    /// `field_path` value, in ascending order. The store read lock is
+    /// `field_path` value, in ascending order, through one selective
+    /// reader per segment for the whole call. The store read lock is
     /// held for the whole visit (the closure must only record values,
     /// never call back into `AppState`). A read error aborts with
     /// [`surch_index::document_index::SubfieldColumnReadError`]; values
@@ -6804,6 +6859,30 @@ impl AppState {
             ids.iter().copied(),
             visit,
         )
+    }
+
+    /// Test hook (PR #32 round 3): overwrite the resident code of
+    /// `doc_id` in `field_path`'s column with `code` (a dictionary
+    /// code out of range), simulating column corruption. Returns
+    /// `false` when the index or its resident column entry is absent.
+    #[cfg(test)]
+    pub(crate) fn corrupt_subfield_code_for_test(
+        &self,
+        index: &str,
+        field_path: &str,
+        doc_id: u32,
+        code: u32,
+    ) -> bool {
+        self.ensure_terms_ready(index);
+        let mut store = self
+            .store
+            .write()
+            .expect("in-memory API state lock should not be poisoned");
+        let Some(data) = store.indices.get_mut(index) else {
+            return false;
+        };
+        data.index
+            .corrupt_subfield_code_for_test(field_path, doc_id, code)
     }
 
     pub fn index_metadata(&self, index: &str) -> Option<IndexMetadata> {

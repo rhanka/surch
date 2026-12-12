@@ -1070,8 +1070,12 @@ fn count_whole_dict_read() {
 /// [`SELECTIVE_CODE_BLOCK_DOCS`] — or per distinct present code. The
 /// block and cache alive at once are therefore bounded by the block
 /// size plus the distinct values of the requested documents, never by
-/// the segment size. A code outside the dictionary (corrupt column)
-/// reads as missing instead of panicking.
+/// the segment size. PR #32 round 3: this reader serves the SMALL
+/// matched-set path only (callers gate on at most 2 048 ids); large
+/// sets keep the whole-column readers below, exactly as on main. A
+/// code outside the dictionary (corrupt column) is a
+/// [`SubfieldColumnReadError`], never a missing value: `ABSENT` stays
+/// strictly distinct from an invalid code.
 struct SelectiveSubfieldColumn<'c> {
     column: &'c SubfieldColumn,
     store: Option<&'c subfield_segment::SubfieldSegment>,
@@ -1123,14 +1127,18 @@ impl<'c> SelectiveSubfieldColumn<'c> {
         local: u32,
     ) -> std::result::Result<Option<&str>, SubfieldColumnReadError> {
         let Some(disk) = self.column.disk else {
-            return Ok(match self.column.codes.get(local as usize) {
+            return match self.column.codes.get(local as usize) {
                 Some(&code) if code != SubfieldColumn::ABSENT => self
                     .column
                     .dict
                     .get(code as usize)
-                    .map(|value| value.as_ref()),
-                _ => None,
-            });
+                    .map(|value| Ok(Some(value.as_ref())))
+                    .unwrap_or_else(|| Err(self.error())),
+                // No entry past the codes table, or the `ABSENT`
+                // sentinel: the document carries no value. Any other
+                // code outside `dict` is corruption, handled above.
+                _ => Ok(None),
+            };
         };
         if local >= disk.codes_len {
             return Ok(None);
@@ -1160,7 +1168,9 @@ impl<'c> SelectiveSubfieldColumn<'c> {
             return Ok(None);
         }
         if code >= disk.dict_len {
-            return Ok(None);
+            // Corruption, not absence: the caller answers the typed
+            // read error (the ES-shaped 500), never a missing value.
+            return Err(self.error());
         }
         self.dict_value(code, disk)
     }
@@ -1178,12 +1188,13 @@ impl<'c> SelectiveSubfieldColumn<'c> {
                     .ok_or_else(|| self.error())?;
                 self.whole_dict_loaded = Some(dict);
             }
-            return Ok(self
+            return self
                 .whole_dict_loaded
                 .as_ref()
                 .expect("whole dict just loaded")
                 .get(code as usize)
-                .map(|value| value.as_ref()));
+                .map(|value| Ok(Some(value.as_ref())))
+                .unwrap_or_else(|| Err(self.error()));
         }
         if self.cache.contains_key(&code) {
             let value = self.cache.get(&code).expect("checked above");
@@ -1194,7 +1205,10 @@ impl<'c> SelectiveSubfieldColumn<'c> {
             .and_then(|store| SubfieldColumn::read_spilled_dict_entry(disk, store, code))
             .ok_or_else(|| self.error())?;
         self.cache.insert(code, value);
-        Ok(self.cache.get(&code).map(|value| value.as_ref()))
+        self.cache
+            .get(&code)
+            .map(|value| Ok(Some(value.as_ref())))
+            .unwrap_or_else(|| Err(self.error()))
     }
 }
 
@@ -1211,7 +1225,8 @@ impl<'c> SelectiveSubfieldColumn<'c> {
 /// when ranking ends — independent of the chunk count, dependent on
 /// the touched segment sizes. That trade (segment-sized memory for
 /// zero-copy random access over every candidate, read once) is the
-/// keyword-sort path's contract and is left as is; the aggregation
+/// keyword-sort path's contract and is left as is (PR #32 round 3
+/// leaves mixed-sort snapshots untouched); the small-set aggregation
 /// and general-sort readers use the selective readers, whose memory
 /// is bounded by the matched set instead.
 #[derive(Debug, Clone)]
@@ -1284,14 +1299,20 @@ impl SubfieldColumn {
 
     /// Stored value for `doc_id`, zero-copy borrowed from `dict`. `None`
     /// when `doc_id` is out of range or its code is the `ABSENT` sentinel.
-    /// A code outside `dict` (corrupt column) also reads as missing
-    /// instead of panicking.
+    ///
+    /// PR #32 round 3: this infallible accessor keeps main's contract — a
+    /// code outside `dict` violates the column invariant (enforced at
+    /// write and persist time) and panics rather than reading as a
+    /// missing value. The fallible readers answer that corruption with
+    /// [`SubfieldColumnReadError`] instead: the selective small-set
+    /// readers check every code, and the whole-column readers surface
+    /// unreadable spilled columns through `materialized_result`.
     pub fn get(&self, doc_id: u32) -> Option<&str> {
         let code = *self.codes.get(doc_id as usize)?;
         if code == Self::ABSENT {
             None
         } else {
-            self.dict.get(code as usize).map(|value| value.as_ref())
+            Some(self.dict[code as usize].as_ref())
         }
     }
 
@@ -1312,15 +1333,11 @@ impl SubfieldColumn {
     /// entries omitted — the exact iteration contract the previous
     /// `BTreeMap<u32, String>::iter()` provided.
     pub fn iter(&self) -> impl Iterator<Item = (u32, &str)> {
-        self.codes.iter().enumerate().filter_map(|(idx, &code)| {
-            if code == Self::ABSENT {
-                None
-            } else {
-                self.dict
-                    .get(code as usize)
-                    .map(|value| (idx as u32, value.as_ref()))
-            }
-        })
+        self.codes
+            .iter()
+            .enumerate()
+            .filter(|&(_, &code)| code != Self::ABSENT)
+            .map(|(idx, &code)| (idx as u32, self.dict[code as usize].as_ref()))
     }
 
     /// Lot C `C2` : libere `intern_index`. Provably write-only after this
@@ -3692,6 +3709,43 @@ impl DocumentIndex {
             .map(str::to_string)
     }
 
+    /// Test hook (PR #32 round 3): overwrite the resident code of global
+    /// `doc_id` in `field_path`'s column with `code`, simulating a
+    /// corrupt column whose code is outside its dictionary. Returns
+    /// `false` when no resident column entry covers the document
+    /// (spilled columns keep their codes on disk and are corrupted by
+    /// the index-crate tests directly). Unconditional like the
+    /// `take_subfield_*_for_test` counters: cross-crate tests compile
+    /// this crate without `cfg(test)`.
+    #[doc(hidden)]
+    pub fn corrupt_subfield_code_for_test(
+        &mut self,
+        field_path: &str,
+        doc_id: u32,
+        code: u32,
+    ) -> bool {
+        let idx = self.segments.partition_point(|s| s.doc_base <= doc_id);
+        let Some(slot) = idx.checked_sub(1) else {
+            return false;
+        };
+        // Segments sit behind `Arc`; `make_mut` clones the segment
+        // only if another owner still shares it (test hook only).
+        let segment = std::sync::Arc::make_mut(
+            self.segments
+                .get_mut(slot)
+                .expect("partition point is in range"),
+        );
+        let local = (doc_id - segment.doc_base) as usize;
+        let Some(column) = segment.subfield_values.get_mut(field_path) else {
+            return false;
+        };
+        if column.disk.is_some() || local >= column.codes.len() {
+            return false;
+        }
+        column.codes[local] = code;
+        true
+    }
+
     /// A10 (Phase 4): whether `field_path` carries write-time fanned-out
     /// sub-field projections. Used by the query side to choose between the
     /// stored sub-field and the legacy `lookup_sort_value` parent alias.
@@ -3747,7 +3801,45 @@ impl DocumentIndex {
     /// `iter()`), so the whole "resolve segment, materialize, offset
     /// `doc_base`" plumbing now lives here, next to the segment/disk
     /// internals it depends on.
-    /// PR #32 round 2: stream `field_path`'s stored values over an
+    /// MVP L1c: visit `field_path`'s column segment by segment, as
+    /// `(doc_base, column)` with the column materialized (a disk-spilled
+    /// column is read back with the same grouped `pread`s as
+    /// [`Self::subfield_projection`], one segment at a time, and dropped
+    /// before the next one). `wanted(start, end)` is asked first with the
+    /// segment's GLOBAL doc-id range `[start, end)`; a segment it rejects
+    /// is skipped without any I/O. Returns `false` iff no segment declares
+    /// the path (same contract as [`Self::has_subfield_values`]).
+    ///
+    /// PR #32 round 3: this whole-column reader is the LARGE matched-set
+    /// path, restored exactly as on main; small sets use
+    /// [`Self::for_each_subfield_value_streaming`] instead.
+    pub fn for_each_subfield_column(
+        &self,
+        field_path: &str,
+        mut wanted: impl FnMut(u32, u32) -> bool,
+        mut visit: impl FnMut(u32, &SubfieldColumn),
+    ) -> bool {
+        let mut found = false;
+        for (position, segment) in self.segments.iter().enumerate() {
+            let Some(column) = segment.subfield_values.get(field_path) else {
+                continue;
+            };
+            found = true;
+            let end = self
+                .segments
+                .get(position + 1)
+                .map_or(u32::MAX, |next| next.doc_base);
+            if !wanted(segment.doc_base, end) {
+                continue;
+            }
+            let materialized = column.materialized(segment.subfield_segment.as_deref());
+            visit(segment.doc_base, &materialized);
+        }
+        found
+    }
+
+    /// PR #32 round 3 (small matched sets only): stream `field_path`'s
+    /// stored values over an
     /// ascending, unique id iterator, visiting `(global_doc_id, value)`
     /// once per id that carries a value, in ascending order. Ids are
     /// pulled lazily in blocks of [`STREAMING_ID_BLOCK`] — the caller
@@ -3876,18 +3968,64 @@ impl DocumentIndex {
         Ok(Some(SubfieldValuesSnapshot { segments }))
     }
 
-    /// Bounded reader: the stored value of `field_path` for every id
-    /// of `ids`, aligned with `ids` (`None` element = the document
-    /// carries no value; `ids` need not be sorted). `Ok(None)` iff no
-    /// segment ever declared the path (the caller keeps its legacy
-    /// fallback); a spilled column a requested id reads cannot be
-    /// read back is a [`SubfieldColumnReadError`], never a silently
-    /// emptied value. PR #32 round 2: reads are selective — each
-    /// touched segment serves its ids through one capped
-    /// [`SelectiveSubfieldColumn`] (code blocks plus per-code or
-    /// provably-bounded whole dictionary reads), never a whole-column
-    /// materialisation; a segment no id reaches into is not read.
+    /// Bounded keyword-sort reader: the stored value of `field_path` for
+    /// every id of `ids`, aligned with `ids` (`None` element = the
+    /// document carries no value). `Ok(None)` iff no segment ever
+    /// declared the path (the caller keeps its legacy fallback); a
+    /// spilled column that cannot be read back is an
+    /// [`SubfieldColumnReadError`], never a silently emptied value.
+    /// Each segment's column is materialized at most once here, and only
+    /// when `ids` actually reaches into that segment — the caller keeps
+    /// this bounded by calling it per chunk of candidate ids.
+    ///
+    /// PR #32 round 3: this is main's whole-column reader, kept for
+    /// LARGE id sets (the caller gates: more than 2 048 ids); small id
+    /// sets use [`Self::subfield_values_for_ids_selective`].
     pub fn subfield_values_for_ids(
+        &self,
+        field_path: &str,
+        ids: &[u32],
+    ) -> std::result::Result<Option<Vec<Option<String>>>, SubfieldColumnReadError> {
+        if !self.has_subfield_values(field_path) {
+            return Ok(None);
+        }
+        let mut values = vec![None; ids.len()];
+        for (position, segment) in self.segments.iter().enumerate() {
+            let Some(column) = segment.subfield_values.get(field_path) else {
+                continue;
+            };
+            let end = self
+                .segments
+                .get(position + 1)
+                .map_or(u32::MAX, |next| next.doc_base);
+            if !ids.iter().any(|id| *id >= segment.doc_base && *id < end) {
+                continue;
+            }
+            let materialized =
+                column.materialized_result(segment.subfield_segment.as_deref(), field_path)?;
+            for (slot, &id) in ids.iter().enumerate() {
+                if id >= segment.doc_base && id < end {
+                    values[slot] = materialized.get(id - segment.doc_base).map(str::to_string);
+                }
+            }
+        }
+        Ok(Some(values))
+    }
+
+    /// Bounded reader (PR #32 round 3, SMALL id sets only — callers
+    /// gate on at most 2 048 ids): the stored value of `field_path` for
+    /// every id of `ids`, aligned with `ids` (`None` element = the
+    /// document carries no value; `ids` need not be sorted). `Ok(None)`
+    /// iff no segment ever declared the path (the caller keeps its
+    /// legacy fallback); a spilled column a requested id reads cannot
+    /// be read back — or a code outside the dictionary — is a
+    /// [`SubfieldColumnReadError`], never a silently emptied or missing
+    /// value. Reads are selective: each touched segment serves its ids
+    /// through ONE capped [`SelectiveSubfieldColumn`] for the whole
+    /// call (code blocks plus per-code or provably-bounded whole
+    /// dictionary reads), never a whole-column materialisation; a
+    /// segment no id reaches into is not read.
+    pub fn subfield_values_for_ids_selective(
         &self,
         field_path: &str,
         ids: &[u32],
@@ -3929,21 +4067,107 @@ impl DocumentIndex {
         Ok(Some(values))
     }
 
-    /// Bounded reader, multi-field: `visit(global_doc_id, values)` once
-    /// per id of `ids` (ascending, deduplicated), where `values[i]` is
-    /// the stored value of `field_paths[i]` for that document (`None` =
-    /// no value, or the owning segment never declared the path).
-    /// Segments are visited in ascending order, each touched segment
-    /// served by one capped [`SelectiveSubfieldColumn`] per path, so
-    /// the pass reads every touched column's requested codes and
-    /// dictionary entries exactly once and never materialises a whole
-    /// spilled column. Returns one `found` flag per path (`true` iff
-    /// a segment visited before the ids ran out declares it); a
-    /// spilled column a visited id reads cannot be read back aborts
-    /// the pass with [`SubfieldColumnReadError`] — values already
-    /// visited must be discarded by the caller, never answered
-    /// partially.
+    /// Bounded keyword-sort reader, multi-field: `visit(global_doc_id,
+    /// values)` once per id of `ids` (ascending, deduplicated), where
+    /// `values[i]` is the stored value of `field_paths[i]` for that
+    /// document (`None` = no value, or the owning segment never declared
+    /// the path). Segments are visited in ascending order and each
+    /// segment's columns are materialized at most once, so the whole
+    /// pass over `ids` reads every touched column exactly once. Returns
+    /// one `found` flag per path (`true` iff some segment declares it);
+    /// a spilled column that cannot be read back aborts the pass with
+    /// [`SubfieldColumnReadError`] — values already visited must be
+    /// discarded by the caller, never answered partially.
+    ///
+    /// PR #32 round 3: this is main's whole-column reader (values
+    /// borrowed from the materialized columns), kept for LARGE id sets
+    /// (the caller gates: more than 2 048 ids); small id sets use
+    /// [`Self::for_each_subfield_values_selective`].
     pub fn for_each_subfield_values(
+        &self,
+        field_paths: &[&str],
+        ids: &[u32],
+        mut visit: impl FnMut(u32, &[Option<&str>]),
+    ) -> std::result::Result<Vec<bool>, SubfieldColumnReadError> {
+        debug_assert!(
+            ids.windows(2).all(|pair| pair[0] < pair[1]),
+            "for_each_subfield_values expects ascending unique ids"
+        );
+        let mut found = vec![false; field_paths.len()];
+        let mut next = 0_usize;
+        for (position, segment) in self.segments.iter().enumerate() {
+            let end = self
+                .segments
+                .get(position + 1)
+                .map_or(u32::MAX, |next| next.doc_base);
+            while next < ids.len() && ids[next] < segment.doc_base {
+                // An id below this segment belongs to no segment (only
+                // possible before the first): report every path missing.
+                visit(ids[next], &vec![None; field_paths.len()]);
+                next += 1;
+            }
+            let slice_end = ids[next..]
+                .iter()
+                .position(|id| *id >= end)
+                .map_or(ids.len(), |offset| next + offset);
+            let mut columns: Vec<Option<Cow<'_, SubfieldColumn>>> =
+                Vec::with_capacity(field_paths.len());
+            for (slot, path) in field_paths.iter().enumerate() {
+                match segment.subfield_values.get(*path) {
+                    Some(column) => {
+                        found[slot] = true;
+                        // A segment no candidate reaches into is never
+                        // read: its column cannot fail this query.
+                        let materialized = (next < slice_end).then(|| {
+                            column.materialized_result(segment.subfield_segment.as_deref(), path)
+                        });
+                        columns.push(match materialized {
+                            Some(materialized) => Some(materialized?),
+                            None => None,
+                        });
+                    }
+                    None => columns.push(None),
+                }
+            }
+            let mut values: Vec<Option<&str>> = vec![None; field_paths.len()];
+            for &id in &ids[next..slice_end] {
+                for (slot, column) in columns.iter().enumerate() {
+                    values[slot] = column
+                        .as_deref()
+                        .and_then(|column| column.get(id - segment.doc_base));
+                }
+                visit(id, &values);
+            }
+            next = slice_end;
+            if next >= ids.len() {
+                break;
+            }
+        }
+        // Ids past the last segment's range (cannot happen for live ids,
+        // whose segments cover every assigned doc id): report missing.
+        while next < ids.len() {
+            visit(ids[next], &vec![None; field_paths.len()]);
+            next += 1;
+        }
+        Ok(found)
+    }
+
+    /// Bounded reader, multi-field (PR #32 round 3, SMALL id sets only
+    /// — callers gate on at most 2 048 ids): `visit(global_doc_id,
+    /// values)` once per id of `ids` (ascending, deduplicated), where
+    /// `values[i]` is the stored value of `field_paths[i]` for that
+    /// document (`None` = no value, or the owning segment never declared
+    /// the path). Segments are visited in ascending order, each touched
+    /// segment served by ONE capped [`SelectiveSubfieldColumn`] per
+    /// path for the whole pass, so the pass reads every touched
+    /// column's requested codes and dictionary entries exactly once and
+    /// never materialises a whole spilled column. Returns one `found`
+    /// flag per path (`true` iff a segment visited before the ids ran
+    /// out declares it); a spilled column a visited id reads cannot be
+    /// read back — or a code outside the dictionary — aborts the pass
+    /// with [`SubfieldColumnReadError`] — values already visited must
+    /// be discarded by the caller, never answered partially.
+    pub fn for_each_subfield_values_selective(
         &self,
         field_paths: &[&str],
         ids: &[u32],
@@ -6516,6 +6740,11 @@ mod tests {
                 Ok(Some(expected.clone())),
                 "{name}"
             );
+            assert_eq!(
+                index.subfield_values_for_ids_selective("NOM.raw", &ids),
+                Ok(Some(expected.clone())),
+                "{name}: selective reader"
+            );
             let mut streamed: Vec<Option<String>> = Vec::new();
             let found = index
                 .for_each_subfield_values(&["NOM.raw", "NOM.absent"], &ids, |_id, values| {
@@ -6525,6 +6754,22 @@ mod tests {
                 .expect("bounded reader succeeds");
             assert_eq!(found, vec![true, false], "{name}");
             assert_eq!(streamed, expected, "{name}");
+            let mut streamed_selective: Vec<Option<String>> = Vec::new();
+            let found_selective = index
+                .for_each_subfield_values_selective(
+                    &["NOM.raw", "NOM.absent"],
+                    &ids,
+                    |_id, values| {
+                        streamed_selective.push(values[0].map(str::to_string));
+                        assert_eq!(values[1], None, "{name}: undeclared path stays missing");
+                    },
+                )
+                .expect("selective multi-field reader succeeds");
+            assert_eq!(found_selective, vec![true, false], "{name}");
+            assert_eq!(
+                streamed_selective, expected,
+                "{name}: selective multi-field"
+            );
             assert_eq!(
                 index.subfield_values_for_ids("NOM.absent", &ids),
                 Ok(None),
@@ -6538,13 +6783,15 @@ mod tests {
         }
     }
 
-    /// PR #32 round 2 memory discrimination: a sparse id set against a
+    /// PR #32 memory discrimination: a sparse id set against a
     /// high-cardinality spilled column (one distinct value per
     /// document) reads NO whole column and NO whole dictionary on any
     /// selective reader, while a dense id set covering the segment
     /// reads its dictionary whole exactly once (provably
     /// O(matched)) and still never a whole column (codes stay
-    /// block-capped). Values agree with the per-doc accessor.
+    /// block-capped). The main-named whole-column readers instead
+    /// materialise the touched segment column exactly once, as on
+    /// main. Values agree with the per-doc accessor.
     #[test]
     fn selective_readers_skip_whole_dict_and_column_for_sparse_ids() {
         let mapping = nom_multi_field_mapping();
@@ -6586,7 +6833,7 @@ mod tests {
         take_subfield_whole_column_reads_for_test();
         take_subfield_whole_dict_reads_for_test();
         assert_eq!(
-            index.subfield_values_for_ids("NOM.raw", &ids),
+            index.subfield_values_for_ids_selective("NOM.raw", &ids),
             Ok(Some(expected.clone()))
         );
         assert_eq!(take_subfield_whole_column_reads_for_test(), 0);
@@ -6614,7 +6861,7 @@ mod tests {
 
         let mut multi: Vec<Option<String>> = Vec::new();
         let found = index
-            .for_each_subfield_values(&["NOM.raw"], &ids, |_id, values| {
+            .for_each_subfield_values_selective(&["NOM.raw"], &ids, |_id, values| {
                 multi.push(values[0].map(str::to_string));
             })
             .expect("multi-field reader succeeds");
@@ -6637,10 +6884,22 @@ mod tests {
         take_subfield_whole_column_reads_for_test();
         take_subfield_whole_dict_reads_for_test();
         assert_eq!(
+            index.subfield_values_for_ids_selective("NOM.raw", &all_ids),
+            Ok(Some(expected_all.clone()))
+        );
+        assert_eq!(take_subfield_whole_column_reads_for_test(), 0);
+        assert_eq!(take_subfield_whole_dict_reads_for_test(), 1);
+
+        // The main-named readers (the large-set path) materialise the
+        // touched column exactly once instead: one whole-column read
+        // (its grouped dictionary read rides along).
+        take_subfield_whole_column_reads_for_test();
+        take_subfield_whole_dict_reads_for_test();
+        assert_eq!(
             index.subfield_values_for_ids("NOM.raw", &all_ids),
             Ok(Some(expected_all))
         );
-        assert_eq!(take_subfield_whole_column_reads_for_test(), 0);
+        assert_eq!(take_subfield_whole_column_reads_for_test(), 1);
         assert_eq!(take_subfield_whole_dict_reads_for_test(), 1);
     }
 
@@ -6685,5 +6944,193 @@ mod tests {
         // The best-effort contract is unchanged: the historical reader
         // still degrades to an empty column instead of failing.
         assert_eq!(index.subfield_projection("NOM.raw"), Some(BTreeMap::new()));
+    }
+
+    /// PR #32 round 3: the selective readers cross the streaming
+    /// 8 192-id block and the 16 384-code block boundaries inside one
+    /// large segment: sparse ids straddling the code-block boundary
+    /// read per-code (no whole column, no whole dictionary), and a
+    /// run of 9 004 ids refills the id block and reads the codes in
+    /// capped blocks with at most one provably-bounded whole
+    /// dictionary. Every value agrees with its document.
+    #[test]
+    fn selective_readers_cross_id_and_code_block_boundaries() {
+        let mapping = nom_multi_field_mapping();
+        const DOC_COUNT: u32 = 20_000;
+        let mut index = DocumentIndex::new();
+        index.set_flush_budget_bytes_override(None);
+        index.set_merge_fanin_override(0);
+        index.set_postings_disk_enabled(true);
+        for doc_id in 0..DOC_COUNT {
+            let nom = format!("Name{doc_id}");
+            index
+                .add_documents_with_mapping_deferred(
+                    [(doc_id, [("NOM", nom.as_str()), ("BODY", "commun")])],
+                    &mapping,
+                )
+                .expect("doc indexes");
+        }
+        index.materialize_terms_and_finalize_postings();
+        assert!(
+            index.segments[0]
+                .subfield_values
+                .get("NOM.raw")
+                .expect("NOM.raw column present")
+                .disk
+                .is_some(),
+            "sanity: the high-cardinality column must be spilled"
+        );
+        let expected = |ids: &[u32]| -> Vec<Option<String>> {
+            ids.iter().map(|&id| Some(format!("name{id}"))).collect()
+        };
+
+        // Sparse: five ids straddling the 16 384-code block boundary.
+        let sparse = [0_u32, 8_192, 16_383, 16_384, 19_999];
+        take_subfield_whole_column_reads_for_test();
+        take_subfield_whole_dict_reads_for_test();
+        assert_eq!(
+            index.subfield_values_for_ids_selective("NOM.raw", &sparse),
+            Ok(Some(expected(&sparse)))
+        );
+        assert_eq!(take_subfield_whole_column_reads_for_test(), 0);
+        assert_eq!(take_subfield_whole_dict_reads_for_test(), 0);
+        let mut multi: Vec<Option<String>> = Vec::new();
+        let found = index
+            .for_each_subfield_values_selective(&["NOM.raw"], &sparse, |_id, values| {
+                multi.push(values[0].map(str::to_string));
+            })
+            .expect("selective multi-field reader succeeds");
+        assert_eq!(found, vec![true]);
+        assert_eq!(multi, expected(&sparse));
+
+        // Crossing the 8 192-id streaming block: 9 000 consecutive ids
+        // plus the code-block straddlers, streamed in one pass with
+        // ONE reader for the segment.
+        let mut many: Vec<u32> = (0..9_000).collect();
+        many.extend([16_383, 16_384, 16_385, 19_999]);
+        let mut streamed: Vec<(u32, String)> = Vec::new();
+        take_subfield_whole_column_reads_for_test();
+        take_subfield_whole_dict_reads_for_test();
+        let found = index
+            .for_each_subfield_value_streaming(
+                "NOM.raw",
+                |start, end| {
+                    let lo = many.partition_point(|id| *id < start);
+                    let hi = many.partition_point(|id| *id < end);
+                    hi - lo
+                },
+                many.iter().copied(),
+                |doc, value| streamed.push((doc, value.to_owned())),
+            )
+            .expect("streaming reader succeeds");
+        assert!(found);
+        let want: Vec<(u32, String)> = many.iter().map(|&id| (id, format!("name{id}"))).collect();
+        assert_eq!(streamed, want);
+        assert_eq!(take_subfield_whole_column_reads_for_test(), 0);
+        // 20 000-entry dictionary <= 4 * 9 004 + 4 096: one bounded
+        // whole-dictionary read for the whole pass, never one per block.
+        assert_eq!(take_subfield_whole_dict_reads_for_test(), 1);
+    }
+
+    /// PR #32 round 3 corruption: a dictionary code outside the
+    /// dictionary is a typed `SubfieldColumnReadError` on every
+    /// selective reader (resident and spilled alike), never a missing
+    /// value — while a genuine `ABSENT` entry still reads as missing.
+    #[test]
+    fn selective_readers_error_on_an_out_of_range_dictionary_code() {
+        let mapping = nom_multi_field_mapping();
+        let build = |disk_enabled: bool| {
+            let mut index = DocumentIndex::new();
+            index.set_flush_budget_bytes_override(None);
+            index.set_merge_fanin_override(0);
+            index.set_postings_disk_enabled(disk_enabled);
+            for doc_id in 0..3_u32 {
+                let fields: Vec<(&str, &str)> = match doc_id {
+                    0 => vec![("NOM", "Dupont"), ("BODY", "commun")],
+                    1 => vec![("BODY", "commun")],
+                    _ => vec![("NOM", "Durand"), ("BODY", "commun")],
+                };
+                index
+                    .add_documents_with_mapping_deferred([(doc_id, fields)], &mapping)
+                    .expect("doc indexes");
+            }
+            index.materialize_terms_and_finalize_postings();
+            index
+        };
+
+        // Resident column.
+        let mut index = build(false);
+        assert_eq!(
+            index.subfield_values_for_ids_selective("NOM.raw", &[0, 1, 2]),
+            Ok(Some(vec![
+                Some("dupont".to_owned()),
+                None,
+                Some("durand".to_owned()),
+            ]))
+        );
+        assert!(index.corrupt_subfield_code_for_test("NOM.raw", 0, 9_999));
+        let error = index
+            .subfield_values_for_ids_selective("NOM.raw", &[0])
+            .expect_err("an out-of-range code must error, not read as missing");
+        assert_eq!(error.field_path, "NOM.raw");
+        // ABSENT stays distinct: the value-less document still reads None.
+        assert_eq!(
+            index.subfield_values_for_ids_selective("NOM.raw", &[1]),
+            Ok(Some(vec![None]))
+        );
+        let streamed = index.for_each_subfield_value_streaming(
+            "NOM.raw",
+            |start, end| usize::from(end > start),
+            [0_u32, 1, 2].into_iter(),
+            |_doc, _value| {},
+        );
+        assert_eq!(
+            streamed.expect_err("streaming reader must error on corruption"),
+            error
+        );
+        let multi =
+            index.for_each_subfield_values_selective(&["NOM.raw"], &[0, 1, 2], |_id, _values| {});
+        assert_eq!(
+            multi.expect_err("multi-field selective reader must error on corruption"),
+            error
+        );
+
+        // Spilled column: overwrite doc 0's code in the segment file.
+        let index = build(true);
+        let (codes_base, path) = {
+            let segment = &index.segments[0];
+            let column = segment
+                .subfield_values
+                .get("NOM.raw")
+                .expect("NOM.raw column present");
+            let disk = column.disk.expect("sanity: column must be spilled");
+            let path = segment
+                .subfield_segment
+                .as_ref()
+                .and_then(|store| store.backing_path())
+                .expect("spilled segment backing path")
+                .to_path_buf();
+            (disk.codes_base, path)
+        };
+        {
+            use std::io::{Seek, SeekFrom, Write as _};
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .expect("segment file opens");
+            file.seek(SeekFrom::Start(codes_base))
+                .expect("seek to doc 0's code");
+            file.write_all(&9_999_u32.to_le_bytes())
+                .expect("corrupt code lands");
+        }
+        let error = index
+            .subfield_values_for_ids_selective("NOM.raw", &[0])
+            .expect_err("a spilled out-of-range code must error, not read as missing");
+        assert_eq!(error.field_path, "NOM.raw");
+        assert_eq!(
+            index.subfield_values_for_ids_selective("NOM.raw", &[1]),
+            Ok(Some(vec![None])),
+            "ABSENT stays distinct on the spilled column too"
+        );
     }
 }

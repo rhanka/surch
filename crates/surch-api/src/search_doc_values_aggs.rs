@@ -45,13 +45,18 @@ use crate::state::{AppState, DocBitSet, DocValueKind, IndexReader};
 /// `_source`) is cheaper than walking a field's whole column / postings
 /// — for fields read from the term dictionary x postings. Aggregations
 /// whose fields ALL have write-time sub-field columns bypass the
-/// threshold at every matched size: declining them sent small sets to
-/// the general path, which built a whole-index projection map per
-/// sub-field (28.9 M entries for the 509-document matchID `/agg`
-/// request — the fewer documents matched, the more memory it cost).
-/// The general path now reads those values per matched id, so either
+/// threshold: declining them sent small sets to the general path,
+/// which built a whole-index projection map per sub-field (28.9 M
+/// entries for the 509-document matchID `/agg` request — the fewer
+/// documents matched, the more memory it cost). The general path now
+/// reads those values per matched id for small sets too, so either
 /// way a small set costs O(matched + buckets), never O(index).
-const DOC_VALUES_MIN_MATCHED: u64 = 2_048;
+///
+/// PR #32 round 3: this is the single small-set gate
+/// ([`super::SMALL_MATCHED_SET_MAX`]). Above it, the doc-values walks
+/// below are exactly main's (whole-column code mapping, dense
+/// ordinals); at or below it they run the selective readers.
+const DOC_VALUES_MIN_MATCHED: u64 = super::SMALL_MATCHED_SET_MAX;
 
 /// Composite sources served here (the tuple of per-source key ids is packed
 /// in a `u128`).
@@ -139,6 +144,11 @@ thread_local! {
     static DOC_VALUES_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Number of requests this path answered on this thread.
     static DOC_VALUES_SERVED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Composite ordinal layouts built on this thread since the last
+    /// take: `(dense, compact)` — PR #32 round 3 counter proving large
+    /// matched sets take main's dense layout and small sets the
+    /// compact one.
+    static DOC_ORDINALS_LAYOUTS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 #[cfg(test)]
@@ -149,6 +159,13 @@ pub(crate) fn set_doc_values_aggs_override_for_test(mode: Option<bool>) {
 #[cfg(test)]
 pub(crate) fn take_doc_values_aggs_served_for_test() -> u64 {
     DOC_VALUES_SERVED.with(|cell| cell.replace(0))
+}
+
+/// Test hook: `(dense, compact)` composite ordinal layouts built on
+/// this thread since the last call (PR #32 round 3).
+#[cfg(test)]
+pub(crate) fn take_doc_ordinal_layouts_for_test() -> (u64, u64) {
+    DOC_ORDINALS_LAYOUTS.with(|cell| cell.replace((0, 0)))
 }
 
 fn override_mode() -> Option<bool> {
@@ -315,6 +332,7 @@ pub(super) fn run_doc_values_aggregations(
             // every aggregated field has a write-time column: those
             // walks read segment columns over the matched set only, and
             // declining them used to cost a whole-index projection map.
+            // Above the threshold this path runs exactly as on main.
             let all_subfield_columns = sources.values().all(|source| source.is_none());
             if !forced && !all_subfield_columns && matched.count() <= DOC_VALUES_MIN_MATCHED {
                 return Ok(None);
@@ -448,12 +466,13 @@ struct Scope<'m> {
 }
 
 /// Per-document composite ordinals (ordinal plus one, `0` = no value),
-/// in one of two layouts chosen by matched-set density (PR #32 round
-/// 2): `Dense` is indexed directly by doc id — O(1) per visit, the
-/// pre-round-1 access pattern, used when the matched set is at least
-/// half the index so the array is O(matched); `Compact` is aligned
-/// with the ascending matched ids — one entry per matched document,
-/// used for sparse sets where a dense array would cost O(index).
+/// in one of two layouts chosen by matched-set SIZE (PR #32 round 3):
+/// `Dense` is indexed directly by doc id — O(1) per visit, exactly
+/// main's access pattern, used for every matched set above
+/// [`DOC_VALUES_MIN_MATCHED`]; `Compact` is aligned with the ascending
+/// matched ids — one entry per matched document, used only for small
+/// sets (at most `DOC_VALUES_MIN_MATCHED`) where a dense array would
+/// cost O(index) for O(matched) results.
 #[derive(Clone)]
 enum DocOrdinals {
     Dense(Vec<u32>),
@@ -475,7 +494,7 @@ impl DocOrdinals {
 /// The values of one field over the matched documents: per ordinal value
 /// its document count and, for a composite source, each MATCHED
 /// document's ordinal plus one (`0` = no value) in the layout
-/// [`DocOrdinals`] selects for the set's density. Clones share the
+/// [`DocOrdinals`] selects for the set's size. Clones share the
 /// buffers.
 #[derive(Clone)]
 struct FieldWalk {
@@ -522,8 +541,9 @@ struct FieldReads {
 ///
 /// A walk stays in the memo only while a later aggregation of the request
 /// reads its field, and keeps its per-document ordinals ([`DocOrdinals`]:
-/// one `u32` per matched document, or per index document for a dense
-/// matched set) only while a later composite source
+/// one `u32` per matched document for a small set, or per index
+/// document (main's dense layout) for a large one) only while a later
+/// composite source
 /// reads it. The ordinal arrays alive at once never exceed the
 /// unmemoised path's peak (one
 /// per source of the composite being counted): at most
@@ -686,20 +706,31 @@ fn walk_field(
         }
     }
     let mut counts: Vec<u64> = Vec::new();
-    // Per-document ordinals (PR #32 round 2), layout by density:
-    // dense matched sets (at least half the index) keep the O(1)
-    // direct indexing by doc id — no temporary matched-id vector and
-    // no per-visit search, exactly the pre-round-1 access pattern, and
-    // the array is O(matched) at that density. Sparse sets keep one
-    // entry per matched document, filled by a synchronized walk of
-    // the ascending matched ids against the visits (the sub-field
-    // column walk visits in ascending order): the cursor advances
-    // monotonically, with no matched-id vector and no binary search.
-    // The term-dictionary walk visits grouped by term — out of doc
+    // Per-document ordinals (PR #32 round 3), layout by matched-set
+    // SIZE: large sets (more than `DOC_VALUES_MIN_MATCHED`) keep
+    // main's dense array indexed directly by doc id — O(1) per visit,
+    // no temporary matched-id vector and no per-visit search,
+    // exactly main's pattern. Small sets keep one entry per matched
+    // document, filled by a synchronized walk of the ascending
+    // matched ids against the visits (the sub-field column walk
+    // visits in ascending order): the cursor advances monotonically,
+    // with no matched-id vector and no binary search. The
+    // term-dictionary walk visits grouped by term — out of doc
     // order — so the first backwards visit switches the filler to
     // O(1) ranking by bitset prefix popcounts (8 bytes per 64 slots,
     // built once for the walk), still without a matched-id vector.
-    let dense = with_ordinals && matched.count().saturating_mul(2) >= u64::from(matched.len());
+    let dense = with_ordinals && matched.count() > DOC_VALUES_MIN_MATCHED;
+    #[cfg(test)]
+    if with_ordinals {
+        DOC_ORDINALS_LAYOUTS.with(|cell| {
+            let (dense_count, compact_count) = cell.get();
+            cell.set(if dense {
+                (dense_count + 1, compact_count)
+            } else {
+                (dense_count, compact_count + 1)
+            });
+        });
+    }
     let mut ordinals_buf: Option<Vec<u32>> = with_ordinals.then(|| {
         if dense {
             vec![0u32; matched.len() as usize]
@@ -865,7 +896,7 @@ struct SourceKeys {
     /// Ordinal -> rank plus one (`0`: no key).
     ordinal_keys: Vec<u32>,
     /// Per-document ordinal plus one (`0`: no value), in the layout
-    /// the walk's density chose ([`DocOrdinals`]).
+    /// the walk's matched-set size chose ([`DocOrdinals`]).
     doc_ordinals: Rc<DocOrdinals>,
 }
 
