@@ -275,12 +275,17 @@ pub(super) fn run_doc_values_aggregations(
     // exactly those shapes ([`super::whole_index_shortcut_score`], which
     // declines every other query and needs hits, no `min_score`, the default
     // `_score` order and no highlight), so the gate below serves them and
-    // every other request keeps main's decision. Where main already priced
-    // the wrapper itself (`function_score` over a match-all, review P1-5),
-    // the decision does not change either: only the value becomes the
-    // general scorer's own fold. Nothing else changes: the body below reads
-    // `constant_score`, which now carries that price.
-    let shortcut = if request.size != Some(0)
+    // every other request keeps main's decision. Main's own price keeps
+    // priority whenever it exists, value included (review round 4, P1): it
+    // multiplies the boosts top-down, which is not what Lucene's rewrite
+    // folds, and the two differ on `function_score` chains around a
+    // match-all — `boost: -0.0` keeps its sign there (`-0.0`), and
+    // `1e20 * 1e20` around a `boost: 0` clause is `inf * 0`, i.e. `NaN`,
+    // where the rewrite's `ConstantZero` scores `+0.0`. So the shortcut is
+    // only consulted when main priced nothing, and the body below reads
+    // `constant_score`, which then carries either price.
+    let shortcut = if constant_score.is_none()
+        && request.size != Some(0)
         && request.min_score.is_none()
         && request.highlight.is_none()
         && is_default_score_sort(&request.sort)
@@ -290,7 +295,7 @@ pub(super) fn run_doc_values_aggregations(
         None
     };
     let shortcut_served = shortcut.is_some();
-    let constant_score = shortcut.or(constant_score);
+    let constant_score = constant_score.or(shortcut);
     // A request that returns hits is served here only when the hit order
     // needs no scoring pass: whole-index match, one constant score (so
     // every document ties and the page is the first matched ids in
