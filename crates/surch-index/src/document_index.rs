@@ -3608,12 +3608,36 @@ impl DocumentIndex {
             let Some(cursor) = postings.cursor_at_mut(segment_idx) else {
                 continue;
             };
+            if matches!(cursor, SegmentPostingsCursor::Disk(cursor) if !cursor.should_probe(targets))
+            {
+                let (ids, _) = self.segments[segment_idx]
+                    .terms
+                    .decode_from_segment_checked(field, term)?
+                    .ok_or(PostingsReadError::Corrupt)?;
+                hits.extend(
+                    targets
+                        .iter()
+                        .copied()
+                        .filter(|id| ids.binary_search(id).is_ok()),
+                );
+                continue;
+            }
             // Advance consumes the posting it returns. Hold an overshoot
             // in case a later candidate is that very posting.
             let mut current = None;
             for &target in targets {
                 if current.is_none_or(|id| id < target) {
-                    current = match cursor.advance_to_with_status(target) {
+                    let advance = match &mut *cursor {
+                        SegmentPostingsCursor::Disk(cursor) => {
+                            match cursor.advance_to_canonical(target) {
+                                DiskPostingsAdvance::Found(id) => SegmentPostingsAdvance::Found(id),
+                                DiskPostingsAdvance::Exhausted => SegmentPostingsAdvance::Exhausted,
+                                DiskPostingsAdvance::Error => SegmentPostingsAdvance::Error,
+                            }
+                        }
+                        ram => ram.advance_to_with_status(target),
+                    };
+                    current = match advance {
                         SegmentPostingsAdvance::Found(id) => Some(id),
                         SegmentPostingsAdvance::Exhausted => break,
                         SegmentPostingsAdvance::Error => return Err(PostingsReadError::Corrupt),
@@ -3625,23 +3649,6 @@ impl DocumentIndex {
             }
         }
         Ok(Some(hits))
-    }
-
-    /// Sum the term frequencies under a base-field prefix. Multi-valued
-    /// documents can occur in several lists, so this bounds the set size.
-    pub fn estimated_term_prefix_doc_freq(
-        &self,
-        field: &str,
-        prefix: &str,
-    ) -> std::result::Result<u64, PostingsReadError> {
-        use std::ops::Bound;
-        let upper = crate::postings::prefix_upper_bound(prefix.as_bytes());
-        let upper = upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
-        self.range_terms(field, Bound::Included(prefix.as_bytes()), upper)
-            .iter()
-            .try_fold(0u64, |total, term| {
-                Ok(total.saturating_add(self.estimated_term_doc_freq(field, term)?))
-            })
     }
 
     /// MVP L1: the full doc-id list of `(field, term)` whatever the layout —
@@ -5873,15 +5880,15 @@ mod tests {
     fn candidate_probe_propagates_a_late_block_error() {
         let mut index = DocumentIndex::new();
         index.set_postings_disk_enabled(true);
-        let last = crate::postings::BLOCK_SIZE as u32;
+        let block_size = crate::postings::BLOCK_SIZE as u32;
         index
             .add_documents_with_mapping_deferred(
-                (0..=last).map(|id| (id, [("body", "dense")])),
+                (0..4 * block_size).map(|id| (id, [("body", "dense")])),
                 &IndexMapping::default(),
             )
             .unwrap();
         index.materialize_terms_and_finalize_postings();
-        let targets = [0, last];
+        let targets = [0, 3 * block_size];
         assert_eq!(
             index.probe_term_doc_ids("body", "dense", &targets),
             Ok(Some(targets.to_vec()))
@@ -5889,10 +5896,41 @@ mod tests {
         index
             .segment()
             .terms
-            .test_corrupt_block_first_doc("body", "dense", 1);
+            .test_corrupt_last_block_padding("body", "dense");
+        assert_eq!(
+            index.term_doc_ids_checked("body", "dense"),
+            Err(PostingsReadError::Corrupt)
+        );
+        assert_eq!(
+            index.probe_term_doc_ids("body", "dense", &[0]),
+            Ok(Some(vec![0]))
+        );
         assert_eq!(
             index.probe_term_doc_ids("body", "dense", &targets),
             Err(PostingsReadError::Corrupt)
+        );
+    }
+
+    #[test]
+    fn candidate_probe_decodes_scattered_targets_in_one_pass() {
+        use crate::postings::{PostingsDecodeWork, BLOCK_SIZE};
+
+        let mut index = DocumentIndex::new();
+        index.set_postings_disk_enabled(true);
+        index
+            .add_documents_with_mapping_deferred(
+                (0..(4 * BLOCK_SIZE) as u32).map(|id| (id, [("body", "dense")])),
+                &IndexMapping::default(),
+            )
+            .unwrap();
+        index.materialize_terms_and_finalize_postings();
+        let scattered = [0, BLOCK_SIZE as u32, (2 * BLOCK_SIZE) as u32];
+        let (hits, work) =
+            PostingsDecodeWork::measure(|| index.probe_term_doc_ids("body", "dense", &scattered));
+        assert_eq!(hits, Ok(Some(scattered.to_vec())));
+        assert_eq!(
+            work.blocks, 4,
+            "decode the whole term without probing first"
         );
     }
 
