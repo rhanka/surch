@@ -278,6 +278,12 @@ pub enum SearchQuery {
         functions: Vec<ScoringFunctionClause>,
         score_mode: ScoreMode,
         boost_mode: BoostMode,
+        /// `function_score.min_score` was declared. ES drops the documents
+        /// whose final score falls below it; Surch accepts the option as a
+        /// no-op (phase 3), so a whole-index fast path must not treat this
+        /// subtree as a constant score it can price for every document —
+        /// [`constant_match_all_score`] declines on it.
+        min_score_ignored: bool,
     },
     /// `fuzzy` query or `match` + `fuzziness` (MVP L1). Served from the
     /// term dictionary: each analysed token of `value` is expanded with a
@@ -943,17 +949,38 @@ fn matches_every_document(query: &SearchQuery) -> bool {
 }
 
 /// MVP L1b: the constant `_score` of a query that matches every document
-/// and scores them all alike (no `should` clause, no scoring function), as
-/// `score_for_query` computes it; `None` when the score may vary per
-/// document.
+/// and scores them all alike, as `score_for_query` computes it; `None`
+/// when the score may vary per document or the shape is not provably
+/// constant.
+///
+/// PR #33: the recognised shapes are the one-score wrappers around
+/// `match_all` — an empty `bool`, a pure `must` `bool` (one clause), a
+/// `function_score` without `functions` or `min_score` around one of
+/// those, nested, with their boosts. The deces-backend whole-index shape
+/// `bool.must[function_score.query.bool.must[]]` is one of them, so the
+/// doc-values aggregation path ([`super::doc_values_aggs`]) can serve its
+/// hits without hydrating the index.
 fn constant_match_all_score(query: &SearchQuery) -> Option<f64> {
     constant_match_all_score_f32(query, 1.0).map(f64::from)
 }
 
 /// L7: [`constant_match_all_score`] with the Lucene semantics of
 /// [`plan_score`]: `MatchAllDocsQuery` scores its boost, an empty `bool`
-/// is a `MatchAllDocsQuery`, a FILTER-only `bool` scores `0`, MUST clauses
-/// sum in `double` then cast, boosts multiply top-down.
+/// is a `MatchAllDocsQuery`, MUST clauses sum in `double` then cast,
+/// boosts multiply top-down, and a `function_score` without functions
+/// keeps the sub-query score with its own boost folded into it
+/// (`FunctionScoreQuery.createWeight` l.223-246 passes the boost to the
+/// sub-weight, `CustomBoostFactorScorer.score` l.408-410 returns it).
+///
+/// PR #33: anything whose per-document score is not provably this value
+/// returns `None` and keeps the general path — a FILTER-only `bool`
+/// (score `0`), a `should` / `must_not` clause (the score varies or the
+/// match set narrows), `minimum_should_match` with no `should` clause
+/// (Lucene rejects it, Surch's scorer matches nothing), two or more `must`
+/// clauses (`BooleanQuery.rewrite` 9.4.2 l.429-459 deduplicates equal
+/// ones, so the sum is not a function of the DSL alone), a scoring
+/// function (it reads `_source` values) and a declared
+/// `function_score.min_score` (an ES document filter, not implemented).
 fn constant_match_all_score_f32(query: &SearchQuery, boost: f32) -> Option<f32> {
     match query {
         SearchQuery::MatchAll { boost: own } => Some(clause_boost(*own) * boost),
@@ -962,36 +989,31 @@ fn constant_match_all_score_f32(query: &SearchQuery, boost: f32) -> Option<f32> 
             filter,
             must_not,
             should,
+            minimum_should_match,
             boost: own,
-            ..
         } => {
-            if !must_not.is_empty() || !should.is_empty() {
-                return None;
-            }
-            if !filter.iter().all(matches_every_document) {
+            if !filter.is_empty()
+                || !must_not.is_empty()
+                || !should.is_empty()
+                || *minimum_should_match != 0
+                || must.len() > 1
+            {
                 return None;
             }
             let boost = clause_boost(*own) * boost;
-            if must.is_empty() && filter.is_empty() {
-                return Some(boost);
+            match must.first() {
+                Some(clause) => constant_match_all_score_f32(clause, boost),
+                None => Some(boost),
             }
-            let mut scores = Vec::with_capacity(must.len());
-            for clause in must {
-                scores.push(constant_match_all_score_f32(clause, boost)?);
-            }
-            Some(if scores.is_empty() {
-                0.0
-            } else {
-                lucene_double_sum(scores)
-            })
         }
         SearchQuery::FunctionScore {
             inner,
             boost: own,
             functions,
+            min_score_ignored,
             ..
         } => {
-            if !functions.is_empty() {
+            if !functions.is_empty() || *min_score_ignored {
                 return None;
             }
             constant_match_all_score_f32(inner, clause_boost(*own) * boost)
@@ -6945,6 +6967,7 @@ fn lucene_query(query: &SearchQuery, ctx: &SearchScoringContext<'_>) -> PlanQuer
             functions,
             score_mode,
             boost_mode,
+            ..
         } => boosted(
             LuceneQuery::Opaque {
                 payload: PlanLeaf::FunctionScore {
@@ -10382,6 +10405,7 @@ fn parse_function_score_query(value: &Value) -> Result<SearchQuery, OpenSearchEr
     let mut functions: Vec<ScoringFunctionClause> = Vec::new();
     let mut score_mode = ScoreMode::Multiply;
     let mut boost_mode = BoostMode::Multiply;
+    let mut min_score_ignored = false;
 
     for (key, body) in object {
         match key.as_str() {
@@ -10410,6 +10434,11 @@ fn parse_function_score_query(value: &Value) -> Result<SearchQuery, OpenSearchEr
             "max_boost" | "min_score" => {
                 // Accepted no-op for forward-compat — matchID does not
                 // emit these today; tracked under function_score phase 3.
+                // PR #33: `min_score` filters documents in ES, so the
+                // constant-score fast path must see it was declared.
+                if key == "min_score" {
+                    min_score_ignored = true;
+                }
             }
             unknown => {
                 return Err(OpenSearchError::new(
@@ -10435,6 +10464,7 @@ fn parse_function_score_query(value: &Value) -> Result<SearchQuery, OpenSearchEr
         functions,
         score_mode,
         boost_mode,
+        min_score_ignored,
     })
 }
 

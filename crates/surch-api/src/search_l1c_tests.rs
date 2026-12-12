@@ -2526,17 +2526,229 @@ async fn aggregations_with_hits_on_whole_index_match_agree() {
             assert!(served, "{layout:?}: doc values did not serve {body}");
         }
         // The empty-function_score whole-index shape (deces-backend
-        // `/agg` with criteria) with hits: byte-identical either way.
+        // `/agg` with criteria) with hits: byte-identical either way, and
+        // since PR #33 served by the doc-values path (the constant score
+        // of the wrapper is priced, so the index is never hydrated).
         let body = json!({"query": no_criteria(), "sort": [{"_score": "desc"}],
                          "size": 5, "track_total_hits": true,
                          "_source": ["UID", "NOM"], "aggs": aggs});
-        let (reference, fast, _served) = both_paths(&state, &body);
+        let (reference, fast, served) = both_paths(&state, &body);
         assert_eq!(fast, reference, "{layout:?}: {body}");
+        assert!(served, "{layout:?}: doc values did not serve {body}");
         // A field sort with aggregations keeps the general path.
         let body = json!({"query": {"match_all": {}}, "sort": [{"NOM.raw": "asc"}],
                          "size": 20, "track_total_hits": true, "aggs": aggs});
         let (reference, fast, served) = both_paths(&state, &body);
         assert_eq!(fast, reference, "{layout:?}: {body}");
         assert!(!served, "{layout:?}: doc values served {body}");
+    }
+}
+
+/// PR #33: whole-index shapes whose query wraps a match-all in
+/// `function_score` without functions and/or a pure-`must` `bool` — the
+/// deces-backend `bool.must[function_score.query.bool.must[]]` — keep ONE
+/// constant score over every live document. The doc-values path prices
+/// that score the way the general path does (`MatchAllDocsQuery` boost,
+/// `FunctionScoreQuery` folding its boost into the sub-weight and keeping
+/// the sub-query score when `functions` is empty) and serves hits without
+/// hydrating the index. `_score`, `max_score`, hit order, total and
+/// buckets must stay byte-identical to the general path for every window,
+/// sort and `min_score`.
+#[tokio::test]
+async fn constant_score_wrappers_with_hits_match_the_general_path() {
+    let mut docs = corpus(400);
+    docs.extend(descending_docs());
+    let aggs = json!({
+        "sex": {"terms": {"field": "SEXE", "size": 10}},
+        "lastName": {"terms": {"field": "NOM.raw", "size": 5}},
+        "sexCount": {"cardinality": {"field": "SEXE"}},
+        "bucketResults": {"composite": {"size": 3, "sources": [
+            {"sex": {"terms": {"field": "SEXE"}}},
+            {"lastName": {"terms": {"field": "NOM.raw"}}},
+        ]}},
+    });
+    // (name, query, the constant score the general path gives every
+    // document: the boosts multiply top-down, `float` after `double`).
+    let queries: [(&str, Value, f64); 7] = [
+        ("empty bool", json!({"bool": {"must": []}}), 1.0),
+        (
+            "deces function_score",
+            json!({"bool": {"must": [{"function_score": {"query": {"bool": {"must": []}}}}]}}),
+            1.0,
+        ),
+        (
+            "root function_score",
+            json!({"function_score": {"query": {"bool": {"must": []}}}}),
+            1.0,
+        ),
+        (
+            "nested wrappers",
+            json!({"bool": {"must": [
+                {"function_score": {"query": {"bool": {"must": [{"match_all": {}}]}}}}]}}),
+            1.0,
+        ),
+        (
+            "function_score boost x bool boost",
+            json!({"bool": {"boost": 2, "must": [
+                {"function_score": {"boost": 2.5, "query": {"match_all": {}}}}]}}),
+            5.0,
+        ),
+        (
+            "nested boosts",
+            json!({"bool": {"boost": 3, "must": [{"bool": {"must": [
+                {"function_score": {"boost": 0.5,
+                                    "query": {"bool": {"must": []}}}}]}}]}}),
+            1.5,
+        ),
+        (
+            "match_all boost under a bool boost",
+            json!({"bool": {"boost": 2, "must": [{"match_all": {"boost": 1.5}}]}}),
+            3.0,
+        ),
+    ];
+    // (name, the hit window of the request)
+    let windows = [
+        (
+            "hits",
+            json!({"sort": [{"_score": "desc"}], "size": 20, "from": 0}),
+        ),
+        ("no sort", json!({"size": 20})),
+        (
+            "page",
+            json!({"sort": [{"_score": "desc"}], "size": 7, "from": 5}),
+        ),
+        (
+            "beyond the hits",
+            json!({"sort": [{"_score": "desc"}], "size": 20, "from": 900}),
+        ),
+        ("no hits", json!({"sort": [{"_score": "desc"}], "size": 0})),
+        (
+            "min_score 0",
+            json!({"sort": [{"_score": "desc"}], "size": 20, "min_score": 0}),
+        ),
+        (
+            "min_score at the constant",
+            json!({"sort": [{"_score": "desc"}], "size": 20, "min_score": 1.0}),
+        ),
+    ];
+    for layout in [Layout::SingleRamWithDeletes, Layout::DiskMultiSegment] {
+        let state = build(layout, &docs, &[]).await;
+        for (query_name, query, constant) in &queries {
+            for (window, extra) in &windows {
+                let mut body = extra.clone();
+                body["query"] = query.clone();
+                body["track_total_hits"] = json!(true);
+                body["_source"] = json!(["UID", "NOM", "SEXE"]);
+                body["aggs"] = aggs.clone();
+                let case = format!("{layout:?} {query_name} / {window}");
+                let (reference, fast, served) = both_paths(&state, &body);
+                assert_eq!(fast, reference, "{case}: {body}");
+                assert!(served, "{case}: doc values did not serve {body}");
+                let response: Value = serde_json::from_str(&fast).expect("response json");
+                for hit in response["hits"]["hits"].as_array().expect("hits") {
+                    assert_eq!(
+                        hit["_score"].as_f64(),
+                        Some(*constant),
+                        "{case}: hit `_score` in {hit}"
+                    );
+                }
+                if *window == "no hits" {
+                    // `size: 0` runs ES's `EmptyTopDocsCollectorContext`:
+                    // `max_score` is null whatever matched.
+                    assert_eq!(response["hits"]["max_score"], Value::Null, "{case}");
+                } else {
+                    assert_eq!(
+                        response["hits"]["max_score"].as_f64(),
+                        Some(*constant),
+                        "{case}: `max_score` in {response}"
+                    );
+                }
+            }
+        }
+        // A `min_score` above the constant drops every document (the
+        // same `<` comparison as the general path's per-document filter),
+        // so only the aggregation skeleton is answered.
+        let mut body = json!({"sort": [{"_score": "desc"}], "size": 20, "min_score": 2.0,
+                              "track_total_hits": true, "aggs": aggs});
+        body["query"] = queries[1].1.clone();
+        let (reference, fast, served) = both_paths(&state, &body);
+        assert_eq!(fast, reference, "{layout:?}: min_score above: {body}");
+        assert!(served, "{layout:?}: min_score above: {body}");
+        let response: Value = serde_json::from_str(&fast).expect("response json");
+        assert_eq!(
+            response["hits"]["total"]["value"], 0,
+            "{layout:?}: min_score above the constant keeps nothing: {response}"
+        );
+        assert_eq!(response["hits"]["max_score"], Value::Null, "{layout:?}");
+        assert_eq!(
+            response["aggregations"]["sex"]["buckets"]
+                .as_array()
+                .expect("buckets")
+                .len(),
+            0,
+            "{layout:?}: no bucket without a matched document"
+        );
+    }
+}
+
+/// PR #33: the shapes whose per-document score is NOT provably constant
+/// keep today's path — the doc-values aggregations decline them (the
+/// general path hydrates and scores), and the responses stay identical.
+#[tokio::test]
+async fn shapes_that_are_not_provably_constant_keep_the_general_path() {
+    let mut docs = corpus(400);
+    docs.extend(descending_docs());
+    let aggs = json!({
+        "sex": {"terms": {"field": "SEXE", "size": 10}},
+        "sexCount": {"cardinality": {"field": "SEXE"}},
+    });
+    let shapes: [(&str, Value); 6] = [
+        (
+            "function_score with a function",
+            json!({"function_score": {"query": {"match_all": {}},
+                                      "functions": [{"weight": 2}]}}),
+        ),
+        (
+            "function_score with min_score",
+            json!({"function_score": {"query": {"match_all": {}}, "min_score": 1.5}}),
+        ),
+        (
+            "bool with a should",
+            json!({"bool": {"should": [{"match_all": {}}], "minimum_should_match": 1}}),
+        ),
+        (
+            "bool with a filter",
+            json!({"bool": {"filter": [{"match_all": {}}]}}),
+        ),
+        (
+            "bool with a must_not",
+            json!({"bool": {"must": [{"match_all": {}}],
+                            "must_not": [{"term": {"SEXE": "M"}}]}}),
+        ),
+        (
+            "bool with two must clauses",
+            json!({"bool": {"must": [{"match_all": {}}, {"match_all": {}}]}}),
+        ),
+    ];
+    let deces = json!({"bool": {"must": [
+        {"function_score": {"query": {"bool": {"must": []}}}}]}});
+    for layout in [Layout::SingleRamWithDeletes, Layout::DiskMultiSegment] {
+        let state = build(layout, &docs, &[]).await;
+        for (name, query) in &shapes {
+            let body = json!({"query": query, "sort": [{"_score": "desc"}], "size": 20,
+                              "track_total_hits": true, "aggs": aggs});
+            let (reference, fast, served) = both_paths(&state, &body);
+            assert_eq!(fast, reference, "{layout:?} {name}: {body}");
+            assert!(!served, "{layout:?} {name}: doc values served {body}");
+        }
+        // The recognised wrappers, but a sort other than the default
+        // `_score` descending: the page is not the first matched ids.
+        for sort in [json!([{"_score": "asc"}]), json!([{"NOM.raw": "asc"}])] {
+            let body = json!({"query": deces, "sort": sort, "size": 20,
+                              "track_total_hits": true, "aggs": aggs});
+            let (reference, fast, served) = both_paths(&state, &body);
+            assert_eq!(fast, reference, "{layout:?} sort {sort}: {body}");
+            assert!(!served, "{layout:?} sort {sort}: doc values served {body}");
+        }
     }
 }
