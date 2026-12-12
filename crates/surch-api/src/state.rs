@@ -5631,36 +5631,38 @@ impl<'a> IndexReader<'a> {
                     ));
                 }
                 let mut ordinals: HashMap<String, u32> = HashMap::new();
-                // Fallible walk: a spilled column that cannot be read
-                // back is the ES-shaped 500 below, never the silently
-                // emptied column the lossy walk would count as a
-                // partial bucket.
+                // Stream the matched ids through the selective reader:
+                // only the values of matched documents are interned
+                // here (a value outside the matched set never enters
+                // `ordinals`/`values`), codes are read in capped blocks
+                // and dictionary entries per distinct matched code —
+                // never a rebuild of a touched segment's whole
+                // dictionary before filtering (PR #32 round 2: a
+                // 509-document result over a 28.9 M segment must cost
+                // O(matched), not O(segment)). The lookup probes with
+                // the borrowed `&str` first, so a repeated value costs
+                // no per-document allocation. Fallible: a spilled
+                // column that cannot be read back is the ES-shaped 500
+                // below, never a partial bucket. Visits arrive in
+                // ascending doc order.
                 let found = self
                     .data
                     .index
-                    .for_each_subfield_column_checked(
+                    .for_each_subfield_value_streaming(
                         field,
-                        |start, end| matched.any_in(start, end),
-                        |doc_base, column| {
-                            let codes: Vec<u32> = column
-                                .dict()
-                                .iter()
-                                .map(|value| {
-                                    *ordinals.entry(value.to_string()).or_insert_with(|| {
-                                        values.push(Value::String(value.to_string()));
-                                        (values.len() - 1) as u32
-                                    })
-                                })
-                                .collect();
-                            for (local, &code) in column.codes().iter().enumerate() {
-                                if code == surch_index::document_index::SubfieldColumn::ABSENT {
-                                    continue;
+                        |start, end| matched.count_in(start, end) as usize,
+                        matched.iter(),
+                        |doc, value| {
+                            let ordinal = match ordinals.get_mut(value) {
+                                Some(ordinal) => *ordinal,
+                                None => {
+                                    let ordinal = values.len() as u32;
+                                    ordinals.insert(value.to_owned(), ordinal);
+                                    values.push(Value::String(value.to_owned()));
+                                    ordinal
                                 }
-                                let doc = doc_base + local as u32;
-                                if matched.contains(doc) {
-                                    visit(doc, codes[code as usize]);
-                                }
-                            }
+                            };
+                            visit(doc, ordinal);
                         },
                     )
                     .map_err(|error| crate::search::keyword_column_error(self.index, &error))?;
@@ -6754,6 +6756,54 @@ impl AppState {
             return Ok(vec![false; field_paths.len()]);
         };
         data.index.for_each_subfield_values(field_paths, ids, visit)
+    }
+
+    /// Streaming bounded reader: visit `(id, value)` for every id of
+    /// `ids` (ascending, deduplicated — a debug-asserted contract of
+    /// the index-level iterator this wraps) that carries a stored
+    /// `field_path` value, in ascending order. The store read lock is
+    /// held for the whole visit (the closure must only record values,
+    /// never call back into `AppState`). A read error aborts with
+    /// [`surch_index::document_index::SubfieldColumnReadError`]; values
+    /// already visited must be discarded. `Ok(false)` iff the path has
+    /// no column in any segment.
+    pub(crate) fn for_each_subfield_value_streaming(
+        &self,
+        index: &str,
+        field_path: &str,
+        ids: &[u32],
+        visit: impl FnMut(u32, &str),
+    ) -> Result<bool, surch_index::document_index::SubfieldColumnReadError> {
+        #[cfg(test)]
+        if SUBFIELD_READ_FAIL_FOR_TEST.with(std::cell::Cell::get) {
+            return Err(surch_index::document_index::SubfieldColumnReadError {
+                field_path: field_path.to_owned(),
+            });
+        }
+        #[cfg(test)]
+        SUBFIELD_READS_FOR_TEST.with(|cell| cell.set(cell.get().saturating_add(1)));
+        debug_assert!(
+            ids.windows(2).all(|pair| pair[0] < pair[1]),
+            "for_each_subfield_value_streaming expects ascending unique ids"
+        );
+        self.ensure_terms_ready(index);
+        let store = self
+            .store
+            .read()
+            .expect("in-memory API state lock should not be poisoned");
+        let Some(data) = store.indices.get(index) else {
+            return Ok(false);
+        };
+        data.index.for_each_subfield_value_streaming(
+            field_path,
+            |start, end| {
+                let lo = ids.partition_point(|id| *id < start);
+                let hi = ids.partition_point(|id| *id < end);
+                hi - lo
+            },
+            ids.iter().copied(),
+            visit,
+        )
     }
 
     pub fn index_metadata(&self, index: &str) -> Option<IndexMetadata> {

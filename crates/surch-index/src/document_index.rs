@@ -1010,15 +1010,210 @@ impl std::fmt::Display for SubfieldColumnReadError {
 
 impl std::error::Error for SubfieldColumnReadError {}
 
-/// Owned once-per-request snapshot of one sub-field column (bounded
-/// keyword-sort readers): the `dict`+`codes` of every segment the
-/// request's ids reach into, materialised exactly once, plus each
-/// segment's `[doc_base, end)` range. Lookups borrow from the snapshot,
-/// so a chunked caller reads each touched segment column once however
-/// many chunks it takes — never one whole-column materialisation per
-/// chunk. Memory is the column itself (codes at 4 bytes per document
-/// of each touched segment, plus the dictionary), not one owned
-/// `String` per candidate.
+/// PR #32 round 2: spilled-column reads are selective and capped. The
+/// codes table is read in blocks of this many codes (64 KiB of `pread`
+/// payload at most), never whole; a segment's dictionary is read whole
+/// only when it is provably O(matched in the segment)
+/// (`dict_len <= WHOLE_DICT_PER_LOCAL * matched + WHOLE_DICT_SLACK`),
+/// otherwise only the entries of codes actually present among the
+/// requested documents are read (two grouped `pread`s per distinct
+/// code: its offsets pair, then its bytes).
+const SELECTIVE_CODE_BLOCK_DOCS: u32 = 16_384;
+const WHOLE_DICT_PER_LOCAL: usize = 4;
+const WHOLE_DICT_SLACK: usize = 4_096;
+/// Streaming passes pull matched ids into blocks of this size, so the
+/// id buffer is O(1) however large the matched set is.
+const STREAMING_ID_BLOCK: usize = 8_192;
+
+thread_local! {
+    /// Whole spilled columns read back (`read_spilled`: dict + codes)
+    /// on this thread since the last take. The selective readers must
+    /// leave this at zero; only the legacy whole-column consumers
+    /// (the whole-index projection map, the keyword-sort snapshot)
+    /// increment it.
+    static SUBFIELD_WHOLE_COLUMN_READS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+    /// Whole spilled dictionaries read back (`read_spilled_dict`) on
+    /// this thread since the last take. A selective read of a sparse
+    /// matched set against a large vocabulary must leave this at zero.
+    static SUBFIELD_WHOLE_DICT_READS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Test hook: whole spilled columns read back on this thread since the
+/// last call.
+pub fn take_subfield_whole_column_reads_for_test() -> u64 {
+    SUBFIELD_WHOLE_COLUMN_READS.with(|cell| cell.replace(0))
+}
+
+/// Test hook: whole spilled dictionaries read back on this thread
+/// since the last call.
+pub fn take_subfield_whole_dict_reads_for_test() -> u64 {
+    SUBFIELD_WHOLE_DICT_READS.with(|cell| cell.replace(0))
+}
+
+fn count_whole_column_read() {
+    SUBFIELD_WHOLE_COLUMN_READS.with(|cell| cell.set(cell.get().saturating_add(1)));
+}
+
+fn count_whole_dict_read() {
+    SUBFIELD_WHOLE_DICT_READS.with(|cell| cell.set(cell.get().saturating_add(1)));
+}
+
+/// Selective per-segment column reader (PR #32 round 2): serves stored
+/// values for requested LOCAL doc ids in ascending order without ever
+/// materialising a whole spilled column. Resident columns are read
+/// zero-copy in place. Spilled columns read their codes in blocks of
+/// at most [`SELECTIVE_CODE_BLOCK_DOCS`] codes and resolve dictionary
+/// entries either from one whole-dict read — taken only when the
+/// dictionary is O(matched in this segment) by the rule on
+/// [`SELECTIVE_CODE_BLOCK_DOCS`] — or per distinct present code. The
+/// block and cache alive at once are therefore bounded by the block
+/// size plus the distinct values of the requested documents, never by
+/// the segment size. A code outside the dictionary (corrupt column)
+/// reads as missing instead of panicking.
+struct SelectiveSubfieldColumn<'c> {
+    column: &'c SubfieldColumn,
+    store: Option<&'c subfield_segment::SubfieldSegment>,
+    field_path: String,
+    whole_dict: bool,
+    whole_dict_loaded: Option<Vec<Box<str>>>,
+    cache: HashMap<u32, Box<str>>,
+    block_start: u32,
+    block_bytes: Vec<u8>,
+}
+
+impl<'c> SelectiveSubfieldColumn<'c> {
+    fn new(
+        column: &'c SubfieldColumn,
+        store: Option<&'c subfield_segment::SubfieldSegment>,
+        field_path: &str,
+        matched_in_segment: usize,
+    ) -> Self {
+        let whole_dict = column.disk.is_some_and(|disk| {
+            (disk.dict_len as usize)
+                <= matched_in_segment
+                    .saturating_mul(WHOLE_DICT_PER_LOCAL)
+                    .saturating_add(WHOLE_DICT_SLACK)
+        });
+        Self {
+            column,
+            store,
+            field_path: field_path.to_owned(),
+            whole_dict,
+            whole_dict_loaded: None,
+            cache: HashMap::new(),
+            block_start: 0,
+            block_bytes: Vec::new(),
+        }
+    }
+
+    fn error(&self) -> SubfieldColumnReadError {
+        SubfieldColumnReadError {
+            field_path: self.field_path.clone(),
+        }
+    }
+
+    /// Stored value for LOCAL `local`, `None` when the document
+    /// carries none (or past the codes table). Locals must arrive in
+    /// ascending order for the block cache to serve them; a backwards
+    /// jump simply refills the block.
+    fn value_at(
+        &mut self,
+        local: u32,
+    ) -> std::result::Result<Option<&str>, SubfieldColumnReadError> {
+        let Some(disk) = self.column.disk else {
+            return Ok(match self.column.codes.get(local as usize) {
+                Some(&code) if code != SubfieldColumn::ABSENT => self
+                    .column
+                    .dict
+                    .get(code as usize)
+                    .map(|value| value.as_ref()),
+                _ => None,
+            });
+        };
+        if local >= disk.codes_len {
+            return Ok(None);
+        }
+        let in_block = !self.block_bytes.is_empty()
+            && local >= self.block_start
+            && ((local - self.block_start) as usize) < self.block_bytes.len() / 4;
+        if !in_block {
+            let span = SELECTIVE_CODE_BLOCK_DOCS.min(disk.codes_len - local);
+            let bytes_len = span.saturating_mul(4);
+            let offset = disk
+                .codes_base
+                .saturating_add(u64::from(local).saturating_mul(4));
+            self.block_bytes = self
+                .store
+                .and_then(|store| store.read(offset, bytes_len))
+                .ok_or_else(|| self.error())?;
+            self.block_start = local;
+        }
+        let at = ((local - self.block_start) * 4) as usize;
+        let code = u32::from_le_bytes(
+            self.block_bytes[at..at + 4]
+                .try_into()
+                .expect("a codes block holds whole u32 entries"),
+        );
+        if code == SubfieldColumn::ABSENT {
+            return Ok(None);
+        }
+        if code >= disk.dict_len {
+            return Ok(None);
+        }
+        self.dict_value(code, disk)
+    }
+
+    fn dict_value(
+        &mut self,
+        code: u32,
+        disk: SubfieldColumnDisk,
+    ) -> std::result::Result<Option<&str>, SubfieldColumnReadError> {
+        if self.whole_dict {
+            if self.whole_dict_loaded.is_none() {
+                let dict = self
+                    .store
+                    .and_then(|store| SubfieldColumn::read_spilled_dict(disk, store))
+                    .ok_or_else(|| self.error())?;
+                self.whole_dict_loaded = Some(dict);
+            }
+            return Ok(self
+                .whole_dict_loaded
+                .as_ref()
+                .expect("whole dict just loaded")
+                .get(code as usize)
+                .map(|value| value.as_ref()));
+        }
+        if self.cache.contains_key(&code) {
+            let value = self.cache.get(&code).expect("checked above");
+            return Ok(Some(value.as_ref()));
+        }
+        let value = self
+            .store
+            .and_then(|store| SubfieldColumn::read_spilled_dict_entry(disk, store, code))
+            .ok_or_else(|| self.error())?;
+        self.cache.insert(code, value);
+        Ok(self.cache.get(&code).map(|value| value.as_ref()))
+    }
+}
+
+/// Owned once-per-request snapshot of one sub-field column (keyword-sort
+/// readers only — deliberately NOT one of the selective readers below):
+/// the `dict`+`codes` of every segment the request's ids reach into,
+/// materialised exactly once, plus each segment's `[doc_base, end)`
+/// range. Lookups borrow from the snapshot, so a chunked caller reads
+/// each touched segment column once however many chunks it takes —
+/// never one whole-column materialisation per chunk. Its memory bound
+/// is precise: the sum of the touched segment columns themselves
+/// (codes at 4 bytes per document of each touched segment, plus each
+/// dictionary), held once per request per sorted clause and dropped
+/// when ranking ends — independent of the chunk count, dependent on
+/// the touched segment sizes. That trade (segment-sized memory for
+/// zero-copy random access over every candidate, read once) is the
+/// keyword-sort path's contract and is left as is; the aggregation
+/// and general-sort readers use the selective readers, whose memory
+/// is bounded by the matched set instead.
 #[derive(Debug, Clone)]
 pub struct SubfieldValuesSnapshot {
     segments: Vec<(u32, u32, SubfieldColumn)>,
@@ -1089,18 +1284,20 @@ impl SubfieldColumn {
 
     /// Stored value for `doc_id`, zero-copy borrowed from `dict`. `None`
     /// when `doc_id` is out of range or its code is the `ABSENT` sentinel.
+    /// A code outside `dict` (corrupt column) also reads as missing
+    /// instead of panicking.
     pub fn get(&self, doc_id: u32) -> Option<&str> {
         let code = *self.codes.get(doc_id as usize)?;
         if code == Self::ABSENT {
             None
         } else {
-            Some(self.dict[code as usize].as_ref())
+            self.dict.get(code as usize).map(|value| value.as_ref())
         }
     }
 
     /// MVP L1c: the distinct values, indexed by code (read accessor for the
     /// aggregation doc-values path; empty on a spilled column, read it
-    /// through [`DocumentIndex::for_each_subfield_column`]).
+    /// through [`DocumentIndex::for_each_subfield_value_streaming`]).
     pub fn dict(&self) -> &[Box<str>] {
         &self.dict
     }
@@ -1115,11 +1312,15 @@ impl SubfieldColumn {
     /// entries omitted — the exact iteration contract the previous
     /// `BTreeMap<u32, String>::iter()` provided.
     pub fn iter(&self) -> impl Iterator<Item = (u32, &str)> {
-        self.codes
-            .iter()
-            .enumerate()
-            .filter(|&(_, &code)| code != Self::ABSENT)
-            .map(|(idx, &code)| (idx as u32, self.dict[code as usize].as_ref()))
+        self.codes.iter().enumerate().filter_map(|(idx, &code)| {
+            if code == Self::ABSENT {
+                None
+            } else {
+                self.dict
+                    .get(code as usize)
+                    .map(|value| (idx as u32, value.as_ref()))
+            }
+        })
     }
 
     /// Lot C `C2` : libere `intern_index`. Provably write-only after this
@@ -1328,6 +1529,7 @@ impl SubfieldColumn {
         disk: SubfieldColumnDisk,
         store: &subfield_segment::SubfieldSegment,
     ) -> Option<Vec<Box<str>>> {
+        count_whole_dict_read();
         let offsets_len = u32::try_from((u64::from(disk.dict_len) + 1).saturating_mul(4)).ok()?;
         let offsets_bytes = store.read(disk.dict_offsets_base, offsets_len)?;
         let dict_bytes = store.read(disk.dict_bytes_base, disk.dict_bytes_len)?;
@@ -1365,10 +1567,38 @@ impl SubfieldColumn {
     /// Returns `None` on any I/O or decode failure (truncated file,
     /// corrupt length…), letting the caller fall back to an empty column
     /// rather than panicking.
+    /// Decode ONE spilled dictionary entry (`code`, already validated
+    /// `< dict_len` by the caller) with two grouped `pread`s: the
+    /// `[offsets[code], offsets[code + 1]]` pair, then the entry bytes.
+    /// `None` on any I/O or decode failure (truncated file, offsets
+    /// outside the dict bytes, invalid UTF-8).
+    fn read_spilled_dict_entry(
+        disk: SubfieldColumnDisk,
+        store: &subfield_segment::SubfieldSegment,
+        code: u32,
+    ) -> Option<Box<str>> {
+        let offsets = store.read(
+            disk.dict_offsets_base
+                .saturating_add(u64::from(code).saturating_mul(4)),
+            8,
+        )?;
+        let start = u32::from_le_bytes(offsets[0..4].try_into().ok()?) as usize;
+        let end = u32::from_le_bytes(offsets[4..8].try_into().ok()?) as usize;
+        if start > end || end > disk.dict_bytes_len as usize {
+            return None;
+        }
+        let bytes = store.read(
+            disk.dict_bytes_base.saturating_add(start as u64),
+            u32::try_from(end - start).ok()?,
+        )?;
+        String::from_utf8(bytes).ok().map(String::into_boxed_str)
+    }
+
     fn read_spilled(
         disk: SubfieldColumnDisk,
         store: &subfield_segment::SubfieldSegment,
     ) -> Option<SubfieldColumn> {
+        count_whole_column_read();
         let dict = Self::read_spilled_dict(disk, store)?;
         let codes = Self::read_spilled_codes(disk, store)?;
         Some(SubfieldColumn {
@@ -3517,70 +3747,74 @@ impl DocumentIndex {
     /// `iter()`), so the whole "resolve segment, materialize, offset
     /// `doc_base`" plumbing now lives here, next to the segment/disk
     /// internals it depends on.
-    /// MVP L1c: visit `field_path`'s column segment by segment, as
-    /// `(doc_base, column)` with the column materialized (a disk-spilled
-    /// column is read back with the same grouped `pread`s as
-    /// [`Self::subfield_projection`], one segment at a time, and dropped
-    /// before the next one). `wanted(start, end)` is asked first with the
-    /// segment's GLOBAL doc-id range `[start, end)`; a segment it rejects
-    /// is skipped without any I/O. Returns `false` iff no segment declares
-    /// the path (same contract as [`Self::has_subfield_values`]).
-    pub fn for_each_subfield_column(
+    /// PR #32 round 2: stream `field_path`'s stored values over an
+    /// ascending, unique id iterator, visiting `(global_doc_id, value)`
+    /// once per id that carries a value, in ascending order. Ids are
+    /// pulled lazily in blocks of [`STREAMING_ID_BLOCK`] — the caller
+    /// never materialises its whole matched set for this read — and
+    /// each touched segment is served by one
+    /// [`SelectiveSubfieldColumn`]: resident columns zero-copy, spilled
+    /// columns by capped code blocks plus per-code dictionary reads
+    /// (a whole dictionary only when it is O(matched in the segment),
+    /// see [`SelectiveSubfieldColumn`]). `segment_count(start, end)`
+    /// reports how many of the ids fall in a segment's global range
+    /// (the whole-dictionary decision needs it before the ids arrive);
+    /// it is asked only for segments declaring the path. Returns
+    /// `false` iff no segment declares the path; a spilled column a
+    /// visited id actually reads cannot be read back is a
+    /// [`SubfieldColumnReadError`] naming `field_path`, never a
+    /// silently emptied value — values already visited must be
+    /// discarded by the caller. A segment no id reaches into is never
+    /// read and cannot fail.
+    pub fn for_each_subfield_value_streaming(
         &self,
         field_path: &str,
-        mut wanted: impl FnMut(u32, u32) -> bool,
-        mut visit: impl FnMut(u32, &SubfieldColumn),
-    ) -> bool {
-        let mut found = false;
-        for (position, segment) in self.segments.iter().enumerate() {
-            let Some(column) = segment.subfield_values.get(field_path) else {
-                continue;
-            };
-            found = true;
-            let end = self
-                .segments
-                .get(position + 1)
-                .map_or(u32::MAX, |next| next.doc_base);
-            if !wanted(segment.doc_base, end) {
-                continue;
-            }
-            let materialized = column.materialized(segment.subfield_segment.as_deref());
-            visit(segment.doc_base, &materialized);
-        }
-        found
-    }
-
-    /// Fallible counterpart of [`Self::for_each_subfield_column`]: a
-    /// disk-spilled column a `wanted` segment cannot read back is a
-    /// [`SubfieldColumnReadError`] naming `field_path`, never a silently
-    /// emptied column (which the aggregation doc-values path would
-    /// count as a partial bucket with HTTP 200). A segment `wanted`
-    /// rejects is skipped without any I/O and cannot fail. Returns
-    /// `false` iff no segment declares the path (same contract).
-    pub fn for_each_subfield_column_checked(
-        &self,
-        field_path: &str,
-        mut wanted: impl FnMut(u32, u32) -> bool,
-        mut visit: impl FnMut(u32, &SubfieldColumn),
+        mut segment_count: impl FnMut(u32, u32) -> usize,
+        ids: impl Iterator<Item = u32>,
+        mut visit: impl FnMut(u32, &str),
     ) -> std::result::Result<bool, SubfieldColumnReadError> {
-        let mut found = false;
+        if !self.has_subfield_values(field_path) {
+            return Ok(false);
+        }
+        let mut ids = ids.peekable();
+        let mut block: Vec<u32> = Vec::new();
         for (position, segment) in self.segments.iter().enumerate() {
-            let Some(column) = segment.subfield_values.get(field_path) else {
-                continue;
-            };
-            found = true;
             let end = self
                 .segments
                 .get(position + 1)
                 .map_or(u32::MAX, |next| next.doc_base);
-            if !wanted(segment.doc_base, end) {
-                continue;
+            while ids.peek().is_some_and(|id| *id < segment.doc_base) {
+                ids.next();
             }
-            let materialized =
-                column.materialized_result(segment.subfield_segment.as_deref(), field_path)?;
-            visit(segment.doc_base, &materialized);
+            let Some(column) = segment.subfield_values.get(field_path) else {
+                while ids.peek().is_some_and(|id| *id < end) {
+                    ids.next();
+                }
+                continue;
+            };
+            let mut provider = SelectiveSubfieldColumn::new(
+                column,
+                segment.subfield_segment.as_deref(),
+                field_path,
+                segment_count(segment.doc_base, end),
+            );
+            loop {
+                block.clear();
+                while block.len() < STREAMING_ID_BLOCK && ids.peek().is_some_and(|id| *id < end) {
+                    let id = ids.next().expect("peeked id is present");
+                    block.push(id - segment.doc_base);
+                }
+                if block.is_empty() {
+                    break;
+                }
+                for &local in &block {
+                    if let Some(value) = provider.value_at(local)? {
+                        visit(segment.doc_base + local, value);
+                    }
+                }
+            }
         }
-        Ok(found)
+        Ok(true)
     }
 
     pub fn subfield_projection(&self, field_path: &str) -> Option<BTreeMap<u32, String>> {
@@ -3642,15 +3876,17 @@ impl DocumentIndex {
         Ok(Some(SubfieldValuesSnapshot { segments }))
     }
 
-    /// Bounded keyword-sort reader: the stored value of `field_path` for
-    /// every id of `ids`, aligned with `ids` (`None` element = the
-    /// document carries no value). `Ok(None)` iff no segment ever
-    /// declared the path (the caller keeps its legacy fallback); a
-    /// spilled column that cannot be read back is an
-    /// [`SubfieldColumnReadError`], never a silently emptied value.
-    /// Each segment's column is materialized at most once here, and only
-    /// when `ids` actually reaches into that segment — the caller keeps
-    /// this bounded by calling it per chunk of candidate ids.
+    /// Bounded reader: the stored value of `field_path` for every id
+    /// of `ids`, aligned with `ids` (`None` element = the document
+    /// carries no value; `ids` need not be sorted). `Ok(None)` iff no
+    /// segment ever declared the path (the caller keeps its legacy
+    /// fallback); a spilled column a requested id reads cannot be
+    /// read back is a [`SubfieldColumnReadError`], never a silently
+    /// emptied value. PR #32 round 2: reads are selective — each
+    /// touched segment serves its ids through one capped
+    /// [`SelectiveSubfieldColumn`] (code blocks plus per-code or
+    /// provably-bounded whole dictionary reads), never a whole-column
+    /// materialisation; a segment no id reaches into is not read.
     pub fn subfield_values_for_ids(
         &self,
         field_path: &str,
@@ -3668,31 +3904,45 @@ impl DocumentIndex {
                 .segments
                 .get(position + 1)
                 .map_or(u32::MAX, |next| next.doc_base);
-            if !ids.iter().any(|id| *id >= segment.doc_base && *id < end) {
-                continue;
-            }
-            let materialized =
-                column.materialized_result(segment.subfield_segment.as_deref(), field_path)?;
+            // (local id, slot) hits in this segment, ascending by local
+            // id for the selective reader's block cache.
+            let mut hits: Vec<(u32, usize)> = Vec::new();
             for (slot, &id) in ids.iter().enumerate() {
                 if id >= segment.doc_base && id < end {
-                    values[slot] = materialized.get(id - segment.doc_base).map(str::to_string);
+                    hits.push((id - segment.doc_base, slot));
                 }
+            }
+            if hits.is_empty() {
+                continue;
+            }
+            hits.sort_unstable();
+            let mut provider = SelectiveSubfieldColumn::new(
+                column,
+                segment.subfield_segment.as_deref(),
+                field_path,
+                hits.len(),
+            );
+            for (local, slot) in hits {
+                values[slot] = provider.value_at(local)?.map(str::to_string);
             }
         }
         Ok(Some(values))
     }
 
-    /// Bounded keyword-sort reader, multi-field: `visit(global_doc_id,
-    /// values)` once per id of `ids` (ascending, deduplicated), where
-    /// `values[i]` is the stored value of `field_paths[i]` for that
-    /// document (`None` = no value, or the owning segment never declared
-    /// the path). Segments are visited in ascending order and each
-    /// segment's columns are materialized at most once, so the whole
-    /// pass over `ids` reads every touched column exactly once. Returns
-    /// one `found` flag per path (`true` iff some segment declares it);
-    /// a spilled column that cannot be read back aborts the pass with
-    /// [`SubfieldColumnReadError`] — values already visited must be
-    /// discarded by the caller, never answered partially.
+    /// Bounded reader, multi-field: `visit(global_doc_id, values)` once
+    /// per id of `ids` (ascending, deduplicated), where `values[i]` is
+    /// the stored value of `field_paths[i]` for that document (`None` =
+    /// no value, or the owning segment never declared the path).
+    /// Segments are visited in ascending order, each touched segment
+    /// served by one capped [`SelectiveSubfieldColumn`] per path, so
+    /// the pass reads every touched column's requested codes and
+    /// dictionary entries exactly once and never materialises a whole
+    /// spilled column. Returns one `found` flag per path (`true` iff
+    /// a segment visited before the ids ran out declares it); a
+    /// spilled column a visited id reads cannot be read back aborts
+    /// the pass with [`SubfieldColumnReadError`] — values already
+    /// visited must be discarded by the caller, never answered
+    /// partially.
     pub fn for_each_subfield_values(
         &self,
         field_paths: &[&str],
@@ -3720,33 +3970,56 @@ impl DocumentIndex {
                 .iter()
                 .position(|id| *id >= end)
                 .map_or(ids.len(), |offset| next + offset);
-            let mut columns: Vec<Option<Cow<'_, SubfieldColumn>>> =
+            let mut providers: Vec<Option<SelectiveSubfieldColumn<'_>>> =
                 Vec::with_capacity(field_paths.len());
             for (slot, path) in field_paths.iter().enumerate() {
                 match segment.subfield_values.get(*path) {
                     Some(column) => {
                         found[slot] = true;
-                        // A segment no candidate reaches into is never
-                        // read: its column cannot fail this query.
-                        let materialized = (next < slice_end).then(|| {
-                            column.materialized_result(segment.subfield_segment.as_deref(), path)
-                        });
-                        columns.push(match materialized {
-                            Some(materialized) => Some(materialized?),
-                            None => None,
-                        });
+                        // Provider construction does no I/O: a segment
+                        // no candidate reaches into (`next == slice_end`)
+                        // never reads, so its column cannot fail.
+                        providers.push(Some(SelectiveSubfieldColumn::new(
+                            column,
+                            segment.subfield_segment.as_deref(),
+                            path,
+                            slice_end - next,
+                        )));
                     }
-                    None => columns.push(None),
+                    None => providers.push(None),
                 }
             }
-            let mut values: Vec<Option<&str>> = vec![None; field_paths.len()];
+            // Per-id values are copied into one reused owned buffer
+            // (one string per path), then re-borrowed as the
+            // `&[Option<&str>]` the visit contract hands out: borrowing
+            // every provider at once into a reused buffer cannot
+            // re-borrow the providers for the next id. The buffer is
+            // O(paths), never O(slice).
+            let mut owned: Vec<Option<String>> = vec![None; field_paths.len()];
             for &id in &ids[next..slice_end] {
-                for (slot, column) in columns.iter().enumerate() {
-                    values[slot] = column
-                        .as_deref()
-                        .and_then(|column| column.get(id - segment.doc_base));
+                for (slot, provider) in providers.iter_mut().enumerate() {
+                    owned[slot] = match provider {
+                        Some(provider) => provider
+                            .value_at(id - segment.doc_base)?
+                            .map(str::to_string),
+                        None => None,
+                    };
                 }
-                visit(id, &values);
+                // Re-borrow the owned buffer for the visit contract.
+                // The reference view lives in this iteration's scope
+                // (a stack array for the usual few paths, a scoped
+                // Vec beyond), so the next id may mutate `owned`.
+                if field_paths.len() <= 8 {
+                    let mut refs: [Option<&str>; 8] = [None; 8];
+                    for (slot, value) in owned.iter().enumerate() {
+                        refs[slot] = value.as_deref();
+                    }
+                    visit(id, &refs[..field_paths.len()]);
+                } else {
+                    let refs: Vec<Option<&str>> =
+                        owned.iter().map(|value| value.as_deref()).collect();
+                    visit(id, &refs);
+                }
             }
             next = slice_end;
             if next >= ids.len() {
@@ -6263,6 +6536,112 @@ mod tests {
                 "{name}: no ids, no values"
             );
         }
+    }
+
+    /// PR #32 round 2 memory discrimination: a sparse id set against a
+    /// high-cardinality spilled column (one distinct value per
+    /// document) reads NO whole column and NO whole dictionary on any
+    /// selective reader, while a dense id set covering the segment
+    /// reads its dictionary whole exactly once (provably
+    /// O(matched)) and still never a whole column (codes stay
+    /// block-capped). Values agree with the per-doc accessor.
+    #[test]
+    fn selective_readers_skip_whole_dict_and_column_for_sparse_ids() {
+        let mapping = nom_multi_field_mapping();
+        const DOC_COUNT: u32 = 6_000;
+        let mut index = DocumentIndex::new();
+        index.set_flush_budget_bytes_override(None);
+        index.set_merge_fanin_override(0);
+        index.set_postings_disk_enabled(true);
+        for doc_id in 0..DOC_COUNT {
+            let nom = format!("Name{doc_id}");
+            index
+                .add_documents_with_mapping_deferred(
+                    [(doc_id, [("NOM", nom.as_str()), ("BODY", "commun")])],
+                    &mapping,
+                )
+                .expect("doc indexes");
+        }
+        index.materialize_terms_and_finalize_postings();
+        assert!(
+            index.segments[0]
+                .subfield_values
+                .get("NOM.raw")
+                .expect("NOM.raw column present")
+                .disk
+                .is_some(),
+            "sanity: the high-cardinality column must be spilled"
+        );
+
+        // Sparse: three scattered documents of 6 000 (the dictionary
+        // of 6 000 entries still exceeds the whole-dict bound for
+        // three matched documents: 4 * 3 + 4 096).
+        let ids = [5_u32, 3_456, 5_999];
+        let expected: Vec<Option<String>> = ids
+            .iter()
+            .map(|&id| index.subfield_value("NOM.raw", id))
+            .collect();
+        assert!(expected.iter().all(Option::is_some), "{expected:?}");
+
+        take_subfield_whole_column_reads_for_test();
+        take_subfield_whole_dict_reads_for_test();
+        assert_eq!(
+            index.subfield_values_for_ids("NOM.raw", &ids),
+            Ok(Some(expected.clone()))
+        );
+        assert_eq!(take_subfield_whole_column_reads_for_test(), 0);
+        assert_eq!(take_subfield_whole_dict_reads_for_test(), 0);
+
+        let mut streamed: Vec<(u32, String)> = Vec::new();
+        let found = index
+            .for_each_subfield_value_streaming(
+                "NOM.raw",
+                |start, end| ids.iter().filter(|id| **id >= start && **id < end).count(),
+                ids.iter().copied(),
+                |doc, value| streamed.push((doc, value.to_owned())),
+            )
+            .expect("streaming reader succeeds");
+        assert!(found);
+        assert_eq!(
+            streamed,
+            ids.iter()
+                .zip(expected.iter())
+                .map(|(&id, value)| (id, value.clone().expect("present")))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(take_subfield_whole_column_reads_for_test(), 0);
+        assert_eq!(take_subfield_whole_dict_reads_for_test(), 0);
+
+        let mut multi: Vec<Option<String>> = Vec::new();
+        let found = index
+            .for_each_subfield_values(&["NOM.raw"], &ids, |_id, values| {
+                multi.push(values[0].map(str::to_string));
+            })
+            .expect("multi-field reader succeeds");
+        assert_eq!(found, vec![true]);
+        assert_eq!(multi, expected);
+        assert_eq!(take_subfield_whole_column_reads_for_test(), 0);
+        assert_eq!(take_subfield_whole_dict_reads_for_test(), 0);
+
+        // Dense: every document. The dictionary (6 000 entries) is
+        // O(matched), so exactly one bounded whole-dict read is taken;
+        // the codes table is still read in capped blocks only.
+        // Expected values are the `norm` normalizer's output for the
+        // indexed names (the sparse leg above checked the same values
+        // through the per-doc accessor).
+        let all_ids: Vec<u32> = (0..DOC_COUNT).collect();
+        let expected_all: Vec<Option<String>> = all_ids
+            .iter()
+            .map(|&id| Some(format!("name{id}")))
+            .collect();
+        take_subfield_whole_column_reads_for_test();
+        take_subfield_whole_dict_reads_for_test();
+        assert_eq!(
+            index.subfield_values_for_ids("NOM.raw", &all_ids),
+            Ok(Some(expected_all))
+        );
+        assert_eq!(take_subfield_whole_column_reads_for_test(), 0);
+        assert_eq!(take_subfield_whole_dict_reads_for_test(), 1);
     }
 
     #[test]

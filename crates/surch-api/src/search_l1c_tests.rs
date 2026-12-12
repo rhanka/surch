@@ -38,6 +38,9 @@ use crate::{
     },
     AppRouterState,
 };
+use surch_index::document_index::{
+    take_subfield_whole_column_reads_for_test, take_subfield_whole_dict_reads_for_test,
+};
 
 const DECES_INDEX_REAL: &str =
     include_str!("../../../tests/matchid_compat/deces/mapping_real.json");
@@ -582,7 +585,6 @@ fn threshold_docs(total: usize, matched: usize) -> Vec<(String, Value)> {
                 },
                 "PRENOM": "JEAN",
                 "SEXE": if n % 2 == 0 { "M" } else { "F" },
-                "DATE_NAISSANCE": format!("{}0101", 1950 + (n % 5)),
                 "DATE_NAISSANCE_NORM": format!("{}0101", 1950 + (n % 5)),
                 "DATE_DECES_NORM": format!("{}0601", 2000 + (n % 7)),
             });
@@ -833,6 +835,223 @@ async fn small_matched_set_builds_no_whole_index_projection() {
         assert_eq!(
             serde_json::to_value(&empty).expect("json")["hits"]["total"],
             json!({"value": 0, "relation": "eq"})
+        );
+    }
+}
+
+/// PR #32 round 2 memory discrimination (API level): a 3-document
+/// matched set, scattered across the index (first / middle / last
+/// document), over a high-cardinality `NOM.raw` column (one distinct
+/// value per unmatched document) reads no whole spilled column and —
+/// on the single-segment layout — no whole dictionary either, on BOTH
+/// the doc-values path (default routing) and the general path
+/// (streaming chunked projections). Answers stay byte-identical to
+/// the other path. On the multi-segment layout the whole-dictionary
+/// counter is not asserted: a per-document segment's one-entry
+/// dictionary is legitimately O(matched in segment).
+#[tokio::test]
+async fn sparse_matched_set_over_high_cardinality_column_reads_no_whole_dict_or_column() {
+    const TOTAL: usize = 6_000;
+    const MATCHED_AT: [usize; 3] = [0, 2_999, TOTAL - 1];
+    let docs: Vec<(String, Value)> = (0..TOTAL)
+        .map(|n| {
+            let mut source = json!({
+                "UID": format!("h{n:05}"),
+                "NOM": if MATCHED_AT.contains(&n) {
+                    "DUPONT".to_owned()
+                } else {
+                    format!("ZULU{n:05}")
+                },
+                "PRENOM": "JEAN",
+                "SEXE": if n % 2 == 0 { "M" } else { "F" },
+                "DATE_NAISSANCE_NORM": format!("{}0101", 1950 + (n % 5)),
+                "DATE_DECES_NORM": format!("{}0601", 2000 + (n % 7)),
+            });
+            if n % 11 != 5 {
+                source["COMMUNE_NAISSANCE"] = json!(["Paris", "Lyon", "Ajaccio", "Bastia"][n % 4]);
+            }
+            (format!("h{n:05}"), source)
+        })
+        .collect();
+    let indices = vec![INDEX.to_owned()];
+    // `size: 0` doc-values shape, aggregations on the high-cardinality
+    // column only (other columns' tiny dictionaries would legitimately
+    // take the bounded whole-dict read).
+    let agg_body = json!({
+        "track_total_hits": true, "size": 0,
+        "query": {"match": {"NOM": "dupont"}},
+        "sort": [{"_score": "desc"}],
+        "aggs": {
+            "bucketResults": {"composite": {"size": 100, "sources": [
+                {"nom": {"terms": {"field": "NOM.raw"}}},
+            ]}},
+            "nom_card": {"cardinality": {"field": "NOM.raw"}},
+            "names": {"terms": {"field": "NOM.raw"}},
+        },
+    });
+    for layout in [Layout::DiskBackedWithDeletes, Layout::DiskMultiSegment] {
+        let single_segment = matches!(layout, Layout::DiskBackedWithDeletes);
+        let state = build(layout, &docs, &[]).await;
+        let (reference, fast, served) = both_paths(&state, &agg_body);
+        assert_eq!(fast, reference, "{layout:?}: {agg_body}");
+        assert!(served, "{layout:?}: forced doc values declined");
+        let parsed: Value = serde_json::from_str(&fast).expect("json");
+        assert_eq!(parsed["hits"]["total"]["value"], json!(3), "{layout:?}");
+        assert_eq!(
+            parsed["aggregations"]["nom_card"]["value"],
+            json!(1),
+            "{layout:?}"
+        );
+        assert_eq!(
+            parsed["aggregations"]["bucketResults"]["buckets"],
+            json!([{"key": {"nom": "dupont"}, "doc_count": 3}]),
+            "{layout:?}: {parsed}"
+        );
+
+        // Default routing (doc values): selective reads only.
+        let request = parse_search_request(&agg_body.to_string()).expect("valid");
+        take_doc_values_aggs_served_for_test();
+        take_subfield_projections_for_test();
+        take_subfield_whole_column_reads_for_test();
+        take_subfield_whole_dict_reads_for_test();
+        let default = serialized(run_search(&state, &indices, &request));
+        assert_eq!(default, reference, "{layout:?}: default routing");
+        assert_eq!(take_doc_values_aggs_served_for_test(), 1, "{layout:?}");
+        assert_eq!(take_subfield_projections_for_test(), 0, "{layout:?}");
+        assert_eq!(
+            take_subfield_whole_column_reads_for_test(),
+            0,
+            "{layout:?}: whole spilled column materialised for a 3-document set"
+        );
+        if single_segment {
+            assert_eq!(
+                take_subfield_whole_dict_reads_for_test(),
+                0,
+                "{layout:?}: whole high-cardinality dictionary rebuilt for a 3-document set"
+            );
+        }
+
+        // General path (doc values off, sort + agg on NOM.raw, hits):
+        // chunked streaming projections, still no whole reads.
+        let body = json!({
+            "query": {"match": {"NOM": "dupont"}},
+            "sort": [{"NOM.raw": "asc"}], "size": 10, "track_total_hits": true,
+            "aggs": {"names": {"terms": {"field": "NOM.raw"}}},
+        });
+        let request = parse_search_request(&body.to_string()).expect("valid");
+        set_doc_values_aggs_override_for_test(Some(false));
+        take_subfield_projections_for_test();
+        take_subfield_reads_for_test();
+        take_subfield_whole_column_reads_for_test();
+        take_subfield_whole_dict_reads_for_test();
+        let response = run_search_checked(&state, &indices, &request)
+            .expect("the general path answers over the matched set");
+        set_doc_values_aggs_override_for_test(None);
+        assert_eq!(take_subfield_projections_for_test(), 0, "{layout:?}");
+        assert!(
+            take_subfield_reads_for_test() >= 1,
+            "{layout:?}: bounded streaming column read expected"
+        );
+        assert_eq!(
+            take_subfield_whole_column_reads_for_test(),
+            0,
+            "{layout:?}: general path materialised a whole spilled column"
+        );
+        if single_segment {
+            assert_eq!(
+                take_subfield_whole_dict_reads_for_test(),
+                0,
+                "{layout:?}: general path rebuilt the whole dictionary"
+            );
+        }
+        let value = serde_json::to_value(&response).expect("json");
+        assert_eq!(
+            value["hits"]["total"],
+            json!({"value": 3, "relation": "eq"}),
+            "{value}"
+        );
+        assert_eq!(
+            value["aggregations"]["names"]["buckets"],
+            json!([{"key": "dupont", "doc_count": 3}]),
+            "{value}"
+        );
+    }
+}
+
+/// PR #32 round 2: the threshold generator really leaves
+/// `DATE_NAISSANCE` missing (requests `n % 13 == 6`) — before the fix
+/// the field was set unconditionally in the base JSON and merely
+/// re-set by the conditional, so the missing-value case was never
+/// exercised — and a large DENSE matched set (every document) keeps
+/// byte-identical composite pages with missing birth dates dropped.
+#[tokio::test]
+async fn dense_matched_set_and_missing_birth_dates_equal_the_source_path() {
+    for (n, (_, source)) in threshold_docs(50, 0).iter().enumerate() {
+        assert_eq!(
+            source.get("DATE_NAISSANCE").is_none(),
+            n % 13 == 6,
+            "doc {n}: DATE_NAISSANCE presence"
+        );
+    }
+    let docs = threshold_docs(3_000, 3_000);
+    let indices = vec![INDEX.to_owned()];
+    for layout in [Layout::SingleRamWithDeletes, Layout::DiskMultiSegment] {
+        let state = build(layout, &docs, &[]).await;
+        let mut after: Option<Value> = None;
+        for page in 0..10 {
+            let body = threshold_body(0.0, after.as_ref());
+            let (reference, fast, served) = both_paths(&state, &body);
+            assert_eq!(fast, reference, "{layout:?} page {page}: {body}");
+            assert!(served, "{layout:?} page {page}");
+            let request = parse_search_request(&body.to_string()).expect("valid");
+            take_doc_values_aggs_served_for_test();
+            let default = serialized(run_search(&state, &indices, &request));
+            assert_eq!(
+                default, reference,
+                "{layout:?} page {page}: default routing"
+            );
+            assert_eq!(
+                take_doc_values_aggs_served_for_test(),
+                1,
+                "{layout:?} page {page}"
+            );
+            let parsed: Value = serde_json::from_str(&default).expect("json");
+            assert_eq!(parsed["hits"]["total"]["value"], json!(3_000), "{layout:?}");
+            match parsed["aggregations"]["bucketResults"].get("after_key") {
+                Some(key) => after = Some(key.clone()),
+                None => break,
+            }
+            assert!(page < 9, "{layout:?}: composite paging never ended");
+        }
+    }
+}
+
+/// PR #32 round 2: a sparse composite over TOP-LEVEL fields (term
+/// dictionary x postings, visits grouped by term — out of doc order)
+/// fills its compact ordinals by prefix ranking and answers
+/// byte-identically to the general path. Complements the sub-field
+/// tests, whose column walk visits in doc order (synchronized walk).
+#[tokio::test]
+async fn sparse_term_source_composite_equals_the_source_path() {
+    let docs = corpus(300);
+    let body = json!({
+        "track_total_hits": true, "size": 0,
+        "query": {"match": {"NOM": "dupont"}},
+        "aggs": {"buckets": {"composite": {"size": 100, "sources": [
+            {"sex": {"terms": {"field": "SEXE"}}},
+            {"age": {"terms": {"field": "AGE_DECES"}}},
+        ]}}},
+    });
+    for layout in [Layout::SingleRamWithDeletes, Layout::DiskMultiSegment] {
+        let state = build(layout, &docs, &[]).await;
+        let (reference, fast, served) = both_paths(&state, &body);
+        assert_eq!(fast, reference, "{layout:?}: {body}");
+        assert!(served, "{layout:?}: forced doc values declined");
+        let parsed: Value = serde_json::from_str(&fast).expect("json");
+        let total = parsed["hits"]["total"]["value"].as_u64().expect("total");
+        assert!(
+            (1..150).contains(&total),
+            "{layout:?}: expected a sparse matched set, got {total}"
         );
     }
 }
