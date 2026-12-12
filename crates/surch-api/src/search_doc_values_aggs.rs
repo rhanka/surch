@@ -31,14 +31,13 @@ use surch_index::mapping::IndexMapping;
 
 use super::{
     below_min_score, build_hit, build_search_response_with_total, candidate_set_is_exact,
-    composite_after_terms, constant_match_all_score, constant_wrapper_prices_exactly,
-    date_value_epoch_days, finish_composite_aggregation, finish_date_histogram_aggregation,
-    finish_terms_aggregation, is_default_score_sort, matches_every_document, posting_candidates,
-    record_terms_count, resolve_total_hits, round_days_to_interval, score_for_query,
-    scoring_needs_source, AggResult, AggSpec, AggregationResults, CandidateCtx, Candidates,
-    CompositeCounts, CompositeSource, CompositeSourceKind, FieldValueView, OpenSearchError,
-    ScoringArena, SearchRequest, SearchResponse, SearchScoringContext, SubfieldProjections,
-    TermsKey, MILLIS_PER_DAY,
+    composite_after_terms, date_value_epoch_days, finish_composite_aggregation,
+    finish_date_histogram_aggregation, finish_terms_aggregation, is_default_score_sort,
+    matches_every_document, posting_candidates, record_terms_count, resolve_total_hits,
+    round_days_to_interval, score_for_query, scoring_needs_source, AggResult, AggSpec,
+    AggregationResults, CandidateCtx, Candidates, CompositeCounts, CompositeSource,
+    CompositeSourceKind, FieldValueView, OpenSearchError, ScoringArena, SearchRequest,
+    SearchResponse, SearchScoringContext, SubfieldProjections, TermsKey, MILLIS_PER_DAY,
 };
 use crate::state::{AppState, DocBitSet, DocValueKind, IndexReader};
 
@@ -145,6 +144,10 @@ thread_local! {
     static DOC_VALUES_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Number of requests this path answered on this thread.
     static DOC_VALUES_SERVED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Number of requests the PR #33 whole-index shortcut answered on this
+    /// thread (a subset of [`DOC_VALUES_SERVED`]).
+    static WHOLE_INDEX_SHORTCUT_SERVED: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
     /// Composite ordinal layouts built on this thread since the last
     /// take: `(dense, compact)` — PR #32 round 3 counter proving large
     /// matched sets take main's dense layout and small sets the
@@ -160,6 +163,13 @@ pub(crate) fn set_doc_values_aggs_override_for_test(mode: Option<bool>) {
 #[cfg(test)]
 pub(crate) fn take_doc_values_aggs_served_for_test() -> u64 {
     DOC_VALUES_SERVED.with(|cell| cell.replace(0))
+}
+
+/// Test hook: requests the PR #33 whole-index shortcut served on this
+/// thread since the last call.
+#[cfg(test)]
+pub(crate) fn take_whole_index_shortcut_served_for_test() -> u64 {
+    WHOLE_INDEX_SHORTCUT_SERVED.with(|cell| cell.replace(0))
 }
 
 /// Test hook: `(dense, compact)` composite ordinal layouts built on
@@ -184,6 +194,15 @@ fn record_served() {
     metrics::counter!("surch_aggs_doc_values_total").increment(1);
     #[cfg(test)]
     DOC_VALUES_SERVED.with(|cell| cell.set(cell.get() + 1));
+}
+
+/// PR #33: one request answered by the whole-index shortcut
+/// ([`super::whole_index_shortcut_score`]) instead of hydrating the whole
+/// index for hits.
+fn record_shortcut_served() {
+    metrics::counter!("surch_aggs_doc_values_shortcut_total").increment(1);
+    #[cfg(test)]
+    WHOLE_INDEX_SHORTCUT_SERVED.with(|cell| cell.set(cell.get() + 1));
 }
 
 /// Where an aggregated field's values are read from: the sub-field column
@@ -223,12 +242,8 @@ fn source_field(source: &CompositeSource) -> &str {
 /// window is then the first matched ids, hydrated only for the page —
 /// the general path materialised the whole index for such a request).
 /// `constant_score` / `scoring_enabled` are the ones
-/// [`super::run_search_paths`] computed for the request; the wrappers
-/// [`super::constant_match_all_score`] prices but that pair does not
-/// (a `function_score` without functions around an empty `bool`, a pure
-/// `must` `bool` — the deces-backend whole-index shape) are re-priced
-/// here, and only here: every other path keeps `constant_score`. When it
-/// declines after resolving the query's candidate set, that set is left in
+/// [`super::run_search_paths`] computed for the request. When it declines
+/// after resolving the query's candidate set, that set is left in
 /// `resolved` for the general path to reuse (no second resolution).
 pub(super) fn run_doc_values_aggregations(
     state: &AppState,
@@ -251,24 +266,31 @@ pub(super) fn run_doc_values_aggregations(
     let query = request.query.as_ref();
     let min_score = request.min_score.filter(|_| scoring_enabled);
     let every_document = query.is_none_or(matches_every_document);
-    // PR #33 and its review (P1-2, P1-4): the score the general path gives
-    // EVERY document of such a match. `constant_score` already prices
-    // `match_all` and what [`matches_every_document`] admits without scoring,
-    // and the wrappers the general path leaves to the scorer (`bool` /
-    // `function_score` around a match-all, the deces-backend
-    // `bool.must[function_score.query.bool.must[]]`) are re-priced here, and
-    // only here: every other path keeps `constant_score`, and the price is
-    // main's (so a declared `function_score.min_score` does not disable
-    // scoring outside this shortcut). [`constant_wrapper_prices_exactly`] is
-    // the stricter gate: a shape whose per-document score this path cannot
-    // vouch for (a FILTER-only or multi-`must` `bool`, a declared-but-unmet
-    // `minimum_should_match`, a `function_score.min_score`) keeps the general
-    // path unchanged.
-    let constant = if query.is_none_or(constant_wrapper_prices_exactly) {
-        constant_score.or_else(|| query.and_then(constant_match_all_score))
+    // PR #33 (additive): main serves hits here only for a query whose
+    // constant score it already priced (`constant_score.is_some()`), so a
+    // whole-index wrapper the general path leaves to the scorer
+    // (`bool.must[match_all]`, the deces-backend
+    // `bool.must[function_score.query.bool.must[]]`) hydrated the whole
+    // index to compute a score it could have known. The shortcut prices
+    // exactly those shapes ([`super::whole_index_shortcut_score`], which
+    // declines every other query and needs hits, no `min_score`, the default
+    // `_score` order and no highlight), so the gate below serves them and
+    // every other request keeps main's decision. Where main already priced
+    // the wrapper itself (`function_score` over a match-all, review P1-5),
+    // the decision does not change either: only the value becomes the
+    // general scorer's own fold. Nothing else changes: the body below reads
+    // `constant_score`, which now carries that price.
+    let shortcut = if request.size != Some(0)
+        && request.min_score.is_none()
+        && request.highlight.is_none()
+        && is_default_score_sort(&request.sort)
+    {
+        query.and_then(super::whole_index_shortcut_score)
     } else {
         None
     };
+    let shortcut_served = shortcut.is_some();
+    let constant_score = shortcut.or(constant_score);
     // A request that returns hits is served here only when the hit order
     // needs no scoring pass: whole-index match, one constant score (so
     // every document ties and the page is the first matched ids in
@@ -277,7 +299,7 @@ pub(super) fn run_doc_values_aggregations(
     // general path unchanged.
     if request.size != Some(0)
         && !(every_document
-            && constant.is_some()
+            && constant_score.is_some()
             && is_default_score_sort(&request.sort)
             && request.highlight.is_none())
     {
@@ -287,7 +309,7 @@ pub(super) fn run_doc_values_aggregations(
     if !every_document && !query.is_some_and(|query| candidate_set_is_exact(query, &ctx)) {
         return Ok(None);
     }
-    let score_each = min_score.is_some() && constant.is_none();
+    let score_each = min_score.is_some() && constant_score.is_none();
     if score_each && query.is_some_and(|query| scoring_needs_source(query, &ctx)) {
         return Ok(None);
     }
@@ -362,7 +384,7 @@ pub(super) fn run_doc_values_aggregations(
             }
 
             if let Some(min) = min_score {
-                match (constant, query) {
+                match (constant_score, query) {
                     (Some(constant), _) => {
                         if below_min_score(constant, min) {
                             matched = DocBitSet::with_len(matched.len());
@@ -424,6 +446,9 @@ pub(super) fn run_doc_values_aggregations(
             }
 
             record_served();
+            if shortcut_served {
+                record_shortcut_served();
+            }
             let total = matched.count();
             // Hits (size > 0 gate above): every matched document carries
             // the same constant score, so the general path's stable
@@ -434,7 +459,7 @@ pub(super) fn run_doc_values_aggregations(
             } else {
                 let from = usize::try_from(request.from.unwrap_or(0)).unwrap_or(usize::MAX);
                 let size = usize::try_from(request.size.unwrap_or(10)).unwrap_or(usize::MAX);
-                let score = match (scoring_enabled, constant) {
+                let score = match (scoring_enabled, constant_score) {
                     (true, score) => score,
                     (false, _) => None,
                 };
@@ -461,7 +486,7 @@ pub(super) fn run_doc_values_aggregations(
             // As the general path: `max_score` over the whole matched
             // set (here the constant score), `null` when scoring is off
             // or nothing matched; `size: 0` keeps `null`.
-            response.hits.max_score = match (scoring_enabled, constant, total) {
+            response.hits.max_score = match (scoring_enabled, constant_score, total) {
                 (true, Some(score), total) if total > 0 && request.size != Some(0) => Some(score),
                 _ => None,
             };
