@@ -1051,8 +1051,9 @@ fn constant_match_all_score_f32(query: &SearchQuery, boost: f32) -> Option<f32> 
 /// folded, and the folded one is what the general path reports as `_score`
 /// and `max_score`. The one wrapper main prices itself (`function_score`
 /// chains over `match_all`: the only accepted root `is_scoring_query` does
-/// not send to the scorer) accumulates the same boosts in the same order, so
-/// both values coincide there and the branch changes no byte.
+/// not send to the scorer) never reaches this price: a caller consults it
+/// only where main priced nothing, so main's own value — top-down, `-0.0`
+/// and `NaN` included — stays the answer.
 fn whole_index_shortcut_score(query: &SearchQuery) -> Option<f64> {
     // A root `match_all` is a shape main already prices
     // ([`constant_match_all_score`], `constant_score` in
