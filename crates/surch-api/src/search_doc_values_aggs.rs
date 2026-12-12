@@ -42,8 +42,21 @@ use super::{
 use crate::state::{AppState, DocBitSet, DocValueKind, IndexReader};
 
 /// Up to this many matched documents the general path (hydrate + read
-/// `_source`) is cheaper than walking a field's whole column / postings.
-const DOC_VALUES_MIN_MATCHED: u64 = 2_048;
+/// `_source`) is cheaper than walking a field's whole column / postings
+/// — for fields read from the term dictionary x postings. Aggregations
+/// whose fields ALL have write-time sub-field columns bypass the
+/// threshold: declining them sent small sets to the general path,
+/// which built a whole-index projection map per sub-field (28.9 M
+/// entries for the 509-document matchID `/agg` request — the fewer
+/// documents matched, the more memory it cost). The general path now
+/// reads those values per matched id for small sets too, so either
+/// way a small set costs O(matched + buckets), never O(index).
+///
+/// PR #32 round 3: this is the single small-set gate
+/// ([`super::SMALL_MATCHED_SET_MAX`]). Above it, the doc-values walks
+/// below are exactly main's (whole-column code mapping, dense
+/// ordinals); at or below it they run the selective readers.
+const DOC_VALUES_MIN_MATCHED: u64 = super::SMALL_MATCHED_SET_MAX;
 
 /// Composite sources served here (the tuple of per-source key ids is packed
 /// in a `u128`).
@@ -131,6 +144,11 @@ thread_local! {
     static DOC_VALUES_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Number of requests this path answered on this thread.
     static DOC_VALUES_SERVED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Composite ordinal layouts built on this thread since the last
+    /// take: `(dense, compact)` — PR #32 round 3 counter proving large
+    /// matched sets take main's dense layout and small sets the
+    /// compact one.
+    static DOC_ORDINALS_LAYOUTS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 #[cfg(test)]
@@ -141,6 +159,13 @@ pub(crate) fn set_doc_values_aggs_override_for_test(mode: Option<bool>) {
 #[cfg(test)]
 pub(crate) fn take_doc_values_aggs_served_for_test() -> u64 {
     DOC_VALUES_SERVED.with(|cell| cell.replace(0))
+}
+
+/// Test hook: `(dense, compact)` composite ordinal layouts built on
+/// this thread since the last call (PR #32 round 3).
+#[cfg(test)]
+pub(crate) fn take_doc_ordinal_layouts_for_test() -> (u64, u64) {
+    DOC_ORDINALS_LAYOUTS.with(|cell| cell.replace((0, 0)))
 }
 
 fn override_mode() -> Option<bool> {
@@ -166,7 +191,7 @@ type DocValuesSource = Option<DocValueKind>;
 
 fn doc_values_source(reader: &IndexReader<'_>, field: &str) -> Option<DocValuesSource> {
     if field.contains('.') {
-        // `collect_subfield_projections`: only dotted paths are sub-fields;
+        // The general path's matched projections: only dotted paths are sub-fields;
         // without a column the general path reads the parent `_source`.
         return reader.has_subfield_column(field).then_some(None);
     }
@@ -302,7 +327,14 @@ pub(super) fn run_doc_values_aggregations(
                 None => reader.live_doc_bitset(),
                 Some(candidates) => reader.live_bitset_of(candidates.ids.iter().copied()),
             };
-            if !forced && matched.count() <= DOC_VALUES_MIN_MATCHED {
+            // Below the threshold the general path (hydrate the matched
+            // documents, read their values) is cheaper — except when
+            // every aggregated field has a write-time column: those
+            // walks read segment columns over the matched set only, and
+            // declining them used to cost a whole-index projection map.
+            // Above the threshold this path runs exactly as on main.
+            let all_subfield_columns = sources.values().all(|source| source.is_none());
+            if !forced && !all_subfield_columns && matched.count() <= DOC_VALUES_MIN_MATCHED {
                 return Ok(None);
             }
 
@@ -433,19 +465,47 @@ struct Scope<'m> {
     walks: FieldWalks<'m>,
 }
 
+/// Per-document composite ordinals (ordinal plus one, `0` = no value),
+/// in one of two layouts chosen by matched-set SIZE (PR #32 round 3):
+/// `Dense` is indexed directly by doc id — O(1) per visit, exactly
+/// main's access pattern, used for every matched set above
+/// [`DOC_VALUES_MIN_MATCHED`]; `Compact` is aligned with the ascending
+/// matched ids — one entry per matched document, used only for small
+/// sets (at most `DOC_VALUES_MIN_MATCHED`) where a dense array would
+/// cost O(index) for O(matched) results.
+#[derive(Clone)]
+enum DocOrdinals {
+    Dense(Vec<u32>),
+    Compact(Vec<u32>),
+}
+
+impl DocOrdinals {
+    /// The ordinal plus one stored for `doc`, the `slot`-th matched
+    /// document (ascending) and `doc` itself — the layout decides
+    /// which coordinate indexes it. `0` when out of range.
+    fn at(&self, doc: u32, slot: usize) -> u32 {
+        match self {
+            DocOrdinals::Dense(by_doc) => by_doc.get(doc as usize).copied().unwrap_or(0),
+            DocOrdinals::Compact(by_slot) => by_slot.get(slot).copied().unwrap_or(0),
+        }
+    }
+}
+
 /// The values of one field over the matched documents: per ordinal value
-/// its document count and, for a composite source, each document's
-/// ordinal plus one (`0` = no value). Clones share the buffers.
+/// its document count and, for a composite source, each MATCHED
+/// document's ordinal plus one (`0` = no value) in the layout
+/// [`DocOrdinals`] selects for the set's size. Clones share the
+/// buffers.
 #[derive(Clone)]
 struct FieldWalk {
     values: Rc<Vec<Value>>,
     counts: Rc<Vec<u64>>,
-    doc_ordinals: Option<Rc<Vec<u32>>>,
+    doc_ordinals: Option<Rc<DocOrdinals>>,
 }
 
 impl FieldWalk {
     /// Heap bytes of the value and count tables, string bytes included
-    /// (the dense ordinals have their own bound).
+    /// (the per-document ordinals have their own bound).
     fn memo_bytes(&self) -> usize {
         let strings: usize = self
             .values
@@ -480,9 +540,12 @@ struct FieldReads {
 /// Per-request memo of [`FieldWalk`]s.
 ///
 /// A walk stays in the memo only while a later aggregation of the request
-/// reads its field, and keeps its per-document ordinals (one dense `u32`
-/// per index document) only while a later composite source reads it. The
-/// dense arrays alive at once never exceed the unmemoised path's peak (one
+/// reads its field, and keeps its per-document ordinals ([`DocOrdinals`]:
+/// one `u32` per matched document for a small set, or per index
+/// document (main's dense layout) for a large one) only while a later
+/// composite source
+/// reads it. The ordinal arrays alive at once never exceed the
+/// unmemoised path's peak (one
 /// per source of the composite being counted): at most
 /// `max_kept_ordinals` (the largest composite's source count) are kept
 /// between aggregations, and those of fields a composite does not read are
@@ -533,7 +596,7 @@ impl<'r> FieldWalks<'r> {
         self.done.borrow().values().map(FieldWalk::memo_bytes).sum()
     }
 
-    /// Dense ordinal arrays held by the memo.
+    /// Ordinal arrays held by the memo.
     fn kept_ordinals(&self) -> usize {
         self.done
             .borrow()
@@ -630,7 +693,7 @@ fn walk_field(
         return Ok(Some(FieldWalk {
             values: Rc::new(Vec::new()),
             counts: Rc::new(Vec::new()),
-            doc_ordinals: with_ordinals.then(|| Rc::new(Vec::new())),
+            doc_ordinals: with_ordinals.then(|| Rc::new(DocOrdinals::Compact(Vec::new()))),
         }));
     }
     if let (true, false, Some(kind)) = (scope.whole_index, with_ordinals, source) {
@@ -643,16 +706,78 @@ fn walk_field(
         }
     }
     let mut counts: Vec<u64> = Vec::new();
-    let mut doc_ordinals = with_ordinals.then(|| vec![0u32; matched.len() as usize]);
+    // Per-document ordinals (PR #32 round 3), layout by matched-set
+    // SIZE: large sets (more than `DOC_VALUES_MIN_MATCHED`) keep
+    // main's dense array indexed directly by doc id — O(1) per visit,
+    // no temporary matched-id vector and no per-visit search,
+    // exactly main's pattern. Small sets keep one entry per matched
+    // document, filled by a synchronized walk of the ascending
+    // matched ids against the visits (the sub-field column walk
+    // visits in ascending order): the cursor advances monotonically,
+    // with no matched-id vector and no binary search. The
+    // term-dictionary walk visits grouped by term — out of doc
+    // order — so the first backwards visit switches the filler to
+    // O(1) ranking by bitset prefix popcounts (8 bytes per 64 slots,
+    // built once for the walk), still without a matched-id vector.
+    let dense = with_ordinals && matched.count() > DOC_VALUES_MIN_MATCHED;
+    #[cfg(test)]
+    if with_ordinals {
+        DOC_ORDINALS_LAYOUTS.with(|cell| {
+            let (dense_count, compact_count) = cell.get();
+            cell.set(if dense {
+                (dense_count + 1, compact_count)
+            } else {
+                (dense_count, compact_count + 1)
+            });
+        });
+    }
+    let mut ordinals_buf: Option<Vec<u32>> = with_ordinals.then(|| {
+        if dense {
+            vec![0u32; matched.len() as usize]
+        } else {
+            vec![0u32; matched.count() as usize]
+        }
+    });
+    let mut cursor = matched.iter().peekable();
+    let mut cursor_slot = 0_usize;
+    let mut last_doc: Option<u32> = None;
+    let mut prefix_counts: Option<Vec<u64>> = None;
     let Some(values) = reader.for_each_doc_value(field, source, matched, |doc, ordinal| {
         let slot = ordinal as usize;
         if slot >= counts.len() {
             counts.resize(slot + 1, 0);
         }
         counts[slot] += 1;
-        if let Some(doc_ordinals) = doc_ordinals.as_mut() {
-            doc_ordinals[doc as usize] = ordinal + 1;
+        if let Some(buf) = ordinals_buf.as_mut() {
+            if dense {
+                buf[doc as usize] = ordinal + 1;
+            } else if prefix_counts.is_some() {
+                let slot = matched.rank_with_prefix(prefix_counts.as_ref().expect("built"), doc);
+                buf[slot] = ordinal + 1;
+            } else if last_doc == Some(doc) {
+                // A repeated visit for the same document overwrites
+                // the slot the synchronized walk just filled.
+                if cursor_slot > 0 {
+                    buf[cursor_slot - 1] = ordinal + 1;
+                }
+            } else if last_doc.is_some_and(|last| doc < last) {
+                let prefix = matched.prefix_counts();
+                let slot = matched.rank_with_prefix(&prefix, doc);
+                buf[slot] = ordinal + 1;
+                prefix_counts = Some(prefix);
+            } else {
+                while cursor.peek().is_some_and(|&next| next < doc) {
+                    cursor.next();
+                    cursor_slot += 1;
+                }
+                if cursor.peek() == Some(&doc) {
+                    cursor.next();
+                    buf[cursor_slot] = ordinal + 1;
+                    cursor_slot += 1;
+                }
+            }
         }
+        last_doc = Some(doc);
     })?
     else {
         return Ok(None);
@@ -661,7 +786,13 @@ fn walk_field(
     Ok(Some(FieldWalk {
         values: Rc::new(values),
         counts: Rc::new(counts),
-        doc_ordinals: doc_ordinals.map(Rc::new),
+        doc_ordinals: ordinals_buf.map(|buf| {
+            Rc::new(if dense {
+                DocOrdinals::Dense(buf)
+            } else {
+                DocOrdinals::Compact(buf)
+            })
+        }),
     }))
 }
 
@@ -764,15 +895,17 @@ struct SourceKeys {
     keys: Vec<(TermsKey, Value)>,
     /// Ordinal -> rank plus one (`0`: no key).
     ordinal_keys: Vec<u32>,
-    /// Per document, its ordinal plus one (`0`: no value).
-    doc_ordinals: Rc<Vec<u32>>,
+    /// Per-document ordinal plus one (`0`: no value), in the layout
+    /// the walk's matched-set size chose ([`DocOrdinals`]).
+    doc_ordinals: Rc<DocOrdinals>,
 }
 
 impl SourceKeys {
-    /// The document's rank plus one, `0` when it has none.
-    fn doc_key(&self, doc: u32) -> u32 {
-        match self.doc_ordinals.get(doc as usize) {
-            Some(&ordinal) if ordinal != 0 => self.ordinal_keys[(ordinal - 1) as usize],
+    /// The matched document `doc` at ascending matched `slot`'s rank
+    /// plus one, `0` when it has none.
+    fn doc_key(&self, doc: u32, slot: usize) -> u32 {
+        match self.doc_ordinals.at(doc, slot) {
+            ordinal if ordinal != 0 => self.ordinal_keys[(ordinal - 1) as usize],
             _ => 0,
         }
     }
@@ -924,11 +1057,11 @@ fn composite<'s>(
     let mut table: PackedCounts =
         HashMap::with_capacity_and_hasher(size.min(4096), BuildHasherDefault::default());
     let mut heap: BinaryHeap<u128> = BinaryHeap::new();
-    'docs: for doc in matched.iter() {
+    'docs: for (slot, doc) in matched.iter().enumerate() {
         let mut packed: u128 = 0;
         let mut greater = !has_cursor;
         for (position, source) in per_source.iter().enumerate() {
-            let key = source.doc_key(doc);
+            let key = source.doc_key(doc, slot);
             if key == 0 {
                 continue 'docs;
             }

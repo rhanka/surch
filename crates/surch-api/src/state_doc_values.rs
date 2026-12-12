@@ -302,6 +302,63 @@ impl DocBitSet {
         })
     }
 
+    /// Number of members in `[start, end)` (word popcounts over the
+    /// range only — the selective column reader asks this per segment
+    /// before streaming the members of that segment).
+    pub fn count_in(&self, start: u32, end: u32) -> u64 {
+        let end = end.min(self.len);
+        if start >= end {
+            return 0;
+        }
+        let (first, last) = ((start / 64) as usize, ((end - 1) / 64) as usize);
+        (first..=last)
+            .map(|index| {
+                let mut word = self.words[index];
+                if index == first {
+                    word &= u64::MAX << (start % 64);
+                }
+                if index == last {
+                    let top = (end - 1) % 64;
+                    if top < 63 {
+                        word &= (1u64 << (top + 1)) - 1;
+                    }
+                }
+                word.count_ones() as u64
+            })
+            .sum()
+    }
+
+    /// Prefix popcounts over the words: `prefix[w]` is the number of
+    /// members in words `[0, w)`, of length `words.len() + 1`
+    /// (8 bytes per 64 slots — the same order as the bitset itself).
+    /// Built on demand by the composite ordinal filler when visits
+    /// arrive out of ascending order (the term-dictionary walk) and a
+    /// member's slot must be ranked in O(1) without materialising the
+    /// matched ids.
+    pub(crate) fn prefix_counts(&self) -> Vec<u64> {
+        let mut prefix = Vec::with_capacity(self.words.len() + 1);
+        let mut total = 0u64;
+        prefix.push(0);
+        for &word in &self.words {
+            total += word.count_ones() as u64;
+            prefix.push(total);
+        }
+        prefix
+    }
+
+    /// Slot (0-based, ascending) of member `doc` under `prefix`
+    /// ([`Self::prefix_counts`]). `doc` must be a member (callers only
+    /// rank visited — hence matched — documents).
+    pub(crate) fn rank_with_prefix(&self, prefix: &[u64], doc: u32) -> usize {
+        let word_index = (doc / 64) as usize;
+        let below = if doc.is_multiple_of(64) {
+            0
+        } else {
+            self.words[word_index] & ((1u64 << (doc % 64)) - 1)
+        };
+        (prefix[word_index] + below.count_ones() as u64) as usize
+    }
+
     /// Members in ascending order.
     pub fn iter(&self) -> impl Iterator<Item = u32> + '_ {
         self.words.iter().enumerate().flat_map(|(index, &word)| {
@@ -339,6 +396,15 @@ mod tests {
         assert!(!set.any_in(131, 199));
         assert!(set.any_in(131, 300));
         assert!(!set.contains(250));
+        assert_eq!(set.count_in(0, 200), 5);
+        assert_eq!(set.count_in(60, 130), 2);
+        assert_eq!(set.count_in(131, 199), 0);
+        assert_eq!(set.count_in(131, 300), 1);
+        assert_eq!(set.count_in(200, 100), 0);
+        let prefix = set.prefix_counts();
+        for (slot, doc) in [0, 63, 64, 130, 199].iter().enumerate() {
+            assert_eq!(set.rank_with_prefix(&prefix, *doc), slot, "doc {doc}");
+        }
     }
 
     #[test]
