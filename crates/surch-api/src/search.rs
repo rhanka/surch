@@ -24,8 +24,9 @@ use crate::{
     index::validate_index_name,
     scroll::{parse_scroll_ttl, ScrollContext},
     state::{
-        prefix_in_window, prefix_is_exact, AppState, DocValueKind, FieldScoringStats,
-        FuzzyTokenExpansion, IndexReader, StoredDocument, TermScoringView,
+        intersect_prefix, prefix_in_window, prefix_is_exact, sorted_intersection, sorted_union,
+        AppState, DocValueKind, FieldScoringStats, FuzzyTokenExpansion, IndexReader,
+        StoredDocument, TermScoringView,
     },
     topn::TopN,
     OpenSearchError,
@@ -728,12 +729,13 @@ fn fuzzy_config(
 /// matches. Outside `within` the set is unspecified — callers intersect
 /// with `within` anyway.
 struct Candidates {
-    ids: BTreeSet<u32>,
+    /// Ascending, unique internal document ids.
+    ids: Vec<u32>,
     exact: bool,
 }
 
 impl Candidates {
-    fn exact(ids: BTreeSet<u32>) -> Self {
+    fn exact(ids: Vec<u32>) -> Self {
         Self { ids, exact: true }
     }
 }
@@ -1029,13 +1031,43 @@ fn term_scan_source_check_max() -> usize {
     TERM_SCAN_SOURCE_CHECK_MAX
 }
 
-fn intersect_candidates(left: BTreeSet<u32>, right: BTreeSet<u32>) -> BTreeSet<u32> {
-    let (small, large) = if left.len() <= right.len() {
-        (left, right)
-    } else {
-        (right, left)
+#[cfg(test)]
+thread_local! {
+    static WRITTEN_ORDER_CANDIDATES: std::cell::Cell<bool> = const {
+        std::cell::Cell::new(false)
     };
-    small.into_iter().filter(|id| large.contains(id)).collect()
+}
+
+fn cost_led_candidates() -> bool {
+    #[cfg(test)]
+    if WRITTEN_ORDER_CANDIDATES.get() {
+        return false;
+    }
+    true
+}
+
+fn candidate_term_hits(
+    ctx: &CandidateCtx<'_>,
+    field: &str,
+    value: &str,
+    operator: Option<MatchOperator>,
+    within: Option<&[u32]>,
+) -> Result<Vec<u32>, OpenSearchError> {
+    ctx.state
+        .with_search_reader(ctx.index, |reader| {
+            reader.map_or_else(
+                || Ok(Vec::new()),
+                |reader| {
+                    reader.candidate_term_hits(
+                        field,
+                        value,
+                        operator.map(|operator| operator == MatchOperator::And),
+                        within,
+                    )
+                },
+            )
+        })
+        .map_err(|error| term_read_error(ctx.index, field, value, error))
 }
 
 /// Resolve the postings-backed candidate set of `query` (see
@@ -1046,7 +1078,7 @@ fn intersect_candidates(left: BTreeSet<u32>, right: BTreeSet<u32>) -> BTreeSet<u
 fn posting_candidates(
     ctx: &CandidateCtx<'_>,
     query: &SearchQuery,
-    within: Option<&BTreeSet<u32>>,
+    within: Option<&[u32]>,
 ) -> Result<Option<Candidates>, OpenSearchError> {
     let (state, index) = (ctx.state, ctx.index);
     // Link lot 1: a postings-backed leaf given `within` returns only its
@@ -1058,23 +1090,10 @@ fn posting_candidates(
     // empty set) makes the enclosing intersection exact, even where the
     // unrestricted resolution would have been a superset (review of
     // 28a19e4, F1: a valid promotion, not a parity change).
-    // `within` as a sorted vector, built only when a postings leaf uses it
-    // (review F3: bool / function_score branches never need it).
-    let within_vec = std::cell::OnceCell::<Vec<u32>>::new();
-    let within_ids = || {
-        within.map(|set| {
-            within_vec
-                .get_or_init(|| set.iter().copied().collect())
-                .as_slice()
-        })
-    };
-    let restrict = |ids: Vec<u32>| -> BTreeSet<u32> {
-        match within_ids() {
-            Some(within) => crate::state::sorted_intersection(&ids, within)
-                .into_iter()
-                .collect(),
-            None => ids.into_iter().collect(),
-        }
+    let probe_within = if cost_led_candidates() { within } else { None };
+    let restrict = |ids: Vec<u32>| match within {
+        Some(within) => sorted_intersection(&ids, within),
+        None => ids,
     };
     // Optimisation #10 (beat-ES): candidate resolution + intersection works on
     // internal `u32` doc-ids (cheap integer compares, no allocation) instead of
@@ -1082,25 +1101,26 @@ fn posting_candidates(
     // — tens of thousands per clause per query on common name terms, the deces
     // 87 ms residual). Public ids are resolved only for the final top-K window.
     match query {
-        SearchQuery::Term { field, value } => Ok(Some(Candidates::exact(restrict(
-            state
-                .documents_for_term_internal_checked(index, field, value)
-                .map_err(|error| term_read_error(index, field, value, error))?,
-        )))),
+        SearchQuery::Term { field, value } => {
+            let ids = candidate_term_hits(ctx, field, value, None, probe_within)?;
+            Ok(Some(Candidates::exact(if cost_led_candidates() {
+                ids
+            } else {
+                restrict(ids)
+            })))
+        }
         SearchQuery::Match {
             field,
             value,
             operator,
-        } => Ok(Some(Candidates::exact(restrict(
-            state
-                .documents_for_match_internal_checked(
-                    index,
-                    field,
-                    value,
-                    *operator == MatchOperator::And,
-                )
-                .map_err(|error| term_read_error(index, field, value, error))?,
-        )))),
+        } => {
+            let ids = candidate_term_hits(ctx, field, value, Some(*operator), probe_within)?;
+            Ok(Some(Candidates::exact(if cost_led_candidates() {
+                ids
+            } else {
+                restrict(ids)
+            })))
+        }
         // A6 phase 2 / out-of-bounds prefix lot: an exact `prefix`
         // resolves from postings — inside the `index_prefixes` window
         // from the write-time table, outside it from the base field's
@@ -1115,26 +1135,25 @@ fn posting_candidates(
         // exact (P0), and never a silent decline to the unbounded scan.
         SearchQuery::Prefix { field, value } => {
             if let Some(set) = ctx.exact_term_prefix_set(field, value)? {
-                let ids: Vec<u32> = match within_ids() {
-                    Some(within) if within.len() < set.len() => within
-                        .iter()
-                        .copied()
-                        .filter(|id| set.contains(*id))
-                        .collect(),
-                    Some(within) => set
-                        .iter()
-                        .filter(|id| within.binary_search(id).is_ok())
-                        .collect(),
-                    None => set.iter().collect(),
-                };
-                Ok(Some(Candidates::exact(ids.into_iter().collect())))
+                Ok(Some(Candidates::exact(intersect_prefix(&set, within))))
             } else {
-                Ok(state
-                    .documents_for_prefix_internal(index, field, value)
-                    .map(|ids| Candidates {
-                        ids: restrict(ids),
-                        exact: ctx.prefix_is_exact(field, value),
-                    }))
+                let ids = if cost_led_candidates() {
+                    state
+                        .with_search_reader(index, |reader| {
+                            reader.map_or(Ok(None), |reader| {
+                                reader.candidate_prefix_hits(field, value, within)
+                            })
+                        })
+                        .map_err(|error| prefix_read_error(index, field, value, error))?
+                } else {
+                    state
+                        .documents_for_prefix_internal(index, field, value)
+                        .map(restrict)
+                };
+                Ok(ids.map(|ids| Candidates {
+                    ids,
+                    exact: ctx.prefix_is_exact(field, value),
+                }))
             }
         }
         SearchQuery::MultiMatch {
@@ -1142,18 +1161,10 @@ fn posting_candidates(
             fields,
             operator,
         } => {
-            let mut matches = BTreeSet::new();
+            let mut matches = Vec::new();
             for field in fields {
-                matches.extend(
-                    state
-                        .documents_for_match_internal_checked(
-                            index,
-                            field,
-                            query,
-                            *operator == MatchOperator::And,
-                        )
-                        .map_err(|error| term_read_error(index, field, query, error))?,
-                );
+                let ids = candidate_term_hits(ctx, field, query, Some(*operator), probe_within)?;
+                matches = sorted_union(&matches, &ids);
             }
             Ok(Some(Candidates::exact(matches)))
         }
@@ -1181,14 +1192,18 @@ fn posting_candidates(
                     value,
                     fuzzy_config(*fuzziness, *prefix_length, *max_expansions, *transpositions),
                     *operator == MatchOperator::And,
-                    within_ids(),
+                    probe_within,
                     prepared,
                 )
                 .map_err(|error| term_read_error(index, field, value, error))?;
             if let Some(expansions) = expansions {
                 ctx.fuzzy_expansions.borrow_mut().insert(key, expansions);
             }
-            Ok(Some(Candidates::exact(ids.into_iter().collect())))
+            Ok(Some(Candidates::exact(if cost_led_candidates() {
+                ids
+            } else {
+                restrict(ids)
+            })))
         }
         // MVP L1b: a term-scan filter restricted to a SMALL sibling candidate
         // set is cheaper checked on those documents' `_source` (the
@@ -1204,10 +1219,9 @@ fn posting_candidates(
             let Some(mapping) = ctx.mapping() else {
                 return Ok(None);
             };
-            let ids: Vec<u32> = within.iter().copied().collect();
             Ok(Some(Candidates::exact(
                 state
-                    .sources_with_internal_ids(index, &ids)
+                    .sources_with_internal_ids(index, within)
                     .into_iter()
                     .filter(|(_, source)| query_matches(query, source, mapping))
                     .map(|(id, _)| id)
@@ -1226,7 +1240,7 @@ fn posting_candidates(
                 return Ok(None);
             };
             if matches!(plan, RangeTermPlan::Nothing) {
-                return Ok(Some(Candidates::exact(BTreeSet::new())));
+                return Ok(Some(Candidates::exact(Vec::new())));
             }
             let (lower, upper) = plan.fst_bounds();
             let Some(ids) = state
@@ -1340,7 +1354,7 @@ fn posting_candidates(
                     // Exact unless a `must_not` (never applied here) remains.
                     if let Some(ids) = state.conjunction_leapfrog(index, &pairs) {
                         return Ok(Some(Candidates {
-                            ids: ids.into_iter().collect(),
+                            ids: restrict(ids),
                             exact: must_not.is_empty(),
                         }));
                     }
@@ -1352,7 +1366,7 @@ fn posting_candidates(
                     if all_match {
                         if let Some(ids) = state.conjunction_of_matches(index, &match_clauses) {
                             return Ok(Some(Candidates {
-                                ids: ids.into_iter().collect(),
+                                ids: restrict(ids),
                                 exact: must_not.is_empty(),
                             }));
                         }
@@ -1382,16 +1396,107 @@ fn posting_candidates(
     }
 }
 
-/// Generic `bool` candidate resolution (the leapfrog shortcuts declined).
-///
-/// Postings-backed `must` / `filter` clauses and a restricting `should`
-/// (MSM >= 1) are computed first and intersected in ascending-size order
-/// (the smallest set first keeps the running intersection small). Clauses
-/// that walk a term dictionary (`range`, geo — see [`contains_term_scan`])
-/// resolve AFTER, restricted to that running intersection (`within`), so a
-/// broad range or geo filter never drives the candidate set when a cheaper
-/// clause exists. A `match_all` required clause restricts nothing and keeps
-/// exactness. `must_not` is never applied here (superset → not exact).
+fn estimate_clause_cost(
+    ctx: &CandidateCtx<'_>,
+    reader: &IndexReader<'_>,
+    query: &SearchQuery,
+) -> Option<u64> {
+    let estimate_terms = |field: &str, value: &str, operator: Option<MatchOperator>| {
+        let terms = reader.candidate_tokens(field, value, operator.is_some());
+        let mut cost = None::<u64>;
+        for term in terms {
+            let df = reader.candidate_term_cost(field, &term).ok()?;
+            cost = Some(match cost {
+                Some(previous) if operator == Some(MatchOperator::And) => previous.min(df),
+                Some(previous) => previous.saturating_add(df),
+                None => df,
+            });
+        }
+        Some(cost.unwrap_or(0))
+    };
+    match query {
+        SearchQuery::Term { field, value } => estimate_terms(field, value, None),
+        SearchQuery::Match {
+            field,
+            value,
+            operator,
+        } => estimate_terms(field, value, Some(*operator)),
+        SearchQuery::MultiMatch {
+            query,
+            fields,
+            operator,
+        } => fields.iter().try_fold(0u64, |total, field| {
+            Some(total.saturating_add(estimate_terms(field, query, Some(*operator))?))
+        }),
+        SearchQuery::Prefix { field, value } => reader.candidate_prefix_cost(field, value),
+        SearchQuery::Fuzzy {
+            field,
+            value,
+            fuzziness,
+            prefix_length,
+            max_expansions,
+            transpositions,
+            ..
+        } => {
+            let key = fuzzy_clause_key(query)?;
+            let prepared = ctx.fuzzy_expansions.borrow().get(&key).cloned();
+            let expansions = match prepared {
+                Some(expansions) => expansions,
+                None => {
+                    let config =
+                        fuzzy_config(*fuzziness, *prefix_length, *max_expansions, *transpositions);
+                    let expansions = std::sync::Arc::new(
+                        reader
+                            .estimate_fuzzy_expansions(field, value, config)
+                            .ok()?,
+                    );
+                    ctx.fuzzy_expansions
+                        .borrow_mut()
+                        .insert(key, std::sync::Arc::clone(&expansions));
+                    expansions
+                }
+            };
+            expansions
+                .iter()
+                .flat_map(|token| &token.terms)
+                .try_fold(0u64, |total, term| {
+                    Some(total.saturating_add(reader.candidate_term_cost(field, &term.term).ok()?))
+                })
+        }
+        SearchQuery::Bool {
+            must,
+            filter,
+            should,
+            minimum_should_match,
+            ..
+        } => {
+            let required = must
+                .iter()
+                .chain(filter.iter())
+                .filter_map(|clause| estimate_clause_cost(ctx, reader, clause));
+            let should_cost = if should.is_empty() || *minimum_should_match == 0 {
+                None
+            } else if *minimum_should_match as usize == should.len() {
+                should
+                    .iter()
+                    .filter_map(|clause| estimate_clause_cost(ctx, reader, clause))
+                    .min()
+            } else {
+                should.iter().try_fold(0u64, |total, clause| {
+                    Some(total.saturating_add(estimate_clause_cost(ctx, reader, clause)?))
+                })
+            };
+            required.chain(should_cost).min()
+        }
+        SearchQuery::FunctionScore { inner, .. } => estimate_clause_cost(ctx, reader, inner),
+        _ => None,
+    }
+}
+
+/// Resolve required clauses in ascending estimated cardinality, preserving
+/// written order on ties. Term scans without a cardinality estimate run
+/// after the postings clauses and any cheaper restricting `should`. Apply
+/// MSM as a conjunction or union; `must_not` still needs a re-check.
 #[allow(clippy::too_many_arguments)]
 fn bool_generic_candidates(
     ctx: &CandidateCtx<'_>,
@@ -1400,39 +1505,41 @@ fn bool_generic_candidates(
     must_not: &[SearchQuery],
     should: &[SearchQuery],
     minimum_should_match: u32,
-    within: Option<&BTreeSet<u32>>,
+    within: Option<&[u32]>,
 ) -> Result<Option<Candidates>, OpenSearchError> {
     let mut exact = must_not.is_empty();
     let mut used_postings = false;
-    let required: Vec<&SearchQuery> = must
+    let should_restricts = !should.is_empty() && minimum_should_match >= 1;
+    let mut required: Vec<_> = must
         .iter()
         .chain(filter.iter())
         .filter(|clause| !matches!(clause, SearchQuery::MatchAll { .. }))
+        .map(|clause| (clause, None))
         .collect();
-    // P1-1: out-of-window exact prefixes resolve after the other cheap
-    // clauses (see [`is_out_of_window_exact_prefix`]).
-    let mut cheap: Vec<&SearchQuery> = Vec::new();
-    let mut deferred_prefixes: Vec<&SearchQuery> = Vec::new();
-    let mut scans: Vec<&SearchQuery> = Vec::new();
-    for clause in required {
-        if contains_term_scan(clause) {
-            scans.push(clause);
-        } else if is_out_of_window_exact_prefix(ctx, clause) {
-            deferred_prefixes.push(clause);
-        } else {
-            cheap.push(clause);
-        }
+    if cost_led_candidates() && (required.len() > 1 || (should_restricts && !required.is_empty())) {
+        ctx.state.with_search_reader(ctx.index, |reader| {
+            if let Some(reader) = reader {
+                for (clause, cost) in &mut required {
+                    *cost = estimate_clause_cost(ctx, &reader, clause);
+                }
+            }
+        });
+        required.sort_by_key(|(_, cost)| cost.unwrap_or(u64::MAX));
+    } else if !cost_led_candidates() {
+        required.sort_by_key(|(clause, _)| is_out_of_window_exact_prefix(ctx, clause));
     }
-    let should_restricts = !should.is_empty() && minimum_should_match >= 1;
+    let (required, scans): (Vec<_>, Vec<_>) = required
+        .into_iter()
+        .partition(|(clause, cost)| cost.is_some() || !contains_term_scan(clause));
     let should_scans = should_restricts && should.iter().any(contains_term_scan);
 
     // Resolve the `should` contribution: the per-clause sets when every
     // should is required (MSM == n), their union otherwise. Any unresolvable
     // should clause skips the contribution (superset; `query_matches`
     // enforces MSM).
-    let resolve_should = |within: Option<&BTreeSet<u32>>,
+    let resolve_should = |within: Option<&[u32]>,
                           exact: &mut bool|
-     -> Result<Option<Vec<BTreeSet<u32>>>, OpenSearchError> {
+     -> Result<Option<Vec<Vec<u32>>>, OpenSearchError> {
         let mut resolved = Vec::with_capacity(should.len());
         for clause in should {
             match posting_candidates(ctx, clause, within) {
@@ -1466,10 +1573,12 @@ fn bool_generic_candidates(
             } else {
                 *exact = false;
             }
-            let mut union = BTreeSet::new();
+            let mut union = Vec::new();
             for candidates in resolved {
                 union.extend(candidates.ids);
             }
+            union.sort_unstable();
+            union.dedup();
             Ok(Some(vec![union]))
         }
     };
@@ -1489,13 +1598,13 @@ fn bool_generic_candidates(
         && should
             .iter()
             .all(|clause| matches!(clause, SearchQuery::Term { .. } | SearchQuery::Match { .. }));
-    let mut running: Option<BTreeSet<u32>> = None;
-    let absorb = |running: &mut Option<BTreeSet<u32>>, current: BTreeSet<u32>| -> bool {
+    let mut running: Option<Vec<u32>> = None;
+    let absorb = |running: &mut Option<Vec<u32>>, current: Vec<u32>| -> bool {
         *running = Some(match running.take() {
-            Some(previous) => intersect_candidates(previous, current),
+            Some(previous) => sorted_intersection(&previous, &current),
             None => current,
         });
-        running.as_ref().is_some_and(BTreeSet::is_empty)
+        running.as_ref().is_some_and(Vec::is_empty)
     };
     if should_drives {
         if let Some(should_sets) = resolve_should(within, &mut exact)? {
@@ -1504,35 +1613,18 @@ fn bool_generic_candidates(
                 if absorb(&mut running, current) {
                     // Every required set is a superset of the matches
                     // within `within`: an empty intersection is exact.
-                    return Ok(Some(Candidates::exact(BTreeSet::new())));
+                    return Ok(Some(Candidates::exact(Vec::new())));
                 }
             }
         }
     }
-    for clause in cheap {
-        match posting_candidates(ctx, clause, running.as_ref().or(within)) {
+    for (clause, _) in required {
+        match posting_candidates(ctx, clause, running.as_deref().or(within)) {
             Ok(Some(candidates)) => {
                 exact &= candidates.exact;
                 used_postings = true;
                 if absorb(&mut running, candidates.ids) {
-                    return Ok(Some(Candidates::exact(BTreeSet::new())));
-                }
-            }
-            Ok(None) => exact = false,
-            Err(error) => return Err(error),
-        }
-    }
-    // P1-1: the wide out-of-window prefixes LAST among the cheap clauses:
-    // `posting_candidates` now receives the running intersection as
-    // `within`, so the prefix branch tests roaring membership against the
-    // documents still in play instead of materialising its whole set.
-    for clause in deferred_prefixes {
-        match posting_candidates(ctx, clause, running.as_ref().or(within)) {
-            Ok(Some(candidates)) => {
-                exact &= candidates.exact;
-                used_postings = true;
-                if absorb(&mut running, candidates.ids) {
-                    return Ok(Some(Candidates::exact(BTreeSet::new())));
+                    return Ok(Some(Candidates::exact(Vec::new())));
                 }
             }
             Ok(None) => exact = false,
@@ -1540,28 +1632,24 @@ fn bool_generic_candidates(
         }
     }
     if should_restricts && !should_scans && !should_drives {
-        if let Some(should_sets) = resolve_should(running.as_ref().or(within), &mut exact)? {
+        if let Some(should_sets) = resolve_should(running.as_deref().or(within), &mut exact)? {
             used_postings = true;
             for current in should_sets {
                 if absorb(&mut running, current) {
-                    return Ok(Some(Candidates::exact(BTreeSet::new())));
+                    return Ok(Some(Candidates::exact(Vec::new())));
                 }
             }
         }
     }
 
-    for clause in scans {
-        let restrict = running.as_ref().or(within);
+    for (clause, _) in scans {
+        let restrict = running.as_deref().or(within);
         match posting_candidates(ctx, clause, restrict) {
             Ok(Some(candidates)) => {
                 exact &= candidates.exact;
                 used_postings = true;
-                running = Some(match running {
-                    Some(previous) => intersect_candidates(previous, candidates.ids),
-                    None => candidates.ids,
-                });
-                if running.as_ref().is_some_and(BTreeSet::is_empty) {
-                    return Ok(Some(Candidates::exact(BTreeSet::new())));
+                if absorb(&mut running, candidates.ids) {
+                    return Ok(Some(Candidates::exact(Vec::new())));
                 }
             }
             Ok(None) => exact = false,
@@ -1569,14 +1657,11 @@ fn bool_generic_candidates(
         }
     }
     if should_scans {
-        let should_sets = resolve_should(running.as_ref().or(within), &mut exact)?;
+        let should_sets = resolve_should(running.as_deref().or(within), &mut exact)?;
         if let Some(should_sets) = should_sets {
             used_postings = true;
             for current in should_sets {
-                running = Some(match running {
-                    Some(previous) => intersect_candidates(previous, current),
-                    None => current,
-                });
+                absorb(&mut running, current);
             }
         }
     }
@@ -1596,7 +1681,7 @@ fn bool_generic_candidates(
 fn geo_candidates(
     ctx: &CandidateCtx<'_>,
     field: &str,
-    within: Option<&BTreeSet<u32>>,
+    within: Option<&[u32]>,
     inside: impl Fn(f64, f64) -> bool,
 ) -> Result<Option<Candidates>, OpenSearchError> {
     use std::ops::Bound;
@@ -2148,6 +2233,10 @@ mod doc_values_aggs;
 mod l1c_tests;
 
 #[cfg(test)]
+#[path = "search_cost_led_tests.rs"]
+mod cost_led_tests;
+
+#[cfg(test)]
 mod l1_fuzzy_full_scan_guard_tests {
     //! MVP L1 guard: no fuzzy / bool-of-fuzzy shape reaches the `_source`
     //! full scan (`full_scan_documents`, counted per thread).
@@ -2593,7 +2682,23 @@ pub fn run_search_checked(
     indices: &[String],
     request: &SearchRequest,
 ) -> Result<SearchResponse, OpenSearchError> {
-    let mut response = run_search_paths(state, indices, request)?;
+    struct RestorePhases(Option<SearchWork>);
+    impl Drop for RestorePhases {
+        fn drop(&mut self) {
+            SEARCH_PHASES.set(self.0);
+        }
+    }
+    let restore = RestorePhases(SEARCH_PHASES.replace(Some(SearchWork::default())));
+    let (response, decoded) = surch_index::postings::PostingsDecodeWork::measure(|| {
+        run_search_paths(state, indices, request)
+    });
+    let phases = SEARCH_PHASES.get().unwrap_or_default();
+    drop(restore);
+    metrics::histogram!("surch_score_ctx_load_us").record(phases.score_ctx_load_us);
+    metrics::histogram!("surch_fuzzy_expand_us").record(phases.fuzzy_expand_us);
+    metrics::histogram!("surch_postings_decoded").record(decoded.postings as f64);
+    metrics::histogram!("surch_blocks_decoded").record(decoded.blocks as f64);
+    let mut response = response?;
     // L2b: `size: 0` runs ES's `EmptyTopDocsCollectorContext`, whose max
     // score is `NaN` -> `"max_score":null` whatever matched
     // (TopDocsCollectorContext.java:447-455, 154).
@@ -2601,6 +2706,45 @@ pub fn run_search_checked(
         response.hits.max_score = None;
     }
     Ok(response)
+}
+
+#[derive(Clone, Copy, Default)]
+struct SearchWork {
+    score_ctx_load_us: f64,
+    fuzzy_expand_us: f64,
+}
+
+thread_local! {
+    static SEARCH_PHASES: std::cell::Cell<Option<SearchWork>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
+pub(crate) struct SearchPhaseTimer {
+    start: Option<Instant>,
+    field: fn(&mut SearchWork) -> &mut f64,
+}
+
+impl SearchPhaseTimer {
+    fn start(field: fn(&mut SearchWork) -> &mut f64) -> Self {
+        Self {
+            start: SEARCH_PHASES.get().map(|_| Instant::now()),
+            field,
+        }
+    }
+
+    pub(crate) fn fuzzy_expand() -> Self {
+        Self::start(|work| &mut work.fuzzy_expand_us)
+    }
+}
+
+impl Drop for SearchPhaseTimer {
+    fn drop(&mut self) {
+        if let (Some(start), Some(mut work)) = (self.start, SEARCH_PHASES.get()) {
+            *(self.field)(&mut work) += start.elapsed().as_secs_f64() * 1e6;
+            SEARCH_PHASES.set(Some(work));
+        }
+    }
 }
 
 fn run_search_paths(
@@ -4281,8 +4425,8 @@ fn run_topk_exact_prefix(
 /// identical to the full path), `total` is the post-`min_score` match count
 /// (mirroring `run_search`, which counts after its `min_score` retain), and
 /// equal scores break on ascending internal id — exactly the stable order the
-/// full path yields (its candidate `Vec` is `BTreeSet`-ascending and its
-/// score-sort is stable). Gated by the b1/b2 deces oracles.
+/// full path yields (its candidate ids are ascending and its score-sort is
+/// stable). Gated by the b1/b2 deces oracles.
 fn run_topk_exact_bool(
     state: &AppState,
     indices: &[String],
@@ -4376,14 +4520,14 @@ fn run_topk_exact_bool(
         return Ok(None);
     };
     let ids: Vec<u32> = if candidates.exact {
-        candidates.ids.into_iter().collect()
+        candidates.ids
     } else {
         // MVP L1b: the static gate is optimistic for `range` / geo clauses
         // (their exactness depends on the field mapping); when resolution
         // reports a superset, re-check the candidates on `_source` here
         // rather than resolving the whole query again in the general path.
         let mapping = ctx.mapping().cloned().unwrap_or_default();
-        let ids: Vec<u32> = candidates.ids.into_iter().collect();
+        let ids: Vec<u32> = candidates.ids;
         state
             .sources_with_internal_ids(&indices[0], &ids)
             .into_iter()
@@ -4741,7 +4885,7 @@ fn run_topk_field_sort(
     if !candidates.exact {
         return Ok(None);
     }
-    let ids: Vec<u32> = candidates.ids.into_iter().collect();
+    let ids: Vec<u32> = candidates.ids;
     metrics::histogram!("surch_dbg_fsort_candidates_us")
         .record(t_phase.elapsed().as_micros() as f64);
     metrics::histogram!("surch_dbg_fsort_matched").record(ids.len() as f64);
@@ -5414,7 +5558,7 @@ fn run_topk_keyword_sort(
         if !candidates.exact {
             return Ok(None);
         }
-        candidates.ids.into_iter().collect()
+        candidates.ids
     };
     if ids.is_empty() {
         #[cfg(test)]
@@ -6590,7 +6734,7 @@ fn match_documents_for_index_reusing(
                     ),
                 };
                 if let Some(candidates) = candidates {
-                    let ids = candidates.ids.into_iter().collect::<Vec<u32>>();
+                    let ids = candidates.ids;
                     let pairs = state.documents_with_internal_ids(index, &ids);
                     let (docs, kept): (Vec<StoredDocument>, Vec<u32>) = if candidates.exact {
                         pairs
@@ -8049,6 +8193,7 @@ impl<'a> SearchScoringContext<'a> {
         arena: &'a mut ScoringArena,
         prepared: Option<&PreparedFuzzyExpansions>,
     ) -> Result<Self, OpenSearchError> {
+        let _timer = SearchPhaseTimer::start(|work| &mut work.score_ctx_load_us);
         let mapping = reader.mapping();
         let mut field_tokens = BTreeMap::<String, BTreeSet<String>>::new();
         collect_scoring_field_tokens(query, mapping, &mut field_tokens);
