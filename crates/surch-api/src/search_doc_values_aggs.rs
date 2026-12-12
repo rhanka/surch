@@ -31,11 +31,11 @@ use surch_index::mapping::IndexMapping;
 
 use super::{
     below_min_score, build_hit, build_search_response_with_total, candidate_set_is_exact,
-    composite_after_terms, date_value_epoch_days, finish_composite_aggregation,
-    finish_date_histogram_aggregation, finish_terms_aggregation, is_default_score_sort,
-    matches_every_document, posting_candidates, record_terms_count, resolve_total_hits,
-    round_days_to_interval, score_for_query, scoring_needs_source, AggResult, AggSpec,
-    AggregationResults, CandidateCtx, Candidates, CompositeCounts, CompositeSource,
+    composite_after_terms, constant_match_all_score, date_value_epoch_days,
+    finish_composite_aggregation, finish_date_histogram_aggregation, finish_terms_aggregation,
+    is_default_score_sort, matches_every_document, posting_candidates, record_terms_count,
+    resolve_total_hits, round_days_to_interval, score_for_query, scoring_needs_source, AggResult,
+    AggSpec, AggregationResults, CandidateCtx, Candidates, CompositeCounts, CompositeSource,
     CompositeSourceKind, FieldValueView, OpenSearchError, ScoringArena, SearchRequest,
     SearchResponse, SearchScoringContext, SubfieldProjections, TermsKey, MILLIS_PER_DAY,
 };
@@ -222,8 +222,12 @@ fn source_field(source: &CompositeSource) -> &str {
 /// window is then the first matched ids, hydrated only for the page —
 /// the general path materialised the whole index for such a request).
 /// `constant_score` / `scoring_enabled` are the ones
-/// [`super::run_search_paths`] computed for the request. When it declines
-/// after resolving the query's candidate set, that set is left in
+/// [`super::run_search_paths`] computed for the request; the wrappers
+/// [`super::constant_match_all_score`] prices but that pair does not
+/// (a `function_score` without functions around an empty `bool`, a pure
+/// `must` `bool` — the deces-backend whole-index shape) are re-priced
+/// here, and only here: every other path keeps `constant_score`. When it
+/// declines after resolving the query's candidate set, that set is left in
 /// `resolved` for the general path to reuse (no second resolution).
 pub(super) fn run_doc_values_aggregations(
     state: &AppState,
@@ -246,6 +250,15 @@ pub(super) fn run_doc_values_aggregations(
     let query = request.query.as_ref();
     let min_score = request.min_score.filter(|_| scoring_enabled);
     let every_document = query.is_none_or(matches_every_document);
+    // PR #33: the score the general path gives EVERY document of such a
+    // match. `constant_score` already prices `match_all` and what
+    // [`matches_every_document`] admits without scoring; the wrappers it
+    // leaves to the scorer (`bool` / `function_score` around a match-all,
+    // the deces-backend `bool.must[function_score.query.bool.must[]]`)
+    // are constant too, and the general path hydrated the whole index for
+    // them. `None` for any shape whose per-document score is not provable
+    // constant: those keep the general path unchanged.
+    let constant = constant_score.or_else(|| query.and_then(constant_match_all_score));
     // A request that returns hits is served here only when the hit order
     // needs no scoring pass: whole-index match, one constant score (so
     // every document ties and the page is the first matched ids in
@@ -254,7 +267,7 @@ pub(super) fn run_doc_values_aggregations(
     // general path unchanged.
     if request.size != Some(0)
         && !(every_document
-            && constant_score.is_some()
+            && constant.is_some()
             && is_default_score_sort(&request.sort)
             && request.highlight.is_none())
     {
@@ -264,7 +277,7 @@ pub(super) fn run_doc_values_aggregations(
     if !every_document && !query.is_some_and(|query| candidate_set_is_exact(query, &ctx)) {
         return Ok(None);
     }
-    let score_each = min_score.is_some() && constant_score.is_none();
+    let score_each = min_score.is_some() && constant.is_none();
     if score_each && query.is_some_and(|query| scoring_needs_source(query, &ctx)) {
         return Ok(None);
     }
@@ -339,7 +352,7 @@ pub(super) fn run_doc_values_aggregations(
             }
 
             if let Some(min) = min_score {
-                match (constant_score, query) {
+                match (constant, query) {
                     (Some(constant), _) => {
                         if below_min_score(constant, min) {
                             matched = DocBitSet::with_len(matched.len());
@@ -411,7 +424,7 @@ pub(super) fn run_doc_values_aggregations(
             } else {
                 let from = usize::try_from(request.from.unwrap_or(0)).unwrap_or(usize::MAX);
                 let size = usize::try_from(request.size.unwrap_or(10)).unwrap_or(usize::MAX);
-                let score = match (scoring_enabled, constant_score) {
+                let score = match (scoring_enabled, constant) {
                     (true, score) => score,
                     (false, _) => None,
                 };
@@ -438,7 +451,7 @@ pub(super) fn run_doc_values_aggregations(
             // As the general path: `max_score` over the whole matched
             // set (here the constant score), `null` when scoring is off
             // or nothing matched; `size: 0` keeps `null`.
-            response.hits.max_score = match (scoring_enabled, constant_score, total) {
+            response.hits.max_score = match (scoring_enabled, constant, total) {
                 (true, Some(score), total) if total > 0 && request.size != Some(0) => Some(score),
                 _ => None,
             };
