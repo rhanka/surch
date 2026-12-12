@@ -2846,13 +2846,20 @@ impl SubfieldProjections {
 /// path referenced by the request's `sort` clauses or aggregations, over
 /// the MATCHED documents only.
 ///
-/// One bounded [`AppState::subfield_values_for_ids`] call per distinct
-/// dotted path, aligned with the matched documents' internal ids: the
-/// values read (and the map built) are O(matched), never O(index). The
-/// previous whole-index map (one entry per document of the index per
-/// path) OOMed a 509-document matchID `/agg` request on the 28.9 M
-/// deces index at 4608 MiB (the fewer documents match, the more memory
-/// it cost). Paths that are not stored sub-fields (top-level fields, or
+/// Fed directly by the streaming bounded reader
+/// ([`AppState::for_each_subfield_value_streaming`]), one pass per
+/// distinct dotted path over the matched documents in bounded chunks:
+/// the temporaries alive at once (the chunk's public ids, internal
+/// ids, sorted pairs; the reader's own capped code blocks) are
+/// O(chunk), and the only O(matched) structure is the returned map
+/// itself — one entry per matched document carrying a value, the same
+/// cost the pre-round-1 whole-index map had at a fully matched index,
+/// never the four id vectors plus a value vector per path that round
+/// 1 materialised simultaneously (~68 bytes per matched document on
+/// top of the map). The whole-index map it replaces OOMed a
+/// 509-document matchID `/agg` request on the 28.9 M deces index at
+/// 4608 MiB (the fewer documents match, the more memory it cost).
+/// Paths that are not stored sub-fields (top-level fields, or
 /// sub-fields on an index without an explicit multi-field mapping)
 /// contribute nothing, so the resulting map only holds the paths the
 /// query side should resolve against the A10 storage — and a stored
@@ -2913,36 +2920,57 @@ fn collect_matched_subfield_projections(
     if paths.is_empty() {
         return Ok(projections);
     }
-    let public_ids: Vec<&str> = matched_documents
-        .iter()
-        .map(|document| document.doc.id.as_str())
-        .collect();
-    let internal_ids = state.internal_doc_ids(index, &public_ids);
-    // The compacted ids in matched order, and each matched document's
-    // slot in it (`None` = the public id does not resolve in the first
-    // index, exactly the documents the whole-index map never held).
-    let mut slots: Vec<Option<usize>> = Vec::with_capacity(internal_ids.len());
-    let mut matched_ids: Vec<u32> = Vec::with_capacity(internal_ids.len());
-    for internal_id in &internal_ids {
-        slots.push(internal_id.map(|_| matched_ids.len()));
-        if let Some(internal_id) = internal_id {
-            matched_ids.push(*internal_id);
-        }
+    // Every stored path gets its entry up front, even when no matched
+    // document carries a value (the empty-entry distinction above).
+    for path in &paths {
+        projections
+            .by_field
+            .insert((*path).to_owned(), BTreeMap::new());
     }
-    for path in paths {
-        let Some(values) = state
-            .subfield_values_for_ids(index, path, &matched_ids)
-            .map_err(|error| keyword_column_error(index, &error))?
-        else {
+    // Chunked: the id vectors below live for one chunk only and are
+    // dropped before the next, so their cost never scales with the
+    // matched set. Within a chunk, `(internal id, public id)` pairs
+    // are sorted (and deduplicated: two matched documents sharing a
+    // public id resolve to one internal id and one map entry, exactly
+    // as the map-keyed predecessors behaved) and each path streams
+    // its values over them in ascending order, inserted into the map
+    // as they arrive — no per-path value vector.
+    const PROJECTION_CHUNK_DOCS: usize = 8_192;
+    for chunk in matched_documents.chunks(PROJECTION_CHUNK_DOCS) {
+        let public_ids: Vec<&str> = chunk
+            .iter()
+            .map(|document| document.doc.id.as_str())
+            .collect();
+        let internal_ids = state.internal_doc_ids(index, &public_ids);
+        let mut pairs: Vec<(u32, &str)> = public_ids
+            .iter()
+            .zip(&internal_ids)
+            .filter_map(|(&public_id, internal_id)| internal_id.map(|id| (id, public_id)))
+            .collect();
+        if pairs.is_empty() {
             continue;
-        };
-        let mut by_public_id = BTreeMap::new();
-        for (public_id, slot) in public_ids.iter().zip(slots.iter()) {
-            if let Some(Some(value)) = slot.map(|slot| &values[slot]) {
-                by_public_id.insert((*public_id).to_owned(), value.clone());
-            }
         }
-        projections.by_field.insert(path.to_owned(), by_public_id);
+        pairs.sort_unstable_by_key(|pair| pair.0);
+        pairs.dedup_by_key(|pair| pair.0);
+        let ids: Vec<u32> = pairs.iter().map(|pair| pair.0).collect();
+        for path in &paths {
+            let mut slot = 0_usize;
+            let by_public_id = projections
+                .by_field
+                .get_mut(*path)
+                .expect("stored paths were inserted above");
+            state
+                .for_each_subfield_value_streaming(index, path, &ids, |doc, value| {
+                    while slot < pairs.len() && pairs[slot].0 < doc {
+                        slot += 1;
+                    }
+                    if slot < pairs.len() && pairs[slot].0 == doc {
+                        by_public_id.insert(pairs[slot].1.to_owned(), value.to_owned());
+                        slot += 1;
+                    }
+                })
+                .map_err(|error| keyword_column_error(index, &error))?;
+        }
     }
 
     Ok(projections)

@@ -447,21 +447,46 @@ struct Scope<'m> {
     walks: FieldWalks<'m>,
 }
 
+/// Per-document composite ordinals (ordinal plus one, `0` = no value),
+/// in one of two layouts chosen by matched-set density (PR #32 round
+/// 2): `Dense` is indexed directly by doc id — O(1) per visit, the
+/// pre-round-1 access pattern, used when the matched set is at least
+/// half the index so the array is O(matched); `Compact` is aligned
+/// with the ascending matched ids — one entry per matched document,
+/// used for sparse sets where a dense array would cost O(index).
+#[derive(Clone)]
+enum DocOrdinals {
+    Dense(Vec<u32>),
+    Compact(Vec<u32>),
+}
+
+impl DocOrdinals {
+    /// The ordinal plus one stored for `doc`, the `slot`-th matched
+    /// document (ascending) and `doc` itself — the layout decides
+    /// which coordinate indexes it. `0` when out of range.
+    fn at(&self, doc: u32, slot: usize) -> u32 {
+        match self {
+            DocOrdinals::Dense(by_doc) => by_doc.get(doc as usize).copied().unwrap_or(0),
+            DocOrdinals::Compact(by_slot) => by_slot.get(slot).copied().unwrap_or(0),
+        }
+    }
+}
+
 /// The values of one field over the matched documents: per ordinal value
 /// its document count and, for a composite source, each MATCHED
-/// document's ordinal plus one (`0` = no value), aligned with the
-/// matched ids in ascending order — one entry per matched document,
-/// never one per index document. Clones share the buffers.
+/// document's ordinal plus one (`0` = no value) in the layout
+/// [`DocOrdinals`] selects for the set's density. Clones share the
+/// buffers.
 #[derive(Clone)]
 struct FieldWalk {
     values: Rc<Vec<Value>>,
     counts: Rc<Vec<u64>>,
-    doc_ordinals: Option<Rc<Vec<u32>>>,
+    doc_ordinals: Option<Rc<DocOrdinals>>,
 }
 
 impl FieldWalk {
     /// Heap bytes of the value and count tables, string bytes included
-    /// (the per-matched-document ordinals have their own bound).
+    /// (the per-document ordinals have their own bound).
     fn memo_bytes(&self) -> usize {
         let strings: usize = self
             .values
@@ -496,8 +521,9 @@ struct FieldReads {
 /// Per-request memo of [`FieldWalk`]s.
 ///
 /// A walk stays in the memo only while a later aggregation of the request
-/// reads its field, and keeps its per-matched-document ordinals (one
-/// `u32` per matched document) only while a later composite source
+/// reads its field, and keeps its per-document ordinals ([`DocOrdinals`]:
+/// one `u32` per matched document, or per index document for a dense
+/// matched set) only while a later composite source
 /// reads it. The ordinal arrays alive at once never exceed the
 /// unmemoised path's peak (one
 /// per source of the composite being counted): at most
@@ -550,7 +576,7 @@ impl<'r> FieldWalks<'r> {
         self.done.borrow().values().map(FieldWalk::memo_bytes).sum()
     }
 
-    /// Dense ordinal arrays held by the memo.
+    /// Ordinal arrays held by the memo.
     fn kept_ordinals(&self) -> usize {
         self.done
             .borrow()
@@ -647,7 +673,7 @@ fn walk_field(
         return Ok(Some(FieldWalk {
             values: Rc::new(Vec::new()),
             counts: Rc::new(Vec::new()),
-            doc_ordinals: with_ordinals.then(|| Rc::new(Vec::new())),
+            doc_ordinals: with_ordinals.then(|| Rc::new(DocOrdinals::Compact(Vec::new()))),
         }));
     }
     if let (true, false, Some(kind)) = (scope.whole_index, with_ordinals, source) {
@@ -660,27 +686,67 @@ fn walk_field(
         }
     }
     let mut counts: Vec<u64> = Vec::new();
-    // Per-matched-document ordinals, aligned with the ascending matched
-    // ids: O(matched) entries, never one per index document (the dense
-    // by-doc-id array cost 4 bytes x index size per composite source,
-    // however few documents matched).
-    let matched_ids: Vec<u32> = if with_ordinals {
-        matched.iter().collect()
-    } else {
-        Vec::new()
-    };
-    let mut doc_ordinals = with_ordinals.then(|| vec![0u32; matched_ids.len()]);
+    // Per-document ordinals (PR #32 round 2), layout by density:
+    // dense matched sets (at least half the index) keep the O(1)
+    // direct indexing by doc id — no temporary matched-id vector and
+    // no per-visit search, exactly the pre-round-1 access pattern, and
+    // the array is O(matched) at that density. Sparse sets keep one
+    // entry per matched document, filled by a synchronized walk of
+    // the ascending matched ids against the visits (the sub-field
+    // column walk visits in ascending order): the cursor advances
+    // monotonically, with no matched-id vector and no binary search.
+    // The term-dictionary walk visits grouped by term — out of doc
+    // order — so the first backwards visit switches the filler to
+    // O(1) ranking by bitset prefix popcounts (8 bytes per 64 slots,
+    // built once for the walk), still without a matched-id vector.
+    let dense = with_ordinals && matched.count().saturating_mul(2) >= u64::from(matched.len());
+    let mut ordinals_buf: Option<Vec<u32>> = with_ordinals.then(|| {
+        if dense {
+            vec![0u32; matched.len() as usize]
+        } else {
+            vec![0u32; matched.count() as usize]
+        }
+    });
+    let mut cursor = matched.iter().peekable();
+    let mut cursor_slot = 0_usize;
+    let mut last_doc: Option<u32> = None;
+    let mut prefix_counts: Option<Vec<u64>> = None;
     let Some(values) = reader.for_each_doc_value(field, source, matched, |doc, ordinal| {
         let slot = ordinal as usize;
         if slot >= counts.len() {
             counts.resize(slot + 1, 0);
         }
         counts[slot] += 1;
-        if let Some(doc_ordinals) = doc_ordinals.as_mut() {
-            if let Ok(slot) = matched_ids.binary_search(&doc) {
-                doc_ordinals[slot] = ordinal + 1;
+        if let Some(buf) = ordinals_buf.as_mut() {
+            if dense {
+                buf[doc as usize] = ordinal + 1;
+            } else if prefix_counts.is_some() {
+                let slot = matched.rank_with_prefix(prefix_counts.as_ref().expect("built"), doc);
+                buf[slot] = ordinal + 1;
+            } else if last_doc == Some(doc) {
+                // A repeated visit for the same document overwrites
+                // the slot the synchronized walk just filled.
+                if cursor_slot > 0 {
+                    buf[cursor_slot - 1] = ordinal + 1;
+                }
+            } else if last_doc.is_some_and(|last| doc < last) {
+                let prefix = matched.prefix_counts();
+                let slot = matched.rank_with_prefix(&prefix, doc);
+                buf[slot] = ordinal + 1;
+                prefix_counts = Some(prefix);
+            } else {
+                while cursor.peek().is_some_and(|&next| next < doc) {
+                    cursor.next();
+                    cursor_slot += 1;
+                }
+                if cursor.peek() == Some(&doc) {
+                    cursor.next();
+                    buf[cursor_slot] = ordinal + 1;
+                    cursor_slot += 1;
+                }
             }
         }
+        last_doc = Some(doc);
     })?
     else {
         return Ok(None);
@@ -689,7 +755,13 @@ fn walk_field(
     Ok(Some(FieldWalk {
         values: Rc::new(values),
         counts: Rc::new(counts),
-        doc_ordinals: doc_ordinals.map(Rc::new),
+        doc_ordinals: ordinals_buf.map(|buf| {
+            Rc::new(if dense {
+                DocOrdinals::Dense(buf)
+            } else {
+                DocOrdinals::Compact(buf)
+            })
+        }),
     }))
 }
 
@@ -792,17 +864,17 @@ struct SourceKeys {
     keys: Vec<(TermsKey, Value)>,
     /// Ordinal -> rank plus one (`0`: no key).
     ordinal_keys: Vec<u32>,
-    /// Per MATCHED document (ascending matched ids), its ordinal plus
-    /// one (`0`: no value).
-    doc_ordinals: Rc<Vec<u32>>,
+    /// Per-document ordinal plus one (`0`: no value), in the layout
+    /// the walk's density chose ([`DocOrdinals`]).
+    doc_ordinals: Rc<DocOrdinals>,
 }
 
 impl SourceKeys {
-    /// The matched document at `slot` (ascending matched ids)'s rank
+    /// The matched document `doc` at ascending matched `slot`'s rank
     /// plus one, `0` when it has none.
-    fn doc_key(&self, slot: usize) -> u32 {
-        match self.doc_ordinals.get(slot) {
-            Some(&ordinal) if ordinal != 0 => self.ordinal_keys[(ordinal - 1) as usize],
+    fn doc_key(&self, doc: u32, slot: usize) -> u32 {
+        match self.doc_ordinals.at(doc, slot) {
+            ordinal if ordinal != 0 => self.ordinal_keys[(ordinal - 1) as usize],
             _ => 0,
         }
     }
@@ -954,11 +1026,11 @@ fn composite<'s>(
     let mut table: PackedCounts =
         HashMap::with_capacity_and_hasher(size.min(4096), BuildHasherDefault::default());
     let mut heap: BinaryHeap<u128> = BinaryHeap::new();
-    'docs: for (slot, _doc) in matched.iter().enumerate() {
+    'docs: for (slot, doc) in matched.iter().enumerate() {
         let mut packed: u128 = 0;
         let mut greater = !has_cursor;
         for (position, source) in per_source.iter().enumerate() {
-            let key = source.doc_key(slot);
+            let key = source.doc_key(doc, slot);
             if key == 0 {
                 continue 'docs;
             }
