@@ -31,13 +31,14 @@ use surch_index::mapping::IndexMapping;
 
 use super::{
     below_min_score, build_hit, build_search_response_with_total, candidate_set_is_exact,
-    composite_after_terms, constant_match_all_score, date_value_epoch_days,
-    finish_composite_aggregation, finish_date_histogram_aggregation, finish_terms_aggregation,
-    is_default_score_sort, matches_every_document, posting_candidates, record_terms_count,
-    resolve_total_hits, round_days_to_interval, score_for_query, scoring_needs_source, AggResult,
-    AggSpec, AggregationResults, CandidateCtx, Candidates, CompositeCounts, CompositeSource,
-    CompositeSourceKind, FieldValueView, OpenSearchError, ScoringArena, SearchRequest,
-    SearchResponse, SearchScoringContext, SubfieldProjections, TermsKey, MILLIS_PER_DAY,
+    composite_after_terms, constant_match_all_score, constant_wrapper_prices_exactly,
+    date_value_epoch_days, finish_composite_aggregation, finish_date_histogram_aggregation,
+    finish_terms_aggregation, is_default_score_sort, matches_every_document, posting_candidates,
+    record_terms_count, resolve_total_hits, round_days_to_interval, score_for_query,
+    scoring_needs_source, AggResult, AggSpec, AggregationResults, CandidateCtx, Candidates,
+    CompositeCounts, CompositeSource, CompositeSourceKind, FieldValueView, OpenSearchError,
+    ScoringArena, SearchRequest, SearchResponse, SearchScoringContext, SubfieldProjections,
+    TermsKey, MILLIS_PER_DAY,
 };
 use crate::state::{AppState, DocBitSet, DocValueKind, IndexReader};
 
@@ -250,15 +251,24 @@ pub(super) fn run_doc_values_aggregations(
     let query = request.query.as_ref();
     let min_score = request.min_score.filter(|_| scoring_enabled);
     let every_document = query.is_none_or(matches_every_document);
-    // PR #33: the score the general path gives EVERY document of such a
-    // match. `constant_score` already prices `match_all` and what
-    // [`matches_every_document`] admits without scoring; the wrappers it
-    // leaves to the scorer (`bool` / `function_score` around a match-all,
-    // the deces-backend `bool.must[function_score.query.bool.must[]]`)
-    // are constant too, and the general path hydrated the whole index for
-    // them. `None` for any shape whose per-document score is not provable
-    // constant: those keep the general path unchanged.
-    let constant = constant_score.or_else(|| query.and_then(constant_match_all_score));
+    // PR #33 and its review (P1-2, P1-4): the score the general path gives
+    // EVERY document of such a match. `constant_score` already prices
+    // `match_all` and what [`matches_every_document`] admits without scoring,
+    // and the wrappers the general path leaves to the scorer (`bool` /
+    // `function_score` around a match-all, the deces-backend
+    // `bool.must[function_score.query.bool.must[]]`) are re-priced here, and
+    // only here: every other path keeps `constant_score`, and the price is
+    // main's (so a declared `function_score.min_score` does not disable
+    // scoring outside this shortcut). [`constant_wrapper_prices_exactly`] is
+    // the stricter gate: a shape whose per-document score this path cannot
+    // vouch for (a FILTER-only or multi-`must` `bool`, a declared-but-unmet
+    // `minimum_should_match`, a `function_score.min_score`) keeps the general
+    // path unchanged.
+    let constant = if query.is_none_or(constant_wrapper_prices_exactly) {
+        constant_score.or_else(|| query.and_then(constant_match_all_score))
+    } else {
+        None
+    };
     // A request that returns hits is served here only when the hit order
     // needs no scoring pass: whole-index match, one constant score (so
     // every document ties and the page is the first matched ids in

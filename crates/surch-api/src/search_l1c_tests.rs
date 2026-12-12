@@ -24,12 +24,14 @@ use super::doc_values_aggs::{
 };
 use super::{
     parse_search_request, posting_candidates, run_search, run_search_checked, score_for_query,
-    set_field_sort_key_chunk_for_test, set_field_sort_topk_disabled_for_test,
-    set_fuzzy_batch_disabled_for_test, set_keyword_sort_topk_disabled_for_test,
-    set_ordered_sort_disabled_for_test, set_ordered_sort_max_postings_for_test,
-    set_sorted_match_all_top_disabled_for_test, take_exact_bool_topk_served_for_test,
-    take_field_sort_topk_served_for_test, take_keyword_sort_topk_served_for_test,
-    take_ordered_sort_served_for_test, CandidateCtx, ScoringArena, SearchScoringContext,
+    set_constant_match_all_topk_disabled_for_test, set_field_sort_key_chunk_for_test,
+    set_field_sort_topk_disabled_for_test, set_fuzzy_batch_disabled_for_test,
+    set_keyword_sort_topk_disabled_for_test, set_ordered_sort_disabled_for_test,
+    set_ordered_sort_max_postings_for_test, set_sorted_match_all_top_disabled_for_test,
+    take_constant_match_all_topk_served_for_test, take_exact_bool_topk_served_for_test,
+    take_field_sort_topk_served_for_test, take_full_scan_fallbacks_for_test,
+    take_keyword_sort_topk_served_for_test, take_ordered_sort_served_for_test, CandidateCtx,
+    ScoringArena, SearchScoringContext,
 };
 use crate::{
     app_router_with_state,
@@ -2749,6 +2751,331 @@ async fn shapes_that_are_not_provably_constant_keep_the_general_path() {
             let (reference, fast, served) = both_paths(&state, &body);
             assert_eq!(fast, reference, "{layout:?} sort {sort}: {body}");
             assert!(!served, "{layout:?} sort {sort}: doc values served {body}");
+        }
+    }
+}
+
+/// PR #33 review (P1-1): the constant score of a whole-index wrapper is the
+/// general scorer's value, bit for bit, for boosts that are not exactly
+/// representable in binary (0.1, 0.7, 0.8, 0.9, 1.3) and at several nesting
+/// depths. `f32` multiplication is not associative: multiplying the boosts
+/// top-down gives `(0.7 * 0.8) * 0.9 = 0.5040000081062317` where Lucene's
+/// rewrite, which folds adjacent boosts bottom-up, gives
+/// `0.7 * (0.8 * 0.9) = 0.5039999485015869` — and a `min_score` between the
+/// two changes the hits. The constant top-K prices through the same rewrite,
+/// so its `_score` / `max_score` / `total` equal the general path's.
+#[tokio::test]
+async fn constant_score_wrappers_fold_boosts_like_the_general_scorer() {
+    let mut docs = corpus(400);
+    docs.extend(descending_docs());
+    // (name, query, the value the general scorer gives every document: the
+    // `f32` fold of the boosts, innermost out)
+    let queries: [(&str, Value, f64); 5] = [
+        (
+            "one bool boost over a boosted match_all",
+            json!({"bool": {"boost": 0.7, "must": [{"match_all": {"boost": 0.9}}]}}),
+            f64::from(0.7_f32 * 0.9_f32),
+        ),
+        (
+            "two nested bool boosts (the review's counter-example)",
+            json!({"bool": {"boost": 0.7, "must": [
+                {"bool": {"boost": 0.8, "must": [{"match_all": {"boost": 0.9}}]}}]}}),
+            0.5039999485015869,
+        ),
+        (
+            "three nested bool boosts",
+            json!({"bool": {"boost": 1.3, "must": [
+                {"bool": {"boost": 0.7, "must": [
+                    {"bool": {"boost": 0.8, "must": [{"match_all": {"boost": 0.9}}]}}]}}]}}),
+            f64::from(1.3_f32 * (0.7_f32 * (0.8_f32 * 0.9_f32))),
+        ),
+        (
+            "function_score boost between two bool boosts",
+            json!({"bool": {"boost": 0.7, "must": [
+                {"function_score": {"boost": 0.8,
+                                    "query": {"match_all": {"boost": 0.9}}}}]}}),
+            // The `FunctionScoreQuery` boundary stops the outer fold at
+            // `0.7 * 0.8`; its weight then multiplies the sub-query's `0.9`.
+            f64::from(0.9_f32 * (0.7_f32 * 0.8_f32)),
+        ),
+        (
+            "0.1 and 1.3 around a 0.7 match_all",
+            json!({"bool": {"boost": 0.1, "must": [
+                {"function_score": {"query": {"bool": {"boost": 1.3, "must": [
+                    {"match_all": {"boost": 0.7}}]}}}}]}}),
+            f64::from((1.3_f32 * 0.7_f32) * 0.1_f32),
+        ),
+    ];
+    // The counter-example itself: the two fold orders differ in `f32`.
+    assert_ne!((0.7_f32 * 0.8) * 0.9, 0.7 * (0.8_f32 * 0.9));
+    for layout in [Layout::SingleRamWithDeletes, Layout::DiskMultiSegment] {
+        let state = build(layout, &docs, &[]).await;
+        for (name, query, expected) in &queries {
+            let body = json!({"query": query, "size": 20, "track_total_hits": true,
+                              "_source": ["UID"]});
+            let request = parse_search_request(&body.to_string()).expect("valid request");
+            let parsed = request.query.as_ref().expect("query");
+            let priced = super::constant_match_all_score(parsed)
+                .unwrap_or_else(|| panic!("{layout:?} {name}: not priced"));
+            // The price is the general scorer's value, not a top-down product.
+            assert_eq!(priced, *expected, "{layout:?} {name}: priced value");
+            let indices = vec![INDEX.to_owned()];
+            // The constant top-K serves the request; the general path (its
+            // test switch off) scores each document with `score_for_query`.
+            take_constant_match_all_topk_served_for_test();
+            let fast = serde_json::to_value(run_search(&state, &indices, &request))
+                .expect("response json");
+            assert_eq!(
+                take_constant_match_all_topk_served_for_test(),
+                1,
+                "{layout:?} {name}: the constant top-K did not serve {body}"
+            );
+            set_constant_match_all_topk_disabled_for_test(true);
+            let general = serde_json::to_value(run_search(&state, &indices, &request))
+                .expect("response json");
+            set_constant_match_all_topk_disabled_for_test(false);
+            let scores = |response: &Value| -> Vec<f64> {
+                response["hits"]["hits"]
+                    .as_array()
+                    .expect("hits")
+                    .iter()
+                    .map(|hit| hit["_score"].as_f64().expect("score"))
+                    .collect()
+            };
+            assert_eq!(scores(&fast), scores(&general), "{layout:?} {name}: {body}");
+            assert_eq!(
+                fast["hits"]["max_score"], general["hits"]["max_score"],
+                "{layout:?} {name}: max_score"
+            );
+            assert_eq!(
+                fast["hits"]["total"], general["hits"]["total"],
+                "{layout:?} {name}: total"
+            );
+            for score in scores(&fast) {
+                assert_eq!(
+                    score, *expected,
+                    "{layout:?} {name}: the general scorer's `_score`"
+                );
+            }
+        }
+    }
+}
+
+/// PR #33 review (P1-2): a `function_score` without functions declaring its own
+/// `min_score` keeps the general path's scoring. The parser records the
+/// declaration for the doc-values shortcut only; it must not turn `_score` /
+/// `max_score` into `null` nor ignore the request's `min_score`, as main does
+/// (`constant_score` prices the wrapper, so scoring stays on).
+#[tokio::test]
+async fn function_score_min_score_keeps_the_general_path_scoring() {
+    let mut docs = corpus(400);
+    docs.extend(descending_docs());
+    let total = docs.len();
+    let shapes = [
+        json!({"function_score": {"query": {"match_all": {}}, "min_score": 1.5}}),
+        json!({"function_score": {"query": {"bool": {"must": []}}, "min_score": 2}}),
+        json!({"bool": {"must": [
+            {"function_score": {"query": {"match_all": {}}, "min_score": 1.5}}]}}),
+    ];
+    for layout in [Layout::SingleRamWithDeletes, Layout::DiskMultiSegment] {
+        let state = build(layout, &docs, &[]).await;
+        let indices = vec![INDEX.to_owned()];
+        for query in &shapes {
+            let body = json!({"query": query, "size": 20, "track_total_hits": true,
+                              "_source": ["UID"]});
+            let request = parse_search_request(&body.to_string()).expect("valid request");
+            let value = serde_json::to_value(run_search(&state, &indices, &request)).expect("json");
+            let hits = value["hits"]["hits"].as_array().expect("hits");
+            assert_eq!(hits.len(), 20, "{layout:?}: {body} -> {value}");
+            for hit in hits {
+                assert_eq!(
+                    hit["_score"].as_f64(),
+                    Some(1.0),
+                    "{layout:?}: `_score` is scored, not null: {body} -> {hit}"
+                );
+            }
+            assert_eq!(
+                value["hits"]["max_score"].as_f64(),
+                Some(1.0),
+                "{layout:?}: max_score: {body}"
+            );
+            assert_eq!(
+                value["hits"]["total"]["value"], total,
+                "{layout:?}: total: {body}"
+            );
+            // The request's own `min_score` still filters on that score.
+            let filtered = json!({"query": query, "size": 20, "min_score": 2.0,
+                                 "track_total_hits": true, "_source": ["UID"]});
+            let request = parse_search_request(&filtered.to_string()).expect("valid request");
+            let value = serde_json::to_value(run_search(&state, &indices, &request)).expect("json");
+            assert_eq!(
+                value["hits"]["hits"],
+                json!([]),
+                "{layout:?}: min_score above the score: {filtered}"
+            );
+            assert_eq!(value["hits"]["total"]["value"], 0, "{layout:?}: {filtered}");
+        }
+    }
+}
+
+/// PR #33 review (P1-3): every whole-index shape main served from the constant
+/// top-K keeps that path, so a search WITHOUT aggregations never hydrates the
+/// index for them. Round 1 declined them and let the general path materialise
+/// every `_source`.
+#[tokio::test]
+async fn constant_topk_keeps_main_shapes_without_hydration() {
+    let mut docs = corpus(400);
+    docs.extend(descending_docs());
+    let shapes = [
+        (
+            "bool filter match_all",
+            json!({"bool": {"filter": [{"match_all": {}}]}}),
+        ),
+        (
+            "two must match_all",
+            json!({"bool": {"must": [{"match_all": {}}, {"match_all": {}}]}}),
+        ),
+        (
+            "one must match_all",
+            json!({"bool": {"must": [{"match_all": {}}]}}),
+        ),
+        (
+            "deces function_score",
+            json!({"bool": {"must": [
+                {"function_score": {"query": {"bool": {"must": []}}}}]}}),
+        ),
+    ];
+    for layout in [Layout::SingleRamWithDeletes, Layout::DiskMultiSegment] {
+        let state = build(layout, &docs, &[]).await;
+        let indices = vec![INDEX.to_owned()];
+        for (name, query) in &shapes {
+            // Without aggregations: the constant top-K serves it.
+            let body = json!({"query": query, "size": 20, "track_total_hits": true,
+                              "_source": ["UID"]});
+            let request = parse_search_request(&body.to_string()).expect("valid request");
+            take_constant_match_all_topk_served_for_test();
+            let fast = serde_json::to_value(run_search(&state, &indices, &request))
+                .expect("response json");
+            assert_eq!(
+                take_constant_match_all_topk_served_for_test(),
+                1,
+                "{layout:?} {name}: the constant top-K declined {body}"
+            );
+            set_constant_match_all_topk_disabled_for_test(true);
+            let general = serde_json::to_value(run_search(&state, &indices, &request))
+                .expect("response json");
+            set_constant_match_all_topk_disabled_for_test(false);
+            assert_eq!(
+                fast["hits"]["hits"], general["hits"]["hits"],
+                "{layout:?} {name}"
+            );
+            assert_eq!(
+                fast["hits"]["max_score"], general["hits"]["max_score"],
+                "{layout:?} {name}"
+            );
+            assert_eq!(
+                fast["hits"]["total"], general["hits"]["total"],
+                "{layout:?} {name}"
+            );
+        }
+        // With aggregations and no hits asked for, the doc-values path counts
+        // them without hydrating a single `_source` (main did the same): the
+        // whole matched set is the index itself, so no `_source` read, no
+        // full-scan fallback. The small index is below the path's
+        // cheap-general-path threshold, hence the forced override.
+        let aggs = json!({"sex": {"terms": {"field": "SEXE", "size": 10}}});
+        for (name, query) in &shapes {
+            let body = json!({"query": query, "size": 0, "track_total_hits": true, "aggs": aggs});
+            let request = parse_search_request(&body.to_string()).expect("valid request");
+            set_doc_values_aggs_override_for_test(Some(false));
+            let reference = serialized(run_search(&state, &indices, &request));
+            take_doc_values_aggs_served_for_test();
+            set_doc_values_aggs_override_for_test(Some(true));
+            take_full_scan_fallbacks_for_test();
+            let fast = serialized(run_search(&state, &indices, &request));
+            set_doc_values_aggs_override_for_test(None);
+            assert_eq!(
+                take_doc_values_aggs_served_for_test(),
+                1,
+                "{layout:?} {name}: doc values declined {body}"
+            );
+            assert_eq!(
+                take_full_scan_fallbacks_for_test(),
+                0,
+                "{layout:?} {name}: hydrate fallback {body}"
+            );
+            assert_eq!(fast, reference, "{layout:?} {name}: {body}");
+        }
+    }
+}
+
+/// PR #33 review (P1-4): the parser zeroes `minimum_should_match` when there is
+/// no `should` clause, so `must:match_all` + `minimum_should_match: 1` used to
+/// slip through the shortcut's guard. The declared value stays visible and the
+/// shapes decline — ES matches no document there, an Surch gap this lot keeps
+/// on the general path unchanged.
+#[tokio::test]
+async fn declared_minimum_should_match_declines_the_whole_index_shortcuts() {
+    let mut docs = corpus(400);
+    docs.extend(descending_docs());
+    let queries: [(&str, Value, u32); 2] = [
+        (
+            "must match_all",
+            json!({"bool": {"must": [{"match_all": {}}], "minimum_should_match": 1}}),
+            1,
+        ),
+        (
+            "deces wrapper",
+            json!({"bool": {"must": [{"function_score": {"query": {"bool": {"must": []}}}}],
+                            "minimum_should_match": 2}}),
+            2,
+        ),
+    ];
+    for layout in [Layout::SingleRamWithDeletes, Layout::DiskMultiSegment] {
+        let state = build(layout, &docs, &[]).await;
+        let indices = vec![INDEX.to_owned()];
+        let aggs = json!({"sex": {"terms": {"field": "SEXE", "size": 10}}});
+        for (name, query, declared) in &queries {
+            let body = json!({"query": query, "size": 20, "track_total_hits": true,
+                              "_source": ["UID"]});
+            let request = parse_search_request(&body.to_string()).expect("valid request");
+            let parsed = request.query.as_ref().expect("query");
+            // The declaration is visible to the shortcut's eligibility check.
+            match parsed {
+                super::SearchQuery::Bool {
+                    minimum_should_match,
+                    minimum_should_match_declared,
+                    ..
+                } => {
+                    assert_eq!(*minimum_should_match, 0, "{layout:?} {name}: effective msm");
+                    assert_eq!(
+                        *minimum_should_match_declared, *declared,
+                        "{layout:?} {name}: declared msm"
+                    );
+                }
+                other => panic!("{layout:?} {name}: unexpected query shape {other:?}"),
+            }
+            assert!(
+                super::declares_minimum_should_match(parsed),
+                "{layout:?} {name}: the shortcut must see the declaration in {body}"
+            );
+            take_constant_match_all_topk_served_for_test();
+            let fast = serialized(run_search(&state, &indices, &request));
+            assert_eq!(
+                take_constant_match_all_topk_served_for_test(),
+                0,
+                "{layout:?} {name}: the constant top-K served {body}"
+            );
+            set_constant_match_all_topk_disabled_for_test(true);
+            let general = serialized(run_search(&state, &indices, &request));
+            set_constant_match_all_topk_disabled_for_test(false);
+            // The general path's answer is unchanged by this lot.
+            assert_eq!(fast, general, "{layout:?} {name}: {body}");
+            // And the doc-values shortcut declines it too.
+            let with_aggs = json!({"query": query, "size": 20, "track_total_hits": true,
+                                   "aggs": aggs});
+            let (_reference, _fast, served) = both_paths(&state, &with_aggs);
+            assert!(!served, "{layout:?} {name}: doc values served {with_aggs}");
         }
     }
 }

@@ -247,7 +247,16 @@ pub enum SearchQuery {
         filter: Vec<SearchQuery>,
         must_not: Vec<SearchQuery>,
         should: Vec<SearchQuery>,
+        /// Effective minimum number of `should` clauses (`0` when there is
+        /// no `should` clause, as [`resolve_msm_integer`] resets it).
         minimum_should_match: u32,
+        /// PR #33 review (P1-4): the `minimum_should_match` the DSL declared,
+        /// resolved without the `should`-count clamp of the effective field.
+        /// Non-zero with no `should` clause means Lucene matches NOTHING, an
+        /// ES gap Surch's match resolution does not model (pre-existing), so
+        /// the constant-score shortcuts see it here and decline instead of
+        /// serving the shape as a whole-index match.
+        minimum_should_match_declared: u32,
         boost: f64,
     },
     /// `function_score` wrapper around an inner query. matchID's
@@ -280,9 +289,11 @@ pub enum SearchQuery {
         boost_mode: BoostMode,
         /// `function_score.min_score` was declared. ES drops the documents
         /// whose final score falls below it; Surch accepts the option as a
-        /// no-op (phase 3), so a whole-index fast path must not treat this
-        /// subtree as a constant score it can price for every document —
-        /// [`constant_match_all_score`] declines on it.
+        /// no-op (phase 3), so the doc-values shortcut must not treat this
+        /// subtree as a constant score it can vouch for —
+        /// [`constant_wrapper_prices_exactly`] declines on it. It does NOT
+        /// change what the general path scores (the sub-query score, as on
+        /// every other `function_score` without functions).
         min_score_ignored: bool,
     },
     /// `fuzzy` query or `match` + `fuzziness` (MVP L1). Served from the
@@ -948,77 +959,157 @@ fn matches_every_document(query: &SearchQuery) -> bool {
     }
 }
 
-/// MVP L1b: the constant `_score` of a query that matches every document
-/// and scores them all alike, as `score_for_query` computes it; `None`
-/// when the score may vary per document or the shape is not provably
-/// constant.
+/// MVP L1b: the constant `_score` the general path gives every document of a
+/// whole-index match — `match_all`, a `bool` whose `must` / `filter` clauses
+/// all match everything, a `function_score` without functions around one of
+/// those — or `None` when the score may vary per document.
 ///
-/// PR #33: the recognised shapes are the one-score wrappers around
-/// `match_all` — an empty `bool`, a pure `must` `bool` (one clause), a
-/// `function_score` without `functions` or `min_score` around one of
-/// those, nested, with their boosts. The deces-backend whole-index shape
-/// `bool.must[function_score.query.bool.must[]]` is one of them, so the
-/// doc-values aggregation path ([`super::doc_values_aggs`]) can serve its
-/// hits without hydrating the index.
+/// PR #33 review (P1-1): no boost is multiplied here. The plan the general
+/// scorer compiles ([`lucene_query`]) is folded by Lucene's rewrite
+/// ([`surch_search::lucene_rewrite::rewrite`]), which collapses adjacent
+/// boosts bottom-up (`BoostQuery.rewrite` folds `boost_query(inner, boost *
+/// inner_boost)`), and `f32` multiplication is not associative: nested `bool`
+/// boosts 0.7 / 0.8 around a `match_all` boost 0.9 give 0.5040000081062317
+/// top-down but 0.5039999485015869 folded. Reusing the rewrite keeps this
+/// value bit-identical to [`plan_score`]'s, hence to the `_score`, `max_score`,
+/// `min_score` filter and aggregations of the general path.
+///
+/// The recognised shapes are main's (the general path keeps them), so the
+/// `function_score.min_score` and `minimum_should_match` gaps stay out of it;
+/// [`constant_wrapper_prices_exactly`] is the stricter gate the doc-values
+/// shortcut applies on top of this price.
 fn constant_match_all_score(query: &SearchQuery) -> Option<f64> {
-    constant_match_all_score_f32(query, 1.0).map(f64::from)
+    // These shapes hold no `match` / `term` / `fuzzy` leaf, the only clauses
+    // `lucene_query` needs the scoring context for: it prices to `None` below
+    // if one ever appears.
+    let plan = rewrite(lucene_query(query, None));
+    constant_plan_score(&plan, 1.0).map(f64::from)
 }
 
-/// L7: [`constant_match_all_score`] with the Lucene semantics of
-/// [`plan_score`]: `MatchAllDocsQuery` scores its boost, an empty `bool`
-/// is a `MatchAllDocsQuery`, MUST clauses sum in `double` then cast,
-/// boosts multiply top-down, and a `function_score` without functions
-/// keeps the sub-query score with its own boost folded into it
-/// (`FunctionScoreQuery.createWeight` l.223-246 passes the boost to the
-/// sub-weight, `CustomBoostFactorScorer.score` l.408-410 returns it).
+/// L7: the score [`plan_score`] gives every document of an already rewritten
+/// plan, or `None` when the plan is not provably that one value. `boost`
+/// accumulates exactly as `PlanBuilder::weigh` accumulates it (a `Boost` folds
+/// `own * boost` top-down from `1.0`), so the value is the general scorer's,
+/// bit for bit.
+fn constant_plan_score(plan: &PlanQuery, boost: f32) -> Option<f32> {
+    match plan {
+        // `MatchAllDocsQuery` scores the product of its enclosing boosts.
+        LuceneQuery::MatchAll => Some(boost),
+        LuceneQuery::Boost { query, boost: own } => constant_plan_score(query, own * boost),
+        // `new BoostQuery(new ConstantScoreQuery(query), 0f)`
+        // (BoostQuery.java:94-97), which is also what a FILTER-only `bool`
+        // rewrites to: every document scores `0`.
+        LuceneQuery::ConstantZero(query) => constant_plan_score(query, boost).map(|_| 0.0),
+        // `FunctionScoreQuery.createWeight` passes the incoming boost to the
+        // sub-weight, and with no function `CustomBoostFactorScorer.score`
+        // returns the sub-query score.
+        LuceneQuery::Opaque {
+            payload: PlanLeaf::FunctionScore { functions, .. },
+            inner,
+        } => {
+            if !functions.is_empty() {
+                return None;
+            }
+            constant_plan_score(inner.as_deref()?, boost)
+        }
+        // A `BooleanQuery` the rewrite did not collapse: `must` clauses sum in
+        // `double` then cast (WANDScorer / ConjunctionScorer), `filter`
+        // clauses score nothing but must still be constant (a filter that
+        // narrows the match set is declined by the callers'
+        // `matches_every_document` gate), a `should` / `must_not` clause makes
+        // the score vary or the match set narrow.
+        LuceneQuery::Bool(bool_query) => {
+            if !bool_query.should.is_empty()
+                || !bool_query.must_not.is_empty()
+                || bool_query.minimum_should_match != 0
+            {
+                return None;
+            }
+            for clause in &bool_query.filter {
+                constant_plan_score(clause, boost)?;
+            }
+            let scores = bool_query
+                .must
+                .iter()
+                .map(|clause| constant_plan_score(clause, boost))
+                .collect::<Option<Vec<f32>>>()?;
+            Some(if scores.is_empty() {
+                0.0
+            } else {
+                lucene_double_sum(scores)
+            })
+        }
+        _ => None,
+    }
+}
+
+/// PR #33: whether [`constant_match_all_score`] prices the score the general
+/// scorer gives EVERY document of a whole-index match, for the shapes the
+/// doc-values aggregation path may serve hits from. Stricter than the price
+/// itself, which stays main-compatible for the general path (and for the
+/// constant top-K, which keeps exactly main's shapes):
 ///
-/// PR #33: anything whose per-document score is not provably this value
-/// returns `None` and keeps the general path — a FILTER-only `bool`
-/// (score `0`), a `should` / `must_not` clause (the score varies or the
-/// match set narrows), `minimum_should_match` with no `should` clause
-/// (Lucene rejects it, Surch's scorer matches nothing), two or more `must`
-/// clauses (`BooleanQuery.rewrite` 9.4.2 l.429-459 deduplicates equal
-/// ones, so the sum is not a function of the DSL alone), a scoring
-/// function (it reads `_source` values) and a declared
-/// `function_score.min_score` (an ES document filter, not implemented).
-fn constant_match_all_score_f32(query: &SearchQuery, boost: f32) -> Option<f32> {
+/// * a `bool` claims one score only with no `filter` (a FILTER clause scores
+///   `0`, and a non-match-all filter narrows the set), no `must_not` / `should`
+///   clause and at most ONE `must` clause (`BooleanQuery.rewrite` deduplicates
+///   equal `must` clauses and sums their boosts, so two clauses' sum is not a
+///   function of the DSL alone);
+/// * `minimum_should_match_declared` must be `0`: a positive declaration with
+///   no `should` clause matches nothing in ES (PR #33 review P1-4);
+/// * a `function_score` claims one score only without `functions` (they read
+///   `_source`) and without a declared `function_score.min_score` (an ES
+///   document filter Surch does not implement).
+fn constant_wrapper_prices_exactly(query: &SearchQuery) -> bool {
     match query {
-        SearchQuery::MatchAll { boost: own } => Some(clause_boost(*own) * boost),
+        SearchQuery::MatchAll { .. } => true,
         SearchQuery::Bool {
             must,
             filter,
             must_not,
             should,
-            minimum_should_match,
-            boost: own,
+            minimum_should_match_declared,
+            ..
         } => {
-            if !filter.is_empty()
-                || !must_not.is_empty()
-                || !should.is_empty()
-                || *minimum_should_match != 0
-                || must.len() > 1
-            {
-                return None;
-            }
-            let boost = clause_boost(*own) * boost;
-            match must.first() {
-                Some(clause) => constant_match_all_score_f32(clause, boost),
-                None => Some(boost),
-            }
+            filter.is_empty()
+                && must_not.is_empty()
+                && should.is_empty()
+                && *minimum_should_match_declared == 0
+                && must.len() <= 1
+                && must.iter().all(constant_wrapper_prices_exactly)
         }
         SearchQuery::FunctionScore {
             inner,
-            boost: own,
             functions,
             min_score_ignored,
             ..
+        } => functions.is_empty() && !*min_score_ignored && constant_wrapper_prices_exactly(inner),
+        _ => false,
+    }
+}
+
+/// PR #33 review (P1-4): whether the shape, or a wrapper it nests, declares a
+/// `minimum_should_match` the effective field cannot carry — a positive value
+/// with no `should` clause, which Lucene resolves to no document at all where
+/// Surch's match resolution ignores it (pre-existing ES gap). The constant
+/// shortcuts decline those shapes: they cannot vouch for a whole-index match.
+fn declares_minimum_should_match(query: &SearchQuery) -> bool {
+    match query {
+        SearchQuery::Bool {
+            must,
+            filter,
+            should,
+            minimum_should_match_declared,
+            ..
         } => {
-            if !functions.is_empty() || *min_score_ignored {
-                return None;
-            }
-            constant_match_all_score_f32(inner, clause_boost(*own) * boost)
+            *minimum_should_match_declared != 0
+                || must
+                    .iter()
+                    .chain(filter.iter())
+                    .chain(should.iter())
+                    .any(declares_minimum_should_match)
         }
-        _ => None,
+        SearchQuery::FunctionScore { inner, .. } => declares_minimum_should_match(inner),
+        _ => false,
     }
 }
 
@@ -2118,6 +2209,7 @@ mod p1a_direct_must_tests {
             must_not: Vec::new(),
             should: Vec::new(),
             minimum_should_match: 0,
+            minimum_should_match_declared: 0,
             boost: 1.0,
         }
     }
@@ -4579,6 +4671,28 @@ pub(crate) fn take_exact_bool_topk_served_for_test() -> u64 {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// PR #33 review (P1-3): test-only switches of
+    /// [`run_topk_constant_match_all`] as called by `run_search`: disable it
+    /// (general-path reference) and count the requests it served, so a test
+    /// can prove a whole-index shape is still answered from the constant
+    /// top-K instead of hydrating the index.
+    static CONSTANT_MATCH_ALL_TOPK_DISABLED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    static CONSTANT_MATCH_ALL_TOPK_SERVED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_constant_match_all_topk_disabled_for_test(disabled: bool) {
+    CONSTANT_MATCH_ALL_TOPK_DISABLED.with(|cell| cell.set(disabled));
+}
+
+#[cfg(test)]
+pub(crate) fn take_constant_match_all_topk_served_for_test() -> u64 {
+    CONSTANT_MATCH_ALL_TOPK_SERVED.with(|cell| cell.replace(0))
+}
+
+#[cfg(test)]
 pub(crate) fn set_field_sort_topk_disabled_for_test(disabled: bool) {
     FIELD_SORT_TOPK_DISABLED.with(|cell| cell.set(disabled));
 }
@@ -5799,6 +5913,7 @@ fn reduce_deces_conjunction_into<'q>(
             should,
             minimum_should_match,
             boost,
+            ..
         } => {
             if *boost != 1.0 || !must_not.is_empty() || !filter.is_empty() {
                 return false;
@@ -5973,6 +6088,12 @@ fn run_topk_match_all(
 /// instead of materialising and sorting the whole index. Same hits, scores,
 /// order (natural doc order: all scores tie) and total as the general path;
 /// a `min_score` above the constant score yields no hit.
+///
+/// PR #33 (P1-3): the price is [`constant_match_all_score`]'s, i.e. main's
+/// shape set and Lucene's folded boosts, so a `bool.filter:[match_all]` and
+/// two `must` `match_all` clauses keep this path (the general path would
+/// hydrate the whole index). Only a declared-but-unmet
+/// `minimum_should_match` declines (P1-4).
 fn run_topk_constant_match_all(
     state: &AppState,
     indices: &[String],
@@ -5980,6 +6101,10 @@ fn run_topk_constant_match_all(
     scoring_enabled: bool,
     started_at: Instant,
 ) -> Option<SearchResponse> {
+    #[cfg(test)]
+    if CONSTANT_MATCH_ALL_TOPK_DISABLED.with(std::cell::Cell::get) {
+        return None;
+    }
     if indices.len() != 1 || !is_default_score_sort(&request.sort) || request.highlight.is_some() {
         return None;
     }
@@ -5990,9 +6115,18 @@ fn run_topk_constant_match_all(
             if !matches_every_document(query) {
                 return None;
             }
+            // PR #33 review (P1-4): a positive `minimum_should_match` with no
+            // `should` clause matches nothing in ES and the effective field
+            // cannot carry it, so the constant score cannot vouch for a
+            // whole-index match here: the general path keeps main's answer.
+            if declares_minimum_should_match(query) {
+                return None;
+            }
             constant_match_all_score(query)?
         }
     };
+    #[cfg(test)]
+    CONSTANT_MATCH_ALL_TOPK_SERVED.with(|cell| cell.set(cell.get().saturating_add(1)));
     if scoring_enabled
         && request
             .min_score
@@ -6892,6 +7026,17 @@ fn boosted(query: PlanQuery, boost: f32) -> PlanQuery {
     }
 }
 
+/// The plan of a clause that cannot be built without the scoring context.
+/// Only [`constant_match_all_score`] reaches it, through
+/// [`lucene_query`]`(query, None)`: its shapes hold no such leaf, so the price
+/// declines instead of pricing a plan it cannot build.
+fn unscorable_leaf() -> PlanQuery {
+    LuceneQuery::Opaque {
+        payload: PlanLeaf::Unscorable,
+        inner: None,
+    }
+}
+
 /// L7: the Lucene query ES 8.6.1 builds for `query`, before any rewrite.
 ///
 /// * `match` (`MatchQueryParser`): one `TermQuery` per analysed token in a
@@ -6903,35 +7048,54 @@ fn boosted(query: PlanQuery, boost: f32) -> PlanQuery {
 /// * `bool` (`BoolQueryBuilder.doToQuery`): no clause => `MatchAllDocsQuery`.
 /// * `function_score`: `FunctionScoreQuery` around the sub-query, the
 ///   `function_score` boost being a `BoostQuery` around it.
-fn lucene_query(query: &SearchQuery, ctx: &SearchScoringContext<'_>) -> PlanQuery {
+///
+/// `ctx` is `None` for [`constant_match_all_score`], which prices a plan
+/// without a scoring statement: the `match` / `term` / `fuzzy` leaves are the
+/// only clauses that need it, and they then price to `None` (an `Unscorable`
+/// leaf). Everything else is built identically, so the price and the general
+/// scorer's plan are the same tree.
+fn lucene_query(query: &SearchQuery, ctx: Option<&SearchScoringContext<'_>>) -> PlanQuery {
     match query {
         SearchQuery::Match {
             field,
             value,
             operator,
-        } => match_lucene_query(ctx, field, value, *operator),
+        } => match ctx {
+            Some(ctx) => match_lucene_query(ctx, field, value, *operator),
+            None => unscorable_leaf(),
+        },
         // Not a phrase scorer: bag-of-words approximation (AND over the
         // tokens). Lucene `PhraseQuery` scores the phrase frequency with
         // the sum of the term idfs — not covered by L7.
-        SearchQuery::MatchPhrase { field, value } => {
-            match_lucene_query(ctx, field, value, MatchOperator::And)
-        }
-        SearchQuery::Term { field, value } => LuceneQuery::Term {
-            field: field.clone(),
-            term: ctx.mapping().term_query_value(field, value),
-            doc_freq: None,
+        SearchQuery::MatchPhrase { field, value } => match ctx {
+            Some(ctx) => match_lucene_query(ctx, field, value, MatchOperator::And),
+            None => unscorable_leaf(),
+        },
+        SearchQuery::Term { field, value } => match ctx {
+            Some(ctx) => LuceneQuery::Term {
+                field: field.clone(),
+                term: ctx.mapping().term_query_value(field, value),
+                doc_freq: None,
+            },
+            None => unscorable_leaf(),
         },
         SearchQuery::MultiMatch {
             query: text,
             fields,
             operator,
-        } => LuceneQuery::DisMax(
-            fields
-                .iter()
-                .map(|field| match_lucene_query(ctx, field, text, *operator))
-                .collect(),
-        ),
-        SearchQuery::Fuzzy { .. } => fuzzy_lucene_query(ctx, query),
+        } => match ctx {
+            Some(ctx) => LuceneQuery::DisMax(
+                fields
+                    .iter()
+                    .map(|field| match_lucene_query(ctx, field, text, *operator))
+                    .collect(),
+            ),
+            None => unscorable_leaf(),
+        },
+        SearchQuery::Fuzzy { .. } => match ctx {
+            Some(ctx) => fuzzy_lucene_query(ctx, query),
+            None => unscorable_leaf(),
+        },
         SearchQuery::MatchAll { boost } => boosted(LuceneQuery::MatchAll, clause_boost(*boost)),
         SearchQuery::Bool {
             must,
@@ -6940,6 +7104,7 @@ fn lucene_query(query: &SearchQuery, ctx: &SearchScoringContext<'_>) -> PlanQuer
             should,
             minimum_should_match,
             boost,
+            ..
         } => {
             if must.is_empty() && filter.is_empty() && must_not.is_empty() && should.is_empty() {
                 return boosted(LuceneQuery::MatchAll, clause_boost(*boost));
@@ -7175,7 +7340,7 @@ impl ScorePlan {
             batched,
             groups: 0,
         };
-        let root = builder.weigh(rewrite(lucene_query(query, ctx)), 1.0);
+        let root = builder.weigh(rewrite(lucene_query(query, Some(ctx))), 1.0);
         Self {
             root,
             groups: builder.groups,
@@ -9864,6 +10029,7 @@ fn parse_match_query(value: &Value) -> Result<SearchQuery, OpenSearchError> {
         must_not: Vec::new(),
         should: Vec::new(),
         minimum_should_match: 0,
+        minimum_should_match_declared: 0,
         boost,
     })
 }
@@ -10015,15 +10181,17 @@ fn parse_bool_query(value: &Value) -> Result<SearchQuery, OpenSearchError> {
         return Ok(SearchQuery::MatchAll { boost });
     }
 
-    let minimum_should_match = match object.get("minimum_should_match") {
+    let (minimum_should_match, minimum_should_match_declared) = match object
+        .get("minimum_should_match")
+    {
         Some(raw) => parse_minimum_should_match(raw, should.len())?,
         None => {
             // ES 7.x rule: when the only non-empty bucket is `should`,
             // MSM defaults to 1; otherwise it defaults to 0.
             if must.is_empty() && filter.is_empty() && must_not.is_empty() && !should.is_empty() {
-                1
+                (1, 0)
             } else {
-                0
+                (0, 0)
             }
         }
     };
@@ -10039,6 +10207,7 @@ fn parse_bool_query(value: &Value) -> Result<SearchQuery, OpenSearchError> {
         must_not,
         should,
         minimum_should_match,
+        minimum_should_match_declared,
         boost,
     })
 }
@@ -10074,7 +10243,16 @@ fn parse_bool_clause_bucket(
 /// (positive or negative; negative means `should.len() - |n|`) and the
 /// simple percentage form `"N%"` (`"50%"` → `ceil(0.5 * should.len())`).
 /// `should_len == 0` clamps the result to 0.
-fn parse_minimum_should_match(value: &Value, should_len: usize) -> Result<u32, OpenSearchError> {
+///
+/// PR #33 review (P1-4): returns `(effective, declared)`. The effective value
+/// is the one the match resolution uses (0 without a `should` clause, an ES gap
+/// kept as-is); the declared value is the DSL's, resolved without the
+/// `should`-count clamp, so [`SearchQuery::Bool::minimum_should_match_declared`]
+/// stays visible to the constant-score shortcuts.
+fn parse_minimum_should_match(
+    value: &Value,
+    should_len: usize,
+) -> Result<(u32, u32), OpenSearchError> {
     match value {
         Value::Number(num) => {
             let signed = num.as_i64().ok_or_else(|| {
@@ -10084,7 +10262,10 @@ fn parse_minimum_should_match(value: &Value, should_len: usize) -> Result<u32, O
                     "`minimum_should_match` must be an integer",
                 )
             })?;
-            Ok(resolve_msm_integer(signed, should_len))
+            Ok((
+                resolve_msm_integer(signed, should_len),
+                signed.max(0) as u32,
+            ))
         }
         Value::String(text) => parse_msm_string(text, should_len),
         _ => Err(OpenSearchError::new(
@@ -10108,7 +10289,7 @@ fn resolve_msm_integer(signed: i64, should_len: usize) -> u32 {
     resolved.max(0) as u32
 }
 
-fn parse_msm_string(text: &str, should_len: usize) -> Result<u32, OpenSearchError> {
+fn parse_msm_string(text: &str, should_len: usize) -> Result<(u32, u32), OpenSearchError> {
     let trimmed = text.trim();
     if let Some(percent_str) = trimmed.strip_suffix('%') {
         let percent: f64 = percent_str.trim().parse().map_err(|_| {
@@ -10118,8 +10299,10 @@ fn parse_msm_string(text: &str, should_len: usize) -> Result<u32, OpenSearchErro
                 format!("`minimum_should_match` percentage `{text}` must be numeric"),
             )
         })?;
+        // A percentage of no clause resolves to 0, declared included: the
+        // shape matches every document in ES too.
         if should_len == 0 {
-            return Ok(0);
+            return Ok((0, 0));
         }
         let raw = (percent / 100.0) * should_len as f64;
         // ES rounds toward zero on negative percentages (`-25%` means
@@ -10130,7 +10313,7 @@ fn parse_msm_string(text: &str, should_len: usize) -> Result<u32, OpenSearchErro
             raw
         };
         let clamped = resolved.floor().clamp(0.0, should_len as f64) as i64;
-        return Ok(clamped.max(0) as u32);
+        return Ok((clamped.max(0) as u32, clamped.max(0) as u32));
     }
     let signed: i64 = trimmed.parse().map_err(|_| {
         OpenSearchError::new(
@@ -10139,7 +10322,10 @@ fn parse_msm_string(text: &str, should_len: usize) -> Result<u32, OpenSearchErro
             format!("`minimum_should_match` value `{text}` is not a supported form"),
         )
     })?;
-    Ok(resolve_msm_integer(signed, should_len))
+    Ok((
+        resolve_msm_integer(signed, should_len),
+        signed.max(0) as u32,
+    ))
 }
 
 fn parse_boost(value: &Value) -> Result<f64, OpenSearchError> {
