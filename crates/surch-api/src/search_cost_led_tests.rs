@@ -32,6 +32,7 @@ fn build_fixture(state: &AppState, layout: Layout, count: usize) {
     );
     mapping.set_field_mapping("label", label);
     mapping.set_field_mapping("number", FieldMapping::new(FieldType::Integer, None));
+    mapping.set_field_mapping("timestamp", FieldMapping::new(FieldType::Date, None));
     let mut dates = FieldMapping::new(FieldType::Text, None);
     dates.index_prefixes = Some(FieldPrefixes {
         min_chars: 2,
@@ -39,14 +40,23 @@ fn build_fixture(state: &AppState, layout: Layout, count: usize) {
     });
     mapping.set_field_mapping("date", dates);
     state.create_index(INDEX, Some(mapping), json!({}), Default::default());
-    state.set_postings_disk_enabled(INDEX, matches!(layout, Layout::Disk));
+    state.set_postings_disk_enabled(INDEX, !matches!(layout, Layout::Ram));
     state.set_merge_fanin_override(INDEX, 0);
     let segment_budget = matches!(layout, Layout::MultiSegment).then_some(1);
     state.set_flush_budget_bytes_override(INDEX, segment_budget);
-    for start in (0..count).step_by(count.div_ceil(4)) {
-        let end = (start + count.div_ceil(4)).min(count);
+    let batch_size = if segment_budget.is_some() {
+        count.div_ceil(4)
+    } else {
+        count
+    };
+    for start in (0..count).step_by(batch_size) {
+        let end = (start + batch_size).min(count);
         let writes = (start..end).map(|id| {
-            let label = if id == 0 { "quartz" } else { ["amber green", "amber", "garnet"][id % 3] };
+            let label = if id == 0 {
+                "quartz"
+            } else {
+                ["amber green", "amber", "garnet", "bat", "cat", "rat"][id % 6]
+            };
             DocumentWriteOperation::Index {
                 index: INDEX.to_owned(),
                 id: format!("doc-{id:06}"),
@@ -55,6 +65,7 @@ fn build_fixture(state: &AppState, layout: Layout, count: usize) {
                     "region": if id == 0 { "rare" } else { ["north", "south"][id % 2] },
                     "label": label,
                     "date": if id == 0 { "19000101".to_owned() } else { format!("20{:02}0101", id % 10) },
+                    "timestamp": format!("20{:02}-01-01", id % 10),
                     "number": id % 13,
                 }),
                 status: 201,
@@ -70,7 +81,11 @@ fn build_fixture(state: &AppState, layout: Layout, count: usize) {
         state.index_segment_count(INDEX) > 1,
         segment_budget.is_some()
     );
-    if matches!(layout, Layout::Disk) {
+    assert_eq!(
+        state.with_search_reader(INDEX, |reader| reader.unwrap().postings_disk_backed()),
+        !matches!(layout, Layout::Ram)
+    );
+    if !matches!(layout, Layout::Ram) {
         assert!(state.index_disk_postings_bytes(INDEX).unwrap() > 0);
     }
 }
@@ -92,7 +107,7 @@ impl Random {
     }
 
     fn leaf(&mut self) -> Value {
-        match self.below(7) {
+        match self.below(9) {
             0 => json!({"term": {"region": self.pick(&["north", "south", "rare", "absent"])}}),
             1 => json!({"term": {"category": self.pick(&["even", "odd"])}}),
             2 => json!({"match": {"label": {
@@ -101,10 +116,20 @@ impl Random {
             }}}),
             3 => json!({"prefix": {"date": self.pick(&["20", "2001", "190001", "19", "29"])}}),
             4 => json!({"fuzzy": {"label": {
-                "value": self.pick(&["ambr", "garnet", "quarz", "absent"]),
-                "fuzziness": self.pick(&[0, 1, 2])
+                "value": self.pick(&["ambr", "garnet", "quarz", "cat", "absent"]),
+                "fuzziness": self.pick(&[0, 1, 2]),
+                "max_expansions": self.pick(&[1, 2, 50])
             }}}),
             5 => json!({"range": {"number": {"gte": self.below(8), "lt": 8 + self.below(7)}}}),
+            6 => json!({"range": {"timestamp": {
+                "gte": format!("20{:02}-01-01", self.below(5)),
+                "lt": format!("20{:02}-01-01", 5 + self.below(5))
+            }}}),
+            7 => json!({"multi_match": {
+                "query": self.pick(&["amber", "amber green", "quartz"]),
+                "fields": ["label", "label.raw"],
+                "operator": self.pick(&["and", "or"])
+            }}),
             _ => json!({"match_all": {}}),
         }
     }
@@ -136,43 +161,131 @@ impl Random {
     }
 }
 
-fn written_order<T>(run: impl FnOnce() -> T) -> T {
-    let previous = WRITTEN_ORDER_CANDIDATES.replace(true);
-    let result = run();
-    WRITTEN_ORDER_CANDIDATES.set(previous);
-    result
+fn with_main_candidates<T>(run: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MAIN_CANDIDATES.set(self.0);
+        }
+    }
+    let _restore = Restore(MAIN_CANDIDATES.replace(true));
+    run()
 }
 
 #[test]
 fn differential_random_trees_preserve_order_totals_and_score_bits() {
     for layout in [Layout::Disk, Layout::Ram, Layout::MultiSegment] {
         let state = fixture(layout, 192);
-        let indices = [INDEX.to_owned()];
-        let mut random = Random(42);
-        for case in 0..256 {
-            let mut body = json!({
-                "query": random.tree(3), "track_total_hits": true,
-                "from": case % 4, "size": 32, "_source": false, "sort": [{"_score": "desc"}]
-            });
-            if case % 3 != 0 {
-                body["min_score"] = json!([0.0, 0.25, 1.25, 3.0][case % 4]);
-            }
-            let request = parse_search_request(&body.to_string()).unwrap();
-            let old = written_order(|| run_search(&state, &indices, &request)).hits;
-            let new = run_search(&state, &indices, &request).hits;
-            assert_eq!(new, old, "{layout:?}, case {case}: {body}");
+        check_random_tree_parity(&state, layout, "before deletes");
+        // Deletion rebuilds the postings, so test the original multi-segment
+        // layout before the writes as well as the live set after them.
+        let deletes: Vec<_> = (5..192)
+            .step_by(11)
+            .map(|id| DocumentWriteOperation::Delete {
+                index: INDEX.to_owned(),
+                id: format!("doc-{id:06}"),
+            })
+            .collect();
+        assert!(state
+            .apply_document_writes(deletes)
+            .iter()
+            .all(|result| matches!(result, DocumentWriteResult::Applied { status: 200, .. })));
+        state.refresh_index(INDEX);
+        check_random_tree_parity(&state, layout, "after deletes");
+    }
+}
+
+fn check_random_tree_parity(state: &AppState, layout: Layout, stage: &str) {
+    let indices = [INDEX.to_owned()];
+    let mut random = Random(42);
+    for case in 0..256 {
+        let mut body = json!({
+            "query": random.tree(3), "track_total_hits": true,
+            "from": case % 4, "size": 32, "_source": false, "sort": [{"_score": "desc"}]
+        });
+        if case % 3 != 0 {
+            body["min_score"] = json!([0.0, 0.25, 1.25, 3.0][case % 4]);
+        }
+        let request = parse_search_request(&body.to_string()).unwrap();
+        let search = || run_search_checked(state, &indices, &request).unwrap().hits;
+        let old = with_main_candidates(search);
+        let new = search();
+        assert_eq!(new, old, "{layout:?} {stage}, case {case}: {body}");
+        assert_eq!(
+            new.max_score.map(f64::to_bits),
+            old.max_score.map(f64::to_bits)
+        );
+        for (new, old) in new.hits.iter().zip(&old.hits) {
             assert_eq!(
-                new.max_score.map(f64::to_bits),
-                old.max_score.map(f64::to_bits)
+                new["_score"].as_f64().map(f64::to_bits),
+                old["_score"].as_f64().map(f64::to_bits)
             );
-            for (new, old) in new.hits.iter().zip(&old.hits) {
-                assert_eq!(
-                    new["_score"].as_f64().map(f64::to_bits),
-                    old["_score"].as_f64().map(f64::to_bits)
-                );
-            }
         }
     }
+}
+
+#[test]
+fn nested_date_scan_resolves_after_the_broader_sibling() {
+    let state = AppState::default();
+    let mut mapping = IndexMapping::new();
+    for field in ["a", "b"] {
+        mapping.set_field_mapping(field, FieldMapping::new(FieldType::Keyword, None));
+    }
+    mapping.set_field_mapping("label", FieldMapping::new(FieldType::Text, None));
+    mapping.set_field_mapping("timestamp", FieldMapping::new(FieldType::Date, None));
+    state.create_index(INDEX, Some(mapping), json!({}), Default::default());
+    let writes = (0..4098)
+        .map(|id| DocumentWriteOperation::Index {
+            index: INDEX.to_owned(),
+            id: id.to_string(),
+            source: json!({
+                "a": if id < 2049 { "yes" } else { "no" },
+                "b": if id == 0 || id >= 2049 { "yes" } else { "no" },
+                "label": match id { 0 => "bat", 1 => "cat", _ => "dog" },
+                "timestamp": "2020-01-01",
+            }),
+            status: 201,
+        })
+        .collect();
+    assert!(state
+        .apply_document_writes(writes)
+        .iter()
+        .all(|result| matches!(result, DocumentWriteResult::Applied { status: 201, .. })));
+    state.refresh_index(INDEX);
+
+    let body = json!({
+        "query": {"bool": {"must": [
+            {"bool": {
+                "must": [{"term": {"a": "yes"}}],
+                "should": [
+                    {"range": {"timestamp": {"gte": "2021-01-01"}}},
+                    {"fuzzy": {"label": {"value": "cat", "fuzziness": 1, "max_expansions": 1}}}
+                ],
+                "minimum_should_match": 1
+            }},
+            {"term": {"b": "yes"}}
+        ]}},
+        "track_total_hits": true,
+        "sort": [{"b": "asc"}]
+    });
+    let request = parse_search_request(&body.to_string()).unwrap();
+    let query = request.query.as_ref().unwrap();
+    let resolve = || {
+        posting_candidates(&CandidateCtx::new(&state, INDEX), query, None)
+            .unwrap()
+            .unwrap()
+    };
+    let old_candidates = with_main_candidates(resolve);
+    let candidates = resolve();
+    assert!(old_candidates.exact && candidates.exact);
+    assert!(old_candidates.ids.is_empty() && candidates.ids.is_empty());
+
+    let indices = [INDEX.to_owned()];
+    let search = || run_search_checked(&state, &indices, &request).unwrap().hits;
+    let old = with_main_candidates(search);
+    assert_eq!(old.total.as_ref().unwrap().value, 0);
+    assert!(old.hits.is_empty());
+    assert_eq!(search(), old);
 }
 
 fn dense_shape() -> SearchRequest {
@@ -201,7 +314,7 @@ fn disk_conjunction_decodes_only_the_dense_block_it_probes() {
         let ctx = CandidateCtx::new(&state, INDEX);
         posting_candidates(&ctx, query, None).unwrap().unwrap()
     };
-    let (old, old_work) = PostingsDecodeWork::measure(|| written_order(resolve));
+    let (old, old_work) = PostingsDecodeWork::measure(|| with_main_candidates(resolve));
     let (new, new_work) = PostingsDecodeWork::measure(resolve);
     assert!(old.exact && new.exact);
     assert_eq!(new.ids, old.ids);
@@ -214,7 +327,7 @@ fn disk_conjunction_decodes_only_the_dense_block_it_probes() {
     // The scorer still decodes the dense term. A request-wide claim must
     // include that work, which is outside the candidate resolver.
     let indices = [INDEX.to_owned()];
-    let old = written_order(|| run_search(&state, &indices, &request));
+    let old = with_main_candidates(|| run_search(&state, &indices, &request));
     assert_eq!(run_search(&state, &indices, &request).hits, old.hits);
 }
 
@@ -272,7 +385,7 @@ fn reopened_disk_index_reports_work_per_request() {
 
     let request = dense_shape();
     let indices = [INDEX.to_owned()];
-    let old = written_order(|| run_search(&state, &indices, &request)).hits;
+    let old = with_main_candidates(|| run_search(&state, &indices, &request)).hits;
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();
     let response =

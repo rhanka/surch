@@ -4861,14 +4861,11 @@ impl InMemoryIndex {
     }
 
     /// Checked form of [`Self::fuzzy_hits_from_expansions`] for exact
-    /// candidate resolution (P0-1): every expanded term reads through
-    /// [`DocumentIndex::term_doc_ids_checked`].
+    /// candidate resolution (P0-1): every expanded term uses a checked reader.
     fn fuzzy_hits_from_expansions_checked(
-        &self,
-        field: &str,
         expansions: &[FuzzyTokenExpansion],
         require_all_terms: bool,
-        within: Option<&[u32]>,
+        mut read_term: impl FnMut(&str) -> Result<Vec<u32>, PostingsReadError>,
     ) -> Result<Vec<u32>, PostingsReadError> {
         if expansions.is_empty() {
             return Ok(Vec::new());
@@ -4880,7 +4877,7 @@ impl InMemoryIndex {
         for expansion in expansions {
             let mut current: Vec<u32> = Vec::new();
             for scored in &expansion.terms {
-                current.extend(self.restricted_term_ids(field, &scored.term, within)?);
+                current.extend(read_term(&scored.term)?);
             }
             current.sort_unstable();
             current.dedup();
@@ -5569,29 +5566,13 @@ impl<'a> IndexReader<'a> {
     }
 
     pub(crate) fn candidate_prefix_cost(&self, field: &str, value: &str) -> Option<u64> {
-        let field_mapping = self.mapping().field(field)?;
+        let bounds = self.mapping().field(field)?.index_prefixes?;
         let normalized = normalized_term_for_field(value, field, self.mapping());
-        if normalized.is_empty() {
-            return None;
-        }
-        if field_mapping.index_prefixes.is_some_and(|bounds| {
-            (bounds.min_chars..=bounds.max_chars).contains(&normalized.chars().count())
-        }) {
-            return Some(self.data.index.prefix_postings_count(field, &normalized));
-        }
-        if prefix_is_exact(self.mapping(), field, value)
-            || matches!(
-                field_mapping.field_type,
-                FieldType::Keyword | FieldType::Date
-            )
-        {
-            return self
-                .data
-                .index
-                .estimated_term_prefix_doc_freq(field, &normalized)
-                .ok();
-        }
-        None
+        // Only use side-table metadata. Walking base terms here would repeat
+        // the prefix lookup even if an earlier clause empties the intersection.
+        (!normalized.is_empty()
+            && (bounds.min_chars..=bounds.max_chars).contains(&normalized.chars().count()))
+        .then(|| self.data.index.prefix_postings_count(field, &normalized))
     }
 
     pub(crate) fn candidate_prefix_hits(
@@ -7861,6 +7842,60 @@ impl AppState {
         prepared: Option<std::sync::Arc<Vec<FuzzyTokenExpansion>>>,
     ) -> Result<(Vec<u32>, Option<std::sync::Arc<Vec<FuzzyTokenExpansion>>>), PostingsReadError>
     {
+        self.documents_for_fuzzy_prepared_checked_with(
+            index,
+            field,
+            value,
+            config,
+            require_all_terms,
+            prepared,
+            |data, term| data.restricted_term_ids(field, term, within),
+        )
+    }
+
+    /// The frozen main resolver decodes each expansion before intersecting it.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(crate) fn documents_for_fuzzy_prepared_main_checked(
+        &self,
+        index: &str,
+        field: &str,
+        value: &str,
+        config: FuzzyQueryConfig,
+        require_all_terms: bool,
+        within: Option<&[u32]>,
+        prepared: Option<std::sync::Arc<Vec<FuzzyTokenExpansion>>>,
+    ) -> Result<(Vec<u32>, Option<std::sync::Arc<Vec<FuzzyTokenExpansion>>>), PostingsReadError>
+    {
+        self.documents_for_fuzzy_prepared_checked_with(
+            index,
+            field,
+            value,
+            config,
+            require_all_terms,
+            prepared,
+            |data, term| {
+                let ids = data.index.term_doc_ids_checked(field, term)?;
+                Ok(match within {
+                    Some(within) => sorted_intersection(&ids, within),
+                    None => ids,
+                })
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn documents_for_fuzzy_prepared_checked_with(
+        &self,
+        index: &str,
+        field: &str,
+        value: &str,
+        config: FuzzyQueryConfig,
+        require_all_terms: bool,
+        prepared: Option<std::sync::Arc<Vec<FuzzyTokenExpansion>>>,
+        mut read_term: impl FnMut(&InMemoryIndex, &str) -> Result<Vec<u32>, PostingsReadError>,
+    ) -> Result<(Vec<u32>, Option<std::sync::Arc<Vec<FuzzyTokenExpansion>>>), PostingsReadError>
+    {
         self.ensure_terms_ready(index);
         let store = self
             .store
@@ -7876,8 +7911,11 @@ impl AppState {
                 true,
             ),
         };
-        let ids =
-            data.fuzzy_hits_from_expansions_checked(field, &expansions, require_all_terms, within)?;
+        let ids = InMemoryIndex::fuzzy_hits_from_expansions_checked(
+            &expansions,
+            require_all_terms,
+            |term| read_term(data, term),
+        )?;
         Ok((ids, computed.then_some(expansions)))
     }
 

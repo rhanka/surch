@@ -24,9 +24,9 @@ use crate::{
     index::validate_index_name,
     scroll::{parse_scroll_ttl, ScrollContext},
     state::{
-        intersect_prefix, prefix_in_window, prefix_is_exact, sorted_intersection, sorted_union,
-        AppState, DocValueKind, FieldScoringStats, FuzzyTokenExpansion, IndexReader,
-        StoredDocument, TermScoringView,
+        intersect_prefix, prefix_in_window, prefix_is_exact, sorted_intersection, AppState,
+        DocValueKind, FieldScoringStats, FuzzyTokenExpansion, IndexReader, StoredDocument,
+        TermScoringView,
     },
     topn::TopN,
     OpenSearchError,
@@ -1032,18 +1032,14 @@ fn term_scan_source_check_max() -> usize {
 }
 
 #[cfg(test)]
+#[path = "search_cost_led_main.rs"]
+mod search_cost_led_main;
+
+#[cfg(test)]
 thread_local! {
-    static WRITTEN_ORDER_CANDIDATES: std::cell::Cell<bool> = const {
+    static MAIN_CANDIDATES: std::cell::Cell<bool> = const {
         std::cell::Cell::new(false)
     };
-}
-
-fn cost_led_candidates() -> bool {
-    #[cfg(test)]
-    if WRITTEN_ORDER_CANDIDATES.get() {
-        return false;
-    }
-    true
 }
 
 fn candidate_term_hits(
@@ -1080,6 +1076,11 @@ fn posting_candidates(
     query: &SearchQuery,
     within: Option<&[u32]>,
 ) -> Result<Option<Candidates>, OpenSearchError> {
+    #[cfg(test)]
+    if MAIN_CANDIDATES.get() {
+        return search_cost_led_main::resolve(ctx, query, within);
+    }
+
     let (state, index) = (ctx.state, ctx.index);
     // Link lot 1: a postings-backed leaf given `within` returns only its
     // matches inside `within` (the contract term-scan clauses already
@@ -1090,7 +1091,6 @@ fn posting_candidates(
     // empty set) makes the enclosing intersection exact, even where the
     // unrestricted resolution would have been a superset (review of
     // 28a19e4, F1: a valid promotion, not a parity change).
-    let probe_within = if cost_led_candidates() { within } else { None };
     let restrict = |ids: Vec<u32>| match within {
         Some(within) => sorted_intersection(&ids, within),
         None => ids,
@@ -1102,24 +1102,16 @@ fn posting_candidates(
     // 87 ms residual). Public ids are resolved only for the final top-K window.
     match query {
         SearchQuery::Term { field, value } => {
-            let ids = candidate_term_hits(ctx, field, value, None, probe_within)?;
-            Ok(Some(Candidates::exact(if cost_led_candidates() {
-                ids
-            } else {
-                restrict(ids)
-            })))
+            let ids = candidate_term_hits(ctx, field, value, None, within)?;
+            Ok(Some(Candidates::exact(ids)))
         }
         SearchQuery::Match {
             field,
             value,
             operator,
         } => {
-            let ids = candidate_term_hits(ctx, field, value, Some(*operator), probe_within)?;
-            Ok(Some(Candidates::exact(if cost_led_candidates() {
-                ids
-            } else {
-                restrict(ids)
-            })))
+            let ids = candidate_term_hits(ctx, field, value, Some(*operator), within)?;
+            Ok(Some(Candidates::exact(ids)))
         }
         // A6 phase 2 / out-of-bounds prefix lot: an exact `prefix`
         // resolves from postings — inside the `index_prefixes` window
@@ -1137,19 +1129,13 @@ fn posting_candidates(
             if let Some(set) = ctx.exact_term_prefix_set(field, value)? {
                 Ok(Some(Candidates::exact(intersect_prefix(&set, within))))
             } else {
-                let ids = if cost_led_candidates() {
-                    state
-                        .with_search_reader(index, |reader| {
-                            reader.map_or(Ok(None), |reader| {
-                                reader.candidate_prefix_hits(field, value, within)
-                            })
+                let ids = state
+                    .with_search_reader(index, |reader| {
+                        reader.map_or(Ok(None), |reader| {
+                            reader.candidate_prefix_hits(field, value, within)
                         })
-                        .map_err(|error| prefix_read_error(index, field, value, error))?
-                } else {
-                    state
-                        .documents_for_prefix_internal(index, field, value)
-                        .map(restrict)
-                };
+                    })
+                    .map_err(|error| prefix_read_error(index, field, value, error))?;
                 Ok(ids.map(|ids| Candidates {
                     ids,
                     exact: ctx.prefix_is_exact(field, value),
@@ -1161,12 +1147,13 @@ fn posting_candidates(
             fields,
             operator,
         } => {
-            let mut matches = Vec::new();
+            let mut matches = RoaringDocSet::default();
             for field in fields {
-                let ids = candidate_term_hits(ctx, field, query, Some(*operator), probe_within)?;
-                matches = sorted_union(&matches, &ids);
+                for id in candidate_term_hits(ctx, field, query, Some(*operator), within)? {
+                    matches.insert(id);
+                }
             }
-            Ok(Some(Candidates::exact(matches)))
+            Ok(Some(Candidates::exact(matches.iter().collect())))
         }
         // MVP L1: fuzzy clauses (`fuzzy`, `match`+`fuzziness`) resolve from
         // the postings of their FST-expanded terms — never a `_source` scan.
@@ -1192,18 +1179,14 @@ fn posting_candidates(
                     value,
                     fuzzy_config(*fuzziness, *prefix_length, *max_expansions, *transpositions),
                     *operator == MatchOperator::And,
-                    probe_within,
+                    within,
                     prepared,
                 )
                 .map_err(|error| term_read_error(index, field, value, error))?;
             if let Some(expansions) = expansions {
                 ctx.fuzzy_expansions.borrow_mut().insert(key, expansions);
             }
-            Ok(Some(Candidates::exact(if cost_led_candidates() {
-                ids
-            } else {
-                restrict(ids)
-            })))
+            Ok(Some(Candidates::exact(ids)))
         }
         // MVP L1b: a term-scan filter restricted to a SMALL sibling candidate
         // set is cheaper checked on those documents' `_source` (the
@@ -1493,10 +1476,10 @@ fn estimate_clause_cost(
     }
 }
 
-/// Resolve required clauses in ascending estimated cardinality, preserving
-/// written order on ties. Term scans without a cardinality estimate run
-/// after the postings clauses and any cheaper restricting `should`. Apply
-/// MSM as a conjunction or union; `must_not` still needs a re-check.
+/// Resolve eager required clauses in ascending estimated cardinality,
+/// preserving written order on ties. Keep wide exact prefixes and term
+/// scans in their original deferred groups: a date range can only resolve
+/// exactly once its sibling clauses have narrowed the candidate set.
 #[allow(clippy::too_many_arguments)]
 fn bool_generic_candidates(
     ctx: &CandidateCtx<'_>,
@@ -1510,27 +1493,32 @@ fn bool_generic_candidates(
     let mut exact = must_not.is_empty();
     let mut used_postings = false;
     let should_restricts = !should.is_empty() && minimum_should_match >= 1;
-    let mut required: Vec<_> = must
+    let mut eager = Vec::new();
+    let mut deferred_prefixes = Vec::new();
+    let mut scans = Vec::new();
+    for clause in must
         .iter()
         .chain(filter.iter())
         .filter(|clause| !matches!(clause, SearchQuery::MatchAll { .. }))
-        .map(|clause| (clause, None))
-        .collect();
-    if cost_led_candidates() && (required.len() > 1 || (should_restricts && !required.is_empty())) {
+    {
+        if contains_term_scan(clause) {
+            scans.push(clause);
+        } else if is_out_of_window_exact_prefix(ctx, clause) {
+            deferred_prefixes.push(clause);
+        } else {
+            eager.push((clause, u64::MAX));
+        }
+    }
+    if eager.len() > 1 {
         ctx.state.with_search_reader(ctx.index, |reader| {
             if let Some(reader) = reader {
-                for (clause, cost) in &mut required {
-                    *cost = estimate_clause_cost(ctx, &reader, clause);
+                for (clause, cost) in &mut eager {
+                    *cost = estimate_clause_cost(ctx, &reader, clause).unwrap_or(u64::MAX);
                 }
             }
         });
-        required.sort_by_key(|(_, cost)| cost.unwrap_or(u64::MAX));
-    } else if !cost_led_candidates() {
-        required.sort_by_key(|(clause, _)| is_out_of_window_exact_prefix(ctx, clause));
+        eager.sort_by_key(|&(_, cost)| cost);
     }
-    let (required, scans): (Vec<_>, Vec<_>) = required
-        .into_iter()
-        .partition(|(clause, cost)| cost.is_some() || !contains_term_scan(clause));
     let should_scans = should_restricts && should.iter().any(contains_term_scan);
 
     // Resolve the `should` contribution: the per-clause sets when every
@@ -1540,47 +1528,29 @@ fn bool_generic_candidates(
     let resolve_should = |within: Option<&[u32]>,
                           exact: &mut bool|
      -> Result<Option<Vec<Vec<u32>>>, OpenSearchError> {
-        let mut resolved = Vec::with_capacity(should.len());
+        let all_required = minimum_should_match as usize == should.len();
+        let mut sets = Vec::new();
+        let mut union = RoaringDocSet::default();
         for clause in should {
-            match posting_candidates(ctx, clause, within) {
-                Ok(Some(candidates)) => resolved.push(candidates),
-                Ok(None) => {
-                    *exact = false;
-                    return Ok(None);
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        if minimum_should_match as usize == should.len() {
-            // Optimisation #1 (beat-ES): MSM == n_should means EVERY
-            // should clause is required — a conjunction (the matchID
-            // deces query is `minimum_should_match:2` over 2 shoulds).
-            *exact &= resolved.iter().all(|candidates| candidates.exact);
-            Ok(Some(
-                resolved
-                    .into_iter()
-                    .map(|candidates| candidates.ids)
-                    .collect(),
-            ))
-        } else {
-            // True disjunction (MSM < n_should): the union bounds the
-            // candidate space; a superset unless MSM == 1 (MVP L1c: a
-            // document matches at least one should clause iff it is in
-            // the union of their exact sets — deces `nameQuery` and the
-            // two-name `q` shape).
-            if minimum_should_match == 1 {
-                *exact &= resolved.iter().all(|candidates| candidates.exact);
-            } else {
+            let Some(candidates) = posting_candidates(ctx, clause, within)? else {
                 *exact = false;
+                return Ok(None);
+            };
+            *exact &= candidates.exact;
+            if all_required {
+                sets.push(candidates.ids);
+            } else {
+                for id in candidates.ids {
+                    union.insert(id);
+                }
             }
-            let mut union = Vec::new();
-            for candidates in resolved {
-                union.extend(candidates.ids);
-            }
-            union.sort_unstable();
-            union.dedup();
-            Ok(Some(vec![union]))
         }
+        if !all_required {
+            // The union enforces MSM exactly only when a single match suffices.
+            *exact &= minimum_should_match == 1;
+            sets.push(union.iter().collect());
+        }
+        Ok(Some(sets))
     };
 
     // Link lot 1: the required sets are resolved one after the other, each
@@ -1618,7 +1588,11 @@ fn bool_generic_candidates(
             }
         }
     }
-    for (clause, _) in required {
+    for clause in eager
+        .into_iter()
+        .map(|(clause, _)| clause)
+        .chain(deferred_prefixes)
+    {
         match posting_candidates(ctx, clause, running.as_deref().or(within)) {
             Ok(Some(candidates)) => {
                 exact &= candidates.exact;
@@ -1642,7 +1616,7 @@ fn bool_generic_candidates(
         }
     }
 
-    for (clause, _) in scans {
+    for clause in scans {
         let restrict = running.as_deref().or(within);
         match posting_candidates(ctx, clause, restrict) {
             Ok(Some(candidates)) => {
