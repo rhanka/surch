@@ -3277,6 +3277,15 @@ impl DocumentIndex {
             .map(PrefixSet::Heap))
     }
 
+    /// Cardinality from the prefix table without loading its document ids.
+    pub fn prefix_postings_count(&self, field: &str, prefix: &str) -> u64 {
+        if let Some(disk) = &self.prefix_disk {
+            return disk.postings_count(field, prefix);
+        }
+        self.prefix_postings(field, prefix)
+            .map_or(0, |set| set.len() as u64)
+    }
+
     /// Memory lot M3: whether the prefix postings are read from the state
     /// file rather than held in the heap.
     pub fn prefix_postings_on_disk(&self) -> bool {
@@ -3560,6 +3569,79 @@ impl DocumentIndex {
             .postings_with_block_metas_checked(field, term)?
             .map(|list| list.doc_ids().to_vec())
             .unwrap_or_default())
+    }
+
+    /// Sum of per-segment term counts, with no postings decode.
+    pub fn estimated_term_doc_freq(
+        &self,
+        field: &str,
+        term: &str,
+    ) -> std::result::Result<u64, PostingsReadError> {
+        self.segments.iter().try_fold(0u64, |total, segment| {
+            Ok(total.saturating_add(segment.terms.estimated_term_doc_freq(field, term)?))
+        })
+    }
+
+    /// Intersect a sorted candidate set with a term using checked cursors.
+    /// A cursor that cannot be opened declines to the checked full reader.
+    pub fn probe_term_doc_ids(
+        &self,
+        field: &str,
+        term: &str,
+        mut within: &[u32],
+    ) -> CheckedPostings<Vec<u32>> {
+        let mut postings = match self.segmented_postings_checked(field, term) {
+            Ok(Some(postings)) => postings,
+            Ok(None) => return Ok(Some(Vec::new())),
+            Err(_) => return Ok(None),
+        };
+        let mut hits = Vec::new();
+        for segment_idx in 0..self.segments.len() {
+            let end = self
+                .segments
+                .get(segment_idx + 1)
+                .map_or(within.len(), |next| {
+                    within.partition_point(|&id| id < next.doc_base)
+                });
+            let (targets, rest) = within.split_at(end);
+            within = rest;
+            let Some(cursor) = postings.cursor_at_mut(segment_idx) else {
+                continue;
+            };
+            // Advance consumes the posting it returns. Hold an overshoot
+            // in case a later candidate is that very posting.
+            let mut current = None;
+            for &target in targets {
+                if current.is_none_or(|id| id < target) {
+                    current = match cursor.advance_to_with_status(target) {
+                        SegmentPostingsAdvance::Found(id) => Some(id),
+                        SegmentPostingsAdvance::Exhausted => break,
+                        SegmentPostingsAdvance::Error => return Err(PostingsReadError::Corrupt),
+                    };
+                }
+                if current == Some(target) {
+                    hits.push(target);
+                }
+            }
+        }
+        Ok(Some(hits))
+    }
+
+    /// Sum the term frequencies under a base-field prefix. Multi-valued
+    /// documents can occur in several lists, so this bounds the set size.
+    pub fn estimated_term_prefix_doc_freq(
+        &self,
+        field: &str,
+        prefix: &str,
+    ) -> std::result::Result<u64, PostingsReadError> {
+        use std::ops::Bound;
+        let upper = crate::postings::prefix_upper_bound(prefix.as_bytes());
+        let upper = upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+        self.range_terms(field, Bound::Included(prefix.as_bytes()), upper)
+            .iter()
+            .try_fold(0u64, |total, term| {
+                Ok(total.saturating_add(self.estimated_term_doc_freq(field, term)?))
+            })
     }
 
     /// MVP L1: the full doc-id list of `(field, term)` whatever the layout —
@@ -5783,6 +5865,34 @@ mod tests {
             error.disk_block_counts(),
             (0, 1),
             "le curseur du premier segment doit rester compté après l'échec tardif"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn candidate_probe_propagates_a_late_block_error() {
+        let mut index = DocumentIndex::new();
+        index.set_postings_disk_enabled(true);
+        let last = crate::postings::BLOCK_SIZE as u32;
+        index
+            .add_documents_with_mapping_deferred(
+                (0..=last).map(|id| (id, [("body", "dense")])),
+                &IndexMapping::default(),
+            )
+            .unwrap();
+        index.materialize_terms_and_finalize_postings();
+        let targets = [0, last];
+        assert_eq!(
+            index.probe_term_doc_ids("body", "dense", &targets),
+            Ok(Some(targets.to_vec()))
+        );
+        index
+            .segment()
+            .terms
+            .test_corrupt_block_first_doc("body", "dense", 1);
+        assert_eq!(
+            index.probe_term_doc_ids("body", "dense", &targets),
+            Err(PostingsReadError::Corrupt)
         );
     }
 
