@@ -725,11 +725,45 @@ Owner decisions relayed by matchid (2026-11-16):
       sort unchanged (birthDate alone 5 ms, birthDate+names 1.0 s);
       parity 920/920 without diff; at 1792 and 1536 MiB the 12 measured
       shapes answer 200 without OOM (date sorts 3.5-6x slower at 1536).
-  - [ ] Run E (matchid confirmation VM, 2026-12-10 night): image
+  - [x] Run E (matchid confirmation VM, 2026-12-10 night): image
     `sha256:ade659383dca591e4d587304228cd66bda6a03faffab2abe638e0454d349cb22`
     (revision `1fd9812`), flags IDMAP+PREFIX, caps 1792 / 4608 / 10240
     (1536 optional); verdict by matchid on 2026-12-11 18:00 Paris; image
-    frozen until then.
+    frozen until then. Matchid run E result on image `1fd9812`: memory
+    floor Surch 1536 MiB (round 1329 s vs reference 544 s, 2.44x) vs
+    Elasticsearch 6144 MiB (4608 "slow"), ratio 0.25; date prefixes
+    1/2/3/7 chars: Surch 40/40 HTTP 200 (max 4.1 s), ES 30/40 5xx; no
+    name-sorted request kills Surch; real latency before the deaths
+    p50 38.6 ms, p95 859 ms over 1 959 requests. New killer: two real
+    GET /agg requests killed Surch (OOM at 4608 MiB): composite
+    [NOM.raw, COMMUNE_NAISSANCE.raw] + two cardinalities on a fuzzy name
+    query matching 509 and 69 documents.
+  - [x] Run E killer fixed: PR #32 (branch `agg-matched-set`), merged
+    in `b3b79e2` on GPT review GO (two NO-GO rounds before on large-set
+    memory/CPU regressions, closed by reducing scope). Cause: below
+    `DOC_VALUES_MIN_MATCHED` (2 048) the doc-values path declined and
+    the general path built one whole-index projection per aggregated
+    sub-field before aggregating a few hundred documents. Fix: at most
+    2 048 matched documents (`SMALL_MATCHED_SET_MAX`), aggregations and
+    sort projections read only the matched documents (one selective
+    reader per segment and field, an out-of-range dictionary code
+    answers the 500); above, main's path unchanged. Proof at 28.9 M,
+    4608 MiB, 1 CPU: the two real requests replayed unchanged answer
+    200 in 0.97 s and 0.85 s, totals 509 and 69 equal to Elasticsearch
+    (before: OOM 4/4 in about 20 s); parity 920/920 without diff;
+    interleaved A/B against main on a calm host equivalent (date alone,
+    date + names, date sorted by name, S2, S3); composite 20 pages
+    p50 4.1 s (main 3.8 s). Candidate image proposed to matchid:
+    `sha256:00e80b6fa2a6926e8753d511d7dc5a37eb8676c0f834c5aa66f209c968d7fb54`
+    (revision `b3b79e2`).
+  - [ ] Pre-existing on main, separate lot (low priority):
+    prefix_counts bitset words (3.45 MiB at 28.9 M), mixed-sort
+    snapshots of whole segment columns, top-level fields vocabulary,
+    dictionary load capped by entries not bytes, whole-column readers
+    that can panic or hide a read error on a corrupt column.
+  - [x] LICENSE (Apache-2.0, official text) and NOTICE (code ported
+    from Apache Lucene) added on main (`c4fa4b0`), owner decision
+    2026-12-11.
   - [x] Composite aggregation page bounded by the page size: PR #31
     (branch `composite-agg-page`), merged in `1225552` on deepseek review
     GO. One page keeps only the `size` smallest keys after `after`

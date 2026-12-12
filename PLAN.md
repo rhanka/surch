@@ -92,7 +92,9 @@ caps, S3 restore time and artefact size measured.
   (`docs/wp-d-matchid/l7-score-parity-gate.md`) and tie-order reindex open.
 - [x] Migration blockers found by the matchID replays fixed on main:
   out-of-window date prefixes (PR #29, `55c56be`) and keyword field sort
-  (PR #30, `1fd9812`); run E confirmation pending (`plan/mvp-matchid.md`).
+  (PR #30, `1fd9812`); run E done (Surch memory floor 1536 MiB vs ES
+  6144 MiB), its aggregation killer fixed (PR #32, `b3b79e2`); candidate
+  image with matchid (`plan/mvp-matchid.md`).
 
 ## Track A - Perf / Optimisation
 
