@@ -30,9 +30,16 @@ in-process callers.
 | `SURCH_SEARCH_QUEUE_BYTES` | 16 MiB of request bodies waiting for workers. |
 
 Invalid values use the defaults. A request that would exceed either queue
-limit receives HTTP 429 with `es_rejected_execution_exception`. Queue
-depth, wait, rejections, active searches, and execution duration are
-available from `/_prometheus_metrics`.
+limit receives HTTP 429 with `es_rejected_execution_exception` and a
+reason naming the limit. Dropping a request while it waits frees its queue
+slot and bytes. A scroll page dropped while it waits leaves its cursor
+available for retry.
+
+`took` measures execution on a worker in milliseconds, from the start of
+processing to response serialization. Admission queue wait is measured
+separately, and cached `_search` responses report `took: 0`. Queue depth,
+wait, rejections, active searches, and execution duration are available
+from `/_prometheus_metrics`.
 
 ## Workspace
 

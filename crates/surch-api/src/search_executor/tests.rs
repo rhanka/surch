@@ -1,9 +1,13 @@
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    mpsc,
+use std::{
+    future::Future,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    task::{Context, Waker},
 };
 
-use axum::http::StatusCode;
+use axum::{body::to_bytes, extract::State, http::StatusCode};
 use serde_json::{json, Value};
 
 use super::*;
@@ -21,6 +25,21 @@ fn executor(workers: usize, queue_capacity: usize, queue_bytes: usize) -> Search
         queue_capacity,
         queue_bytes,
     })
+}
+
+fn hold_worker(executor: &SearchExecutor) -> (mpsc::Sender<()>, impl Future<Output = Response>) {
+    let (release, hold) = mpsc::channel();
+    let active = executor
+        .submit(
+            Endpoint::Search,
+            0,
+            Box::new(move |_| {
+                hold.recv_timeout(WAIT).unwrap();
+                StatusCode::OK.into_response()
+            }),
+        )
+        .unwrap();
+    (release, async move { active.await.unwrap() })
 }
 
 async fn wait_for_queue(executor: &SearchExecutor, active: usize, waiting: usize) {
@@ -295,6 +314,110 @@ async fn errors_and_panics_reuse_the_execution_slot() {
 }
 
 #[tokio::test]
+async fn dropping_a_waiting_search_releases_its_slot_and_bytes() {
+    let executor = executor(1, 1, 4);
+    let (release, active) = hold_worker(&executor);
+    let ran = Arc::new(AtomicBool::new(false));
+    let abandoned = executor
+        .submit(Endpoint::Search, 4, {
+            let ran = Arc::clone(&ran);
+            Box::new(move |_| {
+                ran.store(true, Ordering::Relaxed);
+                StatusCode::OK.into_response()
+            })
+        })
+        .unwrap();
+    assert_eq!(executor.shared.queue.lock().unwrap().waiting.len(), 1);
+    drop(abandoned);
+
+    let next = executor
+        .submit(
+            Endpoint::Search,
+            4,
+            Box::new(|_| StatusCode::OK.into_response()),
+        )
+        .expect("the replacement needs the cancelled job's slot and four bytes");
+    release.send(()).unwrap();
+    assert_eq!(active.await.status(), StatusCode::OK);
+    assert_eq!(next.await.unwrap().status(), StatusCode::OK);
+    assert!(!ran.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn a_worker_skips_a_disconnected_job_reserved_for_execution() {
+    let executor = executor(1, 1, 4);
+    let shared = Arc::clone(&executor.shared);
+    // Control when the worker starts so the first job is still ready on drop.
+    shared.queue.lock().unwrap().started_workers = 1;
+    let ran = Arc::new(AtomicBool::new(false));
+    let abandoned = executor
+        .submit(Endpoint::Search, 0, {
+            let ran = Arc::clone(&ran);
+            Box::new(move |_| {
+                ran.store(true, Ordering::Relaxed);
+                StatusCode::OK.into_response()
+            })
+        })
+        .unwrap();
+    let next = executor
+        .submit(
+            Endpoint::Search,
+            4,
+            Box::new(|_| StatusCode::OK.into_response()),
+        )
+        .unwrap();
+    drop(abandoned);
+    drop(executor);
+
+    worker(&shared);
+    assert_eq!(next.await.unwrap().status(), StatusCode::OK);
+    assert!(!ran.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn dropping_a_waiting_scroll_leaves_its_next_page_available() {
+    let state = AppRouterState::default().app;
+    state.set_search_executor_for_test(executor(1, 2, DEFAULT_QUEUE_BYTES));
+    state.index_document("products", "sku-1", json!({"name": "desk"}));
+    state.index_document("products", "sku-2", json!({"name": "chair"}));
+    let first = crate::search::search_handler(
+        State(state.clone()),
+        axum::extract::Path("products".to_owned()),
+        axum::extract::Query([("scroll".to_owned(), "1m".to_owned())].into()),
+        r#"{"size":1}"#.to_owned(),
+    )
+    .await
+    .into_response();
+    assert_eq!(first.status(), StatusCode::OK);
+    let first: Value =
+        serde_json::from_slice(&to_bytes(first.into_body(), usize::MAX).await.unwrap()).unwrap();
+    let body = json!({"scroll_id": first["_scroll_id"]}).to_string();
+
+    let executor = state.search_executor();
+    let (release, active) = hold_worker(executor);
+    let mut abandoned = Box::pin(crate::search::scroll_handler(
+        State(state.clone()),
+        body.clone(),
+    ));
+    assert!(abandoned
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+        .is_pending());
+    assert_eq!(executor.shared.queue.lock().unwrap().waiting.len(), 1);
+    drop(abandoned);
+
+    release.send(()).unwrap();
+    assert_eq!(active.await.status(), StatusCode::OK);
+    let retry = crate::search::scroll_handler(State(state), body)
+        .await
+        .into_response();
+    assert_eq!(retry.status(), StatusCode::OK);
+    let next: Value =
+        serde_json::from_slice(&to_bytes(retry.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(next["hits"]["hits"][0]["_id"], "sku-2");
+}
+
+#[tokio::test]
 async fn queued_bytes_are_bounded_and_jobs_drain_in_fifo_order() {
     let executor = executor(1, 2, 4);
     let (release, hold) = mpsc::channel();
@@ -323,7 +446,18 @@ async fn queued_bytes_are_bounded_and_jobs_drain_in_fifo_order() {
         2,
         Box::new(|_| panic!("must be rejected")),
     );
-    assert_eq!(exceeds_bytes.unwrap_err().status, 429);
+    let Err(error) = exceeds_bytes else {
+        panic!("the request must exceed the queue byte budget");
+    };
+    assert_eq!(error.status, 429);
+    assert_eq!(
+        error.error.reason,
+        "rejected execution on surch/search: queue byte budget [4] bytes"
+    );
+    assert_eq!(
+        error.error.root_cause.unwrap()[0]["reason"],
+        error.error.reason
+    );
     let second = executor
         .submit(
             Endpoint::Search,

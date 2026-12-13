@@ -18,11 +18,11 @@ pub struct OpenSearchError {
 }
 
 impl OpenSearchError {
-    pub(crate) fn search_rejected(capacity: usize) -> Self {
+    pub(crate) fn search_rejected(limit: &str) -> Self {
         Self::request(
             StatusCode::TOO_MANY_REQUESTS,
             "es_rejected_execution_exception",
-            format!("rejected execution on surch/search: queue capacity [{capacity}]"),
+            format!("rejected execution on surch/search: {limit}"),
             None,
         )
     }
