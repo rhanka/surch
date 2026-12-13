@@ -1,17 +1,29 @@
 //! OpenSearch-compatible `/_msearch` and `/{index}/_msearch` endpoints.
 
-use axum::{
-    extract::{Path, State},
-    http::StatusCode,
-    response::IntoResponse,
+use std::{
+    collections::HashMap,
+    future::Future,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Instant,
 };
+
+use axum::{
+    extract::{Path, Query, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use futures_util::{stream, StreamExt};
+use serde::Serialize;
 use serde_json::{json, Value};
 use surch_types::execution::ExecutionContext;
 
 use crate::{
     index::validate_index_name,
     search::{parse_search_request, run_search_with_context, validate_sort_fields},
-    search_executor::{execute, Endpoint},
+    search_executor::{execute_search_work, BatchItemAdmission, Endpoint},
     state::AppState,
     OpenSearchError,
 };
@@ -19,74 +31,156 @@ use crate::{
 /// Axum handler for `POST /_msearch` (NDJSON, no default index).
 pub async fn msearch_state_handler(
     State(state): State<AppState>,
+    Query(params): Query<HashMap<String, String>>,
     body: String,
 ) -> impl IntoResponse {
-    execute_msearch(state, None, body).await
+    execute_msearch(&state, None, &params, body)
+        .await
+        .unwrap_or_else(IntoResponse::into_response)
 }
 
 /// Axum handler for `POST /{index}/_msearch` with the path index as default.
 pub async fn index_msearch_state_handler(
     State(state): State<AppState>,
     Path(index): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
     body: String,
 ) -> impl IntoResponse {
     if let Err(error) = validate_index_name(&index) {
         return error.into_response();
     }
-    execute_msearch(state, Some(index), body).await
+    execute_msearch(&state, Some(index), &params, body)
+        .await
+        .unwrap_or_else(IntoResponse::into_response)
 }
 
 async fn execute_msearch(
-    state: AppState,
+    state: &AppState,
     default_index: Option<String>,
+    params: &HashMap<String, String>,
     body: String,
-) -> axum::response::Response {
-    execute(
-        state,
-        Endpoint::MultiSearch,
-        body.len(),
-        move |state, context| handle_msearch(&state, default_index.as_deref(), &body, context),
+) -> Result<Response, OpenSearchError> {
+    let concurrency = params
+        .get("max_concurrent_searches")
+        .map(|value| parse_concurrency(value))
+        .transpose()?;
+    let max_concurrent_searches =
+        concurrency.unwrap_or_else(|| state.search_executor().default_msearch_concurrency());
+
+    let (started_at, pairs) =
+        execute_search_work(state, Endpoint::MultiSearch, body.len(), None, move |_| {
+            let started_at = Instant::now();
+            let pairs = parse_msearch_pairs(&body, default_index.as_deref())?;
+            Ok((started_at, pairs))
+        })
+        .await?;
+
+    let responses = run_items(
+        pairs,
+        max_concurrent_searches,
+        concurrency.is_none(),
+        |pair, admission| {
+            let worker_state = state.for_bounded_search();
+            execute_search_work(
+                state,
+                Endpoint::MultiSearchItem,
+                pair.request_bytes,
+                Some(admission),
+                move |context| build_pair_response(&worker_state, pair.resolution?, context),
+            )
+        },
     )
-    .await
+    .await;
+    Ok(crate::es_json::es_json_response(&MultiSearchResponse {
+        took: started_at.elapsed().as_millis() as u64,
+        responses,
+    }))
 }
 
-fn handle_msearch(
-    state: &AppState,
-    default_index: Option<&str>,
-    body: &str,
-    context: &ExecutionContext,
-) -> axum::response::Response {
-    let started_at = std::time::Instant::now();
-    match parse_msearch_pairs(body, default_index) {
-        Ok(pairs) => {
-            // An admitted envelope owns one worker and runs its items in
-            // order. No worker waits for a second pool slot or fans out work.
-            let responses: Vec<Value> = pairs
-                .into_iter()
-                .map(|pair| isolated_pair_response(state, pair, context))
-                .collect();
-            // L2b: ES 8.6.1 `MultiSearchResponse.toXContent`
-            // (MultiSearchResponse.java:153-171) writes `took` (whole
-            // request, ms) then `responses`; each item is the search
-            // response body followed by `status`. `preserve_order` keeps
-            // this literal order.
-            let took = started_at.elapsed().as_millis() as u64;
-            crate::es_json::es_json_response(&json!({ "took": took, "responses": responses }))
-        }
-        Err(error) => error.into_response(),
+#[derive(Serialize)]
+struct MultiSearchResponse {
+    took: u64,
+    responses: Vec<Value>,
+}
+
+fn parse_concurrency(value: &str) -> Result<usize, OpenSearchError> {
+    let concurrency = value.parse::<i32>().map_err(|_| {
+        OpenSearchError::request(
+            StatusCode::BAD_REQUEST,
+            "illegal_argument_exception",
+            format!("Failed to parse int parameter [max_concurrent_searches] with value [{value}]"),
+            Some((
+                "number_format_exception",
+                format!("For input string: \"{value}\""),
+            )),
+        )
+    })?;
+    if concurrency < 1 {
+        return Err(OpenSearchError::request(
+            StatusCode::BAD_REQUEST,
+            "illegal_argument_exception",
+            "maxConcurrentSearchRequests must be positive",
+            None,
+        ));
+    }
+    Ok(concurrency as usize)
+}
+
+pub(crate) async fn run_items<T, F>(
+    items: Vec<T>,
+    concurrency: usize,
+    use_default_concurrency: bool,
+    run: impl Fn(T, BatchItemAdmission) -> F,
+) -> Vec<Value>
+where
+    F: Future<Output = Result<Value, OpenSearchError>>,
+{
+    let mut responses = vec![Value::Null; items.len()];
+    let abandoned = Arc::new(AtomicBool::new(false));
+    let mut completed = stream::iter(items.into_iter().enumerate())
+        .map(|(position, item)| {
+            let result = run(
+                item,
+                BatchItemAdmission {
+                    use_default_concurrency,
+                    abandoned: Arc::clone(&abandoned),
+                },
+            );
+            async move { (position, result.await) }
+        })
+        .buffer_unordered(concurrency);
+    // On drop, mark the whole batch before its individual receivers close.
+    let _abandon = AbandonItems(&abandoned);
+    while let Some((position, result)) = completed.next().await {
+        responses[position] = result.unwrap_or_else(|error| {
+            serde_json::to_value(error).expect("error envelope should serialize")
+        });
+    }
+    responses
+}
+
+struct AbandonItems<'a>(&'a AtomicBool);
+
+impl Drop for AbandonItems<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
     }
 }
 
-#[derive(Debug)]
-enum PairResolution {
-    Ready { index: String, query_body: String },
-    HeaderError(OpenSearchError),
+struct Pair {
+    request_bytes: usize,
+    resolution: Result<SearchItem, OpenSearchError>,
+}
+
+struct SearchItem {
+    index: String,
+    query_body: String,
 }
 
 fn parse_msearch_pairs(
     body: &str,
     default_index: Option<&str>,
-) -> Result<Vec<PairResolution>, OpenSearchError> {
+) -> Result<Vec<Pair>, OpenSearchError> {
     let lines: Vec<&str> = body
         .lines()
         .filter(|line| !line.trim().is_empty())
@@ -98,7 +192,8 @@ fn parse_msearch_pairs(
             "_msearch request must contain at least one search",
         ));
     }
-    if !lines.len().is_multiple_of(2) {
+    let (pairs, remainder) = lines.as_chunks::<2>();
+    if !remainder.is_empty() {
         return Err(OpenSearchError::new(
             StatusCode::BAD_REQUEST,
             "parsing_exception",
@@ -106,17 +201,16 @@ fn parse_msearch_pairs(
         ));
     }
 
-    let mut pairs = Vec::with_capacity(lines.len() / 2);
-    for chunk in lines.chunks(2) {
-        let header = chunk[0];
-        let query_body = chunk[1].to_owned();
-        match resolve_header(header, default_index) {
-            Ok(index) => pairs.push(PairResolution::Ready { index, query_body }),
-            Err(error) => pairs.push(PairResolution::HeaderError(error)),
-        }
-    }
-
-    Ok(pairs)
+    Ok(pairs
+        .iter()
+        .map(|[header, query_body]| Pair {
+            request_bytes: header.len() + query_body.len(),
+            resolution: resolve_header(header, default_index).map(|index| SearchItem {
+                index,
+                query_body: (*query_body).to_owned(),
+            }),
+        })
+        .collect())
 }
 
 fn resolve_header(header: &str, default_index: Option<&str>) -> Result<String, OpenSearchError> {
@@ -169,74 +263,27 @@ fn resolve_header(header: &str, default_index: Option<&str>) -> Result<String, O
     Ok(resolved)
 }
 
-/// One search of the batch; a panic in it (a storage fault on a reopened
-/// index) answers that item with a generic 500 instead of failing every
-/// search of the batch, as ES answers a failed search per item. The
-/// detail stays in the server log. Read paths hold no write lock, so no
-/// lock is left poisoned.
-fn isolated_pair_response(
-    state: &AppState,
-    pair: PairResolution,
-    context: &ExecutionContext,
-) -> Value {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        build_pair_response(state, pair, context)
-    }))
-    .unwrap_or_else(|panic| {
-        let reason = panic
-            .downcast_ref::<String>()
-            .cloned()
-            .or_else(|| {
-                panic
-                    .downcast_ref::<&str>()
-                    .map(|reason| (*reason).to_owned())
-            })
-            .unwrap_or_default();
-        tracing::error!(target: "surch_api", %reason, "msearch item panicked");
-        error_to_value(&OpenSearchError::internal_server_error())
-    })
-}
-
 fn build_pair_response(
     state: &AppState,
-    pair: PairResolution,
+    item: SearchItem,
     context: &ExecutionContext,
-) -> Value {
-    match pair {
-        PairResolution::HeaderError(error) => error_to_value(&error),
-        PairResolution::Ready { index, query_body } => {
-            let started_at = std::time::Instant::now();
-            let resolved = state.resolve_index(&index);
-            if resolved.is_empty() {
-                return error_to_value(&OpenSearchError::index_not_found(&index));
-            }
-            match parse_search_request(&query_body) {
-                Ok(request) => {
-                    if let Err(error) = validate_sort_fields(state, &resolved, &request) {
-                        return error_to_value(&error);
-                    }
-                    let mut response =
-                        match run_search_with_context(state, &resolved, &request, Some(context)) {
-                            Ok(response) => response,
-                            Err(error) => {
-                                return error_to_value(&error.for_shard_index(&resolved[0]))
-                            }
-                        };
-                    response.took = started_at.elapsed().as_millis() as u64;
-                    let mut value =
-                        serde_json::to_value(response).expect("search response should serialize");
-                    value
-                        .as_object_mut()
-                        .expect("search response is a json object")
-                        .insert("status".to_owned(), json!(200));
-                    value
-                }
-                Err(error) => error_to_value(&error.for_shard_index(&resolved[0])),
-            }
-        }
+) -> Result<Value, OpenSearchError> {
+    let started_at = Instant::now();
+    let resolved = state.resolve_index(&item.index);
+    if resolved.is_empty() {
+        return Err(OpenSearchError::index_not_found(&item.index));
     }
-}
 
-fn error_to_value(error: &OpenSearchError) -> Value {
-    serde_json::to_value(error).expect("error envelope should serialize")
+    let request = parse_search_request(&item.query_body)
+        .map_err(|error| error.for_shard_index(&resolved[0]))?;
+    validate_sort_fields(state, &resolved, &request)?;
+    let mut response = run_search_with_context(state, &resolved, &request, Some(context))
+        .map_err(|error| error.for_shard_index(&resolved[0]))?;
+    response.took = started_at.elapsed().as_millis() as u64;
+    let mut value = serde_json::to_value(response).expect("search response should serialize");
+    value
+        .as_object_mut()
+        .expect("search response is a json object")
+        .insert("status".to_owned(), json!(200));
+    Ok(value)
 }

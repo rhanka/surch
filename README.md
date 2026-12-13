@@ -18,10 +18,9 @@ Compatibility is not claimed until golden tests prove it against the pinned Open
 ## Search execution
 
 `_search`, `_count`, `_msearch`, and scroll pages share one dedicated
-search pool. `_msearch` uses one worker for the envelope and runs its
-items in request order. HTTP searches hydrate results on their assigned
-worker, including when `SURCH_SOURCE_FETCH_PARALLEL` is enabled for
-in-process callers.
+search pool. HTTP searches hydrate results on their assigned worker,
+including when `SURCH_SOURCE_FETCH_PARALLEL` is enabled for in-process
+callers.
 
 | Environment variable | Default |
 | --- | --- |
@@ -35,11 +34,24 @@ reason naming the limit. Dropping a request while it waits frees its queue
 slot and bytes. A scroll page dropped while it waits leaves its cursor
 available for retry.
 
+`_msearch` admits the envelope for parsing, then submits individual
+searches to the same FIFO queue. The positive integer query parameter
+`max_concurrent_searches` limits the number of in-flight items per envelope
+and defaults to `max(1, min(search workers, 10))`. Items outside this window
+use no queue slots or bytes. When both concurrency and queue capacity use
+their defaults, dispatch leaves one waiting slot available for other
+requests and resumes as slots become free. An envelope rejected at
+admission returns HTTP 429. A rejected item appears in its original
+position in the HTTP 200 envelope with `status: 429` and
+`error.type: es_rejected_execution_exception`. The
+`surch_msearch_items_total` counter records admitted and rejected items.
+
 `took` measures execution on a worker in milliseconds, from the start of
 processing to response serialization. Admission queue wait is measured
-separately, and cached `_search` responses report `took: 0`. Queue depth,
-wait, rejections, active searches, and execution duration are available
-from `/_prometheus_metrics`.
+separately, and cached `_search` responses report `took: 0`. The envelope's
+`took` includes parsing and all child work and wait time after initial
+admission. Queue depth, wait, rejections, active searches, and execution
+duration are available from `/_prometheus_metrics`.
 
 ## Workspace
 

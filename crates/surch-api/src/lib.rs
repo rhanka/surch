@@ -348,6 +348,10 @@ pub fn app_router_with_state(shared: AppRouterState) -> Router {
 
 /// The 500 of a request that panicked (see the `CatchPanicLayer` above).
 fn panic_response(panic: Box<dyn std::any::Any + Send + 'static>) -> Response {
+    axum::response::IntoResponse::into_response(panic_error(panic))
+}
+
+fn panic_error(panic: Box<dyn std::any::Any + Send + 'static>) -> OpenSearchError {
     let reason = panic
         .downcast_ref::<String>()
         .cloned()
@@ -360,7 +364,7 @@ fn panic_response(panic: Box<dyn std::any::Any + Send + 'static>) -> Response {
     // The detail (file paths, offsets) stays in the server log; the client
     // gets a generic reason.
     tracing::error!(target: "surch_api", %reason, "request panicked");
-    axum::response::IntoResponse::into_response(OpenSearchError::internal_server_error())
+    OpenSearchError::internal_server_error()
 }
 
 /// Short crate purpose used by workspace smoke tests.
