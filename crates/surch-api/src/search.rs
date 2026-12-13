@@ -1793,12 +1793,12 @@ pub async fn search_handler(
     Query(params): Query<HashMap<String, String>>,
     body: String,
 ) -> impl IntoResponse {
-    let started_at = Instant::now();
+    let received_at = Instant::now();
     execute(
         state,
         Endpoint::Search,
         body.len(),
-        move |state, context| handle_search(&state, &target, &params, &body, context, started_at),
+        move |state, context| handle_search(&state, &target, &params, &body, context, received_at),
     )
     .await
 }
@@ -1809,8 +1809,9 @@ fn handle_search(
     params: &HashMap<String, String>,
     body: &str,
     context: &ExecutionContext,
-    started_at: Instant,
+    received_at: Instant,
 ) -> axum::response::Response {
+    let started_at = Instant::now();
     if let Err(error) = validate_index_name(target) {
         return error.into_response();
     }
@@ -1853,7 +1854,7 @@ fn handle_search(
             )
             .increment(1);
             metrics::histogram!("surch_search_duration_seconds")
-                .record(started_at.elapsed().as_secs_f64());
+                .record(received_at.elapsed().as_secs_f64());
             return axum::http::Response::builder()
                 .status(StatusCode::OK)
                 .header(axum::http::header::CONTENT_TYPE, "application/json")
@@ -1903,6 +1904,7 @@ fn handle_search(
                     response.scroll_id = Some(id);
                 }
             }
+            response.took = started_at.elapsed().as_millis() as u64;
             let t_ser = std::time::Instant::now();
             let serialized = crate::es_json::to_es_json_vec(&response);
             metrics::histogram!("surch_dbg_serialize_us")
@@ -1917,7 +1919,7 @@ fn handle_search(
                     )
                     .increment(1);
                     metrics::histogram!("surch_search_duration_seconds")
-                        .record(started_at.elapsed().as_secs_f64());
+                        .record(received_at.elapsed().as_secs_f64());
                     return crate::es_json::es_json_response(&response);
                 }
             };
@@ -1937,7 +1939,7 @@ fn handle_search(
             )
             .increment(1);
             metrics::histogram!("surch_search_duration_seconds")
-                .record(started_at.elapsed().as_secs_f64());
+                .record(received_at.elapsed().as_secs_f64());
             axum::http::Response::builder()
                 .status(StatusCode::OK)
                 .header(axum::http::header::CONTENT_TYPE, "application/json")
@@ -1977,12 +1979,11 @@ pub async fn scroll_handler(
     State(state): State<AppState>,
     body: String,
 ) -> axum::response::Response {
-    let started_at = Instant::now();
     execute(
         state,
         Endpoint::Scroll,
         body.len(),
-        move |state, context| handle_scroll(&state, &body, context, started_at),
+        move |state, context| handle_scroll(&state, &body, context),
     )
     .await
 }
@@ -1991,8 +1992,8 @@ fn handle_scroll(
     state: &AppState,
     body: &str,
     context: &ExecutionContext,
-    started_at: Instant,
 ) -> axum::response::Response {
+    let started_at = Instant::now();
     let request = match parse_scroll_request(body) {
         Ok(req) => req,
         Err(error) => return error.into_response(),

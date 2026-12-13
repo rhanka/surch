@@ -205,6 +205,7 @@ fn build_pair_response(
     match pair {
         PairResolution::HeaderError(error) => error_to_value(&error),
         PairResolution::Ready { index, query_body } => {
+            let started_at = std::time::Instant::now();
             let resolved = state.resolve_index(&index);
             if resolved.is_empty() {
                 return error_to_value(&OpenSearchError::index_not_found(&index));
@@ -214,13 +215,14 @@ fn build_pair_response(
                     if let Err(error) = validate_sort_fields(state, &resolved, &request) {
                         return error_to_value(&error);
                     }
-                    let response =
+                    let mut response =
                         match run_search_with_context(state, &resolved, &request, Some(context)) {
                             Ok(response) => response,
                             Err(error) => {
                                 return error_to_value(&error.for_shard_index(&resolved[0]))
                             }
                         };
+                    response.took = started_at.elapsed().as_millis() as u64;
                     let mut value =
                         serde_json::to_value(response).expect("search response should serialize");
                     value

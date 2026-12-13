@@ -3,9 +3,12 @@
 use std::{
     collections::VecDeque,
     env,
+    future::Future,
     num::NonZeroUsize,
     panic::{catch_unwind, AssertUnwindSafe},
+    pin::Pin,
     sync::{Arc, Condvar, Mutex},
+    task::{Context, Poll},
     thread,
     time::{Duration, Instant},
 };
@@ -77,12 +80,49 @@ struct Job {
     result: oneshot::Sender<Response>,
 }
 
+struct PendingJob {
+    receiver: oneshot::Receiver<Response>,
+    waiting: Option<(Arc<Shared>, u64)>,
+}
+
+impl Future for PendingJob {
+    type Output = Result<Response, oneshot::error::RecvError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let result = Pin::new(&mut self.receiver).poll(cx);
+        if result.is_ready() {
+            self.waiting = None;
+        }
+        result
+    }
+}
+
+impl Drop for PendingJob {
+    fn drop(&mut self) {
+        // Close first so a worker taking the job concurrently sees the disconnect.
+        self.receiver.close();
+        if let Some((shared, id)) = self.waiting.take() {
+            let removed = {
+                let mut queue = shared.queue.lock().unwrap();
+                let position = queue
+                    .waiting
+                    .iter()
+                    .position(|(waiting_id, _)| *waiting_id == id);
+                position.and_then(|position| shared.remove_waiting(&mut queue, position))
+            };
+            // The job may own the last AppState. Drop it outside the queue lock.
+            drop(removed);
+        }
+    }
+}
+
 #[derive(Default)]
 struct Queue {
     /// Jobs with a worker slot reserved, even if the worker has yet to wake.
     ready: VecDeque<Job>,
-    waiting: VecDeque<Job>,
+    waiting: VecDeque<(u64, Job)>,
     waiting_bytes: usize,
+    next_waiting_id: u64,
     active: usize,
     started_workers: usize,
     closed: bool,
@@ -125,23 +165,29 @@ impl SearchExecutor {
         endpoint: Endpoint,
         request_bytes: usize,
         work: Work,
-    ) -> Result<oneshot::Receiver<Response>, OpenSearchError> {
+    ) -> Result<PendingJob, OpenSearchError> {
         let submitted_at = Instant::now();
         let mut queue = self.shared.queue.lock().unwrap();
         let occupied = queue.active + queue.ready.len();
         let needs_to_wait = occupied == self.config.workers.get();
         if needs_to_wait {
-            let reason = if queue.waiting.len() == self.config.queue_capacity {
-                Some("queue_full")
+            let rejection = if queue.waiting.len() == self.config.queue_capacity {
+                Some((
+                    "queue_full",
+                    format!("queue capacity [{}]", self.config.queue_capacity),
+                ))
             } else if request_bytes > self.config.queue_bytes - queue.waiting_bytes {
-                Some("queue_bytes")
+                Some((
+                    "queue_bytes",
+                    format!("queue byte budget [{}] bytes", self.config.queue_bytes),
+                ))
             } else {
                 None
             };
-            if let Some(reason) = reason {
+            if let Some((reason, limit)) = rejection {
                 metrics::counter!("surch_search_rejected_total", "endpoint" => endpoint.label(), "reason" => reason)
                     .increment(1);
-                return Err(OpenSearchError::search_rejected(self.config.queue_capacity));
+                return Err(OpenSearchError::search_rejected(&limit));
             }
         } else if occupied == queue.started_workers {
             // Start on demand so an idle router does not allocate a thread per CPU.
@@ -165,19 +211,23 @@ impl SearchExecutor {
             work,
             result,
         };
-        if needs_to_wait {
+        let waiting = if needs_to_wait {
+            let id = queue.next_waiting_id;
+            queue.next_waiting_id = id.wrapping_add(1);
             queue.waiting_bytes += request_bytes;
-            queue.waiting.push_back(job);
+            queue.waiting.push_back((id, job));
             self.shared.metrics.queue_depth.increment(1.0);
             self.shared
                 .metrics
                 .queue_bytes
                 .increment(request_bytes as f64);
+            Some((Arc::clone(&self.shared), id))
         } else {
             queue.ready.push_back(job);
             self.shared.work_available.notify_one();
-        }
-        Ok(receiver)
+            None
+        };
+        Ok(PendingJob { receiver, waiting })
     }
 }
 
@@ -216,15 +266,18 @@ impl Shared {
         let mut queue = self.queue.lock().unwrap();
         queue.active -= 1;
         self.metrics.active.decrement(1.0);
-        if let Some(next) = queue.waiting.pop_front() {
-            queue.waiting_bytes -= next.request_bytes;
-            self.metrics.queue_depth.decrement(1.0);
-            self.metrics
-                .queue_bytes
-                .decrement(next.request_bytes as f64);
+        if let Some(next) = self.remove_waiting(&mut queue, 0) {
             queue.ready.push_back(next);
             self.work_available.notify_one();
         }
+    }
+
+    fn remove_waiting(&self, queue: &mut Queue, position: usize) -> Option<Job> {
+        let (_, job) = queue.waiting.remove(position)?;
+        queue.waiting_bytes -= job.request_bytes;
+        self.metrics.queue_depth.decrement(1.0);
+        self.metrics.queue_bytes.decrement(job.request_bytes as f64);
+        Some(job)
     }
 }
 
@@ -239,10 +292,10 @@ fn worker(shared: &Shared) {
             ..
         } = job;
         let started = Instant::now();
-        shared
-            .metrics
-            .queue_wait
-            .record((started - submitted_at).as_secs_f64());
+        if result.is_closed() {
+            shared.finish_job();
+            continue;
+        }
         let (response, outcome) = match catch_unwind(AssertUnwindSafe(|| work(&context))) {
             Ok(response) => {
                 let outcome = if response.status().is_success() {
@@ -255,8 +308,13 @@ fn worker(shared: &Shared) {
             Err(panic) => (crate::panic_response(panic), "panic"),
         };
         context.try_complete();
+        let elapsed = started.elapsed();
+        shared
+            .metrics
+            .queue_wait
+            .record((started - submitted_at).as_secs_f64());
         metrics::histogram!("surch_search_execution_seconds", "endpoint" => endpoint.label(), "outcome" => outcome)
-            .record(started.elapsed().as_secs_f64());
+            .record(elapsed.as_secs_f64());
         metrics::counter!("surch_search_executor_completed_total", "outcome" => outcome)
             .increment(1);
         shared.finish_job();
