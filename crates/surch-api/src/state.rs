@@ -4734,16 +4734,6 @@ impl InMemoryIndex {
         value: &str,
         config: FuzzyQueryConfig,
     ) -> Result<Vec<FuzzyTokenExpansion>, PostingsReadError> {
-        self.prepare_fuzzy_expansions(field, value, config, false)
-    }
-
-    fn prepare_fuzzy_expansions(
-        &self,
-        field: &str,
-        value: &str,
-        config: FuzzyQueryConfig,
-        estimate_only: bool,
-    ) -> Result<Vec<FuzzyTokenExpansion>, PostingsReadError> {
         let _timer = crate::search::SearchPhaseTimer::fuzzy_expand();
         if field.trim().is_empty() || value.is_empty() {
             return Ok(Vec::new());
@@ -4759,12 +4749,7 @@ impl InMemoryIndex {
                         // failed read of the exact term propagates at
                         // once (round-4 P2) instead of being absorbed
                         // here and left for a second read to detect.
-                        let exists = if estimate_only {
-                            self.index.estimated_term_doc_freq(field, &token)? != 0
-                        } else {
-                            !self.index.term_doc_ids_checked(field, &token)?.is_empty()
-                        };
-                        if !exists {
+                        if self.index.term_doc_ids_checked(field, &token)?.is_empty() {
                             Vec::new()
                         } else {
                             vec![ScoredFuzzyTerm {
@@ -5548,9 +5533,13 @@ impl<'a> IndexReader<'a> {
         {
             return Err(PostingsReadError::Io);
         }
+        // Main's multi-token AND stops only when the unrestricted
+        // intersection empties. Preserve which checked reads it performs.
+        let restrict_after = match_all_terms == Some(true) && terms.len() > 1;
+        let probe_within = if restrict_after { None } else { within };
         let mut matches: Option<Vec<u32>> = None;
         for term in terms {
-            let ids = self.data.restricted_term_ids(field, &term, within)?;
+            let ids = self.data.restricted_term_ids(field, &term, probe_within)?;
             matches = Some(match matches {
                 None => ids,
                 Some(previous) if match_all_terms == Some(true) => {
@@ -5562,7 +5551,11 @@ impl<'a> IndexReader<'a> {
                 break;
             }
         }
-        Ok(matches.unwrap_or_default())
+        let ids = matches.unwrap_or_default();
+        Ok(match within {
+            Some(within) if restrict_after => sorted_intersection(&ids, within),
+            _ => ids,
+        })
     }
 
     pub(crate) fn candidate_prefix_cost(&self, field: &str, value: &str) -> Option<u64> {
@@ -5607,16 +5600,6 @@ impl<'a> IndexReader<'a> {
                 Some(within) => sorted_intersection(&ids, within),
                 None => ids,
             }))
-    }
-
-    pub(crate) fn estimate_fuzzy_expansions(
-        &self,
-        field: &str,
-        value: &str,
-        config: FuzzyQueryConfig,
-    ) -> Result<Vec<FuzzyTokenExpansion>, PostingsReadError> {
-        self.data
-            .prepare_fuzzy_expansions(field, value, config, true)
     }
 
     /// MVP L1: fuzzy expansions of `(field, value)` per analysed token,

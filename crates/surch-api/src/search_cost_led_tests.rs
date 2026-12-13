@@ -199,27 +199,69 @@ fn check_random_tree_parity(state: &AppState, layout: Layout, stage: &str) {
     let indices = [INDEX.to_owned()];
     let mut random = Random(42);
     for case in 0..256 {
-        let mut body = json!({
-            "query": random.tree(3), "track_total_hits": true,
-            "from": case % 4, "size": 32, "_source": false, "sort": [{"_score": "desc"}]
-        });
-        if case % 3 != 0 {
-            body["min_score"] = json!([0.0, 0.25, 1.25, 3.0][case % 4]);
-        }
-        let request = parse_search_request(&body.to_string()).unwrap();
-        let search = || run_search_checked(state, &indices, &request).unwrap().hits;
-        let old = with_main_candidates(search);
-        let new = search();
-        assert_eq!(new, old, "{layout:?} {stage}, case {case}: {body}");
+        check_generated_request(state, &indices, random.tree(3), case, (layout, stage));
+    }
+}
+
+fn check_generated_request(
+    state: &AppState,
+    indices: &[String],
+    query: Value,
+    case: usize,
+    context: impl std::fmt::Debug,
+) {
+    let mut body = json!({
+        "query": query, "track_total_hits": true,
+        "from": case % 4, "size": 32, "_source": false, "sort": [{"_score": "desc"}]
+    });
+    if !case.is_multiple_of(3) {
+        body["min_score"] = json!([0.0, 0.25, 1.25, 3.0][case % 4]);
+    }
+    let request = parse_search_request(&body.to_string()).unwrap();
+    let search = || run_search_checked(state, indices, &request).unwrap().hits;
+    let old = with_main_candidates(search);
+    let new = search();
+    assert_eq!(new, old, "{context:?}, case {case}: {body}");
+    assert_eq!(
+        new.max_score.map(f64::to_bits),
+        old.max_score.map(f64::to_bits)
+    );
+    for (new, old) in new.hits.iter().zip(&old.hits) {
         assert_eq!(
-            new.max_score.map(f64::to_bits),
-            old.max_score.map(f64::to_bits)
+            new["_score"].as_f64().map(f64::to_bits),
+            old["_score"].as_f64().map(f64::to_bits)
         );
-        for (new, old) in new.hits.iter().zip(&old.hits) {
-            assert_eq!(
-                new["_score"].as_f64().map(f64::to_bits),
-                old["_score"].as_f64().map(f64::to_bits)
-            );
+    }
+}
+
+#[test]
+fn differential_generated_queries_cross_the_source_check_threshold() {
+    let indices = [INDEX.to_owned()];
+    for (layout, half) in [
+        (Layout::Ram, TERM_SCAN_SOURCE_CHECK_MAX - 1),
+        (Layout::Disk, TERM_SCAN_SOURCE_CHECK_MAX),
+        (Layout::MultiSegment, TERM_SCAN_SOURCE_CHECK_MAX + 1),
+    ] {
+        let state = fixture(layout, half * 2);
+        let mut random = Random(42);
+        for case in 0..64 {
+            // Both category terms have exactly `half` matches. The first
+            // deferred clause sees this cardinality even when the generated
+            // tree later narrows the result to a few documents.
+            let category = random.pick(&["even", "odd"]);
+            let cutoff = format!("20{:02}-01-01", random.below(10));
+            let query = json!({"bool": {
+                "must": [
+                    {"term": {"category": category}},
+                    {"range": {"timestamp": {"gte": cutoff}}}
+                ],
+                "should": [
+                    random.tree(2), random.leaf(),
+                    {"range": {"timestamp": {"lt": "2001-01-01"}}}
+                ],
+                "minimum_should_match": 1
+            }});
+            check_generated_request(&state, &indices, query, case, (layout, half));
         }
     }
 }
@@ -253,39 +295,66 @@ fn nested_date_scan_resolves_after_the_broader_sibling() {
         .all(|result| matches!(result, DocumentWriteResult::Applied { status: 201, .. })));
     state.refresh_index(INDEX);
 
-    let body = json!({
-        "query": {"bool": {"must": [
-            {"bool": {
-                "must": [{"term": {"a": "yes"}}],
-                "should": [
-                    {"range": {"timestamp": {"gte": "2021-01-01"}}},
-                    {"fuzzy": {"label": {"value": "cat", "fuzziness": 1, "max_expansions": 1}}}
-                ],
-                "minimum_should_match": 1
-            }},
-            {"term": {"b": "yes"}}
-        ]}},
-        "track_total_hits": true,
-        "sort": [{"b": "asc"}]
-    });
-    let request = parse_search_request(&body.to_string()).unwrap();
-    let query = request.query.as_ref().unwrap();
-    let resolve = || {
-        posting_candidates(&CandidateCtx::new(&state, INDEX), query, None)
-            .unwrap()
-            .unwrap()
-    };
-    let old_candidates = with_main_candidates(resolve);
-    let candidates = resolve();
-    assert!(old_candidates.exact && candidates.exact);
-    assert!(old_candidates.ids.is_empty() && candidates.ids.is_empty());
-
     let indices = [INDEX.to_owned()];
-    let search = || run_search_checked(&state, &indices, &request).unwrap().hits;
-    let old = with_main_candidates(search);
-    assert_eq!(old.total.as_ref().unwrap().value, 0);
-    assert!(old.hits.is_empty());
-    assert_eq!(search(), old);
+    // The term narrows the nested bool to one document. Main's multi-match
+    // and both fast conjunctions return all 2,049, so the nested date range
+    // declines and the final source check accepts `bat`.
+    for (required, expected) in [
+        (json!({"term": {"a": "yes"}}), 0),
+        (json!({"multi_match": {"query": "yes", "fields": ["a"]}}), 1),
+        (
+            json!({"bool": {"must": [
+                {"term": {"a": "yes"}}, {"term": {"a": "yes"}}
+            ]}}),
+            1,
+        ),
+        (
+            json!({"bool": {"must": [
+                {"match": {"a": "yes"}}, {"match": {"label": "bat cat dog"}}
+            ]}}),
+            1,
+        ),
+    ] {
+        let nested = json!({"bool": {
+            "must": [required],
+            "should": [
+                {"range": {"timestamp": {"gte": "2021-01-01"}}},
+                {"fuzzy": {"label": {"value": "cat", "fuzziness": 1, "max_expansions": 1}}}
+            ],
+            "minimum_should_match": 1
+        }});
+        for outer_range_at in [None, Some(0), Some(2)] {
+            let mut must = vec![nested.clone(), json!({"term": {"b": "yes"}})];
+            if let Some(at) = outer_range_at {
+                must.insert(at, json!({"range": {"timestamp": {"gte": "2020-01-01"}}}));
+            }
+            let body = json!({
+                "query": {"bool": {"must": must}},
+                "track_total_hits": true,
+                "sort": [{"b": "asc"}]
+            });
+            let request = parse_search_request(&body.to_string()).unwrap();
+            let query = request.query.as_ref().unwrap();
+            let resolve = || {
+                posting_candidates(&CandidateCtx::new(&state, INDEX), query, None)
+                    .unwrap()
+                    .unwrap()
+            };
+            let old_candidates = with_main_candidates(resolve);
+            let candidates = resolve();
+            assert_eq!(old_candidates.exact, expected == 0);
+            assert_eq!(candidates.exact, old_candidates.exact, "{body}");
+            assert_eq!(candidates.ids, old_candidates.ids, "{body}");
+
+            let search = || run_search_checked(&state, &indices, &request).unwrap().hits;
+            let old = with_main_candidates(search);
+            assert_eq!(old.total.as_ref().unwrap().value, expected, "{body}");
+            if expected == 1 {
+                assert_eq!(old.hits[0]["_source"]["label"], "bat", "{body}");
+            }
+            assert_eq!(search(), old, "{body}");
+        }
+    }
 }
 
 fn dense_shape() -> SearchRequest {
