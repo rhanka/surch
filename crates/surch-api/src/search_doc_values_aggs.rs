@@ -36,8 +36,8 @@ use super::{
     matches_every_document, posting_candidates, record_terms_count, resolve_total_hits,
     round_days_to_interval, score_for_query, scoring_needs_source, AggResult, AggSpec,
     AggregationResults, CandidateCtx, Candidates, CompositeCounts, CompositeSource,
-    CompositeSourceKind, FieldValueView, OpenSearchError, ScoringArena, SearchRequest,
-    SearchResponse, SearchScoringContext, SubfieldProjections, TermsKey, MILLIS_PER_DAY,
+    CompositeSourceKind, FieldValueView, OpenSearchError, SearchRequest, SearchResponse,
+    SearchScoringContext, SubfieldProjections, TermsKey, MILLIS_PER_DAY,
 };
 use crate::state::{AppState, DocBitSet, DocValueKind, IndexReader};
 
@@ -291,6 +291,7 @@ pub(super) fn run_doc_values_aggregations(
     }
 
     // Candidate ids (internal), `None` = every live document.
+    let snapshot = min_score.and_then(|_| state.scoring_postings_snapshot(index));
     let candidates: Option<Candidates> = match query {
         Some(query) if !every_document => {
             let Some(candidates) = posting_candidates(&ctx, query, None)? else {
@@ -347,15 +348,16 @@ pub(super) fn run_doc_values_aggregations(
                     }
                     (None, Some(query)) => {
                         let ids: Vec<u32> = matched.iter().collect();
-                        let mut arena = ScoringArena::default();
                         // P1-4: fallible — a failed exact-prefix read is the
                         // 500, propagated out of this path (no decline + retry).
                         let mut scoring_context = SearchScoringContext::new_prepared(
                             &reader,
                             query,
-                            &mut arena,
                             Some(&ctx.fuzzy_expansions.borrow()),
                             Some(&ctx.exact_prefix_terms.borrow()),
+                            candidates.is_some()
+                                && snapshot.is_some()
+                                && snapshot == reader.scoring_postings_snapshot(),
                         )?;
                         // Link lot 2 (review F3): `ctx` and the reader each read the mapping;
                         // decline unless every prefix `ctx` declared exact is scorable here.
@@ -366,7 +368,7 @@ pub(super) fn run_doc_values_aggregations(
                         let mut kept = DocBitSet::with_len(matched.len());
                         for (slot, &id) in ids.iter().enumerate() {
                             scoring_context.set_batch_slot(slot);
-                            let score = score_for_query(query, id, &scoring_context, None);
+                            let score = score_for_query(query, id, &scoring_context, None)?;
                             if !below_min_score(score, min) {
                                 kept.insert(id);
                             }

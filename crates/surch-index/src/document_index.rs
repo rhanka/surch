@@ -627,6 +627,98 @@ impl<'a> SegmentedPostings<'a> {
     }
 }
 
+/// Query-local frequency lookup. Only the segment covering the current
+/// candidate needs an open cursor, even when a term spans many segments.
+#[derive(Debug)]
+pub struct TermFrequencyCursor<'a> {
+    index: &'a DocumentIndex,
+    segment_idx: Option<usize>,
+    postings: Option<FrequencyPostings<'a>>,
+    last_target: u32,
+}
+
+#[derive(Debug)]
+enum FrequencyPostings<'a> {
+    Ram(PostingsList<'a>),
+    Disk {
+        cursor: DiskPostingsCursor<'a>,
+        current: Option<u32>,
+        exhausted: bool,
+    },
+}
+
+impl TermFrequencyCursor<'_> {
+    /// Ascending targets reuse the current block and retain the next posting
+    /// across misses. A backwards lookup reopens the cursor.
+    pub fn frequency(
+        &mut self,
+        field: &str,
+        term: &str,
+        target: u32,
+    ) -> std::result::Result<u64, PostingsReadError> {
+        let segments = &self.index.segments;
+        if self.segment_idx.is_none_or(|idx| {
+            target < self.last_target
+                || segments
+                    .get(idx + 1)
+                    .is_some_and(|next| target >= next.doc_base)
+        }) {
+            let segment_idx = segments
+                .partition_point(|segment| segment.doc_base <= target)
+                .saturating_sub(1);
+            let terms = &segments[segment_idx].terms;
+            self.postings = if terms.disk_backed() {
+                let cursor = match terms.disk_cursor_p2_checked(field, term) {
+                    Ok(cursor) => cursor,
+                    // Use the checked reference reader when an attested
+                    // directory is unavailable, as on older indexes.
+                    Err(_) => terms.disk_cursor_checked(field, term)?,
+                };
+                cursor.map(|cursor| FrequencyPostings::Disk {
+                    cursor,
+                    current: None,
+                    exhausted: false,
+                })
+            } else {
+                terms
+                    .postings_with_block_metas_checked(field, term)?
+                    .map(FrequencyPostings::Ram)
+            };
+            self.segment_idx = Some(segment_idx);
+        }
+        self.last_target = target;
+        match &mut self.postings {
+            None => Ok(0),
+            Some(FrequencyPostings::Ram(list)) => Ok(list
+                .doc_ids()
+                .binary_search(&target)
+                .ok()
+                .map_or(0, |pos| u64::from(list.freqs()[pos]))),
+            Some(FrequencyPostings::Disk {
+                cursor,
+                current,
+                exhausted,
+            }) => {
+                if !*exhausted && current.is_none_or(|id| id < target) {
+                    *current = match cursor.advance_to_canonical(target) {
+                        DiskPostingsAdvance::Found(doc_id) => Some(doc_id),
+                        DiskPostingsAdvance::Exhausted => {
+                            *exhausted = true;
+                            None
+                        }
+                        DiskPostingsAdvance::Error => return Err(PostingsReadError::Corrupt),
+                    };
+                }
+                Ok(if *current == Some(target) {
+                    u64::from(cursor.freq())
+                } else {
+                    0
+                })
+            }
+        }
+    }
+}
+
 /// Plan segments S2: resolution mode for [`DocumentIndex::maybe_flush_by_budget`]
 /// and the `_refresh`-time seal. `UseEnv` (the `Default`) reads
 /// [`flush_budget_bytes`] (the process-wide `SURCH_FLUSH_BUDGET_BYTES`
@@ -3582,6 +3674,16 @@ impl DocumentIndex {
         })
     }
 
+    /// Opens term postings lazily, when the scorer first probes a candidate.
+    pub fn term_frequency_cursor(&self) -> TermFrequencyCursor<'_> {
+        TermFrequencyCursor {
+            index: self,
+            segment_idx: None,
+            postings: None,
+            last_target: 0,
+        }
+    }
+
     /// Intersect a sorted candidate set with a term using checked cursors.
     /// A cursor that cannot be opened declines to the checked full reader.
     pub fn probe_term_doc_ids(
@@ -5893,6 +5995,8 @@ mod tests {
             index.probe_term_doc_ids("body", "dense", &targets),
             Ok(Some(targets.to_vec()))
         );
+        let mut frequencies = index.term_frequency_cursor();
+        assert_eq!(frequencies.frequency("body", "dense", 0), Ok(1));
         index
             .segment()
             .terms
@@ -5907,6 +6011,10 @@ mod tests {
         );
         assert_eq!(
             index.probe_term_doc_ids("body", "dense", &targets),
+            Err(PostingsReadError::Corrupt)
+        );
+        assert_eq!(
+            frequencies.frequency("body", "dense", targets[1]),
             Err(PostingsReadError::Corrupt)
         );
     }
