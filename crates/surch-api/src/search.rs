@@ -6222,7 +6222,7 @@ fn topk_scored_documents_reference(
             ..
         }
     ) {
-        scoring_context.prepare_maxscore(reader)?;
+        scoring_context.prepare_maxscore()?;
     }
 
     // MaxScore-style skipping for OR-Match queries: iterate tokens from
@@ -8096,6 +8096,20 @@ struct MaxScorePostings {
     block_metas: Vec<BlockMeta>,
 }
 
+impl ScoringTerm<'_> {
+    fn postings_view(&self) -> Option<TermScoringView<'_>> {
+        if let Some(owned) = &self.maxscore {
+            return Some(TermScoringView {
+                doc_freq: self.doc_freq,
+                doc_ids: &owned.doc_ids,
+                freqs: &owned.freqs,
+                block_metas: &owned.block_metas,
+            });
+        }
+        self.ram
+    }
+}
+
 #[cfg(test)]
 #[path = "search_score_main.rs"]
 mod search_score_main;
@@ -8220,8 +8234,8 @@ impl<'a> SearchScoringContext<'a> {
         Ok(context)
     }
 
-    /// Load field statistics, term counts and fuzzy expansions. Disk
-    /// postings are opened only when a candidate needs a frequency.
+    /// Load field statistics, verified term counts and fuzzy expansions.
+    /// Attested disk lists are opened only when needed for scoring.
     fn load(
         reader: &IndexReader<'a>,
         query: &SearchQuery,
@@ -8291,11 +8305,11 @@ impl<'a> SearchScoringContext<'a> {
                 let read_error =
                     |error| term_read_error(reader.index_name(), &field, &token, error);
                 let (doc_freq, ram, cursor) = if context.disk_backed {
-                    let df = reader
-                        .candidate_term_cost(&field, &token)
+                    let cursor = reader
+                        .term_frequency_cursor(&field, &token)
                         .map_err(read_error)?;
-                    let cursor =
-                        (df != 0).then(|| std::cell::RefCell::new(reader.term_frequency_cursor()));
+                    let df = cursor.doc_freq();
+                    let cursor = (df != 0).then(|| std::cell::RefCell::new(cursor));
                     (df, None, cursor)
                 } else {
                     let view = reader
@@ -8368,25 +8382,27 @@ impl<'a> SearchScoringContext<'a> {
 
     /// Materialize slices solely for the existing Match/MultiMatch MaxScore
     /// executor, which owns candidate traversal and block-max pruning.
-    fn prepare_maxscore(&mut self, reader: &IndexReader<'a>) -> Result<(), OpenSearchError> {
-        if self.disk_backed {
-            for term in &mut self.terms {
-                if let Some((doc_ids, freqs)) = reader
-                    .decode_term_for_scoring_checked(&term.field, &term.token)
-                    .map_err(|error| term_read_error(self.index, &term.field, &term.token, error))?
-                {
-                    let block_metas = freqs
-                        .chunks(BLOCK_SIZE)
-                        .map(|chunk| BlockMeta {
-                            max_term_freq: chunk.iter().copied().max().unwrap_or(0),
-                        })
-                        .collect();
-                    term.maxscore = Some(MaxScorePostings {
-                        doc_ids,
-                        freqs,
-                        block_metas,
-                    });
-                }
+    fn prepare_maxscore(&mut self) -> Result<(), OpenSearchError> {
+        for term in &mut self.terms {
+            let Some(cursor) = term.cursor.take() else {
+                continue;
+            };
+            if let Some((doc_ids, freqs)) = cursor
+                .into_inner()
+                .into_postings()
+                .map_err(|error| term_read_error(self.index, &term.field, &term.token, error))?
+            {
+                let block_metas = freqs
+                    .chunks(BLOCK_SIZE)
+                    .map(|chunk| BlockMeta {
+                        max_term_freq: chunk.iter().copied().max().unwrap_or(0),
+                    })
+                    .collect();
+                term.maxscore = Some(MaxScorePostings {
+                    doc_ids,
+                    freqs,
+                    block_metas,
+                });
             }
         }
         Ok(())
@@ -8475,16 +8491,7 @@ impl<'a> SearchScoringContext<'a> {
         if let Some(reference) = &self.reference {
             return reference.term_stats(field, token);
         }
-        let term = &self.terms[self.term_slot(field, token)?];
-        if let Some(owned) = &term.maxscore {
-            return Some(TermScoringView {
-                doc_freq: owned.doc_ids.len() as u64,
-                doc_ids: &owned.doc_ids,
-                freqs: &owned.freqs,
-                block_metas: &owned.block_metas,
-            });
-        }
-        term.ram
+        self.terms[self.term_slot(field, token)?].postings_view()
     }
 
     fn term_frequency(&self, term: &ScoringTerm<'_>, doc: u32) -> Result<u64, OpenSearchError> {
@@ -8499,11 +8506,11 @@ impl<'a> SearchScoringContext<'a> {
                 PostingsReadError::Io,
             ));
         }
-        match (&term.ram, &term.cursor) {
+        match (term.postings_view(), &term.cursor) {
             (Some(view), _) => Ok(view.term_freq(doc)),
             (_, Some(cursor)) => cursor
                 .borrow_mut()
-                .frequency(&term.field, &term.token, doc)
+                .frequency(doc)
                 .map_err(|error| term_read_error(self.index, &term.field, &term.token, error)),
             _ => Ok(0),
         }

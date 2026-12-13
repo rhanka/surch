@@ -5373,8 +5373,10 @@ impl<'a> IndexReader<'a> {
 
     pub(crate) fn term_frequency_cursor(
         &self,
-    ) -> surch_index::document_index::TermFrequencyCursor<'a> {
-        self.data.index.term_frequency_cursor()
+        field: &str,
+        term: &str,
+    ) -> Result<surch_index::document_index::TermFrequencyCursor<'a>, PostingsReadError> {
+        self.data.index.term_frequency_cursor(field, term)
     }
 
     /// Match guarantees from candidate resolution apply only to the same
