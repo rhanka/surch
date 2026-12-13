@@ -19,10 +19,12 @@ use surch_search::fuzzy::{
 use surch_search::lucene_rewrite::{rewrite, BoolQuery, LuceneQuery};
 use surch_search::maxscore::{MaxScoreExecutor, MaxScoreToken};
 use surch_search::scoring::{lucene_double_sum, lucene_req_opt_sum, Bm25Config, Bm25TermScorer};
+use surch_types::execution::ExecutionContext;
 
 use crate::{
     index::validate_index_name,
     scroll::{parse_scroll_ttl, ScrollContext},
+    search_executor::{execute, Endpoint},
     state::{
         intersect_prefix, prefix_in_window, prefix_is_exact, sorted_intersection, AppState,
         DocValueKind, FieldScoringStats, FuzzyTokenExpansion, IndexReader, ScoringPostingsSnapshot,
@@ -1976,13 +1978,31 @@ pub async fn search_handler(
     Query(params): Query<HashMap<String, String>>,
     body: String,
 ) -> impl IntoResponse {
+    let received_at = Instant::now();
+    execute(
+        state,
+        Endpoint::Search,
+        body.len(),
+        move |state, context| handle_search(&state, &target, &params, &body, context, received_at),
+    )
+    .await
+}
+
+fn handle_search(
+    state: &AppState,
+    target: &str,
+    params: &HashMap<String, String>,
+    body: &str,
+    context: &ExecutionContext,
+    received_at: Instant,
+) -> axum::response::Response {
     let started_at = Instant::now();
-    if let Err(error) = validate_index_name(&target) {
+    if let Err(error) = validate_index_name(target) {
         return error.into_response();
     }
-    let indices = state.resolve_index(&target);
+    let indices = state.resolve_index(target);
     if indices.is_empty() {
-        return OpenSearchError::index_not_found(&target).into_response();
+        return OpenSearchError::index_not_found(target).into_response();
     }
 
     // `?scroll=1m` triggers the stateful scan path: skip the search
@@ -1996,7 +2016,7 @@ pub async fn search_handler(
     let cache_eligible =
         search_response_cache_eligible(indices.len(), scroll_keepalive, request_cache);
     let cache_key = if cache_eligible {
-        Some(hash_search_body(&body))
+        Some(hash_search_body(body))
     } else {
         None
     };
@@ -2011,15 +2031,15 @@ pub async fn search_handler(
             if direct_must_fused {
                 metrics::counter!("surch_bool_direct_must_fused_total").increment(1);
             }
-            let query_type = classify_search_body(&body);
+            let query_type = classify_search_body(body);
             metrics::counter!(
                 "surch_search_total",
-                "index" => target.clone(),
+                "index" => target.to_owned(),
                 "query_type" => query_type,
             )
             .increment(1);
             metrics::histogram!("surch_search_duration_seconds")
-                .record(started_at.elapsed().as_secs_f64());
+                .record(received_at.elapsed().as_secs_f64());
             return axum::http::Response::builder()
                 .status(StatusCode::OK)
                 .header(axum::http::header::CONTENT_TYPE, "application/json")
@@ -2033,19 +2053,20 @@ pub async fn search_handler(
     // run / serialize, since the search core measured ~0.1ms p95 while the
     // bool/full round-trip is ~10ms — the time is OUTSIDE the search.
     let t_parse = std::time::Instant::now();
-    let parsed = parse_search_request(&body).map_err(|error| error.for_shard_index(&indices[0]));
+    let parsed = parse_search_request(body).map_err(|error| error.for_shard_index(&indices[0]));
     metrics::histogram!("surch_dbg_parse_us").record(t_parse.elapsed().as_micros() as f64);
     match parsed {
         Ok(request) => {
-            if let Err(error) = validate_sort_fields(&state, &indices, &request) {
+            if let Err(error) = validate_sort_fields(state, &indices, &request) {
                 return error.into_response();
             }
             let query_type = classify_query(request.query.as_ref());
             let t_run = std::time::Instant::now();
-            let mut response = match run_search_checked(&state, &indices, &request) {
-                Ok(response) => response,
-                Err(error) => return error.into_response(),
-            };
+            let mut response =
+                match run_search_with_context(state, &indices, &request, Some(context)) {
+                    Ok(response) => response,
+                    Err(error) => return error.into_response(),
+                };
             metrics::histogram!("surch_dbg_run_us").record(t_run.elapsed().as_micros() as f64);
             if let Some(keepalive) = scroll_keepalive {
                 // Attach a `_scroll_id` so the client can paginate via
@@ -2068,6 +2089,7 @@ pub async fn search_handler(
                     response.scroll_id = Some(id);
                 }
             }
+            response.took = started_at.elapsed().as_millis() as u64;
             let t_ser = std::time::Instant::now();
             let serialized = crate::es_json::to_es_json_vec(&response);
             metrics::histogram!("surch_dbg_serialize_us")
@@ -2077,12 +2099,12 @@ pub async fn search_handler(
                 Err(_) => {
                     metrics::counter!(
                         "surch_search_total",
-                        "index" => target.clone(),
+                        "index" => target.to_owned(),
                         "query_type" => query_type,
                     )
                     .increment(1);
                     metrics::histogram!("surch_search_duration_seconds")
-                        .record(started_at.elapsed().as_secs_f64());
+                        .record(received_at.elapsed().as_secs_f64());
                     return crate::es_json::es_json_response(&response);
                 }
             };
@@ -2097,12 +2119,12 @@ pub async fn search_handler(
             }
             metrics::counter!(
                 "surch_search_total",
-                "index" => target.clone(),
+                "index" => target.to_owned(),
                 "query_type" => query_type,
             )
             .increment(1);
             metrics::histogram!("surch_search_duration_seconds")
-                .record(started_at.elapsed().as_secs_f64());
+                .record(received_at.elapsed().as_secs_f64());
             axum::http::Response::builder()
                 .status(StatusCode::OK)
                 .header(axum::http::header::CONTENT_TYPE, "application/json")
@@ -2114,6 +2136,25 @@ pub async fn search_handler(
     }
 }
 
+/// Engine guards arm and observe thread-local diagnostics on the same
+/// thread as the synchronous request body, including its HTTP response.
+#[cfg(test)]
+fn search_with_test_instrumentation(
+    state: &AppState,
+    target: &str,
+    body: &str,
+) -> axum::response::Response {
+    let started_at = Instant::now();
+    handle_search(
+        &state.for_bounded_search(),
+        target,
+        &HashMap::from([("request_cache".to_owned(), "false".to_owned())]),
+        body,
+        &ExecutionContext::new(started_at + std::time::Duration::from_secs(60), None),
+        started_at,
+    )
+}
+
 /// Axum handler for `POST /_search/scroll`. Looks up a scroll context
 /// by id, returns the next page (offset `cursor`, length `size`),
 /// advances the cursor, and reinstalls the context unless the cursor
@@ -2123,8 +2164,22 @@ pub async fn scroll_handler(
     State(state): State<AppState>,
     body: String,
 ) -> axum::response::Response {
+    execute(
+        state,
+        Endpoint::Scroll,
+        body.len(),
+        move |state, context| handle_scroll(&state, &body, context),
+    )
+    .await
+}
+
+fn handle_scroll(
+    state: &AppState,
+    body: &str,
+    context: &ExecutionContext,
+) -> axum::response::Response {
     let started_at = Instant::now();
-    let request = match parse_scroll_request(&body) {
+    let request = match parse_scroll_request(body) {
         Ok(req) => req,
         Err(error) => return error.into_response(),
     };
@@ -2159,7 +2214,7 @@ pub async fn scroll_handler(
     paged.from = Some(ctx.cursor as u64);
     paged.size = Some(ctx.size as u64);
     let indices = vec![ctx.index.clone()];
-    let mut response = match run_search_checked(&state, &indices, &paged) {
+    let mut response = match run_search_with_context(state, &indices, &paged, Some(context)) {
         Ok(response) => response,
         Err(error) => return error.into_response(),
     };
@@ -2844,6 +2899,15 @@ pub fn run_search_checked(
     indices: &[String],
     request: &SearchRequest,
 ) -> Result<SearchResponse, OpenSearchError> {
+    run_search_with_context(state, indices, request, None)
+}
+
+pub(crate) fn run_search_with_context(
+    state: &AppState,
+    indices: &[String],
+    request: &SearchRequest,
+    execution: Option<&ExecutionContext>,
+) -> Result<SearchResponse, OpenSearchError> {
     struct RestorePhases(Option<SearchWork>);
     impl Drop for RestorePhases {
         fn drop(&mut self) {
@@ -2852,7 +2916,7 @@ pub fn run_search_checked(
     }
     let restore = RestorePhases(SEARCH_PHASES.replace(Some(SearchWork::default())));
     let (response, decoded) = surch_index::postings::PostingsDecodeWork::measure(|| {
-        run_search_paths(state, indices, request)
+        run_search_paths(state, indices, request, execution)
     });
     let phases = SEARCH_PHASES.get().unwrap_or_default();
     drop(restore);
@@ -2913,6 +2977,7 @@ fn run_search_paths(
     state: &AppState,
     indices: &[String],
     request: &SearchRequest,
+    _execution: Option<&ExecutionContext>,
 ) -> Result<SearchResponse, OpenSearchError> {
     let started_at = Instant::now();
     // L2b: ES scores a request without `query` as `match_all` (1.0) and a

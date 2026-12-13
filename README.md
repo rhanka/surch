@@ -15,6 +15,32 @@ The previous prototype has been archived under `archive/legacy-prototype/`. The 
 
 Compatibility is not claimed until golden tests prove it against the pinned OpenSearch and Lucene references.
 
+## Search execution
+
+`_search`, `_count`, `_msearch`, and scroll pages share one dedicated
+search pool. `_msearch` uses one worker for the envelope and runs its
+items in request order. HTTP searches hydrate results on their assigned
+worker, including when `SURCH_SOURCE_FETCH_PARALLEL` is enabled for
+in-process callers.
+
+| Environment variable | Default |
+| --- | --- |
+| `SURCH_SEARCH_THREADS` | Available CPU budget, rounded down to at least one worker. On Linux this accounts for CPU affinity and cgroup quota. |
+| `SURCH_SEARCH_QUEUE_CAPACITY` | Twice the worker count. Set `0` to reject whenever all worker slots are reserved. |
+| `SURCH_SEARCH_QUEUE_BYTES` | 16 MiB of request bodies waiting for workers. |
+
+Invalid values use the defaults. A request that would exceed either queue
+limit receives HTTP 429 with `es_rejected_execution_exception` and a
+reason naming the limit. Dropping a request while it waits frees its queue
+slot and bytes. A scroll page dropped while it waits leaves its cursor
+available for retry.
+
+`took` measures execution on a worker in milliseconds, from the start of
+processing to response serialization. Admission queue wait is measured
+separately, and cached `_search` responses report `took: 0`. Queue depth,
+wait, rejections, active searches, and execution duration are available
+from `/_prometheus_metrics`.
+
 ## Workspace
 
 ```text

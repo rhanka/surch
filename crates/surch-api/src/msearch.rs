@@ -5,12 +5,13 @@ use axum::{
     http::StatusCode,
     response::IntoResponse,
 };
-use rayon::prelude::*;
 use serde_json::{json, Value};
+use surch_types::execution::ExecutionContext;
 
 use crate::{
     index::validate_index_name,
-    search::{parse_search_request, run_search_checked, validate_sort_fields},
+    search::{parse_search_request, run_search_with_context, validate_sort_fields},
+    search_executor::{execute, Endpoint},
     state::AppState,
     OpenSearchError,
 };
@@ -20,7 +21,7 @@ pub async fn msearch_state_handler(
     State(state): State<AppState>,
     body: String,
 ) -> impl IntoResponse {
-    run_msearch_blocking(state, None, body).await
+    execute_msearch(state, None, body).await
 }
 
 /// Axum handler for `POST /{index}/_msearch` with the path index as default.
@@ -32,54 +33,37 @@ pub async fn index_msearch_state_handler(
     if let Err(error) = validate_index_name(&index) {
         return error.into_response();
     }
-    run_msearch_blocking(state, Some(index), body).await
+    execute_msearch(state, Some(index), body).await
 }
 
-/// The searches of one `_msearch` are CPU-bound: run them on a blocking
-/// thread so a 50-row link chunk never stalls the async workers that serve
-/// the other requests.
-async fn run_msearch_blocking(
+async fn execute_msearch(
     state: AppState,
     default_index: Option<String>,
     body: String,
 ) -> axum::response::Response {
-    match tokio::task::spawn_blocking(move || {
-        handle_msearch(&state, default_index.as_deref(), &body)
-    })
+    execute(
+        state,
+        Endpoint::MultiSearch,
+        body.len(),
+        move |state, context| handle_msearch(&state, default_index.as_deref(), &body, context),
+    )
     .await
-    {
-        Ok(response) => response,
-        Err(error) => {
-            // The detail (a storage fault names files) stays in the server
-            // log; the client gets the generic reason of the panic layer.
-            tracing::error!(target: "surch_api", %error, "msearch worker failed");
-            OpenSearchError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "exception",
-                "internal server error",
-            )
-            .into_response()
-        }
-    }
 }
 
 fn handle_msearch(
     state: &AppState,
     default_index: Option<&str>,
     body: &str,
+    context: &ExecutionContext,
 ) -> axum::response::Response {
     let started_at = std::time::Instant::now();
     match parse_msearch_pairs(body, default_index) {
         Ok(pairs) => {
-            // ES runs the searches of a multi-search concurrently
-            // (`max_concurrent_searches`); Surch spreads them over the
-            // rayon pool, whose size follows the CPUs the process may use
-            // (cgroup quota and affinity): one thread under a 1-core cap,
-            // so the capped campaign measures the same work as before.
-            // `collect` keeps the request order of `responses`.
+            // An admitted envelope owns one worker and runs its items in
+            // order. No worker waits for a second pool slot or fans out work.
             let responses: Vec<Value> = pairs
-                .into_par_iter()
-                .map(|pair| isolated_pair_response(state, pair))
+                .into_iter()
+                .map(|pair| isolated_pair_response(state, pair, context))
                 .collect();
             // L2b: ES 8.6.1 `MultiSearchResponse.toXContent`
             // (MultiSearchResponse.java:153-171) writes `took` (whole
@@ -190,9 +174,13 @@ fn resolve_header(header: &str, default_index: Option<&str>) -> Result<String, O
 /// search of the batch, as ES answers a failed search per item. The
 /// detail stays in the server log. Read paths hold no write lock, so no
 /// lock is left poisoned.
-fn isolated_pair_response(state: &AppState, pair: PairResolution) -> Value {
+fn isolated_pair_response(
+    state: &AppState,
+    pair: PairResolution,
+    context: &ExecutionContext,
+) -> Value {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        build_pair_response(state, pair)
+        build_pair_response(state, pair, context)
     }))
     .unwrap_or_else(|panic| {
         let reason = panic
@@ -205,18 +193,19 @@ fn isolated_pair_response(state: &AppState, pair: PairResolution) -> Value {
             })
             .unwrap_or_default();
         tracing::error!(target: "surch_api", %reason, "msearch item panicked");
-        error_to_value(&OpenSearchError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "exception",
-            "internal server error",
-        ))
+        error_to_value(&OpenSearchError::internal_server_error())
     })
 }
 
-fn build_pair_response(state: &AppState, pair: PairResolution) -> Value {
+fn build_pair_response(
+    state: &AppState,
+    pair: PairResolution,
+    context: &ExecutionContext,
+) -> Value {
     match pair {
         PairResolution::HeaderError(error) => error_to_value(&error),
         PairResolution::Ready { index, query_body } => {
+            let started_at = std::time::Instant::now();
             let resolved = state.resolve_index(&index);
             if resolved.is_empty() {
                 return error_to_value(&OpenSearchError::index_not_found(&index));
@@ -226,10 +215,14 @@ fn build_pair_response(state: &AppState, pair: PairResolution) -> Value {
                     if let Err(error) = validate_sort_fields(state, &resolved, &request) {
                         return error_to_value(&error);
                     }
-                    let response = match run_search_checked(state, &resolved, &request) {
-                        Ok(response) => response,
-                        Err(error) => return error_to_value(&error.for_shard_index(&resolved[0])),
-                    };
+                    let mut response =
+                        match run_search_with_context(state, &resolved, &request, Some(context)) {
+                            Ok(response) => response,
+                            Err(error) => {
+                                return error_to_value(&error.for_shard_index(&resolved[0]))
+                            }
+                        };
+                    response.took = started_at.elapsed().as_millis() as u64;
                     let mut value =
                         serde_json::to_value(response).expect("search response should serialize");
                     value
