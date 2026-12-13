@@ -249,6 +249,14 @@ pub enum SearchQuery {
         must_not: Vec<SearchQuery>,
         should: Vec<SearchQuery>,
         minimum_should_match: u32,
+        /// PR #33: the DSL declared `minimum_should_match` at all. The field
+        /// above is the EFFECTIVE value Surch resolves (clamped to `0` when
+        /// there is no `should` clause, so a declared `1` is
+        /// indistinguishable from the default there) and stays the only one
+        /// any existing decision reads. Only
+        /// [`whole_index_shortcut_score`] reads this flag, to stay out of a
+        /// shape Lucene resolves to no document at all.
+        minimum_should_match_declared: bool,
         boost: f64,
     },
     /// `function_score` wrapper around an inner query. matchID's
@@ -279,6 +287,13 @@ pub enum SearchQuery {
         functions: Vec<ScoringFunctionClause>,
         score_mode: ScoreMode,
         boost_mode: BoostMode,
+        /// PR #33: `function_score.min_score` was declared. Surch accepts the
+        /// option as a no-op (phase 3), so it drops no document; only
+        /// [`whole_index_shortcut_score`] reads this flag, declining a
+        /// wrapper whose score ES would filter on instead of vouching for
+        /// it. The general path still scores the sub-query score, as on
+        /// every `function_score` without functions.
+        min_score_declared: bool,
     },
     /// `fuzzy` query or `match` + `fuzziness` (MVP L1). Served from the
     /// term dictionary: each analysed token of `value` is expanded with a
@@ -997,6 +1012,176 @@ fn constant_match_all_score_f32(query: &SearchQuery, boost: f32) -> Option<f32> 
                 return None;
             }
             constant_match_all_score_f32(inner, clause_boost(*own) * boost)
+        }
+        _ => None,
+    }
+}
+
+/// PR #33 (additive): the one constant `_score` this branch PRICES, for a
+/// whole-index request the general path would hydrate — or `None` for every
+/// other query, which then keeps main's path exactly.
+///
+/// Main's [`constant_match_all_score`] stays what the general path and the
+/// constant top-K use, unchanged; this is a stricter, separate gate used
+/// only by the doc-values aggregation path when a request returns hits. The
+/// accepted shapes are structurally exact:
+///
+/// * `match_all`;
+/// * `bool` with at most ONE `must` clause and no `filter` / `should` /
+///   `must_not` clause and no declared `minimum_should_match` — i.e.
+///   `bool.must[match_all]` and the deces-backend
+///   `bool.must[function_score.query.bool.must[]]`;
+/// * `function_score` without `functions` and without a declared
+///   `function_score.min_score`, around one of those.
+///
+/// Everything else declines, on purpose: a FILTER clause scores `0` and may
+/// narrow the match set (`bool.filter[:[match_all]]`, the review's P1-6
+/// shape); a `should` clause, or a `minimum_should_match` the DSL declared,
+/// changes the score or the match set (P1-7); `BooleanQuery.rewrite`
+/// deduplicates equal `must` clauses, so two `match_all` clauses are not
+/// twice one; a scoring function reads `_source`; `function_score.min_score`
+/// filters documents in ES (P1-5).
+///
+/// The value is the general scorer's, bit for bit: the accepted shapes need
+/// no term statistic and no mapping, so [`whole_index_lucene_query`] builds
+/// the same plan [`lucene_query`] would, and [`whole_index_plan_score`]
+/// folds it through Lucene's own rewrite ([`surch_search::lucene_rewrite`])
+/// exactly as [`PlanBuilder::weigh`] then [`plan_score`] do. That matters:
+/// main's price multiplies the boosts top-down, and `f32` multiplication is
+/// not associative — nested `bool` boosts 0.7 / 0.8 around a `match_all`
+/// boost 0.9 give 0.5040000081062317 top-down but 0.5039999485015869
+/// folded, and the folded one is what the general path reports as `_score`
+/// and `max_score`. The one wrapper main prices itself (`function_score`
+/// chains over `match_all`: the only accepted root `is_scoring_query` does
+/// not send to the scorer) never reaches this price: a caller consults it
+/// only where main priced nothing, so main's own value — top-down, `-0.0`
+/// and `NaN` included — stays the answer.
+fn whole_index_shortcut_score(query: &SearchQuery) -> Option<f64> {
+    // A root `match_all` is a shape main already prices
+    // ([`constant_match_all_score`], `constant_score` in
+    // [`run_search_paths`]), so it keeps main's path untouched: this branch
+    // only claims the wrappers main left to the scorer. Inside a wrapper the
+    // same clause is accepted (the deces-backend `bool.must[]` parses to
+    // `match_all`).
+    if matches!(query, SearchQuery::MatchAll { .. }) {
+        return None;
+    }
+    let plan = rewrite(whole_index_lucene_query(query)?);
+    whole_index_plan_score(&plan, 1.0).map(f64::from)
+}
+
+/// PR #33: the Lucene query [`lucene_query`] builds for the shapes
+/// [`whole_index_shortcut_score`] accepts — the same nodes, in the same
+/// order, without a scoring context (none of those clauses reads a term
+/// statistic or a mapping). `None` for every other query, so the accepted
+/// set is decided here, structurally.
+fn whole_index_lucene_query(query: &SearchQuery) -> Option<PlanQuery> {
+    match query {
+        SearchQuery::MatchAll { boost } => {
+            Some(boosted(LuceneQuery::MatchAll, clause_boost(*boost)))
+        }
+        SearchQuery::Bool {
+            must,
+            filter,
+            must_not,
+            should,
+            minimum_should_match,
+            minimum_should_match_declared,
+            boost,
+        } if filter.is_empty()
+            && must_not.is_empty()
+            && should.is_empty()
+            && *minimum_should_match == 0
+            && !*minimum_should_match_declared
+            && must.len() <= 1 =>
+        {
+            // `BoolQueryBuilder.doToQuery` builds a `MatchAllDocsQuery` for a
+            // clause-less `bool`; the parser folds that shape into `MatchAll`
+            // already, so `must` holds the single clause here.
+            let Some(clause) = must.first() else {
+                return Some(boosted(LuceneQuery::MatchAll, clause_boost(*boost)));
+            };
+            Some(boosted(
+                LuceneQuery::Bool(BoolQuery {
+                    must: vec![whole_index_lucene_query(clause)?],
+                    should: Vec::new(),
+                    filter: Vec::new(),
+                    must_not: Vec::new(),
+                    minimum_should_match: 0,
+                }),
+                clause_boost(*boost),
+            ))
+        }
+        SearchQuery::FunctionScore {
+            inner,
+            boost,
+            functions,
+            score_mode,
+            boost_mode,
+            min_score_declared,
+        } if functions.is_empty() && !*min_score_declared => Some(boosted(
+            LuceneQuery::Opaque {
+                payload: PlanLeaf::FunctionScore {
+                    functions: Vec::new(),
+                    score_mode: *score_mode,
+                    boost_mode: *boost_mode,
+                },
+                inner: Some(Box::new(whole_index_lucene_query(inner)?)),
+            },
+            clause_boost(*boost),
+        )),
+        _ => None,
+    }
+}
+
+/// PR #33: the score [`plan_score`] gives every document of an already
+/// rewritten whole-index plan, or `None` when the plan is not that one
+/// value. `boost` accumulates exactly as [`PlanBuilder::weigh`] accumulates
+/// it (a `Boost` folds `own * boost` top-down from `1.0`), so the result is
+/// the general scorer's, bit for bit.
+fn whole_index_plan_score(plan: &PlanQuery, boost: f32) -> Option<f32> {
+    match plan {
+        // `MatchAllDocsQuery` scores the product of its enclosing boosts.
+        LuceneQuery::MatchAll => Some(boost),
+        LuceneQuery::Boost { query, boost: own } => whole_index_plan_score(query, own * boost),
+        // `new BoostQuery(new ConstantScoreQuery(query), 0f)`
+        // (BoostQuery.java:94-97), what a `boost: 0` wrapper rewrites to:
+        // every document scores `0`.
+        LuceneQuery::ConstantZero(query) => whole_index_plan_score(query, boost).map(|_| 0.0),
+        // `FunctionScoreQuery.createWeight` passes the incoming boost to the
+        // sub-weight, and with no function `CustomBoostFactorScorer.score`
+        // returns the sub-query score.
+        LuceneQuery::Opaque {
+            payload: PlanLeaf::FunctionScore { functions, .. },
+            inner,
+        } => {
+            if !functions.is_empty() {
+                return None;
+            }
+            whole_index_plan_score(inner.as_deref()?, boost)
+        }
+        // Unreachable for the plans [`whole_index_lucene_query`] builds (the
+        // rewrite collapses every accepted `bool` into its single clause),
+        // kept so the fold covers the whole tree it can receive: `must`
+        // clauses sum in `double` then cast (WANDScorer / ConjunctionScorer).
+        LuceneQuery::Bool(bool_query) => {
+            if !bool_query.should.is_empty()
+                || !bool_query.must_not.is_empty()
+                || !bool_query.filter.is_empty()
+                || bool_query.minimum_should_match != 0
+            {
+                return None;
+            }
+            let scores = bool_query
+                .must
+                .iter()
+                .map(|clause| whole_index_plan_score(clause, boost))
+                .collect::<Option<Vec<f32>>>()?;
+            Some(if scores.is_empty() {
+                0.0
+            } else {
+                lucene_double_sum(scores)
+            })
         }
         _ => None,
     }
@@ -2157,6 +2342,7 @@ mod p1a_direct_must_tests {
             must_not: Vec::new(),
             should: Vec::new(),
             minimum_should_match: 0,
+            minimum_should_match_declared: false,
             boost: 1.0,
         }
     }
@@ -5897,6 +6083,7 @@ fn reduce_deces_conjunction_into<'q>(
             should,
             minimum_should_match,
             boost,
+            ..
         } => {
             if *boost != 1.0 || !must_not.is_empty() || !filter.is_empty() {
                 return false;
@@ -7038,6 +7225,7 @@ fn lucene_query(query: &SearchQuery, ctx: &SearchScoringContext<'_>) -> PlanQuer
             should,
             minimum_should_match,
             boost,
+            ..
         } => {
             if must.is_empty() && filter.is_empty() && must_not.is_empty() && should.is_empty() {
                 return boosted(LuceneQuery::MatchAll, clause_boost(*boost));
@@ -7065,6 +7253,7 @@ fn lucene_query(query: &SearchQuery, ctx: &SearchScoringContext<'_>) -> PlanQuer
             functions,
             score_mode,
             boost_mode,
+            ..
         } => boosted(
             LuceneQuery::Opaque {
                 payload: PlanLeaf::FunctionScore {
@@ -9962,6 +10151,7 @@ fn parse_match_query(value: &Value) -> Result<SearchQuery, OpenSearchError> {
         must_not: Vec::new(),
         should: Vec::new(),
         minimum_should_match: 0,
+        minimum_should_match_declared: false,
         boost,
     })
 }
@@ -10125,6 +10315,9 @@ fn parse_bool_query(value: &Value) -> Result<SearchQuery, OpenSearchError> {
             }
         }
     };
+    // PR #33: recorded for [`whole_index_shortcut_score`] only — the
+    // effective value above is main's, untouched.
+    let minimum_should_match_declared = object.contains_key("minimum_should_match");
 
     let boost = match object.get("boost") {
         Some(raw) => parse_boost(raw)?,
@@ -10137,6 +10330,7 @@ fn parse_bool_query(value: &Value) -> Result<SearchQuery, OpenSearchError> {
         must_not,
         should,
         minimum_should_match,
+        minimum_should_match_declared,
         boost,
     })
 }
@@ -10503,6 +10697,7 @@ fn parse_function_score_query(value: &Value) -> Result<SearchQuery, OpenSearchEr
     let mut functions: Vec<ScoringFunctionClause> = Vec::new();
     let mut score_mode = ScoreMode::Multiply;
     let mut boost_mode = BoostMode::Multiply;
+    let mut min_score_declared = false;
 
     for (key, body) in object {
         match key.as_str() {
@@ -10531,6 +10726,9 @@ fn parse_function_score_query(value: &Value) -> Result<SearchQuery, OpenSearchEr
             "max_boost" | "min_score" => {
                 // Accepted no-op for forward-compat — matchID does not
                 // emit these today; tracked under function_score phase 3.
+                // PR #33: `min_score` filters documents in ES, so the
+                // whole-index shortcut must see it was declared.
+                min_score_declared |= key == "min_score";
             }
             unknown => {
                 return Err(OpenSearchError::new(
@@ -10556,6 +10754,7 @@ fn parse_function_score_query(value: &Value) -> Result<SearchQuery, OpenSearchEr
         functions,
         score_mode,
         boost_mode,
+        min_score_declared,
     })
 }
 
