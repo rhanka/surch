@@ -1091,10 +1091,6 @@ fn posting_candidates(
     // empty set) makes the enclosing intersection exact, even where the
     // unrestricted resolution would have been a superset (review of
     // 28a19e4, F1: a valid promotion, not a parity change).
-    let restrict = |ids: Vec<u32>| match within {
-        Some(within) => sorted_intersection(&ids, within),
-        None => ids,
-    };
     // Optimisation #10 (beat-ES): candidate resolution + intersection works on
     // internal `u32` doc-ids (cheap integer compares, no allocation) instead of
     // public `_id` `BTreeSet<String>` (which clones a `String` per matching doc
@@ -1149,7 +1145,8 @@ fn posting_candidates(
         } => {
             let mut matches = RoaringDocSet::default();
             for field in fields {
-                for id in candidate_term_hits(ctx, field, query, Some(*operator), within)? {
+                // Main resolves all fields before intersecting with siblings.
+                for id in candidate_term_hits(ctx, field, query, Some(*operator), None)? {
                     matches.insert(id);
                 }
             }
@@ -1332,12 +1329,15 @@ fn posting_candidates(
                     }
                 }
                 if flat && pairs.len() >= 2 {
+                    // Both shortcuts return the full conjunction as on main.
+                    // An enclosing bool may use that set's cardinality to
+                    // choose between a term scan and a source check.
                     // Single-token conjunction: the galloping leapfrog. Declines
                     // (None) when any clause is multi-token (a compound name).
                     // Exact unless a `must_not` (never applied here) remains.
                     if let Some(ids) = state.conjunction_leapfrog(index, &pairs) {
                         return Ok(Some(Candidates {
-                            ids: restrict(ids),
+                            ids,
                             exact: must_not.is_empty(),
                         }));
                     }
@@ -1349,7 +1349,7 @@ fn posting_candidates(
                     if all_match {
                         if let Some(ids) = state.conjunction_of_matches(index, &match_clauses) {
                             return Ok(Some(Candidates {
-                                ids: restrict(ids),
+                                ids,
                                 exact: must_not.is_empty(),
                             }));
                         }
@@ -1379,6 +1379,45 @@ fn posting_candidates(
     }
 }
 
+/// A required clause that always resolves to an exact postings set
+/// intersected with its input. A single required leaf wrapped with optional
+/// scoring clauses follows the same candidate path. In particular, a bool
+/// eligible for the fast conjunctions cannot qualify here.
+fn orderable_postings_leaf<'a>(
+    ctx: &CandidateCtx<'_>,
+    query: &'a SearchQuery,
+) -> Option<&'a SearchQuery> {
+    match query {
+        SearchQuery::Term { .. }
+        | SearchQuery::Match { .. }
+        | SearchQuery::Fuzzy {
+            operator: MatchOperator::Or,
+            ..
+        } => Some(query),
+        SearchQuery::Prefix { field, value }
+            if !field.trim().is_empty() && ctx.prefix_is_exact(field, value) =>
+        {
+            Some(query)
+        }
+        SearchQuery::FunctionScore { inner, .. } => orderable_postings_leaf(ctx, inner),
+        SearchQuery::Bool {
+            must,
+            filter,
+            minimum_should_match: 0,
+            must_not,
+            ..
+        } if must_not.is_empty() => {
+            let mut required = must.iter().chain(filter);
+            let leaf = required.next()?;
+            if required.next().is_some() {
+                return None;
+            }
+            orderable_postings_leaf(ctx, leaf)
+        }
+        _ => None,
+    }
+}
+
 fn estimate_clause_cost(
     ctx: &CandidateCtx<'_>,
     reader: &IndexReader<'_>,
@@ -1404,13 +1443,6 @@ fn estimate_clause_cost(
             value,
             operator,
         } => estimate_terms(field, value, Some(*operator)),
-        SearchQuery::MultiMatch {
-            query,
-            fields,
-            operator,
-        } => fields.iter().try_fold(0u64, |total, field| {
-            Some(total.saturating_add(estimate_terms(field, query, Some(*operator))?))
-        }),
         SearchQuery::Prefix { field, value } => reader.candidate_prefix_cost(field, value),
         SearchQuery::Fuzzy {
             field,
@@ -1428,11 +1460,8 @@ fn estimate_clause_cost(
                 None => {
                     let config =
                         fuzzy_config(*fuzziness, *prefix_length, *max_expansions, *transpositions);
-                    let expansions = std::sync::Arc::new(
-                        reader
-                            .estimate_fuzzy_expansions(field, value, config)
-                            .ok()?,
-                    );
+                    let expansions =
+                        std::sync::Arc::new(reader.fuzzy_expansions(field, value, config).ok()?);
                     ctx.fuzzy_expansions
                         .borrow_mut()
                         .insert(key, std::sync::Arc::clone(&expansions));
@@ -1446,40 +1475,14 @@ fn estimate_clause_cost(
                     Some(total.saturating_add(reader.candidate_term_cost(field, &term.term).ok()?))
                 })
         }
-        SearchQuery::Bool {
-            must,
-            filter,
-            should,
-            minimum_should_match,
-            ..
-        } => {
-            let required = must
-                .iter()
-                .chain(filter.iter())
-                .filter_map(|clause| estimate_clause_cost(ctx, reader, clause));
-            let should_cost = if should.is_empty() || *minimum_should_match == 0 {
-                None
-            } else if *minimum_should_match as usize == should.len() {
-                should
-                    .iter()
-                    .filter_map(|clause| estimate_clause_cost(ctx, reader, clause))
-                    .min()
-            } else {
-                should.iter().try_fold(0u64, |total, clause| {
-                    Some(total.saturating_add(estimate_clause_cost(ctx, reader, clause)?))
-                })
-            };
-            required.chain(should_cost).min()
-        }
-        SearchQuery::FunctionScore { inner, .. } => estimate_clause_cost(ctx, reader, inner),
         _ => None,
     }
 }
 
-/// Resolve eager required clauses in ascending estimated cardinality,
-/// preserving written order on ties. Keep wide exact prefixes and term
-/// scans in their original deferred groups: a date range can only resolve
-/// exactly once its sibling clauses have narrowed the candidate set.
+/// Sort consecutive exact postings clauses by estimated cardinality. Their
+/// final intersection supplies the same input to the next clause as written
+/// order. Keep main's phase ordering and inputs for all other resolutions,
+/// including scans that choose their path based on the input cardinality.
 #[allow(clippy::too_many_arguments)]
 fn bool_generic_candidates(
     ctx: &CandidateCtx<'_>,
@@ -1506,18 +1509,8 @@ fn bool_generic_candidates(
         } else if is_out_of_window_exact_prefix(ctx, clause) {
             deferred_prefixes.push(clause);
         } else {
-            eager.push((clause, u64::MAX));
+            eager.push((clause, orderable_postings_leaf(ctx, clause)));
         }
-    }
-    if eager.len() > 1 {
-        ctx.state.with_search_reader(ctx.index, |reader| {
-            if let Some(reader) = reader {
-                for (clause, cost) in &mut eager {
-                    *cost = estimate_clause_cost(ctx, &reader, clause).unwrap_or(u64::MAX);
-                }
-            }
-        });
-        eager.sort_by_key(|&(_, cost)| cost);
     }
     let should_scans = should_restricts && should.iter().any(contains_term_scan);
 
@@ -1588,21 +1581,30 @@ fn bool_generic_candidates(
             }
         }
     }
-    for clause in eager
-        .into_iter()
-        .map(|(clause, _)| clause)
-        .chain(deferred_prefixes)
-    {
-        match posting_candidates(ctx, clause, running.as_deref().or(within)) {
-            Ok(Some(candidates)) => {
-                exact &= candidates.exact;
-                used_postings = true;
-                if absorb(&mut running, candidates.ids) {
-                    return Ok(Some(Candidates::exact(Vec::new())));
+    eager.extend(deferred_prefixes.into_iter().map(|clause| (clause, None)));
+    for group in eager.chunk_by_mut(|(_, left), (_, right)| left.is_some() && right.is_some()) {
+        if group.len() > 1 {
+            ctx.state.with_search_reader(ctx.index, |reader| {
+                if let Some(reader) = reader {
+                    group.sort_by_cached_key(|&(_, leaf)| {
+                        leaf.and_then(|leaf| estimate_clause_cost(ctx, &reader, leaf))
+                            .unwrap_or(u64::MAX)
+                    });
                 }
+            });
+        }
+        for &(clause, _) in group.iter() {
+            match posting_candidates(ctx, clause, running.as_deref().or(within)) {
+                Ok(Some(candidates)) => {
+                    exact &= candidates.exact;
+                    used_postings = true;
+                    if absorb(&mut running, candidates.ids) {
+                        return Ok(Some(Candidates::exact(Vec::new())));
+                    }
+                }
+                Ok(None) => exact = false,
+                Err(error) => return Err(error),
             }
-            Ok(None) => exact = false,
-            Err(error) => return Err(error),
         }
     }
     if should_restricts && !should_scans && !should_drives {
