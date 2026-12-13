@@ -9077,6 +9077,7 @@ impl AppState {
         IndexReader {
             index,
             data: store.indices.get(index)?,
+            bounded_search: self.bounded_search,
         }
         .scoring_postings_snapshot()
     }
