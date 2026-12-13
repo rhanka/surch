@@ -514,6 +514,259 @@ fn with_main_scoring<T>(operation: impl FnOnce() -> T) -> T {
     operation()
 }
 
+const FUZZY_WORD: &str = "fuzzable";
+
+fn fuzzy_vocabulary() -> Vec<String> {
+    let mut terms = vec![FUZZY_WORD.to_owned()];
+    for (position, count) in [(7, 25), (6, 23)] {
+        terms.extend(
+            (b'a'..=b'z')
+                .filter(|&letter| letter != FUZZY_WORD.as_bytes()[position])
+                .take(count)
+                .map(|letter| {
+                    let mut term = FUZZY_WORD.as_bytes().to_vec();
+                    term[position] = letter;
+                    String::from_utf8(term).unwrap()
+                }),
+        );
+    }
+    // The last term only matches at edit distance one with transpositions.
+    terms.push("fuzzalbe".to_owned());
+    terms
+}
+
+fn fuzzy_fixture(count: usize, seed: u64, merge_fanin: usize) -> AppState {
+    let state = AppState::default();
+    let mut mapping = IndexMapping::new();
+    mapping.set_field_mapping("label", FieldMapping::new(FieldType::Text, None));
+    mapping.set_field_mapping("keyword", FieldMapping::new(FieldType::Keyword, None));
+    state.create_index(INDEX, Some(mapping), json!({}), Default::default());
+    state.set_postings_disk_enabled(INDEX, true);
+    state.set_flush_budget_bytes_override(INDEX, Some(1));
+    state.set_merge_fanin_override(INDEX, merge_fanin);
+    state.set_merge_max_docs_override(INDEX, None);
+
+    let terms = fuzzy_vocabulary();
+    let mut random = Random(seed);
+    let batch = count / 4;
+    for start in (0..count).step_by(batch) {
+        let writes = (start..start + batch)
+            .map(|id| {
+                // Unequal df, ties, multiple matching terms, varying norms
+                // and frequencies. The swap term is absent in three segments.
+                let term = if id < terms.len() - 1 {
+                    id
+                } else if id == count - 1 {
+                    terms.len() - 1
+                } else {
+                    let variant = random.below(terms.len() - 1);
+                    random.pick(&[0, 0, variant])
+                };
+                let value = &terms[term];
+                let label = match random.below(6) {
+                    0 => format!("{value} {value}"),
+                    1 => format!("{value} {} other", terms[(term + 1) % (terms.len() - 1)]),
+                    _ => value.clone(),
+                };
+                DocumentWriteOperation::Index {
+                    index: INDEX.to_owned(),
+                    id: format!("doc-{id:06}"),
+                    source: json!({"label": label, "keyword": value}),
+                    status: 201,
+                }
+            })
+            .collect();
+        assert!(state
+            .apply_document_writes(writes)
+            .iter()
+            .all(|result| matches!(result, DocumentWriteResult::Applied { status: 201, .. })));
+    }
+    state.refresh_index(INDEX);
+    state
+}
+
+fn check_fuzzy_disjunction_parity(state: &AppState, stage: &str) {
+    let indices = [INDEX.to_owned()];
+    let wide = parse_search_request(
+        r#"{"query":{"match":{"label":{"query":"fuzzable","fuzziness":1}}},
+            "track_total_hits":true,"size":768,"_source":false}"#,
+    )
+    .unwrap();
+    let query = wide.query.as_ref().unwrap();
+    let ctx = CandidateCtx::new(state, INDEX);
+    let ids = posting_candidates(&ctx, query, None).unwrap().unwrap().ids;
+    state.with_search_reader(INDEX, |reader| {
+        let reader = reader.unwrap();
+        let scoring = SearchScoringContext::new_prepared(
+            &reader,
+            query,
+            Some(&ctx.fuzzy_expansions.borrow()),
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(
+            FuzzyDisjunction::new(query, &scoring, &ids).is_some(),
+            "{stage}"
+        );
+    });
+    let search = || run_search_checked(state, &indices, &wide).unwrap().hits;
+    assert_hits_and_score_bits(&search(), &with_main_scoring(search), stage);
+
+    let mut random = Random(0x51c0);
+    for case in 0_usize..96 {
+        let field = random.pick(&["label", "label", "keyword"]);
+        let track_total_hits = match case % 3 {
+            0 => json!(true),
+            1 => json!(false),
+            _ => json!(37),
+        };
+        let mut body = json!({
+            "query": {"match": {(field): {
+                "query": random.pick(&[FUZZY_WORD, FUZZY_WORD, "fuzzalbe", "fuzzable fuzzable",
+                                      "fuzzable fuzzalbe", "absent"]),
+                "fuzziness": random.pick(&[1, 1, 2, 0]),
+                "prefix_length": random.pick(&[0, 0, 5, 7]),
+                "fuzzy_transpositions": case.is_multiple_of(2),
+                "max_expansions": if case.is_multiple_of(3) { 1 } else { 50 },
+                "operator": random.pick(&["or", "or", "and"]),
+                "boost": random.pick(&[0.0, 0.375, 1.0, 1.75]),
+            }}},
+            "size": if case.is_multiple_of(2) { 768 } else { 32 },
+            "from": case % 5,
+            "min_score": random.pick(&[None, None, Some(0.25), Some(0.75), Some(2.25)]),
+            "track_total_hits": track_total_hits,
+            "_source": false,
+        });
+        if body["min_score"].is_null() {
+            body.as_object_mut().unwrap().remove("min_score");
+        }
+        let request = parse_search_request(&body.to_string()).unwrap();
+        let search = || run_search_checked(state, &indices, &request).unwrap().hits;
+        let expected = with_main_scoring(search);
+        assert_hits_and_score_bits(&search(), &expected, &format!("{stage}, {body}"));
+    }
+}
+
+#[test]
+fn disk_fuzzy_disjunction_matches_main_across_segments_deletes_and_merges() {
+    for seed in [47, 101] {
+        let state = fuzzy_fixture(768, seed, 0);
+        let segments = state.index_segment_count(INDEX);
+        assert!(segments > 2);
+        check_fuzzy_disjunction_parity(&state, "unmerged");
+
+        let deletes = (5..768)
+            .step_by(11)
+            .map(|id| DocumentWriteOperation::Delete {
+                index: INDEX.to_owned(),
+                id: format!("doc-{id:06}"),
+            })
+            .collect();
+        assert!(state
+            .apply_document_writes(deletes)
+            .iter()
+            .all(|result| matches!(result, DocumentWriteResult::Applied { status: 200, .. })));
+        state.refresh_index(INDEX);
+        check_fuzzy_disjunction_parity(&state, "after deletes");
+
+        let merged = fuzzy_fixture(768, seed, 2);
+        assert!(merged.index_segment_count(INDEX) < segments);
+        check_fuzzy_disjunction_parity(&merged, "after merges");
+    }
+}
+
+#[test]
+#[ignore = "builds a 200,000-document disk-backed index for a paired scoring benchmark"]
+fn benchmark_disk_fuzzy_disjunction() {
+    const DOCS: usize = 200_000;
+    let state = fuzzy_fixture(DOCS, 47, 0);
+    let indices = [INDEX.to_owned()];
+    let request = parse_search_request(
+        &json!({
+            "query": {"match": {"label": {
+                "query": FUZZY_WORD, "fuzziness": 1, "max_expansions": 50
+            }}},
+            "min_score": 0.25, "track_total_hits": true, "size": 20, "_source": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let query = request.query.as_ref().unwrap();
+    let ctx = CandidateCtx::new(&state, INDEX);
+    let ids = posting_candidates(&ctx, query, None).unwrap().unwrap().ids;
+    assert_eq!(ids.len(), DOCS);
+    state.with_search_reader(INDEX, |reader| {
+        let reader = reader.unwrap();
+        let scoring = SearchScoringContext::new_prepared(
+            &reader,
+            query,
+            Some(&ctx.fuzzy_expansions.borrow()),
+            None,
+            true,
+        )
+        .unwrap();
+        let scorer = FuzzyDisjunction::new(query, &scoring, &ids).unwrap();
+        assert_eq!(scorer.terms.len(), 50);
+    });
+
+    let measure = |per_document| {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let previous = FUZZY_BATCH_DISABLED.replace(per_document);
+        let response = metrics::with_local_recorder(&recorder, || {
+            run_search_checked(&state, &indices, &request).unwrap()
+        });
+        FUZZY_BATCH_DISABLED.set(previous);
+        let scrape = handle.render();
+        let sum = |metric| {
+            let key = format!("{metric}_sum ");
+            scrape
+                .lines()
+                .find_map(|line| line.strip_prefix(&key))
+                .unwrap()
+                .parse::<f64>()
+                .unwrap()
+        };
+        (
+            response.hits,
+            [
+                sum("surch_dbg_generic_recall_us"),
+                sum("surch_fuzzy_expand_us"),
+                sum("surch_dbg_generic_score_us"),
+            ],
+        )
+    };
+
+    // Warm both paths, then alternate order to reduce timing bias.
+    let expected = measure(true).0;
+    assert_hits_and_score_bits(&measure(false).0, &expected, "warmup");
+    let mut timings: [[Vec<f64>; 3]; 2] = Default::default();
+    for pair in 0_usize..5 {
+        for per_document in [pair.is_multiple_of(2), !pair.is_multiple_of(2)] {
+            let (actual, phases) = measure(per_document);
+            assert_hits_and_score_bits(&actual, &expected, "timed run");
+            for (samples, phase) in timings[usize::from(!per_document)].iter_mut().zip(phases) {
+                samples.push(phase);
+            }
+        }
+    }
+    for (label, phases) in ["per-document probes", "postings merge"]
+        .into_iter()
+        .zip(timings)
+    {
+        let [recall, expand, score] = phases.map(|mut samples| {
+            samples.sort_by(f64::total_cmp);
+            samples[samples.len() / 2]
+        });
+        eprintln!(
+            "{label}: {DOCS} candidates; recall {recall:.0} us (expand {expand:.0} us); \
+             scoring {score:.0} us ({:.3} us/document)",
+            score / DOCS as f64,
+        );
+    }
+}
+
 fn assert_postings_counts(state: &AppState) {
     state.with_search_reader(INDEX, |reader| {
         let reader = reader.unwrap();

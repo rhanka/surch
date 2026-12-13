@@ -639,6 +639,7 @@ pub struct TermFrequencyCursor<'a> {
     segment_idx: Option<usize>,
     postings: Option<FrequencyPostings<'a>>,
     last_target: u32,
+    slice_position: usize,
 }
 
 type DecodedTerm = (Vec<u32>, Vec<u32>);
@@ -681,6 +682,41 @@ impl TermFrequencyCursor<'_> {
         if self.doc_freq == 0 {
             return Ok(0);
         }
+        Ok(self
+            .seek_in_segment(target)?
+            .filter(|&(doc, _)| doc == target)
+            .map_or(0, |(_, freq)| u64::from(freq)))
+    }
+
+    /// Find the first posting at or after an ascending candidate. Keep the
+    /// decoded block across calls and stop opening segments past the batch.
+    pub fn seek(
+        &mut self,
+        mut target: u32,
+        last_candidate: u32,
+    ) -> std::result::Result<Option<(u32, u32)>, PostingsReadError> {
+        if self.doc_freq == 0 {
+            return Ok(None);
+        }
+        while target <= last_candidate {
+            if let Some(posting) = self.seek_in_segment(target)? {
+                return Ok((posting.0 <= last_candidate).then_some(posting));
+            }
+            let Some(next) = self
+                .segment_idx
+                .and_then(|idx| self.index.segments.get(idx + 1))
+            else {
+                break;
+            };
+            target = next.doc_base;
+        }
+        Ok(None)
+    }
+
+    fn seek_in_segment(
+        &mut self,
+        target: u32,
+    ) -> std::result::Result<Option<(u32, u32)>, PostingsReadError> {
         let segments = &self.index.segments;
         if self.segment_idx.is_none_or(|idx| {
             target < self.last_target
@@ -718,16 +754,20 @@ impl TermFrequencyCursor<'_> {
                     .map(FrequencyPostings::Ram)
             };
             self.segment_idx = Some(segment_idx);
+            self.slice_position = 0;
         }
         self.last_target = target;
         match &mut self.postings {
-            None => Ok(self
-                .segment_idx
-                .and_then(|idx| self.decoded.get(&idx))
-                .map_or(0, |(ids, freqs)| frequency_in_slices(ids, freqs, target))),
-            Some(FrequencyPostings::Ram(list)) => {
-                Ok(frequency_in_slices(list.doc_ids(), list.freqs(), target))
-            }
+            None => Ok(self.segment_idx.and_then(|idx| {
+                let (ids, freqs) = self.decoded.get(&idx)?;
+                seek_in_slices(ids, freqs, &mut self.slice_position, target)
+            })),
+            Some(FrequencyPostings::Ram(list)) => Ok(seek_in_slices(
+                list.doc_ids(),
+                list.freqs(),
+                &mut self.slice_position,
+                target,
+            )),
             Some(FrequencyPostings::Disk {
                 cursor,
                 current,
@@ -743,20 +783,26 @@ impl TermFrequencyCursor<'_> {
                         DiskPostingsAdvance::Error => return Err(PostingsReadError::Corrupt),
                     };
                 }
-                Ok(if *current == Some(target) {
-                    u64::from(cursor.freq())
-                } else {
-                    0
-                })
+                Ok(current.map(|doc| (doc, cursor.freq())))
             }
         }
     }
 }
 
-fn frequency_in_slices(ids: &[u32], freqs: &[u32], target: u32) -> u64 {
-    ids.binary_search(&target)
-        .ok()
-        .map_or(0, |pos| u64::from(freqs[pos]))
+fn seek_in_slices(
+    ids: &[u32],
+    freqs: &[u32],
+    position: &mut usize,
+    target: u32,
+) -> Option<(u32, u32)> {
+    let rest = &ids[*position..];
+    if rest.first().is_some_and(|&doc| doc < target) {
+        *position += 1;
+        if ids.get(*position).is_some_and(|&doc| doc < target) {
+            *position += ids[*position..].partition_point(|&doc| doc < target);
+        }
+    }
+    ids.get(*position).map(|&doc| (doc, freqs[*position]))
 }
 
 /// Plan segments S2: resolution mode for [`DocumentIndex::maybe_flush_by_budget`]
@@ -3807,6 +3853,7 @@ impl DocumentIndex {
             segment_idx: None,
             postings: None,
             last_target: 0,
+            slice_position: 0,
         })
     }
 
