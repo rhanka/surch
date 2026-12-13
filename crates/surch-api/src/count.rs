@@ -17,6 +17,7 @@ use crate::{
         prefix_field_matches, prefix_read_error, range_field_matches, wildcard_field_matches,
         MatchOperator, RangeBounds, TrackTotalHits,
     },
+    search_executor::{execute, Endpoint},
     state::AppState,
     OpenSearchError,
 };
@@ -99,15 +100,25 @@ pub async fn count_handler(
     Path(target): Path<String>,
     body: String,
 ) -> impl IntoResponse {
-    if let Err(error) = validate_index_name(&target) {
+    execute(
+        state,
+        Endpoint::Count,
+        body.len(),
+        move |state, _context| handle_count(&state, &target, &body),
+    )
+    .await
+}
+
+pub(crate) fn handle_count(state: &AppState, target: &str, body: &str) -> axum::response::Response {
+    if let Err(error) = validate_index_name(target) {
         return error.into_response();
     }
-    let indices = state.resolve_index(&target);
+    let indices = state.resolve_index(target);
     if indices.is_empty() {
-        return OpenSearchError::index_not_found(&target).into_response();
+        return OpenSearchError::index_not_found(target).into_response();
     }
 
-    match parse_count_request(&body) {
+    match parse_count_request(body) {
         Ok(request) => {
             let plafond = plafond_de_comptage(request.track_total_hits.as_ref());
             // Plafonner CHAQUE index à `limit` conserve la valeur rapportée :
@@ -117,7 +128,7 @@ pub async fn count_handler(
             // les deux minimums valent `limit`.
             let mut count: u64 = 0;
             for index in &indices {
-                match count_matches(&state, index, &request, plafond) {
+                match count_matches(state, index, &request, plafond) {
                     Ok(index_count) => count += index_count,
                     Err(error) => return error.into_response(),
                 }

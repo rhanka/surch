@@ -162,7 +162,7 @@ async fn sorted_match_all_walk_equals_the_general_path() {
             )
             .expect("walk read")
             .is_none());
-            let general = run_search_paths(&state, &indices, &general_request)
+            let general = run_search_paths(&state, &indices, &general_request, None)
                 .expect("general path succeeds");
             assert_eq!(serialized(fast), serialized(general), "{layout:?}: {shape}");
         }

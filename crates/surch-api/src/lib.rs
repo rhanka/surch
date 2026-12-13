@@ -34,6 +34,7 @@ pub mod persist;
 pub mod root;
 pub mod scroll;
 pub mod search;
+mod search_executor;
 pub mod slm;
 pub mod snapshot;
 pub mod snapshot_es;
@@ -106,6 +107,7 @@ pub fn app_router_with_state(shared: AppRouterState) -> Router {
     let _ = metrics::install_global();
 
     let app_state = shared.app;
+    app_state.search_executor();
     let snapshot_registry = shared.snapshot_repositories;
     let slm_policies = shared.slm_policies;
     let snapshot_state = snapshot_es::routes::SnapshotAppState {
@@ -358,11 +360,7 @@ fn panic_response(panic: Box<dyn std::any::Any + Send + 'static>) -> Response {
     // The detail (file paths, offsets) stays in the server log; the client
     // gets a generic reason.
     tracing::error!(target: "surch_api", %reason, "request panicked");
-    axum::response::IntoResponse::into_response(OpenSearchError::new(
-        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-        "exception",
-        "internal server error",
-    ))
+    axum::response::IntoResponse::into_response(OpenSearchError::internal_server_error())
 }
 
 /// Short crate purpose used by workspace smoke tests.

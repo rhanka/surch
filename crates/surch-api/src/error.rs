@@ -18,6 +18,23 @@ pub struct OpenSearchError {
 }
 
 impl OpenSearchError {
+    pub(crate) fn search_rejected(limit: &str) -> Self {
+        Self::request(
+            StatusCode::TOO_MANY_REQUESTS,
+            "es_rejected_execution_exception",
+            format!("rejected execution on surch/search: {limit}"),
+            None,
+        )
+    }
+
+    pub(crate) fn internal_server_error() -> Self {
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "exception",
+            "internal server error",
+        )
+    }
+
     /// Build an OpenSearch-compatible error envelope from public type/reason/status fields.
     pub fn new(
         status_code: StatusCode,

@@ -1876,22 +1876,8 @@ async fn keyword_sort_unreadable_column_answers_es_500() {
             .is_some_and(|reason| reason.contains("NOM.raw")),
         "{value}"
     );
-    // Through the router: HTTP 500, no hits payload.
-    let router = app_router_with_state(AppRouterState {
-        app: state.clone(),
-        ..Default::default()
-    });
-    let response = router
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("/{INDEX}/_search"))
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .expect("request builds"),
-        )
-        .await
-        .expect("router responds");
+    // Render the HTTP response on the thread with the armed fault.
+    let response = super::search_with_test_instrumentation(&state, INDEX, &body.to_string());
     assert_eq!(
         response.status(),
         axum::http::StatusCode::INTERNAL_SERVER_ERROR
