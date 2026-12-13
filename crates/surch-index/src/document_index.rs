@@ -3277,6 +3277,15 @@ impl DocumentIndex {
             .map(PrefixSet::Heap))
     }
 
+    /// Cardinality from the prefix table without loading its document ids.
+    pub fn prefix_postings_count(&self, field: &str, prefix: &str) -> u64 {
+        if let Some(disk) = &self.prefix_disk {
+            return disk.postings_count(field, prefix);
+        }
+        self.prefix_postings(field, prefix)
+            .map_or(0, |set| set.len() as u64)
+    }
+
     /// Memory lot M3: whether the prefix postings are read from the state
     /// file rather than held in the heap.
     pub fn prefix_postings_on_disk(&self) -> bool {
@@ -3560,6 +3569,86 @@ impl DocumentIndex {
             .postings_with_block_metas_checked(field, term)?
             .map(|list| list.doc_ids().to_vec())
             .unwrap_or_default())
+    }
+
+    /// Sum of per-segment term counts, with no postings decode.
+    pub fn estimated_term_doc_freq(
+        &self,
+        field: &str,
+        term: &str,
+    ) -> std::result::Result<u64, PostingsReadError> {
+        self.segments.iter().try_fold(0u64, |total, segment| {
+            Ok(total.saturating_add(segment.terms.estimated_term_doc_freq(field, term)?))
+        })
+    }
+
+    /// Intersect a sorted candidate set with a term using checked cursors.
+    /// A cursor that cannot be opened declines to the checked full reader.
+    pub fn probe_term_doc_ids(
+        &self,
+        field: &str,
+        term: &str,
+        mut within: &[u32],
+    ) -> CheckedPostings<Vec<u32>> {
+        let mut postings = match self.segmented_postings_checked(field, term) {
+            Ok(Some(postings)) => postings,
+            Ok(None) => return Ok(Some(Vec::new())),
+            Err(_) => return Ok(None),
+        };
+        let mut hits = Vec::new();
+        for segment_idx in 0..self.segments.len() {
+            let end = self
+                .segments
+                .get(segment_idx + 1)
+                .map_or(within.len(), |next| {
+                    within.partition_point(|&id| id < next.doc_base)
+                });
+            let (targets, rest) = within.split_at(end);
+            within = rest;
+            let Some(cursor) = postings.cursor_at_mut(segment_idx) else {
+                continue;
+            };
+            if matches!(cursor, SegmentPostingsCursor::Disk(cursor) if !cursor.should_probe(targets))
+            {
+                let (ids, _) = self.segments[segment_idx]
+                    .terms
+                    .decode_from_segment_checked(field, term)?
+                    .ok_or(PostingsReadError::Corrupt)?;
+                hits.extend(
+                    targets
+                        .iter()
+                        .copied()
+                        .filter(|id| ids.binary_search(id).is_ok()),
+                );
+                continue;
+            }
+            // Advance consumes the posting it returns. Hold an overshoot
+            // in case a later candidate is that very posting.
+            let mut current = None;
+            for &target in targets {
+                if current.is_none_or(|id| id < target) {
+                    let advance = match &mut *cursor {
+                        SegmentPostingsCursor::Disk(cursor) => {
+                            match cursor.advance_to_canonical(target) {
+                                DiskPostingsAdvance::Found(id) => SegmentPostingsAdvance::Found(id),
+                                DiskPostingsAdvance::Exhausted => SegmentPostingsAdvance::Exhausted,
+                                DiskPostingsAdvance::Error => SegmentPostingsAdvance::Error,
+                            }
+                        }
+                        ram => ram.advance_to_with_status(target),
+                    };
+                    current = match advance {
+                        SegmentPostingsAdvance::Found(id) => Some(id),
+                        SegmentPostingsAdvance::Exhausted => break,
+                        SegmentPostingsAdvance::Error => return Err(PostingsReadError::Corrupt),
+                    };
+                }
+                if current == Some(target) {
+                    hits.push(target);
+                }
+            }
+        }
+        Ok(Some(hits))
     }
 
     /// MVP L1: the full doc-id list of `(field, term)` whatever the layout —
@@ -5783,6 +5872,65 @@ mod tests {
             error.disk_block_counts(),
             (0, 1),
             "le curseur du premier segment doit rester compté après l'échec tardif"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn candidate_probe_propagates_a_late_block_error() {
+        let mut index = DocumentIndex::new();
+        index.set_postings_disk_enabled(true);
+        let block_size = crate::postings::BLOCK_SIZE as u32;
+        index
+            .add_documents_with_mapping_deferred(
+                (0..4 * block_size).map(|id| (id, [("body", "dense")])),
+                &IndexMapping::default(),
+            )
+            .unwrap();
+        index.materialize_terms_and_finalize_postings();
+        let targets = [0, 3 * block_size];
+        assert_eq!(
+            index.probe_term_doc_ids("body", "dense", &targets),
+            Ok(Some(targets.to_vec()))
+        );
+        index
+            .segment()
+            .terms
+            .test_corrupt_last_block_padding("body", "dense");
+        assert_eq!(
+            index.term_doc_ids_checked("body", "dense"),
+            Err(PostingsReadError::Corrupt)
+        );
+        assert_eq!(
+            index.probe_term_doc_ids("body", "dense", &[0]),
+            Ok(Some(vec![0]))
+        );
+        assert_eq!(
+            index.probe_term_doc_ids("body", "dense", &targets),
+            Err(PostingsReadError::Corrupt)
+        );
+    }
+
+    #[test]
+    fn candidate_probe_decodes_scattered_targets_in_one_pass() {
+        use crate::postings::{PostingsDecodeWork, BLOCK_SIZE};
+
+        let mut index = DocumentIndex::new();
+        index.set_postings_disk_enabled(true);
+        index
+            .add_documents_with_mapping_deferred(
+                (0..(4 * BLOCK_SIZE) as u32).map(|id| (id, [("body", "dense")])),
+                &IndexMapping::default(),
+            )
+            .unwrap();
+        index.materialize_terms_and_finalize_postings();
+        let scattered = [0, BLOCK_SIZE as u32, (2 * BLOCK_SIZE) as u32];
+        let (hits, work) =
+            PostingsDecodeWork::measure(|| index.probe_term_doc_ids("body", "dense", &scattered));
+        assert_eq!(hits, Ok(Some(scattered.to_vec())));
+        assert_eq!(
+            work.blocks, 4,
+            "decode the whole term without probing first"
         );
     }
 
