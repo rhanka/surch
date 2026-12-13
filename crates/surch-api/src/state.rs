@@ -5322,6 +5322,13 @@ pub struct IndexReader<'a> {
     data: &'a InMemoryIndex,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) struct ScoringPostingsSnapshot {
+    source_epoch: u64,
+    terms_build_count: u64,
+    segment_count: usize,
+}
+
 /// MVP L1: the fuzzy expansions of one analysed query token — the terms of
 /// the dictionary kept by the Lucene top-terms selection, each with its
 /// edit distance and Lucene similarity boost. Empty `terms` = the token
@@ -5359,14 +5366,30 @@ impl<'a> IndexReader<'a> {
         self.data.term_scoring_view(field, term)
     }
 
-    /// Lot C `C1b` sous-pas 2: whether this index's term dictionary was
-    /// built with disk-backed postings. `SearchScoringContext`
-    /// (surch-api `search.rs`) branches on this instead of
-    /// [`Self::term_scoring_view`] (which reads the RAM channels,
-    /// intentionally empty under disk mode) when deciding how to
-    /// populate its OR-match scoring arena.
+    /// Whether scoring uses the segment reader or the single RAM segment.
     pub fn postings_disk_backed(&self) -> bool {
         self.data.index.postings_disk_backed()
+    }
+
+    pub(crate) fn term_frequency_cursor(
+        &self,
+        field: &str,
+        term: &str,
+    ) -> Result<surch_index::document_index::TermFrequencyCursor<'a>, PostingsReadError> {
+        self.data.index.term_frequency_cursor(field, term)
+    }
+
+    /// Match guarantees from candidate resolution apply only to the same
+    /// postings snapshot. The source-store epoch distinguishes replacements
+    /// of the index, and the build count tracks changes to its postings.
+    pub(crate) fn scoring_postings_snapshot(&self) -> Option<ScoringPostingsSnapshot> {
+        (self.postings_disk_backed() && !self.data.index.terms_dirty()).then(|| {
+            ScoringPostingsSnapshot {
+                source_epoch: self.data.source_store.epoch,
+                terms_build_count: self.data.index.terms_build_count(),
+                segment_count: self.data.index.segment_count(),
+            }
+        })
     }
 
     /// MVP link lot 2: for a prefix [`prefix_is_exact`] accepts, its
@@ -8469,7 +8492,7 @@ impl AppState {
     /// Le chemin de référence (`search::topk_scored_documents_reference`)
     /// paie, pour rendre `size` documents : un décodage intégral du terme au
     /// rappel (`InMemoryIndex::match_hits_disk`), un SECOND décodage dans
-    /// l'arène de scoring (`SearchScoringContext::new`), une reconstruction
+    /// les slices de MaxScore, une reconstruction
     /// des `BlockMeta` en rebalayant les `freqs`, un balayage de plus pour
     /// `max_term_freq`, puis une `BTreeMap<u32, f64>` de `df` entrées
     /// convertie en `Vec<(f64, u32)>` de `df` éléments — trois structures de
@@ -9007,6 +9030,18 @@ impl AppState {
             .get(index)
             .map(|data| IndexReader { index, data });
         f(reader)
+    }
+
+    pub(crate) fn scoring_postings_snapshot(&self, index: &str) -> Option<ScoringPostingsSnapshot> {
+        let store = self
+            .store
+            .read()
+            .expect("in-memory API state lock should not be poisoned");
+        IndexReader {
+            index,
+            data: store.indices.get(index)?,
+        }
+        .scoring_postings_snapshot()
     }
 
     /// PR #29 review #14.28 (P1): run `f` against a reader whose term
@@ -10649,7 +10684,7 @@ pub(crate) fn inject_term_read_error_for_field_for_test(field: &str) {
     TERM_READ_ERROR_FIELD.with(|cell| *cell.borrow_mut() = Some(field.to_owned()));
 }
 
-fn consume_term_read_error_injection_for_field(field: &str) -> bool {
+pub(crate) fn consume_term_read_error_injection_for_field(field: &str) -> bool {
     #[cfg(test)]
     {
         TERM_READ_ERROR_FIELD.with(|cell| {
