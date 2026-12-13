@@ -627,6 +627,138 @@ impl<'a> SegmentedPostings<'a> {
     }
 }
 
+/// Query-local frequency lookup. Only the segment covering the current
+/// candidate needs an open cursor, even when a term spans many segments.
+#[derive(Debug)]
+pub struct TermFrequencyCursor<'a> {
+    index: &'a DocumentIndex,
+    field: String,
+    term: String,
+    doc_freq: u64,
+    decoded: BTreeMap<usize, DecodedTerm>,
+    segment_idx: Option<usize>,
+    postings: Option<FrequencyPostings<'a>>,
+    last_target: u32,
+}
+
+type DecodedTerm = (Vec<u32>, Vec<u32>);
+
+#[derive(Debug)]
+enum FrequencyPostings<'a> {
+    Ram(PostingsList<'a>),
+    Disk {
+        cursor: DiskPostingsCursor<'a>,
+        current: Option<u32>,
+        exhausted: bool,
+    },
+}
+
+impl TermFrequencyCursor<'_> {
+    pub fn doc_freq(&self) -> u64 {
+        self.doc_freq
+    }
+
+    /// Materialize all postings for consumers that need complete slices.
+    /// Transfer any lists already decoded while checking df or seeking.
+    pub fn into_postings(mut self) -> CheckedPostings<DecodedTerm> {
+        let postings = if self.index.postings_disk_backed() {
+            self.index
+                .decode_from_segments_checked(&self.field, &self.term, &mut self.decoded)?
+        } else {
+            self.index
+                .postings_with_block_metas_checked(&self.field, &self.term)?
+                .map(|list| (list.doc_ids().to_vec(), list.freqs().to_vec()))
+        };
+        if postings.as_ref().map_or(0, |(ids, _)| ids.len() as u64) != self.doc_freq {
+            return Err(PostingsReadError::Corrupt);
+        }
+        Ok(postings)
+    }
+
+    /// Ascending targets reuse the current block and retain the next posting
+    /// across misses. A backwards lookup reopens the cursor.
+    pub fn frequency(&mut self, target: u32) -> std::result::Result<u64, PostingsReadError> {
+        if self.doc_freq == 0 {
+            return Ok(0);
+        }
+        let segments = &self.index.segments;
+        if self.segment_idx.is_none_or(|idx| {
+            target < self.last_target
+                || segments
+                    .get(idx + 1)
+                    .is_some_and(|next| target >= next.doc_base)
+        }) {
+            let segment_idx = segments
+                .partition_point(|segment| segment.doc_base <= target)
+                .saturating_sub(1);
+            let terms = &segments[segment_idx].terms;
+            self.postings = if self.decoded.contains_key(&segment_idx) {
+                None
+            } else if terms.disk_backed() {
+                match terms.disk_cursor_p2_checked(&self.field, &self.term) {
+                    Ok(cursor) => cursor.map(|cursor| FrequencyPostings::Disk {
+                        cursor,
+                        current: None,
+                        exhausted: false,
+                    }),
+                    Err(_) => {
+                        // Keep the verified full decode for later probes,
+                        // including when a lookup returns to this segment.
+                        if let Some(decoded) =
+                            terms.decode_from_segment_checked(&self.field, &self.term)?
+                        {
+                            self.decoded.insert(segment_idx, decoded);
+                        }
+                        None
+                    }
+                }
+            } else {
+                terms
+                    .postings_with_block_metas_checked(&self.field, &self.term)?
+                    .map(FrequencyPostings::Ram)
+            };
+            self.segment_idx = Some(segment_idx);
+        }
+        self.last_target = target;
+        match &mut self.postings {
+            None => Ok(self
+                .segment_idx
+                .and_then(|idx| self.decoded.get(&idx))
+                .map_or(0, |(ids, freqs)| frequency_in_slices(ids, freqs, target))),
+            Some(FrequencyPostings::Ram(list)) => {
+                Ok(frequency_in_slices(list.doc_ids(), list.freqs(), target))
+            }
+            Some(FrequencyPostings::Disk {
+                cursor,
+                current,
+                exhausted,
+            }) => {
+                if !*exhausted && current.is_none_or(|id| id < target) {
+                    *current = match cursor.advance_to_canonical(target) {
+                        DiskPostingsAdvance::Found(doc_id) => Some(doc_id),
+                        DiskPostingsAdvance::Exhausted => {
+                            *exhausted = true;
+                            None
+                        }
+                        DiskPostingsAdvance::Error => return Err(PostingsReadError::Corrupt),
+                    };
+                }
+                Ok(if *current == Some(target) {
+                    u64::from(cursor.freq())
+                } else {
+                    0
+                })
+            }
+        }
+    }
+}
+
+fn frequency_in_slices(ids: &[u32], freqs: &[u32], target: u32) -> u64 {
+    ids.binary_search(&target)
+        .ok()
+        .map_or(0, |pos| u64::from(freqs[pos]))
+}
+
 /// Plan segments S2: resolution mode for [`DocumentIndex::maybe_flush_by_budget`]
 /// and the `_refresh`-time seal. `UseEnv` (the `Default`) reads
 /// [`flush_budget_bytes`] (the process-wide `SURCH_FLUSH_BUDGET_BYTES`
@@ -2894,7 +3026,19 @@ impl DocumentIndex {
         field: &str,
         term: &str,
     ) -> CheckedPostings<(Vec<u32>, Vec<u32>)> {
+        self.decode_from_segments_checked(field, term, &mut BTreeMap::new())
+    }
+
+    fn decode_from_segments_checked(
+        &self,
+        field: &str,
+        term: &str,
+        decoded: &mut BTreeMap<usize, DecodedTerm>,
+    ) -> CheckedPostings<DecodedTerm> {
         if self.segments.len() == 1 {
+            if let Some(postings) = decoded.remove(&0) {
+                return Ok(Some(postings));
+            }
             return self
                 .segment()
                 .terms
@@ -2903,9 +3047,13 @@ impl DocumentIndex {
         let mut doc_ids = Vec::new();
         let mut freqs = Vec::new();
         let mut any = false;
-        for segment in &self.segments {
+        for (idx, segment) in self.segments.iter().enumerate() {
             if segment.terms.disk_backed() {
-                if let Some((ids, fr)) = segment.terms.decode_from_segment_checked(field, term)? {
+                let postings = match decoded.remove(&idx) {
+                    Some(postings) => Some(postings),
+                    None => segment.terms.decode_from_segment_checked(field, term)?,
+                };
+                if let Some((ids, fr)) = postings {
                     any = true;
                     doc_ids.extend(ids);
                     freqs.extend(fr);
@@ -3579,6 +3727,50 @@ impl DocumentIndex {
     ) -> std::result::Result<u64, PostingsReadError> {
         self.segments.iter().try_fold(0u64, |total, segment| {
             Ok(total.saturating_add(segment.terms.estimated_term_doc_freq(field, term)?))
+        })
+    }
+
+    /// Bind a scoring cursor to one term and check its df across every
+    /// segment. Attested lists stay on disk until the scorer probes them.
+    pub fn term_frequency_cursor(
+        &self,
+        field: &str,
+        term: &str,
+    ) -> std::result::Result<TermFrequencyCursor<'_>, PostingsReadError> {
+        let mut doc_freq = 0u64;
+        let mut decoded = BTreeMap::new();
+        for (idx, segment) in self.segments.iter().enumerate() {
+            let terms = &segment.terms;
+            let local_df = if terms.disk_backed() {
+                match terms.attested_term_doc_freq(field, term)? {
+                    Some(count) => count,
+                    None => {
+                        let Some(postings) = terms.decode_from_segment_checked(field, term)? else {
+                            continue;
+                        };
+                        let count = postings.0.len() as u64;
+                        decoded.insert(idx, postings);
+                        count
+                    }
+                }
+            } else {
+                terms
+                    .postings_with_block_metas_checked(field, term)?
+                    .map_or(0, |list| list.doc_ids().len() as u64)
+            };
+            doc_freq = doc_freq
+                .checked_add(local_df)
+                .ok_or(PostingsReadError::Corrupt)?;
+        }
+        Ok(TermFrequencyCursor {
+            index: self,
+            field: field.to_owned(),
+            term: term.to_owned(),
+            doc_freq,
+            decoded,
+            segment_idx: None,
+            postings: None,
+            last_target: 0,
         })
     }
 
@@ -5893,6 +6085,8 @@ mod tests {
             index.probe_term_doc_ids("body", "dense", &targets),
             Ok(Some(targets.to_vec()))
         );
+        let mut frequencies = index.term_frequency_cursor("body", "dense").unwrap();
+        assert_eq!(frequencies.frequency(0), Ok(1));
         index
             .segment()
             .terms
@@ -5909,6 +6103,42 @@ mod tests {
             index.probe_term_doc_ids("body", "dense", &targets),
             Err(PostingsReadError::Corrupt)
         );
+        assert_eq!(
+            frequencies.frequency(targets[1]),
+            Err(PostingsReadError::Corrupt)
+        );
+    }
+
+    #[test]
+    fn scoring_cursor_reuses_the_verified_decode_without_attestation() {
+        use crate::postings::{PostingsDecodeWork, BLOCK_SIZE};
+
+        let mut index = DocumentIndex::new();
+        index.set_postings_disk_enabled(true);
+        index.set_p2_integrity_max_bytes_for_test(0);
+        let count = (2 * BLOCK_SIZE) as u32;
+        index
+            .add_documents_with_mapping_deferred(
+                (0..count).map(|id| (id, [("body", "dense dense")])),
+                &IndexMapping::default(),
+            )
+            .unwrap();
+        index.materialize_terms_and_finalize_postings();
+        assert_eq!(index.postings_p2_integrity_metrics().integrity_pages, 0);
+
+        let ((), work) = PostingsDecodeWork::measure(|| {
+            let mut cursor = index.term_frequency_cursor("body", "dense").unwrap();
+            assert_eq!(cursor.doc_freq(), u64::from(count));
+            assert_eq!(cursor.frequency(0), Ok(2));
+            assert_eq!(cursor.frequency(count - 1), Ok(2));
+            assert_eq!(cursor.frequency(1), Ok(2));
+            assert_eq!(cursor.frequency(count), Ok(0));
+            assert_eq!(
+                cursor.into_postings().unwrap().unwrap().0.len(),
+                count as usize
+            );
+        });
+        assert_eq!((work.postings, work.blocks), (u64::from(count), 2));
     }
 
     #[test]

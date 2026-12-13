@@ -54,6 +54,10 @@ fn build_fixture(state: &AppState, layout: Layout, count: usize) {
         let writes = (start..end).map(|id| {
             let label = if id == 0 {
                 "quartz"
+            } else if id % 18 == 4 {
+                "bat bat"
+            } else if id % 18 == 10 {
+                "cat cat"
             } else {
                 ["amber green", "amber", "garnet", "bat", "cat", "rat"][id % 6]
             };
@@ -210,6 +214,17 @@ fn check_generated_request(
     case: usize,
     context: impl std::fmt::Debug,
 ) {
+    let (request, body) = generated_request(query, case);
+    let search = || run_search_checked(state, indices, &request).unwrap().hits;
+    let old = with_main_candidates(search);
+    assert_hits_and_score_bits(
+        &search(),
+        &old,
+        &format!("{context:?}, case {case}: {body}"),
+    );
+}
+
+fn generated_request(query: Value, case: usize) -> (SearchRequest, Value) {
     let mut body = json!({
         "query": query, "track_total_hits": true,
         "from": case % 4, "size": 32, "_source": false, "sort": [{"_score": "desc"}]
@@ -217,11 +232,11 @@ fn check_generated_request(
     if !case.is_multiple_of(3) {
         body["min_score"] = json!([0.0, 0.25, 1.25, 3.0][case % 4]);
     }
-    let request = parse_search_request(&body.to_string()).unwrap();
-    let search = || run_search_checked(state, indices, &request).unwrap().hits;
-    let old = with_main_candidates(search);
-    let new = search();
-    assert_eq!(new, old, "{context:?}, case {case}: {body}");
+    (parse_search_request(&body.to_string()).unwrap(), body)
+}
+
+fn assert_hits_and_score_bits(new: &SearchHits, old: &SearchHits, context: &str) {
+    assert_eq!(new, old, "{context}");
     assert_eq!(
         new.max_score.map(f64::to_bits),
         old.max_score.map(f64::to_bits)
@@ -393,8 +408,7 @@ fn disk_conjunction_decodes_only_the_dense_block_it_probes() {
     assert_eq!((old_work.blocks, new_work.blocks), (130, 3));
     assert!(new_work.postings * 100 < old_work.postings);
 
-    // The scorer still decodes the dense term. A request-wide claim must
-    // include that work, which is outside the candidate resolver.
+    // This counter isolates recall. The scorer has its own work assertion.
     let indices = [INDEX.to_owned()];
     let old = with_main_candidates(|| run_search(&state, &indices, &request));
     assert_eq!(run_search(&state, &indices, &request).hits, old.hits);
@@ -424,8 +438,15 @@ fn checked_dense_clause_read_error_reaches_the_search_envelope() {
     );
 }
 
-#[test]
-fn reopened_disk_index_reports_work_per_request() {
+struct RemoveDir(std::path::PathBuf);
+
+impl Drop for RemoveDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn disk_fixture_dir() -> RemoveDir {
     let root = std::env::temp_dir().join(format!(
         "surch-cost-led-{}-{}",
         std::process::id(),
@@ -434,17 +455,15 @@ fn reopened_disk_index_reports_work_per_request() {
             .unwrap()
             .as_nanos(),
     ));
-    struct RemoveDir(std::path::PathBuf);
-    impl Drop for RemoveDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let _remove = RemoveDir(root.clone());
-    let state = AppState::open_with_data_dir(&root).unwrap();
-    build_fixture(&state, Layout::Disk, 512);
+    RemoveDir(root)
+}
+
+fn reopened_disk_fixture(count: usize) -> (AppState, RemoveDir) {
+    let dir = disk_fixture_dir();
+    let state = AppState::open_with_data_dir(&dir.0).unwrap();
+    build_fixture(&state, Layout::Disk, count);
     drop(state);
-    let state = AppState::open_with_data_dir(&root).unwrap();
+    let state = AppState::open_with_data_dir(&dir.0).unwrap();
     if std::env::var("SURCH_PREFIX_DISK").as_deref() == Ok("1") {
         assert!(state.index_prefix_postings_on_disk(INDEX));
     }
@@ -452,6 +471,13 @@ fn reopened_disk_index_reports_work_per_request() {
         assert!(state.index_id_maps_on_disk(INDEX));
     }
 
+    assert!(state.with_search_reader(INDEX, |reader| reader.unwrap().postings_disk_backed()));
+    (state, dir)
+}
+
+#[test]
+fn reopened_disk_index_reports_work_per_request() {
+    let (state, _dir) = reopened_disk_fixture(512);
     let request = dense_shape();
     let indices = [INDEX.to_owned()];
     let old = with_main_candidates(|| run_search(&state, &indices, &request)).hits;
@@ -473,6 +499,301 @@ fn reopened_disk_index_reports_work_per_request() {
                 .lines()
                 .any(|line| line == format!("{metric}_count 1")),
             "{scrape}"
+        );
+    }
+}
+
+fn with_main_scoring<T>(operation: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MAIN_SCORING.set(self.0);
+        }
+    }
+    let _restore = Restore(MAIN_SCORING.replace(true));
+    operation()
+}
+
+fn assert_postings_counts(state: &AppState) {
+    state.with_search_reader(INDEX, |reader| {
+        let reader = reader.unwrap();
+        for (field, term) in [
+            ("category", "even"),
+            ("region", "rare"),
+            ("label", "green"),
+            ("label", "amber"),
+            ("label", "missing"),
+            ("label.raw", "amber green"),
+        ] {
+            let len = if reader.postings_disk_backed() {
+                reader
+                    .decode_term_for_scoring_checked(field, term)
+                    .unwrap()
+                    .map_or(0, |(ids, freqs)| {
+                        assert_eq!(ids.len(), freqs.len());
+                        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+                        ids.len() as u64
+                    })
+            } else {
+                reader
+                    .term_scoring_view_checked(field, term)
+                    .unwrap()
+                    .doc_ids
+                    .len() as u64
+            };
+            assert_eq!(
+                reader.candidate_term_cost(field, term).unwrap(),
+                len,
+                "{field}={term}"
+            );
+        }
+    });
+}
+
+#[test]
+fn scoring_cursor_matches_frozen_main_across_layouts_and_deletes() {
+    for layout in [Layout::Disk, Layout::MultiSegment, Layout::Ram] {
+        let state = fixture(layout, 384);
+        let indices = [INDEX.to_owned()];
+        for after_delete in [false, true] {
+            if after_delete {
+                for id in [0, 5, 6, 83, 97, 203] {
+                    state.delete_document(INDEX, &format!("doc-{id:06}"));
+                }
+            }
+            assert_postings_counts(&state);
+            let mut random = Random(72);
+            let blended = json!({
+                "bool": {
+                    "must": [{"match": {"category": "even"}}],
+                    "should": [
+                        {"fuzzy": {"label": {"value": "qwartz", "fuzziness": 2, "boost": 1.75}}},
+                        {"fuzzy": {"label": {"value": "garnet", "fuzziness": 2, "boost": 0.25}}},
+                        {"match": {"label.raw": "amber green"}},
+                        {"match": {"label.raw": "cat"}},
+                        {"fuzzy": {"label": {"value": "ambr", "fuzziness": 2}}},
+                        {"prefix": {"date": "2002"}},
+                        {"range": {"number": {"gte": 2, "lte": 5}}}
+                    ]
+                }
+            });
+            let fuzzy_disjunction = json!({"bool": {
+                "must": [{"match": {"category": "even"}}],
+                "should": [
+                    {"fuzzy": {"label": {"value": "cat", "fuzziness": 1}}},
+                    {"term": {"label.raw": "cat"}}
+                ]
+            }});
+            let function_score = json!({"function_score": {
+                "query": blended,
+                "functions": [{"filter": {"match": {"category": "even"}}, "weight": 2.5}],
+                "boost_mode": "sum", "boost": 1.25
+            }});
+            let focused = [function_score, fuzzy_disjunction];
+            for (case, query) in (0..192)
+                .map(|_| random.tree(3))
+                .chain(focused.into_iter().cycle().take(8))
+                .enumerate()
+            {
+                let (request, body) = generated_request(query, case);
+                let search = || run_search_checked(&state, &indices, &request).unwrap().hits;
+                let old = with_main_scoring(search);
+                assert_hits_and_score_bits(
+                    &search(),
+                    &old,
+                    &format!("{layout:?}, deleted={after_delete}, {body}"),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn reopened_disk_scoring_skips_dense_required_postings() {
+    let (state, _dir) = reopened_disk_fixture(32_768);
+    let request = dense_shape();
+    let indices = [INDEX.to_owned()];
+    let query = request.query.as_ref().unwrap();
+    let (candidates, recall_work) = PostingsDecodeWork::measure(|| {
+        let ctx = CandidateCtx::new(&state, INDEX);
+        posting_candidates(&ctx, query, None).unwrap().unwrap()
+    });
+    assert!(candidates.exact);
+    assert_eq!(candidates.ids, [0]);
+    let measure_request = || {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let response = metrics::with_local_recorder(&recorder, || {
+            run_search_checked(&state, &indices, &request).unwrap()
+        });
+        let scrape = handle.render();
+        let sum = |name: &str| -> u64 {
+            let key = format!("{name}_sum ");
+            scrape
+                .lines()
+                .find_map(|line| line.strip_prefix(&key))
+                .unwrap()
+                .parse::<f64>()
+                .unwrap() as u64
+        };
+        (
+            response.hits,
+            sum("surch_score_ctx_load_us"),
+            sum("surch_postings_decoded"),
+        )
+    };
+    let (old, old_load_us, old_postings) = with_main_scoring(measure_request);
+    let (new, new_load_us, new_postings) = measure_request();
+    assert_hits_and_score_bits(&new, &old, "dense synthetic disk conjunction");
+    assert_eq!(new.total.unwrap().value, 1);
+
+    let old_scoring = old_postings - recall_work.postings;
+    let new_scoring = new_postings - recall_work.postings;
+    eprintln!("scoring postings {old_scoring} -> {new_scoring}, context load {old_load_us} -> {new_load_us} us; request postings {old_postings} -> {new_postings}");
+    assert_eq!(old_scoring, 16_387);
+    assert_eq!(
+        new_scoring, 2,
+        "only fuzzy text and optional keyword are probed"
+    );
+    assert!(new_postings * 100 < old_postings);
+    assert!(new_load_us < 2_000 || new_load_us * 8 < old_load_us);
+}
+
+#[test]
+fn scoring_only_postings_error_reaches_the_search_envelope() {
+    let state = fixture(Layout::Disk, 128);
+    let request = dense_shape();
+    // The optional keyword clause is never read by candidate resolution.
+    inject_term_read_error_for_field_for_test("label.raw");
+    let error = run_search_checked(&state, &[INDEX.to_owned()], &request).unwrap_err();
+    assert_eq!(error.status, 500);
+    assert_eq!(error.error.error_type, "search_phase_execution_exception");
+    assert!(error
+        .error
+        .root_cause
+        .unwrap()
+        .to_string()
+        .contains("label.raw=quartz"));
+}
+
+#[test]
+fn maxscore_decline_reuses_materialized_frequencies() {
+    let state = fixture(Layout::Disk, 384);
+    let query = SearchQuery::MultiMatch {
+        query: "amber".to_owned(),
+        fields: vec!["label".to_owned(), "missing".to_owned()],
+        operator: MatchOperator::Or,
+    };
+    state.with_search_reader(INDEX, |reader| {
+        let reader = reader.unwrap();
+        let mut context =
+            SearchScoringContext::new_prepared(&reader, &query, None, None, true).unwrap();
+        context.prepare_maxscore().unwrap();
+        let SearchQuery::MultiMatch {
+            query: value,
+            fields,
+            ..
+        } = &query
+        else {
+            unreachable!();
+        };
+        assert!(maxscore_multi_match(fields, value, 10, &context).is_none());
+        let reference = with_main_scoring(|| {
+            SearchScoringContext::new_prepared(&reader, &query, None, None, true).unwrap()
+        });
+        let ((), work) = PostingsDecodeWork::measure(|| {
+            for doc in [1, 5, 6, 383] {
+                assert_eq!(
+                    score_for_query(&query, doc, &context, None)
+                        .unwrap()
+                        .to_bits(),
+                    score_for_query(&query, doc, &reference, None)
+                        .unwrap()
+                        .to_bits()
+                );
+            }
+        });
+        assert_eq!((work.postings, work.blocks), (0, 0));
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn scoring_rejects_a_corrupt_df_in_a_segment_without_candidates() {
+    use std::os::unix::fs::FileExt;
+
+    let dir = disk_fixture_dir();
+    let state = AppState::open_with_data_dir(&dir.0).unwrap();
+    let mut mapping = IndexMapping::new();
+    mapping.set_field_mapping("label", FieldMapping::new(FieldType::Text, None));
+    state.create_index(INDEX, Some(mapping), json!({}), Default::default());
+    state.set_postings_disk_enabled(INDEX, true);
+    state.set_merge_fanin_override(INDEX, 0);
+    state.set_flush_budget_bytes_override(INDEX, Some(1));
+    for docs in [
+        [("hit", "shared select"), ("other", "other")],
+        [("second-1", "shared"), ("second-2", "shared")],
+    ] {
+        let writes = docs
+            .into_iter()
+            .map(|(id, label)| DocumentWriteOperation::Index {
+                index: INDEX.to_owned(),
+                id: id.to_owned(),
+                source: json!({"label": label}),
+                status: 201,
+            })
+            .collect();
+        assert!(state
+            .apply_document_writes(writes)
+            .iter()
+            .all(|result| matches!(result, DocumentWriteResult::Applied { .. })));
+    }
+    state.refresh_index(INDEX);
+    drop(state);
+    let state = AppState::open_with_data_dir(&dir.0).unwrap();
+
+    let (request, _) = generated_request(
+        json!({"bool": {
+            "must": [{"match": {"label": "select"}}],
+            "should": [{"match": {"label": "shared"}}]
+        }}),
+        0,
+    );
+    let indices = [INDEX.to_owned()];
+    let search = || run_search_checked(&state, &indices, &request);
+    let healthy = search().unwrap().hits;
+    assert_eq!(healthy.total.unwrap().value, 1);
+    assert_eq!(healthy.hits[0]["_id"], "hit");
+
+    let index_dir = dir
+        .0
+        .join("indices")
+        .join(crate::persist::encode_index_dir_name(INDEX));
+    let manifest = crate::persist::IndexManifest::read(&index_dir).unwrap();
+    let postings = manifest.segments[1].postings.as_ref().unwrap();
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(index_dir.join(&postings.name))
+        .unwrap();
+    // This segment contains only `label=shared`. Its 28-byte term entry
+    // ends the file, with the df at byte 12 inside the entry.
+    let offset = file.metadata().unwrap().len() - 28 + 12;
+    let mut df = [0; 4];
+    file.read_exact_at(&mut df, offset).unwrap();
+    assert_eq!(u32::from_le_bytes(df), 2);
+    file.write_all_at(&1u32.to_le_bytes(), offset).unwrap();
+
+    for error in [
+        search().unwrap_err(),
+        with_main_scoring(search).unwrap_err(),
+    ] {
+        assert_eq!(error.status, 500);
+        assert_eq!(error.error.error_type, "search_phase_execution_exception");
+        let cause = error.error.root_cause.unwrap().to_string();
+        assert!(
+            cause.contains("label=shared") && cause.contains("Corrupt"),
+            "{cause}"
         );
     }
 }
