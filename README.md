@@ -28,30 +28,34 @@ callers.
 | `SURCH_SEARCH_QUEUE_CAPACITY` | Twice the worker count. Set `0` to reject whenever all worker slots are reserved. |
 | `SURCH_SEARCH_QUEUE_BYTES` | 16 MiB of request bodies waiting for workers. |
 
-Invalid values use the defaults. A request that would exceed either queue
-limit receives HTTP 429 with `es_rejected_execution_exception` and a
-reason naming the limit. Dropping a request while it waits frees its queue
-slot and bytes. A scroll page dropped while it waits leaves its cursor
-available for retry.
+Invalid values use the defaults. When the executor rejects a request, it
+returns HTTP 429 with `es_rejected_execution_exception` and names the
+limit. Dropping a queued request frees its slot and bytes. A scroll page
+dropped while it waits leaves its cursor available for retry.
 
 `_msearch` admits the envelope for parsing, then submits individual
 searches to the same FIFO queue. The positive integer query parameter
 `max_concurrent_searches` limits the number of in-flight items per envelope
-and defaults to `max(1, min(search workers, 10))`. Items outside this window
-use no queue slots or bytes. When both concurrency and queue capacity use
-their defaults, dispatch leaves one waiting slot available for other
-requests and resumes as slots become free. An envelope rejected at
-admission returns HTTP 429. A rejected item appears in its original
-position in the HTTP 200 envelope with `status: 429` and
+and defaults to `max(1, min(search workers, 10))`. With the default queue
+capacity, envelope parsing and child jobs leave one waiting slot for unit
+requests. Envelopes and default-concurrency children wait for a batch
+slot to open. Children with explicitly configured concurrency receive a
+rejection when their slots are full. The queue charges the NDJSON body
+while its envelope is queued for parsing. Child dispatch moves items out
+of the parsed envelope without a second byte charge. Queued envelopes
+and unit requests still compete for the shared byte budget. An envelope
+rejected at admission returns HTTP 429. A rejected item appears in its
+original position in the HTTP 200 envelope with `status: 429` and
 `error.type: es_rejected_execution_exception`. The
 `surch_msearch_items_total` counter records admitted and rejected items.
 
-`took` measures execution on a worker in milliseconds, from the start of
-processing to response serialization. Admission queue wait is measured
-separately, and cached `_search` responses report `took: 0`. The envelope's
-`took` includes parsing and all child work and wait time after initial
-admission. Queue depth, wait, rejections, active searches, and execution
-duration are available from `/_prometheus_metrics`.
+`took` measures elapsed milliseconds from submission through processing,
+including admission wait for `_search` (including cache hits) and scroll
+pages. The `_msearch` envelope includes its admission wait, parsing and
+all child work. Each item measures from its own submission. `_count`
+returns the count and shard metadata. Queue depth, wait, rejections,
+active searches, and execution duration are available from
+`/_prometheus_metrics`.
 
 ## Workspace
 

@@ -60,6 +60,7 @@ async fn execute_msearch(
     params: &HashMap<String, String>,
     body: String,
 ) -> Result<Response, OpenSearchError> {
+    let received_at = Instant::now();
     let concurrency = params
         .get("max_concurrent_searches")
         .map(|value| parse_concurrency(value))
@@ -67,32 +68,32 @@ async fn execute_msearch(
     let max_concurrent_searches =
         concurrency.unwrap_or_else(|| state.search_executor().default_msearch_concurrency());
 
-    let (started_at, pairs) =
-        execute_search_work(state, Endpoint::MultiSearch, body.len(), None, move |_| {
-            let started_at = Instant::now();
-            let pairs = parse_msearch_pairs(&body, default_index.as_deref())?;
-            Ok((started_at, pairs))
-        })
-        .await?;
+    let pairs = execute_search_work(state, Endpoint::MultiSearch, body.len(), None, move |_| {
+        parse_msearch_pairs(&body, default_index.as_deref())
+    })
+    .await?;
 
     let responses = run_items(
         pairs,
         max_concurrent_searches,
         concurrency.is_none(),
-        |pair, admission| {
+        |item, admission| {
+            let submitted_at = Instant::now();
             let worker_state = state.for_bounded_search();
+            // The envelope was admitted with the whole NDJSON body. Dispatch
+            // moves an already-owned item into the queue without copying it.
             execute_search_work(
                 state,
                 Endpoint::MultiSearchItem,
-                pair.request_bytes,
+                0,
                 Some(admission),
-                move |context| build_pair_response(&worker_state, pair.resolution?, context),
+                move |context| build_pair_response(&worker_state, item?, context, submitted_at),
             )
         },
     )
     .await;
     Ok(crate::es_json::es_json_response(&MultiSearchResponse {
-        took: started_at.elapsed().as_millis() as u64,
+        took: received_at.elapsed().as_millis() as u64,
         responses,
     }))
 }
@@ -167,11 +168,6 @@ impl Drop for AbandonItems<'_> {
     }
 }
 
-struct Pair {
-    request_bytes: usize,
-    resolution: Result<SearchItem, OpenSearchError>,
-}
-
 struct SearchItem {
     index: String,
     query_body: String,
@@ -180,7 +176,7 @@ struct SearchItem {
 fn parse_msearch_pairs(
     body: &str,
     default_index: Option<&str>,
-) -> Result<Vec<Pair>, OpenSearchError> {
+) -> Result<Vec<Result<SearchItem, OpenSearchError>>, OpenSearchError> {
     let lines: Vec<&str> = body
         .lines()
         .filter(|line| !line.trim().is_empty())
@@ -203,12 +199,11 @@ fn parse_msearch_pairs(
 
     Ok(pairs
         .iter()
-        .map(|[header, query_body]| Pair {
-            request_bytes: header.len() + query_body.len(),
-            resolution: resolve_header(header, default_index).map(|index| SearchItem {
+        .map(|[header, query_body]| {
+            resolve_header(header, default_index).map(|index| SearchItem {
                 index,
                 query_body: (*query_body).to_owned(),
-            }),
+            })
         })
         .collect())
 }
@@ -267,8 +262,8 @@ fn build_pair_response(
     state: &AppState,
     item: SearchItem,
     context: &ExecutionContext,
+    submitted_at: Instant,
 ) -> Result<Value, OpenSearchError> {
-    let started_at = Instant::now();
     let resolved = state.resolve_index(&item.index);
     if resolved.is_empty() {
         return Err(OpenSearchError::index_not_found(&item.index));
@@ -279,7 +274,7 @@ fn build_pair_response(
     validate_sort_fields(state, &resolved, &request)?;
     let mut response = run_search_with_context(state, &resolved, &request, Some(context))
         .map_err(|error| error.for_shard_index(&resolved[0]))?;
-    response.took = started_at.elapsed().as_millis() as u64;
+    response.took = submitted_at.elapsed().as_millis() as u64;
     let mut value = serde_json::to_value(response).expect("search response should serialize");
     value
         .as_object_mut()
