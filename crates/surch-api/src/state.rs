@@ -1,8 +1,10 @@
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    cmp::{Ordering, Reverse},
+    collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque},
     fs::OpenOptions,
     io::Write,
+    rc::Rc,
     sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
@@ -27,9 +29,13 @@ use surch_index::{
     roaring::RoaringDocSet,
 };
 use surch_search::fuzzy::{
-    fuzzy_token_plan, select_top_fuzzy_terms, FuzzyQueryConfig, FuzzyTermMatch, ScoredFuzzyTerm,
+    fuzzy_token_plan, lucene_fuzzy_similarity, FuzzyQueryConfig, ScoredFuzzyTerm,
 };
 use zstd::bulk::{Compressor as ZstdCompressor, Decompressor as ZstdDecompressor};
+
+#[cfg(test)]
+#[path = "state_fuzzy_tests.rs"]
+mod fuzzy_tests;
 
 /// `mmap M1` (P1 du plan persistance segments + manifest, cf.
 /// `docs/paper/persistence-iceberg-architecture.md` §10) — cherry-pick
@@ -4723,9 +4729,8 @@ impl InMemoryIndex {
     }
 
     /// MVP L1: per analysed query token, the fuzzy expansions kept for
-    /// `(field, value)` — the FST walk of every segment
-    /// ([`DocumentIndex::fuzzy_terms`]) followed by the Lucene top-terms
-    /// selection (`max_expansions`, similarity then term order). The query
+    /// `(field, value)` — Lucene top-terms selection during the FST walk
+    /// (`max_expansions`, similarity then term order). The query
     /// is analysed exactly like a `match` (`normalized_terms_for_field`), so
     /// the expanded terms live in the same dictionary the postings use.
     /// Tokens are returned in query order, duplicates included (a repeated
@@ -4768,15 +4773,13 @@ impl InMemoryIndex {
                             plan.prefix_chars,
                             config.transpositions,
                         );
-                        let hits =
-                            self.index
-                                .fuzzy_terms(field, &automaton)
-                                .into_iter()
-                                .map(|hit| FuzzyTermMatch {
-                                    term: hit.term,
-                                    edits: hit.edits,
-                                });
-                        select_top_fuzzy_terms(&token, hits, config.max_expansions)
+                        top_fuzzy_terms(
+                            &self.index,
+                            field,
+                            &token,
+                            &automaton,
+                            config.max_expansions,
+                        )
                     }
                     Err(_) => Vec::new(),
                 };
@@ -4816,25 +4819,21 @@ impl InMemoryIndex {
         if expansions.is_empty() {
             return Vec::new();
         }
-        // Link lot 1: sorted vectors instead of `BTreeSet` unions (a frequent
-        // token such as "maurice" expands to postings of 10^5-10^6 documents:
-        // one tree node insert per id was the measured recall cost), and,
-        // given `within` (ascending, unique), each expansion's postings are
-        // intersected with it before any union, so nothing larger than
-        // `within` is materialised. Same ascending-unique result, restricted
-        // to `within` when given.
+        // Restrict each sorted list before the union when `within` is given.
         let mut matches: Option<Vec<u32>> = None;
         for expansion in expansions {
-            let mut current: Vec<u32> = Vec::new();
-            for scored in &expansion.terms {
-                let ids = self.index.term_doc_ids(field, &scored.term);
-                match within {
-                    Some(within) => current.extend(sorted_intersection(&ids, within)),
-                    None => current.extend_from_slice(&ids),
-                }
-            }
-            current.sort_unstable();
-            current.dedup();
+            let lists = expansion
+                .terms
+                .iter()
+                .map(|scored| {
+                    let ids = self.index.term_doc_ids(field, &scored.term);
+                    match within {
+                        Some(within) => sorted_intersection(&ids, within),
+                        None => ids,
+                    }
+                })
+                .collect();
+            let current = fuzzy_postings_union(lists);
             matches = Some(match matches {
                 None => current,
                 Some(previous) if require_all_terms => sorted_intersection(&previous, &current),
@@ -4862,12 +4861,12 @@ impl InMemoryIndex {
         }
         let mut matches: Option<Vec<u32>> = None;
         for expansion in expansions {
-            let mut current: Vec<u32> = Vec::new();
-            for scored in &expansion.terms {
-                current.extend(read_term(&scored.term)?);
-            }
-            current.sort_unstable();
-            current.dedup();
+            let lists = expansion
+                .terms
+                .iter()
+                .map(|scored| read_term(&scored.term))
+                .collect::<Result<_, _>>()?;
+            let current = fuzzy_postings_union(lists);
             matches = Some(match matches {
                 None => current,
                 Some(previous) if require_all_terms => sorted_intersection(&previous, &current),
@@ -5344,6 +5343,137 @@ pub(crate) struct ScoringPostingsSnapshot {
 pub struct FuzzyTokenExpansion {
     pub token: String,
     pub terms: Vec<ScoredFuzzyTerm>,
+}
+
+struct RankedFuzzyTerm {
+    term: Rc<str>,
+    edits: u8,
+    boost: f32,
+}
+
+impl RankedFuzzyTerm {
+    fn compare(boost: f32, term: &str, other: &Self) -> Ordering {
+        other
+            .boost
+            .total_cmp(&boost)
+            .then_with(|| term.cmp(&other.term))
+    }
+}
+
+impl Ord for RankedFuzzyTerm {
+    fn cmp(&self, other: &Self) -> Ordering {
+        Self::compare(self.boost, &self.term, other)
+    }
+}
+
+impl PartialOrd for RankedFuzzyTerm {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for RankedFuzzyTerm {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for RankedFuzzyTerm {}
+
+fn top_fuzzy_terms(
+    index: &DocumentIndex,
+    field: &str,
+    token: &str,
+    automaton: &DamerauLevenshteinAutomaton,
+    max_expansions: usize,
+) -> Vec<ScoredFuzzyTerm> {
+    #[cfg(test)]
+    if fuzzy_tests::use_main_fuzzy() {
+        return fuzzy_tests::main_top_terms(
+            token,
+            index.fuzzy_terms(field, automaton),
+            max_expansions,
+        );
+    }
+    if max_expansions == 0 {
+        return Vec::new();
+    }
+    let query_chars = token.chars().count();
+    // The worst retained term is at the root. A rejected or evicted term
+    // cannot qualify on a later segment: the cutoff only improves.
+    let mut best = BinaryHeap::<RankedFuzzyTerm>::new();
+    let mut retained = HashSet::<Rc<str>>::new();
+    index.visit_fuzzy_terms(field, automaton, |term, edits| {
+        let boost = lucene_fuzzy_similarity(query_chars, term, edits);
+        let full = best.len() == max_expansions;
+        if full
+            && best
+                .peek()
+                .is_some_and(|worst| !RankedFuzzyTerm::compare(boost, term, worst).is_lt())
+        {
+            return;
+        }
+        if retained.contains(term) {
+            return;
+        }
+        let term = Rc::<str>::from(term);
+        let key = Rc::clone(&term);
+        let candidate = RankedFuzzyTerm { term, edits, boost };
+        if full {
+            let mut worst = best.peek_mut().expect("a full heap has a root");
+            retained.remove(worst.term.as_ref());
+            *worst = candidate;
+        } else {
+            best.push(candidate);
+        }
+        retained.insert(key);
+    });
+    best.into_sorted_vec()
+        .into_iter()
+        .map(|hit| ScoredFuzzyTerm {
+            term: hit.term.to_string(),
+            edits: hit.edits,
+            boost: hit.boost,
+        })
+        .collect()
+}
+
+/// Merge ascending, unique term postings, suppressing IDs shared by terms.
+fn fuzzy_postings_union(mut lists: Vec<Vec<u32>>) -> Vec<u32> {
+    #[cfg(test)]
+    if fuzzy_tests::use_main_fuzzy() {
+        return fuzzy_tests::main_postings_union(lists);
+    }
+    lists.retain(|list| !list.is_empty());
+    if lists.len() <= 1 {
+        return lists.pop().unwrap_or_default();
+    }
+
+    let mut merged = Vec::with_capacity(lists.iter().map(Vec::len).max().unwrap_or_default());
+    let mut tails: Vec<_> = lists.into_iter().map(Vec::into_iter).collect();
+    let mut heads = BinaryHeap::from(
+        tails
+            .iter_mut()
+            .enumerate()
+            .map(|(i, tail)| Reverse((tail.next().expect("nonempty postings"), i)))
+            .collect::<Vec<_>>(),
+    );
+    while let Some(Reverse((doc, i))) = heads.pop() {
+        if merged.last() != Some(&doc) {
+            merged.push(doc);
+        }
+        let tail = &mut tails[i];
+        // Consume a run with one heap operation when the other lists start
+        // later. A frequent term often supplies most of the union.
+        let run = heads.peek().map_or(tail.len(), |Reverse((next, _))| {
+            tail.as_slice().partition_point(|id| id < next)
+        });
+        merged.extend(tail.by_ref().take(run));
+        if let Some(doc) = tail.next() {
+            heads.push(Reverse((doc, i)));
+        }
+    }
+    merged
 }
 
 impl<'a> IndexReader<'a> {

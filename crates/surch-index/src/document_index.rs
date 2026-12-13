@@ -3638,6 +3638,42 @@ impl DocumentIndex {
         }
     }
 
+    /// Visit fuzzy matches directly from the field dictionary with borrowed
+    /// term bytes. With the union unavailable, fallback segment walks may
+    /// visit a term more than once, always with the same edit distance.
+    pub fn visit_fuzzy_terms(
+        &self,
+        field: &str,
+        automaton: &crate::fuzzy::DamerauLevenshteinAutomaton,
+        visit: impl FnMut(&str, u8),
+    ) {
+        match automaton.compile() {
+            Some(compiled) => self.visit_fuzzy_terms_with(field, &compiled, visit),
+            None => self.visit_fuzzy_terms_with(field, automaton, visit),
+        }
+    }
+
+    fn visit_fuzzy_terms_with<A: crate::fuzzy::FuzzyAutomaton>(
+        &self,
+        field: &str,
+        automaton: &A,
+        mut visit: impl FnMut(&str, u8),
+    ) where
+        A::State: Clone,
+    {
+        if self.segments.len() > 1 {
+            if let Some(union) = self.segments.fuzzy_union(field) {
+                crate::postings::visit_fuzzy_matches(union.fst(), automaton, visit);
+                return;
+            }
+        }
+        for segment in &self.segments {
+            if let Some(fst) = segment.terms.field_fst(field) {
+                crate::postings::visit_fuzzy_matches(fst, automaton, &mut visit);
+            }
+        }
+    }
+
     fn fuzzy_terms_with<A: crate::fuzzy::FuzzyAutomaton>(
         &self,
         field: &str,
