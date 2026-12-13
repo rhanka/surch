@@ -446,7 +446,7 @@ impl Drop for RemoveDir {
     }
 }
 
-fn reopened_disk_fixture(count: usize) -> (AppState, RemoveDir) {
+fn disk_fixture_dir() -> RemoveDir {
     let root = std::env::temp_dir().join(format!(
         "surch-cost-led-{}-{}",
         std::process::id(),
@@ -455,10 +455,15 @@ fn reopened_disk_fixture(count: usize) -> (AppState, RemoveDir) {
             .unwrap()
             .as_nanos(),
     ));
-    let state = AppState::open_with_data_dir(&root).unwrap();
+    RemoveDir(root)
+}
+
+fn reopened_disk_fixture(count: usize) -> (AppState, RemoveDir) {
+    let dir = disk_fixture_dir();
+    let state = AppState::open_with_data_dir(&dir.0).unwrap();
     build_fixture(&state, Layout::Disk, count);
     drop(state);
-    let state = AppState::open_with_data_dir(&root).unwrap();
+    let state = AppState::open_with_data_dir(&dir.0).unwrap();
     if std::env::var("SURCH_PREFIX_DISK").as_deref() == Ok("1") {
         assert!(state.index_prefix_postings_on_disk(INDEX));
     }
@@ -467,7 +472,7 @@ fn reopened_disk_fixture(count: usize) -> (AppState, RemoveDir) {
     }
 
     assert!(state.with_search_reader(INDEX, |reader| reader.unwrap().postings_disk_backed()));
-    (state, RemoveDir(root))
+    (state, dir)
 }
 
 #[test]
@@ -669,4 +674,126 @@ fn scoring_only_postings_error_reaches_the_search_envelope() {
         .unwrap()
         .to_string()
         .contains("label.raw=quartz"));
+}
+
+#[test]
+fn maxscore_decline_reuses_materialized_frequencies() {
+    let state = fixture(Layout::Disk, 384);
+    let query = SearchQuery::MultiMatch {
+        query: "amber".to_owned(),
+        fields: vec!["label".to_owned(), "missing".to_owned()],
+        operator: MatchOperator::Or,
+    };
+    state.with_search_reader(INDEX, |reader| {
+        let reader = reader.unwrap();
+        let mut context =
+            SearchScoringContext::new_prepared(&reader, &query, None, None, true).unwrap();
+        context.prepare_maxscore().unwrap();
+        let SearchQuery::MultiMatch {
+            query: value,
+            fields,
+            ..
+        } = &query
+        else {
+            unreachable!();
+        };
+        assert!(maxscore_multi_match(fields, value, 10, &context).is_none());
+        let reference = with_main_scoring(|| {
+            SearchScoringContext::new_prepared(&reader, &query, None, None, true).unwrap()
+        });
+        let ((), work) = PostingsDecodeWork::measure(|| {
+            for doc in [1, 5, 6, 383] {
+                assert_eq!(
+                    score_for_query(&query, doc, &context, None)
+                        .unwrap()
+                        .to_bits(),
+                    score_for_query(&query, doc, &reference, None)
+                        .unwrap()
+                        .to_bits()
+                );
+            }
+        });
+        assert_eq!((work.postings, work.blocks), (0, 0));
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn scoring_rejects_a_corrupt_df_in_a_segment_without_candidates() {
+    use std::os::unix::fs::FileExt;
+
+    let dir = disk_fixture_dir();
+    let state = AppState::open_with_data_dir(&dir.0).unwrap();
+    let mut mapping = IndexMapping::new();
+    mapping.set_field_mapping("label", FieldMapping::new(FieldType::Text, None));
+    state.create_index(INDEX, Some(mapping), json!({}), Default::default());
+    state.set_postings_disk_enabled(INDEX, true);
+    state.set_merge_fanin_override(INDEX, 0);
+    state.set_flush_budget_bytes_override(INDEX, Some(1));
+    for docs in [
+        [("hit", "shared select"), ("other", "other")],
+        [("second-1", "shared"), ("second-2", "shared")],
+    ] {
+        let writes = docs
+            .into_iter()
+            .map(|(id, label)| DocumentWriteOperation::Index {
+                index: INDEX.to_owned(),
+                id: id.to_owned(),
+                source: json!({"label": label}),
+                status: 201,
+            })
+            .collect();
+        assert!(state
+            .apply_document_writes(writes)
+            .iter()
+            .all(|result| matches!(result, DocumentWriteResult::Applied { .. })));
+    }
+    state.refresh_index(INDEX);
+    drop(state);
+    let state = AppState::open_with_data_dir(&dir.0).unwrap();
+
+    let (request, _) = generated_request(
+        json!({"bool": {
+            "must": [{"match": {"label": "select"}}],
+            "should": [{"match": {"label": "shared"}}]
+        }}),
+        0,
+    );
+    let indices = [INDEX.to_owned()];
+    let search = || run_search_checked(&state, &indices, &request);
+    let healthy = search().unwrap().hits;
+    assert_eq!(healthy.total.unwrap().value, 1);
+    assert_eq!(healthy.hits[0]["_id"], "hit");
+
+    let index_dir = dir
+        .0
+        .join("indices")
+        .join(crate::persist::encode_index_dir_name(INDEX));
+    let manifest = crate::persist::IndexManifest::read(&index_dir).unwrap();
+    let postings = manifest.segments[1].postings.as_ref().unwrap();
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(index_dir.join(&postings.name))
+        .unwrap();
+    // This segment contains only `label=shared`. Its 28-byte term entry
+    // ends the file, with the df at byte 12 inside the entry.
+    let offset = file.metadata().unwrap().len() - 28 + 12;
+    let mut df = [0; 4];
+    file.read_exact_at(&mut df, offset).unwrap();
+    assert_eq!(u32::from_le_bytes(df), 2);
+    file.write_all_at(&1u32.to_le_bytes(), offset).unwrap();
+
+    for error in [
+        search().unwrap_err(),
+        with_main_scoring(search).unwrap_err(),
+    ] {
+        assert_eq!(error.status, 500);
+        assert_eq!(error.error.error_type, "search_phase_execution_exception");
+        let cause = error.error.root_cause.unwrap().to_string();
+        assert!(
+            cause.contains("label=shared") && cause.contains("Corrupt"),
+            "{cause}"
+        );
+    }
 }

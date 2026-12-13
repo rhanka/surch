@@ -3583,6 +3583,40 @@ impl TermDictionary {
             .ok_or(PostingsReadError::Corrupt)
     }
 
+    /// Exact disk df from the BLAKE3-verified term entry. An absent term
+    /// has df zero. A present term without attestation needs a full decode.
+    pub(crate) fn attested_term_doc_freq(
+        &self,
+        field: &str,
+        term: &str,
+    ) -> std::result::Result<Option<u64>, PostingsReadError> {
+        let Some(postings) = self.fields.get(field) else {
+            return Ok(Some(0));
+        };
+        let Some(idx) = postings.fst.get(term.as_bytes()) else {
+            return Ok(Some(0));
+        };
+        if postings.p2_integrity.is_none() {
+            return Ok(None);
+        }
+        let idx = usize::try_from(idx).map_err(|_| PostingsReadError::Corrupt)?;
+        let segment = self
+            .postings_segment
+            .as_deref()
+            .ok_or(PostingsReadError::MissingCoverage)?;
+        let entry = postings.term_entry_p2_verified(
+            idx,
+            segment,
+            &self.p2_integrity,
+            &self.p2_runtime_metrics,
+        )?;
+        entry.validate()?;
+        if !segment.contains_range(entry.postings_offset, entry.postings_len) {
+            return Err(PostingsReadError::Corrupt);
+        }
+        Ok(Some(u64::from(entry.postings_count)))
+    }
+
     /// Variante vérifiée de la lecture SHADOW `(field, term)` depuis le
     /// segment (`pread` + [`decode_postings_blocked`]). Elle réserve
     /// `Ok(None)` au champ ou terme réellement absent et expose toute
