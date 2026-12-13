@@ -4172,32 +4172,42 @@ where
     A: crate::fuzzy::FuzzyAutomaton,
     A::State: Clone,
 {
-    {
-        let prefix = automaton.literal_prefix();
-        let mut builder = fst.search_with_state(automaton);
-        if !prefix.is_empty() {
-            builder = builder.ge(prefix.as_bytes());
-            if let Some(upper) = prefix_upper_bound(prefix.as_bytes()) {
-                builder = builder.lt(upper);
-            }
+    let mut out = Vec::new();
+    visit_fuzzy_matches(fst, automaton, |term, edits| {
+        out.push(FuzzyTermHit {
+            term: term.to_owned(),
+            edits,
+        });
+    });
+    out
+}
+
+pub(crate) fn visit_fuzzy_matches<D, A>(
+    fst: &fst::raw::Fst<D>,
+    automaton: &A,
+    mut visit: impl FnMut(&str, u8),
+) where
+    D: AsRef<[u8]>,
+    A: crate::fuzzy::FuzzyAutomaton,
+    A::State: Clone,
+{
+    let prefix = automaton.literal_prefix();
+    let mut builder = fst.search_with_state(automaton);
+    if !prefix.is_empty() {
+        builder = builder.ge(prefix.as_bytes());
+        if let Some(upper) = prefix_upper_bound(prefix.as_bytes()) {
+            builder = builder.lt(upper);
         }
-        let mut stream = builder.into_stream();
-        let mut out = Vec::new();
-        while let Some((bytes, _, state)) = stream.next() {
-            let Some(edits) = automaton.match_distance(&state) else {
-                continue;
-            };
-            // Analyzer output is always UTF-8; a non-UTF-8 key cannot be
-            // produced by a query term, so it is skipped rather than lossily
-            // converted.
-            if let Ok(term) = std::str::from_utf8(bytes) {
-                out.push(FuzzyTermHit {
-                    term: term.to_owned(),
-                    edits,
-                });
-            }
+    }
+    let mut stream = builder.into_stream();
+    while let Some((bytes, _, state)) = stream.next() {
+        let Some(edits) = automaton.match_distance(&state) else {
+            continue;
+        };
+        // A non-UTF-8 key cannot be produced by the analyzer.
+        if let Ok(term) = std::str::from_utf8(bytes) {
+            visit(term, edits);
         }
-        out
     }
 }
 
