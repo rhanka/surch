@@ -144,6 +144,10 @@ thread_local! {
     static DOC_VALUES_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Number of requests this path answered on this thread.
     static DOC_VALUES_SERVED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Number of requests the PR #33 whole-index shortcut answered on this
+    /// thread (a subset of [`DOC_VALUES_SERVED`]).
+    static WHOLE_INDEX_SHORTCUT_SERVED: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
     /// Composite ordinal layouts built on this thread since the last
     /// take: `(dense, compact)` — PR #32 round 3 counter proving large
     /// matched sets take main's dense layout and small sets the
@@ -159,6 +163,13 @@ pub(crate) fn set_doc_values_aggs_override_for_test(mode: Option<bool>) {
 #[cfg(test)]
 pub(crate) fn take_doc_values_aggs_served_for_test() -> u64 {
     DOC_VALUES_SERVED.with(|cell| cell.replace(0))
+}
+
+/// Test hook: requests the PR #33 whole-index shortcut served on this
+/// thread since the last call.
+#[cfg(test)]
+pub(crate) fn take_whole_index_shortcut_served_for_test() -> u64 {
+    WHOLE_INDEX_SHORTCUT_SERVED.with(|cell| cell.replace(0))
 }
 
 /// Test hook: `(dense, compact)` composite ordinal layouts built on
@@ -183,6 +194,15 @@ fn record_served() {
     metrics::counter!("surch_aggs_doc_values_total").increment(1);
     #[cfg(test)]
     DOC_VALUES_SERVED.with(|cell| cell.set(cell.get() + 1));
+}
+
+/// PR #33: one request answered by the whole-index shortcut
+/// ([`super::whole_index_shortcut_score`]) instead of hydrating the whole
+/// index for hits.
+fn record_shortcut_served() {
+    metrics::counter!("surch_aggs_doc_values_shortcut_total").increment(1);
+    #[cfg(test)]
+    WHOLE_INDEX_SHORTCUT_SERVED.with(|cell| cell.set(cell.get() + 1));
 }
 
 /// Where an aggregated field's values are read from: the sub-field column
@@ -246,6 +266,44 @@ pub(super) fn run_doc_values_aggregations(
     let query = request.query.as_ref();
     let min_score = request.min_score.filter(|_| scoring_enabled);
     let every_document = query.is_none_or(matches_every_document);
+    // PR #33 (additive): main serves hits here only for a query whose
+    // constant score it already priced (`constant_score.is_some()`), so a
+    // whole-index wrapper the general path leaves to the scorer
+    // (`bool.must[match_all]`, the deces-backend
+    // `bool.must[function_score.query.bool.must[]]`) hydrated the whole
+    // index to compute a score it could have known. The shortcut prices
+    // exactly those shapes ([`super::whole_index_shortcut_score`], which
+    // declines every other query and needs hits, the default `_score`
+    // order and no highlight), so the gate below serves them and
+    // every other request keeps main's decision. A REQUEST-LEVEL
+    // `min_score` does not decline it (round 5): the price is ONE constant
+    // for every live document, and the general path retains each document
+    // whose score is not below the minimum, so either every live document
+    // passes (`c >= min_score`) or none does — the same
+    // [`below_min_score`] comparison on the same constant, applied below.
+    // The deces-backend `buildRequest` always sends `"min_score": 0`, and
+    // declining it hydrated the whole index for a score that cannot filter
+    // anything. A `function_score.min_score`, declared INSIDE the query,
+    // still declines in [`super::whole_index_shortcut_score`]. Main's own
+    // price keeps priority whenever it exists, value included (review round
+    // 4, P1): it multiplies the boosts top-down, which is not what Lucene's
+    // rewrite folds, and the two differ on `function_score` chains around a
+    // match-all — `boost: -0.0` keeps its sign there (`-0.0`), and
+    // `1e20 * 1e20` around a `boost: 0` clause is `inf * 0`, i.e. `NaN`,
+    // where the rewrite's `ConstantZero` scores `+0.0`. So the shortcut is
+    // only consulted when main priced nothing, and the body below reads
+    // `constant_score`, which then carries either price.
+    let shortcut = if constant_score.is_none()
+        && request.size != Some(0)
+        && request.highlight.is_none()
+        && is_default_score_sort(&request.sort)
+    {
+        query.and_then(super::whole_index_shortcut_score)
+    } else {
+        None
+    };
+    let shortcut_served = shortcut.is_some();
+    let constant_score = constant_score.or(shortcut);
     // A request that returns hits is served here only when the hit order
     // needs no scoring pass: whole-index match, one constant score (so
     // every document ties and the page is the first matched ids in
@@ -342,6 +400,15 @@ pub(super) fn run_doc_values_aggregations(
             if let Some(min) = min_score {
                 match (constant_score, query) {
                     (Some(constant), _) => {
+                        // One constant for every live document: the general
+                        // path's `retain(|doc| !below_min_score(doc.score,
+                        // min))` keeps all of them when that constant is not
+                        // below the minimum and none otherwise — the same
+                        // comparison on the same value, whether the constant
+                        // is main's price or the PR #33 shortcut's (round 5:
+                        // a top-level `min_score` no longer declines the
+                        // shortcut, and the empty set still counts and
+                        // aggregates as the general path does).
                         if below_min_score(constant, min) {
                             matched = DocBitSet::with_len(matched.len());
                         }
@@ -403,6 +470,9 @@ pub(super) fn run_doc_values_aggregations(
             }
 
             record_served();
+            if shortcut_served {
+                record_shortcut_served();
+            }
             let total = matched.count();
             // Hits (size > 0 gate above): every matched document carries
             // the same constant score, so the general path's stable

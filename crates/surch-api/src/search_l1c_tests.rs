@@ -10,6 +10,15 @@
 //!    index keep the general path.
 //! 2. The merged fuzzy pass ([`super::batch_term_group`]) gives every
 //!    candidate the same `f32` score bits as the per-document scorer.
+//! 3. PR #33: a whole-index request with aggregations AND hits — the
+//!    deces-backend `/agg` envelope `bool.must[function_score.query.
+//!    bool.must[]]` and its shorter forms — is served from doc values with
+//!    only the hit window hydrated, `_score` / `max_score` / hits / total /
+//!    buckets byte-identical to the general path. A request-level
+//!    `min_score` filters that one constant (all live documents or none,
+//!    as the general path retains); a `function_score.min_score` declared
+//!    inside the query keeps main's path. Every other shape keeps main's
+//!    path and main's bytes, including each shape the review listed.
 
 use axum::{
     body::{to_bytes, Body},
@@ -20,7 +29,7 @@ use tower::ServiceExt;
 
 use super::doc_values_aggs::{
     set_doc_values_aggs_override_for_test, take_doc_ordinal_layouts_for_test,
-    take_doc_values_aggs_served_for_test,
+    take_doc_values_aggs_served_for_test, take_whole_index_shortcut_served_for_test,
 };
 use super::{
     parse_search_request, posting_candidates, run_search, run_search_checked, score_for_query,
@@ -2536,5 +2545,778 @@ async fn aggregations_with_hits_on_whole_index_match_agree() {
         let (reference, fast, served) = both_paths(&state, &body);
         assert_eq!(fast, reference, "{layout:?}: {body}");
         assert!(!served, "{layout:?}: doc values served {body}");
+    }
+}
+
+/// The `(_score of every hit, max_score)` of a serialized response, in the
+/// `f32` Surch scores with (the response carries that value).
+fn hit_scores(response: &str) -> (Vec<f32>, Option<f32>) {
+    let parsed: Value = serde_json::from_str(response).expect("response json");
+    let scores = parsed["hits"]["hits"]
+        .as_array()
+        .expect("hits")
+        .iter()
+        .map(|hit| hit["_score"].as_f64().expect("hit `_score`") as f32)
+        .collect();
+    (
+        scores,
+        parsed["hits"]["max_score"]
+            .as_f64()
+            .map(|score| score as f32),
+    )
+}
+
+/// PR #33 and its review (P1-5, P1-6, P1-7): every shape the review listed
+/// keeps main's decision, path and bytes EXACTLY. The whole-index shortcut
+/// never claims them (`take_whole_index_shortcut_served_for_test` stays 0)
+/// and the doc-values path serves them only when main's own
+/// `constant_score` already did — the `function_score.min_score` envelope,
+/// whose constant score main has always priced. The four others keep the
+/// general path (doc values declines, no hydration is skipped) and answer
+/// the same bytes as before.
+#[tokio::test]
+async fn review_shapes_keep_main_decision_and_bytes() {
+    let mut docs = corpus(400);
+    docs.extend(descending_docs());
+    let aggs = json!({
+        "sex": {"terms": {"field": "SEXE", "size": 10}},
+        "lastName": {"terms": {"field": "NOM.raw", "size": 5}},
+        "sexCount": {"cardinality": {"field": "SEXE"}},
+    });
+    // (name, query, main served it from doc values?)
+    let shapes: [(&str, Value, bool); 5] = [
+        (
+            "P1-5: function_score without functions, match_all, min_score 1.5",
+            json!({"function_score": {"query": {"match_all": {}}, "min_score": 1.5}}),
+            true,
+        ),
+        (
+            "P1-6: bool.filter of a bool.must[match_all] with an optional should",
+            json!({"bool": {"filter": [
+                {"bool": {"must": [{"match_all": {}}],
+                          "should": [{"term": {"SEXE": "M"}}]}}]}}),
+            false,
+        ),
+        (
+            "P1-7: bool.must[match_all] with minimum_should_match 1",
+            json!({"bool": {"must": [{"match_all": {}}], "minimum_should_match": 1}}),
+            false,
+        ),
+        (
+            "bool.filter[match_all]",
+            json!({"bool": {"filter": [{"match_all": {}}]}}),
+            false,
+        ),
+        (
+            "two must match_all clauses",
+            json!({"bool": {"must": [{"match_all": {}}, {"match_all": {}}]}}),
+            false,
+        ),
+    ];
+    for layout in [Layout::SingleRamWithDeletes, Layout::DiskMultiSegment] {
+        let state = build(layout, &docs, &[]).await;
+        for (name, query, main_serves) in &shapes {
+            let body = json!({"query": query, "sort": [{"_score": "desc"}], "size": 20,
+                              "track_total_hits": true, "aggs": aggs});
+            take_whole_index_shortcut_served_for_test();
+            let (reference, fast, served) = both_paths(&state, &body);
+            assert_eq!(fast, reference, "{layout:?} {name}: {body}");
+            assert_eq!(
+                served, *main_serves,
+                "{layout:?} {name}: not main's path: {body}"
+            );
+            assert_eq!(
+                take_whole_index_shortcut_served_for_test(),
+                0,
+                "{layout:?} {name}: the PR #33 shortcut claimed a review shape: {body}"
+            );
+        }
+        // The review's P1-7 shape without aggregations: main's constant top-K
+        // serves it without hydrating (the shortcut is not involved either).
+        let body = json!({"query": {"bool": {"must": [{"match_all": {}}],
+                                             "minimum_should_match": 1}},
+                          "sort": [{"_score": "desc"}], "size": 20, "track_total_hits": true});
+        take_whole_index_shortcut_served_for_test();
+        let (reference, fast, served) = both_paths(&state, &body);
+        assert_eq!(fast, reference, "{layout:?}: msm without aggs: {body}");
+        assert!(!served, "{layout:?}: doc values served a hit-only request");
+        assert_eq!(
+            take_whole_index_shortcut_served_for_test(),
+            0,
+            "{layout:?}: the shortcut claimed a request without aggregations"
+        );
+    }
+}
+
+/// PR #33 (additive): the shapes the doc-values path may now serve with hits
+/// are exactly the deces-backend `/agg` envelope
+/// `bool.must[function_score.query.bool.must[]]` and its shorter forms. Each
+/// is served from doc values with `_score`, `max_score`, hit order, total
+/// and buckets byte-identical to the general path, for every window, page,
+/// `_source` filter and unboosted wrapper. The `function_score`-over-
+/// `match_all` form is one main prices itself: it is served here on main's
+/// price, and the shortcut counter stays 0 for it.
+#[tokio::test]
+async fn whole_index_envelopes_serve_hits_from_doc_values() {
+    let mut docs = corpus(400);
+    docs.extend(descending_docs());
+    let aggs = json!({
+        "sex": {"terms": {"field": "SEXE", "size": 10}},
+        "lastName": {"terms": {"field": "NOM.raw", "size": 5}},
+        "sexCount": {"cardinality": {"field": "SEXE"}},
+        "bucketResults": {"composite": {"size": 3, "sources": [
+            {"sex": {"terms": {"field": "SEXE"}}},
+            {"lastName": {"terms": {"field": "NOM.raw"}}},
+        ]}},
+    });
+    // (name, query, the shortcut serves it — main prices no constant score)
+    let queries = [
+        // The deces-backend `/agg` envelope: a root `bool` is a scoring
+        // query, so main prices no constant score and the branch serves it.
+        (
+            "deces envelope",
+            json!({"bool": {"must": [no_criteria()]}}),
+            true,
+        ),
+        // An empty `bool` folds to a `match_all` at parse time, so a
+        // `function_score` chain around it is one main prices itself: the
+        // request stays served from doc values, on main's price.
+        (
+            "function_score over bool.must[]",
+            json!({"function_score": {"query": {"bool": {"must": []}}}}),
+            false,
+        ),
+        (
+            "function_score over match_all",
+            json!({"function_score": {"query": {"match_all": {}}}}),
+            false,
+        ),
+        (
+            "bool.must[match_all]",
+            json!({"bool": {"must": [{"match_all": {}}]}}),
+            true,
+        ),
+    ];
+    // (name, request fields, the shortcut must serve it)
+    let windows = [
+        ("no sort", json!({"size": 20}), true),
+        (
+            "score sort",
+            json!({"sort": [{"_score": "desc"}], "size": 20}),
+            true,
+        ),
+        (
+            "page",
+            json!({"sort": [{"_score": "desc"}], "size": 7, "from": 5}),
+            true,
+        ),
+        (
+            "past the end",
+            json!({"sort": [{"_score": "desc"}], "size": 20, "from": 900}),
+            true,
+        ),
+        (
+            "no source",
+            json!({"sort": [{"_score": "desc"}], "size": 3, "_source": false}),
+            true,
+        ),
+        // `size: 0` is main's aggregation path (the shortcut needs hits).
+        (
+            "no hits",
+            json!({"sort": [{"_score": "desc"}], "size": 0}),
+            false,
+        ),
+    ];
+    for layout in [Layout::SingleRamWithDeletes, Layout::DiskMultiSegment] {
+        let state = build(layout, &docs, &[]).await;
+        for (name, query, shortcut) in &queries {
+            for (window, extra, serves_hits) in &windows {
+                let mut body = extra.clone();
+                body["query"] = query.clone();
+                body["track_total_hits"] = json!(true);
+                body["aggs"] = aggs.clone();
+                let case = format!("{layout:?} {name} / {window}");
+                take_whole_index_shortcut_served_for_test();
+                let (reference, fast, served) = both_paths(&state, &body);
+                assert_eq!(fast, reference, "{case}: {body}");
+                assert!(served, "{case}: doc values did not serve {body}");
+                assert_eq!(
+                    take_whole_index_shortcut_served_for_test(),
+                    u64::from(*shortcut && *serves_hits),
+                    "{case}: shortcut counter: {body}"
+                );
+                let (scores, max_score) = hit_scores(&fast);
+                assert!(
+                    scores.iter().all(|score| *score == 1.0),
+                    "{case}: `_score` is the wrapper's constant: {fast}"
+                );
+                if *window == "no hits" {
+                    // ES's `EmptyTopDocsCollectorContext`: `max_score` is null.
+                    assert_eq!(max_score, None, "{case}: {fast}");
+                } else {
+                    assert_eq!(max_score, Some(1.0), "{case}: {fast}");
+                }
+            }
+        }
+    }
+}
+
+/// PR #33 review (P1-1): the shortcut's price is the general scorer's, bit
+/// for bit, for boosts that are not exactly representable in binary (0.1,
+/// 0.7, 0.8, 0.9, 1.3) nested up to four wrappers deep. Lucene's rewrite
+/// folds adjacent boosts bottom-up (`BoostQuery.rewrite`:
+/// `new BoostQuery(in.query, boost * in.boost)`), and `f32` multiplication
+/// is not associative: `bool{boost:0.7}.must[bool{boost:0.8}.must
+/// [match_all{boost:0.9}]]` scores `0.7 * (0.8 * 0.9) =
+/// 0.5039999485015869`, where a top-down product gives `(0.7 * 0.8) * 0.9 =
+/// 0.5040000081062317`. Every case is also compared byte for byte with the
+/// general path, which is the reference the price must match. The one case
+/// main prices itself (`function_score` chains over `match_all`) keeps
+/// main's price: it is only compared, never claimed by the shortcut.
+#[tokio::test]
+async fn whole_index_envelopes_fold_boosts_like_the_general_scorer() {
+    let mut docs = corpus(400);
+    docs.extend(descending_docs());
+    let aggs = json!({
+        "sex": {"terms": {"field": "SEXE", "size": 10}},
+        "sexCount": {"cardinality": {"field": "SEXE"}},
+    });
+    // The review's counter-example, with the literal the review measured.
+    let review_shape = json!({"bool": {"boost": 0.7, "must": [
+        {"bool": {"boost": 0.8, "must": [{"match_all": {"boost": 0.9}}]}}]}});
+    assert_ne!(
+        f64::from(0.9_f32 * (0.8_f32 * 0.7_f32)),
+        0.503_999_948_501_586_9,
+        "the review's counter-example must tell the two orders apart"
+    );
+    // (name, query, the score the general scorer gives every document, the
+    // shortcut serves it)
+    let cases: [(&str, Value, f64, bool); 5] = [
+        (
+            "review counter-example",
+            review_shape,
+            0.503_999_948_501_586_9,
+            true,
+        ),
+        (
+            "deces envelope, three boosts",
+            json!({"bool": {"boost": 1.3, "must": [
+                {"function_score": {"boost": 0.7,
+                                    "query": {"bool": {"must": [{"match_all": {"boost": 0.9}}]}}}}]}}),
+            // `function_score` passes its boost down to the sub-weight, which
+            // is the `bool`'s single `match_all` clause folded with it.
+            f64::from(0.9_f32 * (1.3_f32 * 0.7_f32)),
+            true,
+        ),
+        (
+            "bool.must[match_all], two boosts",
+            json!({"bool": {"boost": 0.1, "must": [{"match_all": {"boost": 1.3}}]}}),
+            f64::from(0.1_f32 * 1.3_f32),
+            true,
+        ),
+        // Main prices this wrapper itself (`constant_match_all_score_f32`),
+        // and its top-down product is the folded value here — the request
+        // stays on main's price, the shortcut does not claim it.
+        (
+            "function_score over match_all, three boosts",
+            json!({"function_score": {"boost": 0.1,
+                                      "query": {"function_score": {"boost": 0.1,
+                                                                "query": {"match_all": {"boost": 1.3}}}}}}),
+            f64::from(1.3_f32 * (0.1_f32 * 0.1_f32)),
+            false,
+        ),
+        (
+            "deces envelope, four boosts",
+            json!({"bool": {"boost": 0.1, "must": [
+                {"function_score": {"boost": 1.3, "query": {"bool": {"boost": 0.7,
+                    "must": [{"match_all": {"boost": 0.8}}]}}}}]}}),
+            // The innermost `bool` folds its own boost into the `match_all`
+            // one first: `(0.7 * 0.8)`, then the two outer boosts.
+            f64::from((0.7_f32 * 0.8_f32) * (0.1_f32 * 1.3_f32)),
+            true,
+        ),
+    ];
+    for layout in [Layout::SingleRamWithDeletes, Layout::DiskMultiSegment] {
+        let state = build(layout, &docs, &[]).await;
+        for (name, query, expected, shortcut) in &cases {
+            for extra in [
+                json!({"sort": [{"_score": "desc"}], "size": 20}),
+                json!({"sort": [{"_score": "desc"}], "size": 3, "from": 5}),
+            ] {
+                let mut body = extra.clone();
+                body["query"] = query.clone();
+                body["track_total_hits"] = json!(true);
+                body["aggs"] = aggs.clone();
+                let case = format!("{layout:?} {name}: {body}");
+                take_whole_index_shortcut_served_for_test();
+                let (reference, fast, served) = both_paths(&state, &body);
+                assert_eq!(fast, reference, "{case}");
+                assert!(served, "{case}: doc values did not serve the request");
+                assert_eq!(
+                    take_whole_index_shortcut_served_for_test(),
+                    u64::from(*shortcut),
+                    "{case}: the shortcut counter"
+                );
+                let (scores, max_score) = hit_scores(&fast);
+                assert!(
+                    scores.iter().all(|score| *score == *expected as f32),
+                    "{case}: `_score` must be the general scorer's `{expected}`: {fast}"
+                );
+                assert_eq!(max_score, Some(*expected as f32), "{case}: {fast}");
+            }
+        }
+    }
+}
+
+/// The raw JSON `(_score of every hit, max_score)` of a serialized
+/// response, kept as values: `-0.0` and the `null` a `NaN` serialises to
+/// are main's own bytes.
+fn raw_hit_scores(response: &str) -> (Vec<Value>, Value) {
+    let parsed: Value = serde_json::from_str(response).expect("response json");
+    let scores = parsed["hits"]["hits"]
+        .as_array()
+        .expect("hits")
+        .iter()
+        .map(|hit| hit["_score"].clone())
+        .collect();
+    (scores, parsed["hits"]["max_score"].clone())
+}
+
+/// PR #33 review round 4 (P1): where main prices the whole-index score
+/// itself, main keeps that price — the shortcut is only consulted when main
+/// priced nothing (`constant_score.is_none()`). Two counter-examples:
+/// `function_score{boost: -0.0}` around a `match_all` scores `-0.0` on main
+/// (`clause_boost(-0.0) * 1.0`, sign kept), and two nested
+/// `function_score{boost: 1e20}` around `match_all{boost: 0}` fold to `NaN`
+/// (`1e20 * 1e20` is `inf` in `f32`, then `0 * inf`). Lucene's rewrite turns
+/// that zero boost into `ConstantZero`, whose score is `+0.0`: folded, it
+/// would replace main's `-0.0` and `NaN` with `0.0`. Both requests keep
+/// main's price and main's bytes with the shortcut counter at 0, while the
+/// deces-backend envelope main does not price (`function_score` over
+/// `bool.must[]`, a root `bool` being a scoring query) is still served by
+/// the new branch.
+#[tokio::test]
+async fn main_prices_the_whole_index_envelope_before_the_shortcut() {
+    let mut docs = corpus(400);
+    docs.extend(descending_docs());
+    let aggs = json!({
+        "sex": {"terms": {"field": "SEXE", "size": 10}},
+        "sexCount": {"cardinality": {"field": "SEXE"}},
+    });
+    for layout in [Layout::SingleRamWithDeletes, Layout::DiskMultiSegment] {
+        let state = build(layout, &docs, &[]).await;
+        // Counter-example 1: `-0.0` keeps its sign through main's top-down
+        // product, and is serialised `-0.0`.
+        let body = json!({
+            "query": {"function_score": {"boost": -0.0_f64, "query": {"match_all": {}}}},
+            "sort": [{"_score": "desc"}], "size": 20, "track_total_hits": true,
+            "aggs": aggs.clone(),
+        });
+        take_whole_index_shortcut_served_for_test();
+        let (reference, fast, served) = both_paths(&state, &body);
+        assert_eq!(fast, reference, "{layout:?}: -0.0 boost: {body}");
+        assert!(
+            served,
+            "{layout:?}: doc values did not serve the -0.0 request: {body}"
+        );
+        assert_eq!(
+            take_whole_index_shortcut_served_for_test(),
+            0,
+            "{layout:?}: the shortcut replaced main's -0.0 price: {body}"
+        );
+        let (scores, max_score) = raw_hit_scores(&fast);
+        assert!(!scores.is_empty(), "{layout:?}: no hits: {fast}");
+        assert!(
+            scores.iter().all(|score| score
+                .as_f64()
+                .is_some_and(|score| score == 0.0 && score.is_sign_negative())),
+            "{layout:?}: main's `_score` is `-0.0`: {fast}"
+        );
+        assert!(
+            max_score
+                .as_f64()
+                .is_some_and(|score| score == 0.0 && score.is_sign_negative()),
+            "{layout:?}: main's `max_score` is `-0.0`: {fast}"
+        );
+        // Counter-example 2: `0 * inf` is `NaN` on main, serialised `null`
+        // for `_score` and `max_score` alike.
+        let body = json!({
+            "query": {"function_score": {"boost": 1e20_f64, "query": {"function_score": {
+                "boost": 1e20_f64, "query": {"match_all": {"boost": 0}}}}}},
+            "sort": [{"_score": "desc"}], "size": 20, "track_total_hits": true,
+            "aggs": aggs.clone(),
+        });
+        take_whole_index_shortcut_served_for_test();
+        let (reference, fast, served) = both_paths(&state, &body);
+        assert_eq!(fast, reference, "{layout:?}: NaN fold: {body}");
+        assert!(
+            served,
+            "{layout:?}: doc values did not serve the NaN request: {body}"
+        );
+        assert_eq!(
+            take_whole_index_shortcut_served_for_test(),
+            0,
+            "{layout:?}: the shortcut replaced main's NaN price: {body}"
+        );
+        let (scores, max_score) = raw_hit_scores(&fast);
+        assert!(!scores.is_empty(), "{layout:?}: no hits: {fast}");
+        assert!(
+            scores.iter().all(Value::is_null),
+            "{layout:?}: main's `_score` is a `NaN`, serialised `null`: {fast}"
+        );
+        assert!(
+            max_score.is_null(),
+            "{layout:?}: main's `max_score` is a `NaN`, serialised `null`: {fast}"
+        );
+        // The deces-backend `/agg` shape main does not price — a root `bool`
+        // is a scoring query — is still the new branch's: `_score` 1.0,
+        // `max_score` 1.0, main's bytes.
+        let body = json!({"query": {"bool": {"must": [no_criteria()]}},
+                          "sort": [{"_score": "desc"}],
+                          "size": 20, "track_total_hits": true, "aggs": aggs.clone()});
+        take_whole_index_shortcut_served_for_test();
+        let (reference, fast, served) = both_paths(&state, &body);
+        assert_eq!(fast, reference, "{layout:?}: deces envelope: {body}");
+        assert!(
+            served,
+            "{layout:?}: doc values did not serve the deces envelope: {body}"
+        );
+        assert_eq!(
+            take_whole_index_shortcut_served_for_test(),
+            1,
+            "{layout:?}: the shortcut did not serve the deces envelope: {body}"
+        );
+        let (scores, max_score) = raw_hit_scores(&fast);
+        assert!(
+            scores.iter().all(|score| score.as_f64() == Some(1.0)),
+            "{layout:?}: the envelope's `_score` is 1.0: {fast}"
+        );
+        assert_eq!(
+            max_score.as_f64(),
+            Some(1.0),
+            "{layout:?}: the envelope's `max_score` is 1.0: {fast}"
+        );
+    }
+}
+
+/// PR #33: everything outside the accepted envelope keeps main's path and
+/// bytes. An `_score` ascending sort, a field sort or a highlight all send
+/// the request to the general path exactly as on main — the shortcut never
+/// claims them. A REQUEST-LEVEL `min_score` no longer declines the shortcut
+/// (round 5): it filters the one whole-index constant, keeping every live
+/// document or none, so it is checked right below instead.
+#[tokio::test]
+async fn whole_index_envelopes_keep_the_general_path_for_every_other_request() {
+    let mut docs = corpus(400);
+    docs.extend(descending_docs());
+    let aggs = json!({
+        "sex": {"terms": {"field": "SEXE", "size": 10}},
+        "sexCount": {"cardinality": {"field": "SEXE"}},
+    });
+    let bodies = [
+        json!({"sort": [{"_score": "asc"}], "size": 20}),
+        json!({"sort": [{"NOM.raw": "asc"}], "size": 20}),
+        json!({"sort": [{"_score": "desc"}], "size": 20, "highlight": {
+            "fields": {"NOM": {}}}}),
+        // `min_score` under a sort the shortcut declines keeps the general
+        // path as it did before round 5.
+        json!({"min_score": 0, "sort": [{"_score": "asc"}], "size": 20}),
+        json!({"min_score": 2.0, "sort": [{"NOM.raw": "asc"}], "size": 20}),
+    ];
+    for layout in [Layout::SingleRamWithDeletes, Layout::DiskMultiSegment] {
+        let state = build(layout, &docs, &[]).await;
+        for extra in &bodies {
+            let mut body = extra.clone();
+            // A root `bool` is a query main does not price a constant score
+            // for (`is_scoring_query`), so the doc-values path declines it and
+            // the general path answers.
+            body["query"] = json!({"bool": {"must": [{"match_all": {}}]}});
+            body["track_total_hits"] = json!(true);
+            body["aggs"] = aggs.clone();
+            take_whole_index_shortcut_served_for_test();
+            let (reference, fast, served) = both_paths(&state, &body);
+            assert_eq!(fast, reference, "{layout:?}: {body}");
+            assert!(
+                !served,
+                "{layout:?}: doc values served {body} where main declines"
+            );
+            assert_eq!(
+                take_whole_index_shortcut_served_for_test(),
+                0,
+                "{layout:?}: the shortcut claimed {body}"
+            );
+        }
+        // Round 5: a request-level `min_score` filters the whole-index
+        // constant exactly as the general path's `retain` does — 0 and 0.5
+        // keep every live document, 2.0 is above the 1.0 constant and keeps
+        // none — and the shortcut still serves the request (counter 1).
+        for (min_score, keeps) in [(0.0, true), (0.5, true), (2.0, false)] {
+            let body = json!({
+                "query": {"bool": {"must": [{"match_all": {}}]}},
+                "min_score": min_score, "sort": [{"_score": "desc"}],
+                "size": 20, "track_total_hits": true, "aggs": aggs,
+            });
+            take_whole_index_shortcut_served_for_test();
+            let (reference, fast, served) = both_paths(&state, &body);
+            assert_eq!(fast, reference, "{layout:?}: min_score {min_score}: {body}");
+            assert!(served, "{layout:?}: min_score {min_score}: {body}");
+            assert_eq!(
+                take_whole_index_shortcut_served_for_test(),
+                1,
+                "{layout:?}: the shortcut declined min_score {min_score}: {body}"
+            );
+            let parsed: Value = serde_json::from_str(&fast).expect("json");
+            let total = parsed["hits"]["total"]["value"]
+                .as_u64()
+                .expect("hits total");
+            assert_eq!(
+                total > 0,
+                keeps,
+                "{layout:?}: min_score {min_score}: {fast}"
+            );
+        }
+        // A bare `match_all` is a shape main already prices, so main serves
+        // it and the new branch stays out of it.
+        let body = json!({"query": {"match_all": {}}, "sort": [{"_score": "desc"}],
+                          "size": 20, "track_total_hits": true, "aggs": aggs});
+        take_whole_index_shortcut_served_for_test();
+        let (reference, fast, served) = both_paths(&state, &body);
+        assert_eq!(fast, reference, "{layout:?}: match_all: {body}");
+        assert!(served, "{layout:?}: main serves match_all: {body}");
+        assert_eq!(
+            take_whole_index_shortcut_served_for_test(),
+            0,
+            "{layout:?}: the shortcut claimed match_all: {body}"
+        );
+        // Main prices the `function_score` envelope itself, so a request-level
+        // `min_score` still gets the doc-values path there — the shortcut
+        // declines it (P1-5) and changes nothing about that decision.
+        let body = json!({"query": no_criteria(), "min_score": 2.0,
+                          "sort": [{"_score": "desc"}], "size": 20,
+                          "track_total_hits": true, "aggs": aggs});
+        take_whole_index_shortcut_served_for_test();
+        let (reference, fast, served) = both_paths(&state, &body);
+        assert_eq!(fast, reference, "{layout:?}: min_score envelope: {body}");
+        assert!(
+            served,
+            "{layout:?}: main serves the envelope under min_score: {body}"
+        );
+        assert_eq!(
+            take_whole_index_shortcut_served_for_test(),
+            0,
+            "{layout:?}: the shortcut claimed {body}"
+        );
+        // Queries outside the structural gate: a scoring function reads
+        // `_source`, a FILTER clause scores `0` and can narrow the match set,
+        // a `should` clause makes the match set vary.
+        for query in [
+            json!({"function_score": {"query": {"match_all": {}},
+                                      "functions": [{"weight": 2}]}}),
+            json!({"bool": {"must": [{"match_all": {}}],
+                            "must_not": [{"term": {"SEXE": "M"}}]}}),
+            json!({"bool": {"should": [{"match_all": {}}],
+                            "minimum_should_match": 1}}),
+            json!({"function_score": {"query": {"bool": {"must": [{"match_all": {}}]}},
+                                      "min_score": 1.5}}),
+        ] {
+            let body = json!({"query": query, "sort": [{"_score": "desc"}], "size": 20,
+                              "track_total_hits": true, "aggs": aggs});
+            take_whole_index_shortcut_served_for_test();
+            let (reference, fast, served) = both_paths(&state, &body);
+            assert_eq!(fast, reference, "{layout:?}: not priced: {body}");
+            assert!(!served, "{layout:?}: doc values served {body}");
+            assert_eq!(
+                take_whole_index_shortcut_served_for_test(),
+                0,
+                "{layout:?}: the shortcut claimed {body}"
+            );
+        }
+    }
+}
+
+/// PR #33: the branch is taken without any test override — a production
+/// request whose aggregated fields all have write-time sub-field columns
+/// (the small-set gate main applies to postings-based fields does not
+/// decline it) is served from doc values, with only the hit window hydrated,
+/// and answers what the general path answers. A `function_score` around a
+/// `match_all` is one main prices itself: it stays served from doc values,
+/// on main's price, so the shortcut counter is 0 for it.
+#[tokio::test]
+async fn whole_index_envelopes_serve_without_the_test_override() {
+    let mut docs = corpus(400);
+    docs.extend(descending_docs());
+    let aggs = json!({"lastName": {"terms": {"field": "NOM.raw", "size": 5}}});
+    // (body, the shortcut serves it — main prices no constant score)
+    let bodies = [
+        // An empty `bool` folds to a `match_all`, so main prices these two.
+        (json!({"query": no_criteria(), "size": 20}), false),
+        (
+            json!({"query": {"bool": {"must": [{"match_all": {}}]}}, "size": 3, "from": 2}),
+            true,
+        ),
+        (
+            json!({"query": {"function_score": {"query": {"match_all": {}}}}, "size": 5}),
+            false,
+        ),
+    ];
+    for layout in [Layout::SingleRamWithDeletes, Layout::DiskMultiSegment] {
+        let state = build(layout, &docs, &[]).await;
+        for (body, shortcut_serves) in &bodies {
+            let mut body = body.clone();
+            body["track_total_hits"] = json!(true);
+            body["aggs"] = aggs.clone();
+            let request = parse_search_request(&body.to_string()).expect("valid request");
+            let indices = vec![INDEX.to_owned()];
+            set_doc_values_aggs_override_for_test(Some(false));
+            let reference = serialized(run_search(&state, &indices, &request));
+            take_doc_values_aggs_served_for_test();
+            set_doc_values_aggs_override_for_test(None);
+            take_whole_index_shortcut_served_for_test();
+            let fast = serialized(run_search(&state, &indices, &request));
+            let served = take_doc_values_aggs_served_for_test();
+            let shortcut = take_whole_index_shortcut_served_for_test();
+            assert_eq!(fast, reference, "{layout:?}: {body}");
+            assert_eq!(served, 1, "{layout:?}: doc values did not serve {body}");
+            assert_eq!(
+                shortcut,
+                u64::from(*shortcut_serves),
+                "{layout:?}: the shortcut counter: {body}"
+            );
+        }
+    }
+}
+
+/// The exact deces-backend `buildRequest` body of PR #33 round 5 (field
+/// names only): `min_score` (`0` in production, the literal the builder
+/// sends), `track_total_hits`, 29 `_source` includes — `DATE_DECES_NORM`
+/// twice, as the real builder emits it — the
+/// `bool.must[function_score.query.bool.must[]]` envelope, `size` 20,
+/// `from` 0 and the `SEXE` terms aggregation. The `sort` clause is absent
+/// from the no-sort variant.
+fn deces_backend_body(min_score: Value, sort: Option<Value>) -> Value {
+    let mut body = json!({
+        "min_score": min_score,
+        "track_total_hits": true,
+        "_source": [
+            "CODE_INSEE_DECES", "CODE_INSEE_DECES_HISTORIQUE", "CODE_INSEE_NAISSANCE",
+            "CODE_INSEE_NAISSANCE_HISTORIQUE", "CODE_POSTAL_NAISSANCE", "CODE_POSTAL_DECES",
+            "COMMUNE_DECES", "COMMUNE_NAISSANCE", "DATE_DECES", "DATE_DECES_NORM",
+            "DATE_NAISSANCE", "DATE_DECES_NORM", "AGE_DECES", "DEPARTEMENT_DECES",
+            "DEPARTEMENT_NAISSANCE", "NOM", "PRENOM", "PRENOMS", "NUM_DECES", "PAYS_DECES",
+            "PAYS_DECES_CODEISO3", "PAYS_NAISSANCE", "PAYS_NAISSANCE_CODEISO3",
+            "GEOPOINT_NAISSANCE", "GEOPOINT_DECES", "SEXE", "UID", "SOURCE", "SOURCE_LINE",
+        ],
+        "aggs": {"sex": {"terms": {"field": "SEXE", "size": 10}}},
+        "query": {"bool": {"must": [no_criteria()]}},
+        "size": 20, "from": 0,
+    });
+    if let Some(sort) = sort {
+        body["sort"] = sort;
+    }
+    body
+}
+
+/// PR #33 round 5: the real deces-backend `/agg` body still OOM-killed
+/// 28.9 M documents on 2eb849d — `buildRequest` always sends a top-level
+/// `"min_score": 0`, which the round-3 shortcut gate declined, so the
+/// general path hydrated the whole index to compute a score it could have
+/// known. On an index ABOVE `DOC_VALUES_MIN_MATCHED` (more than 2 048 live
+/// documents: the `SEXE` aggregation reads a top-level field from its
+/// postings, so that small-set gate is the one that applies), the exact
+/// body, its no-sort variant and `min_score` 0, 0.5, 1.0 and 2.0 against
+/// the constant 1.0 are served by the shortcut in PRODUCTION routing (no
+/// test override): the first three keep every live document, 2.0 keeps
+/// none, and hits, `_score`, `max_score`, total and buckets are
+/// byte-identical to the general path.
+#[tokio::test]
+async fn deces_backend_body_with_min_score_is_served_above_the_threshold() {
+    let docs = corpus(2_600);
+    let indices = vec![INDEX.to_owned()];
+    let score_sort = json!([{"_score": "desc"}]);
+    for layout in [Layout::SingleRamWithDeletes, Layout::DiskMultiSegment] {
+        let state = build(layout, &docs, &[]).await;
+        // Live documents the constant keeps, learned from `min_score: 0`
+        // (every live document passes it, as on the general path).
+        let mut live: Option<u64> = None;
+        for (name, sort) in [("exact body", Some(score_sort.clone())), ("no sort", None)] {
+            // (the `min_score` literal, whether the 1.0 constant clears it)
+            for (min_score, keeps) in [
+                (json!(0), true),
+                (json!(0.5), true),
+                (json!(1.0), true),
+                (json!(2.0), false),
+            ] {
+                let case = format!("{layout:?} {name} min_score {min_score}");
+                let body = deces_backend_body(min_score, sort.clone());
+                let request = parse_search_request(&body.to_string()).expect("valid request");
+                set_doc_values_aggs_override_for_test(Some(false));
+                let reference = serialized(run_search(&state, &indices, &request));
+                take_doc_values_aggs_served_for_test();
+                set_doc_values_aggs_override_for_test(None);
+                take_whole_index_shortcut_served_for_test();
+                let fast = serialized(run_search(&state, &indices, &request));
+                let served = take_doc_values_aggs_served_for_test();
+                let shortcut = take_whole_index_shortcut_served_for_test();
+                assert_eq!(fast, reference, "{case}: {body}");
+                assert_eq!(served, 1, "{case}: doc values did not serve {body}");
+                assert_eq!(shortcut, 1, "{case}: the shortcut declined {body}");
+                let parsed: Value = serde_json::from_str(&fast).expect("json");
+                let total = parsed["hits"]["total"]["value"]
+                    .as_u64()
+                    .expect("hits total");
+                let hits = parsed["hits"]["hits"].as_array().expect("hits");
+                let buckets = parsed["aggregations"]["sex"]["buckets"]
+                    .as_array()
+                    .expect("sex buckets")
+                    .clone();
+                if keeps {
+                    // Every live document passes `c >= min_score`: the set is
+                    // the whole index, which is what makes the shortcut's
+                    // one-constant price exact.
+                    assert!(
+                        total > 2_048,
+                        "{case}: {total} live documents is not above the threshold"
+                    );
+                    assert_eq!(
+                        *live.get_or_insert(total),
+                        total,
+                        "{case}: the constant must keep every live document: {fast}"
+                    );
+                    assert_eq!(hits.len(), 20, "{case}: the hit window: {fast}");
+                    assert!(!buckets.is_empty(), "{case}: no bucket: {fast}");
+                    assert_eq!(
+                        parsed["hits"]["max_score"],
+                        json!(1.0),
+                        "{case}: max_score is the constant: {fast}"
+                    );
+                    for hit in hits {
+                        assert_eq!(
+                            hit["_score"],
+                            json!(1.0),
+                            "{case}: `_score` is the constant: {fast}"
+                        );
+                        // The `_source` include list keeps the listed keys
+                        // only (the corpus carries `PRENOM_NOM`, absent from
+                        // the list).
+                        assert!(hit["_source"]["UID"].is_string(), "{case}: {fast}");
+                        assert!(
+                            hit["_source"].get("PRENOM_NOM").is_none(),
+                            "{case}: the include list was not applied: {fast}"
+                        );
+                        if sort.is_none() {
+                            assert!(hit.get("sort").is_none(), "{case}: {fast}");
+                        }
+                    }
+                } else {
+                    // 2.0 is above the constant: no live document passes, and
+                    // the empty answer counts and aggregates as the general
+                    // path does.
+                    assert_eq!(total, 0, "{case}: {fast}");
+                    assert!(hits.is_empty(), "{case}: {fast}");
+                    assert!(buckets.is_empty(), "{case}: {fast}");
+                    assert!(parsed["hits"]["max_score"].is_null(), "{case}: {fast}");
+                }
+            }
+        }
     }
 }
