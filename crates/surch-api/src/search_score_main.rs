@@ -107,6 +107,10 @@ fn lucene_query(query: &SearchQuery, ctx: &SearchScoringContext<'_>) -> PlanQuer
             should,
             minimum_should_match,
             boost,
+            // PR #33 added `minimum_should_match_declared`: a shortcut gate
+            // only, never read by the scorer, so the frozen copy ignores it
+            // as main's own `lucene_query` does.
+            ..
         } => {
             if must.is_empty() && filter.is_empty() && must_not.is_empty() && should.is_empty() {
                 return boosted(LuceneQuery::MatchAll, clause_boost(*boost));
@@ -134,6 +138,10 @@ fn lucene_query(query: &SearchQuery, ctx: &SearchScoringContext<'_>) -> PlanQuer
             functions,
             score_mode,
             boost_mode,
+            // PR #33 added `min_score_declared`: a shortcut gate only, never
+            // read by the scorer, so the frozen copy ignores it as main's own
+            // `lucene_query` does.
+            ..
         } => boosted(
             LuceneQuery::Opaque {
                 payload: PlanLeaf::FunctionScore {
