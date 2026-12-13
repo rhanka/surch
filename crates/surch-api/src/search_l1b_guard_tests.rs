@@ -1221,7 +1221,6 @@ async fn run_shape(
     layout: Layout,
 ) -> usize {
     // 1. The real request, through the transport deces-backend uses.
-    take_full_scan_fallbacks_for_test();
     let response = if msearch {
         let ndjson = format!("{}\n{}\n", json!({"index": INDEX}), body);
         let multi = send(router, Method::POST, "/_msearch", ndjson).await;
@@ -1239,6 +1238,11 @@ async fn run_shape(
         response["hits"].is_object(),
         "{label} ({layout:?}) failed: {response}"
     );
+    // The HTTP transport executes on a different thread. Replay the exact
+    // body locally so the path guard can read its thread-local counter.
+    take_full_scan_fallbacks_for_test();
+    let request = parse_search_request(&body.to_string()).expect("request parses");
+    run_search(&state.for_bounded_search(), &[INDEX.to_owned()], &request);
     assert_eq!(
         take_full_scan_fallbacks_for_test(),
         0,
@@ -1320,17 +1324,12 @@ fn a_geo_point_indexed_as_lon_lat_array_declines_to_the_counted_scan() {
     runtime.block_on(async {
         let mut docs = corpus(40);
         docs[0].1["GEOPOINT_NAISSANCE"] = json!([2.3522, 48.8566]);
-        let (router, state) = build(Layout::SingleRam, &docs).await;
+        let (_router, state) = build(Layout::SingleRam, &docs).await;
         let query = geo_point_query("GEOPOINT_NAISSANCE", 48.8566, 2.3522, "50km");
         let body = json!({"query": query, "size": 100, "track_total_hits": true});
         take_full_scan_fallbacks_for_test();
-        let response = send(
-            &router,
-            Method::POST,
-            &format!("/{INDEX}/_search?request_cache=false"),
-            body.to_string(),
-        )
-        .await;
+        let (status, response) = guarded_search(&state, body.to_string()).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
         assert_eq!(take_full_scan_fallbacks_for_test(), 1);
         assert_eq!(hit_ids(&response), brute_force(&state, &query));
         assert!(hit_ids(&response).contains("uid00000"));
@@ -2192,6 +2191,24 @@ async fn send_status(
         )
         .await
         .expect("router responds");
+    response_payload(response).await
+}
+
+// Guard requests keep fault injection and counters on the same thread.
+async fn guarded_search(state: &AppState, body: String) -> (axum::http::StatusCode, Value) {
+    response_payload(super::search_with_test_instrumentation(state, INDEX, &body)).await
+}
+
+async fn guarded_count(state: &AppState, body: String) -> (axum::http::StatusCode, Value) {
+    response_payload(crate::count::handle_count(
+        &state.for_bounded_search(),
+        INDEX,
+        &body,
+    ))
+    .await
+}
+
+async fn response_payload(response: axum::response::Response) -> (axum::http::StatusCode, Value) {
     let status = response.status();
     let bytes = to_bytes(response.into_body(), usize::MAX)
         .await
@@ -2423,12 +2440,7 @@ fn count_endpoint_counts_exact_prefix_from_candidates() {
     for layout in [Layout::SingleRam, Layout::MultiSegment, Layout::DiskBacked] {
         runtime.block_on(async {
             let (router, state) = build(layout, &docs).await;
-            let count = |body: Value| {
-                let uri = format!("/{INDEX}/_count");
-                let text = body.to_string();
-                let router_ref = &router;
-                async move { send_status(router_ref, Method::POST, &uri, text).await }
-            };
+            let count = |body: Value| guarded_count(&state, body.to_string());
 
             // Root exact (out-of-window) prefix.
             let query = json!({"prefix": {"DATE_NAISSANCE": "19"}});
@@ -2559,7 +2571,7 @@ fn write_between_materialisation_and_read_guard_keeps_the_prefix_answer() {
     let docs = corpus(600);
     for layout in [Layout::SingleRam, Layout::MultiSegment, Layout::DiskBacked] {
         runtime.block_on(async {
-            let (router, state) = build(layout, &docs).await;
+            let (_router, state) = build(layout, &docs).await;
             let query = json!({"prefix": {"DATE_NAISSANCE": "195"}});
             let expected = brute_force(&state, &query);
             assert!(!expected.is_empty(), "{layout:?}: prefix matches");
@@ -2575,19 +2587,11 @@ fn write_between_materialisation_and_read_guard_keeps_the_prefix_answer() {
                 .collect();
             assert_eq!(victims.len(), 3, "{layout:?}: three unrelated documents");
             let live = state.count(INDEX);
-            let count_uri = format!("/{INDEX}/_count");
-            let search_uri = format!("/{INDEX}/_search?request_cache=false");
 
             // `/_count` on the root exact prefix: the checked dictionary
             // union.
             arm_terms_ready_transitions_for_test(&[victims[0]]);
-            let (status, body) = send_status(
-                &router,
-                Method::POST,
-                &count_uri,
-                json!({"query": query}).to_string(),
-            )
-            .await;
+            let (status, body) = guarded_count(&state, json!({"query": query}).to_string()).await;
             assert_eq!(status, axum::http::StatusCode::OK, "{layout:?}: {body}");
             assert_eq!(
                 body["count"],
@@ -2604,10 +2608,8 @@ fn write_between_materialisation_and_read_guard_keeps_the_prefix_answer() {
             // path's roaring set.
             arm_terms_ready_transitions_for_test(&[victims[1]]);
             take_exact_prefix_topk_served_for_test();
-            let (status, body) = send_status(
-                &router,
-                Method::POST,
-                &search_uri,
+            let (status, body) = guarded_search(
+                &state,
                 json!({"query": query, "size": 0, "track_total_hits": true}).to_string(),
             )
             .await;
@@ -2634,10 +2636,8 @@ fn write_between_materialisation_and_read_guard_keeps_the_prefix_answer() {
 
             // Bool-wrapped prefix: candidate resolution's shared prefix set.
             arm_terms_ready_transitions_for_test(&[victims[2]]);
-            let (status, body) = send_status(
-                &router,
-                Method::POST,
-                &search_uri,
+            let (status, body) = guarded_search(
+                &state,
                 json!({
                     "query": {"bool": {"must": [query]}},
                     "size": 0,
@@ -2676,7 +2676,7 @@ fn exhausted_retries_fall_back_instead_of_answering_the_stale_dictionary() {
     runtime.block_on(async {
         // The fallback never touches the dictionary, so one layout proves
         // it: single RAM segment.
-        let (router, state) = build(Layout::SingleRam, &docs).await;
+        let (_router, state) = build(Layout::SingleRam, &docs).await;
         let query = json!({"prefix": {"DATE_NAISSANCE": "195"}});
         let expected = brute_force(&state, &query);
         assert!(!expected.is_empty(), "prefix matches");
@@ -2692,13 +2692,7 @@ fn exhausted_retries_fall_back_instead_of_answering_the_stale_dictionary() {
         // `main`'s `_source` path answers the same number.
         arm_terms_ready_transitions_for_test(&victims[..3]);
         take_exact_prefix_constructions_for_test();
-        let (status, body) = send_status(
-            &router,
-            Method::POST,
-            &format!("/{INDEX}/_count"),
-            json!({"query": query}).to_string(),
-        )
-        .await;
+        let (status, body) = guarded_count(&state, json!({"query": query}).to_string()).await;
         assert_eq!(status, axum::http::StatusCode::OK, "{body}");
         assert_eq!(body["count"], json!(expected.len()), "count fallback");
         assert_eq!(
@@ -2710,10 +2704,8 @@ fn exhausted_retries_fall_back_instead_of_answering_the_stale_dictionary() {
         // Candidate resolution has no non-dictionary path for an
         // out-of-window exact prefix: it answers the typed 500.
         arm_terms_ready_transitions_for_test(&victims[3..]);
-        let (status, body) = send_status(
-            &router,
-            Method::POST,
-            &format!("/{INDEX}/_search?request_cache=false"),
+        let (status, body) = guarded_search(
+            &state,
             json!({"query": {"bool": {"must": [query]}}, "size": 0}).to_string(),
         )
         .await;
@@ -2742,16 +2734,14 @@ fn injected_prefix_read_error_answers_500_at_the_api() {
         .expect("runtime");
     let docs = corpus(600);
     runtime.block_on(async {
-        let (router, state) = build(Layout::SingleRam, &docs).await;
-        let search_uri = format!("/{INDEX}/_search?request_cache=false");
+        let (_router, state) = build(Layout::SingleRam, &docs).await;
         let root_body = json!({"query": {"prefix": {"DATE_NAISSANCE": "19"}},
                                "size": 10, "track_total_hits": true})
         .to_string();
 
         // Healthy baseline.
         take_full_scan_fallbacks_for_test();
-        let (status, body) =
-            send_status(&router, Method::POST, &search_uri, root_body.clone()).await;
+        let (status, body) = guarded_search(&state, root_body.clone()).await;
         assert_eq!(status, axum::http::StatusCode::OK, "baseline: {body}");
         assert_eq!(
             take_full_scan_fallbacks_for_test(),
@@ -2786,8 +2776,7 @@ fn injected_prefix_read_error_answers_500_at_the_api() {
         // Root prefix.
         inject_prefix_read_error_for_test();
         take_full_scan_fallbacks_for_test();
-        let (status, body) =
-            send_status(&router, Method::POST, &search_uri, root_body.clone()).await;
+        let (status, body) = guarded_search(&state, root_body.clone()).await;
         assert_500(status, &body, "root prefix");
         assert_eq!(
             take_full_scan_fallbacks_for_test(),
@@ -2802,25 +2791,22 @@ fn injected_prefix_read_error_answers_500_at_the_api() {
             {"match": {"NOM": "dupont"}},
         ]}}, "size": 10})
         .to_string();
-        let (status, body) = send_status(&router, Method::POST, &search_uri, bool_body).await;
+        let (status, body) = guarded_search(&state, bool_body).await;
         assert_500(status, &body, "bool prefix");
 
         // `/_count` on the exact prefix.
         inject_prefix_read_error_for_test();
-        let (status, body) = send_status(
-            &router,
-            Method::POST,
-            &format!("/{INDEX}/_count"),
+        let (status, body) = guarded_count(
+            &state,
             json!({"query": {"prefix": {"DATE_NAISSANCE": "19"}}}).to_string(),
         )
         .await;
         assert_500(status, &body, "count prefix");
 
         // Injection consumed: the healthy read answers again.
-        let (status, body) = send_status(&router, Method::POST, &search_uri, root_body).await;
+        let (status, body) = guarded_search(&state, root_body).await;
         assert_eq!(status, axum::http::StatusCode::OK, "recovery: {body}");
         assert!(!body["hits"]["hits"].as_array().expect("hits").is_empty());
-        let _ = &state;
     });
 }
 
@@ -2947,7 +2933,6 @@ fn injected_term_read_error_answers_500_in_search() {
         runtime.block_on(async {
             let (router, state) = build(layout, &docs).await;
             let count_uri = format!("/{INDEX}/_count");
-            let search_uri = format!("/{INDEX}/_search?request_cache=false");
             let needle = "failed to read postings for term";
 
             // Healthy baselines.
@@ -2980,11 +2965,7 @@ fn injected_term_read_error_answers_500_in_search() {
 
             // Search candidate intersection: `prefix` + `match`.
             inject_term_read_error_for_test();
-            let (status, body) = send_status(
-                &router,
-                Method::POST,
-                &search_uri,
-                json!({"query": {"bool": {"must": [
+            let (status, body) = guarded_search(&state, json!({"query": {"bool": {"must": [
                     {"prefix": {"DATE_NAISSANCE": "19"}},
                     {"match": {"NOM": "dupont"}},
                 ]}}, "size": 10})
@@ -2995,11 +2976,7 @@ fn injected_term_read_error_answers_500_in_search() {
 
             // Search root `term` (general path).
             inject_term_read_error_for_test();
-            let (status, body) = send_status(
-                &router,
-                Method::POST,
-                &search_uri,
-                json!({"query": {"term": {"NOM": "DUPONT"}}, "size": 10}).to_string(),
+            let (status, body) = guarded_search(&state, json!({"query": {"term": {"NOM": "DUPONT"}}, "size": 10}).to_string(),
             )
             .await;
             assert_read_error_500(status, &body, needle, "search root term");
@@ -3008,11 +2985,7 @@ fn injected_term_read_error_answers_500_in_search() {
             // read surfaces as the 500 instead of being absorbed by
             // the no-edits expansion and rediscovered on a second read.
             inject_term_read_error_for_test();
-            let (status, body) = send_status(
-                &router,
-                Method::POST,
-                &search_uri,
-                json!({"query": {"fuzzy": {"NOM": {"value": "dupont", "fuzziness": 0}}}, "size": 10})
+            let (status, body) = guarded_search(&state, json!({"query": {"fuzzy": {"NOM": {"value": "dupont", "fuzziness": 0}}}, "size": 10})
                     .to_string(),
             )
             .await;
@@ -3045,8 +3018,7 @@ fn injected_prefix_read_error_in_optional_should_answers_500() {
     let docs = corpus(600);
     for layout in [Layout::SingleRam, Layout::MultiSegment, Layout::DiskBacked] {
         runtime.block_on(async {
-            let (router, _state) = build(layout, &docs).await;
-            let search_uri = format!("/{INDEX}/_search?request_cache=false");
+            let (_router, state) = build(layout, &docs).await;
             let body = json!({"query": {"bool": {
                 "must": [{"match": {"NOM": "dupont"}}],
                 "should": [{"prefix": {"DATE_NAISSANCE": "19"}}],
@@ -3054,8 +3026,7 @@ fn injected_prefix_read_error_in_optional_should_answers_500() {
             }}, "size": 10})
             .to_string();
 
-            let (status, resp) =
-                send_status(&router, Method::POST, &search_uri, body.clone()).await;
+            let (status, resp) = guarded_search(&state, body.clone()).await;
             assert_eq!(
                 status,
                 axum::http::StatusCode::OK,
@@ -3065,8 +3036,7 @@ fn injected_prefix_read_error_in_optional_should_answers_500() {
 
             inject_prefix_read_error_for_test();
             take_full_scan_fallbacks_for_test();
-            let (status, resp) =
-                send_status(&router, Method::POST, &search_uri, body.clone()).await;
+            let (status, resp) = guarded_search(&state, body.clone()).await;
             assert_read_error_500(
                 status,
                 &resp,
@@ -3079,7 +3049,7 @@ fn injected_prefix_read_error_in_optional_should_answers_500() {
                 "{layout:?}: no full-scan retry after the scoring failure"
             );
 
-            let (status, resp) = send_status(&router, Method::POST, &search_uri, body).await;
+            let (status, resp) = guarded_search(&state, body).await;
             assert_eq!(
                 status,
                 axum::http::StatusCode::OK,
@@ -3103,13 +3073,8 @@ fn mixed_count_takes_main_path_without_building_a_prefix_set() {
     let docs = corpus(600);
     for layout in [Layout::SingleRam, Layout::MultiSegment, Layout::DiskBacked] {
         runtime.block_on(async {
-            let (router, state) = build(layout, &docs).await;
-            let count_uri = format!("/{INDEX}/_count");
-            let count = |body: Value| {
-                let router_ref = &router;
-                let uri = count_uri.clone();
-                async move { send_status(router_ref, Method::POST, &uri, body.to_string()).await }
-            };
+            let (_router, state) = build(layout, &docs).await;
+            let count = |body: Value| guarded_count(&state, body.to_string());
 
             // `prefix` + `exists`: every corpus document carries NOM,
             // so the count is the prefix count — answered by `main`'s
@@ -3244,8 +3209,7 @@ fn doc_values_agg_read_error_on_aggregated_field_answers_500() {
     }
     for layout in [Layout::SingleRam, Layout::MultiSegment, Layout::DiskBacked] {
         runtime.block_on(async {
-            let (router, _state) = build(layout, &docs).await;
-            let search_uri = format!("/{INDEX}/_search?request_cache=false");
+            let (_router, state) = build(layout, &docs).await;
             let body = json!({
                 "query": {"prefix": {"DATE_NAISSANCE": "19"}},
                 "size": 0,
@@ -3257,8 +3221,7 @@ fn doc_values_agg_read_error_on_aggregated_field_answers_500() {
             // Healthy baseline: served by the doc-values path (> 2048
             // matches) with the exact buckets.
             super::doc_values_aggs::take_doc_values_aggs_served_for_test();
-            let (status, resp) =
-                send_status(&router, Method::POST, &search_uri, body.clone()).await;
+            let (status, resp) = guarded_search(&state, body.clone()).await;
             assert_eq!(status, axum::http::StatusCode::OK, "{layout:?}: {resp}");
             assert_eq!(
                 super::doc_values_aggs::take_doc_values_aggs_served_for_test(),
@@ -3286,8 +3249,7 @@ fn doc_values_agg_read_error_on_aggregated_field_answers_500() {
             inject_term_read_error_for_field_for_test("SEXE");
             super::doc_values_aggs::take_doc_values_aggs_served_for_test();
             take_full_scan_fallbacks_for_test();
-            let (status, resp) =
-                send_status(&router, Method::POST, &search_uri, body.clone()).await;
+            let (status, resp) = guarded_search(&state, body.clone()).await;
             assert_read_error_500(
                 status,
                 &resp,
@@ -3306,7 +3268,7 @@ fn doc_values_agg_read_error_on_aggregated_field_answers_500() {
             );
 
             // Injection consumed: healthy reads answer again.
-            let (status, resp) = send_status(&router, Method::POST, &search_uri, body).await;
+            let (status, resp) = guarded_search(&state, body).await;
             assert_eq!(
                 status,
                 axum::http::StatusCode::OK,
@@ -3339,8 +3301,7 @@ fn ordered_walk_read_error_answers_500_not_source_fallback() {
         .collect();
     for layout in [Layout::SingleRam, Layout::MultiSegment, Layout::DiskBacked] {
         runtime.block_on(async {
-            let (router, _state) = build(layout, &docs).await;
-            let search_uri = format!("/{INDEX}/_search?request_cache=false");
+            let (_router, state) = build(layout, &docs).await;
             let body = json!({
                 "query": {"prefix": {"DATE_NAISSANCE": "195"}},
                 "size": 10,
@@ -3350,8 +3311,7 @@ fn ordered_walk_read_error_answers_500_not_source_fallback() {
             .to_string();
 
             take_field_sort_topk_served_for_test();
-            let (status, resp) =
-                send_status(&router, Method::POST, &search_uri, body.clone()).await;
+            let (status, resp) = guarded_search(&state, body.clone()).await;
             assert_eq!(
                 status,
                 axum::http::StatusCode::OK,
@@ -3365,8 +3325,7 @@ fn ordered_walk_read_error_answers_500_not_source_fallback() {
 
             inject_term_read_error_for_field_for_test("DATE_NAISSANCE_NORM");
             take_field_sort_topk_served_for_test();
-            let (status, resp) =
-                send_status(&router, Method::POST, &search_uri, body.clone()).await;
+            let (status, resp) = guarded_search(&state, body.clone()).await;
             assert_read_error_500(
                 status,
                 &resp,
@@ -3379,7 +3338,7 @@ fn ordered_walk_read_error_answers_500_not_source_fallback() {
                 "{layout:?}: failed walk must not serve a response"
             );
 
-            let (status, resp) = send_status(&router, Method::POST, &search_uri, body).await;
+            let (status, resp) = guarded_search(&state, body).await;
             assert_eq!(
                 status,
                 axum::http::StatusCode::OK,
