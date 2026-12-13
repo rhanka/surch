@@ -704,11 +704,16 @@ mod postings_segment {
 
         #[cfg(test)]
         pub(crate) fn test_flip_byte(&self, offset: u64) -> bool {
+            self.test_xor_byte(offset, 1)
+        }
+
+        #[cfg(test)]
+        pub(crate) fn test_xor_byte(&self, offset: u64, mask: u8) -> bool {
             let mut byte = [0u8; 1];
             if self.file.read_exact_at(&mut byte, offset).is_err() {
                 return false;
             }
-            byte[0] ^= 1;
+            byte[0] ^= mask;
             self.file.write_all_at(&byte, offset).is_ok()
         }
 
@@ -2837,6 +2842,55 @@ fn decode_block_dir_entries(bytes: &[u8], count: usize) -> Option<Vec<BlockDirEn
     Some(entries)
 }
 
+/// Successful FoR decodes on the current thread, including whole lists and
+/// cursor blocks. Resident RAM postings do not need decoding.
+#[derive(Clone, Copy, Default)]
+pub struct PostingsDecodeWork {
+    pub postings: u64,
+    pub blocks: u64,
+}
+
+thread_local! {
+    static DECODE_WORK: std::cell::Cell<Option<PostingsDecodeWork>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
+impl PostingsDecodeWork {
+    /// Measure a synchronous operation without collecting work on other threads.
+    pub fn measure<T>(operation: impl FnOnce() -> T) -> (T, Self) {
+        struct Restore(Option<PostingsDecodeWork>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let inner = DECODE_WORK.replace(self.0);
+                if let Some(inner) = inner {
+                    record_decoded(inner.postings, inner.blocks);
+                }
+            }
+        }
+        let _restore = Restore(DECODE_WORK.replace(Some(Self::default())));
+        let result = operation();
+        (result, DECODE_WORK.get().unwrap_or_default())
+    }
+}
+
+fn record_decoded(postings: u64, blocks: u64) {
+    if let Some(mut work) = DECODE_WORK.get() {
+        work.postings += postings;
+        work.blocks += blocks;
+        DECODE_WORK.set(Some(work));
+    }
+}
+
+fn decode_term_payload(
+    bytes: &[u8],
+    count: usize,
+) -> std::result::Result<(Vec<u32>, Vec<u32>), PostingsReadError> {
+    let decoded = decode_postings_blocked(bytes, count).map_err(|_| PostingsReadError::Corrupt)?;
+    record_decoded(count as u64, count.div_ceil(BLOCK_SIZE) as u64);
+    Ok(decoded)
+}
+
 /// Décode un payload complet et impose sa forme canonique. Le codec accepte
 /// normalement un suffixe après le nombre annoncé de postings ; le
 /// ré-encodage exact interdit donc qu'un compteur corrompu masque des octets
@@ -2845,14 +2899,22 @@ fn decode_postings_payload_checked(
     bytes: &[u8],
     postings_count: usize,
 ) -> core::result::Result<(Vec<u32>, Vec<u32>), PostingsReadError> {
-    let (doc_ids, freqs) =
-        decode_postings_blocked(bytes, postings_count).map_err(|_| PostingsReadError::Corrupt)?;
+    let (doc_ids, freqs) = decode_term_payload(bytes, postings_count)?;
+    validate_postings_encoding(bytes, &doc_ids, &freqs)?;
+    Ok((doc_ids, freqs))
+}
+
+fn validate_postings_encoding(
+    bytes: &[u8],
+    doc_ids: &[u32],
+    freqs: &[u32],
+) -> core::result::Result<(), PostingsReadError> {
     let canonical =
-        encode_postings_blocked(&doc_ids, &freqs).map_err(|_| PostingsReadError::Corrupt)?;
+        encode_postings_blocked(doc_ids, freqs).map_err(|_| PostingsReadError::Corrupt)?;
     if canonical != bytes {
         return Err(PostingsReadError::Corrupt);
     }
-    Ok((doc_ids, freqs))
+    Ok(())
 }
 
 impl FieldPostings {
@@ -3495,6 +3557,32 @@ impl TermDictionary {
         self.fields.keys().cloned().collect()
     }
 
+    /// Read the term's document frequency from its metadata alone.
+    pub(crate) fn estimated_term_doc_freq(
+        &self,
+        field: &str,
+        term: &str,
+    ) -> std::result::Result<u64, PostingsReadError> {
+        let Some(postings) = self.fields.get(field) else {
+            return Ok(0);
+        };
+        let Some(idx) = postings.fst.get(term.as_bytes()) else {
+            return Ok(0);
+        };
+        let idx = usize::try_from(idx).map_err(|_| PostingsReadError::Corrupt)?;
+        if self.disk_backed() {
+            let entry = postings.term_entry_checked(idx, self.postings_segment.as_deref())?;
+            entry.validate()?;
+            return Ok(u64::from(entry.postings_count));
+        }
+        postings
+            .postings_counts
+            .get(idx)
+            .copied()
+            .map(u64::from)
+            .ok_or(PostingsReadError::Corrupt)
+    }
+
     /// Variante vérifiée de la lecture SHADOW `(field, term)` depuis le
     /// segment (`pread` + [`decode_postings_blocked`]). Elle réserve
     /// `Ok(None)` au champ ou terme réellement absent et expose toute
@@ -3502,7 +3590,6 @@ impl TermDictionary {
     ///
     /// Les consommateurs checked passent par cet adaptateur, tandis que les
     /// appels historiques conservent le wrapper lossy ci-dessous.
-    ///
     pub fn decode_from_segment_checked(
         &self,
         field: &str,
@@ -3532,7 +3619,7 @@ impl TermDictionary {
             return None;
         }
         let bytes = segment?.read(offset, len)?;
-        decode_postings_blocked(&bytes, count).ok()
+        decode_term_payload(&bytes, count).ok()
     }
 
     /// Lot C `C1b` sous-pas 1: build a [`DiskPostingsCursor`] over
@@ -4086,6 +4173,27 @@ impl TermDictionary {
         self.postings_segment = None;
     }
 
+    #[cfg(all(test, unix))]
+    pub(crate) fn test_corrupt_last_block_padding(&self, field: &str, term: &str) {
+        let segment = self.postings_segment.as_deref().unwrap();
+        let field = &self.fields[field];
+        let idx = field.fst.get(term.as_bytes()).unwrap() as usize;
+        let entry = field.term_entry(idx, Some(segment)).unwrap();
+        let blocks = field.block_directory_entries(entry, Some(segment)).unwrap();
+        let block = blocks.last().unwrap();
+        let base = entry.postings_offset + u64::from(block.byte_offset_in_term_payload);
+        let len = entry.postings_len - block.byte_offset_in_term_payload;
+        let original = segment.read(base, len).unwrap();
+        assert!(segment.test_xor_byte(base + u64::from(len - 1), 0x80));
+        let changed = segment.read(base, len).unwrap();
+        // The changed bit is ignored by the decoder, so all directory and
+        // ordering checks still succeed. Only the encoding check can reject it.
+        assert_eq!(
+            decode_block(&changed, block.count as usize).unwrap(),
+            decode_block(&original, block.count as usize).unwrap(),
+        );
+    }
+
     #[cfg(test)]
     pub(crate) fn test_truncate_ram_term_metadata(&mut self, field: &str, term: &str) -> bool {
         let Some(field_postings) = self.fields.get_mut(field) else {
@@ -4599,6 +4707,30 @@ impl<'seg> DiskPostingsCursor<'seg> {
             && doc_ids.windows(2).all(|pair| pair[0] < pair[1])
     }
 
+    /// Reading scattered blocks one by one loses to a single full read.
+    /// Bound coverage from the directory before reading any payload bytes.
+    pub(crate) fn should_probe(&self, mut targets: &[u32]) -> bool {
+        let block_budget = (self.directory.len() / 2).max(1);
+        if targets.len() <= block_budget {
+            return true;
+        }
+        let mut blocks = self.directory.as_slice();
+        for _ in 0..block_budget {
+            let Some(&target) = targets.first() else {
+                return true;
+            };
+            let block = blocks.partition_point(|entry| entry.max_doc_id < target);
+            let Some(entry) = blocks.get(block) else {
+                return true;
+            };
+            targets = &targets[targets.partition_point(|&id| id <= entry.max_doc_id)..];
+            blocks = &blocks[block + 1..];
+        }
+        targets
+            .first()
+            .is_none_or(|&target| blocks.last().is_none_or(|entry| entry.max_doc_id < target))
+    }
+
     /// Advance to the first `doc_id >= target`, `pread`+decoding at most
     /// one NEW block to get there. `target` must be non-decreasing across
     /// calls — same contract, same return-and-consume semantics, as
@@ -4618,6 +4750,16 @@ impl<'seg> DiskPostingsCursor<'seg> {
     /// décodage invalide renvoie `Error` afin que le scorer fusionné puisse
     /// décliner sans publier un préfixe partiel.
     pub fn advance_to_with_status(&mut self, target: u32) -> DiskPostingsAdvance {
+        self.advance_to_impl(target, false)
+    }
+
+    /// Candidate probes apply the full reader's canonical encoding check
+    /// to each loaded block. The probe owns a fresh cursor for this walk.
+    pub(crate) fn advance_to_canonical(&mut self, target: u32) -> DiskPostingsAdvance {
+        self.advance_to_impl(target, true)
+    }
+
+    fn advance_to_impl(&mut self, target: u32, validate_encoding: bool) -> DiskPostingsAdvance {
         loop {
             let Some(entry) = self.directory.get(self.block_cursor).copied() else {
                 return DiskPostingsAdvance::Exhausted;
@@ -4652,11 +4794,17 @@ impl<'seg> DiskPostingsCursor<'seg> {
                 let Ok((doc_ids, freqs)) = decode_block(&block_bytes, entry.count as usize) else {
                     return DiskPostingsAdvance::Error;
                 };
+                record_decoded(u64::from(entry.count), 1);
                 if !self.decoded_block_matches_directory(entry, &doc_ids, &freqs) {
                     // Un bloc chargé doit confirmer ses deux bornes, son
                     // count et son ordre strict. Sans ces preuves, une
                     // corruption ne doit jamais devenir une omission
                     // silencieuse ni une fin normale des postings.
+                    return DiskPostingsAdvance::Error;
+                }
+                if validate_encoding
+                    && validate_postings_encoding(&block_bytes, &doc_ids, &freqs).is_err()
+                {
                     return DiskPostingsAdvance::Error;
                 }
                 self.loaded = Some((self.block_cursor, doc_ids, freqs));

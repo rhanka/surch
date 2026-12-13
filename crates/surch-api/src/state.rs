@@ -4734,6 +4734,7 @@ impl InMemoryIndex {
         value: &str,
         config: FuzzyQueryConfig,
     ) -> Result<Vec<FuzzyTokenExpansion>, PostingsReadError> {
+        let _timer = crate::search::SearchPhaseTimer::fuzzy_expand();
         if field.trim().is_empty() || value.is_empty() {
             return Ok(Vec::new());
         }
@@ -4845,14 +4846,11 @@ impl InMemoryIndex {
     }
 
     /// Checked form of [`Self::fuzzy_hits_from_expansions`] for exact
-    /// candidate resolution (P0-1): every expanded term reads through
-    /// [`DocumentIndex::term_doc_ids_checked`].
+    /// candidate resolution (P0-1): every expanded term uses a checked reader.
     fn fuzzy_hits_from_expansions_checked(
-        &self,
-        field: &str,
         expansions: &[FuzzyTokenExpansion],
         require_all_terms: bool,
-        within: Option<&[u32]>,
+        mut read_term: impl FnMut(&str) -> Result<Vec<u32>, PostingsReadError>,
     ) -> Result<Vec<u32>, PostingsReadError> {
         if expansions.is_empty() {
             return Ok(Vec::new());
@@ -4864,11 +4862,7 @@ impl InMemoryIndex {
         for expansion in expansions {
             let mut current: Vec<u32> = Vec::new();
             for scored in &expansion.terms {
-                let ids = self.index.term_doc_ids_checked(field, &scored.term)?;
-                match within {
-                    Some(within) => current.extend(sorted_intersection(&ids, within)),
-                    None => current.extend_from_slice(&ids),
-                }
+                current.extend(read_term(&scored.term)?);
             }
             current.sort_unstable();
             current.dedup();
@@ -4882,6 +4876,26 @@ impl InMemoryIndex {
             }
         }
         Ok(matches.unwrap_or_default())
+    }
+
+    fn restricted_term_ids(
+        &self,
+        field: &str,
+        term: &str,
+        within: Option<&[u32]>,
+    ) -> Result<Vec<u32>, PostingsReadError> {
+        let Some(within) = within else {
+            return self.index.term_doc_ids_checked(field, term);
+        };
+        if self.index.estimated_term_doc_freq(field, term)?
+            >= (within.len().max(1) as u64).saturating_mul(GALLOP_RATIO as u64)
+        {
+            if let Some(ids) = self.index.probe_term_doc_ids(field, term, within)? {
+                return Ok(ids);
+            }
+        }
+        let ids = self.index.term_doc_ids_checked(field, term)?;
+        Ok(sorted_intersection(&ids, within))
     }
 
     /// Optimisation #11 (beat-ES): leapfrog/galloping intersection of several
@@ -5482,6 +5496,110 @@ impl<'a> IndexReader<'a> {
     ) -> Result<Vec<u32>, PostingsReadError> {
         self.data
             .match_hits_internal_checked(field, value, require_all_terms)
+    }
+
+    pub(crate) fn candidate_tokens(&self, field: &str, value: &str, is_match: bool) -> Vec<String> {
+        if field.trim().is_empty() || value.is_empty() {
+            return Vec::new();
+        }
+        if is_match {
+            normalized_terms_for_field(value, field, self.mapping())
+        } else {
+            let term = normalized_term_for_field(value, field, self.mapping());
+            (!term.is_empty()).then_some(term).into_iter().collect()
+        }
+    }
+
+    pub(crate) fn candidate_term_cost(
+        &self,
+        field: &str,
+        term: &str,
+    ) -> Result<u64, PostingsReadError> {
+        self.data.index.estimated_term_doc_freq(field, term)
+    }
+
+    pub(crate) fn candidate_term_hits(
+        &self,
+        field: &str,
+        value: &str,
+        match_all_terms: Option<bool>,
+        within: Option<&[u32]>,
+    ) -> Result<Vec<u32>, PostingsReadError> {
+        let terms = self.candidate_tokens(field, value, match_all_terms.is_some());
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        if consume_term_read_error_injection() || consume_term_read_error_injection_for_field(field)
+        {
+            return Err(PostingsReadError::Io);
+        }
+        // Main's multi-token AND stops only when the unrestricted
+        // intersection empties. Preserve which checked reads it performs.
+        let restrict_after = match_all_terms == Some(true) && terms.len() > 1;
+        let probe_within = if restrict_after { None } else { within };
+        let mut matches: Option<Vec<u32>> = None;
+        for term in terms {
+            let ids = self.data.restricted_term_ids(field, &term, probe_within)?;
+            matches = Some(match matches {
+                None => ids,
+                Some(previous) if match_all_terms == Some(true) => {
+                    sorted_intersection(&previous, &ids)
+                }
+                Some(previous) => sorted_union(&previous, &ids),
+            });
+            if match_all_terms == Some(true) && matches.as_ref().is_some_and(Vec::is_empty) {
+                break;
+            }
+        }
+        let ids = matches.unwrap_or_default();
+        Ok(match within {
+            Some(within) if restrict_after => sorted_intersection(&ids, within),
+            _ => ids,
+        })
+    }
+
+    pub(crate) fn candidate_prefix_cost(&self, field: &str, value: &str) -> Option<u64> {
+        let bounds = self.mapping().field(field)?.index_prefixes?;
+        let normalized = normalized_term_for_field(value, field, self.mapping());
+        // Only use side-table metadata. Walking base terms here would repeat
+        // the prefix lookup even if an earlier clause empties the intersection.
+        (!normalized.is_empty()
+            && (bounds.min_chars..=bounds.max_chars).contains(&normalized.chars().count()))
+        .then(|| self.data.index.prefix_postings_count(field, &normalized))
+    }
+
+    pub(crate) fn candidate_prefix_hits(
+        &self,
+        field: &str,
+        value: &str,
+        within: Option<&[u32]>,
+    ) -> Result<Option<Vec<u32>>, PostingsReadError> {
+        if field.trim().is_empty() || value.is_empty() {
+            return Ok(None);
+        }
+        if let Some(bounds) = self
+            .mapping()
+            .field(field)
+            .and_then(|mapping| mapping.index_prefixes)
+        {
+            let normalized = normalized_term_for_field(value, field, self.mapping());
+            if (bounds.min_chars..=bounds.max_chars).contains(&normalized.chars().count()) {
+                let set = self
+                    .data
+                    .index
+                    .prefix_postings_checked(field, &normalized)?;
+                return Ok(Some(
+                    set.map_or_else(Vec::new, |set| intersect_prefix(&set, within)),
+                ));
+            }
+        }
+        Ok(self
+            .data
+            .prefix_hits_internal(field, value)
+            .map(|ids| match within {
+                Some(within) => sorted_intersection(&ids, within),
+                None => ids,
+            }))
     }
 
     /// MVP L1: fuzzy expansions of `(field, value)` per analysed token,
@@ -7707,6 +7825,60 @@ impl AppState {
         prepared: Option<std::sync::Arc<Vec<FuzzyTokenExpansion>>>,
     ) -> Result<(Vec<u32>, Option<std::sync::Arc<Vec<FuzzyTokenExpansion>>>), PostingsReadError>
     {
+        self.documents_for_fuzzy_prepared_checked_with(
+            index,
+            field,
+            value,
+            config,
+            require_all_terms,
+            prepared,
+            |data, term| data.restricted_term_ids(field, term, within),
+        )
+    }
+
+    /// The frozen main resolver decodes each expansion before intersecting it.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(crate) fn documents_for_fuzzy_prepared_main_checked(
+        &self,
+        index: &str,
+        field: &str,
+        value: &str,
+        config: FuzzyQueryConfig,
+        require_all_terms: bool,
+        within: Option<&[u32]>,
+        prepared: Option<std::sync::Arc<Vec<FuzzyTokenExpansion>>>,
+    ) -> Result<(Vec<u32>, Option<std::sync::Arc<Vec<FuzzyTokenExpansion>>>), PostingsReadError>
+    {
+        self.documents_for_fuzzy_prepared_checked_with(
+            index,
+            field,
+            value,
+            config,
+            require_all_terms,
+            prepared,
+            |data, term| {
+                let ids = data.index.term_doc_ids_checked(field, term)?;
+                Ok(match within {
+                    Some(within) => sorted_intersection(&ids, within),
+                    None => ids,
+                })
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn documents_for_fuzzy_prepared_checked_with(
+        &self,
+        index: &str,
+        field: &str,
+        value: &str,
+        config: FuzzyQueryConfig,
+        require_all_terms: bool,
+        prepared: Option<std::sync::Arc<Vec<FuzzyTokenExpansion>>>,
+        mut read_term: impl FnMut(&InMemoryIndex, &str) -> Result<Vec<u32>, PostingsReadError>,
+    ) -> Result<(Vec<u32>, Option<std::sync::Arc<Vec<FuzzyTokenExpansion>>>), PostingsReadError>
+    {
         self.ensure_terms_ready(index);
         let store = self
             .store
@@ -7722,8 +7894,11 @@ impl AppState {
                 true,
             ),
         };
-        let ids =
-            data.fuzzy_hits_from_expansions_checked(field, &expansions, require_all_terms, within)?;
+        let ids = InMemoryIndex::fuzzy_hits_from_expansions_checked(
+            &expansions,
+            require_all_terms,
+            |term| read_term(data, term),
+        )?;
         Ok((ids, computed.then_some(expansions)))
     }
 
@@ -7807,15 +7982,15 @@ impl AppState {
         lower: std::ops::Bound<&[u8]>,
         upper: std::ops::Bound<&[u8]>,
         accept: &mut dyn FnMut(&str) -> Option<bool>,
-        within: Option<&BTreeSet<u32>>,
-    ) -> Result<Option<BTreeSet<u32>>, PostingsReadError> {
+        within: Option<&[u32]>,
+    ) -> Result<Option<Vec<u32>>, PostingsReadError> {
         self.ensure_terms_ready(index);
         let store = self
             .store
             .read()
             .expect("in-memory API state lock should not be poisoned");
         let Some(data) = store.indices.get(index) else {
-            return Ok(Some(BTreeSet::new()));
+            return Ok(Some(Vec::new()));
         };
         if consume_term_read_error_injection() {
             return Err(PostingsReadError::Io);
@@ -10245,9 +10420,26 @@ fn index_pattern_matches(pattern: &str, index: &str) -> bool {
     matches[pattern.len()][index.len()]
 }
 
-/// Link lot 1: intersection of two ascending, duplicate-free id lists,
-/// ascending. Gallops in the longer list when the other one is much
-/// shorter (a small restriction set against a frequent term's postings).
+/// Intersect a compact prefix set with a candidate list, walking the smaller side.
+pub(crate) fn intersect_prefix(set: &RoaringDocSet, within: Option<&[u32]>) -> Vec<u32> {
+    match within {
+        Some(within) if within.len() < set.len() => within
+            .iter()
+            .copied()
+            .filter(|id| set.contains(*id))
+            .collect(),
+        Some(within) => set
+            .iter()
+            .filter(|id| within.binary_search(id).is_ok())
+            .collect(),
+        None => set.iter().collect(),
+    }
+}
+
+const GALLOP_RATIO: usize = 16;
+
+/// Intersect two ascending, unique id lists. Gallop in the longer list
+/// when the other is much shorter.
 pub(crate) fn sorted_intersection(left: &[u32], right: &[u32]) -> Vec<u32> {
     let (small, large) = if left.len() <= right.len() {
         (left, right)
@@ -10258,7 +10450,7 @@ pub(crate) fn sorted_intersection(left: &[u32], right: &[u32]) -> Vec<u32> {
     if small.is_empty() {
         return out;
     }
-    if large.len() / small.len() >= 16 {
+    if large.len() / small.len() >= GALLOP_RATIO {
         let mut rest = large;
         for &id in small {
             let position = rest.partition_point(|&candidate| candidate < id);

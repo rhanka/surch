@@ -858,6 +858,13 @@ impl PrefixPostingsOnDisk {
         self.regions.contains_key(field)
     }
 
+    pub(super) fn postings_count(&self, field: &str, prefix: &str) -> u64 {
+        self.regions
+            .get(field)
+            .and_then(|regions| regions.get(prefix))
+            .map_or(0, |region| region.count)
+    }
+
     /// Checked form of [`Self::get`] (round-7 P2): `None` when no list of
     /// `field` holds `prefix` (no document can match it), `Some(Err)` when
     /// the list itself could not be read — the caller answers the typed 500
