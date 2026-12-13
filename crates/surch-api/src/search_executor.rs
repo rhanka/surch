@@ -197,9 +197,8 @@ impl SearchExecutor {
                     format!("queue byte budget [{}] bytes", self.config.queue_bytes),
                 ));
             }
-            // Three default windows can fill all worker and queue slots.
-            // Leave one waiting slot for other requests and resume dispatch
-            // when a job leaves the queue. The child has no reservation yet.
+            // Envelopes and their children share the batch side of the queue.
+            // Leave one waiting slot for unit requests.
             if reserve_unit_slot && queue.waiting.len() >= capacity - 1 {
                 return Ok(None);
             }
@@ -449,10 +448,11 @@ async fn execute_job<T: Send + 'static>(
     work: impl FnOnce(&ExecutionContext) -> (Result<T, OpenSearchError>, bool) + Send + 'static,
 ) -> Result<T, OpenSearchError> {
     let executor = state.search_executor();
-    let reserve_unit_slot = batch_item
-        .as_ref()
-        .is_some_and(|item| item.use_default_concurrency)
+    let reserve_unit_slot = matches!(endpoint, Endpoint::MultiSearch | Endpoint::MultiSearchItem)
         && executor.config.queue_capacity.is_none();
+    let use_default_concurrency = batch_item
+        .as_ref()
+        .is_none_or(|item| item.use_default_concurrency);
     let (job, mut pending) = prepare_job(endpoint, request_bytes, batch_item, work);
     let mut job = Some(job);
     loop {
@@ -462,8 +462,15 @@ async fn execute_job<T: Send + 'static>(
             pending.reservation = Some((Arc::clone(&executor.shared), id));
             return pending.await;
         }
+        if !use_default_concurrency {
+            return Err(reject(
+                endpoint,
+                "queue_full",
+                format!("queue capacity [{}]", executor.config.queue_capacity()),
+            ));
+        }
         slot_available
-            .expect("only default dispatch can wait")
+            .expect("only batch jobs with a reserved unit slot can wait")
             .await;
     }
 }

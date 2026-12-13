@@ -1996,7 +1996,6 @@ fn handle_search(
     context: &ExecutionContext,
     received_at: Instant,
 ) -> axum::response::Response {
-    let started_at = Instant::now();
     if let Err(error) = validate_index_name(target) {
         return error.into_response();
     }
@@ -2022,7 +2021,7 @@ fn handle_search(
     };
 
     if let (Some(key), Some(index)) = (cache_key, indices.first()) {
-        if let Some((bytes, direct_must_fused)) = state.search_cache_get(index, key) {
+        if let Some((mut bytes, direct_must_fused)) = state.search_cache_get(index, key) {
             metrics::counter!("surch_search_cache_hit_total").increment(1);
             // Une réponse P1a directe reste directe quand le cache évite de
             // rejouer le scorer. La provenance est écrite à l'insertion :
@@ -2040,6 +2039,14 @@ fn handle_search(
             .increment(1);
             metrics::histogram!("surch_search_duration_seconds")
                 .record(received_at.elapsed().as_secs_f64());
+            let took = received_at.elapsed().as_millis();
+            if took != 0 {
+                // Cached responses have no scroll ID, so `took` comes first.
+                const TOOK_PREFIX: &[u8] = br#"{"took":"#;
+                debug_assert!(bytes.starts_with(br#"{"took":0,"#));
+                let offset = TOOK_PREFIX.len();
+                bytes.splice(offset..offset + 1, took.to_string().bytes());
+            }
             return axum::http::Response::builder()
                 .status(StatusCode::OK)
                 .header(axum::http::header::CONTENT_TYPE, "application/json")
@@ -2089,7 +2096,7 @@ fn handle_search(
                     response.scroll_id = Some(id);
                 }
             }
-            response.took = started_at.elapsed().as_millis() as u64;
+            response.took = received_at.elapsed().as_millis() as u64;
             let t_ser = std::time::Instant::now();
             let serialized = crate::es_json::to_es_json_vec(&response);
             metrics::histogram!("surch_dbg_serialize_us")
@@ -2109,8 +2116,7 @@ fn handle_search(
                 }
             };
             if let (Some(key), Some(index)) = (cache_key, indices.first()) {
-                // Cache the response with took=0 so cache hits report ~zero
-                // server time and stay distinguishable from cold paths.
+                // Cache a placeholder for each hit's own elapsed time.
                 let mut cached = response.clone();
                 cached.took = 0;
                 if let Ok(cache_bytes) = crate::es_json::to_es_json_vec(&cached) {
@@ -2164,11 +2170,12 @@ pub async fn scroll_handler(
     State(state): State<AppState>,
     body: String,
 ) -> axum::response::Response {
+    let received_at = Instant::now();
     execute(
         state,
         Endpoint::Scroll,
         body.len(),
-        move |state, context| handle_scroll(&state, &body, context),
+        move |state, context| handle_scroll(&state, &body, context, received_at),
     )
     .await
 }
@@ -2177,8 +2184,8 @@ fn handle_scroll(
     state: &AppState,
     body: &str,
     context: &ExecutionContext,
+    received_at: Instant,
 ) -> axum::response::Response {
-    let started_at = Instant::now();
     let request = match parse_scroll_request(body) {
         Ok(req) => req,
         Err(error) => return error.into_response(),
@@ -2246,9 +2253,7 @@ fn handle_scroll(
     ctx.expires_at = Instant::now() + ttl;
     let new_id = state.scroll_table.insert(ctx);
     response.scroll_id = Some(new_id);
-    // Always overwrite `took` so the scroll response measures the
-    // scroll fetch, not the upstream `_search` walk.
-    response.took = started_at.elapsed().as_millis() as u64;
+    response.took = received_at.elapsed().as_millis() as u64;
     crate::es_json::es_json_response(&response)
 }
 
