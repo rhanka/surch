@@ -6,7 +6,8 @@ use axum::{
 use chrono::{Duration, Months, NaiveDate, Utc};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::time::Instant;
 use surch_index::document_index::{SubfieldValuesSnapshot, TermFrequencyCursor};
 use surch_index::mapping::{exceeds_ignore_above, FieldType, IndexMapping, ResolvedAnalyzer};
@@ -4794,6 +4795,7 @@ fn run_topk_exact_bool(
             }
             // MVP L1c: fuzzy clauses scored in one merged pass over the batch.
             scoring_context.prepare_batch(query, &ids);
+            let mut fuzzy = FuzzyDisjunction::new(query, &scoring_context, &ids);
             // Chantier C1 : cette closure recopiait mot pour mot
             // `scored_pair_ordering`. Une seule définition de l'ordre dans tout
             // le dépôt — une dérive silencieuse entre chemins était possible.
@@ -4802,7 +4804,10 @@ fn run_topk_exact_bool(
             let mut max_score = f64::NEG_INFINITY;
             for (slot, &id) in ids.iter().enumerate() {
                 scoring_context.set_batch_slot(slot);
-                let score = score_for_query(query, id, &scoring_context, None)?;
+                let score = match &mut fuzzy {
+                    Some(fuzzy) => fuzzy.score(id)?,
+                    None => score_for_query(query, id, &scoring_context, None)?,
+                };
                 if request
                     .min_score
                     .is_some_and(|min| below_min_score(score, min))
@@ -7635,6 +7640,107 @@ impl ScorePlan {
             weights: builder.weights,
             groups: builder.groups,
         }
+    }
+}
+
+/// Document-at-a-time scoring for a root fuzzy disjunction on disk. The
+/// rewritten plan owns the weights and clause order. The heap carries each
+/// clause's next posting, so a miss needs no per-document frequency probe.
+struct FuzzyDisjunction<'c, 'a> {
+    ctx: &'c SearchScoringContext<'a>,
+    terms: &'c [TermNode],
+    weights: &'c [TermWeight],
+    last_candidate: u32,
+    heads: BinaryHeap<Reverse<(u32, usize, u32)>>,
+    /// Clauses to advance when the next candidate arrives.
+    pending: Vec<usize>,
+}
+
+impl<'c, 'a> FuzzyDisjunction<'c, 'a> {
+    fn new(query: &SearchQuery, ctx: &'c SearchScoringContext<'a>, ids: &[u32]) -> Option<Self> {
+        if !ctx.disk_backed
+            || !matches!(query, SearchQuery::Fuzzy { .. })
+            || fuzzy_batch_disabled()
+            || ids.len() < FUZZY_BATCH_MIN_IDS
+        {
+            return None;
+        }
+        let plan = ctx.plan.as_ref()?;
+        let ScoreNode::Bool(node) = &plan.root else {
+            return None;
+        };
+        if !node.must.is_empty()
+            || !node.filter.is_empty()
+            || !node.must_not.is_empty()
+            || !node.should.is_empty()
+            || node.should_terms.len() < 2
+            || node.minimum_should_match > 1
+        {
+            return None;
+        }
+        Some(Self {
+            ctx,
+            terms: &node.should_terms,
+            weights: &plan.weights,
+            last_candidate: *ids.last()?,
+            heads: BinaryHeap::with_capacity(node.should_terms.len()),
+            pending: (0..node.should_terms.len()).rev().collect(),
+        })
+    }
+
+    fn advance(&mut self, clause: usize, target: u32) -> Result<(), OpenSearchError> {
+        let Some(slot) = self.terms[clause].postings else {
+            return Ok(());
+        };
+        let term = &self.ctx.terms[slot];
+        let Some(cursor) = &term.cursor else {
+            return Ok(());
+        };
+        let read_error = |error| term_read_error(self.ctx.index, &term.field, &term.token, error);
+        #[cfg(test)]
+        if crate::state::consume_term_read_error_injection_for_field(&term.field) {
+            return Err(read_error(PostingsReadError::Io));
+        }
+        if let Some((doc, freq)) = cursor
+            .borrow_mut()
+            .seek(target, self.last_candidate)
+            .map_err(read_error)?
+        {
+            self.heads.push(Reverse((doc, clause, freq)));
+        }
+        Ok(())
+    }
+
+    /// `doc` comes from the same ascending, unique candidate list as recall.
+    fn score(&mut self, doc: u32) -> Result<f64, OpenSearchError> {
+        while let Some(clause) = self.pending.pop() {
+            self.advance(clause, doc)?;
+        }
+        while let Some(&Reverse((head, clause, _))) = self.heads.peek() {
+            if head >= doc {
+                break;
+            }
+            self.heads.pop();
+            self.advance(clause, doc)?;
+        }
+
+        // Equal document IDs come out in rewritten clause order. Accumulate
+        // f32 contributions in f64, then round once as bool_node_score does.
+        let mut sum = 0.0_f64;
+        while let Some(&Reverse((head, clause, freq))) = self.heads.peek() {
+            if head != doc {
+                break;
+            }
+            self.heads.pop();
+            self.pending.push(clause);
+            if let Some(score) = self.terms[clause]
+                .weight
+                .and_then(|weight| self.weights[weight].score(self.ctx, u64::from(freq), doc))
+            {
+                sum += f64::from(score);
+            }
+        }
+        Ok(f64::from(sum as f32))
     }
 }
 
