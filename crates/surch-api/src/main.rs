@@ -24,6 +24,9 @@ Environment:
   SURCH_PORT      Bind port, defaults to 7700
   SURCH_DATA_DIR  Persist indices under this directory and reopen them at
                   start (unset: in-memory only). See docs/ops/persistence.md
+  SURCH_SEARCH_THREADS         Search workers (default: available CPU budget)
+  SURCH_SEARCH_QUEUE_CAPACITY  Waiting requests (default: twice the workers)
+  SURCH_SEARCH_QUEUE_BYTES     Waiting request body bytes (default: 16777216)
 ";
 
 #[derive(Debug, Eq, PartialEq)]

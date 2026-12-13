@@ -1674,6 +1674,8 @@ static ID_MAP_MATERIALIZATIONS: std::sync::atomic::AtomicUsize =
 pub struct AppState {
     store: Arc<RwLock<MemoryStore>>,
     search_cache: Arc<RwLock<BTreeMap<String, IndexSearchCache>>>,
+    search_executor: Arc<std::sync::OnceLock<crate::search_executor::SearchExecutor>>,
+    bounded_search: bool,
     /// Server-side state backing `_search?scroll=…` and
     /// `POST /_search/scroll`. Shared across handlers; lazy GC.
     pub scroll_table: Arc<ScrollTable>,
@@ -5140,8 +5142,12 @@ impl InMemoryIndex {
         Some(Arc::new(parse_source_blob(&blob, &self.source_store)))
     }
 
-    fn documents_by_internal_ids(&self, index: &str, internal_ids: &[u32]) -> Vec<StoredDocument> {
-        let parallel = source_fetch_parallel_enabled();
+    fn documents_by_internal_ids(
+        &self,
+        index: &str,
+        internal_ids: &[u32],
+        parallel: bool,
+    ) -> Vec<StoredDocument> {
         if !source_fetch_profile_enabled() {
             return if parallel {
                 // Les `winner_ids` restent ordonnes par score avant cette etape.
@@ -5320,6 +5326,7 @@ impl InMemoryIndex {
 pub struct IndexReader<'a> {
     index: &'a str,
     data: &'a InMemoryIndex,
+    bounded_search: bool,
 }
 
 /// MVP L1: the fuzzy expansions of one analysed query token — the terms of
@@ -5617,8 +5624,11 @@ impl<'a> IndexReader<'a> {
     /// Hydrate `_source` documents for internal ids through the shared
     /// guard. Identical to [`AppState::documents_by_internal_ids`].
     pub fn documents_by_internal_ids(&self, internal_ids: &[u32]) -> Vec<StoredDocument> {
-        self.data
-            .documents_by_internal_ids(self.index, internal_ids)
+        self.data.documents_by_internal_ids(
+            self.index,
+            internal_ids,
+            !self.bounded_search && source_fetch_parallel_enabled(),
+        )
     }
 
     /// Map public ids to internal doc ids through the shared guard.
@@ -5960,6 +5970,28 @@ fn scalar_values(document: &Value, mapping: &IndexMapping, field: &str) -> Vec<S
 }
 
 impl AppState {
+    pub(crate) fn search_executor(&self) -> &crate::search_executor::SearchExecutor {
+        self.search_executor
+            .get_or_init(crate::search_executor::SearchExecutor::from_env)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_search_executor_for_test(
+        &self,
+        executor: crate::search_executor::SearchExecutor,
+    ) {
+        assert!(self.search_executor.set(executor).is_ok());
+    }
+
+    /// The admitted search already has its own worker. Keep top-K hydration
+    /// on that worker even when in-process benchmarks opt into parallel fetch.
+    pub(crate) fn for_bounded_search(&self) -> Self {
+        Self {
+            bounded_search: true,
+            ..self.clone()
+        }
+    }
+
     pub fn search_cache_get(&self, index: &str, key: u64) -> Option<(Vec<u8>, bool)> {
         let cache = self
             .search_cache
@@ -8904,7 +8936,11 @@ impl AppState {
             .read()
             .expect("in-memory API state lock should not be poisoned");
         store.indices.get(index).map_or_else(Vec::new, |data| {
-            data.documents_by_internal_ids(index, internal_ids)
+            data.documents_by_internal_ids(
+                index,
+                internal_ids,
+                !self.bounded_search && source_fetch_parallel_enabled(),
+            )
         })
     }
 
@@ -9002,10 +9038,11 @@ impl AppState {
             .store
             .read()
             .expect("in-memory API state lock should not be poisoned");
-        let reader = store
-            .indices
-            .get(index)
-            .map(|data| IndexReader { index, data });
+        let reader = store.indices.get(index).map(|data| IndexReader {
+            index,
+            data,
+            bounded_search: self.bounded_search,
+        });
         f(reader)
     }
 
@@ -9059,10 +9096,11 @@ impl AppState {
                 drop(store);
                 continue;
             }
-            let reader = store
-                .indices
-                .get(index)
-                .map(|data| IndexReader { index, data });
+            let reader = store.indices.get(index).map(|data| IndexReader {
+                index,
+                data,
+                bounded_search: self.bounded_search,
+            });
             return Some(f(reader));
         }
         None
