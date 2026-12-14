@@ -5927,6 +5927,10 @@ pub enum DocumentWriteOperation {
         id: String,
         source: Value,
     },
+    CreateWithGeneratedId {
+        index: String,
+        source: Value,
+    },
     Delete {
         index: String,
         id: String,
@@ -5944,6 +5948,51 @@ pub enum DocumentWriteResult {
         index: String,
         id: String,
     },
+}
+
+#[cfg(test)]
+mod generated_document_id_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn generated_id_skips_existing_and_later_explicit_ids() {
+        let state = AppState::default();
+        state.index_document("products", "existing", json!({"title": "existing"}));
+        let mut candidates = ["existing", "explicit", "available"].into_iter();
+        let results = state.apply_document_writes_with_id_generator(
+            vec![
+                DocumentWriteOperation::CreateWithGeneratedId {
+                    index: "products".into(),
+                    source: json!({"title": "generated"}),
+                },
+                DocumentWriteOperation::Create {
+                    index: "products".into(),
+                    id: "explicit".into(),
+                    source: json!({"title": "explicit"}),
+                },
+            ],
+            || candidates.next().expect("an available ID").to_owned(),
+        );
+        assert_eq!(
+            results,
+            ["available", "explicit"].map(|id| DocumentWriteResult::Applied {
+                index: "products".into(),
+                id: id.into(),
+                status: 201,
+            }),
+        );
+        for (id, title) in [
+            ("existing", "existing"),
+            ("explicit", "explicit"),
+            ("available", "generated"),
+        ] {
+            assert_eq!(
+                state.get_document("products", id),
+                Some(json!({"title": title}))
+            );
+        }
+    }
 }
 
 /// L2: the single term a term-level query (`term`, `prefix`) looks up —
@@ -6637,14 +6686,45 @@ impl AppState {
         &self,
         operations: Vec<DocumentWriteOperation>,
     ) -> Vec<DocumentWriteResult> {
+        self.apply_document_writes_with_id_generator(operations, crate::auto_id::generate)
+    }
+
+    fn apply_document_writes_with_id_generator(
+        &self,
+        operations: Vec<DocumentWriteOperation>,
+        mut generate_id: impl FnMut() -> String,
+    ) -> Vec<DocumentWriteResult> {
+        let mut has_generated_ids = false;
         let written: BTreeSet<&str> = operations
             .iter()
             .map(|operation| match operation {
                 DocumentWriteOperation::Index { index, .. }
                 | DocumentWriteOperation::Create { index, .. }
                 | DocumentWriteOperation::Delete { index, .. } => index.as_str(),
+                DocumentWriteOperation::CreateWithGeneratedId { index, .. } => {
+                    has_generated_ids = true;
+                    index.as_str()
+                }
             })
             .collect();
+        // Reserve explicit IDs even when their actions occur later in the batch.
+        // Later requests can still address a generated ID as any document ID.
+        let mut explicit_ids = HashMap::<String, HashSet<String>>::new();
+        if has_generated_ids {
+            for operation in &operations {
+                match operation {
+                    DocumentWriteOperation::Index { index, id, .. }
+                    | DocumentWriteOperation::Create { index, id, .. }
+                    | DocumentWriteOperation::Delete { index, id } => {
+                        explicit_ids
+                            .entry(index.clone())
+                            .or_default()
+                            .insert(id.clone());
+                    }
+                    DocumentWriteOperation::CreateWithGeneratedId { .. } => {}
+                }
+            }
+        }
         for index in &written {
             self.bring_id_maps_to_heap(index);
         }
@@ -6660,6 +6740,23 @@ impl AppState {
         let mut results = Vec::with_capacity(operations.len());
 
         for operation in operations {
+            let operation = match operation {
+                DocumentWriteOperation::CreateWithGeneratedId { index, source } => {
+                    let existing = store.indices.get(&index);
+                    let reserved = explicit_ids.get(&index);
+                    // Check and insert under the same write lock as explicit writes.
+                    let id = loop {
+                        let candidate = generate_id();
+                        if !existing.is_some_and(|data| data.has_document(&candidate))
+                            && !reserved.is_some_and(|ids| ids.contains(&candidate))
+                        {
+                            break candidate;
+                        }
+                    };
+                    DocumentWriteOperation::Create { index, id, source }
+                }
+                operation => operation,
+            };
             match operation {
                 DocumentWriteOperation::Index {
                     index,
@@ -6733,6 +6830,9 @@ impl AppState {
                         id,
                         status: 200,
                     });
+                }
+                DocumentWriteOperation::CreateWithGeneratedId { .. } => {
+                    unreachable!("generated IDs are assigned before dispatch")
                 }
             }
         }
