@@ -53,20 +53,21 @@ RUN cargo build --release --locked -p surch-api -p surch-demo --bins
 # wget, jq, awk, tar, and the benchmark/reporting tools. Keeping it
 # separate preserves the small runtime image for the actual API server.
 #
-# TODO(base-images): this stage is still on debian:bookworm-slim. The owner's
+# TODO(base-images): this stage is still on debian:bookworm-slim. The four
+# bench scripts shipped here are now busybox-safe: no GNU coreutils, no
+# procps and no gawk (POSIX awk only, `$EPOCHREALTIME` instead of
+# `date +%s.%N`, VmRSS from /proc/<pid>/status instead of `ps -p`, the NDCG
+# discount table instead of awk `log()`/`^`). The owner's
 # ghcr.io/rhanka/base/toolbox:1 (busybox, curl, jq, s5cmd,
-# postgresql-18-client, ca-certificates-bundle, tzdata) does cover curl, jq,
-# ca-certificates, tar, wget and awk, but it has no equivalent for:
-#   - bash: every script in scripts/bench/ shipped here starts with
-#     `#!/usr/bin/env bash` and uses bash syntax (`<<<` here-strings,
-#     `set -o pipefail`), so the stage cannot drop bash.
-#   - gawk: absent from toolbox. This stage installs gawk on purpose: gawk
-#     wins the Debian `awk` alternative, so `awk` in this image is GNU awk,
-#     which the bench scripts rely on (see the `split()` note in
-#     `trec-covid-ndcg.sh`). toolbox only ships busybox `awk`.
-# Switch to ghcr.io/rhanka/base/toolbox:1@sha256:<digest> once base-images
-# ships a toolbox variant with bash, or the bench scripts are rewritten for
-# busybox sh. See docs/ops/base-images.md.
+# postgresql-18-client, ca-certificates-bundle, tzdata) covers curl, jq, the
+# CA bundle and every applet used here, but ships no bash, and every script
+# in scripts/bench/ is `#!/usr/bin/env bash` and uses bash syntax (`<<<`
+# here-strings, `set -o pipefail`, `local`, `$EPOCHREALTIME`). That makes
+# bash the only missing piece: this stage needs bash plus busybox, curl, jq
+# and CA certificates, nothing else. Switch to
+# ghcr.io/rhanka/base/toolbox-bash:1@sha256:<digest> once that variant is
+# published (pin the digest from base-images rollout.json, as for `cc`), and
+# drop the apt list below with the old base. See docs/ops/base-images.md.
 FROM debian:bookworm-slim AS bench-driver
 
 RUN apt-get update \

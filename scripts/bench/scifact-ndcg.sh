@@ -5,6 +5,17 @@
 # Indexes SciFact corpus, runs all 300 test queries, computes NDCG@10
 # per query, averages, compares with Lucene/Anserini baseline 0.688.
 set -euo pipefail
+
+# Portability: the bench-driver image runs this on bash + busybox, with no GNU
+# coreutils, no procps and no gawk.
+# - sub-second timing comes from bash 5 $EPOCHREALTIME: busybox `date` has no
+#   %N and prints a literal "%N" for `date +%s.%N`.
+# - the report timestamp uses `date -u +...`: `date -Iseconds` needs a busybox
+#   built with long options.
+# - LC_ALL=C pins the '.' that bench_report parses out of bulk_ms and keeps
+#   $EPOCHREALTIME on '.' whatever the host locale.
+export LC_ALL=C
+
 LABEL="${1:?label}"
 OUT="${2:?out}"
 URL="${3:?url}"
@@ -72,9 +83,9 @@ fi
 curl -fsS -X DELETE "$URL/$INDEX" >/dev/null 2>&1 || true
 http_request "create index $INDEX" PUT "$URL/$INDEX" -H 'Content-Type: application/json' \
   -d '{"mappings":{"properties":{"title":{"type":"text"},"text":{"type":"text"}}}}' >/dev/null
-t0=$(date +%s.%N)
+t0=${EPOCHREALTIME}
 http_request "bulk ingest $INDEX" POST "$URL/_bulk" -H 'Content-Type: application/x-ndjson' --data-binary "@$NDJSON" >/dev/null
-t1=$(date +%s.%N)
+t1=${EPOCHREALTIME}
 bulk_ms=$(awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.1f", (b-a)*1000 }')
 http_request "refresh $INDEX" POST "$URL/$INDEX/_refresh" >/dev/null
 
@@ -110,6 +121,18 @@ while read -r qid; do
   # and IDCG@10 = sum over r=1..min(R,10) of 1/log2(r+1) where R = number of relevant
   ndcg=$(awk -v qid="$qid" -v rels_file="$TMP/qrels.tsv" -v top="$top10" '
   BEGIN {
+    # 1/log2(rank+1) for rank 1..10, as constants: busybox awk can be built
+    # without libm (CONFIG_FEATURE_AWK_LIBM) and then has no log() and no ^.
+    disc[1] = 1
+    disc[2] = 0.63092975357145742
+    disc[3] = 0.5
+    disc[4] = 0.43067655807339306
+    disc[5] = 0.38685280723454163
+    disc[6] = 0.35620718710802218
+    disc[7] = 0.33333333333333331
+    disc[8] = 0.31546487678572871
+    disc[9] = 0.30102999566398114
+    disc[10] = 0.28906482631788782
     # Load rels for this qid
     n_rel = 0
     while ((getline line < rels_file) > 0) {
@@ -123,20 +146,20 @@ while read -r qid; do
     # IDCG@10
     idcg = 0
     cap = (n_rel < 10 ? n_rel : 10)
-    for (i = 1; i <= cap; i++) idcg += 1.0 / log(i+1) * log(2)
+    for (i = 1; i <= cap; i++) idcg += disc[i]
     if (idcg == 0) { print "0.0"; exit }
     # DCG@10 over the hit list
     dcg = 0
     rank = 0
     n = split(top, hits, "\n")
-    # Rank order: `for (i in hits)` iterates in unspecified order (mawk),
-    # which scrambles the DCG positions.
+    # Rank order: `for (i in hits)` iterates in unspecified order (mawk,
+    # busybox awk), which scrambles the DCG positions.
     for (i = 1; i <= n; i++) {
       if (hits[i] == "") continue
       rank++
       if (rank > 10) break
       if (hits[i] in rel) {
-        dcg += 1.0 / log(rank+1) * log(2)
+        dcg += disc[rank]
       }
     }
     printf "%.6f\n", dcg/idcg
@@ -162,7 +185,7 @@ avg_ndcg=$(awk -v c="$cum_ndcg" -v n="$processed" 'BEGIN { if (n>0) printf "%.4f
 recall=$(awk -v r="$recall_count" -v n="$processed" 'BEGIN { if (n>0) printf "%.4f", r/n; else print "n/a" }')
 
 {
-  echo "## scifact-ndcg label=$LABEL  $(date -Iseconds)"
+  echo "## scifact-ndcg label=$LABEL  $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "url=$URL bulk_ms=$bulk_ms"
   echo "queries_processed=$processed (out of $total_queries unique test qids)"
   echo "NDCG@10 = $avg_ndcg (Lucene/Anserini baseline: 0.688)"
