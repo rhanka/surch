@@ -1,7 +1,8 @@
 use axum::{
     body::{to_bytes, Body},
-    http::{Method, Request, StatusCode},
+    http::{header, Method, Request, StatusCode},
 };
+use serde_json::json;
 use surch_api::app_router;
 use tower::ServiceExt;
 
@@ -59,6 +60,71 @@ async fn document_router_indexes_object_fixture_with_post() {
 
     assert_eq!(response.status(), StatusCode::CREATED);
     assert_eq!(response_json(response).await, expected_response);
+}
+
+#[tokio::test]
+async fn document_router_indexes_with_generated_id_and_returns_its_location() {
+    let router = app_router();
+    let response = router
+        .clone()
+        .oneshot(
+            Request::post("/products/_doc")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"name":"desk"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let location = response.headers()[header::LOCATION]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let response = response_json(response).await;
+    let id = response["_id"].as_str().unwrap();
+    assert_eq!(id.len(), 20);
+    assert!(id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+    assert_eq!(location, format!("/products/_doc/{id}"));
+    assert_eq!(
+        response,
+        json!({
+            "_index": "products", "_type": "_doc", "_id": id, "_version": 1,
+            "result": "created", "_shards": {"total": 1, "successful": 1, "failed": 0},
+            "_seq_no": 0, "_primary_term": 1
+        }),
+    );
+
+    let response = router
+        .oneshot(Request::get(location).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = response_json(response).await;
+    assert_eq!(response["_id"], id);
+    assert_eq!(response["_source"], json!({"name": "desk"}));
+}
+
+#[tokio::test]
+async fn document_router_rejects_put_without_id() {
+    let response = app_router()
+        .oneshot(
+            Request::put("/products/_doc")
+                .body(Body::from(r#"{"name":"desk"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(response.headers()[header::ALLOW], "POST");
+    assert_eq!(
+        response_json(response).await,
+        json!({
+            "error": "Incorrect HTTP method for uri [/products/_doc] and method [PUT], allowed: [POST]",
+            "status": 405
+        }),
+    );
 }
 
 #[tokio::test]
