@@ -237,7 +237,16 @@ pub fn app_router_with_state(shared: AppRouterState) -> Router {
             "/:index/_doc/:id",
             put(document::document_handler)
                 .post(document::document_handler)
+                .delete(document::delete_document_handler)
                 .get(document::get_document_handler),
+        )
+        .route(
+            "/:index/_create/:id",
+            put(document::create_document_handler).post(document::create_document_handler),
+        )
+        .route(
+            "/:index/_update/:id",
+            post(document::update_document_handler),
         )
         .route(
             "/:index/_settings",

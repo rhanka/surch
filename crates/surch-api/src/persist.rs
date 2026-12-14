@@ -42,9 +42,13 @@ pub(crate) const FORMAT_VERSION: u32 = 1;
 /// Bumped to 4 by the ES dynamic string mapping lot: every field mapping
 /// carries its `ignore_above`. Version-3 and version-2 files still open:
 /// their fields have no `ignore_above` (the parameter did not exist, no
-/// value was ever dropped), and the next commit rewrites the file as
-/// version 4.
-pub(crate) const META_FORMAT_VERSION: u32 = 4;
+/// value was ever dropped).
+///
+/// Bumped to 5 to commit write sequence numbers and versions alongside the
+/// documents. Older files seed them from the existing document ID slots.
+pub(crate) const META_FORMAT_VERSION: u32 = 5;
+/// A previous `META` version, still readable (no document write history).
+pub(crate) const META_FORMAT_VERSION_V4: u32 = 4;
 /// A previous `META` version, still readable (no `ignore_above`).
 pub(crate) const META_FORMAT_VERSION_V3: u32 = 3;
 /// A previous `META` version, still readable (no value kinds, no
@@ -410,7 +414,7 @@ fn put_field_mapping(out: &mut FramedWriter, field: &FieldMapping, version: u32)
         None => out.put_u8(0)?,
     }
     out.put_opt_str(field.date_format.as_deref())?;
-    if version >= META_FORMAT_VERSION {
+    if version >= META_FORMAT_VERSION_V4 {
         match field.ignore_above {
             Some(limit) => {
                 out.put_u8(1)?;
@@ -457,7 +461,7 @@ fn get_field_mapping(input: &mut FramedReader, depth: u32, version: u32) -> Resu
         other => return Err(input.corrupt(format!("invalid option tag {other}"))),
     };
     let date_format = input.get_opt_str()?;
-    let ignore_above = if version >= META_FORMAT_VERSION {
+    let ignore_above = if version >= META_FORMAT_VERSION_V4 {
         match input.get_u8()? {
             0 => None,
             1 => Some(input.get_u32()? as i32),
@@ -772,10 +776,10 @@ mod tests {
 
     /// `META` format 4 adds `ignore_above`. A format-3 directory (written
     /// before the parameter existed) reopens with `ignore_above = None` on
-    /// every field, serves its documents, and is rewritten as format 4 by
+    /// every field, serves its documents, and is rewritten in the current format by
     /// the next commit, after which `ignore_above` round-trips.
     #[test]
-    fn meta_v3_directory_reopens_and_upgrades_to_v4() {
+    fn meta_v3_directory_reopens_and_upgrades() {
         use crate::state::AppState;
         use serde_json::json;
 
@@ -812,7 +816,7 @@ mod tests {
                 None
             );
 
-            // 3. The next commit writes format 4; a dynamic string field
+            // 3. The next commit writes the current format; a dynamic string field
             // brings its `ignore_above: 256` keyword sub-field.
             app.index_document(
                 "old",
@@ -823,9 +827,9 @@ mod tests {
         }
         assert_eq!(meta_version_on_disk(&root, "old"), META_FORMAT_VERSION);
 
-        // 4. Format 4 round-trips `ignore_above`.
+        // 4. The current format round-trips `ignore_above`.
         {
-            let app = AppState::open_with_data_dir(&root).expect("v4 directory reopens");
+            let app = AppState::open_with_data_dir(&root).expect("upgraded directory reopens");
             assert_eq!(app.count("old"), 2);
             let reopened = app.index_mapping("old").expect("mapping survives");
             assert_eq!(
@@ -841,6 +845,53 @@ mod tests {
             );
             assert_eq!(reopened.field("CODE").expect("CODE").ignore_above, None);
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn meta_v4_seeds_revisions_from_surviving_document_slots() {
+        use crate::state::{AppState, DocumentRevision};
+        use serde_json::json;
+
+        let root = scratch_dir("v4-write-history");
+        {
+            META_WRITE_VERSION_FOR_TEST.with(|version| version.set(META_FORMAT_VERSION_V4));
+            let app = AppState::open_with_data_dir(&root).unwrap();
+            app.index_document("old", "1", json!({"note": "first"}));
+            app.index_document("old", "2", json!({"note": "second"}));
+            app.index_document("old", "2", json!({"note": "updated"}));
+            app.delete_document("old", "1");
+            app.refresh_index("old");
+            META_WRITE_VERSION_FOR_TEST.with(|version| version.set(META_FORMAT_VERSION));
+        }
+        assert_eq!(meta_version_on_disk(&root, "old"), META_FORMAT_VERSION_V4);
+        {
+            let app = AppState::open_with_data_dir(&root).unwrap();
+            assert_eq!(
+                app.get_document_with_revision("old", "2"),
+                Some((
+                    json!({"note": "updated"}),
+                    DocumentRevision {
+                        version: 1,
+                        seq_no: 1
+                    }
+                ))
+            );
+            assert!(app.get_document_with_revision("old", "1").is_none());
+            app.index_document("old", "2", json!({"note": "new"}));
+            assert_eq!(
+                app.get_document_with_revision("old", "2"),
+                Some((
+                    json!({"note": "new"}),
+                    DocumentRevision {
+                        version: 2,
+                        seq_no: 2
+                    }
+                ))
+            );
+            app.refresh_index("old");
+        }
+        assert_eq!(meta_version_on_disk(&root, "old"), META_FORMAT_VERSION);
         let _ = fs::remove_dir_all(&root);
     }
 }

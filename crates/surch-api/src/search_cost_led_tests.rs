@@ -1,6 +1,7 @@
 use super::*;
 use crate::state::{
-    inject_term_read_error_for_field_for_test, DocumentWriteOperation, DocumentWriteResult,
+    inject_term_read_error_for_field_for_test, DocumentWriteOperation, DocumentWriteOutcome,
+    DocumentWriteResult,
 };
 use surch_index::mapping::{FieldMapping, FieldPrefixes};
 use surch_index::postings::PostingsDecodeWork;
@@ -72,7 +73,6 @@ fn build_fixture(state: &AppState, layout: Layout, count: usize) {
                     "timestamp": format!("20{:02}-01-01", id % 10),
                     "number": id % 13,
                 }),
-                status: 201,
             }
         }).collect();
         assert!(state
@@ -193,7 +193,13 @@ fn differential_random_trees_preserve_order_totals_and_score_bits() {
         assert!(state
             .apply_document_writes(deletes)
             .iter()
-            .all(|result| matches!(result, DocumentWriteResult::Applied { status: 200, .. })));
+            .all(|result| matches!(
+                result,
+                DocumentWriteResult::Applied {
+                    outcome: DocumentWriteOutcome::Deleted,
+                    ..
+                }
+            )));
         state.refresh_index(INDEX);
         check_random_tree_parity(&state, layout, "after deletes");
     }
@@ -301,13 +307,18 @@ fn nested_date_scan_resolves_after_the_broader_sibling() {
                 "label": match id { 0 => "bat", 1 => "cat", _ => "dog" },
                 "timestamp": "2020-01-01",
             }),
-            status: 201,
         })
         .collect();
     assert!(state
         .apply_document_writes(writes)
         .iter()
-        .all(|result| matches!(result, DocumentWriteResult::Applied { status: 201, .. })));
+        .all(|result| matches!(
+            result,
+            DocumentWriteResult::Applied {
+                outcome: DocumentWriteOutcome::Created,
+                ..
+            }
+        )));
     state.refresh_index(INDEX);
 
     let indices = [INDEX.to_owned()];
@@ -742,7 +753,6 @@ fn scoring_rejects_a_corrupt_df_in_a_segment_without_candidates() {
                 index: INDEX.to_owned(),
                 id: id.to_owned(),
                 source: json!({"label": label}),
-                status: 201,
             })
             .collect();
         assert!(state

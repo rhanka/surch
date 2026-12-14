@@ -3216,7 +3216,6 @@ dependencies = [
  "chrono",
  "criterion",
  "flate2",
- "form_urlencoded",
  "fst",
  "futures-util",
  "libc",
