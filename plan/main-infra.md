@@ -3,25 +3,26 @@
 Track principal: E - infra K8s / poc-k8s
 Branch: `main` until a dedicated infra branch is created
 Owner: conductor / infra owner
-Status: active infra lane; merge state below is the source of truth
+Status: active GitHub oracle and VM qualification. Kubernetes runs and
+manifests below document the retired benchmark lane.
 
 ## Finality
 
-- [ ] Make `ci-k8s` a reliable heavy-benchmark target with preserved
-  diagnostics.
+- [ ] Preserve diagnostics for Elasticsearch oracle runs and paired
+  heavy benchmarks on the matchID VM bench.
 
 ## Scope
 
-- [x] Delivered scope:
+- [x] Historical Kubernetes scope:
   `.github/workflows/ci-k8s.yml`, `docs/ops/k8s-ci.md`.
-- [ ] Next scope: promote `ci-k8s` as the standard burst /
-  large-corpus heavy-run target.
+- [x] Retire `ci-k8s` as of 2026-11-16. `es-oracle` runs on GitHub
+  runners. The only Kapsule node serves matchID production, and
+  heavy Surch benchmarks go through the matchID session on the VM bench.
 - [x] Image handoff issue fixed locally for next commit:
   `ci-k8s.yml`, `docker-build.yml`, and `release.yml` use
   `ghcr.io/rhanka/surch:sha-<full commit SHA>`.
-- [x] Human action expected for next infra lot: none by default; the
-  command path is printed by `make bench-k8s` and by the missing-image
-  preflight.
+- [x] Historical `make bench-k8s` and image preflight printed the command
+  path for the Kubernetes lane.
 - [x] Evidence source: GitHub Actions runs, pod diagnostics, and
   workflow artefacts.
 - [x] Surch tenant quota bump applied live from `poc-k8s` HEAD
@@ -103,6 +104,19 @@ Status: active infra lane; merge state below is the source of truth
 
 ## Lots
 
+### Current VM qualification
+
+- [x] Record run G as cold paired VM evidence in
+  [mvp-matchid.md](mvp-matchid.md#december-performance-qualification).
+  The warm passes are invalid because the harness left the response
+  cache enabled.
+- [ ] Carry the next VM request through matchID. Preserve cold-pass
+  `io.stat`, use `request_cache=false` and include the 2 CPU / 2 GiB
+  tier for the workloads tracked in the matchID plan. Open-load engine
+  qualification is tracked as E10 in [exec-lot.md](exec-lot.md).
+
+### Historical Kubernetes lots
+
 - [x] Lot 0 - Baseline and constraints
   - [x] Confirm infra surface:
     `.github/workflows/ci-k8s.yml`, `deploy/k8s/jobs/`,
@@ -136,7 +150,7 @@ Status: active infra lane; merge state below is the source of truth
   - [x] Gate 2c: restartable sidecar manifests allow Job
     `Complete=True` after driver exit.
 
-- [ ] Lot 3 - Heavy-run standardisation
+- [x] Lot 3 - Heavy-run standardisation
   - [x] Keep Docker builder MSRV aligned with locked dependencies before
     dispatching `ci-k8s`.
   - [x] Preserve diagnostics and artefacts on failure; run
@@ -188,7 +202,7 @@ Status: active infra lane; merge state below is the source of truth
   - [x] Apply the Surch tenant ResourceQuota bump required by the
     TREC-COVID `ndcg-gate` path: live quota now allows
     `limits.memory=6Gi` instead of the previous `3Gi`.
-  - [x] `ci-k8s` is the standard burst / large-corpus path: the
+  - [x] `ci-k8s` served as the standard burst / large-corpus path: the
     paired-RSS `ndcg-gate` run promoted as
     `docs/ops/bench-reports/2026-05-23-ndcg-gate-7Gi-RSS-K8s/`
     (run `26340177506`, `137b352`) carries the full SciFact +

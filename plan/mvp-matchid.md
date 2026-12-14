@@ -126,6 +126,39 @@ Owner decisions relayed by matchid (2026-11-16):
   (dataprep `geopoint_2d`); Surch must index, query and return them
   verbatim.
 
+## December performance qualification
+
+The 2026-12-13 owner target and A/B stop thresholds are recorded in the
+[CPU plan](cpu-per-request.md#gates). The comparison uses the real mix
+and requires p95 per route at or below Elasticsearch, zero parity gaps
+and zero OOMs. The 920/920 guardrail measures non-regression against a
+frozen Surch reference. Elasticsearch parity is a separate comparison.
+
+- [x] Run G on the matchID VM used a cold pass at 28.9 M docs with equal
+  envelopes for both engines. Traffic-weighted Surch/Elasticsearch CPU
+  was 0.60 at 2.5 CPU / 8 GiB and 0.54 at 2 CPU / 4 GiB. Surch disk reads
+  were about a quarter
+  of Elasticsearch's, and Surch had zero OOMs at 2 CPU / 2 GiB. One
+  fuzzy-only body took 1.88 s on Surch versus 0.41 s on Elasticsearch and
+  shifted the weighted ratio from about 0.31 to about 0.60. Warm passes
+  were invalid because the harness left the response cache enabled.
+- [x] PR #40 (`e90f0b9`) corrected an Elasticsearch parity gap in nested
+  `minimum_should_match` source verification. An unbounded fuzzy match
+  had re-admitted a document (Elasticsearch 0 hits, Surch 1). The fix
+  honors `max_expansions` and counts each direct `should` once. The
+  920-case Surch reference replay was unchanged.
+- [x] PR #38 (`a7c9e56`) delivered bounded parallel `_msearch` with
+  item-level 429, global admission 429 and queue-inclusive `took`.
+  The [execution plan](exec-lot.md) records the remaining open-load work.
+- [ ] Compare 200 queries of the nested `minimum_should_match` shape
+  with Elasticsearch and include low-selectivity fuzzy queries in the
+  next paired VM replay.
+- [ ] Replay bulk CSV `_msearch` with 50 items per envelope and three
+  envelopes in flight.
+- [ ] Set `request_cache=false`, capture `io.stat` on the cold pass and
+  include the 2 CPU / 2 GiB tier. Publish per-route p95, parity and OOM
+  results against Elasticsearch for the shared gates.
+
 ## Interface decision
 
 - [ ] Owner ratifies option (a): Surch exposes the ES-compatible subset used
@@ -776,10 +809,11 @@ Owner decisions relayed by matchid (2026-11-16):
     920/920 without diff.
   - [ ] Composite page still about 2x Elasticsearch (3.9 s vs 1.96 s per
     page): each page still scans every matching document; low priority.
-  - [ ] Empty `function_score` (deces-backend shape) with aggregations
-    and `size > 0` still OOMs at 4608 MiB at 28.9 M (the `match_all`
-    shortcut does not see through `function_score`); deces-backend does
-    not send it (`/agg` forces size 0); low priority.
+  - [x] PR #33 (`692a7b4`, GPT review GO) extends the whole-index
+    constant-score shortcut to aggregations with hits for the empty
+    `function_score` shape with `min_score: 0`. At 28.9 M docs, previous
+    main OOMed at 44 s and PR #33 answered HTTP 200 in 108 ms. Frozen
+    Surch reference parity was 920/920.
   - [ ] Test temp dirs fix coded (`test-tempdir-cleanup` `b158d59`), build
     pending.
   - [ ] Bulk-link 22x below ES (1.36-2.16 rows/s vs 30.5 on vm1).
