@@ -5,9 +5,10 @@
 # Usage: rss-sample.sh <pid> <duration_s> <out_json>
 #
 # Reads /proc/<pid>/status's VmRSS line (kB) once per second for
-# <duration_s> seconds, falling back to `ps -o rss= -p <pid>` when /proc is
-# not available (e.g. macOS). Captures peak and final samples. If the pid
-# disappears mid-run, the last valid sample is kept as final_kb.
+# <duration_s> seconds. /proc is the only source: the bench-driver image has
+# no procps, and busybox `ps` has no `-p`, so there is deliberately no `ps`
+# fallback. Captures peak and final samples. If the pid disappears mid-run,
+# the last valid sample is kept as final_kb.
 #
 # JSON schema: surch.bench.rss.v1
 #   { "schema": "surch.bench.rss.v1",
@@ -17,7 +18,8 @@
 #
 # Exit codes:
 #   0 = ok, JSON written
-#   2 = pid invalid at start (no /proc entry and `ps` returned nothing)
+#   2 = no RSS available: /proc is not readable on this host, or the pid is not
+#       alive / has no VmRSS entry
 #   1 = argument / IO error
 
 set -u
@@ -56,6 +58,13 @@ if [ "$OUT" = "" ]; then
   exit 1
 fi
 
+# /proc is the only RSS source this image can read. Fail loudly rather than
+# write a bogus report when it is not mounted (or hidden by the sandbox).
+if [ ! -r /proc/self/status ]; then
+  printf 'rss-sample: no readable /proc on this host: cannot read /proc/<pid>/status VmRSS\n' >&2
+  exit 2
+fi
+
 # Read one RSS sample (in kB). Echoes empty string when the pid is gone.
 sample_rss_kb() {
   local pid="$1"
@@ -63,11 +72,6 @@ sample_rss_kb() {
 
   if [ -r "/proc/$pid/status" ]; then
     value="$(awk '/^VmRSS:/ { print $2; exit }' "/proc/$pid/status" 2>/dev/null || true)"
-  fi
-
-  if [ "$value" = "" ]; then
-    # Fallback: ps -o rss= returns kB on Linux/macOS. Trim whitespace.
-    value="$(ps -o rss= -p "$pid" 2>/dev/null | awk '{ print $1 }' || true)"
   fi
 
   printf '%s' "$value"
