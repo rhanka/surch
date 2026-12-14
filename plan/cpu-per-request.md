@@ -3,7 +3,7 @@
 - Primary track: A - perf / optimisation. Track D owns matchID parity
   and the paired VM campaign.
 - Branch: `main` for merged lots, `lot5c-fuzzy-profile` for the Lot 5d
-  work, and `lot5-fuzzy` for draft PR #39.
+  work in PR #41, and `lot5-fuzzy` for draft PR #39.
 - Ownership: SearchEngine owns conjunction and scoring, StorageEngine
   owns postings and segment merge, and APIServer owns request-level
   instrumentation. The matchID session owns the VM campaign.
@@ -45,11 +45,28 @@ Evidence is limited to query shapes, counts and timings for real traffic.
 
 ### Remaining work in priority order
 
-- [ ] Lot 5d on `lot5c-fuzzy-profile`: walk postings term-at-a-time for
-  scored fuzzy disjunctions, following the Lot 5c profile below.
-- [ ] Resolve draft PR #39. Lot 5 bounded top-k fuzzy walk and Lot 5b
-  document-at-a-time scoring showed no gain or a regression on the real
-  median sample. Lots 5c and 5d supersede this approach.
+- [ ] Lot 5d, PR #41 on `lot5c-fuzzy-profile`: walk postings
+  term-at-a-time for scored fuzzy disjunctions, following the Lot 5c
+  profile below.
+  - [x] Round 1 walked postings term-at-a-time and was rejected: GPT
+    review returned NO-GO on a P1 memory finding.
+  - [x] Round 2 shares one block directory per term and segment, and
+    releases batch cursors on fallback. GPT closure GO and DeepSeek
+    closure GO; CI green.
+  - [x] Release harness CPU fell from 603.9 to 38.3 ms, with round 2
+    inside noise.
+  - [x] Partial real ABBA, 2 of 4 passes at host load 33-47: mean CPU on
+    the median sample 27.3 to 20.7 ms (-24%), fuzzy-only body 424 to
+    66 ms, dominant family 21.5 to 21.0 ms.
+  - [ ] Merge gate: the full ABBA with host load recorded plus the
+    920-case parity. Both need the bench index copied to the kiri Docker
+    engine because the host moved to kiri; the copy is throttled to
+    20 MB/s, runs alone under `~/.kiri/fleet.lock`, and waits for at
+    least 62 GB free.
+- [ ] Resolve draft PR #39: superseded by Lot 5d, close after PR #41
+  merges. Lot 5 bounded top-k fuzzy walk and Lot 5b document-at-a-time
+  scoring showed no gain or a regression on the real median sample; Lots
+  5c and 5d replace that approach.
 - [ ] Bound fuzzy matching in `function_score.functions[].filter` by
   `max_expansions`. This pre-existing path is unused by deces-backend.
 - [ ] Address permissive segment merge with corrupt source segments in
@@ -58,6 +75,8 @@ Evidence is limited to query shapes, counts and timings for real traffic.
 - [ ] Lot 6: add a block decode fast path.
 - [ ] Lot 3: skip unobservable scoring on field-sorted paths.
 - [ ] Lot 4: add ordinal columns for `/agg` and range queries.
+- [ ] Design Lots 6, 3 and 4 in the ChatGPT web lane (GPT-6.2 Extra High)
+  once the Lot 5d ABBA delivers a fresh CPU breakdown.
 - [ ] Lot 7: revisit hydration and serialization after higher-cost work.
   Together they consume less than 1% on median requests.
 - [ ] Run interleaved release A/B/B/A measurements and record host load.
@@ -101,10 +120,22 @@ records the separate cold VM comparison from run G.
   73% of CPU across 60 M probes, 300 per document and 99.2% empty.
 - [x] Track the 920/920 result as non-regression against a frozen Surch
   reference. The Elasticsearch parity gate requires a paired oracle run.
+- [x] Lot 5d release harness, same fuzzy disjunction shape: 603.9 to
+  38.3 ms CPU, round 2 inside noise.
+- [x] Lot 5d partial real ABBA, 2 of 4 passes at host load 33-47: mean CPU
+  on the median sample 27.3 to 20.7 ms (-24%), fuzzy-only body 424 to
+  66 ms, dominant family 21.5 to 21.0 ms. This is not a merge proof on its
+  own: two passes and the host load record are missing.
+- [ ] Full ABBA and the 920-case parity, both waiting on the bench index
+  copy to the kiri Docker engine.
 
 ## Merge status
 
 - [x] PRs #33, #34 and #40 merged to `main` with GPT review GO.
 - [x] PR #35 merged to `main` on owner order before its closure check.
   The closure check subsequently returned GO.
-- [ ] Lot 5d is open. PR #39 remains draft and unmerged.
+- [ ] PR #41 (Lot 5d) open on `lot5c-fuzzy-profile`: GPT NO-GO on round 1
+  for a memory P1, GPT closure GO and DeepSeek closure GO on round 2, CI
+  green. Merge waits for the full ABBA with host load and the 920-case
+  parity, so it waits on the bench index copy to the kiri Docker engine.
+- [ ] PR #39 remains draft and unmerged; close it once PR #41 lands.
