@@ -434,7 +434,7 @@ pub(super) fn run_doc_values_aggregations(
                         scoring_context.prepare_batch(query, &ids);
                         let mut kept = DocBitSet::with_len(matched.len());
                         for (slot, &id) in ids.iter().enumerate() {
-                            scoring_context.set_batch_slot(slot);
+                            scoring_context.set_batch_slot(&ids, slot)?;
                             let score = score_for_query(query, id, &scoring_context, None)?;
                             if !below_min_score(score, min) {
                                 kept.insert(id);

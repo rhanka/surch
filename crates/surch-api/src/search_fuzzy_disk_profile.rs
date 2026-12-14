@@ -38,6 +38,7 @@ pub(super) enum Phase {
     Documents,
     Window,
     Hydrate,
+    Batch,
 }
 
 #[derive(Clone, Copy)]
@@ -50,7 +51,8 @@ pub(super) enum Sample {
 
 #[derive(Default)]
 struct Work {
-    phases: [u64; 5],
+    phases: [u64; 6],
+    batch_postings_cpu: u64,
     sample: [u64; 4],
     probes: [u64; 2],
     matches: [u64; 2],
@@ -160,6 +162,9 @@ pub(super) fn measure_postings(
     ctx: &SearchScoringContext<'_>,
     ids: &[u32],
 ) -> Result<(), OpenSearchError> {
+    if WORK.with_borrow(|work| work.phases[Phase::Batch as usize] > 0) {
+        return Ok(());
+    }
     fn term_order(node: &ScoreNode, orders: &mut [Vec<usize>; 2], optional: bool) {
         let slot = usize::from(optional);
         match node {
@@ -171,7 +176,6 @@ pub(super) fn measure_postings(
             }
             ScoreNode::Bool(node) => {
                 assert!(node.filter.is_empty() && node.must_not.is_empty());
-                assert!(node.group.is_none());
                 for child in &node.must {
                     term_order(child, orders, optional);
                 }
@@ -218,6 +222,17 @@ pub(super) fn measure_postings(
         });
     });
     Ok(())
+}
+
+pub(super) fn measure_batch_postings<T>(visit: impl FnOnce() -> T) -> T {
+    if !mode().measures_postings() {
+        return visit();
+    }
+    let started = cpu_ns();
+    let result = visit();
+    let elapsed = cpu_ns() - started;
+    WORK.with_borrow_mut(|work| work.batch_postings_cpu += elapsed);
+    result
 }
 
 pub(super) fn record_documents(candidates: usize, accepted: u64) {
@@ -548,6 +563,12 @@ async fn profile_nested_fuzzy_disk_lot5c() {
         probes.push(run(&state, &body, Mode::Probes).await);
     }
     let counts = run(&state, &body, Mode::Counts).await;
+    if warm.work.phases[Phase::Batch as usize] > 0 {
+        set_fuzzy_batch_disabled_for_test(true);
+        let reference = run(&state, &body, Mode::Off).await;
+        set_fuzzy_batch_disabled_for_test(false);
+        assert_eq!(warm.hits, reference.hits);
+    }
     for measured in coarse
         .iter()
         .chain(&phases)
@@ -567,18 +588,21 @@ async fn profile_nested_fuzzy_disk_lot5c() {
 
     coarse.sort_by_key(|run| run.cpu);
     phases.sort_by_key(|run| run.work.sample[Sample::Clauses as usize]);
-    probes.sort_by_key(|run| run.work.query_postings.as_ref().unwrap().cpu);
+    probes.sort_by_key(|run| {
+        run.work
+            .query_postings
+            .as_ref()
+            .map_or(run.work.batch_postings_cpu, |probe| probe.cpu)
+    });
     let base = &coarse[coarse.len() / 2];
     let p = &phases[phases.len() / 2].work;
-    let q = probes[probes.len() / 2]
-        .work
-        .query_postings
-        .as_ref()
-        .unwrap();
+    let q = &probes[probes.len() / 2].work;
     let w = &base.work;
-    assert_eq!(q.matches, counts.work.matches);
-    assert_eq!(q.decodes.postings, w.score_decodes.postings);
-    assert_eq!(q.decodes.blocks, w.score_decodes.blocks);
+    if let Some(replay) = &q.query_postings {
+        assert_eq!(replay.matches, counts.work.matches);
+        assert_eq!(replay.decodes.postings, w.score_decodes.postings);
+        assert_eq!(replay.decodes.blocks, w.score_decodes.blocks);
+    }
     let mut wall: Vec<_> = coarse.iter().map(|run| run.wall).collect();
     wall.sort_by(f64::total_cmp);
     println!(
@@ -602,10 +626,13 @@ async fn profile_nested_fuzzy_disk_lot5c() {
     ] {
         println!("{key} = {:.1}", metric(base, key));
     }
+    let [recall, prepare, documents, window, hydrate, batch] = w.phases;
+    let documents = documents - batch;
+    let phases = [recall, prepare, batch, documents, window, hydrate];
     println!(
-        "CPU recall/prepare/documents/window/hydrate/other ms = {:?}/{:.3}",
-        w.phases.map(ms),
-        ms(base.cpu - w.phases.iter().sum::<u64>())
+        "CPU recall/prepare/batch/documents/window/hydrate/other ms = {:?}/{:.3}",
+        phases.map(ms),
+        ms(base.cpu - phases.iter().sum::<u64>())
     );
     println!(
         "scored={}, accepted={}, postings decoded scoring={}/{} blocks, whole={}/{} blocks",
@@ -631,12 +658,9 @@ async fn profile_nested_fuzzy_disk_lot5c() {
         .min()
         .unwrap();
     let sample_docs = MATCHED.div_ceil(251) as f64;
-    let loop_ms = ms(w.phases[Phase::Documents as usize]);
+    let loop_ms = ms(documents);
     let [clauses, filter, collect, optional] = p.sample.map(ms);
     let scale = loop_ms / (clauses + filter + collect);
-    let postings_ms = q
-        .sample
-        .map(|ns| ms(q.cpu) * ns as f64 / q.sample.iter().sum::<u64>() as f64);
     println!("sampled {sample_docs} docs per pass, timer floor {timer_floor} ns");
     println!(
         "estimated loop CPU ms: clauses {:.3} (optional {:.3}), min_score {:.3}, collect {:.3}",
@@ -645,12 +669,22 @@ async fn profile_nested_fuzzy_disk_lot5c() {
         filter * scale,
         collect * scale
     );
-    println!(
-        "postings-only replay CPU ms: {:.3} (estimated required {:.3}, optional {:.3})",
-        ms(q.cpu),
-        postings_ms[0],
-        postings_ms[1]
-    );
+    if let Some(replay) = &q.query_postings {
+        let postings_ms = replay
+            .sample
+            .map(|ns| ms(replay.cpu) * ns as f64 / replay.sample.iter().sum::<u64>() as f64);
+        println!(
+            "postings-only replay CPU ms: {:.3} (estimated required {:.3}, optional {:.3})",
+            ms(replay.cpu),
+            postings_ms[0],
+            postings_ms[1]
+        );
+    } else {
+        println!(
+            "checked postings merge CPU ms, including scoring callbacks: {:.3}",
+            ms(q.batch_postings_cpu),
+        );
+    }
     let status = std::fs::read_to_string("/proc/self/status").unwrap();
     for line in status
         .lines()
