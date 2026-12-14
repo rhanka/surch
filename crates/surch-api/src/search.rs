@@ -2453,6 +2453,10 @@ mod l1c_tests;
 #[path = "search_cost_led_tests.rs"]
 mod cost_led_tests;
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "search_fuzzy_disk_profile.rs"]
+mod fuzzy_disk_profile;
+
 #[cfg(test)]
 mod l1_fuzzy_full_scan_guard_tests {
     //! MVP L1 guard: no fuzzy / bool-of-fuzzy shape reaches the `_source`
@@ -4742,6 +4746,10 @@ fn run_topk_exact_bool(
     // compound-name `should`). Suspected home of the ~10ms tail: a large union
     // candidate set + per-candidate `score_for_query`. Confirm directly.
     metrics::counter!("surch_dbg_generic_total").increment(1);
+    #[cfg(all(test, target_os = "linux"))]
+    let profile = fuzzy_disk_profile::mode();
+    #[cfg(all(test, target_os = "linux"))]
+    let recall_timer = fuzzy_disk_profile::Phase::Recall.start();
     let t_grecall = std::time::Instant::now();
     let snapshot = state.scoring_postings_snapshot(&indices[0]);
     let Some(candidates) = posting_candidates(&ctx, query, None)? else {
@@ -4768,90 +4776,148 @@ fn run_topk_exact_bool(
         .record(t_grecall.elapsed().as_micros() as f64);
     metrics::histogram!("surch_dbg_generic_ids").record(ids.len() as f64);
     let t_gscore = std::time::Instant::now();
+    #[cfg(all(test, target_os = "linux"))]
+    recall_timer.finish();
 
-    state.with_search_reader(
-        &indices[0],
-        |reader| -> Result<Option<SearchResponse>, OpenSearchError> {
-            let Some(reader) = reader else {
-                return Ok(None);
-            };
-            // Review F3: the borrow ends with the constructor (it clones).
-            // P1-4: a failed exact-prefix read here is the explicit 500,
-            // propagated — never a decline into hydration + retry.
-            let mut scoring_context = SearchScoringContext::new_prepared(
-                &reader,
-                query,
-                Some(&ctx.fuzzy_expansions.borrow()),
-                Some(&ctx.exact_prefix_terms.borrow()),
-                candidates_exact
-                    && snapshot
-                        .is_some_and(|before| reader.scoring_postings_snapshot() == Some(before)),
-            )?;
-            // Link lot 2 (review F3): `ctx` and the reader each read the mapping;
-            // decline unless every prefix `ctx` declared exact is scorable here.
-            if !scoring_context.holds_exact_prefixes(query, &ctx) {
-                return Ok(None);
-            }
-            // MVP L1c: fuzzy clauses scored in one merged pass over the batch.
-            scoring_context.prepare_batch(query, &ids);
-            // Chantier C1 : cette closure recopiait mot pour mot
-            // `scored_pair_ordering`. Une seule définition de l'ordre dans tout
-            // le dépôt — une dérive silencieuse entre chemins était possible.
-            let mut topn = TopN::new(limit, scored_pair_ordering);
-            let mut total: u64 = 0;
-            let mut max_score = f64::NEG_INFINITY;
-            for (slot, &id) in ids.iter().enumerate() {
-                scoring_context.set_batch_slot(slot);
-                let score = score_for_query(query, id, &scoring_context, None)?;
-                if request
-                    .min_score
-                    .is_some_and(|min| below_min_score(score, min))
+    let score = || {
+        state.with_search_reader(
+            &indices[0],
+            |reader| -> Result<Option<SearchResponse>, OpenSearchError> {
+                #[cfg(all(test, target_os = "linux"))]
+                let prepare_timer = fuzzy_disk_profile::Phase::Prepare.start();
+                let Some(reader) = reader else {
+                    return Ok(None);
+                };
+                // Review F3: the borrow ends with the constructor (it clones).
+                // P1-4: a failed exact-prefix read here is the explicit 500,
+                // propagated — never a decline into hydration + retry.
+                let mut scoring_context = SearchScoringContext::new_prepared(
+                    &reader,
+                    query,
+                    Some(&ctx.fuzzy_expansions.borrow()),
+                    Some(&ctx.exact_prefix_terms.borrow()),
+                    candidates_exact
+                        && snapshot.is_some_and(|before| {
+                            reader.scoring_postings_snapshot() == Some(before)
+                        }),
+                )?;
+                // Link lot 2 (review F3): `ctx` and the reader each read the mapping;
+                // decline unless every prefix `ctx` declared exact is scorable here.
+                if !scoring_context.holds_exact_prefixes(query, &ctx) {
+                    return Ok(None);
+                }
+                // MVP L1c: fuzzy clauses scored in one merged pass over the batch.
+                scoring_context.prepare_batch(query, &ids);
+                #[cfg(all(test, target_os = "linux"))]
+                prepare_timer.finish();
+                // Chantier C1 : cette closure recopiait mot pour mot
+                // `scored_pair_ordering`. Une seule définition de l'ordre dans tout
+                // le dépôt — une dérive silencieuse entre chemins était possible.
+                let mut topn = TopN::new(limit, scored_pair_ordering);
+                let mut total: u64 = 0;
+                let mut max_score = f64::NEG_INFINITY;
+                #[cfg(all(test, target_os = "linux"))]
+                let loop_timer = fuzzy_disk_profile::Phase::Documents.start();
+                for (slot, &id) in ids.iter().enumerate() {
+                    scoring_context.set_batch_slot(slot);
+                    #[cfg(all(test, target_os = "linux"))]
+                    let sample = profile.samples(slot);
+                    #[cfg(all(test, target_os = "linux"))]
+                    let doc_timer = sample.then(Instant::now);
+                    #[cfg(not(all(test, target_os = "linux")))]
+                    let score = score_for_query(query, id, &scoring_context, None)?;
+                    #[cfg(all(test, target_os = "linux"))]
+                    let score = if sample || profile.counts_all() {
+                        fuzzy_disk_profile::score_document(&scoring_context, id, profile)?
+                    } else {
+                        score_for_query(query, id, &scoring_context, None)?
+                    };
+                    #[cfg(all(test, target_os = "linux"))]
+                    let min_timer = fuzzy_disk_profile::record_sample(
+                        fuzzy_disk_profile::Sample::Clauses,
+                        doc_timer,
+                    );
+                    let rejected = request
+                        .min_score
+                        .is_some_and(|min| below_min_score(score, min));
+                    #[cfg(all(test, target_os = "linux"))]
+                    let top_timer = fuzzy_disk_profile::record_sample(
+                        fuzzy_disk_profile::Sample::MinScore,
+                        min_timer,
+                    );
+                    if rejected {
+                        continue;
+                    }
+                    total += 1;
+                    if score > max_score {
+                        max_score = score;
+                    }
+                    topn.push((score, id));
+                    #[cfg(all(test, target_os = "linux"))]
+                    fuzzy_disk_profile::record_sample(
+                        fuzzy_disk_profile::Sample::Collect,
+                        top_timer,
+                    );
+                }
+                #[cfg(all(test, target_os = "linux"))]
                 {
-                    continue;
+                    loop_timer.finish();
+                    fuzzy_disk_profile::record_documents(ids.len(), total);
                 }
-                total += 1;
-                if score > max_score {
-                    max_score = score;
+                #[cfg(all(test, target_os = "linux"))]
+                let window_timer = fuzzy_disk_profile::Phase::Window.start();
+                let window: Vec<(f64, u32)> = topn
+                    .into_sorted_vec()
+                    .into_iter()
+                    .skip(from)
+                    .take(size)
+                    .collect();
+                let winner_ids: Vec<u32> = window.iter().map(|(_, id)| *id).collect();
+                #[cfg(all(test, target_os = "linux"))]
+                window_timer.finish();
+                #[cfg(all(test, target_os = "linux"))]
+                let hydrate_timer = fuzzy_disk_profile::Phase::Hydrate.start();
+                let hydrated = if winner_ids.is_empty() {
+                    Vec::new()
+                } else {
+                    reader.documents_by_internal_ids(&winner_ids)
+                };
+                let hits: Vec<_> = window
+                    .iter()
+                    .zip(hydrated)
+                    .map(|((score, _), doc)| {
+                        build_hit(
+                            &doc,
+                            request.source.as_ref(),
+                            Some(*score),
+                            request.highlight.as_ref(),
+                            request.query.as_ref(),
+                        )
+                    })
+                    .collect();
+                let total_summary = resolve_total_hits(total, request.track_total_hits.as_ref());
+                let mut response = build_search_response_with_total(
+                    hits,
+                    total_summary,
+                    started_at.elapsed().as_millis() as u64,
+                );
+                response.hits.max_score = (total > 0).then_some(max_score);
+                #[cfg(all(test, target_os = "linux"))]
+                hydrate_timer.finish();
+                metrics::histogram!("surch_dbg_generic_score_us")
+                    .record(t_gscore.elapsed().as_micros() as f64);
+                #[cfg(all(test, target_os = "linux"))]
+                if profile.measures_postings() {
+                    fuzzy_disk_profile::measure_postings(&scoring_context, &ids)?;
                 }
-                topn.push((score, id));
-            }
-            let window: Vec<(f64, u32)> = topn
-                .into_sorted_vec()
-                .into_iter()
-                .skip(from)
-                .take(size)
-                .collect();
-            let winner_ids: Vec<u32> = window.iter().map(|(_, id)| *id).collect();
-            let hydrated = if winner_ids.is_empty() {
-                Vec::new()
-            } else {
-                reader.documents_by_internal_ids(&winner_ids)
-            };
-            let hits: Vec<_> = window
-                .iter()
-                .zip(hydrated)
-                .map(|((score, _), doc)| {
-                    build_hit(
-                        &doc,
-                        request.source.as_ref(),
-                        Some(*score),
-                        request.highlight.as_ref(),
-                        request.query.as_ref(),
-                    )
-                })
-                .collect();
-            let total_summary = resolve_total_hits(total, request.track_total_hits.as_ref());
-            let mut response = build_search_response_with_total(
-                hits,
-                total_summary,
-                started_at.elapsed().as_millis() as u64,
-            );
-            response.hits.max_score = (total > 0).then_some(max_score);
-            metrics::histogram!("surch_dbg_generic_score_us")
-                .record(t_gscore.elapsed().as_micros() as f64);
-            Ok(Some(response))
-        },
-    )
+                Ok(Some(response))
+            },
+        )
+    };
+    #[cfg(all(test, target_os = "linux"))]
+    return fuzzy_disk_profile::with_score_decode_counts(score);
+    #[cfg(not(all(test, target_os = "linux")))]
+    score()
 }
 
 #[cfg(test)]
@@ -7229,7 +7295,7 @@ fn score_for_query(
     let _ = query;
     let plan = ctx.plan.as_ref().expect("scoring plan");
     Ok(f64::from(
-        plan_score(
+        plan_score::<0>(
             &plan.root,
             internal_doc_id,
             ctx,
@@ -7817,7 +7883,7 @@ fn has_scorer(node: &ScoreNode) -> bool {
     }
 }
 
-fn term_node_score(
+fn term_node_score<const PROFILE: u8>(
     ctx: &SearchScoringContext<'_>,
     weights: &[TermWeight],
     term: &TermNode,
@@ -7833,6 +7899,10 @@ fn term_node_score(
         return Ok(weight.and_then(|weight| weight.score(ctx, 1, doc)));
     }
     let freq = ctx.term_frequency(postings, doc)?;
+    #[cfg(all(test, target_os = "linux"))]
+    if PROFILE == 2 {
+        fuzzy_disk_profile::record_frequency(freq);
+    }
     Ok(weight.and_then(|weight| weight.score(ctx, freq, doc)))
 }
 
@@ -7856,7 +7926,7 @@ fn term_node_score(
 /// * MUST + SHOULD: msm > 0 => `ConjunctionScorer([req, opt])` (double sum of
 ///   two floats), msm == 0 => `ReqOptSumScorer` (`float` addition). Both are
 ///   the correctly rounded `req + opt`.
-fn plan_score(
+fn plan_score<const PROFILE: u8>(
     node: &ScoreNode,
     doc: u32,
     ctx: &SearchScoringContext<'_>,
@@ -7865,11 +7935,13 @@ fn plan_score(
     required: bool,
 ) -> Result<Option<f32>, OpenSearchError> {
     match node {
-        ScoreNode::Term(term) => term_node_score(ctx, weights, term, doc, required),
+        ScoreNode::Term(term) => term_node_score::<PROFILE>(ctx, weights, term, doc, required),
         ScoreNode::DisMax(disjuncts) => {
             let mut best = None;
             for clause in disjuncts {
-                if let Some(score) = plan_score(clause, doc, ctx, weights, source, false)? {
+                if let Some(score) =
+                    plan_score::<PROFILE>(clause, doc, ctx, weights, source, false)?
+                {
                     best = Some(best.map_or(score, |previous| f32::max(previous, score)));
                 }
             }
@@ -7879,12 +7951,12 @@ fn plan_score(
             if required {
                 return Ok(Some(0.0));
             }
-            Ok(plan_score(inner, doc, ctx, weights, source, false)?.map(|_| 0.0))
+            Ok(plan_score::<PROFILE>(inner, doc, ctx, weights, source, false)?.map(|_| 0.0))
         }
         ScoreNode::MatchAll { boost } => Ok(Some(*boost)),
         ScoreNode::MatchNone => Ok(None),
         ScoreNode::Bool(bool_node) => {
-            bool_node_score(bool_node, doc, ctx, weights, source, required)
+            bool_node_score::<PROFILE>(bool_node, doc, ctx, weights, source, required)
         }
         ScoreNode::FunctionScore {
             inner,
@@ -7892,7 +7964,9 @@ fn plan_score(
             score_mode,
             boost_mode,
         } => {
-            let Some(sub_score) = plan_score(inner, doc, ctx, weights, source, required)? else {
+            let Some(sub_score) =
+                plan_score::<PROFILE>(inner, doc, ctx, weights, source, required)?
+            else {
                 return Ok(None);
             };
             if functions.is_empty() {
@@ -7931,7 +8005,7 @@ fn plan_score(
     }
 }
 
-fn bool_node_score(
+fn bool_node_score<const PROFILE: u8>(
     node: &BoolNode,
     doc: u32,
     ctx: &SearchScoringContext<'_>,
@@ -7941,7 +8015,7 @@ fn bool_node_score(
 ) -> Result<Option<f32>, OpenSearchError> {
     let mut must_sum = 0.0_f64;
     for clause in &node.must {
-        match plan_score(clause, doc, ctx, weights, source, required)? {
+        match plan_score::<PROFILE>(clause, doc, ctx, weights, source, required)? {
             Some(score) => must_sum += f64::from(score),
             None if required => must_sum += 0.0,
             None => return Ok(None),
@@ -7949,12 +8023,12 @@ fn bool_node_score(
     }
     if !required {
         for clause in &node.filter {
-            if plan_score(clause, doc, ctx, weights, source, false)?.is_none() {
+            if plan_score::<PROFILE>(clause, doc, ctx, weights, source, false)?.is_none() {
                 return Ok(None);
             }
         }
         for clause in &node.must_not {
-            if plan_score(clause, doc, ctx, weights, source, false)?.is_some() {
+            if plan_score::<PROFILE>(clause, doc, ctx, weights, source, false)?.is_some() {
                 return Ok(None);
             }
         }
@@ -7967,6 +8041,9 @@ fn bool_node_score(
         node.minimum_should_match
     };
     let should_required = required && should_count > 0 && effective_msm == should_count;
+    #[cfg(all(test, target_os = "linux"))]
+    let optional_timer =
+        (PROFILE != 0 && has_required && should_count > 0).then(fuzzy_disk_profile::start_optional);
     // Optional part: one `double` accumulator over the matching SHOULD
     // clauses (DisjunctionSumScorer.java:38-43, WANDScorer.java:522-529).
     let (mut should_sum, mut should_matches) =
@@ -7978,7 +8055,8 @@ fn bool_node_score(
                 let mut sum = 0.0_f64;
                 let mut matches = 0_usize;
                 for term in &node.should_terms {
-                    if let Some(score) = term_node_score(ctx, weights, term, doc, should_required)?
+                    if let Some(score) =
+                        term_node_score::<PROFILE>(ctx, weights, term, doc, should_required)?
                     {
                         sum += f64::from(score);
                         matches += 1;
@@ -7988,10 +8066,16 @@ fn bool_node_score(
             }
         };
     for clause in &node.should {
-        if let Some(score) = plan_score(clause, doc, ctx, weights, source, should_required)? {
+        if let Some(score) =
+            plan_score::<PROFILE>(clause, doc, ctx, weights, source, should_required)?
+        {
             should_sum += f64::from(score);
             should_matches += 1;
         }
+    }
+    #[cfg(all(test, target_os = "linux"))]
+    if let Some(timer) = optional_timer {
+        fuzzy_disk_profile::finish_optional(timer);
     }
     if !required && should_matches < effective_msm {
         return Ok(None);
