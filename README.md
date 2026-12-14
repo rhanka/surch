@@ -106,7 +106,7 @@ cosign verify ghcr.io/rhanka/surch:<tag> \
 ```
 
 `<tag>` can be any tag produced by the release workflow (semver
-`X.Y.Z`, short `X.Y`, major `X`, or `sha-<short>`). All tags resolve to
+`X.Y.Z`, short `X.Y`, major `X`, or `sha-<full sha>`). All tags resolve to
 the same signed manifest digest.
 
 ### Static binaries (minisign)

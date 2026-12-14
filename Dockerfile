@@ -3,7 +3,7 @@
 # Stage 2 (bench-driver): shell-capable CI/K8s benchmark tools.
 # Stage 3 (runtime): the owner's hardened ghcr.io/rhanka/base/cc image
 # (apko + Wolfi, glibc track): no shell, no package manager, CA certificates,
-# non-root uid/gid 65532, and a tiny base (apko size budget: 6 MB).
+# non-root uid/gid 65532, and a small base image.
 #
 # The runtime ships on the owner's hardened base images
 # (https://github.com/rhanka/base-images), always pinned by digest: the
@@ -60,8 +60,10 @@ RUN cargo build --release --locked -p surch-api -p surch-demo --bins
 #   - bash: every script in scripts/bench/ shipped here starts with
 #     `#!/usr/bin/env bash` and uses bash syntax (`<<<` here-strings,
 #     `set -o pipefail`), so the stage cannot drop bash.
-#   - gawk: absent from toolbox (Debian already resolves `awk` to mawk, not
-#     gawk, so this one is not a runtime dependency of the current scripts).
+#   - gawk: absent from toolbox. This stage installs gawk on purpose: gawk
+#     wins the Debian `awk` alternative, so `awk` in this image is GNU awk,
+#     which the bench scripts rely on (see the `split()` note in
+#     `trec-covid-ndcg.sh`). toolbox only ships busybox `awk`.
 # Switch to ghcr.io/rhanka/base/toolbox:1@sha256:<digest> once base-images
 # ships a toolbox variant with bash, or the bench scripts are rewritten for
 # busybox sh. See docs/ops/base-images.md.

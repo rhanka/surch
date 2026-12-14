@@ -31,16 +31,17 @@ only OpenSSL-based clients scan.
 
 ## Digest pinning rule
 
-- A shipped `FROM` names the moving tag for humans **and** a digest:
+- A `FROM` that ships names the moving tag for humans **and** a digest:
   `ghcr.io/rhanka/base/cc:glibc@sha256:…`. Docker resolves the digest, so a
-  moved tag can never smuggle a different image into a build.
-- The digest is the authority; the tag (`glibc`, `1`, `26`) is for humans. Each
-  rollout also leaves a `glibc-<short>` and a `sha256-<digest>` tag behind, and
-  the moving tag tracks the newest published build, so tag and `rollout.json`
-  can legitimately disagree (observed 2026-12-14 on `cc`: `:glibc` resolved to
-  `sha256:f092…`, while `rollout.json` `current.cc` still listed
-  `sha256:aae4…`). That drift is exactly why the build pins the digest and
-  never the tag.
+  moved tag can never smuggle a different image into a build. Today this
+  covers the `runtime` stage only: `bench-driver` still pulls
+  `debian:bookworm-slim` by tag, until it can move to `base/toolbox` (see Open
+  items).
+- The digest is the authority; the tag is for humans. `rollout.json` records
+  `current.<image>` as `ref`, `track` (the moving tag: `glibc` for `cc`, `1`
+  for `toolbox`, `26` for `node`), `digest`, `lockSha256`, `since` and
+  `rollout`. Every entry in `rollouts[]` moves that `track` to a new digest,
+  which is exactly why the build pins the digest and never the tag.
 - Single source of truth: `current.<image>.digest` in
   [`rollout.json`](https://raw.githubusercontent.com/rhanka/base-images/main/rollout.json).
   `images/*/apko.yaml` and `images/*/apko.lock.json` describe what an image
@@ -101,9 +102,11 @@ cosign verify-attestation --type spdxjson "$IMAGE@$ARCH_DIGEST" \
   --certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER"
 ```
 
-Expected: `Verified OK` for the signature, one attestation per `verify-attestation`
-call, and `certificate-identity` equal to the base-images `build.yml` on `main`.
-Any other identity means the digest was not produced by the owner's pipeline.
+Expected: `Verified OK` for the signature. A `verify-attestation` call prints no
+`Verified OK`: when the attestation verifies it exits 0 and prints the verified
+in-toto statement (one statement per call), and a mismatch is a non-zero exit.
+`certificate-identity` must equal the base-images `build.yml` on `main`. Any
+other identity means the digest was not produced by the owner's pipeline.
 
 ## Tags published by `docker-build.yml`
 
@@ -115,6 +118,13 @@ Any other identity means the digest was not produced by the owner's pipeline.
 
 `dev` / `bench-dev` are moving tags for pre-prod verification only; versions
 and K8s manifests pin `sha-<full sha>` / `bench-sha-<full sha>`.
+
+`sha-<full sha>` has more than one writer: `docker-build.yml` on `main` pushes
+and manual runs, and `release.yml` on `v*.*.*` tags, where it publishes the
+same `sha-<full sha>` on the multi-arch, cosign-signed runtime image. Those
+tags are immutable by convention only: neither the registry nor the signature
+stops a republish, so a consumer that needs strict immutability pins the
+manifest digest (`ghcr.io/rhanka/surch@sha256:…`) instead of the tag.
 
 ## Open items
 
