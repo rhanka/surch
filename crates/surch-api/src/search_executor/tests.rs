@@ -7,11 +7,18 @@ use std::{
     task::{Context, Waker},
 };
 
-use axum::{body::to_bytes, extract::State, http::StatusCode};
+use axum::{
+    body::{to_bytes, Body},
+    extract::{Path, Query, State},
+    http::{Request, StatusCode},
+};
+use futures_util::FutureExt;
 use serde_json::{json, Value};
+use tower::ServiceExt;
 
 use super::*;
 use crate::{
+    msearch::{index_msearch_state_handler, run_items},
     search::{parse_search_request, run_search_with_context},
     state::{DocumentWriteOperation, DocumentWriteResult},
     AppRouterState,
@@ -22,7 +29,7 @@ const WAIT: Duration = Duration::from_secs(10);
 fn executor(workers: usize, queue_capacity: usize, queue_bytes: usize) -> SearchExecutor {
     SearchExecutor::new(Config {
         workers: NonZeroUsize::new(workers).unwrap(),
-        queue_capacity,
+        queue_capacity: Some(queue_capacity),
         queue_bytes,
     })
 }
@@ -42,12 +49,474 @@ fn hold_worker(executor: &SearchExecutor) -> (mpsc::Sender<()>, impl Future<Outp
     (release, async move { active.await.unwrap() })
 }
 
+fn assert_pending<F: Future>(future: Pin<&mut F>) {
+    assert!(future
+        .poll(&mut Context::from_waker(Waker::noop()))
+        .is_pending());
+}
+
+async fn read_json(response: Response) -> Value {
+    serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn msearch_items_complete_out_of_order_within_the_envelope_bound() {
+    let state = AppRouterState::default().app;
+    state.set_search_executor_for_test(executor(3, 2, DEFAULT_QUEUE_BYTES));
+    let (_, reservation) = execute_msearch_envelope(&state, 40, |_| Ok(()))
+        .await
+        .unwrap();
+    let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+    let (releases, gates): (Vec<_>, Vec<_>) = (0..4).map(|_| mpsc::channel()).unzip();
+
+    let mut batch = Box::pin(run_items(
+        gates.into_iter().enumerate().collect(),
+        2,
+        false,
+        reservation,
+        |(item, gate), admission| {
+            let started = started.clone();
+            execute_msearch_item(&state, admission, move |_| {
+                started.send(item).unwrap();
+                gate.recv_timeout(WAIT).unwrap();
+                Ok(json!(item))
+            })
+        },
+    ));
+    assert_pending(batch.as_mut());
+    let first = tokio::time::timeout(WAIT, starts.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let second = tokio::time::timeout(WAIT, starts.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.min(second), 0);
+    assert_eq!(first.max(second), 1);
+    {
+        let queue = state.search_executor().shared.queue.lock().unwrap();
+        assert_eq!(queue.active, 2);
+        assert!(queue.ready.is_empty());
+        assert!(queue.waiting.is_empty());
+        assert_eq!(queue.reserved_bytes, 40);
+    }
+    releases[1].send(()).unwrap();
+    for (next, release) in releases.iter().enumerate().skip(2) {
+        tokio::select! {
+            started = starts.recv() => assert_eq!(started, Some(next)),
+            _ = &mut batch => panic!("the first child is still running"),
+            _ = tokio::time::sleep(WAIT) => panic!("finished child must make room for the next one"),
+        }
+        assert_eq!(
+            state
+                .search_executor()
+                .shared
+                .queue
+                .lock()
+                .unwrap()
+                .reserved_bytes,
+            40
+        );
+        release.send(()).unwrap();
+    }
+    releases[0].send(()).unwrap();
+    assert_eq!(
+        tokio::time::timeout(WAIT, batch).await.unwrap(),
+        vec![json!(0), json!(1), json!(2), json!(3)]
+    );
+    let queue = state.search_executor().shared.queue.lock().unwrap();
+    assert_eq!(queue.reserved_bytes, 0);
+    assert_eq!(queue.batches, 0);
+}
+
+fn post(router: &axum::Router, path: &str, body: String) -> impl Future<Output = Response> {
+    let response = router
+        .clone()
+        .oneshot(Request::post(path).body(Body::from(body)).unwrap());
+    async move { response.await.unwrap() }
+}
+
+const QUEUE_DELAY: Duration = Duration::from_millis(30);
+
+#[tokio::test]
+async fn excess_msearch_envelopes_get_global_rejections_and_leave_a_unit_slot() {
+    const BATCH: &str = "{}\n{}\n";
+    // In the first case the batch side is full. In the second it has
+    // another slot, but the next body would exceed the shared byte budget.
+    for (capacity, budget, limit) in [
+        (3, 20, "queue capacity [3]"),
+        (4, 14, "queue byte budget [14] bytes"),
+    ] {
+        let shared = AppRouterState::default();
+        let state = shared.app.clone();
+        state.set_search_executor_for_test(executor(1, capacity, budget));
+        state.index_document("products", "sku-1", json!({"name": "desk"}));
+        let router = crate::app_router_with_state(shared);
+        let executor = state.search_executor();
+        let (release, worker) = hold_worker(executor);
+        let mut admitted = Vec::new();
+
+        for _ in 0..8 {
+            let mut envelope = Box::pin(post(&router, "/products/_msearch", BATCH.to_owned()));
+            match envelope.as_mut().now_or_never() {
+                None => admitted.push(envelope),
+                Some(response) => assert_search_rejection(response, limit).await,
+            }
+            let queue = executor.shared.queue.lock().unwrap();
+            assert_eq!(queue.waiting.len(), admitted.len());
+            assert_eq!(queue.batches, admitted.len());
+            assert_eq!(queue.reserved_bytes, admitted.len() * BATCH.len());
+            assert!(queue.reserved_bytes <= budget);
+        }
+        assert_eq!(admitted.len(), 2);
+
+        let mut unit = Box::pin(post(&router, "/products/_search", "{}".to_owned()));
+        assert_pending(unit.as_mut());
+        assert_eq!(executor.shared.queue.lock().unwrap().reserved_bytes, 14);
+
+        drop(admitted);
+        {
+            let queue = executor.shared.queue.lock().unwrap();
+            assert_eq!(queue.waiting.len(), 1);
+            assert_eq!(queue.batches, 0);
+            assert_eq!(queue.reserved_bytes, 2);
+        }
+        release.send(()).unwrap();
+        assert_eq!(worker.await.status(), StatusCode::OK);
+        assert_eq!(
+            tokio::time::timeout(WAIT, unit).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(executor.shared.queue.lock().unwrap().reserved_bytes, 0);
+    }
+}
+
+async fn assert_search_rejection(response: Response, limit: &str) {
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let cause = json!({
+        "type": "es_rejected_execution_exception",
+        "reason": format!("rejected execution on surch/search: {limit}"),
+    });
+    assert_eq!(
+        read_json(response).await,
+        json!({
+            "error": {"root_cause": [cause.clone()], "type": cause["type"], "reason": cause["reason"]},
+            "status": 429,
+        })
+    );
+}
+
+#[tokio::test]
+async fn parsed_envelopes_keep_their_count_reservation_with_an_idle_worker() {
+    for capacity in [0, 1] {
+        let shared = AppRouterState::default();
+        let state = shared.app.clone();
+        state.set_search_executor_for_test(executor(1, capacity, DEFAULT_QUEUE_BYTES));
+        let router = crate::app_router_with_state(shared);
+        let (_, reservation) = execute_msearch_envelope(&state, 6, |_| Ok(()))
+            .await
+            .unwrap();
+        {
+            let queue = state.search_executor().shared.queue.lock().unwrap();
+            assert_eq!(queue.batches, 1);
+            assert_eq!(queue.active, 0);
+            assert!(queue.waiting.is_empty());
+        }
+
+        let mut excess = Box::pin(post(&router, "/products/_msearch", "{}\n{}\n".to_owned()));
+        let response = excess
+            .as_mut()
+            .now_or_never()
+            .expect("excess must not wait");
+        assert_search_rejection(response, &format!("queue capacity [{capacity}]")).await;
+        drop(reservation);
+        assert_eq!(
+            post(&router, "/products/_msearch", "{}\n{}\n".to_owned())
+                .await
+                .status(),
+            StatusCode::OK
+        );
+    }
+}
+
+#[tokio::test]
+async fn took_includes_queue_wait_on_cached_searches_scroll_pages_and_msearch() {
+    let shared = AppRouterState::default();
+    let state = shared.app.clone();
+    state.set_search_executor_for_test(executor(1, 2, DEFAULT_QUEUE_BYTES));
+    state.index_document("products", "sku-1", json!({"name": "desk"}));
+    state.index_document("products", "sku-2", json!({"name": "chair"}));
+    let router = crate::app_router_with_state(shared);
+    let cached = post(&router, "/products/_search", "{}".to_owned()).await;
+    assert_eq!(cached.status(), StatusCode::OK);
+    let initial_page = post(
+        &router,
+        "/products/_search?scroll=1m",
+        r#"{"size":1}"#.to_owned(),
+    )
+    .await;
+    assert_eq!(initial_page.status(), StatusCode::OK);
+    let first_page = read_json(initial_page).await;
+    let scroll_body = json!({"scroll":"1m", "scroll_id": first_page["_scroll_id"]}).to_string();
+
+    for (path, body) in [
+        ("/products/_search", "{}".to_owned()),
+        ("/products/_search?request_cache=false", "{}".to_owned()),
+        ("/_search/scroll", scroll_body),
+        ("/products/_msearch", "{}\n{}\n".to_owned()),
+    ] {
+        let (release, worker) = hold_worker(state.search_executor());
+        let mut response = Box::pin(post(&router, path, body));
+        assert_pending(response.as_mut());
+        tokio::time::sleep(QUEUE_DELAY).await;
+        release.send(()).unwrap();
+        assert_eq!(worker.await.status(), StatusCode::OK);
+        let response = tokio::time::timeout(WAIT, response).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let took = read_json(response).await["took"].as_u64().unwrap();
+        assert!(
+            took >= QUEUE_DELAY.as_millis() as u64,
+            "{path} took {took} ms"
+        );
+    }
+}
+
+// Queue the real envelope behind one worker, then hold that worker again
+// between parsing and polling the envelope's child jobs.
+async fn parsed_msearch_with_busy_worker(
+    state: &AppState,
+    concurrency: usize,
+    items: usize,
+) -> (
+    Pin<Box<impl Future<Output = Response>>>,
+    mpsc::Sender<()>,
+    PendingJob<Response>,
+) {
+    let executor = state.search_executor();
+    let (release_initial, initial) = hold_worker(executor);
+    let mut batch = Box::pin({
+        let state = state.clone();
+        async move {
+            index_msearch_state_handler(
+                State(state),
+                Path("products".to_owned()),
+                Query(
+                    [(
+                        "max_concurrent_searches".to_owned(),
+                        concurrency.to_string(),
+                    )]
+                    .into(),
+                ),
+                "{}\n{}\n".repeat(items),
+            )
+            .await
+            .into_response()
+        }
+    });
+    assert_pending(batch.as_mut());
+    let (release, gate) = mpsc::channel();
+    let (started, running) = oneshot::channel();
+    let worker = executor
+        .submit(
+            Endpoint::Search,
+            0,
+            Box::new(move |_| {
+                started.send(()).unwrap();
+                gate.recv_timeout(WAIT).unwrap();
+                StatusCode::OK.into_response()
+            }),
+        )
+        .unwrap();
+    release_initial.send(()).unwrap();
+    assert_eq!(initial.await.status(), StatusCode::OK);
+    tokio::time::timeout(WAIT, running).await.unwrap().unwrap();
+    (batch, release, worker)
+}
+
+#[tokio::test]
+async fn msearch_returns_item_rejections_inside_a_successful_envelope() {
+    crate::metrics::install_global().unwrap();
+    let state = AppRouterState::default().app;
+    state.set_search_executor_for_test(executor(1, 3, DEFAULT_QUEUE_BYTES));
+    state.index_document("products", "sku-1", json!({"name": "desk"}));
+    let (mut batch, release, worker) = parsed_msearch_with_busy_worker(&state, 4, 4).await;
+    assert_pending(batch.as_mut());
+    assert_eq!(
+        state
+            .search_executor()
+            .shared
+            .queue
+            .lock()
+            .unwrap()
+            .waiting
+            .len(),
+        2
+    );
+    tokio::time::sleep(QUEUE_DELAY).await;
+    release.send(()).unwrap();
+    assert_eq!(worker.await.unwrap().status(), StatusCode::OK);
+    let response = tokio::time::timeout(WAIT, batch).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = read_json(response).await;
+    let took = body["took"].as_u64().unwrap();
+    let items = body["responses"].as_array().unwrap();
+    assert_eq!(items.len(), 4);
+    for item in &items[..2] {
+        assert_eq!(item["status"], 200);
+        let item_took = item["took"].as_u64().unwrap();
+        assert!(item_took >= QUEUE_DELAY.as_millis() as u64);
+        assert!(item_took <= took);
+    }
+    for item in &items[2..] {
+        let cause = json!({
+            "type": "es_rejected_execution_exception",
+            "reason": "rejected execution on surch/search: queue capacity [3]",
+        });
+        assert_eq!(
+            item,
+            &json!({
+                "error": {"root_cause": [cause.clone()], "type": cause["type"], "reason": cause["reason"]},
+                "status": 429,
+            })
+        );
+    }
+
+    let response = crate::metrics::prometheus_handler().await;
+    let metrics = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let metrics = std::str::from_utf8(&metrics).unwrap();
+    for outcome in ["admitted", "rejected"] {
+        assert!(metrics.lines().any(|line| {
+            line.starts_with("surch_msearch_items_total{")
+                && line.contains("endpoint=\"_msearch\"")
+                && line.contains(&format!("outcome=\"{outcome}\""))
+        }));
+    }
+}
+
+#[tokio::test]
+async fn dropping_an_msearch_envelope_holds_bytes_until_the_worker_drops_its_child() {
+    let state = AppRouterState::default().app;
+    state.set_search_executor_for_test(executor(1, 3, DEFAULT_QUEUE_BYTES));
+    let (mut batch, release, worker) = parsed_msearch_with_busy_worker(&state, 2, 50).await;
+    assert_pending(batch.as_mut());
+    let executor = state.search_executor();
+    let (release_child, child_gate) = mpsc::channel();
+    let (started, child_running) = oneshot::channel();
+    let (done, child_done) = oneshot::channel();
+    {
+        let mut queue = executor.shared.queue.lock().unwrap();
+        assert_eq!(queue.waiting.len(), 2);
+        assert_eq!(queue.reserved_bytes, 300);
+        let child = queue.waiting.front_mut().unwrap();
+        let run = std::mem::replace(&mut child.run, Box::new(|_, _, _| unreachable!()));
+        child.run = Box::new(move |shared, submitted_at, batch| {
+            started.send(()).unwrap();
+            child_gate.recv_timeout(WAIT).unwrap();
+            run(shared, submitted_at, batch);
+            done.send(()).unwrap();
+        });
+    }
+    release.send(()).unwrap();
+    assert_eq!(worker.await.unwrap().status(), StatusCode::OK);
+    tokio::time::timeout(WAIT, child_running)
+        .await
+        .unwrap()
+        .unwrap();
+
+    drop(batch);
+    {
+        let queue = executor.shared.queue.lock().unwrap();
+        assert!(queue.waiting.is_empty());
+        assert_eq!(queue.reserved_bytes, 300);
+        assert_eq!(queue.batches, 1);
+        assert_eq!(queue.active, 1);
+    }
+    release_child.send(()).unwrap();
+    tokio::time::timeout(WAIT, child_done)
+        .await
+        .unwrap()
+        .unwrap();
+    let queue = executor.shared.queue.lock().unwrap();
+    assert_eq!(queue.reserved_bytes, 0);
+    assert_eq!(queue.batches, 0);
+}
+
+#[tokio::test]
+async fn default_concurrency_child_waits_with_its_envelopes_reservation() {
+    let state = AppRouterState::default().app;
+    state.set_search_executor_for_test(executor(1, 1, 6));
+    let (_, reservation) = execute_msearch_envelope(&state, 6, |_| Ok(()))
+        .await
+        .unwrap();
+    let executor = state.search_executor();
+    let (release, worker) = hold_worker(executor);
+    let mut batch = Box::pin(run_items(
+        vec![()],
+        1,
+        true,
+        reservation,
+        |(), admission| execute_msearch_item(&state, admission, |_| Ok(json!(200))),
+    ));
+    assert_pending(batch.as_mut());
+    {
+        let queue = executor.shared.queue.lock().unwrap();
+        assert!(queue.waiting.is_empty());
+        assert_eq!(queue.reserved_bytes, 6);
+        assert_eq!(queue.batches, 1);
+    }
+    release.send(()).unwrap();
+    assert_eq!(worker.await.status(), StatusCode::OK);
+    assert_eq!(
+        tokio::time::timeout(WAIT, batch).await.unwrap(),
+        vec![json!(200)]
+    );
+    assert_eq!(executor.shared.queue.lock().unwrap().reserved_bytes, 0);
+}
+
+#[tokio::test]
+async fn workers_skip_abandoned_items_even_before_their_receivers_close() {
+    let state = AppRouterState::default().app;
+    state.set_search_executor_for_test(executor(1, 2, DEFAULT_QUEUE_BYTES));
+    let (_, reservation) = execute_msearch_envelope(&state, 4, |_| Ok(()))
+        .await
+        .unwrap();
+    let (release, active) = hold_worker(state.search_executor());
+    let abandoned = Arc::new(AtomicBool::new(false));
+    let ran = Arc::new(AtomicBool::new(false));
+    let mut item = Box::pin(execute_msearch_item(
+        &state,
+        BatchItemAdmission {
+            use_default_concurrency: false,
+            abandoned: Arc::clone(&abandoned),
+            reservation,
+        },
+        {
+            let ran = Arc::clone(&ran);
+            move |_| {
+                ran.store(true, Ordering::Relaxed);
+                Ok(())
+            }
+        },
+    ));
+    assert_pending(item.as_mut());
+    abandoned.store(true, Ordering::Release);
+    release.send(()).unwrap();
+    assert_eq!(active.await.status(), StatusCode::OK);
+    let result = tokio::time::timeout(WAIT, item.as_mut()).await.unwrap();
+    assert!(result.is_err());
+    assert!(!ran.load(Ordering::Relaxed));
+}
+
 async fn wait_for_queue(executor: &SearchExecutor, active: usize, waiting: usize) {
     tokio::time::timeout(WAIT, async {
         loop {
             {
                 let queue = executor.shared.queue.lock().unwrap();
-                if queue.active == active && queue.waiting.len() == waiting {
+                if queue.active == active
+                    && queue.ready.is_empty()
+                    && queue.waiting.len() == waiting
+                {
                     return;
                 }
             }
@@ -296,8 +765,8 @@ async fn errors_and_panics_reuse_the_execution_slot() {
         .submit(Endpoint::Search, 0, Box::new(|_| panic!("search failure")))
         .unwrap();
     assert_eq!(
-        panicked.await.unwrap().status(),
-        StatusCode::INTERNAL_SERVER_ERROR
+        panicked.await.unwrap_err().status,
+        StatusCode::INTERNAL_SERVER_ERROR.as_u16()
     );
 
     let recovered = executor

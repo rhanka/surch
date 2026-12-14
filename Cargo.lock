@@ -3216,6 +3216,7 @@ dependencies = [
  "criterion",
  "flate2",
  "fst",
+ "futures-util",
  "libc",
  "matchid-replay",
  "metrics",

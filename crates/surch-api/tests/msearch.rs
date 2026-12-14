@@ -29,8 +29,8 @@ async fn index_doc(router: &Router, index: &str, id: &str, source: &str) {
     assert_eq!(response.status(), StatusCode::CREATED);
 }
 
-async fn post_msearch(router: &Router, path: &str, body: String) -> serde_json::Value {
-    let response = router
+async fn msearch_request(router: &Router, path: &str, body: String) -> axum::response::Response {
+    router
         .clone()
         .oneshot(
             Request::builder()
@@ -41,9 +41,47 @@ async fn post_msearch(router: &Router, path: &str, body: String) -> serde_json::
                 .expect("request should build"),
         )
         .await
-        .expect("router should respond");
+        .expect("router should respond")
+}
+
+async fn post_msearch(router: &Router, path: &str, body: String) -> serde_json::Value {
+    let response = msearch_request(router, path, body).await;
     assert_eq!(response.status(), StatusCode::OK);
     response_json(response).await
+}
+
+#[tokio::test]
+async fn msearch_rejects_invalid_max_concurrent_searches_with_the_es_error_shape() {
+    let router = app_router();
+    for path in ["/_msearch", "/products/_msearch"] {
+        for value in ["0", "-1", "abc", "1.5", "2147483648", ""] {
+            let response = msearch_request(
+                &router,
+                &format!("{path}?max_concurrent_searches={value}"),
+                "{\"index\":\"products\"}\n{}\n".to_owned(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let body = response_json(response).await;
+            assert_eq!(body["status"], 400);
+            let error = &body["error"];
+            assert_eq!(error["type"], "illegal_argument_exception");
+            assert_eq!(error["root_cause"][0]["type"], error["type"]);
+            assert_eq!(error["root_cause"][0]["reason"], error["reason"]);
+            if matches!(value, "0" | "-1") {
+                assert_eq!(
+                    error["reason"],
+                    "maxConcurrentSearchRequests must be positive"
+                );
+            } else {
+                assert_eq!(
+                    error["reason"],
+                    format!("Failed to parse int parameter [max_concurrent_searches] with value [{value}]")
+                );
+                assert_eq!(error["caused_by"]["type"], "number_format_exception");
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -58,7 +96,7 @@ async fn msearch_returns_one_response_per_query_pair() {
                 {\"query\":{\"term\":{\"name\":\"desk\"}}}\n"
         .to_owned();
 
-    let response = post_msearch(&router, "/_msearch", body).await;
+    let response = post_msearch(&router, "/_msearch?max_concurrent_searches=2", body).await;
     let responses = response["responses"].as_array().expect("responses array");
 
     assert_eq!(responses.len(), 2);
