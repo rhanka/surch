@@ -327,6 +327,165 @@ fn name_query(value: &Name, fuzzy: bool, must: bool) -> Value {
     }
 }
 
+#[tokio::test]
+async fn nested_should_counts_direct_clauses_after_fuzzy_expansion() {
+    let name = name_query(
+        &Name {
+            first: Some("zulvex"),
+            last: Some("qqqqqq"),
+            legal: Some("xxxxxx"),
+        },
+        true,
+        true,
+    );
+    let branches = name["bool"]["should"][0]["bool"]["should"]
+        .as_array()
+        .unwrap();
+    let required = [
+        json!({"match": {"SEXE": "M"}}),
+        fuzzy_should_term_query("DATE_NAISSANCE", "19700101", true),
+        fuzzy_should_term_query("COMMUNE_NAISSANCE", "vorthex", true),
+    ];
+    let with_names = |names: &Value| {
+        let mut must = required.to_vec();
+        must.push(names.clone());
+        json!({"bool": {"must": must}})
+    };
+    let full_query = with_names(&name);
+    // A match-all child cannot provide a postings set. Putting it under
+    // the last name branch makes the resolver leave MSM to hit verification.
+    let mut verify_topk = full_query.clone();
+    let last = &mut verify_topk["bool"]["must"][3]["bool"]["should"][0]["bool"]["should"][2];
+    *last = json!({"bool": {"minimum_should_match": 2, "should": [last, {"match_all": {}}]}});
+    // Exists is evaluated on _source and also rules out the exact top-K gate.
+    let mut verify_general = full_query.clone();
+    verify_general["bool"]["must"][3]["bool"]["should"][0]["bool"]["should"][2] =
+        json!({"exists": {"field": "absent"}});
+    // Resolve no candidates or fuzzy expansions before the full scan.
+    let full_scan = json!({"bool": {"should": [{"exists": {"field": "absent"}}, full_query]}});
+    let indices = [INDEX.to_owned()];
+
+    for (layout, count) in [
+        (Layout::SingleRam, 1),
+        (Layout::SingleRam, 70),
+        (Layout::DiskBacked, 70),
+    ] {
+        let mut docs = Vec::new();
+        let mut expected = BTreeSet::new();
+        for n in 0..count {
+            let mut source = json!({
+                "UID": format!("keep-{n:03}"), "SEXE": "M", "DATE_NAISSANCE": "19700101",
+                "COMMUNE_NAISSANCE": "vorthex", "PRENOM": "wazmik", "PRENOMS": "zulvex",
+                "NOM": "qqqqqq"
+            });
+            let id = format!("keep-{n:03}");
+            expected.insert(id.clone());
+            docs.push((id, source.clone()));
+            let id = format!("drop-{n:03}");
+            source["UID"] = json!(id);
+            source["NOM"] = json!("yqqqqp");
+            docs.push((id, source));
+        }
+        // Every one-edit variant outranks the two-edit "yqqqqp" under
+        // AUTO's default 50 expansions. None passes the required SEXE clause.
+        for letter in ('a'..='z').filter(|&letter| letter != 'q') {
+            for variant in [format!("{letter}qqqqq"), format!("q{letter}qqqq")] {
+                docs.push((variant.clone(), json!({"NOM": variant, "SEXE": "F"})));
+            }
+        }
+        let (_router, state) = build(layout, &docs).await;
+        let execute = |body: &Value| {
+            let request = parse_search_request(&body.to_string()).unwrap();
+            serde_json::to_value(super::run_search_checked(&state, &indices, &request).unwrap())
+                .unwrap()
+        };
+        let search =
+            |query| execute(&json!({"query": query, "size": 200, "track_total_hits": true}));
+        assert_eq!(hit_ids(&search(with_names(&branches[0]))).len(), 2 * count);
+        assert_eq!(hit_ids(&search(with_names(&branches[1]))), expected);
+        assert!(hit_ids(&search(with_names(&branches[2]))).is_empty());
+
+        for (query, candidates_expected, score_topk, field_topk) in [
+            (&full_query, Some((count, true)), true, true),
+            (&verify_topk, Some((2 * count, false)), true, false),
+            (&verify_general, Some((2 * count, false)), false, false),
+            (&full_scan, None, false, false),
+        ] {
+            let parsed = super::parse_search_query(query).unwrap();
+            let ctx = super::CandidateCtx::new(&state, INDEX);
+            let candidates = super::posting_candidates(&ctx, &parsed, None)
+                .unwrap()
+                .map(|candidates| (candidates.ids.len(), candidates.exact));
+            assert_eq!(candidates, candidates_expected, "{layout:?}, {query}");
+            assert!(super::reduce_direct_must_conjunction(&parsed).is_none());
+            assert!(super::reduce_deces_conjunction(&parsed).is_none());
+
+            let wrapped = json!({"function_score": {"query": query}});
+            for (query, sort) in [query, &wrapped].into_iter().flat_map(|query| {
+                [json!([{"_score": "desc"}]), json!([{"UID": "asc"}])]
+                    .into_iter()
+                    .map(move |sort| (query, sort))
+            }) {
+                for min_score in [Some(0.0), None, Some(0.25)] {
+                    let mut body = json!({
+                        "query": query, "sort": sort, "size": 200, "track_total_hits": true
+                    });
+                    if let Some(min_score) = min_score {
+                        body["min_score"] = json!(min_score);
+                    }
+                    take_exact_bool_topk_served_for_test();
+                    take_field_sort_topk_served_for_test();
+                    take_full_scan_fallbacks_for_test();
+                    let response = execute(&body);
+                    assert_eq!(
+                        response["hits"]["total"],
+                        json!({"value": count, "relation": "eq"}),
+                        "{layout:?}, {body}"
+                    );
+                    assert_eq!(hit_ids(&response), expected, "{layout:?}, {body}");
+                    let by_score = sort[0].get("_score").is_some();
+                    assert_eq!(
+                        take_exact_bool_topk_served_for_test(),
+                        u64::from(by_score && score_topk)
+                    );
+                    assert_eq!(
+                        take_field_sort_topk_served_for_test(),
+                        u64::from(!by_score && field_topk)
+                    );
+                    assert_eq!(
+                        take_full_scan_fallbacks_for_test(),
+                        u64::from(candidates_expected.is_none())
+                    );
+
+                    let old_candidates = super::MAIN_CANDIDATES.replace(true);
+                    let old_scoring = super::MAIN_SCORING.replace(true);
+                    let reference = execute(&body);
+                    super::MAIN_SCORING.set(old_scoring);
+                    super::MAIN_CANDIDATES.set(old_candidates);
+                    let score_bits = |response: &Value| {
+                        response["hits"]["hits"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|hit| {
+                                (
+                                    hit["_id"].as_str().unwrap().to_owned(),
+                                    hit["_score"].as_f64().map(f64::to_bits),
+                                )
+                            })
+                            .collect::<BTreeMap<_, _>>()
+                    };
+                    assert_eq!(
+                        score_bits(&response),
+                        score_bits(&reference),
+                        "{layout:?}, {body}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Transformed date input (`dateRangeTransformMask`): one `YYYYMMDD` /
 /// `YYYYMM` / `YYYY` string, or a `[min, max]` pair with an open side.
 #[derive(Clone)]
