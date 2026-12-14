@@ -831,6 +831,8 @@ fn append_random_batch(state: &AppState, random: &mut Random, first: usize, coun
 
 fn check_scoring_batches(state: &AppState, random: &mut Random, layout: &str, stage: &str) {
     let indices = [INDEX.to_owned()];
+    let segmented_walk =
+        state.with_search_reader(INDEX, |reader| reader.unwrap().postings_disk_backed());
     for case in 0usize..36 {
         let token = random.pick(&["bat", "cat", "rat", "mat", "hat"]);
         let other = random.pick(&["cot", "cut", "dog", "fog", "log", "amber"]);
@@ -888,17 +890,22 @@ fn check_scoring_batches(state: &AppState, random: &mut Random, layout: &str, st
         }
         let request = parse_search_request(&body.to_string()).unwrap();
         let search = || run_search_checked(state, &indices, &request).unwrap().hits;
+        let context = format!("{layout} {stage}, case {case}: {body}");
+        DISK_SCORE_BATCHES.set(0);
         let reference = {
             set_fuzzy_batch_disabled_for_test(true);
             let hits = search();
             set_fuzzy_batch_disabled_for_test(false);
             hits
         };
-        assert_hits_and_score_bits(
-            &search(),
-            &reference,
-            &format!("{layout} {stage}, case {case}: {body}"),
-        );
+        assert_eq!(DISK_SCORE_BATCHES.get(), 0, "reference: {context}");
+        let hits = search();
+        if segmented_walk {
+            assert!(DISK_SCORE_BATCHES.get() >= 2, "batch boundary: {context}");
+        } else {
+            assert_eq!(DISK_SCORE_BATCHES.get(), 0, "single RAM segment: {context}");
+        }
+        assert_hits_and_score_bits(&hits, &reference, &context);
     }
 }
 
@@ -906,6 +913,7 @@ fn check_scoring_batches(state: &AppState, random: &mut Random, layout: &str, st
 fn term_at_a_time_scoring_preserves_hit_order_totals_and_score_bits() {
     // Cut through both postings blocks and segment boundaries.
     DISK_SCORE_BATCH_TEST_CHUNK.set(Some(97));
+    let docs_per_write = 768;
     for (disk, segmented, layout) in [
         (false, false, "RAM"),
         (false, true, "segmented RAM"),
@@ -925,7 +933,7 @@ fn term_at_a_time_scoring_preserves_hit_order_totals_and_score_bits() {
         let batch_count = if segmented { 3 } else { 1 };
         let mut random = Random(if disk { 51 } else { 28 });
         for batch in 0..batch_count {
-            append_random_batch(&state, &mut random, batch * 256, 256);
+            append_random_batch(&state, &mut random, batch * docs_per_write, docs_per_write);
         }
         // A refresh drops the indexing builder. The next write would
         // rebuild the whole index and bypass the tiered merge.
@@ -936,21 +944,14 @@ fn term_at_a_time_scoring_preserves_hit_order_totals_and_score_bits() {
         );
         let integrity = state.index_p2_integrity_metrics(INDEX).unwrap();
         assert_eq!(integrity.integrity_bytes > 0, disk, "{layout}");
-        DISK_SCORE_BATCHES.set(0);
         check_scoring_batches(&state, &mut random, layout, "before writes");
-        if disk || segmented {
-            assert!(
-                DISK_SCORE_BATCHES.get() >= 2,
-                "{layout} used no bounded walk"
-            );
-        }
 
-        let mut indexed = batch_count * 256;
+        let mut indexed = batch_count * docs_per_write;
         if segmented {
             state.set_merge_fanin_override(INDEX, 4);
             state.set_merge_max_docs_override(INDEX, None);
-            append_random_batch(&state, &mut random, indexed, 256);
-            indexed += 256;
+            append_random_batch(&state, &mut random, indexed, docs_per_write);
+            indexed += docs_per_write;
             // Four sealed segments became one, plus the empty active segment.
             assert_eq!(state.index_segment_count(INDEX), 2, "{layout} merged");
             state.refresh_index(INDEX);
@@ -972,6 +973,60 @@ fn term_at_a_time_scoring_preserves_hit_order_totals_and_score_bits() {
         check_scoring_batches(&state, &mut random, layout, "after deletes");
     }
     DISK_SCORE_BATCH_TEST_CHUNK.set(None);
+}
+
+#[test]
+fn term_at_a_time_scoring_releases_all_disk_cursors_on_fallback() {
+    let state = AppState::default();
+    let mut mapping = IndexMapping::new();
+    mapping.set_field_mapping("label", FieldMapping::new(FieldType::Text, None));
+    state.create_index(INDEX, Some(mapping), json!({}), Default::default());
+    state.set_postings_disk_enabled(INDEX, true);
+    state.set_flush_budget_bytes_override(INDEX, None);
+    let count = 330;
+    let writes = (0..count)
+        .map(|id| DocumentWriteOperation::Index {
+            index: INDEX.to_owned(),
+            id: id.to_string(),
+            source: json!({"label": if id % 2 == 0 { "cat bat bat" } else { "cat bat" }}),
+            status: 201,
+        })
+        .collect();
+    assert_eq!(state.apply_document_writes(writes).len(), count);
+    state.refresh_index(INDEX);
+
+    let body = json!({"query": {"bool": {
+        "must": [{"term": {"label": "cat"}}],
+        "should": [{"match": {"label": "bat cat"}}]
+    }}, "min_score": 0, "size": count, "track_total_hits": true});
+    let request = parse_search_request(&body.to_string()).unwrap();
+    let indices = [INDEX.to_owned()];
+    let search = || run_search_checked(&state, &indices, &request).unwrap().hits;
+
+    DISK_SCORE_BATCHES.set(0);
+    set_fuzzy_batch_disabled_for_test(true);
+    let reference = search();
+    set_fuzzy_batch_disabled_for_test(false);
+    assert_eq!(DISK_SCORE_BATCHES.get(), 0);
+    assert_eq!(reference.hits.len(), count);
+
+    // Both terms have postings on either side of candidate 97, inside the
+    // same 128-posting block. The required term also scores in the disjunction.
+    DISK_SCORE_BATCH_TEST_CHUNK.set(Some(97));
+    let hits = search();
+    assert_eq!(DISK_SCORE_BATCHES.get(), count.div_ceil(97));
+    assert_hits_and_score_bits(&hits, &reference, "postings span batch boundaries");
+
+    DISK_SCORE_BATCHES.set(0);
+    DISK_SCORE_BATCH_CURSORS_RELEASED.set(0);
+    // Fill the first chunk and visit one term in the second before declining.
+    DISK_SCORE_BATCH_TEST_DECLINE_AFTER.set(Some(3));
+    let hits = search();
+    DISK_SCORE_BATCH_TEST_DECLINE_AFTER.set(None);
+    DISK_SCORE_BATCH_TEST_CHUNK.set(None);
+    assert_eq!(DISK_SCORE_BATCHES.get(), 1);
+    assert_eq!(DISK_SCORE_BATCH_CURSORS_RELEASED.get(), 2);
+    assert_hits_and_score_bits(&hits, &reference, "fallback after a partial batch");
 }
 
 #[cfg(unix)]

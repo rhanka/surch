@@ -8168,7 +8168,9 @@ const FUZZY_BATCH_MIN_IDS: usize = 64;
 #[cfg(test)]
 thread_local! {
     static DISK_SCORE_BATCH_TEST_CHUNK: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static DISK_SCORE_BATCH_TEST_DECLINE_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static DISK_SCORE_BATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DISK_SCORE_BATCH_CURSORS_RELEASED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Test hook: disable the merged fuzzy pass (per-document reference).
     static FUZZY_BATCH_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -8920,6 +8922,18 @@ impl<'a> SearchScoringContext<'a> {
                 self.batch_ids.extend_from_slice(chunk);
                 self.group_batch = scores;
                 self.disk_batch = Some(batch);
+            } else {
+                self.batch_ids = Vec::new();
+                for cursor in self
+                    .terms
+                    .iter_mut()
+                    .filter_map(|term| term.cursor.as_mut())
+                {
+                    let _released = cursor.get_mut().clear_batch_postings();
+                    #[cfg(test)]
+                    DISK_SCORE_BATCH_CURSORS_RELEASED
+                        .set(DISK_SCORE_BATCH_CURSORS_RELEASED.get() + usize::from(_released));
+                }
             }
             #[cfg(all(test, target_os = "linux"))]
             timer.finish();
@@ -8952,6 +8966,13 @@ impl<'a> SearchScoringContext<'a> {
                 let Some(postings) = term.postings else {
                     continue;
                 };
+                #[cfg(test)]
+                if let Some(remaining) = DISK_SCORE_BATCH_TEST_DECLINE_AFTER.get() {
+                    if remaining == 0 {
+                        return Ok(false);
+                    }
+                    DISK_SCORE_BATCH_TEST_DECLINE_AFTER.set(Some(remaining - 1));
+                }
                 let weight = term.weight.map(|slot| &plan.weights[slot]);
                 // Add each leaf in precisely the score plan's clause order.
                 // The enclosing bool still combines its sub-scorers.
