@@ -1,8 +1,17 @@
 # Surch — multi-stage Dockerfile.
 # Stage 1 (builder): pin a slim Rust toolchain and produce release binaries.
 # Stage 2 (bench-driver): shell-capable CI/K8s benchmark tools.
-# Stage 3 (runtime): distroless cc-debian12 so the final image stays under
-# ~30 MB compressed and exposes a non-root user out of the box.
+# Stage 3 (runtime): the owner's hardened ghcr.io/rhanka/base/cc image
+# (apko + Wolfi, glibc track): no shell, no package manager, CA certificates,
+# non-root uid/gid 65532, and a small base image.
+#
+# The runtime ships on the owner's hardened base images
+# (https://github.com/rhanka/base-images), always pinned by digest: the
+# authoritative value is `current.<image>.digest` in rollout.json, the moving
+# tag (`glibc`) is for humans only. The bench-driver stage cannot move there
+# yet (see its TODO). The builder stage is build-only and never shipped, so it
+# keeps the official Rust image. Bump and verify procedure:
+# docs/ops/base-images.md. No stage installs or relies on a Python interpreter.
 #
 # Build:
 #   docker build -t ghcr.io/rhanka/surch:dev .
@@ -36,14 +45,28 @@ COPY crates ./crates
 COPY tests ./tests
 
 # Build release binaries; LTO + strip are already configured in the
-# workspace Cargo.toml. The distroless runtime only copies `surch-api`,
-# while the K8s benchmark driver copies the reporting binaries below.
+# workspace Cargo.toml. The runtime stage only copies `surch-api`, while
+# the K8s benchmark driver copies the reporting binaries below.
 RUN cargo build --release --locked -p surch-api -p surch-demo --bins
 
 # Bench driver stage: used only by K8s Jobs that need `/bin/sh`, curl,
 # wget, jq, awk, tar, and the benchmark/reporting tools. Keeping it
-# separate preserves the small distroless runtime image for the actual
-# API server.
+# separate preserves the small runtime image for the actual API server.
+#
+# TODO(base-images): this stage is still on debian:bookworm-slim. The owner's
+# ghcr.io/rhanka/base/toolbox:1 (busybox, curl, jq, s5cmd,
+# postgresql-18-client, ca-certificates-bundle, tzdata) does cover curl, jq,
+# ca-certificates, tar, wget and awk, but it has no equivalent for:
+#   - bash: every script in scripts/bench/ shipped here starts with
+#     `#!/usr/bin/env bash` and uses bash syntax (`<<<` here-strings,
+#     `set -o pipefail`), so the stage cannot drop bash.
+#   - gawk: absent from toolbox. This stage installs gawk on purpose: gawk
+#     wins the Debian `awk` alternative, so `awk` in this image is GNU awk,
+#     which the bench scripts rely on (see the `split()` note in
+#     `trec-covid-ndcg.sh`). toolbox only ships busybox `awk`.
+# Switch to ghcr.io/rhanka/base/toolbox:1@sha256:<digest> once base-images
+# ships a toolbox variant with bash, or the bench scripts are rewritten for
+# busybox sh. See docs/ops/base-images.md.
 FROM debian:bookworm-slim AS bench-driver
 
 RUN apt-get update \
@@ -97,9 +120,19 @@ RUN chmod 0755 \
 USER 65532:65532
 WORKDIR /work
 
-# Runtime stage: distroless gives us /etc/ssl/certs, /etc/passwd, and a
-# `nonroot` user (uid 65532). No shell, no package manager, no surface.
-FROM gcr.io/distroless/cc-debian12:nonroot AS runtime
+# Runtime stage: the owner's hardened base image for compiled binaries
+# (apko + Wolfi, `glibc` track). It plays the same role as the previous
+# distroless cc image: glibc, libgcc, libstdc++, libatomic, /etc/passwd with
+# uid 65532, and no shell, no package manager, no attack surface. Pinned by
+# digest: `current.cc.digest` in rhanka/base-images rollout.json.
+#
+# CA certificates: base/cc ships ca-certificates-bundle and sets
+# SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt, so outbound TLS (S3
+# snapshots, remote clusters) keeps a trust store. Surch links no OpenSSL
+# (reqwest/aws-sdk use rustls), and rustls-native-certs honours SSL_CERT_FILE;
+# the image does not ship the per-hash /etc/ssl/certs/<hash>.0 symlinks that
+# only OpenSSL-based clients read.
+FROM ghcr.io/rhanka/base/cc:glibc@sha256:aae4c61a350470f5fc43b3771e41374f3a3edd38302fac47fe586f6ba20a3478 AS runtime
 
 # OCI image labels per https://github.com/opencontainers/image-spec/blob/main/annotations.md
 LABEL org.opencontainers.image.title="surch" \
@@ -110,7 +143,9 @@ LABEL org.opencontainers.image.title="surch" \
 
 COPY --from=builder /usr/src/surch/target/release/surch-api /usr/local/bin/surch-api
 
-USER nonroot:nonroot
+# Numeric uid/gid on purpose: never depend on a `nonroot` name resolving in
+# /etc/passwd, whatever the base image ships.
+USER 65532:65532
 EXPOSE 7700
 # `MALLOC_CONF` is read by the jemalloc global allocator wired in
 # `crates/surch-api/src/main.rs` (Track A wp-a-perf-followups.md
