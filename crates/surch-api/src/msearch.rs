@@ -23,7 +23,9 @@ use surch_types::execution::ExecutionContext;
 use crate::{
     index::validate_index_name,
     search::{parse_search_request, run_search_with_context, validate_sort_fields},
-    search_executor::{execute_search_work, BatchItemAdmission, Endpoint},
+    search_executor::{
+        execute_msearch_envelope, execute_msearch_item, BatchItemAdmission, BatchReservation,
+    },
     state::AppState,
     OpenSearchError,
 };
@@ -68,7 +70,7 @@ async fn execute_msearch(
     let max_concurrent_searches =
         concurrency.unwrap_or_else(|| state.search_executor().default_msearch_concurrency());
 
-    let pairs = execute_search_work(state, Endpoint::MultiSearch, body.len(), None, move |_| {
+    let (pairs, reservation) = execute_msearch_envelope(state, body.len(), move |_| {
         parse_msearch_pairs(&body, default_index.as_deref())
     })
     .await?;
@@ -77,18 +79,15 @@ async fn execute_msearch(
         pairs,
         max_concurrent_searches,
         concurrency.is_none(),
+        reservation,
         |item, admission| {
             let submitted_at = Instant::now();
             let worker_state = state.for_bounded_search();
             // The envelope was admitted with the whole NDJSON body. Dispatch
             // moves an already-owned item into the queue without copying it.
-            execute_search_work(
-                state,
-                Endpoint::MultiSearchItem,
-                0,
-                Some(admission),
-                move |context| build_pair_response(&worker_state, item?, context, submitted_at),
-            )
+            execute_msearch_item(state, admission, move |context| {
+                build_pair_response(&worker_state, item?, context, submitted_at)
+            })
         },
     )
     .await;
@@ -131,6 +130,7 @@ pub(crate) async fn run_items<T, F>(
     items: Vec<T>,
     concurrency: usize,
     use_default_concurrency: bool,
+    reservation: Arc<BatchReservation>,
     run: impl Fn(T, BatchItemAdmission) -> F,
 ) -> Vec<Value>
 where
@@ -145,6 +145,7 @@ where
                 BatchItemAdmission {
                     use_default_concurrency,
                     abandoned: Arc::clone(&abandoned),
+                    reservation: Arc::clone(&reservation),
                 },
             );
             async move { (position, result.await) }
