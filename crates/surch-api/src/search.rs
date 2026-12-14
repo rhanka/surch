@@ -6,7 +6,8 @@ use axum::{
 use chrono::{Duration, Months, NaiveDate, Utc};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::time::Instant;
 use surch_index::document_index::{SubfieldValuesSnapshot, TermFrequencyCursor};
 use surch_index::mapping::{exceeds_ignore_above, FieldType, IndexMapping, ResolvedAnalyzer};
@@ -852,6 +853,39 @@ impl<'a> CandidateCtx<'a> {
     fn prefix_is_exact(&self, field: &str, value: &str) -> bool {
         self.mapping()
             .is_some_and(|mapping| prefix_is_exact(mapping, field, value))
+    }
+
+    /// Source verification must use the same fuzzy rewrite as candidate
+    /// resolution, including for clauses skipped by the postings resolver.
+    fn fuzzy_expansions_for_verification(
+        &self,
+        query: &SearchQuery,
+    ) -> Result<std::cell::Ref<'_, PreparedFuzzyExpansions>, OpenSearchError> {
+        let mut clauses = Vec::new();
+        collect_fuzzy_clauses(query, &mut clauses);
+        let mut prepared = self.fuzzy_expansions.borrow_mut();
+        let missing: Vec<_> = clauses
+            .into_iter()
+            .filter_map(fuzzy_clause_key)
+            .filter(|key| !prepared.contains_key(key))
+            .collect();
+        if !missing.is_empty() {
+            self.state.with_search_reader(self.index, |reader| {
+                if let Some(reader) = reader {
+                    for key in missing {
+                        if let std::collections::hash_map::Entry::Vacant(entry) =
+                            prepared.entry(key)
+                        {
+                            let expansions = entry.key().expand(&reader)?;
+                            entry.insert(std::sync::Arc::new(expansions));
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        drop(prepared);
+        Ok(self.fuzzy_expansions.borrow())
     }
 
     /// PR #29 review (P1): the shared out-of-window exact set of this
@@ -1701,10 +1735,8 @@ fn bool_generic_candidates(
     }
     let should_scans = should_restricts && should.iter().any(contains_term_scan);
 
-    // Resolve the `should` contribution: the per-clause sets when every
-    // should is required (MSM == n), their union otherwise. Any unresolvable
-    // should clause skips the contribution (superset; `query_matches`
-    // enforces MSM).
+    // Each direct `should` contributes one set, even if its own query has
+    // several matching leaves. Unresolvable clauses leave MSM to verification.
     let resolve_should = |within: Option<&[u32]>,
                           exact: &mut bool|
      -> Result<Option<Vec<Vec<u32>>>, OpenSearchError> {
@@ -1717,20 +1749,24 @@ fn bool_generic_candidates(
                 return Ok(None);
             };
             *exact &= candidates.exact;
-            if all_required {
-                sets.push(candidates.ids);
-            } else {
+            if !all_required && minimum_should_match == 1 {
                 for id in candidates.ids {
                     union.insert(id);
                 }
+            } else {
+                sets.push(candidates.ids);
             }
         }
-        if !all_required {
-            // The union enforces MSM exactly only when a single match suffices.
-            *exact &= minimum_should_match == 1;
-            sets.push(union.iter().collect());
-        }
-        Ok(Some(sets))
+        Ok(Some(if all_required {
+            sets
+        } else if minimum_should_match == 1 {
+            vec![union.iter().collect()]
+        } else {
+            vec![minimum_should_match_ids(
+                sets,
+                minimum_should_match as usize,
+            )]
+        }))
     };
 
     // Link lot 1: the required sets are resolved one after the other, each
@@ -1833,6 +1869,34 @@ fn bool_generic_candidates(
         return Ok(None);
     }
     Ok(running.map(|ids| Candidates { ids, exact }))
+}
+
+/// Merge the sorted, unique ids of the direct clauses. Only one id per
+/// clause can contribute to a document's count.
+fn minimum_should_match_ids(sets: Vec<Vec<u32>>, minimum: usize) -> Vec<u32> {
+    let mut sets: Vec<_> = sets.into_iter().map(Vec::into_iter).collect();
+    let mut pending: BinaryHeap<_> = sets
+        .iter_mut()
+        .enumerate()
+        .filter_map(|(clause, ids)| ids.next().map(|id| Reverse((id, clause))))
+        .collect();
+    let mut matches = Vec::new();
+    let mut previous = None;
+    let mut count = 0;
+    while let Some(Reverse((id, clause))) = pending.pop() {
+        if previous != Some(id) {
+            previous = Some(id);
+            count = 0;
+        }
+        count += 1;
+        if count == minimum {
+            matches.push(id);
+        }
+        if let Some(next) = sets[clause].next() {
+            pending.push(Reverse((next, clause)));
+        }
+    }
+    matches
 }
 
 /// MVP L1b: candidate set of a geo filter on a `geo_point` field, from a
@@ -4753,7 +4817,7 @@ fn run_topk_exact_bool(
         return Ok(None);
     };
     let candidates_exact = candidates.exact;
-    let ids: Vec<u32> = if candidates_exact {
+    let ids: Vec<u32> = if candidates_exact || candidates.ids.is_empty() {
         candidates.ids
     } else {
         // MVP L1b: the static gate is optimistic for `range` / geo clauses
@@ -4761,11 +4825,14 @@ fn run_topk_exact_bool(
         // reports a superset, re-check the candidates on `_source` here
         // rather than resolving the whole query again in the general path.
         let mapping = ctx.mapping().cloned().unwrap_or_default();
+        let expansions = ctx.fuzzy_expansions_for_verification(query)?;
         let ids: Vec<u32> = candidates.ids;
         state
             .sources_with_internal_ids(&indices[0], &ids)
             .into_iter()
-            .filter(|(_, source)| query_matches(query, source, &mapping))
+            .filter(|(_, source)| {
+                query_matches_with_expansions(query, source, &mapping, Some(&expansions))
+            })
             .map(|(id, _)| id)
             .collect()
     };
@@ -6905,17 +6972,9 @@ fn candidate_set_is_exact(query: &SearchQuery, ctx: &CandidateCtx<'_>) -> bool {
             if !must_not.is_empty() || !must.iter().all(exact) || !filter.iter().all(exact) {
                 return false;
             }
-            // `should` enters the candidate set only when MSM >= 1, and is exact
-            // only when EVERY should is required (MSM == n_should -> intersection)
-            // and each should is itself exact. MSM == 0 / empty should does not
-            // restrict matching (exactness rides on must/filter). MSM in
-            // [1, n_should) is a union superset -> not exact.
-            // MVP L1c: MSM == 1 resolves to the union of the should sets,
-            // the exact set of documents matching at least one of them.
-            should.is_empty()
-                || *minimum_should_match == 0
-                || ((*minimum_should_match as usize == should.len() || *minimum_should_match == 1)
-                    && should.iter().all(exact))
+            // A positive MSM is exact when every direct should set is exact.
+            // Optional should clauses do not restrict the candidate set.
+            should.is_empty() || *minimum_should_match == 0 || should.iter().all(exact)
         }
         // Everything else is not postings-backed (skipped -> superset) or
         // needs the `_source` filter.
@@ -6997,27 +7056,30 @@ fn match_documents_for_index_reusing(
                 if let Some(candidates) = candidates {
                     let ids = candidates.ids;
                     let pairs = state.documents_with_internal_ids(index, &ids);
-                    let (docs, kept): (Vec<StoredDocument>, Vec<u32>) = if candidates.exact {
-                        pairs
-                            .into_iter()
-                            .map(|(id, document)| (document, id))
-                            .unzip()
-                    } else {
-                        pairs
-                            .into_iter()
-                            .filter(|(_, document)| {
-                                query_matches(query, &document.source, &mapping)
-                            })
-                            .map(|(id, document)| (document, id))
-                            .unzip()
-                    };
+                    let (docs, kept): (Vec<StoredDocument>, Vec<u32>) =
+                        if candidates.exact || pairs.is_empty() {
+                            pairs
+                                .into_iter()
+                                .map(|(id, document)| (document, id))
+                                .unzip()
+                        } else {
+                            let expansions = ctx.fuzzy_expansions_for_verification(query)?;
+                            pairs
+                                .into_iter()
+                                .filter(|(_, document)| {
+                                    query_matches_with_expansions(
+                                        query,
+                                        &document.source,
+                                        &mapping,
+                                        Some(&expansions),
+                                    )
+                                })
+                                .map(|(id, document)| (document, id))
+                                .unzip()
+                        };
                     (docs, Some(kept), prepared)
                 } else {
-                    (
-                        full_scan_documents(state, index, query, &mapping),
-                        None,
-                        prepared,
-                    )
+                    (full_scan_documents(&ctx, query, &mapping)?, None, prepared)
                 }
             }
         },
@@ -7054,11 +7116,10 @@ pub(crate) fn take_full_scan_fallbacks_for_test() -> u64 {
 /// blocker, so every hit is counted in
 /// `surch_dbg_full_scan_fallback_total{query_type}` (root clause kind).
 fn full_scan_documents(
-    state: &AppState,
-    index: &str,
+    ctx: &CandidateCtx<'_>,
     query: &SearchQuery,
     mapping: &IndexMapping,
-) -> Vec<StoredDocument> {
+) -> Result<Vec<StoredDocument>, OpenSearchError> {
     metrics::counter!(
         "surch_dbg_full_scan_fallback_total",
         "query_type" => query_kind(query),
@@ -7066,11 +7127,15 @@ fn full_scan_documents(
     .increment(1);
     #[cfg(test)]
     FULL_SCAN_FALLBACKS.with(|count| count.set(count.get().saturating_add(1)));
-    state
-        .documents(index)
+    let expansions = ctx.fuzzy_expansions_for_verification(query)?;
+    Ok(ctx
+        .state
+        .documents(ctx.index)
         .into_iter()
-        .filter(|document| query_matches(query, &document.source, mapping))
-        .collect()
+        .filter(|document| {
+            query_matches_with_expansions(query, &document.source, mapping, Some(&expansions))
+        })
+        .collect())
 }
 
 /// Root clause kind, for the full-scan fallback counter label.
@@ -8510,36 +8575,15 @@ impl<'a> SearchScoringContext<'a> {
         let mut fuzzy_expansions = HashMap::new();
         let mut fuzzy_clauses = Vec::new();
         collect_fuzzy_clauses(query, &mut fuzzy_clauses);
-        for clause in fuzzy_clauses {
-            let SearchQuery::Fuzzy {
-                field,
-                value,
-                fuzziness,
-                prefix_length,
-                max_expansions,
-                transpositions,
-                ..
-            } = clause
-            else {
-                continue;
-            };
-            let Some(key) = fuzzy_clause_key(clause) else {
-                continue;
-            };
+        for key in fuzzy_clauses.into_iter().filter_map(fuzzy_clause_key) {
             if fuzzy_expansions.contains_key(&key) {
                 continue;
             }
             let expansions = match prepared.and_then(|prepared| prepared.get(&key)) {
                 Some(expansions) => expansions.as_ref().clone(),
-                None => reader
-                    .fuzzy_expansions(
-                        field,
-                        value,
-                        fuzzy_config(*fuzziness, *prefix_length, *max_expansions, *transpositions),
-                    )
-                    .map_err(|error| term_read_error(reader.index_name(), field, value, error))?,
+                None => key.expand(reader)?,
             };
-            let terms = field_tokens.entry(field.clone()).or_default();
+            let terms = field_tokens.entry(key.field.clone()).or_default();
             for expansion in &expansions {
                 terms.extend(expansion.terms.iter().map(|scored| scored.term.clone()));
             }
@@ -8947,6 +8991,23 @@ struct FuzzyClauseKey {
     prefix_length: usize,
     max_expansions: usize,
     transpositions: bool,
+}
+
+impl FuzzyClauseKey {
+    fn expand(
+        &self,
+        reader: &IndexReader<'_>,
+    ) -> Result<Vec<FuzzyTokenExpansion>, OpenSearchError> {
+        let config = fuzzy_config(
+            self.fuzziness,
+            self.prefix_length,
+            self.max_expansions,
+            self.transpositions,
+        );
+        reader
+            .fuzzy_expansions(&self.field, &self.value, config)
+            .map_err(|error| term_read_error(reader.index_name(), &self.field, &self.value, error))
+    }
 }
 
 /// The [`FuzzyClauseKey`] of a fuzzy clause, `None` for any other query.
@@ -12268,6 +12329,17 @@ fn parse_non_negative_integer(field: &str, value: &Value) -> Result<u64, OpenSea
 }
 
 fn query_matches(query: &SearchQuery, source: &Value, mapping: &IndexMapping) -> bool {
+    query_matches_with_expansions(query, source, mapping, None)
+}
+
+fn query_matches_with_expansions(
+    query: &SearchQuery,
+    source: &Value,
+    mapping: &IndexMapping,
+    expansions: Option<&PreparedFuzzyExpansions>,
+) -> bool {
+    let matches =
+        |clause: &SearchQuery| query_matches_with_expansions(clause, source, mapping, expansions);
     match query {
         SearchQuery::MatchAll { .. } => true,
         SearchQuery::Match {
@@ -12290,13 +12362,13 @@ fn query_matches(query: &SearchQuery, source: &Value, mapping: &IndexMapping) ->
             ..
         } => {
             // `must` and `filter` clauses must all match.
-            if !must.iter().all(|q| query_matches(q, source, mapping)) {
+            if !must.iter().all(matches) {
                 return false;
             }
-            if !filter.iter().all(|q| query_matches(q, source, mapping)) {
+            if !filter.iter().all(matches) {
                 return false;
             }
-            if must_not.iter().any(|q| query_matches(q, source, mapping)) {
+            if must_not.iter().any(matches) {
                 return false;
             }
             // `should` clauses: count matches and compare against MSM.
@@ -12309,10 +12381,7 @@ fn query_matches(query: &SearchQuery, source: &Value, mapping: &IndexMapping) ->
             // When `must`/`filter` are present and MSM was not set, MSM
             // is 0 and `should` only contributes scoring. Both behaviours
             // are encoded in `parse_bool_query` so we trust the field.
-            let matched = should
-                .iter()
-                .filter(|q| query_matches(q, source, mapping))
-                .count() as u32;
+            let matched = should.iter().filter(|clause| matches(clause)).count() as u32;
             matched >= *minimum_should_match
         }
         SearchQuery::Fuzzy {
@@ -12323,14 +12392,34 @@ fn query_matches(query: &SearchQuery, source: &Value, mapping: &IndexMapping) ->
             prefix_length,
             transpositions,
             ..
-        } => fuzzy_field_matches(
-            source,
-            field,
-            value,
-            fuzzy_config(*fuzziness, *prefix_length, usize::MAX, *transpositions),
-            *operator,
-            mapping,
-        ),
+        } => match expansions {
+            Some(prepared) => fuzzy_clause_key(query)
+                .and_then(|key| prepared.get(&key))
+                .is_some_and(|expanded| {
+                    if expanded.is_empty() {
+                        return false;
+                    }
+                    let tokens = field_tokens_for_source(source, field, mapping);
+                    let token_matches = |expansion: &FuzzyTokenExpansion| {
+                        expansion
+                            .terms
+                            .iter()
+                            .any(|term| tokens.contains(&term.term))
+                    };
+                    match operator {
+                        MatchOperator::Or => expanded.iter().any(token_matches),
+                        MatchOperator::And => expanded.iter().all(token_matches),
+                    }
+                }),
+            None => fuzzy_field_matches(
+                source,
+                field,
+                value,
+                fuzzy_config(*fuzziness, *prefix_length, usize::MAX, *transpositions),
+                *operator,
+                mapping,
+            ),
+        },
         SearchQuery::Range { field, bounds } => range_field_matches(source, field, bounds, mapping),
         SearchQuery::Exists { field } => exists_field_matches(source, field, mapping),
         SearchQuery::Terms { field, values } => values
@@ -12343,7 +12432,7 @@ fn query_matches(query: &SearchQuery, source: &Value, mapping: &IndexMapping) ->
             fields,
             operator,
         } => multi_match_matches_with_mapping(source, fields, query, *operator, mapping),
-        SearchQuery::FunctionScore { inner, .. } => query_matches(inner, source, mapping),
+        SearchQuery::FunctionScore { inner, .. } => matches(inner),
         SearchQuery::GeoDistance {
             field,
             lat,
@@ -13102,14 +13191,9 @@ fn text_in_bounds(value: &str, bounds: &RangeBounds) -> bool {
     true
 }
 
-/// `_source` evaluation of a fuzzy clause, used only where the clause is NOT
-/// resolved from postings (e.g. under `must_not`, or a `should` disjunction
-/// whose candidate set is a superset). MVP L1: aligned with the postings
-/// path — the field's analyzer on both sides (like a `match`), the Lucene
-/// per-token plan (AUTO edits, `prefix_length`, exact fallback),
-/// `transpositions`, and `operator` across tokens. The one gap left is
-/// `max_expansions`: a `_source` check cannot know the index-wide top-N, so
-/// it accepts every term within the edit budget (documented deviation).
+/// Evaluate a fuzzy clause in source-only predicates without a dictionary
+/// rewrite (such as a scoring function's filter). This uses the edit budget
+/// and has no index-wide expansion limit.
 fn fuzzy_field_matches(
     source: &Value,
     field: &str,
