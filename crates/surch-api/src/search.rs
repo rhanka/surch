@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Instant;
 use surch_index::document_index::{SubfieldValuesSnapshot, TermFrequencyCursor};
 use surch_index::mapping::{exceeds_ignore_above, FieldType, IndexMapping, ResolvedAnalyzer};
-use surch_index::postings::{BlockMeta, PostingsReadError, BLOCK_SIZE};
+use surch_index::postings::{for_each_common_doc, BlockMeta, PostingsReadError, BLOCK_SIZE};
 use surch_index::roaring::RoaringDocSet;
 use surch_search::fuzzy::{
     bounded_damerau_levenshtein, edits_for_term_len, fuzzy_token_plan, parse_fuzziness, Fuzziness,
@@ -4819,7 +4819,7 @@ fn run_topk_exact_bool(
                 #[cfg(all(test, target_os = "linux"))]
                 let loop_timer = fuzzy_disk_profile::Phase::Documents.start();
                 for (slot, &id) in ids.iter().enumerate() {
-                    scoring_context.set_batch_slot(slot);
+                    scoring_context.set_batch_slot(&ids, slot)?;
                     #[cfg(all(test, target_os = "linux"))]
                     let sample = profile.samples(slot);
                     #[cfg(all(test, target_os = "linux"))]
@@ -5215,7 +5215,7 @@ fn run_topk_field_sort(
             scoring_context.prepare_batch(query, &ids);
             let mut scores = Vec::with_capacity(ids.len());
             for (slot, &id) in ids.iter().enumerate() {
-                scoring_context.set_batch_slot(slot);
+                scoring_context.set_batch_slot(&ids, slot)?;
                 scores.push(score_for_query(query, id, &scoring_context, None)?);
             }
             Ok(Some(scores))
@@ -5900,7 +5900,7 @@ fn run_topk_keyword_sort(
                 scoring_context.prepare_batch(query, &ids);
                 let mut scores = Vec::with_capacity(ids.len());
                 for (slot, &id) in ids.iter().enumerate() {
-                    scoring_context.set_batch_slot(slot);
+                    scoring_context.set_batch_slot(&ids, slot)?;
                     scores.push(score_for_query(query, id, &scoring_context, None)?);
                 }
                 Ok(Some(scores))
@@ -7210,10 +7210,10 @@ fn score_documents(
                 scoring_context.prepare_batch(query, &ids);
                 return documents
                     .into_iter()
-                    .zip(ids)
+                    .zip(&ids)
                     .enumerate()
-                    .map(|(slot, (doc, id))| {
-                        scoring_context.set_batch_slot(slot);
+                    .map(|(slot, (doc, &id))| {
+                        scoring_context.set_batch_slot(&ids, slot)?;
                         let score = score_for_query(
                             query,
                             id,
@@ -7685,12 +7685,9 @@ struct ScorePlan {
 }
 
 impl ScorePlan {
-    /// `batched` reserves a merged-pass slot for every disjunction of at
-    /// least two term leaves.
-    fn build(query: &SearchQuery, ctx: &SearchScoringContext<'_>, batched: bool) -> Self {
+    fn build(query: &SearchQuery, ctx: &SearchScoringContext<'_>) -> Self {
         let mut builder = PlanBuilder {
             ctx,
-            batched,
             groups: 0,
             weights: Vec::new(),
             weight_slots: HashMap::new(),
@@ -7706,7 +7703,6 @@ impl ScorePlan {
 
 struct PlanBuilder<'c, 'a> {
     ctx: &'c SearchScoringContext<'a>,
-    batched: bool,
     groups: usize,
     weights: Vec<TermWeight>,
     weight_slots: HashMap<(usize, u64, u32), usize>,
@@ -7838,9 +7834,11 @@ impl PlanBuilder<'_, '_> {
                 clause => should.push(clause),
             }
         }
-        // The merged pass only tells whether ANY term leaf matched.
-        let group =
-            (self.batched && should_terms.len() >= 2 && minimum_should_match <= 1).then(|| {
+        // The RAM pass records any match. The cursor-backed pass also
+        // counts matching leaves, so it can serve a higher threshold.
+        let group = (should_terms.len() >= 2
+            && (self.ctx.disk_backed || minimum_should_match <= 1))
+            .then(|| {
                 self.groups += 1;
                 self.groups - 1
             });
@@ -8050,7 +8048,7 @@ fn bool_node_score<const PROFILE: u8>(
         match node.group.and_then(|group| ctx.batched_group(group, doc)) {
             // MVP L1c: the term leaves were summed for the whole candidate
             // batch in one walk of their postings (same order).
-            Some((sum, hit)) => (sum, usize::from(hit)),
+            Some(batch) => batch,
             None => {
                 let mut sum = 0.0_f64;
                 let mut matches = 0_usize;
@@ -8099,6 +8097,8 @@ const FUZZY_BATCH_MIN_IDS: usize = 64;
 
 #[cfg(test)]
 thread_local! {
+    static DISK_SCORE_BATCH_TEST_CHUNK: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static DISK_SCORE_BATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Test hook: disable the merged fuzzy pass (per-document reference).
     static FUZZY_BATCH_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -8119,53 +8119,98 @@ fn fuzzy_batch_disabled() -> bool {
     }
 }
 
-/// MVP L1c: call `visit(slot, posting)` for every `ids[slot] ==
-/// doc_ids[posting]` (both ascending), galloping through the longer list.
-fn for_each_common_doc(ids: &[u32], doc_ids: &[u32], mut visit: impl FnMut(usize, usize)) {
-    fn gallop(list: &[u32], from: usize, target: u32) -> usize {
-        if from >= list.len() || list[from] >= target {
-            return from;
-        }
-        let mut low = from;
-        let mut step = 1;
-        while low + step < list.len() && list[low + step] < target {
-            low += step;
-            step *= 2;
-        }
-        let high = (low + step).min(list.len());
-        low + 1 + list[low + 1..high].partition_point(|&doc| doc < target)
-    }
-    if ids.len() <= doc_ids.len() {
-        let mut posting = 0;
-        for (slot, &doc) in ids.iter().enumerate() {
-            posting = gallop(doc_ids, posting, doc);
-            if posting >= doc_ids.len() {
-                return;
-            }
-            if doc_ids[posting] == doc {
-                visit(slot, posting);
-            }
-        }
-    } else {
-        let mut slot = 0;
-        for (posting, &doc) in doc_ids.iter().enumerate() {
-            slot = gallop(ids, slot, doc);
-            if slot >= ids.len() {
-                return;
-            }
-            if ids[slot] == doc {
-                visit(slot, posting);
-            }
-        }
-    }
-}
-
 /// MVP L1c: per document of a candidate batch, the `double` sum of the
-/// matching term leaves of one disjunction and whether any matched.
+/// matching term leaves of one disjunction and its membership.
 #[derive(Debug, Default)]
 struct GroupBatch {
     sums: Vec<f64>,
     hits: Vec<bool>,
+    counts: Vec<u32>,
+}
+
+const DISK_SCORE_BATCH_MAX_IDS: usize = 64 * 1024;
+const DISK_SCORE_BATCH_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug)]
+struct DiskScoreBatch {
+    group_count: usize,
+    repeated: HashMap<usize, RepeatedPostings>,
+    chunk_size: usize,
+    end: usize,
+}
+
+#[derive(Debug)]
+struct RepeatedPostings {
+    matches: Vec<(u32, u32)>,
+    ready: bool,
+}
+
+impl DiskScoreBatch {
+    fn new(groups: &[(usize, &[TermNode])], term_count: usize) -> Self {
+        let mut uses = vec![0u32; term_count];
+        for (_, terms) in groups {
+            for slot in terms.iter().filter_map(|term| term.postings) {
+                uses[slot] += 1;
+            }
+        }
+        let repeated = uses.iter().filter(|&&count| count > 1).count();
+        // 12 bytes per candidate per group (sum and match count), 8 per
+        // repeated term (candidate slot and frequency), and 4 for the id.
+        let bytes_per_id = 12 * groups.len() + 8 * repeated + 4;
+        let chunk_size = (DISK_SCORE_BATCH_BYTES / bytes_per_id).clamp(1, DISK_SCORE_BATCH_MAX_IDS);
+        #[cfg(test)]
+        let chunk_size = DISK_SCORE_BATCH_TEST_CHUNK.get().unwrap_or(chunk_size);
+        Self {
+            group_count: groups.len(),
+            repeated: uses
+                .iter()
+                .enumerate()
+                .filter(|&(_, &count)| count > 1)
+                .map(|(slot, _)| {
+                    (
+                        slot,
+                        RepeatedPostings {
+                            matches: Vec::with_capacity(chunk_size),
+                            ready: false,
+                        },
+                    )
+                })
+                .collect(),
+            chunk_size,
+            end: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        for term in self.repeated.values_mut() {
+            term.matches.clear();
+            term.ready = false;
+        }
+    }
+
+    fn visit_term(
+        &mut self,
+        ctx: &SearchScoringContext<'_>,
+        slot: usize,
+        ids: &[u32],
+        mut add: impl FnMut(usize, u32),
+    ) -> Result<bool, OpenSearchError> {
+        let Some(repeated) = self.repeated.get_mut(&slot) else {
+            return ctx.visit_batch_term(slot, ids, add);
+        };
+        if !repeated.ready {
+            let verified = ctx.visit_batch_term(slot, ids, |candidate, freq| {
+                repeated.matches.push((candidate as u32, freq));
+                add(candidate, freq);
+            })?;
+            repeated.ready = verified;
+            return Ok(verified);
+        }
+        for &(candidate, freq) in &repeated.matches {
+            add(candidate as usize, freq);
+        }
+        Ok(true)
+    }
 }
 
 /// MVP L1c: [`term_node_score`] of every term of a disjunction for every
@@ -8196,35 +8241,46 @@ fn batch_term_group(
             }
         });
     }
-    GroupBatch { sums, hits }
+    GroupBatch {
+        sums,
+        hits,
+        counts: Vec::new(),
+    }
 }
 
 /// MVP L1c: every merged-pass slot of the plan with its term leaves.
-fn collect_term_groups<'p>(node: &'p ScoreNode, out: &mut Vec<(usize, &'p [TermNode])>) {
+fn collect_term_groups<'p>(
+    node: &'p ScoreNode,
+    out: &mut Vec<(usize, &'p [TermNode])>,
+    scoring_only: bool,
+) {
     match node {
         ScoreNode::Bool(bool_node) => {
             if let Some(group) = bool_node.group {
                 out.push((group, bool_node.should_terms.as_slice()));
             }
-            for clause in bool_node
-                .must
-                .iter()
-                .chain(bool_node.filter.iter())
-                .chain(bool_node.must_not.iter())
-                .chain(bool_node.should.iter())
-            {
-                collect_term_groups(clause, out);
+            for clause in bool_node.must.iter().chain(&bool_node.should) {
+                collect_term_groups(clause, out, scoring_only);
+            }
+            if !scoring_only {
+                for clause in bool_node.filter.iter().chain(&bool_node.must_not) {
+                    collect_term_groups(clause, out, scoring_only);
+                }
             }
         }
         ScoreNode::DisMax(disjuncts) => {
             for clause in disjuncts {
-                collect_term_groups(clause, out);
+                collect_term_groups(clause, out, scoring_only);
             }
         }
-        ScoreNode::Zero(inner) | ScoreNode::FunctionScore { inner, .. } => {
-            collect_term_groups(inner, out);
+        ScoreNode::FunctionScore { inner, .. } => {
+            collect_term_groups(inner, out, scoring_only);
+        }
+        ScoreNode::Zero(inner) if !scoring_only => {
+            collect_term_groups(inner, out, scoring_only);
         }
         ScoreNode::Term(_)
+        | ScoreNode::Zero(_)
         | ScoreNode::MatchAll { .. }
         | ScoreNode::MatchNone
         | ScoreNode::Constant { .. } => {}
@@ -8479,15 +8535,15 @@ struct SearchScoringContext<'a> {
     /// holds the prefix). A non-required such clause scores by membership.
     exact_prefixes: HashMap<String, Option<surch_index::document_index::PrefixSet<'a>>>,
     plan: Option<ScorePlan>,
-    /// MVP L1c: per `BoolNode::group` slot of `plan`, the merged sum of its
-    /// term leaves for every id of `batch_ids` ([`batch_term_group`]),
-    /// filled by [`Self::prepare_batch`]. Empty when no batch is prepared.
+    /// Per `BoolNode::group`, the merged sum and membership of its term
+    /// leaves for each candidate in the current batch.
     group_batch: Vec<GroupBatch>,
+    disk_batch: Option<DiskScoreBatch>,
     /// MVP L1c: the ascending ids the batch was computed for.
     batch_ids: Vec<u32>,
-    /// MVP L1c: position in `batch_ids` of the document being scored,
+    /// Position in the current chunk of the document being scored,
     /// set by the scoring loop ([`Self::set_batch_slot`]).
-    batch_slot: std::cell::Cell<usize>,
+    batch_slot: usize,
 }
 
 impl<'a> SearchScoringContext<'a> {
@@ -8568,7 +8624,7 @@ impl<'a> SearchScoringContext<'a> {
             }
         }
         // L7: compile the query once (Lucene rewrite + weights).
-        context.plan = Some(ScorePlan::build(query, &context, !context.disk_backed));
+        context.plan = Some(ScorePlan::build(query, &context));
         Ok(context)
     }
 
@@ -8759,8 +8815,7 @@ impl<'a> SearchScoringContext<'a> {
             return;
         }
         let _ = query;
-        if self.disk_backed
-            || fuzzy_batch_disabled()
+        if fuzzy_batch_disabled()
             || ids.len() < FUZZY_BATCH_MIN_IDS
             || !ids.windows(2).all(|pair| pair[0] < pair[1])
         {
@@ -8773,33 +8828,133 @@ impl<'a> SearchScoringContext<'a> {
             return;
         }
         let mut groups = Vec::with_capacity(plan.groups);
-        collect_term_groups(&plan.root, &mut groups);
-        let mut batch: Vec<GroupBatch> = Vec::new();
+        collect_term_groups(&plan.root, &mut groups, self.disk_backed);
+        if groups.is_empty() {
+            return;
+        }
+        let mut batch = Vec::new();
         batch.resize_with(plan.groups, GroupBatch::default);
+        if self.disk_backed {
+            self.disk_batch = Some(DiskScoreBatch::new(&groups, self.terms.len()));
+            self.group_batch = batch;
+            return;
+        }
         for (group, terms) in groups {
             batch[group] = batch_term_group(self, plan, terms, ids);
         }
         self.group_batch = batch;
         self.batch_ids = ids.to_vec();
-        self.batch_slot.set(0);
+        self.batch_slot = 0;
     }
 
-    /// MVP L1c: `ids[slot]` (of [`Self::prepare_batch`]) is scored next.
-    fn set_batch_slot(&self, slot: usize) {
+    /// Announce the next candidate, filling the next disk batch on demand.
+    fn set_batch_slot(&mut self, ids: &[u32], slot: usize) -> Result<(), OpenSearchError> {
         #[cfg(test)]
         if let Some(reference) = &self.reference {
             reference.set_batch_slot(slot);
         }
-        self.batch_slot.set(slot);
+        if self
+            .disk_batch
+            .as_ref()
+            .is_some_and(|batch| slot == batch.end)
+        {
+            #[cfg(all(test, target_os = "linux"))]
+            let timer = fuzzy_disk_profile::Phase::Batch.start();
+            let mut batch = self.disk_batch.take().unwrap();
+            batch.end = (slot + batch.chunk_size).min(ids.len());
+            let chunk = &ids[slot..batch.end];
+            let mut scores = std::mem::take(&mut self.group_batch);
+            self.batch_ids.clear();
+            if self.fill_disk_batch(chunk, &mut batch, &mut scores)? {
+                #[cfg(test)]
+                DISK_SCORE_BATCHES.set(DISK_SCORE_BATCHES.get() + 1);
+                self.batch_ids.extend_from_slice(chunk);
+                self.group_batch = scores;
+                self.disk_batch = Some(batch);
+            }
+            #[cfg(all(test, target_os = "linux"))]
+            timer.finish();
+        }
+        let offset = self
+            .disk_batch
+            .as_ref()
+            .map_or(0, |batch| batch.end - self.batch_ids.len());
+        self.batch_slot = slot.checked_sub(offset).unwrap_or(usize::MAX);
+        Ok(())
     }
 
-    /// MVP L1c: the merged `(sum, any match)` of the term leaves of the
-    /// plan's `group` slot for `doc`, when `doc` is the announced batch
-    /// document.
-    fn batched_group(&self, group: usize, doc: u32) -> Option<(f64, bool)> {
+    fn fill_disk_batch(
+        &self,
+        ids: &[u32],
+        batch: &mut DiskScoreBatch,
+        scores: &mut [GroupBatch],
+    ) -> Result<bool, OpenSearchError> {
+        let plan = self.plan.as_ref().unwrap();
+        let mut groups = Vec::with_capacity(batch.group_count);
+        collect_term_groups(&plan.root, &mut groups, true);
+        batch.reset();
+        for (group, terms) in groups {
+            let scores = &mut scores[group];
+            scores.sums.clear();
+            scores.sums.resize(ids.len(), 0.0);
+            scores.counts.clear();
+            scores.counts.resize(ids.len(), 0);
+            for term in terms {
+                let Some(postings) = term.postings else {
+                    continue;
+                };
+                let weight = term.weight.map(|slot| &plan.weights[slot]);
+                // Add each leaf in precisely the score plan's clause order.
+                // The enclosing bool still combines its sub-scorers.
+                if !batch.visit_term(self, postings, ids, |slot, freq| {
+                    if let Some(score) =
+                        weight.and_then(|weight| weight.score(self, u64::from(freq), ids[slot]))
+                    {
+                        scores.sums[slot] += f64::from(score);
+                        scores.counts[slot] += 1;
+                    }
+                })? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn visit_batch_term(
+        &self,
+        slot: usize,
+        ids: &[u32],
+        visit: impl FnMut(usize, u32),
+    ) -> Result<bool, OpenSearchError> {
+        let term = &self.terms[slot];
+        let Some(cursor) = &term.cursor else {
+            return Ok(true);
+        };
+        let read_error = |error| term_read_error(self.index, &term.field, &term.token, error);
+        #[cfg(test)]
+        if crate::state::consume_term_read_error_injection_for_field(&term.field) {
+            return Err(read_error(PostingsReadError::Io));
+        }
+        let scan = || cursor.borrow_mut().visit_matches(ids, visit);
+        #[cfg(all(test, target_os = "linux"))]
+        let scan = || fuzzy_disk_profile::measure_batch_postings(scan);
+        scan().map_err(read_error)
+    }
+
+    /// The merged sum and match count for the announced candidate.
+    fn batched_group(&self, group: usize, doc: u32) -> Option<(f64, usize)> {
         let batch = self.group_batch.get(group)?;
-        let slot = self.batch_slot.get();
-        (self.batch_ids.get(slot) == Some(&doc)).then(|| (batch.sums[slot], batch.hits[slot]))
+        let slot = self.batch_slot;
+        if self.batch_ids.get(slot) != Some(&doc) {
+            return None;
+        }
+        let sum = *batch.sums.get(slot)?;
+        let matches = batch
+            .counts
+            .get(slot)
+            .map_or_else(|| usize::from(batch.hits[slot]), |&count| count as usize);
+        Some((sum, matches))
     }
 
     /// The index mapping. Empty/default mapping when the index was absent

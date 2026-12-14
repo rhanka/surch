@@ -10,10 +10,10 @@ use thiserror::Error;
 
 use crate::mapping::{AnalysisSettings, IndexMapping, ResolvedAnalyzer};
 use crate::postings::{
-    merge_term_dictionaries, postings_disk_enabled, BlockMeta, BlockedEncodeStats, CheckedPostings,
-    DiskPostingsAdvance, DiskPostingsCursor, P2IntegrityMetrics, PostingsBlockSkipIter,
-    PostingsBuilder, PostingsEnum, PostingsError, PostingsList, PostingsReadError, TermDictionary,
-    TermsEnum, P2_INTEGRITY_MAX_BYTES,
+    for_each_common_doc, merge_term_dictionaries, postings_disk_enabled, BlockMeta,
+    BlockedEncodeStats, CheckedPostings, DiskPostingsAdvance, DiskPostingsCursor,
+    P2IntegrityMetrics, PostingsBlockSkipIter, PostingsBuilder, PostingsEnum, PostingsError,
+    PostingsList, PostingsReadError, TermDictionary, TermsEnum, P2_INTEGRITY_MAX_BYTES,
 };
 use crate::roaring::RoaringDocSet;
 use crate::stored_fields::{StoredDocument, StoredFieldsError};
@@ -639,6 +639,8 @@ pub struct TermFrequencyCursor<'a> {
     segment_idx: Option<usize>,
     postings: Option<FrequencyPostings<'a>>,
     last_target: u32,
+    batch_segment: Option<usize>,
+    batch_postings: Option<DiskPostingsCursor<'a>>,
 }
 
 type DecodedTerm = (Vec<u32>, Vec<u32>);
@@ -673,6 +675,58 @@ impl TermFrequencyCursor<'_> {
             return Err(PostingsReadError::Corrupt);
         }
         Ok(postings)
+    }
+
+    /// Visit the frequencies of a sorted batch of candidates. Batches must
+    /// be disjoint and ascending. The merge has its own cursor so ordinary
+    /// lookups of this term can still interleave with it.
+    ///
+    /// Returns false if the attested directory cannot be opened. The caller
+    /// must discard the partial batch and use the ordinary checked scorer,
+    /// which can fall back to verifying the full payload.
+    pub fn visit_matches(
+        &mut self,
+        mut targets: &[u32],
+        mut visit: impl FnMut(usize, u32),
+    ) -> std::result::Result<bool, PostingsReadError> {
+        let segments = &self.index.segments;
+        let mut base = 0;
+        while let Some(&first) = targets.first() {
+            let idx = segments
+                .partition_point(|segment| segment.doc_base <= first)
+                .saturating_sub(1);
+            let end = segments.get(idx + 1).map_or(targets.len(), |next| {
+                targets.partition_point(|&id| id < next.doc_base)
+            });
+            let (local, rest) = targets.split_at(end);
+            let terms = &segments[idx].terms;
+            let mut visit_local = |slot, freq| visit(base + slot, freq);
+            if let Some((ids, freqs)) = self.decoded.get(&idx) {
+                for_each_common_doc(local, ids, |slot, posting| {
+                    visit_local(slot, freqs[posting])
+                });
+            } else if terms.disk_backed() {
+                if self.batch_segment != Some(idx) {
+                    match terms.disk_cursor_p2_checked(&self.field, &self.term) {
+                        Ok(cursor) => self.batch_postings = cursor,
+                        Err(_) => return Ok(false),
+                    }
+                    self.batch_segment = Some(idx);
+                }
+                if let Some(cursor) = &mut self.batch_postings {
+                    cursor.visit_matches(local, visit_local)?;
+                }
+            } else if let Some(list) =
+                terms.postings_with_block_metas_checked(&self.field, &self.term)?
+            {
+                for_each_common_doc(local, list.doc_ids(), |slot, posting| {
+                    visit_local(slot, list.freqs()[posting]);
+                });
+            }
+            base += end;
+            targets = rest;
+        }
+        Ok(true)
     }
 
     /// Ascending targets reuse the current block and retain the next posting
@@ -3771,6 +3825,8 @@ impl DocumentIndex {
             segment_idx: None,
             postings: None,
             last_target: 0,
+            batch_segment: None,
+            batch_postings: None,
         })
     }
 
