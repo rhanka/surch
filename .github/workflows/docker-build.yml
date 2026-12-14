@@ -1,12 +1,27 @@
 name: docker-build
 
-# Builds the Surch container image and pushes it to ghcr.io on every
-# tag push. Independent from release.yml (which uses cargo-dist for
+# Builds the Surch container images and pushes them to ghcr.io.
+# - pushes to `main` (hardcoded in the trigger below while the tag rules use
+#   `{{is_default_branch}}`, so both name the same branch) publish the moving
+#   `dev` (runtime) and `bench-dev` (bench driver) tags next to the
+#   `sha-<full sha>` / `bench-sha-<full sha>` tags that consumers pin; manual
+#   `workflow_dispatch` runs publish `sha-*`, plus `dev` / `bench-dev` when
+#   dispatched on `main`;
+# - version tags `v*.*.*` publish the prod tags: `latest` + semver for the
+#   runtime, `bench-latest` + `bench-<semver>` for the bench driver.
+# `sha-<full sha>` has more than one writer: this workflow on `main` pushes and
+# manual runs, and release.yml on version tags, where it republishes the same
+# tag on the multi-arch, cosign-signed runtime image. Those tags are immutable
+# by convention only, not by any registry policy, so a consumer that needs
+# strict immutability pins the manifest digest instead.
+# Independent from release.yml (which uses cargo-dist for
 # multi-target binary distribution) so the image ships even when the
 # cargo-dist workflow needs migration.
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*.*.*"
   workflow_dispatch:
@@ -41,6 +56,7 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=sha-,format=long
             type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+            type=raw,value=dev,enable={{is_default_branch}}
 
       - name: Derive bench driver image tags
         id: bench-meta
@@ -52,6 +68,7 @@ jobs:
             type=semver,pattern=bench-{{major}}.{{minor}}
             type=sha,prefix=bench-sha-,format=long
             type=raw,value=bench-latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+            type=raw,value=bench-dev,enable={{is_default_branch}}
 
       - name: Build and push runtime
         uses: docker/build-push-action@v6
