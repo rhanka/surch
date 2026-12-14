@@ -3748,8 +3748,8 @@ impl TermDictionary {
             if let Ok(Some(directory)) =
                 field_postings.block_directory_entries_checked(entry, Some(segment))
             {
-                if directory == cursor.directory {
-                    cursor.directory = directory;
+                if directory == *cursor.directory {
+                    *Arc::make_mut(&mut cursor.directory) = directory;
                 }
             }
         }
@@ -4572,7 +4572,7 @@ pub struct DiskPostingsCursor<'seg> {
     term_payload_len: u32,
     /// Per-block directory, computed once at [`Self::open`] time (sous-pas
     /// 1: ad hoc, not persisted — see [`block_directory`]'s doc comment).
-    directory: Vec<BlockDirEntry>,
+    directory: Arc<Vec<BlockDirEntry>>,
     /// Index into `directory` of the block currently under consideration.
     /// Monotonic — only ever increases, mirroring [`BlockSkipCursor`]'s
     /// `position`.
@@ -4651,7 +4651,7 @@ impl<'seg> DiskPostingsCursor<'seg> {
             term_base_offset,
             term_payload_len,
             blocks_read: directory.len(),
-            directory,
+            directory: Arc::new(directory),
             block_cursor: 0,
             loaded: None,
             local_pos: 0,
@@ -4673,7 +4673,7 @@ impl<'seg> DiskPostingsCursor<'seg> {
             term_base_offset,
             term_payload_len,
             blocks_read: directory.len(),
-            directory,
+            directory: Arc::new(directory),
             block_cursor: 0,
             loaded: None,
             local_pos: 0,
@@ -4706,13 +4706,31 @@ impl<'seg> DiskPostingsCursor<'seg> {
             term_base_offset,
             term_payload_len,
             blocks_read: 0,
-            directory,
+            directory: Arc::new(directory),
             block_cursor: 0,
             loaded: None,
             local_pos: 0,
             last_freq: 0,
             total_count,
         }
+    }
+
+    /// Start an independent walk over the same verified term directory.
+    pub(crate) fn restart_with_shared_directory(&self) -> Self {
+        Self {
+            directory: Arc::clone(&self.directory),
+            block_cursor: 0,
+            loaded: None,
+            local_pos: 0,
+            last_freq: 0,
+            blocks_read: 0,
+            ..*self
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shares_directory_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.directory, &other.directory)
     }
 
     /// Vérifie le bloc décodé avant de le publier au galope. Le maximum et le
@@ -4854,6 +4872,8 @@ impl<'seg> DiskPostingsCursor<'seg> {
                 // silencieuse ni une fin normale des postings.
                 return Err(PostingsReadError::Corrupt);
             }
+            // Payload bytes receive structural and canonical encoding checks.
+            // The cryptographic attestation covers metadata and directories only.
             if validate_encoding
                 && validate_postings_encoding(&block_bytes, &doc_ids, &freqs).is_err()
             {
