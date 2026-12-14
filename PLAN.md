@@ -1,7 +1,8 @@
 # Surch Global Plan
 
-Updated: 2026-11-15 (MVP matchID line added; track sections A-D not yet
-re-audited since 2026-07-29)
+Updated 2026-12-13 for the search CPU, execution and matchID VM work
+through PR #38 (`a7c9e56`). Earlier track entries retain their original
+evidence.
 
 This is the live conductor plan for Surch. It tracks the repo by the
 official tracks A-E and points to branch-level plans under `plan/`.
@@ -65,9 +66,11 @@ single-threaded status loops advanced too little per user turn.
   detailed plan: `plan/wp-f-perf-paper.md`.
 - [ ] MVP matchID (owner order 2026-11-15): Surch replaces Elasticsearch
   in matchID on a node half the memory; lives on `main`; detailed plan:
-  `plan/mvp-matchid.md`. This is now the priority line; the Track A-D
-  sections below date from 2026-05-31 to 2026-07-29 and are refreshed
-  against it.
+  `plan/mvp-matchid.md`. This is the priority line.
+- [ ] Search CPU and execution: completed lots are on `main`, with Lot
+  5d on `lot5c-fuzzy-profile` and PR #39 still draft. Detailed plans:
+  [CPU per request](plan/cpu-per-request.md) and
+  [search execution](plan/exec-lot.md).
 
 ## MVP matchID - Priority Line (2026-11-15)
 
@@ -95,16 +98,27 @@ caps, S3 restore time and artefact size measured.
   (PR #30, `1fd9812`); run E done (Surch memory floor 1536 MiB vs ES
   6144 MiB), its aggregation killer fixed (PR #32, `b3b79e2`); candidate
   image with matchid (`plan/mvp-matchid.md`).
+- [ ] Owner target from 2026-12-13, measured on the real mix: at least
+  2x Elasticsearch throughput within SLO at equal resources, or a
+  smallest qualifying envelope priced at no more than 0.5x Elasticsearch
+  using vCPU and GiB costs. Either path requires per-route p95 at or below
+  Elasticsearch, zero parity gaps and zero OOMs. The previous 1.2x
+  thresholds remain the A/B stop thresholds.
 
 ## Track A - Perf / Optimisation
 
-Statut de plan à réactualiser : P2 est livré localement mais ses gates
-externes restent ouvertes ; aucun pourcentage de reste n'est publié avant
-l'actualisation des plans de détail. **Surch now ingests the
-full 171 k TREC-COVID corpus `1.54x` FASTER than OpenSearch**
+Lot 5d will walk postings term-at-a-time for scored fuzzy disjunctions.
+Lot 5c reproduced the expensive fuzzy-only shape, with 73%
+of CPU spent probing postings. The [CPU plan](plan/cpu-per-request.md)
+records the ordered follow-ups, measurements and release benchmark gate.
+Track A needs decomposition before a remaining percentage can be
+calculated. Older P2/P3 external gates are still grouped together.
+
+Surch ingested the **full 171 k TREC-COVID corpus `1.54x` faster than
+OpenSearch**
 (`56 s` vs `87 s`), reversing the `13.9x` OpenSearch advantage
-pre-Lot-1 (`~17.8x` Surch bulk speedup), and **Lot 2 skip lists
-improve Surch search-latency tail `p95 -13% / p99 -18%`** on the
+pre-Lot-1 (`~17.8x` Surch bulk speedup). **Lot 2 skip lists
+improved Surch search-latency tail `p95 -13% / p99 -18%`** on the
 matchID INSEE workload (isolated in
 `2026-05-25-insee-lot2-skiplists-K8s`).
 
@@ -116,6 +130,37 @@ axis-by-axis performance state is tracked in
 follow-ups live in `plan/wp-a-perf-followups.md`; the cumulative
 historical replay line lives in
 `plan/perf-replay-wp-a-algo-ledger.md`.
+
+### Current CPU and execution work
+
+- [x] PR #34 (`fb05b83`) merged CPU Lot 1 and Lot 0: cost-led conjunction
+  and per-phase counters.
+- [x] PR #35 (`827b1aa`) merged CPU Lot 2: scoring without whole-term
+  decode and with attested document frequency. The owner ordered merge
+  ahead of the closure check, which subsequently returned GO.
+- [x] PR #36 (`3159c71`) merged E1 and E2: bounded executor, queue
+  admission with Elasticsearch-compatible 429, and abandoned queued
+  searches dropped. Closure check later returned GO. `47f387d` set the
+  `bounded_search` initializer to reconcile PRs #35 and #36.
+- [x] PR #38 (`a7c9e56`) merged E8a after three review rounds: bounded
+  parallel `_msearch` items, item and envelope 429, count and byte limits
+  on waiting envelopes, and a protected single-search slot. Its `took`
+  includes queue wait as in Elasticsearch 7, resolving the PR #36
+  follow-up. Details are in the [execution plan](plan/exec-lot.md).
+- [x] Measure CPU on 26 slow and 62 median matchID query bodies at
+  28.9 M docs. Fuzziness plus prefix fell from 1097–1161 ms on main to
+  279 ms with Lot 1 and 27 ms with Lots 1 and 2. The median sample mean
+  was about 26–33 ms depending on host load. See the
+  [CPU evidence](plan/cpu-per-request.md#evidence) for all families.
+- [ ] Lot 5d on `lot5c-fuzzy-profile`, followed by disposition of draft
+  PR #39, which showed no gain or a regression on the median sample.
+- [ ] Follow up on the unbounded fuzzy filter in `function_score` and
+  permissive segment merge with corrupt source segments.
+- [ ] Complete E3–E7, E8b, E9 and E10 in the execution plan.
+- [ ] Continue CPU Lots 6, 3, 4 and then 7, followed by release A/B/B/A
+  with host load recorded and the next matchID VM benchmark.
+
+### Earlier performance work
 
 - [x] Land scalar top-K finalization: `5081cc7`.
 - [x] Land lazy `_source` hydration for scored top-K: `3157afb`.
@@ -354,15 +399,36 @@ from a release tag.
 
 ## Track D - matchID
 
-Reste estime: B1 oracle phase closed. Phase 4 widening
-(`plan/wp-d-matchid-phase4.md`) is now **active**: A10 write-time
-sub-field fan-out landed (`0ea5218`+`3e764d7`+`f9470a5`) and keeps
+The current [MVP plan](plan/mvp-matchid.md#december-performance-qualification)
+records run G, two merged matchID fixes and the next Elasticsearch VM
+comparison. Track D needs decomposition before a remaining percentage
+can be calculated across the MVP and Phase 4 queues.
+
+B1 oracle phase closed. Phase 4 widening is tracked in
+`plan/wp-d-matchid-phase4.md`. A10 write-time
+sub-field fan-out landed (`0ea5218`+`3e764d7`+`f9470a5`) and kept
 matchID parity (b1-oracle `26404122287`: 30/30, 0 divergence,
 promoted as `docs/ops/bench-reports/2026-05-25-b1-oracle-A10-ES861-K8s/`).
 Remaining Phase 4 lots: A1/A13 multi-field + edge_ngram, A7 runtime
 dates, A2 geo widening, A5 scoring widening, A6/A13 keyword-prefix,
 A12 composite (consuming A10's `.raw`/`.norm` in sort/agg), B2
 deces_v2. Tracked in that file.
+
+- [x] PR #33 (`692a7b4`) merged on GPT review GO. The whole-index
+  constant-score shortcut serves the empty `function_score` shape with
+  `min_score: 0`, aggregations and hits. At 28.9 M docs, the OOM at 44 s
+  became HTTP 200 in 108 ms. Frozen Surch reference parity was 920/920.
+- [x] PR #40 (`e90f0b9`) merged on GPT review GO. Bounded fuzzy source
+  verification fixed a case with Elasticsearch 0 hits and Surch 1.
+  Each direct `should` counts once toward `minimum_should_match`.
+  The 920-case frozen Surch reference stayed unchanged, and median CPU
+  was down 4%, within noise. Elasticsearch parity is a separate gate.
+- [x] Run G, cold VM pass: traffic-weighted Surch/Elasticsearch CPU was
+  0.60 at 2.5 CPU / 8 GiB and 0.54 at 2 CPU / 4 GiB. Surch had zero OOMs
+  at 2 CPU / 2 GiB. The warm passes are invalid because the harness left
+  the response cache enabled.
+- [ ] Compare nested `minimum_should_match`, low-selectivity fuzzy and
+  bulk CSV `_msearch` shapes in the next cache-disabled matchID VM run.
 
 - [x] A10 write-time sub-field fan-out (`.raw`/`.norm` stored at
   index time) landed; B1 parity preserved (b1-oracle 30/30). The
@@ -396,12 +462,19 @@ deces_v2. Tracked in that file.
 
 ## Track E - Infra K8s / poc-k8s
 
-Reste estime: 0% (closure leaf met by the paired-RSS `ndcg-gate`
-run promoted as
-`docs/ops/bench-reports/2026-05-23-ndcg-gate-7Gi-RSS-K8s/`).
+`ci-k8s` retired on 2026-11-16. The GitHub runner hosts `es-oracle`,
+and the matchID session carries heavy benchmarks on the VM bench.
+Kapsule serves matchID production. The [infra plan](plan/main-infra.md)
+records the VM diagnostics and preserves historical Kubernetes evidence.
 
-- [x] Infra surface exists in `.github/workflows/ci-k8s.yml`,
-  `deploy/k8s/jobs/`, and `docs/ops/k8s-ci.md`.
+- [ ] Support executor E10 qualification under open load on the matchID
+  VM bench. Capture cold-pass `io.stat` and include 2 CPU / 2 GiB as
+  specified in the [matchID plan](plan/mvp-matchid.md#december-performance-qualification).
+
+### Historical Kubernetes evidence
+
+- [x] Former infra surface included `.github/workflows/ci-k8s.yml`,
+  `deploy/k8s/jobs/` and `docs/ops/k8s-ci.md`.
 - [x] Recent `main` fixes hardened burst-bench failure handling and PVC
   bootstrap.
 - [x] `23e60b8` makes `ci-k8s` fail fast when the expected GHCR image
@@ -490,7 +563,7 @@ run promoted as
   live pod metrics samples; `26202012197` is a single-repeat
   diagnostic, and the final repeated Track A group is the stable
   `61a13f8` triplet.
-- [x] `ci-k8s` is now the standard heavy-run target: the paired
+- [x] `ci-k8s` served as the standard heavy-run target: the paired
   `ndcg-gate` run promoted as
   `docs/ops/bench-reports/2026-05-23-ndcg-gate-7Gi-RSS-K8s/`
   produces summary, bench JSON, paired RSS envelopes
@@ -573,8 +646,8 @@ publishable scientific article. Detailed plan + gap analysis:
   e2e all on `main`.
 - [ ] Track D finality: matchID parity proven against Elasticsearch 8.6.1,
   not only Surch HEAD.
-- [ ] Track E finality: `ci-k8s` is a reliable heavy-benchmark target
-  with preserved diagnostics.
+- [ ] Track E finality: GitHub oracle runs and matchID VM benchmarks
+  preserve diagnostics for parity and heavy-load qualification.
 - [~] Objective F finality: current Track A/F5 readout is publishable as
   an engineering performance report for the available workloads; the
   remaining frontier is the 28M `deces` scale proof before claiming full

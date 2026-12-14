@@ -18,28 +18,45 @@ Compatibility is not claimed until golden tests prove it against the pinned Open
 ## Search execution
 
 `_search`, `_count`, `_msearch`, and scroll pages share one dedicated
-search pool. `_msearch` uses one worker for the envelope and runs its
-items in request order. HTTP searches hydrate results on their assigned
-worker, including when `SURCH_SOURCE_FETCH_PARALLEL` is enabled for
-in-process callers.
+search pool. HTTP searches hydrate results on their assigned worker,
+including when `SURCH_SOURCE_FETCH_PARALLEL` is enabled for in-process
+callers.
 
 | Environment variable | Default |
 | --- | --- |
 | `SURCH_SEARCH_THREADS` | Available CPU budget, rounded down to at least one worker. On Linux this accounts for CPU affinity and cgroup quota. |
 | `SURCH_SEARCH_QUEUE_CAPACITY` | Twice the worker count. Set `0` to reject whenever all worker slots are reserved. |
-| `SURCH_SEARCH_QUEUE_BYTES` | 16 MiB of request bodies waiting for workers. |
+| `SURCH_SEARCH_QUEUE_BYTES` | 16 MiB shared by queued unit request bodies and admitted `_msearch` bodies. |
 
-Invalid values use the defaults. A request that would exceed either queue
-limit receives HTTP 429 with `es_rejected_execution_exception` and a
-reason naming the limit. Dropping a request while it waits frees its queue
-slot and bytes. A scroll page dropped while it waits leaves its cursor
-available for retry.
+Invalid values use the defaults. When the executor rejects a request, it
+returns HTTP 429 with `es_rejected_execution_exception` and names the
+limit. Dropping a queued unit request frees its slot and bytes. A scroll page
+dropped while it waits leaves its cursor available for retry.
 
-`took` measures execution on a worker in milliseconds, from the start of
-processing to response serialization. Admission queue wait is measured
-separately, and cached `_search` responses report `took: 0`. Queue depth,
-wait, rejections, active searches, and execution duration are available
-from `/_prometheus_metrics`.
+`_msearch` admits the envelope for parsing, then submits individual
+searches to the same FIFO queue. Every positive queue capacity reserves
+one waiting slot for unit requests. The number of admitted envelopes is
+limited to the worker count plus the remaining waiting slots. Admission
+charges the whole NDJSON body until the final child finishes or is
+cancelled. Child dispatch reuses that reservation.
+
+The positive integer query parameter `max_concurrent_searches` limits
+the number of in-flight items per envelope and defaults to
+`max(1, min(search workers, 10))`. With queueing enabled, these default
+children can wait for a slot under their envelope's reservation. Children
+with explicit concurrency receive a rejection when their slots are full.
+An envelope rejected at admission returns HTTP 429. A rejected item appears
+in its original position in the HTTP 200 envelope with `status: 429` and
+`error.type: es_rejected_execution_exception`. The
+`surch_msearch_items_total` counter records admitted and rejected items.
+
+`took` measures elapsed milliseconds from submission through processing,
+including admission wait for `_search` (including cache hits) and scroll
+pages. The `_msearch` envelope includes its admission wait, parsing and
+all child work. Each item measures from its own submission. `_count`
+returns the count and shard metadata. Queue depth, wait, rejections,
+active searches, and execution duration are available from
+`/_prometheus_metrics`.
 
 ## Workspace
 
