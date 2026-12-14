@@ -14,6 +14,7 @@ use tracing::Level;
 
 pub mod aliases;
 pub mod analyze;
+mod auto_id;
 pub mod bulk;
 pub mod cat;
 pub mod cluster;
@@ -226,6 +227,11 @@ pub fn app_router_with_state(shared: AppRouterState) -> Router {
             post(bulk::index_bulk_state_handler)
                 .put(bulk::index_bulk_state_handler)
                 .layer(DefaultBodyLimit::max(BULK_BODY_LIMIT_BYTES)),
+        )
+        .route(
+            "/:index/_doc",
+            post(document::auto_id_document_handler)
+                .fallback(document::document_without_id_method_not_allowed),
         )
         .route(
             "/:index/_doc/:id",
