@@ -313,21 +313,25 @@ fn nested_date_scan_resolves_after_the_broader_sibling() {
     let indices = [INDEX.to_owned()];
     // The term narrows the nested bool to one document. Main's multi-match
     // and both fast conjunctions return all 2,049, so the nested date range
-    // declines and the final source check accepts `bat`.
-    for (required, expected) in [
-        (json!({"term": {"a": "yes"}}), 0),
-        (json!({"multi_match": {"query": "yes", "fields": ["a"]}}), 1),
+    // declines. Source verification must still enforce the one-term fuzzy
+    // expansion, which keeps `cat` and excludes `bat`.
+    for (required, exact) in [
+        (json!({"term": {"a": "yes"}}), true),
+        (
+            json!({"multi_match": {"query": "yes", "fields": ["a"]}}),
+            false,
+        ),
         (
             json!({"bool": {"must": [
                 {"term": {"a": "yes"}}, {"term": {"a": "yes"}}
             ]}}),
-            1,
+            false,
         ),
         (
             json!({"bool": {"must": [
                 {"match": {"a": "yes"}}, {"match": {"label": "bat cat dog"}}
             ]}}),
-            1,
+            false,
         ),
     ] {
         let nested = json!({"bool": {
@@ -357,16 +361,14 @@ fn nested_date_scan_resolves_after_the_broader_sibling() {
             };
             let old_candidates = with_main_candidates(resolve);
             let candidates = resolve();
-            assert_eq!(old_candidates.exact, expected == 0);
+            assert_eq!(old_candidates.exact, exact);
             assert_eq!(candidates.exact, old_candidates.exact, "{body}");
             assert_eq!(candidates.ids, old_candidates.ids, "{body}");
 
             let search = || run_search_checked(&state, &indices, &request).unwrap().hits;
             let old = with_main_candidates(search);
-            assert_eq!(old.total.as_ref().unwrap().value, expected, "{body}");
-            if expected == 1 {
-                assert_eq!(old.hits[0]["_source"]["label"], "bat", "{body}");
-            }
+            assert_eq!(old.total.as_ref().unwrap().value, 0, "{body}");
+            assert!(old.hits.is_empty(), "{body}");
             assert_eq!(search(), old, "{body}");
         }
     }

@@ -26,7 +26,7 @@ Environment:
                   start (unset: in-memory only). See docs/ops/persistence.md
   SURCH_SEARCH_THREADS         Search workers (default: available CPU budget)
   SURCH_SEARCH_QUEUE_CAPACITY  Waiting requests (default: twice the workers)
-  SURCH_SEARCH_QUEUE_BYTES     Waiting request body bytes (default: 16777216)
+  SURCH_SEARCH_QUEUE_BYTES     Queued unit and admitted _msearch body bytes (default: 16777216)
 ";
 
 #[derive(Debug, Eq, PartialEq)]
