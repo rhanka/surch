@@ -56,7 +56,6 @@ fn build_state() -> AppState {
             index: INDEX.to_owned(),
             id: format!("doc-{i:06}"),
             source,
-            status: 201,
         })
         .collect();
     state.apply_document_writes(ops);

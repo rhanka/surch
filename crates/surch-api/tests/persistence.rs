@@ -123,6 +123,99 @@ async fn call(router: &Router, call: &Call) -> (u16, Vec<u8>) {
     (status, bytes)
 }
 
+#[tokio::test]
+async fn committed_write_revisions_survive_reopen_and_metadata_only_deletes() {
+    let dir = TestDir::new("write-revisions");
+    let (router, app) = open(dir.path());
+    let write = |method, id: &str, body| Call::new(method, &format!("/products/_doc/{id}"), body);
+    for (request, expected) in [
+        (write(Method::PUT, "1", json!({"label":"one"})), 201),
+        (write(Method::PUT, "1", json!({"label":"one updated"})), 200),
+        (write(Method::PUT, "2", json!({"label":"two"})), 201),
+        (write(Method::PUT, "3", json!({"label":"three"})), 201),
+        (write(Method::DELETE, "3", Value::Null), 200),
+    ] {
+        assert_eq!(call(&router, &request).await.0, expected);
+    }
+    app.refresh_index("products");
+    assert_eq!(
+        call(&router, &write(Method::DELETE, "3", Value::Null))
+            .await
+            .0,
+        404
+    );
+    let mut previous = Default::default();
+    assert!(app
+        .auto_commit_idle_small_indices(&mut previous, 100)
+        .is_empty());
+    assert_eq!(
+        app.auto_commit_idle_small_indices(&mut previous, 100),
+        ["products"]
+    );
+    drop(router);
+    drop(app);
+
+    let (router, _app) = open(dir.path());
+    let checks = [
+        (
+            Call::new(
+                Method::POST,
+                "/products/_update/1",
+                json!({"doc":{"label":"one updated"}}),
+            ),
+            200,
+            "1",
+            "noop",
+            2,
+            1,
+            0,
+        ),
+        (
+            Call::new(
+                Method::POST,
+                "/products/_update/2",
+                json!({"doc":{"label":"two"}}),
+            ),
+            200,
+            "2",
+            "noop",
+            1,
+            2,
+            0,
+        ),
+        (
+            write(Method::PUT, "3", json!({"label":"three again"})),
+            201,
+            "3",
+            "created",
+            4,
+            6,
+            1,
+        ),
+        (
+            write(Method::PUT, "1", json!({"label":"one again"})),
+            200,
+            "1",
+            "updated",
+            3,
+            7,
+            1,
+        ),
+    ];
+    for (request, status, id, result, version, seq_no, shards) in checks {
+        let (actual_status, body) = call(&router, &request).await;
+        assert_eq!(actual_status, status);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({
+                "_index": "products", "_type": "_doc", "_id": id, "_version": version,
+                "result": result, "_seq_no": seq_no, "_primary_term": 1,
+                "_shards": {"total": shards, "successful": shards, "failed": 0}
+            })
+        );
+    }
+}
+
 async fn must(router: &Router, request: Call) -> Vec<u8> {
     let (status, body) = call(router, &request).await;
     assert!(

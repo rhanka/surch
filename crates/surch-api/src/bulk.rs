@@ -9,9 +9,9 @@ use serde_json::{json, Value};
 use std::time::Instant;
 use thiserror::Error;
 
-use crate::document::AutoIdDocumentResponse;
+use crate::document::{parse_document_update, DocumentResponse};
 use crate::index::validate_index_name;
-use crate::state::{AppState, DocumentWriteOperation, DocumentWriteResult};
+use crate::state::{AppState, DocumentWriteError, DocumentWriteOperation, DocumentWriteResult};
 
 /// One parsed OpenSearch `_bulk` NDJSON operation.
 #[derive(Clone, Debug, PartialEq)]
@@ -56,27 +56,22 @@ pub enum BulkResponseItem {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct BulkItemStatus {
-    #[serde(rename = "_index", skip_serializing_if = "Option::is_none")]
-    pub index: Option<String>,
-    #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    pub status: u16,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<BulkItemError>,
-    #[serde(flatten)]
-    details: Option<Box<BulkItemDetails>>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(untagged)]
-enum BulkItemDetails {
-    AutoId(AutoIdDocumentResponse),
-    MissingId {
-        #[serde(rename = "_type")]
-        doc_type: &'static str,
-        #[serde(rename = "_id")]
-        id: Option<()>,
+pub enum BulkItemStatus {
+    Write {
+        #[serde(flatten)]
+        document: DocumentResponse,
+        status: u16,
+    },
+    Error {
+        #[serde(rename = "_index", skip_serializing_if = "Option::is_none")]
+        index: Option<String>,
+        #[serde(rename = "_type", skip_serializing_if = "Option::is_none")]
+        doc_type: Option<&'static str>,
+        #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
+        id: Option<Option<String>>,
+        status: u16,
+        error: BulkItemError,
     },
 }
 
@@ -132,28 +127,9 @@ pub struct BulkParseItemError {
 /// array at the same position a successfully applied item would occupy.
 pub type BulkItemParseResult = Result<BulkOperation, BulkParseItemError>;
 
-/// Build a deterministic P0 OpenSearch-compatible `_bulk` response.
+/// Apply parsed operations to a fresh store for the standalone bulk handler.
 pub fn build_bulk_response(operations: &[BulkItemParseResult], took: u64) -> BulkResponse {
-    let items = operations
-        .iter()
-        .map(|operation| match operation {
-            Ok(BulkOperation::Index { index, id, .. }) => {
-                BulkResponseItem::Index(item_status(index, id, 201))
-            }
-            Ok(BulkOperation::Create { index, id, .. }) => {
-                BulkResponseItem::Create(item_status(index, id, 201))
-            }
-            Ok(BulkOperation::Delete { index, id }) => {
-                BulkResponseItem::Delete(item_status(index, id, 200))
-            }
-            Ok(BulkOperation::Update { index, id, .. }) => {
-                BulkResponseItem::Update(item_status(index, id, 200))
-            }
-            Err(parse_error) => bulk_response_item_for_parse_error(parse_error),
-        })
-        .collect::<Vec<_>>();
-    let errors = items.iter().any(item_has_error);
-
+    let (items, errors) = apply_bulk_operations(&AppState::default(), operations);
     BulkResponse {
         took,
         errors,
@@ -227,11 +203,15 @@ fn apply_bulk_operations(
 ) -> (Vec<BulkResponseItem>, bool) {
     let mut items = vec![None; operations.len()];
     let mut writes = Vec::new();
+    let mut positions = Vec::new();
 
     for (position, item) in operations.iter().enumerate() {
         match item {
             Ok(operation) => match build_bulk_write_operation(state, operation) {
-                Ok((kind, write)) => writes.push((position, kind, write)),
+                Ok((kind, write)) => {
+                    positions.push((position, kind));
+                    writes.push(write);
+                }
                 Err(item) => items[position] = Some(item),
             },
             Err(parse_error) => {
@@ -240,16 +220,9 @@ fn apply_bulk_operations(
         }
     }
 
-    let write_results = state.apply_document_writes(
-        writes
-            .iter()
-            .map(|(_, _, operation)| operation.clone())
-            .collect(),
-    );
-
-    for ((position, kind, write), result) in writes.into_iter().zip(write_results) {
-        let generated_id = matches!(write, DocumentWriteOperation::CreateWithGeneratedId { .. });
-        items[position] = Some(bulk_item_from_write_result(kind, result, generated_id));
+    let write_results = state.apply_document_writes(writes);
+    for ((position, kind), result) in positions.into_iter().zip(write_results) {
+        items[position] = Some(bulk_item_from_write_result(kind, result));
     }
 
     let items = items
@@ -292,18 +265,16 @@ fn build_bulk_write_operation(
     };
 
     if id.is_none() && matches!(kind, BulkActionKind::Delete | BulkActionKind::Update) {
-        let mut status = item_status_with_error(
-            index.as_deref(),
-            None,
-            400,
-            "action_request_validation_exception",
-            "Validation Failed: 1: id is missing;",
-        );
-        status.details = Some(Box::new(BulkItemDetails::MissingId {
-            doc_type: "_doc",
-            id: None,
+        return Err(kind.wrap(BulkItemStatus::Error {
+            index: index.clone(),
+            doc_type: Some("_doc"),
+            id: Some(None),
+            status: 400,
+            error: BulkItemError {
+                error_type: "action_request_validation_exception".into(),
+                reason: "Validation Failed: 1: id is missing;".into(),
+            },
         }));
-        return Err(kind.wrap(status));
     }
 
     let index = resolve_bulk_target(state, index.as_deref(), id.as_deref())
@@ -319,18 +290,24 @@ fn build_bulk_write_operation(
             index,
             id: id.clone(),
             source: source.clone(),
-            status: 201,
         },
         (BulkOperation::Create { source, .. }, Some(id)) => DocumentWriteOperation::Create {
             index,
             id: id.clone(),
             source: source.clone(),
         },
-        (BulkOperation::Update { source, .. }, Some(id)) => DocumentWriteOperation::Index {
+        (BulkOperation::Update { source, .. }, Some(id)) => DocumentWriteOperation::Update {
+            change: parse_document_update(source.clone()).map_err(|reason| {
+                kind.wrap(item_status_with_error(
+                    Some(&index),
+                    Some(id),
+                    400,
+                    "parsing_exception",
+                    &reason,
+                ))
+            })?,
             index,
             id: id.clone(),
-            source: source.get("doc").unwrap_or(source).clone(),
-            status: 200,
         },
         (BulkOperation::Delete { .. }, Some(id)) => DocumentWriteOperation::Delete {
             index,
@@ -363,28 +340,37 @@ fn resolve_bulk_target(
 fn bulk_item_from_write_result(
     kind: BulkActionKind,
     result: DocumentWriteResult,
-    generated_id: bool,
 ) -> BulkResponseItem {
     let status = match result {
-        DocumentWriteResult::Applied { index, id, status } if generated_id => BulkItemStatus {
-            index: None,
-            id: None,
-            status,
-            error: None,
-            details: Some(Box::new(BulkItemDetails::AutoId(
-                AutoIdDocumentResponse::new(index, id),
-            ))),
+        DocumentWriteResult::Applied {
+            index,
+            id,
+            outcome,
+            revision,
+        } => BulkItemStatus::Write {
+            document: DocumentResponse::new(index, id, outcome, revision),
+            status: outcome.status(),
         },
-        DocumentWriteResult::Applied { index, id, status } => {
-            item_status(&Some(index), &Some(id), status)
+        DocumentWriteResult::Failed { index, id, error } => {
+            let (status, error_type, reason) = match error {
+                DocumentWriteError::VersionConflict { .. } => (
+                    409,
+                    "version_conflict_engine_exception",
+                    "document already exists".to_owned(),
+                ),
+                DocumentWriteError::DocumentMissing => (
+                    404,
+                    "document_missing_exception",
+                    format!("[_doc][{id}]: document missing"),
+                ),
+                DocumentWriteError::IndexMissing => (
+                    404,
+                    "index_not_found_exception",
+                    format!("no such index [{index}]"),
+                ),
+            };
+            item_status_with_error(Some(&index), Some(&id), status, error_type, &reason)
         }
-        DocumentWriteResult::VersionConflict { index, id } => item_status_with_error(
-            Some(index.as_str()),
-            Some(id.as_str()),
-            409,
-            "version_conflict_engine_exception",
-            "document already exists",
-        ),
     };
 
     kind.wrap(status)
@@ -395,7 +381,7 @@ fn item_has_error(item: &BulkResponseItem) -> bool {
         BulkResponseItem::Index(status)
         | BulkResponseItem::Create(status)
         | BulkResponseItem::Delete(status)
-        | BulkResponseItem::Update(status) => status.error.is_some(),
+        | BulkResponseItem::Update(status) => matches!(status, BulkItemStatus::Error { .. }),
     }
 }
 
@@ -488,16 +474,6 @@ fn bulk_parse_error_response(error: BulkParseError) -> Response {
         .into_response()
 }
 
-fn item_status(index: &Option<String>, id: &Option<String>, status: u16) -> BulkItemStatus {
-    BulkItemStatus {
-        index: index.clone(),
-        id: id.clone(),
-        status,
-        error: None,
-        details: None,
-    }
-}
-
 fn item_status_with_error(
     index: Option<&str>,
     id: Option<&str>,
@@ -505,15 +481,15 @@ fn item_status_with_error(
     error_type: &str,
     reason: &str,
 ) -> BulkItemStatus {
-    BulkItemStatus {
+    BulkItemStatus::Error {
         index: index.map(ToString::to_string),
-        id: id.map(ToString::to_string),
+        doc_type: None,
+        id: id.map(|id| Some(id.to_owned())),
         status,
-        error: Some(BulkItemError {
+        error: BulkItemError {
             error_type: error_type.to_owned(),
             reason: reason.to_owned(),
-        }),
-        details: None,
+        },
     }
 }
 

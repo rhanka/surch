@@ -1532,11 +1532,15 @@ use surch_search::topk::MinCompetitiveScore;
 #[path = "state_doc_values.rs"]
 pub(crate) mod doc_values;
 pub use doc_values::{DocBitSet, DocValueKind};
+#[path = "state_write_history.rs"]
+mod write_history;
+pub use write_history::DocumentRevision;
+use write_history::WriteHistory;
 
 use crate::persist::{
     get_json, get_mapping, put_json, put_mapping, DataDir, IndexManifest, IndexPersistState,
     FORMAT_VERSION, IDMAP_KIND, MANIFEST_NAME, META_FORMAT_VERSION, META_FORMAT_VERSION_V2,
-    META_FORMAT_VERSION_V3, META_KIND, SOURCE_NAME,
+    META_FORMAT_VERSION_V3, META_FORMAT_VERSION_V4, META_KIND, SOURCE_NAME,
 };
 use crate::scroll::ScrollTable;
 use crate::stats::{
@@ -2900,6 +2904,8 @@ struct InMemoryIndex {
     /// par index) ; il est supprime au `Drop` de `InMemoryIndex`.
     source_store: SourceStore,
     next_doc_id: u32,
+    write_history: WriteHistory,
+    committed_next_seq_no: u64,
     mapping: IndexMapping,
     settings: Value,
     index: DocumentIndex,
@@ -3214,7 +3220,7 @@ impl InMemoryIndex {
     }
 
     fn upsert_document(&mut self, id: &str, source: Value) {
-        self.upsert_document_deferred(id, source);
+        self.upsert_document_deferred(id, source, self.resolve_uid(id));
         self.rebuild_index();
     }
 
@@ -3291,7 +3297,12 @@ impl InMemoryIndex {
         has_uid && (self.documents_dirty.contains_key(&doc_id) || self.dense.has_blob(doc_id))
     }
 
-    fn upsert_document_deferred(&mut self, id: &str, source: Value) {
+    fn upsert_document_deferred(
+        &mut self,
+        id: &str,
+        source: Value,
+        existing: Option<u32>,
+    ) -> (u32, DocumentRevision) {
         // `mmap M1` + option B : on serialise puis on append au segment
         // `source.dat` file-backed (cf. module `source_store`). Le slot
         // stocke `OnDisk { offset, length, codec }` — 12 octets utiles
@@ -3324,14 +3335,14 @@ impl InMemoryIndex {
             serde_json::to_vec(&source).expect("a validated _source serialises to JSON");
         let blob = store_source_bytes(&mut self.source_store, &serialized, source_write_mode());
 
-        if let Some(doc_id) = self.resolve_uid(id) {
+        if let Some(doc_id) = existing {
             // Update : le `doc_id` ne change JAMAIS, seul le blob
             // stocke change. Va dans l'overlay dirty que le doc soit deja
             // densifie (`doc_id < dense.doc_count()`) ou encore frais —
             // `blob_for_doc_id` regarde `documents_dirty` avant `dense`
             // dans les deux cas.
             self.documents_dirty.insert(doc_id, blob);
-            return;
+            return (doc_id, self.write_history.record_upsert(id, doc_id, true));
         }
 
         // Insert frais — un uid jamais vu, OU un uid deja vu mais
@@ -3350,18 +3361,19 @@ impl InMemoryIndex {
         self.forward_dirty.insert(uid, doc_id);
         self.documents_dirty.insert(doc_id, blob);
         self.live_count += 1;
+        (doc_id, self.write_history.record_upsert(id, doc_id, false))
     }
 
     fn delete_document(&mut self, id: &str) {
-        if self.delete_document_deferred(id) {
+        let existing = self.resolve_uid(id);
+        self.write_history.record_delete(id.to_owned(), existing);
+        if let Some(doc_id) = existing {
+            self.delete_document_deferred(id, doc_id);
             self.rebuild_index();
         }
     }
 
-    fn delete_document_deferred(&mut self, id: &str) -> bool {
-        let Some(doc_id) = self.resolve_uid(id) else {
-            return false;
-        };
+    fn delete_document_deferred(&mut self, id: &str, doc_id: u32) {
         // Retire tout override dirty pour ce doc_id/uid — couvre a la
         // fois un insert frais jamais densifie (retraction complete,
         // aucun tombstone requis puisqu'il n'a jamais existe dans
@@ -3378,7 +3390,6 @@ impl InMemoryIndex {
             self.deleted_since_dense.insert(doc_id);
         }
         self.live_count -= 1;
-        true
     }
 
     fn mapping_value(&self) -> Value {
@@ -5920,7 +5931,6 @@ pub enum DocumentWriteOperation {
         index: String,
         id: String,
         source: Value,
-        status: u16,
     },
     Create {
         index: String,
@@ -5931,10 +5941,49 @@ pub enum DocumentWriteOperation {
         index: String,
         source: Value,
     },
+    Update {
+        index: String,
+        id: String,
+        change: DocumentUpdate,
+    },
     Delete {
         index: String,
         id: String,
     },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DocumentUpdate {
+    pub doc: serde_json::Map<String, Value>,
+    pub upsert: Option<serde_json::Map<String, Value>>,
+    pub detect_noop: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DocumentWriteOutcome {
+    Created,
+    Updated,
+    Deleted,
+    NotFound,
+    Noop,
+}
+
+impl DocumentWriteOutcome {
+    pub(crate) fn status(self) -> u16 {
+        match self {
+            Self::Created => 201,
+            Self::NotFound => 404,
+            Self::Updated | Self::Deleted | Self::Noop => 200,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DocumentWriteError {
+    VersionConflict { version: u64 },
+    DocumentMissing,
+    IndexMissing,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -5942,12 +5991,41 @@ pub enum DocumentWriteResult {
     Applied {
         index: String,
         id: String,
-        status: u16,
+        outcome: DocumentWriteOutcome,
+        revision: DocumentRevision,
     },
-    VersionConflict {
+    Failed {
         index: String,
         id: String,
+        error: DocumentWriteError,
     },
+}
+
+fn merge_document_fields(
+    source: &mut serde_json::Map<String, Value>,
+    patch: serde_json::Map<String, Value>,
+) -> bool {
+    use serde_json::map::Entry;
+    let mut changed = false;
+    for (name, value) in patch {
+        match source.entry(name) {
+            Entry::Vacant(entry) => {
+                entry.insert(value);
+                changed = true;
+            }
+            Entry::Occupied(mut entry) => match (entry.get_mut(), value) {
+                (Value::Object(old), Value::Object(nested)) => {
+                    changed |= merge_document_fields(old, nested)
+                }
+                (old, value) if *old != value => {
+                    *old = value;
+                    changed = true;
+                }
+                _ => {}
+            },
+        }
+    }
+    changed
 }
 
 #[cfg(test)]
@@ -5976,10 +6054,11 @@ mod generated_document_id_tests {
         );
         assert_eq!(
             results,
-            ["available", "explicit"].map(|id| DocumentWriteResult::Applied {
+            [("available", 1), ("explicit", 2)].map(|(id, seq_no)| DocumentWriteResult::Applied {
                 index: "products".into(),
                 id: id.into(),
-                status: 201,
+                outcome: DocumentWriteOutcome::Created,
+                revision: DocumentRevision { version: 1, seq_no },
             }),
         );
         for (id, title) in [
@@ -6695,18 +6774,26 @@ impl AppState {
         mut generate_id: impl FnMut() -> String,
     ) -> Vec<DocumentWriteResult> {
         let mut has_generated_ids = false;
-        let written: BTreeSet<&str> = operations
-            .iter()
-            .map(|operation| match operation {
+        let mut written = BTreeMap::<&str, bool>::new();
+        for operation in &operations {
+            let (index, auto_create) = match operation {
                 DocumentWriteOperation::Index { index, .. }
-                | DocumentWriteOperation::Create { index, .. }
-                | DocumentWriteOperation::Delete { index, .. } => index.as_str(),
+                | DocumentWriteOperation::Create { index, .. } => (index, true),
+                // Elasticsearch auto-creates the target of an index or
+                // create request, never of a delete, and of an update only
+                // when it carries the `upsert` that a missing document would
+                // be created from.
+                DocumentWriteOperation::Update { index, change, .. } => {
+                    (index, change.upsert.is_some())
+                }
+                DocumentWriteOperation::Delete { index, .. } => (index, false),
                 DocumentWriteOperation::CreateWithGeneratedId { index, .. } => {
                     has_generated_ids = true;
-                    index.as_str()
+                    (index, true)
                 }
-            })
-            .collect();
+            };
+            *written.entry(index).or_default() |= auto_create;
+        }
         // Reserve explicit IDs even when their actions occur later in the batch.
         // Later requests can still address a generated ID as any document ID.
         let mut explicit_ids = HashMap::<String, HashSet<String>>::new();
@@ -6715,6 +6802,7 @@ impl AppState {
                 match operation {
                     DocumentWriteOperation::Index { index, id, .. }
                     | DocumentWriteOperation::Create { index, id, .. }
+                    | DocumentWriteOperation::Update { index, id, .. }
                     | DocumentWriteOperation::Delete { index, id } => {
                         explicit_ids
                             .entry(index.clone())
@@ -6725,10 +6813,25 @@ impl AppState {
                 }
             }
         }
-        for index in &written {
+        for index in written.keys() {
             self.bring_id_maps_to_heap(index);
         }
-        let mut store = self.write_store_for(written.iter().copied());
+        let mut store = self.write_store_for(written.keys().copied());
+        // Elasticsearch creates the batch's write targets before dispatching
+        // items. A delete alone cannot create an index, but a delete preceding
+        // an index/create (or an upserting update) in that same index gets a
+        // shard sequence.
+        for (index, auto_create) in written {
+            if auto_create {
+                create_index_if_missing(
+                    &mut store,
+                    index,
+                    IndexMapping::default(),
+                    Value::Object(Default::default()),
+                    BTreeMap::new(),
+                );
+            }
+        }
         let mut touched = BTreeSet::new();
         // Track A `wp-a-perf-followups.md` Lot 1: bulk batches that only
         // insert fresh doc ids skip the cumulative `rebuild_index()` via
@@ -6757,84 +6860,116 @@ impl AppState {
                 }
                 operation => operation,
             };
-            match operation {
-                DocumentWriteOperation::Index {
-                    index,
-                    id,
-                    source,
-                    status,
-                } => {
-                    create_index_if_missing(
-                        &mut store,
-                        &index,
-                        IndexMapping::default(),
-                        Value::Object(Default::default()),
-                        BTreeMap::new(),
-                    );
-                    let data = store
-                        .indices
-                        .get_mut(&index)
-                        .expect("index must exist after implicit creation");
-                    let was_present = data.has_document(&id);
-                    data.upsert_document_deferred(&id, source);
-                    touched.insert(index.clone());
-                    if was_present {
-                        needs_full_rebuild.insert(index.clone());
-                    } else if let Some(doc_id) = data.resolve_uid(&id) {
-                        new_doc_ids_per_index
-                            .entry(index.clone())
-                            .or_default()
-                            .push(doc_id);
-                    }
-                    results.push(DocumentWriteResult::Applied { index, id, status });
-                }
-                DocumentWriteOperation::Create { index, id, source } => {
-                    create_index_if_missing(
-                        &mut store,
-                        &index,
-                        IndexMapping::default(),
-                        Value::Object(Default::default()),
-                        BTreeMap::new(),
-                    );
-                    let data = store
-                        .indices
-                        .get_mut(&index)
-                        .expect("index must exist after implicit creation");
-                    if data.has_document(&id) {
-                        results.push(DocumentWriteResult::VersionConflict { index, id });
-                    } else {
-                        data.upsert_document_deferred(&id, source);
-                        touched.insert(index.clone());
-                        if let Some(doc_id) = data.resolve_uid(&id) {
-                            new_doc_ids_per_index
-                                .entry(index.clone())
-                                .or_default()
-                                .push(doc_id);
-                        }
-                        results.push(DocumentWriteResult::Applied {
-                            index,
-                            id,
-                            status: 201,
-                        });
-                    }
+            let create = matches!(operation, DocumentWriteOperation::Create { .. });
+            let (index, id, source, change) = match operation {
+                DocumentWriteOperation::Index { index, id, source }
+                | DocumentWriteOperation::Create { index, id, source } => (index, id, source, None),
+                DocumentWriteOperation::Update { index, id, change } => {
+                    (index, id, Value::Null, Some(change))
                 }
                 DocumentWriteOperation::Delete { index, id } => {
-                    if let Some(data) = store.indices.get_mut(&index) {
-                        if data.delete_document_deferred(&id) {
-                            touched.insert(index.clone());
-                            needs_full_rebuild.insert(index.clone());
-                        }
-                    }
+                    let Some(data) = store.indices.get_mut(&index) else {
+                        results.push(DocumentWriteResult::Failed {
+                            index,
+                            id,
+                            error: DocumentWriteError::IndexMissing,
+                        });
+                        continue;
+                    };
+                    let existing = data.resolve_uid(&id);
+                    let revision = data.write_history.record_delete(id.clone(), existing);
+                    let outcome = if let Some(doc_id) = existing {
+                        data.delete_document_deferred(&id, doc_id);
+                        touched.insert(index.clone());
+                        needs_full_rebuild.insert(index.clone());
+                        DocumentWriteOutcome::Deleted
+                    } else {
+                        DocumentWriteOutcome::NotFound
+                    };
                     results.push(DocumentWriteResult::Applied {
                         index,
                         id,
-                        status: 200,
+                        outcome,
+                        revision,
                     });
+                    continue;
                 }
                 DocumentWriteOperation::CreateWithGeneratedId { .. } => {
                     unreachable!("generated IDs are assigned before dispatch")
                 }
+            };
+            let Some(data) = store.indices.get_mut(&index) else {
+                // Only an update without an upsert reaches this: every other
+                // operation auto-created its target above.
+                results.push(DocumentWriteResult::Failed {
+                    index,
+                    id,
+                    error: DocumentWriteError::IndexMissing,
+                });
+                continue;
+            };
+            let existing = data.resolve_uid(&id);
+            if let (true, Some(doc_id)) = (create, existing) {
+                let version = data.write_history.revision(doc_id).version;
+                results.push(DocumentWriteResult::Failed {
+                    index,
+                    id,
+                    error: DocumentWriteError::VersionConflict { version },
+                });
+                continue;
             }
+            let source = if let Some(change) = change {
+                if let Some(doc_id) = existing {
+                    let blob = data
+                        .blob_for_doc_id(doc_id)
+                        .expect("a live document has a source");
+                    let Value::Object(mut merged) = parse_source_blob(&blob, &data.source_store)
+                    else {
+                        unreachable!("document sources are JSON objects");
+                    };
+                    let changed = merge_document_fields(&mut merged, change.doc);
+                    if change.detect_noop && !changed {
+                        let revision = data.write_history.revision(doc_id);
+                        results.push(DocumentWriteResult::Applied {
+                            index,
+                            id,
+                            outcome: DocumentWriteOutcome::Noop,
+                            revision,
+                        });
+                        continue;
+                    }
+                    Value::Object(merged)
+                } else if let Some(upsert) = change.upsert {
+                    Value::Object(upsert)
+                } else {
+                    results.push(DocumentWriteResult::Failed {
+                        index,
+                        id,
+                        error: DocumentWriteError::DocumentMissing,
+                    });
+                    continue;
+                }
+            } else {
+                source
+            };
+            let (doc_id, revision) = data.upsert_document_deferred(&id, source, existing);
+            touched.insert(index.clone());
+            let outcome = if existing.is_some() {
+                needs_full_rebuild.insert(index.clone());
+                DocumentWriteOutcome::Updated
+            } else {
+                new_doc_ids_per_index
+                    .entry(index.clone())
+                    .or_default()
+                    .push(doc_id);
+                DocumentWriteOutcome::Created
+            };
+            results.push(DocumentWriteResult::Applied {
+                index,
+                id,
+                outcome,
+                revision,
+            });
         }
 
         for index in &touched {
@@ -6843,11 +6978,6 @@ impl AppState {
                     data.rebuild_index();
                 } else if let Some(new_ids) = new_doc_ids_per_index.get(index) {
                     data.append_to_index(new_ids);
-                } else {
-                    // No new docs and no update/delete on this index — nothing
-                    // to do (e.g. a Create that collided with a version
-                    // conflict touched the index entry via implicit creation
-                    // but not its postings).
                 }
             }
         }
@@ -7443,6 +7573,24 @@ impl AppState {
             .indices
             .get(index)
             .and_then(|data| data.parsed_source(id).map(|source| (*source).clone()))
+    }
+
+    pub(crate) fn get_document_with_revision(
+        &self,
+        index: &str,
+        id: &str,
+    ) -> Option<(Value, DocumentRevision)> {
+        let store = self
+            .store
+            .read()
+            .expect("in-memory API state lock should not be poisoned");
+        let data = store.indices.get(index)?;
+        let doc_id = data.resolve_uid(id)?;
+        let blob = data.blob_for_doc_id(doc_id)?;
+        Some((
+            parse_source_blob(&blob, &data.source_store),
+            data.write_history.revision(doc_id),
+        ))
     }
 
     /// Lot C `C2` : ordre d'iteration change de l'ordre lexicographique
@@ -9676,6 +9824,9 @@ impl InMemoryIndex {
         };
         let result = self.persist_generation(&mut state, name);
         self.persist = Some(state);
+        if result.is_ok() {
+            self.committed_next_seq_no = self.write_history.next_seq_no;
+        }
         result
     }
 
@@ -9813,6 +9964,9 @@ impl InMemoryIndex {
             out.put_str(field)?;
             out.put_u8(*bits)?;
         }
+        if version >= META_FORMAT_VERSION {
+            self.write_history.encode(out)?;
+        }
         Ok(())
     }
 
@@ -9829,11 +9983,14 @@ impl InMemoryIndex {
 
         // MVP L1c: `META` format 3 appends the value kinds; a format-2
         // file still opens with unknown kinds. Format 4 adds the field
-        // `ignore_above`; a format-3 or format-2 file opens without one.
+        // `ignore_above`. Format 5 adds the write sequence and versions.
         let (mut meta, meta_version) =
             match open_framed_file(dir, &manifest.meta, META_KIND, META_FORMAT_VERSION) {
                 Err(PersistError::VersionMismatch { found, .. })
-                    if found == META_FORMAT_VERSION_V3 || found == META_FORMAT_VERSION_V2 =>
+                    if matches!(
+                        found,
+                        META_FORMAT_VERSION_V4 | META_FORMAT_VERSION_V3 | META_FORMAT_VERSION_V2
+                    ) =>
                 {
                     (
                         open_framed_file(dir, &manifest.meta, META_KIND, found)?,
@@ -9870,6 +10027,11 @@ impl InMemoryIndex {
             }
         } else {
             doc_values::FieldValueKinds::unknown()
+        };
+        let write_history = if meta_version >= META_FORMAT_VERSION {
+            WriteHistory::decode(&mut meta, next_doc_id)?
+        } else {
+            WriteHistory::from_legacy(next_doc_id)
         };
         meta.finish()?;
 
@@ -9943,6 +10105,8 @@ impl InMemoryIndex {
             live_count,
             source_store,
             next_doc_id,
+            committed_next_seq_no: write_history.next_seq_no,
+            write_history,
             mapping,
             settings,
             index,
@@ -10072,10 +10236,10 @@ impl AppState {
     /// that pauses for one interval. Returns the committed index names.
     pub fn auto_commit_idle_small_indices(
         &self,
-        previous: &mut BTreeMap<String, (u32, u32)>,
+        previous: &mut BTreeMap<String, (u64, u32)>,
         max_docs: u32,
     ) -> Vec<String> {
-        let dirty: Vec<(String, (u32, u32))> = {
+        let dirty: Vec<(String, (u64, u32))> = {
             let store = self
                 .store
                 .read()
@@ -10086,8 +10250,17 @@ impl AppState {
             store
                 .indices
                 .iter()
-                .filter(|(_, data)| !data.terms_finalized && data.live_count <= max_docs)
-                .map(|(name, data)| (name.clone(), (data.next_doc_id, data.live_count)))
+                .filter(|(_, data)| {
+                    data.live_count <= max_docs
+                        && (!data.terms_finalized
+                            || data.write_history.next_seq_no != data.committed_next_seq_no)
+                })
+                .map(|(name, data)| {
+                    (
+                        name.clone(),
+                        (data.write_history.next_seq_no, data.live_count),
+                    )
+                })
                 .collect()
         };
         let mut committed = Vec::new();

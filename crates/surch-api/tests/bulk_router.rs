@@ -31,7 +31,7 @@ async fn post_bulk(router: Router, path: &str, body: impl Into<Body>) -> Value {
     response_json(response).await
 }
 
-fn assert_created_with_generated_id(item: &Value, index: &str) -> String {
+fn assert_created_with_generated_id(item: &Value, index: &str, seq_no: u64) -> String {
     let id = item["_id"].as_str().expect("generated ID");
     assert_eq!(id.len(), 20);
     assert!(id
@@ -42,7 +42,7 @@ fn assert_created_with_generated_id(item: &Value, index: &str) -> String {
         json!({
             "_index": index, "_type": "_doc", "_id": id, "_version": 1,
             "result": "created", "_shards": {"total": 1, "successful": 1, "failed": 0},
-            "_seq_no": 0, "_primary_term": 1, "status": 201
+            "_seq_no": seq_no, "_primary_term": 1, "status": 201
         }),
     );
     id.to_owned()
@@ -229,7 +229,11 @@ async fn bulk_router_generates_ids_for_index_and_create() {
         .into_iter()
         .enumerate()
     {
-        let id = assert_created_with_generated_id(&response["items"][position][action], "products");
+        let id = assert_created_with_generated_id(
+            &response["items"][position][action],
+            "products",
+            position as u64,
+        );
         let response = router
             .clone()
             .oneshot(
@@ -282,6 +286,7 @@ async fn bulk_router_generates_unique_ids_within_and_across_concurrent_bulks() {
     ));
 
     let mut ids = HashSet::new();
+    let mut sequences = HashSet::new();
     for (action, response) in [
         ("index", index.await.unwrap()),
         ("create", create.await.unwrap()),
@@ -290,9 +295,16 @@ async fn bulk_router_generates_unique_ids_within_and_across_concurrent_bulks() {
         let items = response["items"].as_array().unwrap();
         assert_eq!(items.len(), REPEATS);
         for item in items {
-            assert!(ids.insert(assert_created_with_generated_id(&item[action], "products")));
+            let seq_no = item[action]["_seq_no"].as_u64().unwrap();
+            assert!(ids.insert(assert_created_with_generated_id(
+                &item[action],
+                "products",
+                seq_no
+            )));
+            assert!(sequences.insert(seq_no));
         }
     }
+    assert_eq!(sequences, (0..(2 * REPEATS) as u64).collect());
 }
 
 #[tokio::test]
@@ -321,11 +333,15 @@ async fn bulk_router_reports_update_and_delete_without_ids_and_applies_other_ite
         }
     });
     assert_eq!(items[0], json!({"update": validation_error}));
-    assert_created_with_generated_id(&items[1]["index"], "products");
+    assert_created_with_generated_id(&items[1]["index"], "products", 0);
     assert_eq!(items[2], json!({"delete": validation_error}));
     assert_eq!(
         items[3],
-        json!({"create": {"_id": "explicit", "_index": "products", "status": 201}})
+        json!({"create": {
+            "_index": "products", "_type": "_doc", "_id": "explicit", "_version": 1,
+            "result": "created", "_shards": {"total": 1, "successful": 1, "failed": 0},
+            "_seq_no": 1, "_primary_term": 1, "status": 201
+        }})
     );
 }
 
@@ -357,6 +373,129 @@ async fn bulk_router_reports_duplicate_create_as_conflict() {
         response["items"][1]["create"]["error"]["type"],
         "version_conflict_engine_exception"
     );
+}
+
+#[tokio::test]
+async fn bulk_router_reports_real_revisions_and_results_in_request_order() {
+    let router = app_router();
+    let response = post_bulk(
+        router.clone(),
+        "/products/_bulk",
+        r#"{"index":{"_id":"1"}}
+{"name":"desk","count":0}
+{"create":{"_id":"1"}}
+{}
+{"index":{"_id":"1"}}
+{"name":"desk","count":1}
+{"update":{"_id":"1"}}
+{"doc":{"count":2}}
+{"update":{"_id":"1"}}
+{"doc":{"count":2}}
+{"update":{"_id":"2"}}
+{"doc":{"count":2}}
+{"delete":{"_id":"1"}}
+{"delete":{"_id":"1"}}
+{"update":{"_id":"1"}}
+{"doc":{"count":3},"upsert":{"count":4}}
+{"delete":{"_index":"other","_id":"1"}}
+{"create":{"_index":"other","_id":"1"}}
+{}
+{"delete":{"_index":"absent","_id":"1"}}
+"#,
+    )
+    .await;
+    let write = |action: &str, index, status, result, version, seq_no, shards| {
+        json!({
+            action: {
+                "_index": index, "_type": "_doc", "_id": "1", "_version": version,
+                "result": result, "_shards": {"total": shards, "successful": shards, "failed": 0},
+                "_seq_no": seq_no, "_primary_term": 1, "status": status
+            }
+        })
+    };
+    assert_eq!(response["errors"], true);
+    assert_eq!(
+        response["items"],
+        json!([
+            write("index", "products", 201, "created", 1, 0, 1),
+            {"create": { "_index": "products", "_id": "1", "status": 409,
+                "error": {"type": "version_conflict_engine_exception", "reason": "document already exists"}}},
+            write("index", "products", 200, "updated", 2, 1, 1),
+            write("update", "products", 200, "updated", 3, 2, 1),
+            write("update", "products", 200, "noop", 3, 2, 0),
+            {"update": { "_index": "products", "_id": "2", "status": 404,
+                "error": {"type": "document_missing_exception", "reason": "[_doc][2]: document missing"}}},
+            write("delete", "products", 200, "deleted", 4, 3, 1),
+            write("delete", "products", 404, "not_found", 5, 4, 1),
+            write("update", "products", 201, "created", 6, 5, 1),
+            write("delete", "other", 404, "not_found", 1, 0, 1),
+            write("create", "other", 201, "created", 2, 1, 1),
+            {"delete": {"_index": "absent", "_id": "1", "status": 404,
+                "error": {"type": "index_not_found_exception", "reason": "no such index [absent]"}}}
+        ])
+    );
+    let document = router
+        .oneshot(
+            Request::get("/products/_doc/1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response_json(document).await["_source"], json!({"count":4}));
+}
+
+/// Elasticsearch auto-creates the target of an `index`/`create` item and of
+/// an `update` item only when the update carries the `upsert` a missing
+/// document is created from. An update item that cannot create its index
+/// answers the `index_not_found_exception` error item without applying.
+#[tokio::test]
+async fn bulk_router_creates_index_only_for_items_elasticsearch_would() {
+    let router = app_router();
+    let response = post_bulk(
+        router.clone(),
+        "/_bulk",
+        r#"{"update":{"_index":"upserted","_id":"1"}}
+{"doc":{"a":1},"upsert":{"a":2}}
+{"update":{"_index":"upserted","_id":"1"}}
+{"doc":{"a":3}}
+{"update":{"_index":"plain","_id":"1"}}
+{"doc":{"a":1}}
+"#,
+    )
+    .await;
+    let write = |result, version, seq_no, status| {
+        json!({"update": {
+            "_index": "upserted", "_type": "_doc", "_id": "1", "_version": version,
+            "result": result, "_shards": {"total": 1, "successful": 1, "failed": 0},
+            "_seq_no": seq_no, "_primary_term": 1, "status": status
+        }})
+    };
+    assert_eq!(response["errors"], true);
+    assert_eq!(
+        response["items"],
+        json!([
+            write("created", 1, 0, 201),
+            write("updated", 2, 1, 200),
+            {"update": {"_index": "plain", "_id": "1", "status": 404,
+                "error": {"type": "index_not_found_exception", "reason": "no such index [plain]"}}}
+        ])
+    );
+    let document = router
+        .clone()
+        .oneshot(
+            Request::get("/upserted/_doc/1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response_json(document).await["_source"], json!({"a":3}));
+    let absent = router
+        .oneshot(Request::get("/plain/_doc/1").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(absent.status(), StatusCode::NOT_FOUND);
 }
 
 /// Guards Track A `wp-a-perf-followups.md` Lot 1: sequential `_bulk`

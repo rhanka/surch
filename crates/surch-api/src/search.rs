@@ -14445,7 +14445,6 @@ mod c2_lecture_streamee_tests {
                     index: index.to_owned(),
                     id: id.clone(),
                     source: source.clone(),
-                    status: 201,
                 })
                 .collect();
             state.apply_document_writes(operations);
@@ -14868,7 +14867,6 @@ mod c1_terminaison_anticipee_tests {
                     index: index.to_owned(),
                     id: id.clone(),
                     source: source.clone(),
-                    status: 201,
                 })
                 .collect();
             state.apply_document_writes(operations);
