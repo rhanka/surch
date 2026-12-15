@@ -1350,7 +1350,7 @@ fn candidate_scores(state: &AppState, query: &super::SearchQuery, batch: bool) -
         ids.iter()
             .enumerate()
             .map(|(slot, &id)| {
-                scoring.set_batch_slot(slot);
+                scoring.set_batch_slot(&ids, slot).unwrap();
                 let score = score_for_query(query, id, &scoring, None).unwrap() as f32;
                 (id, score.to_bits())
             })
