@@ -13,6 +13,17 @@
 # / 00b-init-beir-extra.  Set BEIR_REQUIRE_LOCAL_DATA=1 for a quality gate:
 # a missing or partial corpus then fails instead of falling back to a download.
 set -euo pipefail
+
+# Portability: the bench-driver image runs this on bash + busybox, with no GNU
+# coreutils, no procps and no gawk.
+# - sub-second timing comes from bash 5 $EPOCHREALTIME: busybox `date` has no
+#   %N and prints a literal "%N" for `date +%s.%N`.
+# - the report timestamp uses `date -u +...`: `date -Iseconds` needs a busybox
+#   built with long options.
+# - LC_ALL=C pins the '.' that bench_report parses out of bulk_ms and keeps
+#   $EPOCHREALTIME on '.' whatever the host locale.
+export LC_ALL=C
+
 DATASET="${1:?dataset (e.g. nfcorpus, fiqa, trec-covid, scifact)}"
 LABEL="${2:?label}"
 OUT="${3:?out}"
@@ -120,7 +131,7 @@ parse_size_to_bytes() {
     *) echo "[$SCRIPT_NAME] invalid BEIR_BULK_CHUNK_SIZE='$raw'" >&2; return 2 ;;
   esac
 }
-t0=$(date +%s.%N)
+t0=${EPOCHREALTIME}
 chunk_max_bytes=$(parse_size_to_bytes "$BEIR_BULK_CHUNK_SIZE")
 awk -v out="$TMP/bulk" -v maxb="$chunk_max_bytes" '
   BEGIN { i = 0; sz = 0; cf = sprintf("%s.%04d", out, i); action = "" }
@@ -150,7 +161,7 @@ for chunk in "$TMP"/bulk.*; do
     exit 1
   fi
 done
-t1=$(date +%s.%N)
+t1=${EPOCHREALTIME}
 bulk_ms=$(awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.1f", (b-a)*1000 }')
 http_request "refresh $INDEX" POST "$URL/$INDEX/_refresh" >/dev/null
 count_response=$(http_request "count $INDEX" GET "$URL/$INDEX/_count")
@@ -196,8 +207,25 @@ while read -r qid; do
     continue
   fi
   ndcg=$(awk -v qid="$qid" -v rels_file="$TMP/qrels.tsv" -v top="$top10" '
-  function pow2m1(r) { return (2 ^ r) - 1 }
+  # gain = 2^rel - 1 by doubling: busybox awk can be built without libm
+  # (CONFIG_FEATURE_AWK_LIBM) and then has no ^. BEIR qrels are integer graded.
+  function gain(r,   g, i) {
+    g = 1
+    for (i = 0; i < r; i++) g *= 2
+    return g - 1
+  }
   BEGIN {
+    # 1/log2(rank+1) for rank 1..10, same reason: no log() without libm.
+    disc[1] = 1
+    disc[2] = 0.63092975357145742
+    disc[3] = 0.5
+    disc[4] = 0.43067655807339306
+    disc[5] = 0.38685280723454163
+    disc[6] = 0.35620718710802218
+    disc[7] = 0.33333333333333331
+    disc[8] = 0.31546487678572871
+    disc[9] = 0.30102999566398114
+    disc[10] = 0.28906482631788782
     n_rel = 0
     while ((getline line < rels_file) > 0) {
       split(line, f, "\t")
@@ -207,7 +235,7 @@ while read -r qid; do
     for (i = 1; i < n_rel; i++) { v = rels[i]; j = i - 1; while (j >= 0 && rels[j] < v) { rels[j+1] = rels[j]; j-- } rels[j+1] = v }
     cap = (n_rel < 10 ? n_rel : 10)
     idcg = 0
-    for (i = 0; i < cap; i++) idcg += pow2m1(rels[i]) / (log(i+2) / log(2))
+    for (i = 0; i < cap; i++) idcg += gain(rels[i]) * disc[i+1]
     if (idcg == 0) { print "0.0"; exit }
     dcg = 0; rank = 0
     split(top, hits, "\n")
@@ -217,7 +245,7 @@ while read -r qid; do
       if (hits[k] == "") continue
       rank++
       if (rank > 10) break
-      if (hits[k] in rel) dcg += pow2m1(rel[hits[k]]) / (log(rank+1) / log(2))
+      if (hits[k] in rel) dcg += gain(rel[hits[k]]) * disc[rank]
     }
     printf "%.6f\n", dcg/idcg
   }')
@@ -256,7 +284,7 @@ avg_recall=$(awk -v c="$cum_recall" -v n="$processed" 'BEGIN { if (n>0) printf "
 {
   # Header shape parsed by bench_report::parse_beir_text_output: the first
   # token before `-ndcg` is the workload, `label=` carries the engine.
-  echo "## $DATASET-ndcg label=$LABEL  $(date -Iseconds)"
+  echo "## $DATASET-ndcg label=$LABEL  $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "url=$URL bulk_ms=$bulk_ms"
   echo "queries_processed=$processed (out of $total_queries unique test qids)"
   echo "NDCG@10 = $avg_ndcg"

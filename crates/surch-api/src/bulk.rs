@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use std::time::Instant;
 use thiserror::Error;
 
+use crate::document::AutoIdDocumentResponse;
 use crate::index::validate_index_name;
 use crate::state::{AppState, DocumentWriteOperation, DocumentWriteResult};
 
@@ -63,6 +64,20 @@ pub struct BulkItemStatus {
     pub status: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<BulkItemError>,
+    #[serde(flatten)]
+    details: Option<Box<BulkItemDetails>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(untagged)]
+enum BulkItemDetails {
+    AutoId(AutoIdDocumentResponse),
+    MissingId {
+        #[serde(rename = "_type")]
+        doc_type: &'static str,
+        #[serde(rename = "_id")]
+        id: Option<()>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -232,8 +247,9 @@ fn apply_bulk_operations(
             .collect(),
     );
 
-    for ((position, kind, _), result) in writes.into_iter().zip(write_results) {
-        items[position] = Some(bulk_item_from_write_result(kind, result));
+    for ((position, kind, write), result) in writes.into_iter().zip(write_results) {
+        let generated_id = matches!(write, DocumentWriteOperation::CreateWithGeneratedId { .. });
+        items[position] = Some(bulk_item_from_write_result(kind, result, generated_id));
     }
 
     let items = items
@@ -253,68 +269,76 @@ enum BulkActionKind {
     Update,
 }
 
+impl BulkActionKind {
+    fn wrap(self, status: BulkItemStatus) -> BulkResponseItem {
+        match self {
+            Self::Index => BulkResponseItem::Index(status),
+            Self::Create => BulkResponseItem::Create(status),
+            Self::Delete => BulkResponseItem::Delete(status),
+            Self::Update => BulkResponseItem::Update(status),
+        }
+    }
+}
+
 fn build_bulk_write_operation(
     state: &AppState,
     operation: &BulkOperation,
 ) -> Result<(BulkActionKind, DocumentWriteOperation), BulkResponseItem> {
-    match operation {
-        BulkOperation::Index { index, id, source } => build_index_like_write_operation(
-            state,
+    let (kind, index, id) = match operation {
+        BulkOperation::Index { index, id, .. } => (BulkActionKind::Index, index, id),
+        BulkOperation::Create { index, id, .. } => (BulkActionKind::Create, index, id),
+        BulkOperation::Delete { index, id } => (BulkActionKind::Delete, index, id),
+        BulkOperation::Update { index, id, .. } => (BulkActionKind::Update, index, id),
+    };
+
+    if id.is_none() && matches!(kind, BulkActionKind::Delete | BulkActionKind::Update) {
+        let mut status = item_status_with_error(
             index.as_deref(),
-            id.as_deref(),
-            source,
-            201,
-            BulkActionKind::Index,
-        ),
-        BulkOperation::Update { index, id, source } => {
-            let source = source.get("doc").cloned().unwrap_or_else(|| source.clone());
-            build_index_like_write_operation(
-                state,
-                index.as_deref(),
-                id.as_deref(),
-                &source,
-                200,
-                BulkActionKind::Update,
-            )
-        }
-        BulkOperation::Create { index, id, source } => {
-            match resolve_bulk_target(state, index.as_deref(), id.as_deref()) {
-                Ok(resolved) => {
-                    let id = id
-                        .as_ref()
-                        .expect("resolved target ensures id is Some")
-                        .clone();
-                    Ok((
-                        BulkActionKind::Create,
-                        DocumentWriteOperation::Create {
-                            index: resolved,
-                            id,
-                            source: source.clone(),
-                        },
-                    ))
-                }
-                Err(status) => Err(BulkResponseItem::Create(status)),
-            }
-        }
-        BulkOperation::Delete { index, id } => {
-            match resolve_bulk_target(state, index.as_deref(), id.as_deref()) {
-                Ok(resolved) => {
-                    let id = id
-                        .as_ref()
-                        .expect("resolved target ensures id is Some")
-                        .clone();
-                    Ok((
-                        BulkActionKind::Delete,
-                        DocumentWriteOperation::Delete {
-                            index: resolved,
-                            id,
-                        },
-                    ))
-                }
-                Err(status) => Err(BulkResponseItem::Delete(status)),
-            }
-        }
+            None,
+            400,
+            "action_request_validation_exception",
+            "Validation Failed: 1: id is missing;",
+        );
+        status.details = Some(Box::new(BulkItemDetails::MissingId {
+            doc_type: "_doc",
+            id: None,
+        }));
+        return Err(kind.wrap(status));
     }
+
+    let index = resolve_bulk_target(state, index.as_deref(), id.as_deref())
+        .map_err(|status| kind.wrap(status))?;
+    let write = match (operation, id) {
+        (BulkOperation::Index { source, .. } | BulkOperation::Create { source, .. }, None) => {
+            DocumentWriteOperation::CreateWithGeneratedId {
+                index,
+                source: source.clone(),
+            }
+        }
+        (BulkOperation::Index { source, .. }, Some(id)) => DocumentWriteOperation::Index {
+            index,
+            id: id.clone(),
+            source: source.clone(),
+            status: 201,
+        },
+        (BulkOperation::Create { source, .. }, Some(id)) => DocumentWriteOperation::Create {
+            index,
+            id: id.clone(),
+            source: source.clone(),
+        },
+        (BulkOperation::Update { source, .. }, Some(id)) => DocumentWriteOperation::Index {
+            index,
+            id: id.clone(),
+            source: source.get("doc").unwrap_or(source).clone(),
+            status: 200,
+        },
+        (BulkOperation::Delete { .. }, Some(id)) => DocumentWriteOperation::Delete {
+            index,
+            id: id.clone(),
+        },
+        (_, None) => unreachable!("update and delete require an ID"),
+    };
+    Ok((kind, write))
 }
 
 fn resolve_bulk_target(
@@ -322,70 +346,35 @@ fn resolve_bulk_target(
     index: Option<&str>,
     id: Option<&str>,
 ) -> Result<String, BulkItemStatus> {
-    let Some(id) = id else {
-        return Err(item_status_with_error(
-            index,
-            None,
-            400,
-            "illegal_argument_exception",
-            "missing _id in bulk operation metadata",
-        ));
-    };
     let Some(index) = index else {
         return Err(item_status_with_error(
             None,
-            Some(id),
+            id,
             400,
             "illegal_argument_exception",
             "missing _index in bulk operation metadata",
         ));
     };
     state.resolve_write_target(index).map_err(|reason| {
-        item_status_with_error(
-            Some(index),
-            Some(id),
-            400,
-            "illegal_argument_exception",
-            &reason,
-        )
+        item_status_with_error(Some(index), id, 400, "illegal_argument_exception", &reason)
     })
-}
-
-fn build_index_like_write_operation(
-    state: &AppState,
-    index: Option<&str>,
-    id: Option<&str>,
-    source: &Value,
-    status: u16,
-    kind: BulkActionKind,
-) -> Result<(BulkActionKind, DocumentWriteOperation), BulkResponseItem> {
-    match resolve_bulk_target(state, index, id) {
-        Ok(resolved) => {
-            let id = id.expect("resolved target ensures id is Some").to_owned();
-            Ok((
-                kind,
-                DocumentWriteOperation::Index {
-                    index: resolved,
-                    id,
-                    source: source.clone(),
-                    status,
-                },
-            ))
-        }
-        Err(status) => Err(match kind {
-            BulkActionKind::Index => BulkResponseItem::Index(status),
-            BulkActionKind::Create => BulkResponseItem::Create(status),
-            BulkActionKind::Delete => BulkResponseItem::Delete(status),
-            BulkActionKind::Update => BulkResponseItem::Update(status),
-        }),
-    }
 }
 
 fn bulk_item_from_write_result(
     kind: BulkActionKind,
     result: DocumentWriteResult,
+    generated_id: bool,
 ) -> BulkResponseItem {
     let status = match result {
+        DocumentWriteResult::Applied { index, id, status } if generated_id => BulkItemStatus {
+            index: None,
+            id: None,
+            status,
+            error: None,
+            details: Some(Box::new(BulkItemDetails::AutoId(
+                AutoIdDocumentResponse::new(index, id),
+            ))),
+        },
         DocumentWriteResult::Applied { index, id, status } => {
             item_status(&Some(index), &Some(id), status)
         }
@@ -398,12 +387,7 @@ fn bulk_item_from_write_result(
         ),
     };
 
-    match kind {
-        BulkActionKind::Index => BulkResponseItem::Index(status),
-        BulkActionKind::Create => BulkResponseItem::Create(status),
-        BulkActionKind::Delete => BulkResponseItem::Delete(status),
-        BulkActionKind::Update => BulkResponseItem::Update(status),
-    }
+    kind.wrap(status)
 }
 
 fn item_has_error(item: &BulkResponseItem) -> bool {
@@ -510,6 +494,7 @@ fn item_status(index: &Option<String>, id: &Option<String>, status: u16) -> Bulk
         id: id.clone(),
         status,
         error: None,
+        details: None,
     }
 }
 
@@ -528,6 +513,7 @@ fn item_status_with_error(
             error_type: error_type.to_owned(),
             reason: reason.to_owned(),
         }),
+        details: None,
     }
 }
 
@@ -705,6 +691,7 @@ fn optional_string_field(
             }
             Ok(Some(value.clone()))
         }
+        Some(Value::Null) if field == "_id" => Ok(None),
         Some(_) => Err(BulkParseError::InvalidAction {
             line,
             reason: match field {
