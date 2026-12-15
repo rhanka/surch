@@ -24,7 +24,7 @@ async fn response_json(response: axum::response::Response<Body>) -> serde_json::
     serde_json::from_slice(&body).expect("response body should be json")
 }
 
-async fn index_doc(router: &Router, index: &str, id: &str, source: &str) {
+async fn index_doc(router: &Router, index: &str, id: &str, source: &str, expected: StatusCode) {
     let response = router
         .clone()
         .oneshot(
@@ -37,7 +37,7 @@ async fn index_doc(router: &Router, index: &str, id: &str, source: &str) {
         )
         .await
         .expect("router should respond");
-    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(response.status(), expected);
 }
 
 async fn bulk(router: &Router, index: &str, ndjson: String) {
@@ -115,9 +115,30 @@ async fn count(router: &Router, index: &str) -> u64 {
 #[tokio::test]
 async fn id_maps_uid_roundtrip_before_and_after_refresh() {
     let router = app_router();
-    index_doc(&router, "catalog", "zeta", r#"{"title":"z"}"#).await;
-    index_doc(&router, "catalog", "alpha", r#"{"title":"a"}"#).await;
-    index_doc(&router, "catalog", "mid", r#"{"title":"m"}"#).await;
+    index_doc(
+        &router,
+        "catalog",
+        "zeta",
+        r#"{"title":"z"}"#,
+        StatusCode::CREATED,
+    )
+    .await;
+    index_doc(
+        &router,
+        "catalog",
+        "alpha",
+        r#"{"title":"a"}"#,
+        StatusCode::CREATED,
+    )
+    .await;
+    index_doc(
+        &router,
+        "catalog",
+        "mid",
+        r#"{"title":"m"}"#,
+        StatusCode::CREATED,
+    )
+    .await;
 
     // Avant `_refresh` : resolution via les overlays dirty
     // (`forward_dirty`/`reverse_dirty`/`documents_dirty`).
@@ -156,13 +177,27 @@ async fn id_maps_uid_roundtrip_before_and_after_refresh() {
 #[tokio::test]
 async fn id_maps_update_keeps_identity_across_refresh() {
     let router = app_router();
-    index_doc(&router, "catalog", "x", r#"{"title":"first"}"#).await;
+    index_doc(
+        &router,
+        "catalog",
+        "x",
+        r#"{"title":"first"}"#,
+        StatusCode::CREATED,
+    )
+    .await;
     refresh(&router, "catalog").await; // "x" devient un doc_id densifie.
 
     // Update d'un doc DEJA densifie, avant le refresh suivant : va dans
     // `documents_dirty` (le doc_id ne change pas, `forward_dirty` reste
     // vide pour "x").
-    index_doc(&router, "catalog", "x", r#"{"title":"second"}"#).await;
+    index_doc(
+        &router,
+        "catalog",
+        "x",
+        r#"{"title":"second"}"#,
+        StatusCode::OK,
+    )
+    .await;
     assert_eq!(count(&router, "catalog").await, 1);
     let before = mget(&router, "catalog", &["x"]).await;
     assert_eq!(
@@ -182,15 +217,28 @@ async fn id_maps_update_keeps_identity_across_refresh() {
     );
 }
 
-/// Delete via `_bulk` (le seul chemin HTTP qui exerce
-/// `delete_document_deferred`) doit retirer le document des trois vues
+/// Delete via `_bulk` doit retirer le document des trois vues
 /// publiques (`_mget`, `_count`, `_search match_all`) — avant ET apres
 /// que la suppression ait ete "densifiee" par `_refresh`.
 #[tokio::test]
 async fn id_maps_delete_removes_document_and_updates_count() {
     let router = app_router();
-    index_doc(&router, "catalog", "keep", r#"{"title":"keep"}"#).await;
-    index_doc(&router, "catalog", "drop", r#"{"title":"drop"}"#).await;
+    index_doc(
+        &router,
+        "catalog",
+        "keep",
+        r#"{"title":"keep"}"#,
+        StatusCode::CREATED,
+    )
+    .await;
+    index_doc(
+        &router,
+        "catalog",
+        "drop",
+        r#"{"title":"drop"}"#,
+        StatusCode::CREATED,
+    )
+    .await;
     refresh(&router, "catalog").await;
     assert_eq!(count(&router, "catalog").await, 2);
 
@@ -240,7 +288,14 @@ async fn id_maps_delete_removes_document_and_updates_count() {
 #[tokio::test]
 async fn id_maps_delete_then_reinsert_same_id_sees_fresh_content() {
     let router = app_router();
-    index_doc(&router, "catalog", "r", r#"{"title":"original"}"#).await;
+    index_doc(
+        &router,
+        "catalog",
+        "r",
+        r#"{"title":"original"}"#,
+        StatusCode::CREATED,
+    )
+    .await;
     refresh(&router, "catalog").await; // "r" densifie avec un premier doc_id.
 
     bulk(

@@ -1,7 +1,9 @@
 use serde_json::json;
 use surch_api::{
     bulk::{build_bulk_response, BulkResponse},
-    parse_bulk_ndjson, BulkItemParseResult, BulkOperation, BulkParseError,
+    parse_bulk_ndjson,
+    write_validation::WriteParameters,
+    BulkItemParseResult, BulkOperation, BulkParseError,
 };
 
 /// Expects every parsed item to be a valid operation, in order. Panics
@@ -44,6 +46,7 @@ fn bulk_parses_index_and_delete_operations_in_order() {
             index: Some("books".to_owned()),
             id: Some("1".to_owned()),
             source: json!({"title": "Rust Search"}),
+            parameters: WriteParameters::default(),
         }
     );
     assert_eq!(
@@ -51,6 +54,7 @@ fn bulk_parses_index_and_delete_operations_in_order() {
         BulkOperation::Delete {
             index: Some("books".to_owned()),
             id: Some("2".to_owned()),
+            parameters: WriteParameters::default(),
         }
     );
 }
@@ -121,11 +125,13 @@ fn bulk_delete_does_not_consume_following_source_line() {
             BulkOperation::Delete {
                 index: Some("books".to_owned()),
                 id: Some("1".to_owned()),
+                parameters: WriteParameters::default(),
             },
             BulkOperation::Index {
                 index: Some("books".to_owned()),
                 id: Some("2".to_owned()),
                 source: json!({"title": "Rust Search"}),
+                parameters: WriteParameters::default(),
             },
         ]
     );
@@ -149,11 +155,13 @@ fn bulk_parses_create_and_update_operations() {
                 index: Some("books".to_owned()),
                 id: Some("1".to_owned()),
                 source: json!({"title": "Rust Search"}),
+                parameters: WriteParameters::default(),
             },
             BulkOperation::Update {
                 index: Some("books".to_owned()),
                 id: Some("2".to_owned()),
                 source: json!({"doc": {"title": "Rust Search 2"}}),
+                parameters: WriteParameters::default(),
             },
         ]
     );
@@ -230,7 +238,7 @@ fn bulk_builds_opensearch_compatible_response_from_classic_fixture() {
     .expect("response fixture should be valid json");
     let operations = parse_bulk_ndjson(body);
 
-    let response = build_bulk_response(&operations, 7);
+    let response = build_bulk_response(&operations, 7).expect("a valid bulk body applies");
 
     assert_eq!(
         response,

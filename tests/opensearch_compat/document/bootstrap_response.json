@@ -1,5 +1,6 @@
 {
   "_index": "products",
+  "_type": "_doc",
   "_id": "sku-1",
   "_version": 1,
   "result": "created",

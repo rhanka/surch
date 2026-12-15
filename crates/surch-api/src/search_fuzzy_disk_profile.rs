@@ -425,7 +425,6 @@ fn reopened_fixture() -> (AppState, RemoveDir) {
                     index: INDEX.to_owned(),
                     id: id.to_string(),
                     source,
-                    status: 201,
                 }
             })
             .collect();
