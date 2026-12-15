@@ -11,7 +11,14 @@ use thiserror::Error;
 
 use crate::document::{parse_document_update, DocumentResponse};
 use crate::index::validate_index_name;
-use crate::state::{AppState, ConditionalWrite, DocumentWriteOperation, DocumentWriteResult};
+use crate::state::{
+    AppState, ConditionalWrite, DocumentUpdate, DocumentWriteOperation, DocumentWriteResult,
+};
+use crate::write_validation::{
+    validation_error, validation_errors, WriteCondition, WriteParameters, WriteRequestKind,
+    UNASSIGNED_PRIMARY_TERM, UNASSIGNED_SEQ_NO,
+};
+use crate::OpenSearchError;
 
 /// One parsed OpenSearch `_bulk` NDJSON operation.
 #[derive(Clone, Debug, PartialEq)]
@@ -20,53 +27,25 @@ pub enum BulkOperation {
         index: Option<String>,
         id: Option<String>,
         source: Value,
-        condition: BulkCondition,
+        parameters: WriteParameters,
     },
     Create {
         index: Option<String>,
         id: Option<String>,
         source: Value,
-        condition: BulkCondition,
+        parameters: WriteParameters,
     },
     Delete {
         index: Option<String>,
         id: Option<String>,
-        condition: BulkCondition,
+        parameters: WriteParameters,
     },
     Update {
         index: Option<String>,
         id: Option<String>,
         source: Value,
-        condition: BulkCondition,
+        parameters: WriteParameters,
     },
-}
-
-/// `if_seq_no` / `if_primary_term` of one bulk item, exactly as its action
-/// line carried them. Whether the pair is acceptable depends on the action
-/// (`create` has no document to compare with, an upsert neither), so it is
-/// resolved into a [`ConditionalWrite`] when the item is dispatched.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct BulkCondition {
-    pub if_seq_no: Option<u64>,
-    pub if_primary_term: Option<u64>,
-}
-
-impl BulkCondition {
-    /// `Ok(None)` for an unconditional item, the Elasticsearch 7 validation
-    /// reason when only one half of the pair is set.
-    fn resolve(self) -> Result<Option<ConditionalWrite>, String> {
-        match (self.if_seq_no, self.if_primary_term) {
-            (None, None) => Ok(None),
-            (Some(seq_no), Some(primary_term)) => Ok(Some(ConditionalWrite {
-                seq_no,
-                primary_term,
-            })),
-            (Some(_), None) => Err("ifSeqNo is set, but primary term is [0]".to_owned()),
-            (None, Some(primary_term)) => Err(format!(
-                "ifSeqNo is unassigned, but primary term is [{primary_term}]"
-            )),
-        }
-    }
 }
 
 /// OpenSearch-compatible `_bulk` response for parsed operations.
@@ -160,28 +139,23 @@ pub struct BulkParseItemError {
 pub type BulkItemParseResult = Result<BulkOperation, BulkParseItemError>;
 
 /// Apply parsed operations to a fresh store for the standalone bulk handler.
-pub fn build_bulk_response(operations: &[BulkItemParseResult], took: u64) -> BulkResponse {
-    let (items, errors) = apply_bulk_operations(&AppState::default(), operations);
-    BulkResponse {
+pub fn build_bulk_response(
+    operations: &[BulkItemParseResult],
+    took: u64,
+) -> Result<BulkResponse, OpenSearchError> {
+    let (items, errors) = apply_bulk_operations(&AppState::default(), operations)?;
+    Ok(BulkResponse {
         took,
         errors,
         items,
-    }
+    })
 }
 
 /// Axum handler for the OpenSearch-compatible `_bulk` endpoint.
 pub async fn bulk_state_handler(State(state): State<AppState>, body: String) -> impl IntoResponse {
     let started_at = Instant::now();
     match require_any_valid_operation(parse_bulk_ndjson(&body)) {
-        Ok(operations) => {
-            let (items, errors) = apply_bulk_operations(&state, &operations);
-            let response = BulkResponse {
-                took: started_at.elapsed().as_millis() as u64,
-                errors,
-                items,
-            };
-            (StatusCode::OK, Json(response)).into_response()
-        }
+        Ok(operations) => bulk_response(&state, &operations, started_at),
         Err(error) => bulk_parse_error_response(error),
     }
 }
@@ -206,13 +180,7 @@ pub async fn index_bulk_state_handler(
                 })
                 .collect();
 
-            let (items, errors) = apply_bulk_operations(&state, &operations);
-            let response = BulkResponse {
-                took: started_at.elapsed().as_millis() as u64,
-                errors,
-                items,
-            };
-            (StatusCode::OK, Json(response)).into_response()
+            bulk_response(&state, &operations, started_at)
         }
         Err(error) => bulk_parse_error_response(error),
     }
@@ -221,34 +189,52 @@ pub async fn index_bulk_state_handler(
 /// State-less `_bulk` handler used by parser/response bootstrap tests.
 pub async fn bulk_handler(body: String) -> impl IntoResponse {
     match require_any_valid_operation(parse_bulk_ndjson(&body)) {
-        Ok(operations) => {
-            let response = build_bulk_response(&operations, 0);
-            (StatusCode::OK, Json(response)).into_response()
-        }
+        Ok(operations) => match build_bulk_response(&operations, 0) {
+            Ok(response) => (StatusCode::OK, Json(response)).into_response(),
+            Err(error) => error.into_response(),
+        },
         Err(error) => bulk_parse_error_response(error),
+    }
+}
+
+/// Answer one parsed body: a request-shape rejection rejects the whole bulk
+/// (`BulkRequest.validate`), everything the dispatch reports per item keeps
+/// its own status in a 200 response.
+fn bulk_response(
+    state: &AppState,
+    operations: &[BulkItemParseResult],
+    started_at: Instant,
+) -> Response {
+    match apply_bulk_operations(state, operations) {
+        Ok((items, errors)) => (
+            StatusCode::OK,
+            Json(BulkResponse {
+                took: started_at.elapsed().as_millis() as u64,
+                errors,
+                items,
+            }),
+        )
+            .into_response(),
+        Err(error) => error.into_response(),
     }
 }
 
 fn apply_bulk_operations(
     state: &AppState,
     operations: &[BulkItemParseResult],
-) -> (Vec<BulkResponseItem>, bool) {
-    let mut items = vec![None; operations.len()];
+) -> Result<(Vec<BulkResponseItem>, bool), OpenSearchError> {
+    let prepared = prepare_bulk_items(state, operations)?;
+    let mut items = vec![None; prepared.len()];
     let mut writes = Vec::new();
     let mut positions = Vec::new();
 
-    for (position, item) in operations.iter().enumerate() {
+    for (position, item) in prepared.into_iter().enumerate() {
         match item {
-            Ok(operation) => match build_bulk_write_operation(state, operation) {
-                Ok((kind, write, condition)) => {
-                    positions.push((position, kind));
-                    writes.push((write, condition));
-                }
-                Err(item) => items[position] = Some(item),
-            },
-            Err(parse_error) => {
-                items[position] = Some(bulk_response_item_for_parse_error(parse_error));
+            Ok(item) => {
+                positions.push((position, item.kind));
+                writes.push((item.operation, item.condition));
             }
+            Err(item) => items[position] = Some(item),
         }
     }
 
@@ -263,7 +249,7 @@ fn apply_bulk_operations(
         .collect::<Vec<_>>();
     let has_error = items.iter().any(item_has_error);
 
-    (items, has_error)
+    Ok((items, has_error))
 }
 
 #[derive(Clone, Copy)]
@@ -285,143 +271,227 @@ impl BulkActionKind {
     }
 }
 
-fn build_bulk_write_operation(
+/// One validated `_bulk` item, ready to dispatch.
+struct PreparedBulkItem {
+    kind: BulkActionKind,
+    operation: DocumentWriteOperation,
+    condition: Option<ConditionalWrite>,
+}
+
+/// One `_bulk` item resolved against its action line and body, before its
+/// write target is looked up: enough to validate the request shape of the
+/// whole body without touching the store.
+struct BulkItemRequest<'a> {
+    kind: BulkActionKind,
+    index: Option<&'a str>,
+    id: Option<&'a str>,
+    parameters: WriteParameters,
+    source: Option<&'a Value>,
+    change: Option<DocumentUpdate>,
+}
+
+impl BulkItemRequest<'_> {
+    /// The request shape Elasticsearch validates for this action. An `index`
+    /// item without an id is dispatched as a create with a generated id, and
+    /// a create has no document to compare a condition with
+    /// (`IndexRequest.validate`).
+    fn validation_kind(&self) -> WriteRequestKind {
+        match self.kind {
+            BulkActionKind::Index if self.id.is_some() => WriteRequestKind::Index,
+            BulkActionKind::Index | BulkActionKind::Create => WriteRequestKind::Create,
+            BulkActionKind::Delete => WriteRequestKind::Delete,
+            BulkActionKind::Update => WriteRequestKind::Update,
+        }
+    }
+}
+
+/// Resolve, validate and target every item of one parsed body.
+///
+/// `BulkRequest.validate` runs over the whole body before Elasticsearch
+/// dispatches anything, and what it reports rejects the request as a whole:
+/// the same here, so a body holding one malformed conditional write writes
+/// nothing. Parse failures and the checks that need the store (a missing
+/// `_index`, a write target an alias cannot resolve) keep their per-item
+/// status, and a genuine revision conflict stays the shard's 409.
+fn prepare_bulk_items(
     state: &AppState,
+    operations: &[BulkItemParseResult],
+) -> Result<Vec<Result<PreparedBulkItem, BulkResponseItem>>, OpenSearchError> {
+    let mut requests = Vec::with_capacity(operations.len());
+    let mut errors = Vec::new();
+    for item in operations {
+        match item {
+            Ok(operation) => match resolve_bulk_request(operation) {
+                Ok(request) => {
+                    errors.extend(validation_errors(
+                        request.validation_kind(),
+                        request.id.is_some(),
+                        &request.parameters,
+                        request.change.as_ref(),
+                    ));
+                    requests.push(Ok(request));
+                }
+                Err(item) => requests.push(Err(item)),
+            },
+            Err(parse_error) => {
+                requests.push(Err(bulk_response_item_for_parse_error(parse_error)));
+            }
+        }
+    }
+    if !errors.is_empty() {
+        return Err(validation_error(&errors));
+    }
+
+    Ok(requests
+        .into_iter()
+        .map(|request| match request {
+            Ok(request) => dispatch_bulk_request(state, request),
+            Err(item) => Err(item),
+        })
+        .collect())
+}
+
+/// Resolve one parsed operation into the request it describes: its write
+/// parameters, and for an `_update` the parsed body (the only action whose
+/// body can still make the request shape invalid).
+fn resolve_bulk_request(
     operation: &BulkOperation,
-) -> Result<
-    (
-        BulkActionKind,
-        DocumentWriteOperation,
-        Option<ConditionalWrite>,
-    ),
-    BulkResponseItem,
-> {
-    let (kind, index, id, condition) = match operation {
+) -> Result<BulkItemRequest<'_>, BulkResponseItem> {
+    let (kind, index, id, parameters, source) = match operation {
         BulkOperation::Index {
             index,
             id,
-            condition,
-            ..
-        } => (BulkActionKind::Index, index, id, *condition),
+            source,
+            parameters,
+        } => (
+            BulkActionKind::Index,
+            index.as_deref(),
+            id.as_deref(),
+            parameters,
+            Some(source),
+        ),
         BulkOperation::Create {
             index,
             id,
-            condition,
-            ..
-        } => (BulkActionKind::Create, index, id, *condition),
+            source,
+            parameters,
+        } => (
+            BulkActionKind::Create,
+            index.as_deref(),
+            id.as_deref(),
+            parameters,
+            Some(source),
+        ),
         BulkOperation::Delete {
             index,
             id,
-            condition,
-        } => (BulkActionKind::Delete, index, id, *condition),
+            parameters,
+        } => (
+            BulkActionKind::Delete,
+            index.as_deref(),
+            id.as_deref(),
+            parameters,
+            None,
+        ),
         BulkOperation::Update {
             index,
             id,
-            condition,
-            ..
-        } => (BulkActionKind::Update, index, id, *condition),
-    };
-
-    if id.is_none() && matches!(kind, BulkActionKind::Delete | BulkActionKind::Update) {
-        return Err(kind.wrap(BulkItemStatus::Error {
-            index: index.clone(),
-            doc_type: "_doc",
-            id: Some(None),
-            status: 400,
-            error: BulkItemError {
-                error_type: "action_request_validation_exception".into(),
-                reason: "Validation Failed: 1: id is missing;".into(),
-            },
-        }));
-    }
-
-    let condition = condition.resolve().map_err(|reason| {
-        kind.wrap(validation_item_error(
+            source,
+            parameters,
+        } => (
+            BulkActionKind::Update,
             index.as_deref(),
             id.as_deref(),
-            &reason,
-        ))
-    })?;
-    // Elasticsearch dispatches `create` (and an `index` item without an id,
-    // which it turns into a create) as `OpType.CREATE`: those have no
-    // document to compare a condition with, so the pair is a validation
-    // error rather than a conflict (`IndexRequest.validate`).
-    let dispatches_as_create = match kind {
-        BulkActionKind::Create => true,
-        BulkActionKind::Index => id.is_none(),
-        BulkActionKind::Delete | BulkActionKind::Update => false,
+            parameters,
+            Some(source),
+        ),
     };
-    if condition.is_some() && dispatches_as_create {
-        return Err(kind.wrap(validation_item_error(
-            index.as_deref(),
-            id.as_deref(),
-            "create operations do not support compare and set. use index instead",
-        )));
-    }
 
-    let index = resolve_bulk_target(state, index.as_deref(), id.as_deref())
-        .map_err(|status| kind.wrap(status))?;
-    let write = match (operation, id) {
-        (BulkOperation::Index { source, .. } | BulkOperation::Create { source, .. }, None) => {
+    let mut parameters = parameters.clone();
+    let change = match (kind, source) {
+        (BulkActionKind::Update, Some(source)) => match parse_document_update(source.clone()) {
+            Ok((change, body_condition)) => {
+                // An `_update` body may carry the compare-and-set pair too,
+                // after the action line (`UpdateRequest.PARSER`).
+                parameters.condition = parameters.condition.overridden_by(body_condition);
+                Some(change)
+            }
+            Err(reason) => {
+                return Err(kind.wrap(item_status_with_error(
+                    index,
+                    id,
+                    400,
+                    "parsing_exception",
+                    &reason,
+                )));
+            }
+        },
+        _ => None,
+    };
+
+    Ok(BulkItemRequest {
+        kind,
+        index,
+        id,
+        parameters,
+        source,
+        change,
+    })
+}
+
+/// Resolve the write target and build the operation to apply. Every
+/// request-shape check already ran, so the only failures left here are the
+/// ones Elasticsearch reports per item.
+fn dispatch_bulk_request(
+    state: &AppState,
+    request: BulkItemRequest<'_>,
+) -> Result<PreparedBulkItem, BulkResponseItem> {
+    let BulkItemRequest {
+        kind,
+        index,
+        id,
+        parameters,
+        source,
+        change,
+    } = request;
+    let index = resolve_bulk_target(state, index, id).map_err(|status| kind.wrap(status))?;
+    let condition = parameters.condition.required();
+    let operation = match (kind, source, id) {
+        (BulkActionKind::Index | BulkActionKind::Create, Some(source), None) => {
             DocumentWriteOperation::CreateWithGeneratedId {
                 index,
                 source: source.clone(),
             }
         }
-        (BulkOperation::Index { source, .. }, Some(id)) => DocumentWriteOperation::Index {
+        (BulkActionKind::Index, Some(source), Some(id)) => DocumentWriteOperation::Index {
             index,
-            id: id.clone(),
+            id: id.to_owned(),
             source: source.clone(),
         },
-        (BulkOperation::Create { source, .. }, Some(id)) => DocumentWriteOperation::Create {
+        (BulkActionKind::Create, Some(source), Some(id)) => DocumentWriteOperation::Create {
             index,
-            id: id.clone(),
+            id: id.to_owned(),
             source: source.clone(),
         },
-        (BulkOperation::Update { source, .. }, Some(id)) => {
-            let change = parse_document_update(source.clone()).map_err(|reason| {
-                kind.wrap(item_status_with_error(
-                    Some(&index),
-                    Some(id),
-                    400,
-                    "parsing_exception",
-                    &reason,
-                ))
-            })?;
-            // An upsert creates the document a conditional write was asked to
-            // compare with (`UpdateRequest.validate`).
-            if condition.is_some() && change.upsert.is_some() {
-                return Err(kind.wrap(validation_item_error(
-                    Some(&index),
-                    Some(id),
-                    "upsert requests don't support `if_seq_no` and `if_primary_term`",
-                )));
-            }
-            DocumentWriteOperation::Update {
-                change,
-                index,
-                id: id.clone(),
-            }
-        }
-        (BulkOperation::Delete { .. }, Some(id)) => DocumentWriteOperation::Delete {
+        (BulkActionKind::Update, Some(_), Some(id)) => DocumentWriteOperation::Update {
             index,
-            id: id.clone(),
+            id: id.to_owned(),
+            change: change.expect("a dispatched update item carries its parsed body"),
         },
-        (_, None) => unreachable!("update and delete require an ID"),
+        (BulkActionKind::Delete, None, Some(id)) => DocumentWriteOperation::Delete {
+            index,
+            id: id.to_owned(),
+        },
+        _ => unreachable!(
+            "request validation rejects every item without the id or body its action needs"
+        ),
     };
-    Ok((kind, write, condition))
-}
 
-/// Elasticsearch `ActionRequestValidationException` bulk item: the request
-/// shape itself is wrong, nothing was written.
-fn validation_item_error(index: Option<&str>, id: Option<&str>, reason: &str) -> BulkItemStatus {
-    item_status_with_error(
-        index,
-        id,
-        400,
-        "action_request_validation_exception",
-        &format!("Validation Failed: 1: {reason};"),
-    )
+    Ok(PreparedBulkItem {
+        kind,
+        operation,
+        condition,
+    })
 }
 
 fn resolve_bulk_target(
@@ -509,43 +579,43 @@ fn apply_default_index(operation: &BulkOperation, default_index: Option<&str>) -
             index: target,
             id,
             source,
-            condition,
+            parameters,
         } => BulkOperation::Index {
             index: index(target),
             id: id.clone(),
             source: source.clone(),
-            condition: *condition,
+            parameters: parameters.clone(),
         },
         BulkOperation::Create {
             index: target,
             id,
             source,
-            condition,
+            parameters,
         } => BulkOperation::Create {
             index: index(target),
             id: id.clone(),
             source: source.clone(),
-            condition: *condition,
+            parameters: parameters.clone(),
         },
         BulkOperation::Delete {
             index: target,
             id,
-            condition,
+            parameters,
         } => BulkOperation::Delete {
             index: index(target),
             id: id.clone(),
-            condition: *condition,
+            parameters: parameters.clone(),
         },
         BulkOperation::Update {
             index: target,
             id,
             source,
-            condition,
+            parameters,
         } => BulkOperation::Update {
             index: index(target),
             id: id.clone(),
             source: source.clone(),
-            condition: *condition,
+            parameters: parameters.clone(),
         },
     }
 }
@@ -613,7 +683,7 @@ fn item_status_with_error(
 struct BulkMetadata {
     index: Option<String>,
     id: Option<String>,
-    condition: BulkCondition,
+    parameters: WriteParameters,
 }
 
 /// Parse an OpenSearch-compatible `_bulk` NDJSON body into per-item
@@ -637,7 +707,7 @@ pub fn parse_bulk_ndjson(input: &str) -> Vec<BulkItemParseResult> {
                         index: metadata.index,
                         id: metadata.id,
                         source,
-                        condition: metadata.condition,
+                        parameters: metadata.parameters,
                     }),
                     Err(error) => Err(BulkParseItemError {
                         index: metadata.index,
@@ -650,7 +720,7 @@ pub fn parse_bulk_ndjson(input: &str) -> Vec<BulkItemParseResult> {
                         index: metadata.index,
                         id: metadata.id,
                         source,
-                        condition: metadata.condition,
+                        parameters: metadata.parameters,
                     }),
                     Err(error) => Err(BulkParseItemError {
                         index: metadata.index,
@@ -661,14 +731,14 @@ pub fn parse_bulk_ndjson(input: &str) -> Vec<BulkItemParseResult> {
                 "delete" => items.push(Ok(BulkOperation::Delete {
                     index: metadata.index,
                     id: metadata.id,
-                    condition: metadata.condition,
+                    parameters: metadata.parameters,
                 })),
                 "update" => items.push(match parse_required_source(&mut lines, line, "update") {
                     Ok(source) => Ok(BulkOperation::Update {
                         index: metadata.index,
                         id: metadata.id,
                         source,
-                        condition: metadata.condition,
+                        parameters: metadata.parameters,
                     }),
                     Err(error) => Err(BulkParseItemError {
                         index: metadata.index,
@@ -759,39 +829,84 @@ fn parse_metadata(value: &Value, line: usize) -> Result<BulkMetadata, BulkParseE
 
     let index = optional_string_field(object.get("_index"), line, "_index")?;
     let id = optional_string_field(object.get("_id"), line, "_id")?;
-    let condition = BulkCondition {
-        if_seq_no: optional_u64_field(object.get("if_seq_no"), line, "if_seq_no")?,
-        if_primary_term: optional_u64_field(
-            object.get("if_primary_term"),
-            line,
-            "if_primary_term",
-        )?,
+    // Every other field an action line may carry is one Elasticsearch reads
+    // into the write request: `if_seq_no` / `if_primary_term` decide the
+    // compare-and-set, `version` / `version_type` are refused by the request
+    // validation, and `retry_on_conflict` only matters next to a condition.
+    let parameters = WriteParameters {
+        condition: WriteCondition {
+            if_seq_no: optional_long_field(object.get("if_seq_no"), line, "if_seq_no")?
+                .unwrap_or(UNASSIGNED_SEQ_NO),
+            if_primary_term: optional_long_field(
+                object.get("if_primary_term"),
+                line,
+                "if_primary_term",
+            )?
+            .unwrap_or(UNASSIGNED_PRIMARY_TERM),
+        },
+        version: optional_long_field(object.get("version"), line, "version")?,
+        version_type: optional_version_type(object.get("version_type"), line)?,
+        retry_on_conflict: optional_int_field(object.get("retry_on_conflict"), line)?
+            .map(i64::from)
+            .unwrap_or_default(),
     };
 
     Ok(BulkMetadata {
         index,
         id,
-        condition,
+        parameters,
     })
 }
 
-fn optional_u64_field(
+/// A signed Java `long` metadata field: `if_seq_no` and `version` are read
+/// as longs, so their whole Elasticsearch domain is accepted here and
+/// rejected by the request validation when it cannot be honoured.
+fn optional_long_field(
     value: Option<&Value>,
     line: usize,
     field: &'static str,
-) -> Result<Option<u64>, BulkParseError> {
+) -> Result<Option<i64>, BulkParseError> {
     match value {
         Some(Value::Null) | None => Ok(None),
         Some(value) => value
-            .as_u64()
+            .as_i64()
             .map(Some)
             .ok_or(BulkParseError::InvalidAction {
                 line,
                 reason: match field {
-                    "if_seq_no" => "if_seq_no metadata must be a non-negative integer",
-                    _ => "if_primary_term metadata must be a non-negative integer",
+                    "if_seq_no" => "if_seq_no metadata must be an integer",
+                    "if_primary_term" => "if_primary_term metadata must be an integer",
+                    _ => "version metadata must be an integer",
                 },
             }),
+    }
+}
+
+fn optional_int_field(value: Option<&Value>, line: usize) -> Result<Option<i32>, BulkParseError> {
+    match value {
+        Some(Value::Null) | None => Ok(None),
+        Some(value) => value
+            .as_i64()
+            .and_then(|value| i32::try_from(value).ok())
+            .map(Some)
+            .ok_or(BulkParseError::InvalidAction {
+                line,
+                reason: "retry_on_conflict metadata must be an integer",
+            }),
+    }
+}
+
+fn optional_version_type(
+    value: Option<&Value>,
+    line: usize,
+) -> Result<Option<String>, BulkParseError> {
+    match value {
+        Some(Value::Null) | None => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(BulkParseError::InvalidAction {
+            line,
+            reason: "version_type metadata must be a string",
+        }),
     }
 }
 

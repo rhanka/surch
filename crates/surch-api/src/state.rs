@@ -5955,7 +5955,13 @@ pub enum DocumentWriteOperation {
 #[derive(Clone, Debug, PartialEq)]
 pub struct DocumentUpdate {
     pub doc: serde_json::Map<String, Value>,
+    /// The document an upsert would create: the request's explicit `upsert`
+    /// body, or `doc` itself under `doc_as_upsert`.
     pub upsert: Option<serde_json::Map<String, Value>>,
+    /// `doc_as_upsert: true`. Kept apart from an explicit `upsert` because
+    /// Elasticsearch's request validation words the two rejections
+    /// differently when they meet a condition.
+    pub doc_as_upsert: bool,
     pub detect_noop: bool,
 }
 
@@ -5964,13 +5970,20 @@ pub struct DocumentUpdate {
 /// `if_primary_term=1` is the only term a conditional write accepts.
 pub const PRIMARY_TERM: u64 = 1;
 
+/// [`PRIMARY_TERM`] as the signed value a request compares with:
+/// Elasticsearch reads `if_primary_term` as a Java `long`.
+const PRIMARY_TERM_SIGNED: i64 = PRIMARY_TERM as i64;
+
 /// Elasticsearch 7 conditional write (`if_seq_no` + `if_primary_term`):
 /// the write applies only if the live document still carries this exact
-/// sequence number and primary term.
+/// sequence number and primary term. Both halves are signed longs, exactly
+/// as the REST layer and the `_bulk` metadata read them, so the unassigned
+/// sentinels a caller may spell out (`-2`, `0`) never match a live
+/// revision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConditionalWrite {
-    pub seq_no: u64,
-    pub primary_term: u64,
+    pub seq_no: i64,
+    pub primary_term: i64,
 }
 
 impl ConditionalWrite {
@@ -5979,9 +5992,10 @@ impl ConditionalWrite {
     /// the same to Elasticsearch: the version map keeps a tombstone with no
     /// sequence number a client can compare with).
     fn is_satisfied_by(self, current: Option<DocumentRevision>) -> bool {
-        current.is_some_and(|current| {
-            current.seq_no == self.seq_no && self.primary_term == PRIMARY_TERM
-        })
+        self.primary_term == PRIMARY_TERM_SIGNED
+            && current.is_some_and(|current| {
+                u64::try_from(self.seq_no).is_ok_and(|seq_no| seq_no == current.seq_no)
+            })
     }
 }
 

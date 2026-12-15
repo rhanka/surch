@@ -18,6 +18,16 @@ async fn response_json(response: axum::response::Response<Body>) -> serde_json::
 }
 
 async fn post_bulk(router: Router, path: &str, body: impl Into<Body>) -> Value {
+    let (status, response) = post_bulk_with_status(router, path, body).await;
+    assert_eq!(status, StatusCode::OK);
+    response
+}
+
+async fn post_bulk_with_status(
+    router: Router,
+    path: &str,
+    body: impl Into<Body>,
+) -> (StatusCode, Value) {
     let response = router
         .oneshot(
             Request::post(path)
@@ -27,8 +37,8 @@ async fn post_bulk(router: Router, path: &str, body: impl Into<Body>) -> Value {
         )
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    response_json(response).await
+    let status = response.status();
+    (status, response_json(response).await)
 }
 
 fn assert_created_with_generated_id(item: &Value, index: &str, seq_no: u64) -> String {
@@ -308,44 +318,6 @@ async fn bulk_router_generates_unique_ids_within_and_across_concurrent_bulks() {
 }
 
 #[tokio::test]
-async fn bulk_router_reports_update_and_delete_without_ids_and_applies_other_items() {
-    let response = post_bulk(
-        app_router(),
-        "/products/_bulk",
-        r#"{"update":{}}
-{"doc":{"title":"ignored"}}
-{"index":{}}
-{"title":"generated"}
-{"delete":{}}
-{"create":{"_id":"explicit"}}
-{"title":"explicit"}
-"#,
-    )
-    .await;
-    assert_eq!(response["errors"], true);
-    let items = response["items"].as_array().unwrap();
-    assert_eq!(items.len(), 4);
-    let validation_error = json!({
-        "_index": "products", "_type": "_doc", "_id": null, "status": 400,
-        "error": {
-            "type": "action_request_validation_exception",
-            "reason": "Validation Failed: 1: id is missing;"
-        }
-    });
-    assert_eq!(items[0], json!({"update": validation_error}));
-    assert_created_with_generated_id(&items[1]["index"], "products", 0);
-    assert_eq!(items[2], json!({"delete": validation_error}));
-    assert_eq!(
-        items[3],
-        json!({"create": {
-            "_index": "products", "_type": "_doc", "_id": "explicit", "_version": 1,
-            "result": "created", "_shards": {"total": 1, "successful": 1, "failed": 0},
-            "_seq_no": 1, "_primary_term": 1, "status": 201
-        }})
-    );
-}
-
-#[tokio::test]
 async fn bulk_router_reports_duplicate_create_as_conflict() {
     let response = app_router()
         .oneshot(
@@ -548,50 +520,235 @@ async fn bulk_router_honours_es7_conditional_item_metadata() {
         ])
     );
 
+    // The re-created document carries the next sequence (4, version 5).
+    let response = post_bulk(
+        router.clone(),
+        "/_bulk",
+        r#"{"index":{"_index":"cond","_id":"1"}}
+{"a":5}
+"#,
+    )
+    .await;
+    assert_eq!(
+        response["items"],
+        json!([write("index", "1", 201, "created", 5, 4)])
+    );
+
+    // An `_update` body carries the compare-and-set pair too
+    // (`UpdateRequest.PARSER`), and the body is read after the action line:
+    // it overrides the stale action-line pair field by field.
+    let response = post_bulk(
+        router.clone(),
+        "/_bulk",
+        r#"{"update":{"_index":"cond","_id":"1","if_seq_no":0,"if_primary_term":1}}
+{"doc":{"b":1},"if_seq_no":4}
+"#,
+    )
+    .await;
+    assert_eq!(response["errors"], false);
+    assert_eq!(
+        response["items"],
+        json!([write("update", "1", 200, "updated", 6, 5)])
+    );
+
     let response = post_bulk(
         router,
         "/_bulk",
-        r#"{"create":{"_index":"cond","_id":"3","if_seq_no":0,"if_primary_term":1}}
-{}
-{"index":{"_index":"cond","_id":"4","if_seq_no":0}}
-{"a":1}
-{"update":{"_index":"cond","_id":"1","if_seq_no":3,"if_primary_term":1}}
-{"doc":{"a":1},"upsert":{"a":2}}
+        r#"{"update":{"_index":"cond","_id":"1","if_seq_no":5,"if_primary_term":1}}
+{"doc":{"c":1},"if_seq_no":3}
 "#,
     )
     .await;
     assert_eq!(response["errors"], true);
     assert_eq!(
         response["items"],
-        json!([
-            failed(
-                "create",
-                "3",
-                400,
-                json!({
+        json!([failed(
+            "update",
+            "1",
+            409,
+            json!({
+                "type": "version_conflict_engine_exception",
+                "reason": "[1]: version conflict, required seqNo [3], primary term [1]. \
+                           current document has seqNo [5] and primary term [1]"
+            })
+        )])
+    );
+}
+
+/// Elasticsearch 7 `BulkRequest.validate` rejects the whole body when one
+/// item is a malformed request shape, and `ValidationException#getMessage`
+/// numbers every reason in item order. Nothing is written: `errors:true`
+/// partial responses are reserved for the failures the shard reports.
+#[tokio::test]
+async fn bulk_router_rejects_the_whole_body_when_one_item_is_an_invalid_request() {
+    let router = app_router();
+    let seeded = post_bulk(
+        router.clone(),
+        "/_bulk",
+        r#"{"index":{"_index":"valid","_id":"kept"}}
+{"a":1}
+"#,
+    )
+    .await;
+    assert_eq!(seeded["errors"], false);
+
+    let (status, response) = post_bulk_with_status(
+        router.clone(),
+        "/_bulk",
+        r#"{"index":{"_index":"valid","_id":"kept"}}
+{"a":2}
+{"create":{"_index":"valid","_id":"3","if_seq_no":0,"if_primary_term":1}}
+{}
+{"index":{"_index":"valid","_id":"4","if_seq_no":0}}
+{"a":1}
+{"update":{"_index":"valid","_id":"kept","if_seq_no":0,"if_primary_term":1}}
+{"doc":{"a":3},"upsert":{"a":4}}
+{"update":{"_index":"valid","_id":"kept","if_seq_no":0,"if_primary_term":1}}
+{"doc":{"a":3},"doc_as_upsert":true}
+{"delete":{"_index":"valid","_id":"4","if_seq_no":0,"if_primary_term":0}}
+{"update":{"_index":"valid","_id":"kept","if_seq_no":0,"if_primary_term":1,"retry_on_conflict":3}}
+{"doc":{"a":3}}
+"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let reason = "Validation Failed: \
+                  1: create operations do not support compare and set. use index instead;\
+                  2: ifSeqNo is set, but primary term is [0];\
+                  3: upsert requests don't support `if_seq_no` and `if_primary_term`;\
+                  4: compare and write operations can not be used with upsert;\
+                  5: ifSeqNo is set, but primary term is [0];\
+                  6: compare and write operations can not be retried;";
+    assert_eq!(
+        response,
+        json!({
+            "error": {
+                "root_cause": [{
                     "type": "action_request_validation_exception",
-                    "reason": "Validation Failed: 1: create operations do not support compare and set. use index instead;"
-                })
-            ),
-            failed(
-                "index",
-                "4",
-                400,
-                json!({
-                    "type": "action_request_validation_exception",
-                    "reason": "Validation Failed: 1: ifSeqNo is set, but primary term is [0];"
-                })
-            ),
-            failed(
-                "update",
-                "1",
-                400,
-                json!({
-                    "type": "action_request_validation_exception",
-                    "reason": "Validation Failed: 1: upsert requests don't support `if_seq_no` and `if_primary_term`;"
-                })
+                    "reason": reason
+                }],
+                "type": "action_request_validation_exception",
+                "reason": reason
+            },
+            "status": 400
+        })
+    );
+
+    // The valid `index` item that preceded the invalid ones was not applied,
+    // and no new document exists.
+    let kept = router
+        .clone()
+        .oneshot(
+            Request::get("/valid/_doc/kept")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let kept = response_json(kept).await;
+    assert_eq!(kept["_source"], json!({"a": 1}));
+    assert_eq!(kept["_seq_no"], 0);
+    for id in ["3", "4"] {
+        let missing = router
+            .clone()
+            .oneshot(
+                Request::get(format!("/valid/_doc/{id}"))
+                    .body(Body::empty())
+                    .unwrap(),
             )
-        ])
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND, "{id}");
+    }
+}
+
+/// `version` / `version_type` reach the same request validation: Surch does
+/// not implement document versioning, so instead of writing unconditionally
+/// it answers the 400 Elasticsearch gives for internal versioning.
+#[tokio::test]
+async fn bulk_router_rejects_version_metadata_of_any_item() {
+    let router = app_router();
+    for (action, reason) in [
+        (
+            r#"{"index":{"_index":"versions","_id":"1","version":2}}
+{"a":1}
+"#,
+            "Validation Failed: 1: internal versioning can not be used for optimistic concurrency \
+             control. Please use `if_seq_no` and `if_primary_term` instead;",
+        ),
+        (
+            r#"{"delete":{"_index":"versions","_id":"1","version":2}}
+"#,
+            "Validation Failed: 1: internal versioning can not be used for optimistic concurrency \
+             control. Please use `if_seq_no` and `if_primary_term` instead;",
+        ),
+        (
+            r#"{"create":{"_index":"versions","_id":"1","version_type":"external","version":2}}
+{"a":1}
+"#,
+            "Validation Failed: 1: create operations only support internal versioning. use index \
+             instead;",
+        ),
+    ] {
+        let (status, response) = post_bulk_with_status(router.clone(), "/_bulk", action).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{action}");
+        assert_eq!(
+            response["error"],
+            json!({
+                "root_cause": [{"type": "action_request_validation_exception", "reason": reason}],
+                "type": "action_request_validation_exception",
+                "reason": reason
+            }),
+            "{action}"
+        );
+    }
+
+    // Nothing was written by any of the rejected bodies.
+    let response = router
+        .oneshot(
+            Request::get("/versions/_doc/1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+/// A `_bulk` body whose items all lack the id their action needs is a
+/// request validation failure too, not a partial response
+/// (`BulkRequest.validate` numbers every item's `id is missing`).
+#[tokio::test]
+async fn bulk_router_rejects_items_without_the_id_their_action_needs() {
+    let router = app_router();
+    let (status, response) = post_bulk_with_status(
+        router,
+        "/products/_bulk",
+        r#"{"update":{}}
+{"doc":{"title":"ignored"}}
+{"index":{}}
+{"title":"generated"}
+{"delete":{}}
+{"create":{"_id":"explicit"}}
+{"title":"explicit"}
+"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let reason = "Validation Failed: 1: id is missing;2: id is missing;";
+    assert_eq!(
+        response,
+        json!({
+            "error": {
+                "root_cause": [{
+                    "type": "action_request_validation_exception",
+                    "reason": reason
+                }],
+                "type": "action_request_validation_exception",
+                "reason": reason
+            },
+            "status": 400
+        })
     );
 }
 

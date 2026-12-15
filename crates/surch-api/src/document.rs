@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::index::validate_index_name;
+use crate::write_validation::{
+    validation_error, validation_errors, WriteCondition, WriteParameters, WriteRequestKind,
+    UNASSIGNED_PRIMARY_TERM, UNASSIGNED_SEQ_NO,
+};
 use crate::{
     state::{
         AppState, ConditionalWrite, DocumentRevision, DocumentUpdate, DocumentWriteError,
@@ -146,32 +150,51 @@ impl WriteRequest {
         }
     }
 
-    /// Whether Elasticsearch 7 dispatches this route as `OpType.CREATE`
-    /// (`_create`, and an auto-id `POST _doc`), the operations that have no
-    /// existing document to compare a condition with.
-    fn is_create(&self) -> bool {
-        matches!(self, Self::AutoId { .. } | Self::Create { .. })
+    /// The request shape Elasticsearch validates: `_create` and an auto-id
+    /// `POST _doc` are dispatched as `OpType.CREATE`, so they have no
+    /// document to compare a condition with.
+    fn kind(&self) -> WriteRequestKind {
+        match self {
+            Self::AutoId { .. } | Self::Create { .. } => WriteRequestKind::Create,
+            Self::Index { .. } => WriteRequestKind::Index,
+            Self::Update { .. } => WriteRequestKind::Update,
+            Self::Delete { .. } => WriteRequestKind::Delete,
+        }
     }
 
-    fn into_operation(self, index: String) -> Result<DocumentWriteOperation, OpenSearchError> {
+    /// Parse the body into the write it dispatches, with the compare-and-set
+    /// pair an `_update` body may carry on its own.
+    fn into_operation(
+        self,
+        index: String,
+    ) -> Result<(DocumentWriteOperation, WriteCondition), OpenSearchError> {
         Ok(match self {
-            Self::AutoId { body } => DocumentWriteOperation::CreateWithGeneratedId {
-                index,
-                source: parse_document_source(&body)?,
-            },
-            Self::Index { id, body } => DocumentWriteOperation::Index {
-                index,
-                id,
-                source: parse_document_source(&body)?,
-            },
-            Self::Create { id, body } => DocumentWriteOperation::Create {
-                index,
-                id,
-                source: parse_document_source(&body)?,
-            },
+            Self::AutoId { body } => (
+                DocumentWriteOperation::CreateWithGeneratedId {
+                    index,
+                    source: parse_document_source(&body)?,
+                },
+                WriteCondition::default(),
+            ),
+            Self::Index { id, body } => (
+                DocumentWriteOperation::Index {
+                    index,
+                    id,
+                    source: parse_document_source(&body)?,
+                },
+                WriteCondition::default(),
+            ),
+            Self::Create { id, body } => (
+                DocumentWriteOperation::Create {
+                    index,
+                    id,
+                    source: parse_document_source(&body)?,
+                },
+                WriteCondition::default(),
+            ),
             Self::Update { id, body } => {
-                let change =
-                    parse_document_update(parse_document_source(&body)?).map_err(|reason| {
+                let (change, condition) = parse_document_update(parse_document_source(&body)?)
+                    .map_err(|reason| {
                         OpenSearchError::request(
                             StatusCode::BAD_REQUEST,
                             "parsing_exception",
@@ -179,9 +202,15 @@ impl WriteRequest {
                             None,
                         )
                     })?;
-                DocumentWriteOperation::Update { index, id, change }
+                (
+                    DocumentWriteOperation::Update { index, id, change },
+                    condition,
+                )
             }
-            Self::Delete { id } => DocumentWriteOperation::Delete { index, id },
+            Self::Delete { id } => (
+                DocumentWriteOperation::Delete { index, id },
+                WriteCondition::default(),
+            ),
         })
     }
 }
@@ -205,20 +234,10 @@ fn document_write(
         .into_response();
     }
 
-    let condition = match parse_conditional_write(query.as_deref()) {
-        Ok(condition) => condition,
+    let mut parameters = match WriteParameters::from_query(query.as_deref()) {
+        Ok(parameters) => parameters,
         Err(error) => return error.into_response(),
     };
-    // Elasticsearch rejects a compare-and-set that has no revision to
-    // compare against: a `_create`/auto-id write would always start from a
-    // missing document, and an upsert creates one (`IndexRequest.validate`,
-    // `UpdateRequest.validate`).
-    if condition.is_some() && request.is_create() {
-        return validation_error(
-            "create operations do not support compare and set. use index instead",
-        )
-        .into_response();
-    }
 
     let index = match state.resolve_write_target(&target) {
         Ok(index) => index,
@@ -232,16 +251,30 @@ fn document_write(
         }
     };
 
-    let operation = match request.into_operation(index) {
-        Ok(operation) => operation,
+    let kind = request.kind();
+    let has_id = request.id().is_some();
+    let (operation, body_condition) = match request.into_operation(index) {
+        Ok(parsed) => parsed,
         Err(error) => return error.into_response(),
     };
-    if condition.is_some()
-        && matches!(&operation, DocumentWriteOperation::Update { change, .. } if change.upsert.is_some())
-    {
-        return validation_error("upsert requests don't support `if_seq_no` and `if_primary_term`")
-            .into_response();
+    // An `_update` body may carry the compare-and-set pair too; Elasticsearch
+    // reads it after the query string, so the body wins field by field.
+    parameters.condition = parameters.condition.overridden_by(body_condition);
+
+    // Elasticsearch validates the request shape before anything is written
+    // (`IndexRequest.validate`, `UpdateRequest.validate`,
+    // `DeleteRequest.validate`): a compare-and-set a route cannot honour, a
+    // version Surch does not implement, or an id the action needs answer 400
+    // and leave the index untouched.
+    let change = match &operation {
+        DocumentWriteOperation::Update { change, .. } => Some(change),
+        _ => None,
+    };
+    let errors = validation_errors(kind, has_id, &parameters, change);
+    if !errors.is_empty() {
+        return validation_error(&errors).into_response();
     }
+    let condition: Option<ConditionalWrite> = parameters.condition.required();
 
     match state
         .apply_conditional_document_writes(vec![(operation, condition)])
@@ -305,60 +338,10 @@ fn document_write_error(index: &str, id: &str, error: DocumentWriteError) -> Res
         .into_response()
 }
 
-/// `if_seq_no` + `if_primary_term` of a write request, parsed from the raw
-/// query string. Every other parameter a write route may carry (`refresh`,
-/// `timeout`, `version`, ...) stays ignored, exactly as before: Surch does
-/// not implement internal versioning, so the compare-and-set pair is the
-/// only concurrency control a write route has to honour.
-fn parse_conditional_write(
-    query: Option<&str>,
-) -> Result<Option<ConditionalWrite>, OpenSearchError> {
-    let Some(query) = query else {
-        return Ok(None);
-    };
-    let mut seq_no = None;
-    let mut primary_term = None;
-    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
-        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-        match name {
-            "if_seq_no" => seq_no = Some(parse_query_u64(name, value)?),
-            "if_primary_term" => primary_term = Some(parse_query_u64(name, value)?),
-            _ => {}
-        }
-    }
-    match (seq_no, primary_term) {
-        (None, None) => Ok(None),
-        (Some(seq_no), Some(primary_term)) => Ok(Some(ConditionalWrite {
-            seq_no,
-            primary_term,
-        })),
-        (Some(_), None) => Err(validation_error("ifSeqNo is set, but primary term is [0]")),
-        (None, Some(primary_term)) => Err(validation_error(&format!(
-            "ifSeqNo is unassigned, but primary term is [{primary_term}]"
-        ))),
-    }
-}
-
-fn parse_query_u64(name: &str, value: &str) -> Result<u64, OpenSearchError> {
-    value.parse().map_err(|_| {
-        OpenSearchError::request(
-            StatusCode::BAD_REQUEST,
-            "illegal_argument_exception",
-            format!("Failed to parse int parameter [{name}] with value [{value}]"),
-            None,
-        )
-    })
-}
-
-fn validation_error(reason: &str) -> OpenSearchError {
-    OpenSearchError::request(
-        StatusCode::BAD_REQUEST,
-        "action_request_validation_exception",
-        format!("Validation Failed: 1: {reason};"),
-        None,
-    )
-}
-
+/// `if_seq_no` + `if_primary_term` of a write request, parsed by
+/// [`WriteParameters::from_query`]. Every other parameter a write route may
+/// carry (`refresh`, `timeout`, ...) stays ignored, and `version` /
+/// `version_type` are refused there rather than silently dropped.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UpdateBody {
@@ -367,24 +350,45 @@ struct UpdateBody {
     detect_noop: Option<bool>,
     #[serde(default)]
     doc_as_upsert: bool,
+    /// Elasticsearch 7 also reads the compare-and-set pair from an `_update`
+    /// body (`UpdateRequest.PARSER` declares both fields), after the query
+    /// string the route already parsed.
+    if_seq_no: Option<i64>,
+    if_primary_term: Option<i64>,
 }
 
-pub(crate) fn parse_document_update(source: Value) -> Result<DocumentUpdate, String> {
+/// Parse one `_update` body into the change to apply and the compare-and-set
+/// pair it carried itself (`UpdateRequest.fromXContent`).
+pub(crate) fn parse_document_update(
+    source: Value,
+) -> Result<(DocumentUpdate, WriteCondition), String> {
     let UpdateBody {
         doc,
         mut upsert,
         detect_noop,
         doc_as_upsert,
+        if_seq_no,
+        if_primary_term,
     } = serde_json::from_value(source).map_err(|error| error.to_string())?;
     let doc = doc.ok_or_else(|| "an update requires a doc".to_owned())?;
     if doc_as_upsert {
+        // `doc_as_upsert` is the upsert document, but the flag stays needed:
+        // `UpdateRequest.validate` words its rejection differently from an
+        // explicit `upsert`.
         upsert = Some(doc.clone());
     }
-    Ok(DocumentUpdate {
-        doc,
-        upsert,
-        detect_noop: detect_noop.unwrap_or(true),
-    })
+    Ok((
+        DocumentUpdate {
+            doc,
+            upsert,
+            doc_as_upsert,
+            detect_noop: detect_noop.unwrap_or(true),
+        },
+        WriteCondition {
+            if_seq_no: if_seq_no.unwrap_or(UNASSIGNED_SEQ_NO),
+            if_primary_term: if_primary_term.unwrap_or(UNASSIGNED_PRIMARY_TERM),
+        },
+    ))
 }
 
 /// `GET /{index}/_doc/{id}` (ES get API). L6.2: the matchID restore Job
