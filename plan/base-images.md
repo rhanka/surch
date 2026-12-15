@@ -70,8 +70,10 @@ plumbing is historical and lives in [main-infra.md](main-infra.md).
     and one `insee-bench` driver run, with the same summary shapes.
 
 - [ ] Lot 4 - Routine digest follow-up.
-  - [ ] Bump `base/cc` to the next `rollout.json` `current.cc.digest` in a
-    separate commit, following the documented bump procedure.
+  - [x] Bump `base/cc` to the next `rollout.json` `current.cc.digest` in a
+    separate commit, following the documented bump procedure. Bumped
+    `2026-12-14` to
+    `sha256:f09262d6b8dfaa7b232b47ad2b1e32d87da25dd11eea4a72b7c55141fee66842`.
   - [ ] Keep one digest per PR so the smoke and the rollback stay
     unambiguous.
 
