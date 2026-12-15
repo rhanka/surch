@@ -572,7 +572,87 @@ async fn document_routes_honour_es7_conditional_writes() {
             "/counters/_doc/1?if_seq_no=soon&if_primary_term=1",
             r#"{"a":1}"#,
             "illegal_argument_exception",
-            "Failed to parse int parameter [if_seq_no] with value [soon]",
+            "Failed to parse long parameter [if_seq_no] with value [soon]",
+        ),
+        (
+            "POST",
+            "/counters/_doc/1?if_seq_no=9223372036854775808&if_primary_term=1",
+            r#"{"a":1}"#,
+            "illegal_argument_exception",
+            "Failed to parse long parameter [if_seq_no] with value [9223372036854775808]",
+        ),
+        (
+            "POST",
+            "/counters/_update/1?retry_on_conflict=soon",
+            r#"{"doc":{"a":1}}"#,
+            "illegal_argument_exception",
+            "Failed to parse int parameter [retry_on_conflict] with value [soon]",
+        ),
+        // `if_primary_term=0` is Elasticsearch's unassigned primary term, so
+        // the pair is a validation error and never a 409.
+        (
+            "PUT",
+            "/counters/_doc/1?if_seq_no=0&if_primary_term=0",
+            r#"{"a":1}"#,
+            "action_request_validation_exception",
+            "Validation Failed: 1: ifSeqNo is set, but primary term is [0];",
+        ),
+        (
+            "POST",
+            "/counters/_update/1?if_seq_no=4&if_primary_term=1",
+            r#"{"doc":{"a":1},"doc_as_upsert":true}"#,
+            "action_request_validation_exception",
+            "Validation Failed: 1: compare and write operations can not be used with upsert;",
+        ),
+        (
+            "POST",
+            "/counters/_update/1?if_seq_no=4&if_primary_term=1&retry_on_conflict=2",
+            r#"{"doc":{"a":1}}"#,
+            "action_request_validation_exception",
+            "Validation Failed: 1: compare and write operations can not be retried;",
+        ),
+        // Surch implements no document versioning: `version` / `version_type`
+        // are refused instead of silently ignored, so a client that believed
+        // in an optimistic concurrency control gets a 400, not a write.
+        (
+            "PUT",
+            "/counters/_doc/1?version=2",
+            r#"{"a":1}"#,
+            "action_request_validation_exception",
+            "Validation Failed: 1: internal versioning can not be used for optimistic concurrency \
+             control. Please use `if_seq_no` and `if_primary_term` instead;",
+        ),
+        (
+            "POST",
+            "/counters/_update/1?version=2",
+            r#"{"doc":{"a":1}}"#,
+            "action_request_validation_exception",
+            "Validation Failed: 1: internal versioning can not be used for optimistic concurrency \
+             control. Please use `if_seq_no` and `if_primary_term` instead;",
+        ),
+        (
+            "DELETE",
+            "/counters/_doc/1?version=1",
+            "",
+            "action_request_validation_exception",
+            "Validation Failed: 1: internal versioning can not be used for optimistic concurrency \
+             control. Please use `if_seq_no` and `if_primary_term` instead;",
+        ),
+        (
+            "PUT",
+            "/counters/_doc/1?version=2&version_type=external",
+            r#"{"a":1}"#,
+            "action_request_validation_exception",
+            "Validation Failed: 1: version_type [external] is not supported: surch keeps revisions \
+             with `if_seq_no` and `if_primary_term` only;",
+        ),
+        (
+            "PUT",
+            "/counters/_create/2?version=2",
+            r#"{"a":1}"#,
+            "action_request_validation_exception",
+            "Validation Failed: 1: create operations do not support explicit versions. use index \
+             instead;",
         ),
     ];
     for (method, path, body, error_type, reason) in rejected {
@@ -599,6 +679,146 @@ async fn document_routes_honour_es7_conditional_writes() {
             }),
             "{path}"
         );
+    }
+
+    // None of the rejected requests reached the index.
+    let response = router
+        .clone()
+        .oneshot(
+            Request::get("/counters/_doc/1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let document = response_json(response).await;
+    assert_eq!(document["_source"], json!({"a": 9}));
+    assert_eq!(document["_version"], 5);
+    assert_eq!(document["_seq_no"], 4);
+
+    // Query parameter names and values are percent-decoded before validation:
+    // `if%5Fseq%5Fno` is the `if_seq_no` a client may send, and must reach
+    // the compare-and-set rather than fall through to an unconditional write.
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/counters/_doc/1?if%5Fseq%5Fno=4&if%5Fprimary%5Fterm=1")
+                .body(Body::from(r#"{"a":10}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(response).await,
+        written("counters", "updated", 6, 5, 1)
+    );
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri("/counters/_doc/1?if%5Fseq%5Fno=99&if%5Fprimary%5Fterm=1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let response = router
+        .clone()
+        .oneshot(
+            Request::get("/counters/_doc/1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let document = response_json(response).await;
+    assert_eq!(document["_source"], json!({"a": 10}));
+
+    // Elasticsearch 7 also reads the compare-and-set pair from an `_update`
+    // body (`UpdateRequest.PARSER`), after the query string it overrides.
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/counters/_update/1")
+                .body(Body::from(
+                    r#"{"doc":{"b":1},"if_seq_no":5,"if_primary_term":1}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(response).await,
+        written("counters", "updated", 7, 6, 1)
+    );
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/counters/_update/1?if_primary_term=1")
+                .body(Body::from(r#"{"doc":{"c":1},"if_seq_no":6}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(response).await,
+        written("counters", "updated", 8, 7, 1)
+    );
+    for (body, reason) in [
+        (
+            r#"{"doc":{"b":2},"if_seq_no":5,"if_primary_term":1}"#,
+            "[1]: version conflict, required seqNo [5], primary term [1]. current document has \
+             seqNo [7] and primary term [1]",
+        ),
+        (
+            r#"{"doc":{"b":2},"if_seq_no":0}"#,
+            "Validation Failed: 1: ifSeqNo is set, but primary term is [0];",
+        ),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/counters/_update/1")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let expected = if reason.starts_with("Validation Failed") {
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+            json!({
+                "error": {
+                    "root_cause": [{
+                        "type": "action_request_validation_exception", "reason": reason
+                    }],
+                    "type": "action_request_validation_exception", "reason": reason
+                },
+                "status": 400
+            })
+        } else {
+            assert_eq!(response.status(), StatusCode::CONFLICT, "{body}");
+            let cause = json!({
+                "type": "version_conflict_engine_exception", "reason": reason,
+                "shard": "0", "index": "counters", "index_uuid": "_na_"
+            });
+            let mut error = cause.clone();
+            error["root_cause"] = json!([cause]);
+            json!({"error": error, "status": 409})
+        };
+        assert_eq!(response_json(response).await, expected, "{body}");
     }
 }
 

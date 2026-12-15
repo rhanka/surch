@@ -43,6 +43,7 @@ pub mod state;
 pub mod stats;
 pub mod telemetry;
 mod topn;
+pub mod write_validation;
 
 pub use bulk::{parse_bulk_ndjson, BulkItemParseResult, BulkOperation, BulkParseError};
 pub use error::OpenSearchError;
