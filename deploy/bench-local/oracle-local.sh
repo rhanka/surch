@@ -41,8 +41,8 @@ docker run --name ol-driver --network "$NET" \
   "ghcr.io/rhanka/surch:bench-sha-${SURCH_SHA}" /bin/sh -c '
     set -eu
     echo "Waiting for both engines..."
-    until wget -qO- "$SURCH_URL/" >/dev/null 2>&1; do sleep 0.5; done
-    until wget -qO- "$ES_URL/_cluster/health?wait_for_status=yellow&timeout=60s" >/dev/null 2>&1; do sleep 1; done
+    until curl -fsS -m 5 -o /dev/null "$SURCH_URL/"; do sleep 0.5; done
+    until curl -fsS -o /dev/null "$ES_URL/_cluster/health?wait_for_status=yellow&timeout=60s"; do sleep 1; done
     ORACLE_RC=0
     /usr/local/bin/b1_oracle \
       --url-surch "$SURCH_URL" \

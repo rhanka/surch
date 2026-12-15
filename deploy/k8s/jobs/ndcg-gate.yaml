@@ -184,8 +184,8 @@ spec:
             - |
               set -eu
               echo "Waiting for Surch + OpenSearch..."
-              until wget -qO- "$SURCH_URL/" >/dev/null 2>&1; do sleep 0.5; done
-              until wget -qO- "$OPENSEARCH_URL/_cluster/health?wait_for_status=yellow&timeout=30s" >/dev/null 2>&1; do sleep 1; done
+              until curl -fsS -m 5 -o /dev/null "$SURCH_URL/"; do sleep 0.5; done
+              until curl -fsS -o /dev/null "$OPENSEARCH_URL/_cluster/health?wait_for_status=yellow&timeout=30s"; do sleep 1; done
               echo "Both engines healthy."
               mkdir -p "$REPORTS_DIR"
               RSS_SAMPLE_SECONDS="${RSS_SAMPLE_SECONDS:-1200}"

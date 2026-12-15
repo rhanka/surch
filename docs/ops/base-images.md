@@ -135,14 +135,17 @@ manifest digest (`ghcr.io/rhanka/surch@sha256:…`) instead of the tag.
 
 - `bench-driver` still uses `debian:bookworm-slim`, and `bash` is the only
   thing `base/toolbox` (busybox, `curl`, `jq`, `ca-certificates`, `tar`,
-  `wget`, busybox `awk`) lacks for it: every script in `scripts/bench/` is
-  `#!/usr/bin/env bash`. Those scripts no longer need GNU coreutils, procps or
-  gawk: sub-second timing comes from bash 5 `$EPOCHREALTIME`, RSS sampling
-  reads `VmRSS` from `/proc/<pid>/status`, and the NDCG reduction builds its
-  `1/log2(rank+1)` discounts and `2^rel - 1` gains without awk `log()`/`^`
-  (a busybox `awk` can be built without libm). Unblock by publishing a
-  `toolbox-bash` variant in `rhanka/base-images`, then pin it by digest like
-  the `cc` base.
+  busybox `awk`) lacks for it: every script in `scripts/bench/` is
+  `#!/usr/bin/env bash`. Nothing the driver runs calls `wget` any more:
+  the readiness probes in `deploy/k8s/jobs/*` and
+  `deploy/bench-local/oracle-local.sh` use `curl -fsS`, so a busybox with
+  no `wget` applet is enough. Those scripts no longer need GNU coreutils,
+  procps or gawk: sub-second timing comes from bash 5 `$EPOCHREALTIME`, RSS
+  sampling reads `VmRSS` from `/proc/<pid>/status`, and the NDCG reduction
+  builds its `1/log2(rank+1)` discounts and `2^rel - 1` gains without awk
+  `log()`/`^` (a busybox `awk` can be built without libm). Unblock by
+  publishing a `toolbox-bash` variant in `rhanka/base-images`, then pin it
+  by digest like the `cc` base.
 - `docs/ops/packaging-plan.md` still records the distroless base decision; that
   page is a design record, this page is the current rule.
 - The images are built by GitHub Actions only. Do not build or pull a base
