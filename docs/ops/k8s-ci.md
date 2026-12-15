@@ -349,7 +349,7 @@ baseline.
   image so download, zip extraction, and matchID CSV validation do not
   depend on optional shell tools.
 - `ndcg-gate` and `insee-bench` use the dedicated
-  `bench-sha-<full_sha>` driver image for `/bin/sh`, `wget`,
+  `bench-sha-<full_sha>` driver image for `/bin/sh`, `curl`,
   `scifact-ndcg.sh`, `artillery_bench`, and `bench_report`; the runtime
   image remains reserved for `surch-api`.
 - Engine sidecars are declared under `initContainers` with

@@ -50,8 +50,11 @@ COPY tests ./tests
 RUN cargo build --release --locked -p surch-api -p surch-demo --bins
 
 # Bench driver stage: used only by K8s Jobs that need `/bin/sh`, curl,
-# wget, jq, awk, tar, and the benchmark/reporting tools. Keeping it
-# separate preserves the small runtime image for the actual API server.
+# jq, awk, tar, and the benchmark/reporting tools. No shell code here
+# calls `wget` any more: readiness probes use `curl`, so a busybox with
+# no `wget` applet (the `base/toolbox-bash` target below) is enough.
+# Keeping it separate preserves the small runtime image for the actual
+# API server.
 #
 # TODO(base-images): this stage is still on debian:bookworm-slim. The four
 # bench scripts shipped here are now busybox-safe: no GNU coreutils, no
