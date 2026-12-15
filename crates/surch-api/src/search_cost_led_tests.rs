@@ -809,3 +809,310 @@ fn scoring_rejects_a_corrupt_df_in_a_segment_without_candidates() {
         );
     }
 }
+
+const BATCH_TEST_VOCABULARY: &[&str] = &[
+    "bat", "cat", "rat", "mat", "hat", "cot", "cut", "dog", "fog", "log", "amber", "green",
+];
+
+fn append_random_batch(state: &AppState, random: &mut Random, first: usize, count: usize) {
+    let writes = (first..first + count)
+        .map(|id| {
+            let label = (0..1 + random.below(9))
+                .map(|_| random.pick(BATCH_TEST_VOCABULARY))
+                .collect::<Vec<_>>()
+                .join(" ");
+            DocumentWriteOperation::Index {
+                index: INDEX.to_owned(),
+                id: id.to_string(),
+                source: json!({
+                    "label": label,
+                    "group": random.pick(&["a", "b"]),
+                    "number": random.below(19),
+                }),
+                status: 201,
+            }
+        })
+        .collect();
+    assert!(state
+        .apply_document_writes(writes)
+        .iter()
+        .all(|result| { matches!(result, DocumentWriteResult::Applied { status: 201, .. }) }));
+}
+
+fn check_scoring_batches(state: &AppState, random: &mut Random, layout: &str, stage: &str) {
+    let indices = [INDEX.to_owned()];
+    let segmented_walk =
+        state.with_search_reader(INDEX, |reader| reader.unwrap().postings_disk_backed());
+    for case in 0usize..36 {
+        let token = random.pick(&["bat", "cat", "rat", "mat", "hat"]);
+        let other = random.pick(&["cot", "cut", "dog", "fog", "log", "amber"]);
+        let fuzzy = json!({"match": {"label": {
+            "query": format!("{token} {other}"), "fuzziness": 1,
+            "boost": random.pick(&[0.25, 1.0, 3.125])
+        }}});
+        let exact = json!({"match": {"label": {
+            "query": format!("{token} {other} green {token}"), "operator": "or"
+        }}});
+        let nested = json!({"bool": {
+            "must": [{"match": {"group": "a"}}],
+            "should": [
+                {"function_score": {"query": fuzzy.clone(), "boost": 0.75}},
+                {"function_score": {"query": exact.clone(), "boost": 1.25}},
+                {"term": {"label": token}}
+            ],
+            "minimum_should_match": random.below(3)
+        }});
+        let query = match case % 6 {
+            0 => fuzzy,
+            1 => exact,
+            2 => json!({"function_score": {"query": nested}}),
+            3 => json!({"function_score": {
+                "query": nested,
+                "functions": [
+                    {"filter": {"term": {"group": "a"}}, "weight": 0.25},
+                    {"field_value_factor": {"field": "number", "factor": 0.75}}
+                ],
+                "score_mode": "sum", "boost_mode": "multiply"
+            }}),
+            4 => json!({"bool": {
+                "must": [{"term": {"label": token}}, fuzzy],
+                "should": [{"function_score": {"query": exact}}]
+            }}),
+            _ => json!({"bool": {
+                "should": [
+                    {"term": {"label": token}}, {"term": {"label": other}},
+                    {"term": {"label": "green"}}, {"term": {"label": "amber"}}
+                ], "minimum_should_match": 2
+            }}),
+        };
+        let sort = if case.is_multiple_of(2) {
+            json!([{"_score": "desc"}])
+        } else {
+            json!([{"number": random.pick(&["asc", "desc"])}, {"_score": "desc"}])
+        };
+        let mut body = json!({
+            "query": query, "from": random.below(4), "size": 1024, "sort": sort,
+            "_source": false, "track_scores": true,
+            "track_total_hits": random.pick(&[json!(true), json!(false), json!(37)].each_ref())
+        });
+        if !case.is_multiple_of(4) {
+            body["min_score"] = json!(random.pick(&[0.0, 0.35, 1.25, 3.0]));
+        }
+        let request = parse_search_request(&body.to_string()).unwrap();
+        let search = || run_search_checked(state, &indices, &request).unwrap().hits;
+        let context = format!("{layout} {stage}, case {case}: {body}");
+        DISK_SCORE_BATCHES.set(0);
+        let reference = {
+            set_fuzzy_batch_disabled_for_test(true);
+            let hits = search();
+            set_fuzzy_batch_disabled_for_test(false);
+            hits
+        };
+        assert_eq!(DISK_SCORE_BATCHES.get(), 0, "reference: {context}");
+        let hits = search();
+        if segmented_walk {
+            assert!(DISK_SCORE_BATCHES.get() >= 2, "batch boundary: {context}");
+        } else {
+            assert_eq!(DISK_SCORE_BATCHES.get(), 0, "single RAM segment: {context}");
+        }
+        assert_hits_and_score_bits(&hits, &reference, &context);
+    }
+}
+
+#[test]
+fn term_at_a_time_scoring_preserves_hit_order_totals_and_score_bits() {
+    // Cut through both postings blocks and segment boundaries.
+    DISK_SCORE_BATCH_TEST_CHUNK.set(Some(97));
+    let docs_per_write = 768;
+    for (disk, segmented, layout) in [
+        (false, false, "RAM"),
+        (false, true, "segmented RAM"),
+        (true, false, "disk"),
+        (true, true, "segmented disk"),
+    ] {
+        let state = AppState::default();
+        let mut mapping = IndexMapping::new();
+        mapping.set_field_mapping("label", FieldMapping::new(FieldType::Text, None));
+        mapping.set_field_mapping("group", FieldMapping::new(FieldType::Keyword, None));
+        mapping.set_field_mapping("number", FieldMapping::new(FieldType::Integer, None));
+        state.create_index(INDEX, Some(mapping), json!({}), Default::default());
+        state.set_postings_disk_enabled(INDEX, disk);
+        state.set_merge_fanin_override(INDEX, 0);
+        state.set_flush_budget_bytes_override(INDEX, segmented.then_some(1));
+
+        let batch_count = if segmented { 3 } else { 1 };
+        let mut random = Random(if disk { 51 } else { 28 });
+        for batch in 0..batch_count {
+            append_random_batch(&state, &mut random, batch * docs_per_write, docs_per_write);
+        }
+        // A refresh drops the indexing builder. The next write would
+        // rebuild the whole index and bypass the tiered merge.
+        state.ensure_terms_ready(INDEX);
+        assert_eq!(
+            state.index_segment_count(INDEX),
+            if segmented { batch_count + 1 } else { 1 }
+        );
+        let integrity = state.index_p2_integrity_metrics(INDEX).unwrap();
+        assert_eq!(integrity.integrity_bytes > 0, disk, "{layout}");
+        check_scoring_batches(&state, &mut random, layout, "before writes");
+
+        let mut indexed = batch_count * docs_per_write;
+        if segmented {
+            state.set_merge_fanin_override(INDEX, 4);
+            state.set_merge_max_docs_override(INDEX, None);
+            append_random_batch(&state, &mut random, indexed, docs_per_write);
+            indexed += docs_per_write;
+            // Four sealed segments became one, plus the empty active segment.
+            assert_eq!(state.index_segment_count(INDEX), 2, "{layout} merged");
+            state.refresh_index(INDEX);
+            check_scoring_batches(&state, &mut random, layout, "after merge");
+        }
+        let deletes = (7..indexed)
+            .step_by(13)
+            .map(|id| DocumentWriteOperation::Delete {
+                index: INDEX.to_owned(),
+                id: id.to_string(),
+            })
+            .collect();
+        assert!(state
+            .apply_document_writes(deletes)
+            .iter()
+            .all(|result| { matches!(result, DocumentWriteResult::Applied { status: 200, .. }) }));
+        state.refresh_index(INDEX);
+        assert!(state.count(INDEX) < indexed as u64);
+        check_scoring_batches(&state, &mut random, layout, "after deletes");
+    }
+    DISK_SCORE_BATCH_TEST_CHUNK.set(None);
+}
+
+#[test]
+fn term_at_a_time_scoring_releases_all_disk_cursors_on_fallback() {
+    let state = AppState::default();
+    let mut mapping = IndexMapping::new();
+    mapping.set_field_mapping("label", FieldMapping::new(FieldType::Text, None));
+    state.create_index(INDEX, Some(mapping), json!({}), Default::default());
+    state.set_postings_disk_enabled(INDEX, true);
+    state.set_flush_budget_bytes_override(INDEX, None);
+    let count = 330;
+    let writes = (0..count)
+        .map(|id| DocumentWriteOperation::Index {
+            index: INDEX.to_owned(),
+            id: id.to_string(),
+            source: json!({"label": if id % 2 == 0 { "cat bat bat" } else { "cat bat" }}),
+            status: 201,
+        })
+        .collect();
+    assert_eq!(state.apply_document_writes(writes).len(), count);
+    state.refresh_index(INDEX);
+
+    let body = json!({"query": {"bool": {
+        "must": [{"term": {"label": "cat"}}],
+        "should": [{"match": {"label": "bat cat"}}]
+    }}, "min_score": 0, "size": count, "track_total_hits": true});
+    let request = parse_search_request(&body.to_string()).unwrap();
+    let indices = [INDEX.to_owned()];
+    let search = || run_search_checked(&state, &indices, &request).unwrap().hits;
+
+    DISK_SCORE_BATCHES.set(0);
+    set_fuzzy_batch_disabled_for_test(true);
+    let reference = search();
+    set_fuzzy_batch_disabled_for_test(false);
+    assert_eq!(DISK_SCORE_BATCHES.get(), 0);
+    assert_eq!(reference.hits.len(), count);
+
+    // Both terms have postings on either side of candidate 97, inside the
+    // same 128-posting block. The required term also scores in the disjunction.
+    DISK_SCORE_BATCH_TEST_CHUNK.set(Some(97));
+    let hits = search();
+    assert_eq!(DISK_SCORE_BATCHES.get(), count.div_ceil(97));
+    assert_hits_and_score_bits(&hits, &reference, "postings span batch boundaries");
+
+    DISK_SCORE_BATCHES.set(0);
+    DISK_SCORE_BATCH_CURSORS_RELEASED.set(0);
+    // Fill the first chunk and visit one term in the second before declining.
+    DISK_SCORE_BATCH_TEST_DECLINE_AFTER.set(Some(3));
+    let hits = search();
+    DISK_SCORE_BATCH_TEST_DECLINE_AFTER.set(None);
+    DISK_SCORE_BATCH_TEST_CHUNK.set(None);
+    assert_eq!(DISK_SCORE_BATCHES.get(), 1);
+    assert_eq!(DISK_SCORE_BATCH_CURSORS_RELEASED.get(), 2);
+    assert_hits_and_score_bits(&hits, &reference, "fallback after a partial batch");
+}
+
+#[cfg(unix)]
+#[test]
+fn malformed_scoring_block_returns_a_search_shard_error() {
+    use std::os::unix::fs::FileExt;
+    use surch_codec::postings_block::{block_directory, encode_postings_blocked};
+
+    let dir = disk_fixture_dir();
+    let state = AppState::open_with_data_dir(&dir.0).unwrap();
+    let mut mapping = IndexMapping::new();
+    mapping.set_field_mapping("label", FieldMapping::new(FieldType::Text, None));
+    mapping.set_field_mapping("group", FieldMapping::new(FieldType::Keyword, None));
+    state.create_index(INDEX, Some(mapping), json!({}), Default::default());
+    state.set_postings_disk_enabled(INDEX, true);
+    state.set_flush_budget_bytes_override(INDEX, None);
+    let count = 330;
+    let writes = (0..count)
+        .map(|id| DocumentWriteOperation::Index {
+            index: INDEX.to_owned(),
+            id: id.to_string(),
+            source: json!({"label": "cat bat bat", "group": "a"}),
+            status: 201,
+        })
+        .collect();
+    assert_eq!(state.apply_document_writes(writes).len(), count);
+    state.refresh_index(INDEX);
+    drop(state);
+    let state = AppState::open_with_data_dir(&dir.0).unwrap();
+
+    let body = json!({"query": {"bool": {
+        "must": [{"term": {"group": "a"}}],
+        "should": [{"match": {"label": "bat cat"}}]
+    }}, "min_score": 0, "track_total_hits": true});
+    let request = parse_search_request(&body.to_string()).unwrap();
+    let indices = [INDEX.to_owned()];
+    let search = || run_search_checked(&state, &indices, &request);
+    DISK_SCORE_BATCHES.set(0);
+    assert_eq!(search().unwrap().hits.total.unwrap().value, count as u64);
+    assert!(DISK_SCORE_BATCHES.get() > 0);
+
+    let index_dir = dir
+        .0
+        .join("indices")
+        .join(crate::persist::encode_index_dir_name(INDEX));
+    let manifest = crate::persist::IndexManifest::read(&index_dir).unwrap();
+    let path = index_dir.join(&manifest.segments[0].postings.as_ref().unwrap().name);
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let ids: Vec<u32> = (0..count as u32).collect();
+    // The optional term bat is the only list with tf=2. Damage its second
+    // block, leaving the attested metadata and other terms intact.
+    let payload = encode_postings_blocked(&ids, &vec![2; count]).unwrap();
+    let offsets: Vec<_> = bytes
+        .windows(payload.len())
+        .enumerate()
+        .filter_map(|(offset, window)| (window == payload).then_some(offset))
+        .collect();
+    let [start] = offsets.as_slice() else {
+        panic!("expected one bat payload, found {offsets:?}");
+    };
+    let blocks = block_directory(&payload, count).unwrap();
+    let offset = *start as u64 + u64::from(blocks[1].byte_offset_in_term_payload);
+    file.write_all_at(&[0xff], offset).unwrap();
+
+    let batch_error = search().unwrap_err();
+    set_fuzzy_batch_disabled_for_test(true);
+    let per_doc_error = search().unwrap_err();
+    set_fuzzy_batch_disabled_for_test(false);
+    for error in [batch_error, per_doc_error] {
+        assert_eq!(error.status, 500);
+        assert_eq!(error.error.error_type, "search_phase_execution_exception");
+        let cause = error.error.root_cause.unwrap().to_string();
+        assert!(
+            cause.contains("label=bat") && cause.contains("Corrupt"),
+            "{cause}"
+        );
+    }
+}

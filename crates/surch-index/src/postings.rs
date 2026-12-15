@@ -3748,8 +3748,8 @@ impl TermDictionary {
             if let Ok(Some(directory)) =
                 field_postings.block_directory_entries_checked(entry, Some(segment))
             {
-                if directory == cursor.directory {
-                    cursor.directory = directory;
+                if directory == *cursor.directory {
+                    *Arc::make_mut(&mut cursor.directory) = directory;
                 }
             }
         }
@@ -4572,7 +4572,7 @@ pub struct DiskPostingsCursor<'seg> {
     term_payload_len: u32,
     /// Per-block directory, computed once at [`Self::open`] time (sous-pas
     /// 1: ad hoc, not persisted — see [`block_directory`]'s doc comment).
-    directory: Vec<BlockDirEntry>,
+    directory: Arc<Vec<BlockDirEntry>>,
     /// Index into `directory` of the block currently under consideration.
     /// Monotonic — only ever increases, mirroring [`BlockSkipCursor`]'s
     /// `position`.
@@ -4651,7 +4651,7 @@ impl<'seg> DiskPostingsCursor<'seg> {
             term_base_offset,
             term_payload_len,
             blocks_read: directory.len(),
-            directory,
+            directory: Arc::new(directory),
             block_cursor: 0,
             loaded: None,
             local_pos: 0,
@@ -4673,7 +4673,7 @@ impl<'seg> DiskPostingsCursor<'seg> {
             term_base_offset,
             term_payload_len,
             blocks_read: directory.len(),
-            directory,
+            directory: Arc::new(directory),
             block_cursor: 0,
             loaded: None,
             local_pos: 0,
@@ -4706,13 +4706,31 @@ impl<'seg> DiskPostingsCursor<'seg> {
             term_base_offset,
             term_payload_len,
             blocks_read: 0,
-            directory,
+            directory: Arc::new(directory),
             block_cursor: 0,
             loaded: None,
             local_pos: 0,
             last_freq: 0,
             total_count,
         }
+    }
+
+    /// Start an independent walk over the same verified term directory.
+    pub(crate) fn restart_with_shared_directory(&self) -> Self {
+        Self {
+            directory: Arc::clone(&self.directory),
+            block_cursor: 0,
+            loaded: None,
+            local_pos: 0,
+            last_freq: 0,
+            blocks_read: 0,
+            ..*self
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shares_directory_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.directory, &other.directory)
     }
 
     /// Vérifie le bloc décodé avant de le publier au galope. Le maximum et le
@@ -4793,6 +4811,80 @@ impl<'seg> DiskPostingsCursor<'seg> {
         self.advance_to_impl(target, true)
     }
 
+    /// Merge a sorted candidate batch with this term. Consecutive batches
+    /// retain the last verified block when their boundary cuts through it.
+    pub(crate) fn visit_matches(
+        &mut self,
+        mut targets: &[u32],
+        mut visit: impl FnMut(usize, u32),
+    ) -> std::result::Result<(), PostingsReadError> {
+        let mut base = 0;
+        while let Some(&target) = targets.first() {
+            self.block_cursor += self.directory[self.block_cursor..]
+                .partition_point(|entry| entry.max_doc_id < target);
+            let Some(entry) = self.directory.get(self.block_cursor).copied() else {
+                break;
+            };
+            self.load_block(entry, true)?;
+            let (_, ids, freqs) = self.loaded.as_ref().unwrap();
+            let end = targets.partition_point(|&id| id <= entry.max_doc_id);
+            for_each_common_doc(&targets[..end], ids, |slot, posting| {
+                visit(base + slot, freqs[posting]);
+            });
+            base += end;
+            targets = &targets[end..];
+        }
+        Ok(())
+    }
+
+    fn load_block(
+        &mut self,
+        entry: BlockDirEntry,
+        validate_encoding: bool,
+    ) -> std::result::Result<(), PostingsReadError> {
+        if self.loaded.as_ref().map(|(idx, ..)| *idx) != Some(self.block_cursor) {
+            let block_end = self
+                .directory
+                .get(self.block_cursor + 1)
+                .map(|next| next.byte_offset_in_term_payload)
+                .unwrap_or(self.term_payload_len);
+            let Some(block_len) = block_end.checked_sub(entry.byte_offset_in_term_payload) else {
+                return Err(PostingsReadError::Corrupt);
+            };
+            self.blocks_read = self.blocks_read.saturating_add(1);
+            let Some(block_offset) = self
+                .term_base_offset
+                .checked_add(u64::from(entry.byte_offset_in_term_payload))
+            else {
+                return Err(PostingsReadError::Corrupt);
+            };
+            let Ok(block_bytes) = self.segment.read_checked(block_offset, block_len) else {
+                return Err(PostingsReadError::Corrupt);
+            };
+            let Ok((doc_ids, freqs)) = decode_block(&block_bytes, entry.count as usize) else {
+                return Err(PostingsReadError::Corrupt);
+            };
+            record_decoded(u64::from(entry.count), 1);
+            if !self.decoded_block_matches_directory(entry, &doc_ids, &freqs) {
+                // Un bloc chargé doit confirmer ses deux bornes, son
+                // count et son ordre strict. Sans ces preuves, une
+                // corruption ne doit jamais devenir une omission
+                // silencieuse ni une fin normale des postings.
+                return Err(PostingsReadError::Corrupt);
+            }
+            // Payload bytes receive structural and canonical encoding checks.
+            // The cryptographic attestation covers metadata and directories only.
+            if validate_encoding
+                && validate_postings_encoding(&block_bytes, &doc_ids, &freqs).is_err()
+            {
+                return Err(PostingsReadError::Corrupt);
+            }
+            self.loaded = Some((self.block_cursor, doc_ids, freqs));
+            self.local_pos = 0;
+        }
+        Ok(())
+    }
+
     fn advance_to_impl(&mut self, target: u32, validate_encoding: bool) -> DiskPostingsAdvance {
         loop {
             let Some(entry) = self.directory.get(self.block_cursor).copied() else {
@@ -4805,44 +4897,8 @@ impl<'seg> DiskPostingsCursor<'seg> {
                 continue;
             }
 
-            if self.loaded.as_ref().map(|(idx, ..)| *idx) != Some(self.block_cursor) {
-                let block_end = self
-                    .directory
-                    .get(self.block_cursor + 1)
-                    .map(|next| next.byte_offset_in_term_payload)
-                    .unwrap_or(self.term_payload_len);
-                let Some(block_len) = block_end.checked_sub(entry.byte_offset_in_term_payload)
-                else {
-                    return DiskPostingsAdvance::Error;
-                };
-                self.blocks_read = self.blocks_read.saturating_add(1);
-                let Some(block_offset) = self
-                    .term_base_offset
-                    .checked_add(u64::from(entry.byte_offset_in_term_payload))
-                else {
-                    return DiskPostingsAdvance::Error;
-                };
-                let Ok(block_bytes) = self.segment.read_checked(block_offset, block_len) else {
-                    return DiskPostingsAdvance::Error;
-                };
-                let Ok((doc_ids, freqs)) = decode_block(&block_bytes, entry.count as usize) else {
-                    return DiskPostingsAdvance::Error;
-                };
-                record_decoded(u64::from(entry.count), 1);
-                if !self.decoded_block_matches_directory(entry, &doc_ids, &freqs) {
-                    // Un bloc chargé doit confirmer ses deux bornes, son
-                    // count et son ordre strict. Sans ces preuves, une
-                    // corruption ne doit jamais devenir une omission
-                    // silencieuse ni une fin normale des postings.
-                    return DiskPostingsAdvance::Error;
-                }
-                if validate_encoding
-                    && validate_postings_encoding(&block_bytes, &doc_ids, &freqs).is_err()
-                {
-                    return DiskPostingsAdvance::Error;
-                }
-                self.loaded = Some((self.block_cursor, doc_ids, freqs));
-                self.local_pos = 0;
+            if self.load_block(entry, validate_encoding).is_err() {
+                return DiskPostingsAdvance::Error;
             }
 
             // `.unwrap()` is safe: the branch above just ensured `loaded`
@@ -4918,6 +4974,47 @@ impl<'seg> DiskPostingsCursor<'seg> {
     /// Nombre total de blocs de ce terme.
     pub fn blocks_total(&self) -> usize {
         self.directory.len()
+    }
+}
+
+/// Call `visit(slot, posting)` for every `ids[slot] ==
+/// doc_ids[posting]` (both ascending), galloping through the longer list.
+pub fn for_each_common_doc(ids: &[u32], doc_ids: &[u32], mut visit: impl FnMut(usize, usize)) {
+    fn gallop(list: &[u32], from: usize, target: u32) -> usize {
+        if from >= list.len() || list[from] >= target {
+            return from;
+        }
+        let mut low = from;
+        let mut step = 1;
+        while low + step < list.len() && list[low + step] < target {
+            low += step;
+            step *= 2;
+        }
+        let high = (low + step).min(list.len());
+        low + 1 + list[low + 1..high].partition_point(|&doc| doc < target)
+    }
+    if ids.len() <= doc_ids.len() {
+        let mut posting = 0;
+        for (slot, &doc) in ids.iter().enumerate() {
+            posting = gallop(doc_ids, posting, doc);
+            if posting >= doc_ids.len() {
+                return;
+            }
+            if doc_ids[posting] == doc {
+                visit(slot, posting);
+            }
+        }
+    } else {
+        let mut slot = 0;
+        for (posting, &doc) in doc_ids.iter().enumerate() {
+            slot = gallop(ids, slot, doc);
+            if slot >= ids.len() {
+                return;
+            }
+            if ids[slot] == doc {
+                visit(slot, posting);
+            }
+        }
     }
 }
 

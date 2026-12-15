@@ -10,10 +10,10 @@ use thiserror::Error;
 
 use crate::mapping::{AnalysisSettings, IndexMapping, ResolvedAnalyzer};
 use crate::postings::{
-    merge_term_dictionaries, postings_disk_enabled, BlockMeta, BlockedEncodeStats, CheckedPostings,
-    DiskPostingsAdvance, DiskPostingsCursor, P2IntegrityMetrics, PostingsBlockSkipIter,
-    PostingsBuilder, PostingsEnum, PostingsError, PostingsList, PostingsReadError, TermDictionary,
-    TermsEnum, P2_INTEGRITY_MAX_BYTES,
+    for_each_common_doc, merge_term_dictionaries, postings_disk_enabled, BlockMeta,
+    BlockedEncodeStats, CheckedPostings, DiskPostingsAdvance, DiskPostingsCursor,
+    P2IntegrityMetrics, PostingsBlockSkipIter, PostingsBuilder, PostingsEnum, PostingsError,
+    PostingsList, PostingsReadError, TermDictionary, TermsEnum, P2_INTEGRITY_MAX_BYTES,
 };
 use crate::roaring::RoaringDocSet;
 use crate::stored_fields::{StoredDocument, StoredFieldsError};
@@ -628,7 +628,10 @@ impl<'a> SegmentedPostings<'a> {
 }
 
 /// Query-local frequency lookup. Only the segment covering the current
-/// candidate needs an open cursor, even when a term spans many segments.
+/// candidate needs an open cursor for each walk, even when a term spans
+/// many segments. The two walks share a directory within the same segment.
+/// Each resident directory uses one 12-byte entry per 128 postings on
+/// 64-bit targets, and each walk caches at most 1 KiB of decoded postings.
 #[derive(Debug)]
 pub struct TermFrequencyCursor<'a> {
     index: &'a DocumentIndex,
@@ -639,6 +642,8 @@ pub struct TermFrequencyCursor<'a> {
     segment_idx: Option<usize>,
     postings: Option<FrequencyPostings<'a>>,
     last_target: u32,
+    batch_segment: Option<usize>,
+    batch_postings: Option<DiskPostingsCursor<'a>>,
 }
 
 type DecodedTerm = (Vec<u32>, Vec<u32>);
@@ -653,7 +658,7 @@ enum FrequencyPostings<'a> {
     },
 }
 
-impl TermFrequencyCursor<'_> {
+impl<'a> TermFrequencyCursor<'a> {
     pub fn doc_freq(&self) -> u64 {
         self.doc_freq
     }
@@ -675,6 +680,83 @@ impl TermFrequencyCursor<'_> {
         Ok(postings)
     }
 
+    /// Release the batch walk when the scorer abandons it. Returns whether
+    /// a disk cursor was dropped. Ordinary frequency lookups remain usable.
+    pub fn clear_batch_postings(&mut self) -> bool {
+        self.batch_segment = None;
+        self.batch_postings.take().is_some()
+    }
+
+    fn open_disk_cursor(&self, segment_idx: usize) -> CheckedPostings<DiskPostingsCursor<'a>> {
+        if self.batch_segment == Some(segment_idx) {
+            return Ok(self
+                .batch_postings
+                .as_ref()
+                .map(DiskPostingsCursor::restart_with_shared_directory));
+        }
+        if let (true, Some(FrequencyPostings::Disk { cursor, .. })) =
+            (self.segment_idx == Some(segment_idx), &self.postings)
+        {
+            return Ok(Some(cursor.restart_with_shared_directory()));
+        }
+        self.index.segments[segment_idx]
+            .terms
+            .disk_cursor_p2_checked(&self.field, &self.term)
+    }
+
+    /// Visit the frequencies of a sorted batch of candidates. Batches must
+    /// be disjoint and ascending. The merge has its own cursor so ordinary
+    /// lookups of this term can still interleave with it.
+    ///
+    /// Returns false if the attested directory cannot be opened. The caller
+    /// must discard the partial batch and use the ordinary checked scorer,
+    /// which can fall back to verifying the full payload.
+    pub fn visit_matches(
+        &mut self,
+        mut targets: &[u32],
+        mut visit: impl FnMut(usize, u32),
+    ) -> std::result::Result<bool, PostingsReadError> {
+        let segments = &self.index.segments;
+        let mut base = 0;
+        while let Some(&first) = targets.first() {
+            let idx = segments
+                .partition_point(|segment| segment.doc_base <= first)
+                .saturating_sub(1);
+            let end = segments.get(idx + 1).map_or(targets.len(), |next| {
+                targets.partition_point(|&id| id < next.doc_base)
+            });
+            let (local, rest) = targets.split_at(end);
+            let terms = &segments[idx].terms;
+            let mut visit_local = |slot, freq| visit(base + slot, freq);
+            if let Some((ids, freqs)) = self.decoded.get(&idx) {
+                for_each_common_doc(local, ids, |slot, posting| {
+                    visit_local(slot, freqs[posting])
+                });
+            } else if terms.disk_backed() {
+                if self.batch_segment != Some(idx) {
+                    self.clear_batch_postings();
+                    match self.open_disk_cursor(idx) {
+                        Ok(cursor) => self.batch_postings = cursor,
+                        Err(_) => return Ok(false),
+                    }
+                    self.batch_segment = Some(idx);
+                }
+                if let Some(cursor) = &mut self.batch_postings {
+                    cursor.visit_matches(local, visit_local)?;
+                }
+            } else if let Some(list) =
+                terms.postings_with_block_metas_checked(&self.field, &self.term)?
+            {
+                for_each_common_doc(local, list.doc_ids(), |slot, posting| {
+                    visit_local(slot, list.freqs()[posting]);
+                });
+            }
+            base += end;
+            targets = rest;
+        }
+        Ok(true)
+    }
+
     /// Ascending targets reuse the current block and retain the next posting
     /// across misses. A backwards lookup reopens the cursor.
     pub fn frequency(&mut self, target: u32) -> std::result::Result<u64, PostingsReadError> {
@@ -691,11 +773,15 @@ impl TermFrequencyCursor<'_> {
             let segment_idx = segments
                 .partition_point(|segment| segment.doc_base <= target)
                 .saturating_sub(1);
+            if self.segment_idx != Some(segment_idx) {
+                self.segment_idx = None;
+                self.postings = None;
+            }
             let terms = &segments[segment_idx].terms;
             self.postings = if self.decoded.contains_key(&segment_idx) {
                 None
             } else if terms.disk_backed() {
-                match terms.disk_cursor_p2_checked(&self.field, &self.term) {
+                match self.open_disk_cursor(segment_idx) {
                     Ok(cursor) => cursor.map(|cursor| FrequencyPostings::Disk {
                         cursor,
                         current: None,
@@ -3771,6 +3857,8 @@ impl DocumentIndex {
             segment_idx: None,
             postings: None,
             last_target: 0,
+            batch_segment: None,
+            batch_postings: None,
         })
     }
 
@@ -6107,6 +6195,44 @@ mod tests {
             frequencies.frequency(targets[1]),
             Err(PostingsReadError::Corrupt)
         );
+    }
+
+    #[test]
+    fn scoring_walks_share_one_disk_directory_in_either_open_order() {
+        let mut index = DocumentIndex::new();
+        index.set_postings_disk_enabled(true);
+        let block_size = crate::postings::BLOCK_SIZE as u32;
+        index
+            .add_documents_with_mapping_deferred(
+                (0..3 * block_size).map(|id| (id, [("body", "dense dense")])),
+                &IndexMapping::default(),
+            )
+            .unwrap();
+        index.materialize_terms_and_finalize_postings();
+
+        for batch_first in [true, false] {
+            let mut term = index.term_frequency_cursor("body", "dense").unwrap();
+            if !batch_first {
+                assert_eq!(term.frequency(0), Ok(2));
+            }
+            let mut matches = Vec::new();
+            assert_eq!(
+                term.visit_matches(&[block_size - 1, block_size], |slot, freq| {
+                    matches.push((slot, freq));
+                }),
+                Ok(true)
+            );
+            assert_eq!(matches, [(0, 2), (1, 2)]);
+            assert_eq!(term.frequency(0), Ok(2));
+            let Some(FrequencyPostings::Disk { cursor, .. }) = &term.postings else {
+                panic!("ordinary scoring did not open a disk cursor");
+            };
+            assert!(cursor.shares_directory_with(term.batch_postings.as_ref().unwrap()));
+
+            assert!(term.clear_batch_postings());
+            assert!(term.batch_postings.is_none());
+            assert_eq!(term.frequency(2 * block_size), Ok(2));
+        }
     }
 
     #[test]

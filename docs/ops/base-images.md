@@ -13,8 +13,13 @@ interpreter, and this repository never adds one.
 | Stage | Base | Shipped | Why |
 |---|---|---|---|
 | `builder` | `rust:${RUST_VERSION}-slim-bookworm` | no | Build-only Rust toolchain; the official image is fine for a stage that never leaves CI. |
-| `bench-driver` | `debian:bookworm-slim` | yes | Blocked on `ghcr.io/rhanka/base/toolbox`: it has no `bash` and no `gawk` (see the `TODO(base-images)` comment in the `Dockerfile`). |
-| `runtime` | `ghcr.io/rhanka/base/cc:glibc@sha256:aae4c61a…20a3478` | yes | glibc, libgcc, libstdc++, libatomic, CA bundle, tzdata, uid/gid 65532, no shell, no package manager. |
+| `bench-driver` | `debian:bookworm-slim` | yes | Blocked on `bash` only: the bench scripts are busybox-safe (no GNU coreutils, no procps, no gawk) and `ghcr.io/rhanka/base/toolbox` ships no `bash`. Target base: `ghcr.io/rhanka/base/toolbox-bash` (see the `TODO(base-images)` comment in the `Dockerfile`). |
+| `runtime` | `ghcr.io/rhanka/base/cc:glibc@sha256:f09262d6…ee66842` | yes | glibc, libgcc, libstdc++, libatomic, CA bundle, tzdata, uid/gid 65532, no shell, no package manager. |
+
+Last runtime digest bump: `2026-12-14`, to
+`ghcr.io/rhanka/base/cc:glibc@sha256:f09262d6…ee66842`, the
+`current.cc.digest` that `rollout.json` publishes with `rollout` `2026-12-14`.
+The previous pin stays reachable through git history.
 
 The runtime image is the only one that runs as a service; `cc` replaces the
 former `gcr.io/distroless/cc-debian12:nonroot` base and keeps the same
@@ -35,8 +40,8 @@ only OpenSSL-based clients scan.
   `ghcr.io/rhanka/base/cc:glibc@sha256:…`. Docker resolves the digest, so a
   moved tag can never smuggle a different image into a build. Today this
   covers the `runtime` stage only: `bench-driver` still pulls
-  `debian:bookworm-slim` by tag, until it can move to `base/toolbox` (see Open
-  items).
+  `debian:bookworm-slim` by tag, until it can move to `base/toolbox-bash` (see
+  Open items).
 - The digest is the authority; the tag is for humans. `rollout.json` records
   `current.<image>` as `ref`, `track` (the moving tag: `glibc` for `cc`, `1`
   for `toolbox`, `26` for `node`), `digest`, `lockSha256`, `since` and
@@ -128,11 +133,16 @@ manifest digest (`ghcr.io/rhanka/surch@sha256:…`) instead of the tag.
 
 ## Open items
 
-- `bench-driver` still uses `debian:bookworm-slim`: `base/toolbox` covers
-  `curl`, `jq`, `ca-certificates`, `tar`, `wget` and `awk` (busybox), but ships
-  no `bash` and no `gawk`, and every script in `scripts/bench/` is
-  `#!/usr/bin/env bash`. Unblock by a toolbox variant with bash in
-  `rhanka/base-images`, or by rewriting those scripts for busybox `sh`.
+- `bench-driver` still uses `debian:bookworm-slim`, and `bash` is the only
+  thing `base/toolbox` (busybox, `curl`, `jq`, `ca-certificates`, `tar`,
+  `wget`, busybox `awk`) lacks for it: every script in `scripts/bench/` is
+  `#!/usr/bin/env bash`. Those scripts no longer need GNU coreutils, procps or
+  gawk: sub-second timing comes from bash 5 `$EPOCHREALTIME`, RSS sampling
+  reads `VmRSS` from `/proc/<pid>/status`, and the NDCG reduction builds its
+  `1/log2(rank+1)` discounts and `2^rel - 1` gains without awk `log()`/`^`
+  (a busybox `awk` can be built without libm). Unblock by publishing a
+  `toolbox-bash` variant in `rhanka/base-images`, then pin it by digest like
+  the `cc` base.
 - `docs/ops/packaging-plan.md` still records the distroless base decision; that
   page is a design record, this page is the current rule.
 - The images are built by GitHub Actions only. Do not build or pull a base

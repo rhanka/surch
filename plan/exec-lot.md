@@ -54,6 +54,11 @@ work is tracked in [mvp-matchid.md](mvp-matchid.md).
   for the remaining execution paths.
 - [ ] Report per-route p95, parity and OOM results under open load using
   the shared gates in [cpu-per-request.md](cpu-per-request.md#gates).
+- [ ] Open-load qualification (E10) and the release A/B/B/A harness share
+  one missing condition: the bench index must be copied to the kiri
+  Docker engine. The host moved to kiri, the copy is throttled to
+  20 MB/s, it runs alone under `~/.kiri/fleet.lock`, and it waits for at
+  least 62 GB free.
 
 ## Evidence and merge status
 
@@ -61,4 +66,5 @@ work is tracked in [mvp-matchid.md](mvp-matchid.md).
   check subsequently returned GO.
 - [x] `47f387d` is on `main` as the semantic merge fix.
 - [x] PR #38 merged to `main` on GPT review GO after three rounds.
-- [ ] E3–E7, E8b, E9 and E10 remain open.
+- [ ] E3–E7, E8b, E9 and E10 remain open, unchanged since PR #38: no
+  execution lot moved while CPU Lot 5d was in review.

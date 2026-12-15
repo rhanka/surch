@@ -1,8 +1,9 @@
 # Surch Global Plan
 
-Updated 2026-12-13 for the search CPU, execution and matchID VM work
-through PR #38 (`a7c9e56`). Earlier track entries retain their original
-evidence.
+Updated 2026-12-14 for the base-images packaging, Elasticsearch 7
+write-surface and bench-script portability work merged through PR #45
+(`df87a22`), with CPU Lot 5d open as PR #41. Earlier track entries retain
+their original evidence.
 
 This is the live conductor plan for Surch. It tracks the repo by the
 official tracks A-E and points to branch-level plans under `plan/`.
@@ -67,10 +68,17 @@ single-threaded status loops advanced too little per user turn.
 - [ ] MVP matchID (owner order 2026-11-15): Surch replaces Elasticsearch
   in matchID on a node half the memory; lives on `main`; detailed plan:
   `plan/mvp-matchid.md`. This is the priority line.
-- [ ] Search CPU and execution: completed lots are on `main`, with Lot
-  5d on `lot5c-fuzzy-profile` and PR #39 still draft. Detailed plans:
+- [ ] Search CPU and execution: completed lots are on `main`, Lot 5d is
+  open as PR #41 on `lot5c-fuzzy-profile`, and PR #39 stays draft until
+  #41 lands. Detailed plans:
   [CPU per request](plan/cpu-per-request.md) and
   [search execution](plan/exec-lot.md).
+- [ ] Packaging base images: merged on `main` through PR #42 and PR #45,
+  with the bench-driver stage and the next digest still open. Detailed
+  plan: `plan/base-images.md`.
+- [ ] Elasticsearch 7 write compatibility: PR #43 merged on `main`, PR #44
+  open on a persistence format change. Detailed plan:
+  `plan/es7-write-compat.md`.
 
 ## MVP matchID - Priority Line (2026-11-15)
 
@@ -107,12 +115,15 @@ caps, S3 restore time and artefact size measured.
 
 ## Track A - Perf / Optimisation
 
-Lot 5d will walk postings term-at-a-time for scored fuzzy disjunctions.
-Lot 5c reproduced the expensive fuzzy-only shape, with 73%
+Lot 5d walks postings term-at-a-time for scored fuzzy disjunctions and is
+open as PR #41. Lot 5c reproduced the expensive fuzzy-only shape, with 73%
 of CPU spent probing postings. The [CPU plan](plan/cpu-per-request.md)
 records the ordered follow-ups, measurements and release benchmark gate.
 Track A needs decomposition before a remaining percentage can be
-calculated. Older P2/P3 external gates are still grouped together.
+calculated: the open leaves span the Lot 5d merge gate, the E3-E10
+execution queue, P1a, P2, P3 and the historical Lot 4 replay, so no
+percentage is published here. Older P2/P3 external gates are still
+grouped together.
 
 Surch ingested the **full 171 k TREC-COVID corpus `1.54x` faster than
 OpenSearch**
@@ -152,13 +163,27 @@ historical replay line lives in
   279 ms with Lot 1 and 27 ms with Lots 1 and 2. The median sample mean
   was about 26–33 ms depending on host load. See the
   [CPU evidence](plan/cpu-per-request.md#evidence) for all families.
-- [ ] Lot 5d on `lot5c-fuzzy-profile`, followed by disposition of draft
-  PR #39, which showed no gain or a regression on the median sample.
+- [ ] PR #41 merges CPU Lot 5d on `lot5c-fuzzy-profile`: term-at-a-time
+  postings walk for scored fuzzy disjunctions, round 2 sharing one block
+  directory per term and segment and releasing batch cursors on fallback.
+  GPT review returned NO-GO on round 1 for a memory P1, then closure GO
+  on round 2 together with a DeepSeek closure GO; CI green. Release
+  harness CPU 603.9 -> 38.3 ms, and the partial ABBA (2 of 4 passes, host
+  load 33-47) shows mean CPU 27.3 -> 20.7 ms. Merge is gated on the full
+  ABBA with host load and the 920-case parity, both of which need the
+  bench index copied to the kiri Docker engine (host moved to kiri, copy
+  throttled to 20 MB/s, alone under `~/.kiri/fleet.lock`, gated on at
+  least 62 GB free).
+- [ ] PR #39 (draft, Lot 5/5b) is superseded by Lot 5d; close it after
+  PR #41 merges.
 - [ ] Follow up on the unbounded fuzzy filter in `function_score` and
   permissive segment merge with corrupt source segments.
-- [ ] Complete E3–E7, E8b, E9 and E10 in the execution plan.
-- [ ] Continue CPU Lots 6, 3, 4 and then 7, followed by release A/B/B/A
-  with host load recorded and the next matchID VM benchmark.
+- [ ] Complete E3–E7, E8b, E9 and E10 in the execution plan; that queue is
+  unchanged since PR #38.
+- [ ] Design CPU Lots 6, 3 and 4 in the ChatGPT web lane (GPT-6.2 Extra
+  High) once the Lot 5d ABBA returns a fresh CPU breakdown, then run
+  release A/B/B/A with host load recorded and the next matchID VM
+  benchmark.
 
 ### Earlier performance work
 
@@ -352,11 +377,44 @@ Reste estime: 0% (Lot 4 closed; bonus paired-RSS replay closed via
 
 ## Track C - Ops / Packaging / Snapshots
 
-Reste estime: 0% (Lots 1-4 closed on `main`). Lot 4 (`75a7b35`)
-ships `scripts/verify-release.sh` and `docs/ops/release-verification.md`
-to replay signing + SBOM + image GHCR verification fail-closed
-from a release tag.
+Reste estime: ~20% (base: 22 open leaf checkboxes of 102 across this file,
+[wp-c-ops.md](plan/wp-c-ops.md), [base-images.md](plan/base-images.md) and
+[es7-write-compat.md](plan/es7-write-compat.md); this file alone reads 3 of
+23). Lots 1-4 of the snapshot and release line are closed on `main`; Lot 4
+(`75a7b35`) ships `scripts/verify-release.sh` and
+`docs/ops/release-verification.md` to replay signing + SBOM + image GHCR
+verification fail-closed from a release tag. The image base, the
+bench-driver stage and the Elasticsearch 7 write surface are the open
+leaves.
 
+- [x] PR #42 (`54cfa38`) puts the `runtime` image on the owner's hardened
+  base `ghcr.io/rhanka/base/cc:glibc`, pinned by digest from
+  `rollout.json` `current.cc.digest` and running as `USER 65532`; `dev` and
+  `bench-dev` publish on `main` pushes, `latest` and semver on `v*` tags,
+  and `sha-*` tags are unchanged. Image 13 MiB against 17 MiB for the
+  distroless base; smoke A/B over 5 000 documents and 200 fuzzy searches
+  kept hits, ids and scores identical with equivalent time and RSS. The
+  rule lives in `docs/ops/base-images.md`. DeepSeek review GO.
+- [x] PR #45 (`df87a22`) makes the four bench scripts busybox-safe
+  (`$EPOCHREALTIME`, `/proc` `VmRSS`, `LC_ALL=C`, NDCG awk reduction
+  without libm, constants at `1e-15`), which prepares the bench-driver
+  move to `base/toolbox-bash`. DeepSeek review GO.
+- [ ] Move the bench-driver stage onto `base/toolbox-bash` once the
+  base-images pipeline publishes it (after `rhanka/base-images` PR #6:
+  toolbox plus `bash >= 5` and `libgcc`).
+- [ ] Bump `base/cc` to the next `rollout.json` digest in a separate
+  commit.
+- [x] PR #43 (`cbbee40`) gives document writes Elasticsearch 7
+  auto-generated ids: `_bulk` index/create and `POST /{index}/_doc`
+  without `_id` receive a 20-character time-based URL-safe base64 id,
+  while update and delete without an id fail with
+  `action_request_validation_exception`. DeepSeek review GO, and no impact
+  on matchID `deces` indexing, which sets `_id` to the UID.
+- [ ] PR #44 unifies the Elasticsearch 7 response shape across every
+  document write and persists real `_version`/`_seq_no` (META format 5,
+  reads format 4 and older). A 1 000-item explicit-id `_bulk` response
+  grows `+211 %` in bytes for `+6.8 ms` wall. CI green; GPT review pending
+  on the persistence format change.
 - [x] Docker, Helm, release, signing, and SBOM work landed.
 - [x] Snapshot and SLM work started on `wp/c-ops`.
 - [x] SLM policy API merged on `main`.
@@ -404,6 +462,12 @@ records run G, two merged matchID fixes and the next Elasticsearch VM
 comparison. Track D needs decomposition before a remaining percentage
 can be calculated across the MVP and Phase 4 queues.
 
+The Elasticsearch 7 write surface is read here only for its matchID
+impact: PR #43 auto-generated document ids leave `deces` indexing
+untouched because matchID sets `_id` to the UID, and PR #44 must be
+re-checked against the same path before it merges. See the
+[write-compat plan](plan/es7-write-compat.md).
+
 B1 oracle phase closed. Phase 4 widening is tracked in
 `plan/wp-d-matchid-phase4.md`. A10 write-time
 sub-field fan-out landed (`0ea5218`+`3e764d7`+`f9470a5`) and kept
@@ -423,6 +487,10 @@ deces_v2. Tracked in that file.
   Each direct `should` counts once toward `minimum_should_match`.
   The 920-case frozen Surch reference stayed unchanged, and median CPU
   was down 4%, within noise. Elasticsearch parity is a separate gate.
+- [x] PR #43 (`cbbee40`) auto-generated document ids have no matchID
+  impact: `deces` indexing sets `_id` to the UID.
+- [ ] Re-check PR #44 (`_version`/`_seq_no` persisted in META format 5)
+  against the `deces` indexing path before it merges.
 - [x] Run G, cold VM pass: traffic-weighted Surch/Elasticsearch CPU was
   0.60 at 2.5 CPU / 8 GiB and 0.54 at 2 CPU / 4 GiB. Surch had zero OOMs
   at 2 CPU / 2 GiB. The warm passes are invalid because the harness left
@@ -470,6 +538,17 @@ records the VM diagnostics and preserves historical Kubernetes evidence.
 - [ ] Support executor E10 qualification under open load on the matchID
   VM bench. Capture cold-pass `io.stat` and include 2 CPU / 2 GiB as
   specified in the [matchID plan](plan/mvp-matchid.md#december-performance-qualification).
+
+### Process and workstation rules
+
+- [x] Owner rule (2026-12-10): Codex is reserved to tkm. Surch build lanes
+  use DeepSeek flash, or Muse Ember outside freezes; reviews go through
+  the ChatGPT web queue or a read-only DeepSeek pass as the merge gate.
+- [x] Host incident (2026-12-13 around 22:2x): dm-crypt without TRIM
+  saturated the disk. Fleet rule since then: one heavy kiri job at a time
+  under `~/.kiri/fleet.lock`, with `timeout --foreground` and stdin from
+  `/dev/null`; cargo lanes run under a 400 % CPU quota with
+  `RUST_TEST_THREADS=4`.
 
 ### Historical Kubernetes evidence
 
