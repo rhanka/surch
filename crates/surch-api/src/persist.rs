@@ -894,4 +894,88 @@ mod tests {
         assert_eq!(meta_version_on_disk(&root, "old"), META_FORMAT_VERSION);
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn meta_v5_round_trips_insert_steps_and_revisions() {
+        use crate::state::{AppState, DocumentRevision};
+        use serde_json::json;
+
+        let root = scratch_dir("v5-write-history");
+        {
+            let app = AppState::open_with_data_dir(&root).unwrap();
+            for id in 0..3 {
+                app.index_document("live", &id.to_string(), json!({"note": id}));
+            }
+            // The delete spends a sequence number without minting a document
+            // id, so the insert below opens an insertion step.
+            app.delete_document("live", "1");
+            app.index_document("live", "recreated", json!({"note": "again"}));
+            // A second write on a live id is a revision, not an insert.
+            app.index_document("live", "2", json!({"note": "updated"}));
+            app.refresh_index("live");
+        }
+        {
+            let app = AppState::open_with_data_dir(&root).unwrap();
+            assert_eq!(app.count("live"), 3);
+            assert_eq!(
+                app.get_document_with_revision("live", "0"),
+                Some((
+                    json!({"note": 0}),
+                    DocumentRevision {
+                        version: 1,
+                        seq_no: 0
+                    }
+                ))
+            );
+            assert_eq!(
+                app.get_document_with_revision("live", "recreated"),
+                Some((
+                    json!({"note": "again"}),
+                    DocumentRevision {
+                        version: 1,
+                        seq_no: 4
+                    }
+                ))
+            );
+            assert_eq!(
+                app.get_document_with_revision("live", "2"),
+                Some((
+                    json!({"note": "updated"}),
+                    DocumentRevision {
+                        version: 2,
+                        seq_no: 5
+                    }
+                ))
+            );
+            // The delete tombstone survives the commit: recreating the id
+            // continues its version instead of restarting at 1.
+            app.index_document("live", "1", json!({"note": "back"}));
+            assert_eq!(
+                app.get_document_with_revision("live", "1"),
+                Some((
+                    json!({"note": "back"}),
+                    DocumentRevision {
+                        version: 3,
+                        seq_no: 6
+                    }
+                ))
+            );
+            app.refresh_index("live");
+        }
+        {
+            let app = AppState::open_with_data_dir(&root).unwrap();
+            assert_eq!(app.count("live"), 4);
+            assert_eq!(
+                app.get_document_with_revision("live", "1"),
+                Some((
+                    json!({"note": "back"}),
+                    DocumentRevision {
+                        version: 3,
+                        seq_no: 6
+                    }
+                ))
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
 }

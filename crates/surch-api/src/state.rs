@@ -9963,6 +9963,9 @@ impl InMemoryIndex {
                 IndexPersistState::fresh(dir)
             }
         };
+        // A commit releases the versions of the deleted documents whose
+        // retention window has passed instead of waiting for the next write.
+        self.write_history.purge_expired_deletes_at_commit();
         let result = self.persist_generation(&mut state, name);
         self.persist = Some(state);
         if result.is_ok() {
