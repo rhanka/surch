@@ -829,14 +829,19 @@ fn append_random_batch(state: &AppState, random: &mut Random, first: usize, coun
                     "group": random.pick(&["a", "b"]),
                     "number": random.below(19),
                 }),
-                status: 201,
             }
         })
         .collect();
     assert!(state
         .apply_document_writes(writes)
         .iter()
-        .all(|result| { matches!(result, DocumentWriteResult::Applied { status: 201, .. }) }));
+        .all(|result| matches!(
+            result,
+            DocumentWriteResult::Applied {
+                outcome: DocumentWriteOutcome::Created,
+                ..
+            }
+        )));
 }
 
 fn check_scoring_batches(state: &AppState, random: &mut Random, layout: &str, stage: &str) {
@@ -977,7 +982,13 @@ fn term_at_a_time_scoring_preserves_hit_order_totals_and_score_bits() {
         assert!(state
             .apply_document_writes(deletes)
             .iter()
-            .all(|result| { matches!(result, DocumentWriteResult::Applied { status: 200, .. }) }));
+            .all(|result| matches!(
+                result,
+                DocumentWriteResult::Applied {
+                    outcome: DocumentWriteOutcome::Deleted,
+                    ..
+                }
+            )));
         state.refresh_index(INDEX);
         assert!(state.count(INDEX) < indexed as u64);
         check_scoring_batches(&state, &mut random, layout, "after deletes");
@@ -999,7 +1010,6 @@ fn term_at_a_time_scoring_releases_all_disk_cursors_on_fallback() {
             index: INDEX.to_owned(),
             id: id.to_string(),
             source: json!({"label": if id % 2 == 0 { "cat bat bat" } else { "cat bat" }}),
-            status: 201,
         })
         .collect();
     assert_eq!(state.apply_document_writes(writes).len(), count);
@@ -1059,7 +1069,6 @@ fn malformed_scoring_block_returns_a_search_shard_error() {
             index: INDEX.to_owned(),
             id: id.to_string(),
             source: json!({"label": "cat bat bat", "group": "a"}),
-            status: 201,
         })
         .collect();
     assert_eq!(state.apply_document_writes(writes).len(), count);
