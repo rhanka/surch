@@ -148,17 +148,25 @@ Earlier versions and delete tombstones cannot be reconstructed from those
 formats, so a document updated before the upgrade answers version 2 on its
 next write even though a version 2 was already issued once.
 
-The history costs 16 bytes per live document whose version is above 1, on
-disk and in memory: a 4-byte slot in a per-256-id array (allocated only while
-the block holds a rewritten document) plus 12 bytes of arena, a 32-bit version
-and a 64-bit sequence number. A version saturates at 4 294 967 295 writes to
-one document instead of wrapping. An insert that followed an update or a delete
-costs 16 bytes per sequence gap (one entry per step, never per write), and a
-step is released as soon as every document it introduced is deleted, so the
-table is bounded by the live documents rather than by the churn history. A bulk
-of fresh inserts adds nothing, so append-only ingestion keeps `META` small. A
-delete tombstone is released by the next write and by the next commit once its
-60 second window has passed, instead of waiting for another delete.
+The history costs 16 bytes per rewritten document, on disk and in memory: a
+4-byte slot in a per-256-id array plus 12 bytes of arena, a 32-bit version and
+a 64-bit sequence number. Dense, that is 462.4 MB for 28.9 M rewritten
+documents (16 bytes times 28.9 M, decimal MB). That figure is a packing
+estimate for a fully rewritten corpus, not a resident-memory guarantee. The
+slot array is allocated per block of 256 document ids, so a block holding a
+single rewritten document already costs its 1 024 bytes of slots: a sparse
+rewrite pays up to 64 times the per-document slot figure. The slot array and
+the two arenas also keep the capacity they grew to when entries are released —
+a freed slot is reused before the arena grows, so the tables stop following the
+churn, but memory allocated for a peak stays allocated. A version saturates at
+4 294 967 295 writes to one document instead of wrapping. An insert that
+followed an update or a delete costs 16 bytes per sequence gap (one entry per
+step, never per write), and a step is released as soon as every document it
+introduced is deleted, so the table is bounded by the live documents rather
+than by the churn history. A bulk of fresh inserts adds nothing, so append-only
+ingestion keeps `META` small. A delete tombstone is released by the next write
+and by the next commit once its 60 second window has passed, instead of waiting
+for another delete.
 
 A commit only writes what changed: segments already on disk are
 recognised by identity and never rewritten; `ids-*.ids` is rewritten
