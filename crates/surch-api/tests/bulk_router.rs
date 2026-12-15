@@ -368,10 +368,15 @@ async fn bulk_router_reports_duplicate_create_as_conflict() {
     assert_eq!(response.status(), StatusCode::OK);
     let response = response_json(response).await;
     assert_eq!(response["errors"], true);
-    assert_eq!(response["items"][1]["create"]["status"], 409);
     assert_eq!(
-        response["items"][1]["create"]["error"]["type"],
-        "version_conflict_engine_exception"
+        response["items"][1],
+        json!({"create": {
+            "_index": "catalog", "_type": "_doc", "_id": "sku-1", "status": 409,
+            "error": {
+                "type": "version_conflict_engine_exception",
+                "reason": "[sku-1]: version conflict, document already exists (current version [1])"
+            }
+        }})
     );
 }
 
@@ -413,25 +418,57 @@ async fn bulk_router_reports_real_revisions_and_results_in_request_order() {
             }
         })
     };
+    // Elasticsearch serialises `_type: "_doc"` on error items too.
+    let failed = |action: &str, index, id, status, error: serde_json::Value| {
+        json!({
+            action: {
+                "_index": index, "_type": "_doc", "_id": id, "status": status, "error": error
+            }
+        })
+    };
     assert_eq!(response["errors"], true);
     assert_eq!(
         response["items"],
         json!([
             write("index", "products", 201, "created", 1, 0, 1),
-            {"create": { "_index": "products", "_id": "1", "status": 409,
-                "error": {"type": "version_conflict_engine_exception", "reason": "document already exists"}}},
+            failed(
+                "create",
+                "products",
+                "1",
+                409,
+                json!({
+                    "type": "version_conflict_engine_exception",
+                    "reason": "[1]: version conflict, document already exists (current version [1])"
+                })
+            ),
             write("index", "products", 200, "updated", 2, 1, 1),
             write("update", "products", 200, "updated", 3, 2, 1),
             write("update", "products", 200, "noop", 3, 2, 0),
-            {"update": { "_index": "products", "_id": "2", "status": 404,
-                "error": {"type": "document_missing_exception", "reason": "[_doc][2]: document missing"}}},
+            failed(
+                "update",
+                "products",
+                "2",
+                404,
+                json!({
+                    "type": "document_missing_exception",
+                    "reason": "[_doc][2]: document missing"
+                })
+            ),
             write("delete", "products", 200, "deleted", 4, 3, 1),
             write("delete", "products", 404, "not_found", 5, 4, 1),
             write("update", "products", 201, "created", 6, 5, 1),
             write("delete", "other", 404, "not_found", 1, 0, 1),
             write("create", "other", 201, "created", 2, 1, 1),
-            {"delete": {"_index": "absent", "_id": "1", "status": 404,
-                "error": {"type": "index_not_found_exception", "reason": "no such index [absent]"}}}
+            failed(
+                "delete",
+                "absent",
+                "1",
+                404,
+                json!({
+                    "type": "index_not_found_exception",
+                    "reason": "no such index [absent]"
+                })
+            )
         ])
     );
     let document = router
@@ -445,12 +482,127 @@ async fn bulk_router_reports_real_revisions_and_results_in_request_order() {
     assert_eq!(response_json(document).await["_source"], json!({"count":4}));
 }
 
-/// Elasticsearch auto-creates the target of an `index`/`create` item and of
-/// an `update` item only when the update carries the `upsert` a missing
-/// document is created from. An update item that cannot create its index
-/// answers the `index_not_found_exception` error item without applying.
+/// Elasticsearch 7 `if_seq_no` / `if_primary_term` bulk item metadata: the
+/// condition is compared with the persisted revision, a satisfied one applies
+/// the item, a mismatch fails it with the conflict reason, and the shapes
+/// Elasticsearch rejects before writing answer validation items.
 #[tokio::test]
-async fn bulk_router_creates_index_only_for_items_elasticsearch_would() {
+async fn bulk_router_honours_es7_conditional_item_metadata() {
+    let router = app_router();
+    let response = post_bulk(
+        router.clone(),
+        "/_bulk",
+        r#"{"index":{"_index":"cond","_id":"1"}}
+{"a":1}
+{"index":{"_index":"cond","_id":"1","if_seq_no":0,"if_primary_term":1}}
+{"a":2}
+{"update":{"_index":"cond","_id":"1","if_seq_no":1,"if_primary_term":1}}
+{"doc":{"b":1}}
+{"delete":{"_index":"cond","_id":"1","if_seq_no":1,"if_primary_term":1}}
+{"delete":{"_index":"cond","_id":"1","if_seq_no":2,"if_primary_term":1}}
+{"index":{"_index":"cond","_id":"2","if_seq_no":4,"if_primary_term":1}}
+{"x":1}
+"#,
+    )
+    .await;
+    let write = |action: &str, id: &str, status, result, version, seq_no| {
+        json!({action: {
+            "_index": "cond", "_type": "_doc", "_id": id, "_version": version,
+            "result": result, "_shards": {"total": 1, "successful": 1, "failed": 0},
+            "_seq_no": seq_no, "_primary_term": 1, "status": status
+        }})
+    };
+    let failed = |action: &str, id: &str, status, error: serde_json::Value| {
+        json!({action: {
+            "_index": "cond", "_type": "_doc", "_id": id, "status": status, "error": error
+        }})
+    };
+    assert_eq!(response["errors"], true);
+    assert_eq!(
+        response["items"],
+        json!([
+            write("index", "1", 201, "created", 1, 0),
+            write("index", "1", 200, "updated", 2, 1),
+            write("update", "1", 200, "updated", 3, 2),
+            failed(
+                "delete",
+                "1",
+                409,
+                json!({
+                    "type": "version_conflict_engine_exception",
+                    "reason": "[1]: version conflict, required seqNo [1], primary term [1]. \
+                               current document has seqNo [2] and primary term [1]"
+                })
+            ),
+            write("delete", "1", 200, "deleted", 4, 3),
+            failed(
+                "index",
+                "2",
+                409,
+                json!({
+                    "type": "version_conflict_engine_exception",
+                    "reason": "[2]: version conflict, required seqNo [4], primary term [1]. \
+                               but no document was found"
+                })
+            )
+        ])
+    );
+
+    let response = post_bulk(
+        router,
+        "/_bulk",
+        r#"{"create":{"_index":"cond","_id":"3","if_seq_no":0,"if_primary_term":1}}
+{}
+{"index":{"_index":"cond","_id":"4","if_seq_no":0}}
+{"a":1}
+{"update":{"_index":"cond","_id":"1","if_seq_no":3,"if_primary_term":1}}
+{"doc":{"a":1},"upsert":{"a":2}}
+"#,
+    )
+    .await;
+    assert_eq!(response["errors"], true);
+    assert_eq!(
+        response["items"],
+        json!([
+            failed(
+                "create",
+                "3",
+                400,
+                json!({
+                    "type": "action_request_validation_exception",
+                    "reason": "Validation Failed: 1: create operations do not support compare and set. use index instead;"
+                })
+            ),
+            failed(
+                "index",
+                "4",
+                400,
+                json!({
+                    "type": "action_request_validation_exception",
+                    "reason": "Validation Failed: 1: ifSeqNo is set, but primary term is [0];"
+                })
+            ),
+            failed(
+                "update",
+                "1",
+                400,
+                json!({
+                    "type": "action_request_validation_exception",
+                    "reason": "Validation Failed: 1: upsert requests don't support `if_seq_no` and `if_primary_term`;"
+                })
+            )
+        ])
+    );
+}
+
+/// Elasticsearch 7 auto-creates the target of an `index`/`create`/`update`
+/// item, never of a `delete` item (`TransportBulkAction` collects every
+/// non-delete index before it dispatches the items). An update item without
+/// an `upsert` therefore creates its index and then fails with the
+/// `document_missing_exception` error item; a delete item against a missing
+/// index answers `index_not_found_exception` without applying.
+#[tokio::test]
+async fn bulk_router_creates_the_index_of_every_item_elasticsearch_would() {
     let router = app_router();
     let response = post_bulk(
         router.clone(),
@@ -461,6 +613,7 @@ async fn bulk_router_creates_index_only_for_items_elasticsearch_would() {
 {"doc":{"a":3}}
 {"update":{"_index":"plain","_id":"1"}}
 {"doc":{"a":1}}
+{"delete":{"_index":"gone","_id":"1"}}
 "#,
     )
     .await;
@@ -477,8 +630,10 @@ async fn bulk_router_creates_index_only_for_items_elasticsearch_would() {
         json!([
             write("created", 1, 0, 201),
             write("updated", 2, 1, 200),
-            {"update": {"_index": "plain", "_id": "1", "status": 404,
-                "error": {"type": "index_not_found_exception", "reason": "no such index [plain]"}}}
+            {"update": {"_index": "plain", "_type": "_doc", "_id": "1", "status": 404,
+                "error": {"type": "document_missing_exception", "reason": "[_doc][1]: document missing"}}},
+            {"delete": {"_index": "gone", "_type": "_doc", "_id": "1", "status": 404,
+                "error": {"type": "index_not_found_exception", "reason": "no such index [gone]"}}}
         ])
     );
     let document = router
@@ -491,11 +646,25 @@ async fn bulk_router_creates_index_only_for_items_elasticsearch_would() {
         .await
         .unwrap();
     assert_eq!(response_json(document).await["_source"], json!({"a":3}));
-    let absent = router
+    // The failing update created `plain` and left it empty.
+    let plain = router
+        .clone()
+        .oneshot(Request::get("/plain").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(plain.status(), StatusCode::OK);
+    let missing = router
+        .clone()
         .oneshot(Request::get("/plain/_doc/1").body(Body::empty()).unwrap())
         .await
         .unwrap();
-    assert_eq!(absent.status(), StatusCode::NOT_FOUND);
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    // The delete item never creates its index.
+    let gone = router
+        .oneshot(Request::get("/gone").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(gone.status(), StatusCode::NOT_FOUND);
 }
 
 /// Guards Track A `wp-a-perf-followups.md` Lot 1: sequential `_bulk`

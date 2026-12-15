@@ -1,6 +1,6 @@
 use serde_json::json;
 use surch_api::{
-    bulk::{build_bulk_response, BulkResponse},
+    bulk::{build_bulk_response, BulkCondition, BulkResponse},
     parse_bulk_ndjson, BulkItemParseResult, BulkOperation, BulkParseError,
 };
 
@@ -44,6 +44,7 @@ fn bulk_parses_index_and_delete_operations_in_order() {
             index: Some("books".to_owned()),
             id: Some("1".to_owned()),
             source: json!({"title": "Rust Search"}),
+            condition: BulkCondition::default(),
         }
     );
     assert_eq!(
@@ -51,6 +52,7 @@ fn bulk_parses_index_and_delete_operations_in_order() {
         BulkOperation::Delete {
             index: Some("books".to_owned()),
             id: Some("2".to_owned()),
+            condition: BulkCondition::default(),
         }
     );
 }
@@ -121,11 +123,13 @@ fn bulk_delete_does_not_consume_following_source_line() {
             BulkOperation::Delete {
                 index: Some("books".to_owned()),
                 id: Some("1".to_owned()),
+                condition: BulkCondition::default(),
             },
             BulkOperation::Index {
                 index: Some("books".to_owned()),
                 id: Some("2".to_owned()),
                 source: json!({"title": "Rust Search"}),
+                condition: BulkCondition::default(),
             },
         ]
     );
@@ -149,11 +153,13 @@ fn bulk_parses_create_and_update_operations() {
                 index: Some("books".to_owned()),
                 id: Some("1".to_owned()),
                 source: json!({"title": "Rust Search"}),
+                condition: BulkCondition::default(),
             },
             BulkOperation::Update {
                 index: Some("books".to_owned()),
                 id: Some("2".to_owned()),
                 source: json!({"doc": {"title": "Rust Search 2"}}),
+                condition: BulkCondition::default(),
             },
         ]
     );
