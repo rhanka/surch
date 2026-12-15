@@ -103,8 +103,8 @@ spec:
             - |
               set -eu
               echo "Waiting for both engines..."
-              until wget -qO- "$SURCH_URL/" >/dev/null 2>&1; do sleep 0.5; done
-              until wget -qO- "$ES_URL/_cluster/health?wait_for_status=yellow&timeout=60s" >/dev/null 2>&1; do sleep 1; done
+              until curl -fsS -m 5 -o /dev/null "$SURCH_URL/"; do sleep 0.5; done
+              until curl -fsS -o /dev/null "$ES_URL/_cluster/health?wait_for_status=yellow&timeout=60s"; do sleep 1; done
               mkdir -p "$REPORTS_DIR"
               # The bench-driver image ships the INSEE 10k slice
               # under /usr/local/share/deces/ and the mapping.json
