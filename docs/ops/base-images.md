@@ -14,7 +14,12 @@ interpreter, and this repository never adds one.
 |---|---|---|---|
 | `builder` | `rust:${RUST_VERSION}-slim-bookworm` | no | Build-only Rust toolchain; the official image is fine for a stage that never leaves CI. |
 | `bench-driver` | `debian:bookworm-slim` | yes | Blocked on `bash` only: the bench scripts are busybox-safe (no GNU coreutils, no procps, no gawk) and `ghcr.io/rhanka/base/toolbox` ships no `bash`. Target base: `ghcr.io/rhanka/base/toolbox-bash` (see the `TODO(base-images)` comment in the `Dockerfile`). |
-| `runtime` | `ghcr.io/rhanka/base/cc:glibc@sha256:aae4c61a…20a3478` | yes | glibc, libgcc, libstdc++, libatomic, CA bundle, tzdata, uid/gid 65532, no shell, no package manager. |
+| `runtime` | `ghcr.io/rhanka/base/cc:glibc@sha256:f09262d6…ee66842` | yes | glibc, libgcc, libstdc++, libatomic, CA bundle, tzdata, uid/gid 65532, no shell, no package manager. |
+
+Last runtime digest bump: `2026-12-14`, to
+`ghcr.io/rhanka/base/cc:glibc@sha256:f09262d6…ee66842`, the
+`current.cc.digest` that `rollout.json` publishes with `rollout` `2026-12-14`.
+The previous pin stays reachable through git history.
 
 The runtime image is the only one that runs as a service; `cc` replaces the
 former `gcr.io/distroless/cc-debian12:nonroot` base and keeps the same

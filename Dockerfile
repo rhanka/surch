@@ -133,7 +133,7 @@ WORKDIR /work
 # (reqwest/aws-sdk use rustls), and rustls-native-certs honours SSL_CERT_FILE;
 # the image does not ship the per-hash /etc/ssl/certs/<hash>.0 symlinks that
 # only OpenSSL-based clients read.
-FROM ghcr.io/rhanka/base/cc:glibc@sha256:aae4c61a350470f5fc43b3771e41374f3a3edd38302fac47fe586f6ba20a3478 AS runtime
+FROM ghcr.io/rhanka/base/cc:glibc@sha256:f09262d6b8dfaa7b232b47ad2b1e32d87da25dd11eea4a72b7c55141fee66842 AS runtime
 
 # OCI image labels per https://github.com/opencontainers/image-spec/blob/main/annotations.md
 LABEL org.opencontainers.image.title="surch" \
