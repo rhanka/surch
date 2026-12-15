@@ -542,7 +542,6 @@ async fn search_routes_share_admission_and_http_stays_responsive_under_load() {
             index: "load".to_owned(),
             id: id.to_string(),
             source: json!({"id": id, "name": "search executor load fixture"}),
-            status: 201,
         })
         .collect();
     let written = state.apply_document_writes(writes);

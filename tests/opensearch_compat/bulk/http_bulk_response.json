@@ -5,29 +5,69 @@
     {
       "index": {
         "_index": "books",
+        "_type": "_doc",
         "_id": "1",
+        "_version": 1,
+        "result": "created",
+        "_shards": {
+          "total": 1,
+          "successful": 1,
+          "failed": 0
+        },
+        "_seq_no": 0,
+        "_primary_term": 1,
         "status": 201
       }
     },
     {
       "create": {
         "_index": "books",
+        "_type": "_doc",
         "_id": "2",
+        "_version": 1,
+        "result": "created",
+        "_shards": {
+          "total": 1,
+          "successful": 1,
+          "failed": 0
+        },
+        "_seq_no": 1,
+        "_primary_term": 1,
         "status": 201
       }
     },
     {
       "update": {
         "_index": "books",
+        "_type": "_doc",
         "_id": "1",
+        "_version": 2,
+        "result": "updated",
+        "_shards": {
+          "total": 1,
+          "successful": 1,
+          "failed": 0
+        },
+        "_seq_no": 2,
+        "_primary_term": 1,
         "status": 200
       }
     },
     {
       "delete": {
         "_index": "books",
+        "_type": "_doc",
         "_id": "3",
-        "status": 200
+        "_version": 1,
+        "result": "not_found",
+        "_shards": {
+          "total": 1,
+          "successful": 1,
+          "failed": 0
+        },
+        "_seq_no": 3,
+        "_primary_term": 1,
+        "status": 404
       }
     }
   ]

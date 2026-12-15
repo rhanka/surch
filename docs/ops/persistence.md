@@ -45,7 +45,7 @@ semantics are not supported.
         ├── MANIFEST             framed "MANI": the committed generation (atomically replaced)
         ├── source.dat           append-only _source store (raw / zstd per doc / D1 zstd blocks)
         ├── meta-<id>.meta       framed "META": mapping, settings, counters, D1 block directory,
-        │                        index_prefixes side postings
+        │                        index_prefixes side postings, document write metadata
         ├── ids-<id>.ids         framed "IDMP": uid -> doc_id FST, doc_id -> uid, packed _source slots
         ├── seg-<id>.seg         framed "SEGM": one sealed segment's resident state
         ├── seg-<id>.pst         that segment's FoR postings file (existing encoding, linked as-is)
@@ -68,9 +68,9 @@ payload length u64 LE | blake3-256 of the payload (32)
 
 The reader checks magic, kind, version and exact length before decoding,
 hashes the payload while decoding, and refuses a trailing byte. Format
-versions: `MANI`/`IDMP`/`ALIA` = 1, `META` = 4 (`surch-api::persist`;
-`META` 2 and 3 still open: 2 has no aggregation value kinds, 2 and 3 have
-no field `ignore_above`, and the next commit rewrites the file as 4),
+versions: `MANI`/`IDMP`/`ALIA` = 1, `META` = 5 (`surch-api::persist`;
+formats 2 through 4 still open. Format 2 has no aggregation value kinds.
+Formats 2 and 3 have no field `ignore_above`. The next commit writes format 5),
 `SEGM` = 1 (`surch-index::document_index::SEGMENT_FORMAT_VERSION`).
 
 ### What each file holds
@@ -122,6 +122,51 @@ excluded on purpose: a write that follows a refresh rebuilds the whole
 index (`append_to_index`), so auto-committing a large index during a bulk
 load that pauses would turn into repeated full rebuilds; large indices
 keep the explicit bulk-then-`_refresh` contract.
+
+Format 5 commits the document write history in the same generation as the
+documents: per-document versions, each index's next write sequence number,
+and the unexpired delete versions. Surch has one primary per index, so
+`_primary_term` is always 1. Every write that reaches the index takes the
+next `_seq_no` (from 0), which is why a `_bulk` item answers the sequence a
+client reads back from `GET /<index>/_doc/<id>`; a `noop` update takes none,
+as in Elasticsearch. `_version` starts at 1 for a new document and grows by
+one per write. Deleting a missing document is version 1, and a document
+re-created within 60 seconds of its delete continues past the delete version
+(Elasticsearch `index.gc_deletes` semantics, persisted across a committed
+restart); past that window the version restarts at 1.
+
+Because there is no translog, a sequence number is only promised for a write
+a commit kept: a crash rolls back uncommitted documents and their write
+history together, so a reused `_seq_no` only ever belongs to a write that was
+lost with it. The in-memory mode starts from empty indices.
+
+Formats 2 through 4 carried no write history. On first open every surviving
+document starts at version 1 and derives its sequence from its internal
+insertion ID (derived numbers stay below the next write); the next write
+starts at the saved document ID high-water mark, deletion slots included.
+Earlier versions and delete tombstones cannot be reconstructed from those
+formats, so a document updated before the upgrade answers version 2 on its
+next write even though a version 2 was already issued once.
+
+The history costs 16 bytes per rewritten document, on disk and in memory: a
+4-byte slot in a per-256-id array plus 12 bytes of arena, a 32-bit version and
+a 64-bit sequence number. Dense, that is 462.4 MB for 28.9 M rewritten
+documents (16 bytes times 28.9 M, decimal MB). That figure is a packing
+estimate for a fully rewritten corpus, not a resident-memory guarantee. The
+slot array is allocated per block of 256 document ids, so a block holding a
+single rewritten document already costs its 1 024 bytes of slots: a sparse
+rewrite pays up to 64 times the per-document slot figure. The slot array and
+the two arenas also keep the capacity they grew to when entries are released —
+a freed slot is reused before the arena grows, so the tables stop following the
+churn, but memory allocated for a peak stays allocated. A version saturates at
+4 294 967 295 writes to one document instead of wrapping. An insert that
+followed an update or a delete costs 16 bytes per sequence gap (one entry per
+step, never per write), and a step is released as soon as every document it
+introduced is deleted, so the table is bounded by the live documents rather
+than by the churn history. A bulk of fresh inserts adds nothing, so append-only
+ingestion keeps `META` small. A delete tombstone is released by the next write
+and by the next commit once its 60 second window has passed, instead of waiting
+for another delete.
 
 A commit only writes what changed: segments already on disk are
 recognised by identity and never rewritten; `ids-*.ids` is rewritten

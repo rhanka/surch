@@ -587,7 +587,6 @@ mod c1_comptage_tests {
                 index: index.to_owned(),
                 id: doc_id.to_string(),
                 source: json!({ "nom": "martin", "rang": doc_id.to_string() }),
-                status: 201,
             })
             .collect();
         state.apply_document_writes(operations);
@@ -741,7 +740,6 @@ mod root_prefix_count_tests {
                 index: index.to_owned(),
                 id: id.to_string(),
                 source,
-                status: 201,
             })
             .collect();
         state.apply_document_writes(operations);
