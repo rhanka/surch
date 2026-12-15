@@ -5959,6 +5959,32 @@ pub struct DocumentUpdate {
     pub detect_noop: bool,
 }
 
+/// Elasticsearch 7 primary term. Surch runs one primary that is never
+/// promoted, so every document lives in term 1 and
+/// `if_primary_term=1` is the only term a conditional write accepts.
+pub const PRIMARY_TERM: u64 = 1;
+
+/// Elasticsearch 7 conditional write (`if_seq_no` + `if_primary_term`):
+/// the write applies only if the live document still carries this exact
+/// sequence number and primary term.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConditionalWrite {
+    pub seq_no: u64,
+    pub primary_term: u64,
+}
+
+impl ConditionalWrite {
+    /// `current` is the live document's revision, `None` when the document
+    /// does not exist (a document that never existed and a deleted one look
+    /// the same to Elasticsearch: the version map keeps a tombstone with no
+    /// sequence number a client can compare with).
+    fn is_satisfied_by(self, current: Option<DocumentRevision>) -> bool {
+        current.is_some_and(|current| {
+            current.seq_no == self.seq_no && self.primary_term == PRIMARY_TERM
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DocumentWriteOutcome {
@@ -5981,9 +6007,62 @@ impl DocumentWriteOutcome {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DocumentWriteError {
-    VersionConflict { version: u64 },
+    VersionConflict {
+        version: u64,
+    },
+    /// Elasticsearch 7 `if_seq_no` / `if_primary_term` compare-and-set
+    /// rejected the write.
+    SequenceConflict {
+        required: ConditionalWrite,
+        /// Revision of the live document the condition was compared with;
+        /// `None` when no document existed.
+        current: Option<DocumentRevision>,
+    },
     DocumentMissing,
     IndexMissing,
+}
+
+impl DocumentWriteError {
+    /// Elasticsearch 7 error type, HTTP status and reason text. The REST
+    /// error body and the `_bulk` item both render them, so a client reads
+    /// the same words whichever route carried the write.
+    pub(crate) fn es_error(&self, index: &str, id: &str) -> (&'static str, u16, String) {
+        match self {
+            Self::VersionConflict { version } => (
+                "version_conflict_engine_exception",
+                409,
+                format!(
+                    "[{id}]: version conflict, document already exists (current version [{version}])"
+                ),
+            ),
+            Self::SequenceConflict { required, current } => (
+                "version_conflict_engine_exception",
+                409,
+                match current {
+                    Some(current) => format!(
+                        "[{id}]: version conflict, required seqNo [{}], primary term [{}]. \
+                         current document has seqNo [{}] and primary term [{PRIMARY_TERM}]",
+                        required.seq_no, required.primary_term, current.seq_no
+                    ),
+                    None => format!(
+                        "[{id}]: version conflict, required seqNo [{}], primary term [{}]. \
+                         but no document was found",
+                        required.seq_no, required.primary_term
+                    ),
+                },
+            ),
+            Self::DocumentMissing => (
+                "document_missing_exception",
+                404,
+                format!("[_doc][{id}]: document missing"),
+            ),
+            Self::IndexMissing => (
+                "index_not_found_exception",
+                404,
+                format!("no such index [{index}]"),
+            ),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -6768,24 +6847,49 @@ impl AppState {
         self.apply_document_writes_with_id_generator(operations, crate::auto_id::generate)
     }
 
+    /// Same batch semantics as [`Self::apply_document_writes`], each write
+    /// optionally carrying the Elasticsearch 7 `if_seq_no` /
+    /// `if_primary_term` condition a request asked for. A condition that the
+    /// live document's revision does not satisfy fails that item with
+    /// [`DocumentWriteError::SequenceConflict`] and changes nothing.
+    pub fn apply_conditional_document_writes(
+        &self,
+        writes: Vec<(DocumentWriteOperation, Option<ConditionalWrite>)>,
+    ) -> Vec<DocumentWriteResult> {
+        self.apply_document_write_batch(writes, crate::auto_id::generate)
+    }
+
     fn apply_document_writes_with_id_generator(
         &self,
         operations: Vec<DocumentWriteOperation>,
+        generate_id: impl FnMut() -> String,
+    ) -> Vec<DocumentWriteResult> {
+        self.apply_document_write_batch(
+            operations
+                .into_iter()
+                .map(|operation| (operation, None))
+                .collect(),
+            generate_id,
+        )
+    }
+
+    fn apply_document_write_batch(
+        &self,
+        operations: Vec<(DocumentWriteOperation, Option<ConditionalWrite>)>,
         mut generate_id: impl FnMut() -> String,
     ) -> Vec<DocumentWriteResult> {
         let mut has_generated_ids = false;
         let mut written = BTreeMap::<&str, bool>::new();
-        for operation in &operations {
+        for (operation, _) in &operations {
             let (index, auto_create) = match operation {
                 DocumentWriteOperation::Index { index, .. }
                 | DocumentWriteOperation::Create { index, .. } => (index, true),
-                // Elasticsearch auto-creates the target of an index or
-                // create request, never of a delete, and of an update only
-                // when it carries the `upsert` that a missing document would
-                // be created from.
-                DocumentWriteOperation::Update { index, change, .. } => {
-                    (index, change.upsert.is_some())
-                }
+                // Elasticsearch auto-creates the target of an index, create
+                // or update write, never of a delete: `TransportUpdateAction`
+                // creates a missing index before it reads the document, so an
+                // update without an `upsert` still leaves the index behind
+                // when it then fails with `document_missing_exception`.
+                DocumentWriteOperation::Update { index, .. } => (index, true),
                 DocumentWriteOperation::Delete { index, .. } => (index, false),
                 DocumentWriteOperation::CreateWithGeneratedId { index, .. } => {
                     has_generated_ids = true;
@@ -6798,7 +6902,7 @@ impl AppState {
         // Later requests can still address a generated ID as any document ID.
         let mut explicit_ids = HashMap::<String, HashSet<String>>::new();
         if has_generated_ids {
-            for operation in &operations {
+            for (operation, _) in &operations {
                 match operation {
                     DocumentWriteOperation::Index { index, id, .. }
                     | DocumentWriteOperation::Create { index, id, .. }
@@ -6842,7 +6946,7 @@ impl AppState {
         let mut needs_full_rebuild: BTreeSet<String> = BTreeSet::new();
         let mut results = Vec::with_capacity(operations.len());
 
-        for operation in operations {
+        for (operation, condition) in operations {
             let operation = match operation {
                 DocumentWriteOperation::CreateWithGeneratedId { index, source } => {
                     let existing = store.indices.get(&index);
@@ -6877,6 +6981,23 @@ impl AppState {
                         continue;
                     };
                     let existing = data.resolve_uid(&id);
+                    // A conditional delete never creates an index, and a
+                    // missing document cannot satisfy a condition: it is the
+                    // conflict's current state, not a `not_found` delete.
+                    if let Some(condition) = condition {
+                        let current = existing.map(|doc_id| data.write_history.revision(doc_id));
+                        if !condition.is_satisfied_by(current) {
+                            results.push(DocumentWriteResult::Failed {
+                                index,
+                                id,
+                                error: DocumentWriteError::SequenceConflict {
+                                    required: condition,
+                                    current,
+                                },
+                            });
+                            continue;
+                        }
+                    }
                     let revision = data.write_history.record_delete(id.clone(), existing);
                     let outcome = if let Some(doc_id) = existing {
                         data.delete_document_deferred(&id, doc_id);
@@ -6899,8 +7020,10 @@ impl AppState {
                 }
             };
             let Some(data) = store.indices.get_mut(&index) else {
-                // Only an update without an upsert reaches this: every other
-                // operation auto-created its target above.
+                // Every index/create/update target was created above, and the
+                // delete path answered for its own missing index, so this only
+                // trips if the target vanished under the write lock: fail the
+                // item closed instead of unwrapping.
                 results.push(DocumentWriteResult::Failed {
                     index,
                     id,
@@ -6909,6 +7032,24 @@ impl AppState {
                 continue;
             };
             let existing = data.resolve_uid(&id);
+            if let Some(condition) = condition {
+                let current = existing.map(|doc_id| data.write_history.revision(doc_id));
+                // `_update` reads the document before it writes, so a missing
+                // target keeps its own `document_missing_exception` (or its
+                // upsert) below; every other write compares here, and a
+                // missing document is then the conflict's current state.
+                if (change.is_none() || current.is_some()) && !condition.is_satisfied_by(current) {
+                    results.push(DocumentWriteResult::Failed {
+                        index,
+                        id,
+                        error: DocumentWriteError::SequenceConflict {
+                            required: condition,
+                            current,
+                        },
+                    });
+                    continue;
+                }
+            }
             if let (true, Some(doc_id)) = (create, existing) {
                 let version = data.write_history.revision(doc_id).version;
                 results.push(DocumentWriteResult::Failed {

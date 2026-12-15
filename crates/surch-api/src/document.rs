@@ -1,5 +1,5 @@
 use axum::{
-    extract::{OriginalUri, Path, State},
+    extract::{OriginalUri, Path, RawQuery, State},
     http::{header, Method, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -10,8 +10,8 @@ use serde_json::{json, Value};
 use crate::index::validate_index_name;
 use crate::{
     state::{
-        AppState, DocumentRevision, DocumentUpdate, DocumentWriteError, DocumentWriteOperation,
-        DocumentWriteOutcome, DocumentWriteResult,
+        AppState, ConditionalWrite, DocumentRevision, DocumentUpdate, DocumentWriteError,
+        DocumentWriteOperation, DocumentWriteOutcome, DocumentWriteResult, PRIMARY_TERM,
     },
     OpenSearchError,
 };
@@ -63,7 +63,7 @@ impl DocumentResponse {
                 failed: 0,
             },
             seq_no: revision.seq_no,
-            primary_term: 1,
+            primary_term: PRIMARY_TERM,
         }
     }
 }
@@ -71,41 +71,46 @@ impl DocumentResponse {
 pub async fn document_handler(
     State(state): State<AppState>,
     Path((target, id)): Path<(String, String)>,
+    RawQuery(query): RawQuery,
     body: String,
 ) -> Response {
-    document_write(state, target, WriteRequest::Index { id, body })
+    document_write(state, target, WriteRequest::Index { id, body }, query)
 }
 
 /// `POST /{index}/_doc` lets the server assign the document ID.
 pub async fn auto_id_document_handler(
     State(state): State<AppState>,
     Path(target): Path<String>,
+    RawQuery(query): RawQuery,
     body: String,
 ) -> Response {
-    document_write(state, target, WriteRequest::AutoId { body })
+    document_write(state, target, WriteRequest::AutoId { body }, query)
 }
 
 pub async fn create_document_handler(
     State(state): State<AppState>,
     Path((target, id)): Path<(String, String)>,
+    RawQuery(query): RawQuery,
     body: String,
 ) -> Response {
-    document_write(state, target, WriteRequest::Create { id, body })
+    document_write(state, target, WriteRequest::Create { id, body }, query)
 }
 
 pub async fn update_document_handler(
     State(state): State<AppState>,
     Path((target, id)): Path<(String, String)>,
+    RawQuery(query): RawQuery,
     body: String,
 ) -> Response {
-    document_write(state, target, WriteRequest::Update { id, body })
+    document_write(state, target, WriteRequest::Update { id, body }, query)
 }
 
 pub async fn delete_document_handler(
     State(state): State<AppState>,
     Path((target, id)): Path<(String, String)>,
+    RawQuery(query): RawQuery,
 ) -> Response {
-    document_write(state, target, WriteRequest::Delete { id })
+    document_write(state, target, WriteRequest::Delete { id }, query)
 }
 
 pub async fn document_without_id_method_not_allowed(
@@ -141,6 +146,13 @@ impl WriteRequest {
         }
     }
 
+    /// Whether Elasticsearch 7 dispatches this route as `OpType.CREATE`
+    /// (`_create`, and an auto-id `POST _doc`), the operations that have no
+    /// existing document to compare a condition with.
+    fn is_create(&self) -> bool {
+        matches!(self, Self::AutoId { .. } | Self::Create { .. })
+    }
+
     fn into_operation(self, index: String) -> Result<DocumentWriteOperation, OpenSearchError> {
         Ok(match self {
             Self::AutoId { body } => DocumentWriteOperation::CreateWithGeneratedId {
@@ -174,7 +186,12 @@ impl WriteRequest {
     }
 }
 
-fn document_write(state: AppState, target: String, request: WriteRequest) -> Response {
+fn document_write(
+    state: AppState,
+    target: String,
+    request: WriteRequest,
+    query: Option<String>,
+) -> Response {
     if let Err(error) = validate_index_name(&target) {
         return error.into_response();
     }
@@ -184,6 +201,21 @@ fn document_write(state: AppState, target: String, request: WriteRequest) -> Res
             StatusCode::BAD_REQUEST,
             "parsing_exception",
             "document id must not be empty",
+        )
+        .into_response();
+    }
+
+    let condition = match parse_conditional_write(query.as_deref()) {
+        Ok(condition) => condition,
+        Err(error) => return error.into_response(),
+    };
+    // Elasticsearch rejects a compare-and-set that has no revision to
+    // compare against: a `_create`/auto-id write would always start from a
+    // missing document, and an upsert creates one (`IndexRequest.validate`,
+    // `UpdateRequest.validate`).
+    if condition.is_some() && request.is_create() {
+        return validation_error(
+            "create operations do not support compare and set. use index instead",
         )
         .into_response();
     }
@@ -204,9 +236,15 @@ fn document_write(state: AppState, target: String, request: WriteRequest) -> Res
         Ok(operation) => operation,
         Err(error) => return error.into_response(),
     };
+    if condition.is_some()
+        && matches!(&operation, DocumentWriteOperation::Update { change, .. } if change.upsert.is_some())
+    {
+        return validation_error("upsert requests don't support `if_seq_no` and `if_primary_term`")
+            .into_response();
+    }
 
     match state
-        .apply_document_writes(vec![operation])
+        .apply_conditional_document_writes(vec![(operation, condition)])
         .pop()
         .expect("one result for one write")
     {
@@ -247,38 +285,78 @@ fn document_write(state: AppState, target: String, request: WriteRequest) -> Res
 }
 
 fn document_write_error(index: &str, id: &str, error: DocumentWriteError) -> Response {
-    let (status, mut cause) = match error {
-        DocumentWriteError::IndexMissing => (
-            StatusCode::NOT_FOUND,
-            json!({
-                "type": "index_not_found_exception", "reason": format!("no such index [{index}]"),
-                "resource.type": "index_expression", "resource.id": index,
-            }),
-        ),
-        DocumentWriteError::DocumentMissing => (
-            StatusCode::NOT_FOUND,
-            json!({
-                "type": "document_missing_exception", "reason": format!("[_doc][{id}]: document missing"), "shard": "0",
-            }),
-        ),
-        DocumentWriteError::VersionConflict { version } => (
-            StatusCode::CONFLICT,
-            json!({
-                "type": "version_conflict_engine_exception",
-                "reason": format!("[{id}]: version conflict, document already exists (current version [{version}])"),
-                "shard": "0",
-            }),
-        ),
-    };
+    let (error_type, status, reason) = error.es_error(index, id);
+    let mut cause = json!({ "type": error_type, "reason": reason });
     cause["index"] = json!(index);
     cause["index_uuid"] = json!("_na_");
+    match error {
+        DocumentWriteError::IndexMissing => {
+            cause["resource.type"] = json!("index_expression");
+            cause["resource.id"] = json!(index);
+        }
+        _ => cause["shard"] = json!("0"),
+    }
     let mut error = cause.clone();
     error["root_cause"] = json!([cause]);
     (
-        status,
-        Json(json!({ "error": error, "status": status.as_u16() })),
+        StatusCode::from_u16(status).expect("a document write failure has a status"),
+        Json(json!({ "error": error, "status": status })),
     )
         .into_response()
+}
+
+/// `if_seq_no` + `if_primary_term` of a write request, parsed from the raw
+/// query string. Every other parameter a write route may carry (`refresh`,
+/// `timeout`, `version`, ...) stays ignored, exactly as before: Surch does
+/// not implement internal versioning, so the compare-and-set pair is the
+/// only concurrency control a write route has to honour.
+fn parse_conditional_write(
+    query: Option<&str>,
+) -> Result<Option<ConditionalWrite>, OpenSearchError> {
+    let Some(query) = query else {
+        return Ok(None);
+    };
+    let mut seq_no = None;
+    let mut primary_term = None;
+    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        match name {
+            "if_seq_no" => seq_no = Some(parse_query_u64(name, value)?),
+            "if_primary_term" => primary_term = Some(parse_query_u64(name, value)?),
+            _ => {}
+        }
+    }
+    match (seq_no, primary_term) {
+        (None, None) => Ok(None),
+        (Some(seq_no), Some(primary_term)) => Ok(Some(ConditionalWrite {
+            seq_no,
+            primary_term,
+        })),
+        (Some(_), None) => Err(validation_error("ifSeqNo is set, but primary term is [0]")),
+        (None, Some(primary_term)) => Err(validation_error(&format!(
+            "ifSeqNo is unassigned, but primary term is [{primary_term}]"
+        ))),
+    }
+}
+
+fn parse_query_u64(name: &str, value: &str) -> Result<u64, OpenSearchError> {
+    value.parse().map_err(|_| {
+        OpenSearchError::request(
+            StatusCode::BAD_REQUEST,
+            "illegal_argument_exception",
+            format!("Failed to parse int parameter [{name}] with value [{value}]"),
+            None,
+        )
+    })
+}
+
+fn validation_error(reason: &str) -> OpenSearchError {
+    OpenSearchError::request(
+        StatusCode::BAD_REQUEST,
+        "action_request_validation_exception",
+        format!("Validation Failed: 1: {reason};"),
+        None,
+    )
 }
 
 #[derive(Deserialize)]
