@@ -259,7 +259,7 @@ The uploaded artifact is
 
 The relevant root causes in the artifact are:
 
-- `ndcg-driver` used the Surch distroless runtime image with
+- `ndcg-driver` used the Surch runtime image with
   `command: ["/bin/sh", "-c"]`; the image has no `/bin/sh`, so the
   container hit a `StartError`.
 - The reference engine sidecar exited with code `126` because the
@@ -350,8 +350,8 @@ baseline.
   depend on optional shell tools.
 - `ndcg-gate` and `insee-bench` use the dedicated
   `bench-sha-<full_sha>` driver image for `/bin/sh`, `wget`,
-  `scifact-ndcg.sh`, `artillery_bench`, and `bench_report`; the
-  distroless runtime image remains reserved for `surch-api`.
+  `scifact-ndcg.sh`, `artillery_bench`, and `bench_report`; the runtime
+  image remains reserved for `surch-api`.
 - Engine sidecars are declared under `initContainers` with
   `restartPolicy: Always`; this relies on Kubernetes restartable
   sidecars. If a cluster rejects that field, the manifest fails at

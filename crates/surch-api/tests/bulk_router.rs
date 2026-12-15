@@ -1,7 +1,11 @@
+use std::collections::HashSet;
+
 use axum::{
     body::{to_bytes, Body},
     http::{Method, Request, StatusCode},
+    Router,
 };
+use serde_json::{json, Value};
 use surch_api::{app_router, app_router_with_state, state::AppState, AppRouterState};
 use tower::ServiceExt;
 
@@ -11,6 +15,37 @@ async fn response_json(response: axum::response::Response<Body>) -> serde_json::
         .expect("response body should be readable");
 
     serde_json::from_slice(&body).expect("response body should be json")
+}
+
+async fn post_bulk(router: Router, path: &str, body: impl Into<Body>) -> Value {
+    let response = router
+        .oneshot(
+            Request::post(path)
+                .header("content-type", "application/x-ndjson")
+                .body(body.into())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response_json(response).await
+}
+
+fn assert_created_with_generated_id(item: &Value, index: &str) -> String {
+    let id = item["_id"].as_str().expect("generated ID");
+    assert_eq!(id.len(), 20);
+    assert!(id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+    assert_eq!(
+        *item,
+        json!({
+            "_index": index, "_type": "_doc", "_id": id, "_version": 1,
+            "result": "created", "_shards": {"total": 1, "successful": 1, "failed": 0},
+            "_seq_no": 0, "_primary_term": 1, "status": 201
+        }),
+    );
+    id.to_owned()
 }
 
 #[tokio::test]
@@ -175,35 +210,122 @@ async fn bulk_router_makes_batched_documents_searchable() {
 }
 
 #[tokio::test]
-async fn bulk_router_reports_missing_id_as_item_error() {
-    let response = app_router()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/_bulk")
-                .header("content-type", "application/x-ndjson")
-                .body(Body::from(
-                    r#"{"index":{"_index":"products"}}
-{"title":"Missing id"}
+async fn bulk_router_generates_ids_for_index_and_create() {
+    let router = app_router();
+    let response = post_bulk(
+        router.clone(),
+        "/_bulk",
+        r#"{"index":{"_index":"products"}}
+{"title":"chair"}
+{"create":{"_index":"products","_id":null}}
+{"title":"table"}
 "#,
-                ))
-                .expect("request should build"),
+    )
+    .await;
+    assert_eq!(response["errors"], false);
+
+    let mut ids = HashSet::new();
+    for (position, (action, title)) in [("index", "chair"), ("create", "table")]
+        .into_iter()
+        .enumerate()
+    {
+        let id = assert_created_with_generated_id(&response["items"][position][action], "products");
+        let response = router
+            .clone()
+            .oneshot(
+                Request::get(format!("/products/_doc/{id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = response_json(response).await;
+        assert_eq!(response["_id"], id);
+        assert_eq!(response["_source"], json!({"title": title}));
+        assert!(ids.insert(id));
+    }
+
+    let response = router
+        .oneshot(
+            Request::post("/products/_search")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"query":{"match_all":{}}}"#))
+                .unwrap(),
         )
         .await
-        .expect("router should respond");
-
+        .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let response = response_json(response).await;
+    let hits: HashSet<_> = response["hits"]["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| hit["_id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(hits, ids);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bulk_router_generates_unique_ids_within_and_across_concurrent_bulks() {
+    const REPEATS: usize = 128;
+    let router = app_router();
+    let index = tokio::spawn(post_bulk(
+        router.clone(),
+        "/products/_bulk",
+        "{\"index\":{}}\n{\"title\":\"chair\"}\n".repeat(REPEATS),
+    ));
+    let create = tokio::spawn(post_bulk(
+        router,
+        "/products/_bulk",
+        "{\"create\":{}}\n{\"title\":\"table\"}\n".repeat(REPEATS),
+    ));
+
+    let mut ids = HashSet::new();
+    for (action, response) in [
+        ("index", index.await.unwrap()),
+        ("create", create.await.unwrap()),
+    ] {
+        assert_eq!(response["errors"], false);
+        let items = response["items"].as_array().unwrap();
+        assert_eq!(items.len(), REPEATS);
+        for item in items {
+            assert!(ids.insert(assert_created_with_generated_id(&item[action], "products")));
+        }
+    }
+}
+
+#[tokio::test]
+async fn bulk_router_reports_update_and_delete_without_ids_and_applies_other_items() {
+    let response = post_bulk(
+        app_router(),
+        "/products/_bulk",
+        r#"{"update":{}}
+{"doc":{"title":"ignored"}}
+{"index":{}}
+{"title":"generated"}
+{"delete":{}}
+{"create":{"_id":"explicit"}}
+{"title":"explicit"}
+"#,
+    )
+    .await;
     assert_eq!(response["errors"], true);
-    assert_eq!(response["items"][0]["index"]["_index"], "products");
-    assert_eq!(response["items"][0]["index"]["status"], 400);
+    let items = response["items"].as_array().unwrap();
+    assert_eq!(items.len(), 4);
+    let validation_error = json!({
+        "_index": "products", "_type": "_doc", "_id": null, "status": 400,
+        "error": {
+            "type": "action_request_validation_exception",
+            "reason": "Validation Failed: 1: id is missing;"
+        }
+    });
+    assert_eq!(items[0], json!({"update": validation_error}));
+    assert_created_with_generated_id(&items[1]["index"], "products");
+    assert_eq!(items[2], json!({"delete": validation_error}));
     assert_eq!(
-        response["items"][0]["index"]["error"]["type"],
-        "illegal_argument_exception"
-    );
-    assert_eq!(
-        response["items"][0]["index"]["error"]["reason"],
-        "missing _id in bulk operation metadata"
+        items[3],
+        json!({"create": {"_id": "explicit", "_index": "products", "status": 201}})
     );
 }
 

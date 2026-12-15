@@ -51,7 +51,7 @@ probes:
     initialDelaySeconds: 2
     periodSeconds: 5
 
-# Override the security context if your cluster requires it; the distroless
+# Override the security context if your cluster requires it; the runtime
 # image already runs as uid 65532.
 securityContext:
   runAsNonRoot: true
