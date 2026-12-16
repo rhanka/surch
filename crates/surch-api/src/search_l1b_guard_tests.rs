@@ -3635,3 +3635,109 @@ fn root_prefix_field_sort_descending_ties_missing_and_pagination() {
         });
     }
 }
+
+/// CPU lot 6a.2 (review P2-2): a `range` whose accepted terms EACH carry more
+/// than one block of postings (`df > BLOCK_SIZE`) is unioned exactly — and it
+/// is unioned through the verified block visitor.
+///
+/// Two independent facts pin the path. First, the answer equals an oracle
+/// computed from the documents this test indexed itself (never with
+/// `query_matches`), on the RAM, multi-segment and disk-backed layouts, and
+/// the search does not fall back to the `_source` scan. Second, the postings
+/// read failure armed on this thread is CONSUMED by the request:
+/// `AppState::documents_for_term_scan_internal_checked` is its only consumer
+/// on the `range` path, and that function's only postings read is
+/// `DocumentIndex::visit_term_doc_ids_checked`. A `range` arm that went back
+/// to the lossy `documents_for_term_scan_internal` would leave the injection
+/// armed and answer 200 with hits, failing this test.
+#[test]
+fn range_union_walks_every_block_of_a_multi_block_term() {
+    use surch_index::postings::PostingsDecodeWork;
+
+    const PER_BUCKET: usize = 300;
+    let buckets = ["aaa", "bbb", "ccc"];
+    let mut docs = Vec::new();
+    let mut expected: BTreeSet<String> = BTreeSet::new();
+    for (ordinal, bucket) in buckets.iter().enumerate() {
+        for index in 0..PER_BUCKET {
+            let id = format!("{bucket}-{index:03}");
+            if ordinal < 2 {
+                expected.insert(id.clone());
+            }
+            docs.push((
+                id,
+                json!({"NOM": bucket, "SOURCE_LINE": ordinal * PER_BUCKET + index}),
+            ));
+        }
+    }
+    const _: () = assert!(
+        PER_BUCKET > surch_index::postings::BLOCK_SIZE,
+        "every accepted term must span more than one block"
+    );
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let query = json!({"range": {"NOM": {"gte": "aaa", "lte": "bbb"}}});
+    for layout in [Layout::SingleRam, Layout::MultiSegment, Layout::DiskBacked] {
+        runtime.block_on(async {
+            let (_router, state) = build(layout, &docs).await;
+            let body = json!({"query": query, "size": 10_000, "track_total_hits": true});
+            let request = parse_search_request(&body.to_string()).expect("request parses");
+            take_full_scan_fallbacks_for_test();
+            let (response, work) =
+                PostingsDecodeWork::measure(|| run_search(&state, &[INDEX.to_owned()], &request));
+            assert_eq!(
+                take_full_scan_fallbacks_for_test(),
+                0,
+                "{layout:?}: the range took the full scan"
+            );
+            let response = serde_json::to_value(response).expect("serialises");
+            assert_eq!(
+                hit_ids(&response).into_iter().collect::<BTreeSet<String>>(),
+                expected,
+                "{layout:?}: every document of the two multi-block terms"
+            );
+            if matches!(layout, Layout::DiskBacked) {
+                // 2 termes × 300 postings = 600, répartis sur ⌈300/128⌉ = 3
+                // blocs chacun : le parcours a bien traversé chaque bloc.
+                assert!(
+                    work.postings >= 2 * PER_BUCKET as u64,
+                    "{layout:?}: {} postings decoded, expected at least {}",
+                    work.postings,
+                    2 * PER_BUCKET
+                );
+                assert!(
+                    work.blocks >= 2 * PER_BUCKET.div_ceil(128) as u64,
+                    "{layout:?}: {} blocks decoded, expected at least {}",
+                    work.blocks,
+                    2 * PER_BUCKET.div_ceil(128)
+                );
+            }
+
+            // The armed read failure must be consumed by the checked term
+            // scan of this `range` — i.e. the verified visitor ran.
+            inject_term_read_error_for_test();
+            let (status, body) =
+                guarded_search(&state, json!({"query": query, "size": 10}).to_string()).await;
+            assert_read_error_500(
+                status,
+                &body,
+                "failed to read postings for term",
+                "range multi-block",
+            );
+
+            // ... and the injection is single-shot: a healthy range answers
+            // 200 with the same exact union.
+            let (status, body) =
+                guarded_search(&state, json!({"query": query, "size": 10_000}).to_string()).await;
+            assert_eq!(status, axum::http::StatusCode::OK, "{layout:?}: {body}");
+            assert_eq!(
+                body["hits"]["total"]["value"].as_u64(),
+                Some(expected.len() as u64),
+                "{layout:?}: recovered total"
+            );
+        });
+    }
+}
