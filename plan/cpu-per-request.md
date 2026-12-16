@@ -2,8 +2,9 @@
 
 - Primary track: A - perf / optimisation. Track D owns matchID parity
   and the paired VM campaign.
-- Branch: `main` for merged lots, `lot5c-fuzzy-profile` for the Lot 5d
-  work in PR #41, and `lot5-fuzzy` for draft PR #39.
+- Branch: `main` for merged lots, through the CPU Lot 4a merge `89f893a`;
+  `lot5c-fuzzy-profile` carries the Lot 5d work in PR #41, `lot5-fuzzy`
+  carries draft PR #39, and PR #50 carries draft Lot 6b.
 - Ownership: SearchEngine owns conjunction and scoring, StorageEngine
   owns postings and segment merge, and APIServer owns request-level
   instrumentation. The matchID session owns the VM campaign.
@@ -42,6 +43,32 @@ Evidence is limited to query shapes, counts and timings for real traffic.
   `should` clause contributes at most once to `minimum_should_match`.
   Frozen Surch reference parity was unchanged across 920 cases. Median
   CPU was down 4%, within measurement noise.
+- [x] PR #48 (`1de2930`) delivers Lot 0b, served-path accounting. The
+  `surch_search_path_total{path}` counter and its fallback reasons record
+  which path served each request, while the per-phase counters stay
+  behind `SURCH_PHASE_METRICS`, default off. The first version cost
+  10-17% on the range and `.raw`-sort families; with `SURCH_PHASE_METRICS`
+  unset, the served path is back at main level on the 26 slow requests
+  (main 80.8/86.1/87.2 ms against 83.1/76.5/81.6 ms). Attribution put
+  postings decode plus canonical validation at the top: a range plus `rawsort`
+  request walks 2 549 terms and 2.7 M postings to keep 63 k documents,
+  and validation costs 50-65% of decode. It also showed that most
+  `rawsort` requests are served by the score-sorted path
+  (`topk_exact_bool`), not by the keyword-sort path.
+- [x] PR #49 (`b906f67`) delivers Lot 6a, a verified per-block postings
+  visitor with the canonical check fused into the block walk and streamed
+  doc-id unions. DeepSeek review GO and a Muse Wonder full review GO. The
+  26 slow requests fell from 75.9/76.6/75.4 to 55.6/55.3/56.0 ms (-27%),
+  range plus `rawsort` from 161 to 104 ms (-36%), fuzziness plus
+  `rawsort` from 122 to 93 ms (-24%), and the median sample from
+  19.4/19.9 to 16.4/16.5 ms (-16%).
+- [x] PR #51 (`89f893a`) delivers Lot 4a, a certified lexical
+  `RangeOrdinalMap` that answers a restricted range from the `.raw`
+  column. Muse review returned NO-GO on a P0 false negative: the
+  certificate did not validate the `.raw` column itself after a RAM
+  merge. `61fce7d` fixed it and the Muse closure returned GO. Range plus
+  `rawsort` fell from 113/107/106 to 86/78 ms (about -20%), with the
+  median sample neutral.
 
 ### Remaining work in priority order
 
@@ -71,12 +98,27 @@ Evidence is limited to query shapes, counts and timings for real traffic.
   `max_expansions`. This pre-existing path is unused by deces-backend.
 - [ ] Address permissive segment merge with corrupt source segments in
   `postings.rs`. This pre-existing behavior was noted in PR #35 review.
+- [ ] Lot 6b, PR #50: parked as a draft and not merged. After two fixes
+  (quadratic merges, then a dense threshold silently lowered to `N/512`)
+  it gains 9% on the slow fuzziness plus `rawsort` shape (91 to 83 ms)
+  but regresses the traffic-weighted median family fuzziness plus prefix
+  plus `rawsort` by 3% (17.9 to 18.5 ms) against Lot 6a.
 - [ ] Complete the executor follow-ups in [exec-lot.md](exec-lot.md).
-- [ ] Lot 6: add a block decode fast path.
-- [ ] Lot 3: skip unobservable scoring on field-sorted paths.
+- [ ] Lot 6: add a block decode fast path. Lot 6a landed the verified
+  per-block visitor, and draft PR #50 keeps the Lot 6b variants.
+- [ ] Lot 3: skip unobservable scoring on field-sorted paths, so an
+  explicit score request still scores while a sort-only request does not.
 - [ ] Lot 4: add ordinal columns for `/agg` and range queries.
-- [ ] Design Lots 6, 3 and 4 in the ChatGPT web lane (GPT-6.2 Extra High)
-  once the Lot 5d ABBA delivers a fresh CPU breakdown.
+  - [x] Lot 4a answers restricted ranges from the certified lexical
+    column, PR #51.
+  - [ ] Lot 4b: ordinal top-K on the same certified column.
+- [ ] Design CPU Lots 3 and 4b in the ChatGPT web lane (GPT-6.2 Extra
+  High) now that Lots 6a, 4a and the parked 6b carry measurements.
+- [ ] Remove the flaky time bound in `search_cost_led_tests.rs`,
+  `reopened_disk_scoring_skips_dense_required_postings`.
+- [ ] latf harness: read `surch_dbg_range_regime_total` so a bench run
+  reports which range regime (`ordinal` or `source_verify`) serves a
+  restricted shape.
 - [ ] Lot 7: revisit hydration and serialization after higher-cost work.
   Together they consume less than 1% on median requests.
 - [ ] Run interleaved release A/B/B/A measurements and record host load.
@@ -96,7 +138,9 @@ Evidence is limited to query shapes, counts and timings for real traffic.
 ## Evidence
 
 CPU per request is container cgroup CPU measured on release images with
-28.9 M docs, a disk-backed layout and warm runs. The
+28.9 M docs, a disk-backed layout and warm runs. The CPU lot sequence
+since `9c182b0` ran at 1 CPU in alternated ABBA passes and kept 920/920
+response parity against `main` on the load corpus. The
 [matchID plan](mvp-matchid.md#december-performance-qualification)
 records the separate cold VM comparison from run G.
 
@@ -128,12 +172,22 @@ records the separate cold VM comparison from run G.
   own: two passes and the host load record are missing.
 - [ ] Full ABBA and the 920-case parity, both waiting on the bench index
   copy to the kiri Docker engine.
+- [x] Cumulative sequence since `main` `9c182b0`, release images over the
+  28.9 M-document `deces` bench volume at 1 CPU, cgroup CPU per request in
+  alternated ABBA passes, response parity against `main` on the load
+  corpus 920/920: the 26 slow requests moved from about 80 to about 52 ms
+  of CPU, and the median sample from about 19.6 to about 17 ms.
 
 ## Merge status
 
 - [x] PRs #33, #34 and #40 merged to `main` with GPT review GO.
 - [x] PR #35 merged to `main` on owner order before its closure check.
   The closure check subsequently returned GO.
+- [x] PRs #48, #49 and #51 (Lots 0b, 6a and 4a) merged to `main` through
+  `89f893a`. Lot 6a carried DeepSeek GO and a Muse Wonder full review GO;
+  Lot 4a carried a Muse NO-GO on a P0 false negative until `61fce7d`
+  fixed the certificate and the Muse closure returned GO.
+- [ ] PR #50 (Lot 6b) stays a parked draft and is not merged.
 - [ ] PR #41 (Lot 5d) open on `lot5c-fuzzy-profile`: GPT NO-GO on round 1
   for a memory P1, GPT closure GO and DeepSeek closure GO on round 2, CI
   green. Merge waits for the full ABBA with host load and the 920-case
