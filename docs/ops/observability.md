@@ -200,6 +200,12 @@ adaptive union of lot 6b, but not every regime pays every step separately:
   one pass per extra token), the ordered merge or intersection of the id
   vectors otherwise, or a filter of the sparse side against the bitmap when
   the two shapes mix.
+- The dense regime is taken above `max_doc / 32` summed postings of a token
+  (`max_doc / 32` ≈ 903 k at 28.9 M documents, lot 6b.4); below it the clause
+  is the pre-6b append/sort/dedup, so it never materialises a buffer
+  proportional to the address range. Its two bitmaps belong to the SEARCH:
+  one pair for every fuzzy clause of the request, allocated once and zeroed
+  only over the words the previous clause set.
 
 ### 4.4 Nesting — never sum a child into its parent
 
@@ -227,8 +233,9 @@ largest temporary buffer observed at one of four sites — the candidate id
 vector, the term-scan bitset, the fuzzy accumulation (the appended union — one
 id vector of the token's postings, reserved once — the dense accumulation
 bitmaps when that regime runs — at most two of them alive at a time,
-`max_doc / 4` bytes for the pair — or the id vector materialised from the
-final bitmap), and the keyword-sort window. Buffers owned by other
+`max_doc / 4` bytes for the pair, and only above the dense threshold), or the
+id vector materialised from the final bitmap), and the keyword-sort window.
+Buffers owned by other
 crates (postings block decode, `_source` payloads) are not counted.
 
 ### 4.5 Legacy phase series kept as-is

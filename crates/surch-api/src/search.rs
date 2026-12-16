@@ -29,7 +29,7 @@ use crate::{
     state::{
         intersect_prefix, prefix_in_window, prefix_is_exact, sorted_intersection, AppState,
         DocValueKind, FieldScoringStats, FuzzyTokenExpansion, IndexReader, ScoringPostingsSnapshot,
-        StoredDocument, TermScoringView,
+        StoredDocument, TermScoringView, UnionScratch,
     },
     topn::TopN,
     OpenSearchError,
@@ -816,6 +816,12 @@ struct CandidateCtx<'a> {
     /// clause so an identical repeated clause reuses the failure instead
     /// of re-reading the term dictionary for every occurrence.
     exact_prefix_failures: std::cell::RefCell<HashMap<(String, String), PostingsReadError>>,
+    /// CPU lot 6b.4: the dense bitmaps of this request's fuzzy clauses. One
+    /// pair of `next_doc_id / 8`-byte buffers for the whole search, so a dense
+    /// `fuzziness+prefix` clause reuses the allocation of the previous one —
+    /// and zeroes only the words it set — instead of materialising 3.6 MB per
+    /// token at 28.9 M documents.
+    fuzzy_union_scratch: std::cell::RefCell<UnionScratch>,
 }
 
 /// Link lot 3: fuzzy expansions per [`fuzzy_clause_key`].
@@ -839,6 +845,7 @@ impl<'a> CandidateCtx<'a> {
             fuzzy_expansions: std::cell::RefCell::default(),
             exact_prefix_terms: std::cell::RefCell::default(),
             exact_prefix_failures: std::cell::RefCell::default(),
+            fuzzy_union_scratch: std::cell::RefCell::default(),
         }
     }
 
@@ -1474,6 +1481,7 @@ fn posting_candidates_inner(
                     *operator == MatchOperator::And,
                     within,
                     prepared,
+                    &mut ctx.fuzzy_union_scratch.borrow_mut(),
                 )
                 .map_err(|error| term_read_error(index, field, value, error))?;
             if let Some(expansions) = expansions {
