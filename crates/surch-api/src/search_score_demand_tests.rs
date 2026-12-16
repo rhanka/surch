@@ -382,6 +382,75 @@ async fn a_score_sort_clause_reports_the_score_without_track_scores() {
     }
 }
 
+/// CPU Lot 3a review (P1-2): a query Surch never scores (`range`, `exists`,
+/// `terms` are constant-score queries in ES) still has a score — its boost,
+/// `1.0` here. A request that reports it (`track_scores`, a `_score` clause)
+/// reports that constant on both sides: `_score: 1.0` on every hit and
+/// `max_score: 1.0`. `null` scores next to a numeric `max_score` is a shape
+/// ES 7 cannot render.
+#[tokio::test]
+async fn track_scores_on_a_constant_score_query_reports_the_es_constant() {
+    let state = deces().await;
+    let cases = [
+        ("range", json!({"range": {"AGE_DECES": {"gte": 40}}})),
+        ("exists", json!({"exists": {"field": "NOM"}})),
+        ("terms", json!({"terms": {"SEXE": ["F"]}})),
+    ];
+    for (name, query) in cases {
+        let mut body = json!({"query": query.clone(), "sort": [{"NOM.raw": {"order": "asc"}}],
+                              "size": 10, "track_scores": true, "track_total_hits": true});
+        let tracked = same_answer(&state, &body);
+        let hits = tracked["hits"]["hits"].as_array().expect("hits");
+        assert!(!hits.is_empty(), "{name}: no hit to check: {tracked}");
+        for hit in hits {
+            assert_eq!(
+                hit["_score"],
+                json!(1.0),
+                "{name}: ES reports the constant score: {tracked}"
+            );
+        }
+        assert_eq!(
+            tracked["hits"]["max_score"],
+            json!(1.0),
+            "{name}: `max_score` is the same constant: {tracked}"
+        );
+
+        // `track_scores` reports the score, it never moves a document.
+        body.as_object_mut().expect("object").remove("track_scores");
+        let plain = same_answer(&state, &body);
+        assert_eq!(hit_ids(&plain), hit_ids(&tracked), "{name}: {body}");
+        assert_eq!(
+            plain["hits"]["total"], tracked["hits"]["total"],
+            "{name}: {body}"
+        );
+        assert_eq!(
+            sort_column(&plain, 0),
+            sort_column(&tracked, 0),
+            "{name}: {body}"
+        );
+        for hit in plain["hits"]["hits"].as_array().expect("hits") {
+            assert!(
+                hit["_score"].is_null(),
+                "{name}: a field sort without `track_scores` reports no score: {hit}"
+            );
+        }
+
+        // A `_score` clause reads the same constant: the hit and its `sort`
+        // entry agree, as ES renders them.
+        let with_score_sort = json!({"query": query, "sort": [{"NOM.raw": "asc"}, {"_score": "desc"}],
+                   "size": 10});
+        let clause = same_answer(&state, &with_score_sort);
+        for hit in clause["hits"]["hits"].as_array().expect("hits") {
+            assert_eq!(hit["_score"], json!(1.0), "{name}: {clause}");
+            assert_eq!(hit["sort"][1], json!(1.0), "{name}: {clause}");
+        }
+        assert!(
+            clause["hits"]["max_score"].is_null(),
+            "{name}: no `track_scores`, no `max_score`: {clause}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Lot 3a: `missing`.
 // ---------------------------------------------------------------------------
