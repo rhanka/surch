@@ -7617,30 +7617,6 @@ fn below_min_score(score: f64, min_score: f64) -> bool {
     (score as f32) < (min_score as f32)
 }
 
-/// Whether `query` is a constant-score query in ES — one every matching
-/// document scores alike: the shapes [`lucene_query`] turns into a
-/// `ConstantScoreWeight` (`range`, `exists`, `terms`, `wildcard`, the geo
-/// filters), scored by `plan_score`'s `ScoreNode::Constant` as the query's
-/// boost — `1.0` in every shape Surch parses, since it reads no `boost` on
-/// them. Their score is the ES 7 constant even though nothing scores them
-/// (CPU Lot 3a review P1-2: a request that reports it, `track_scores` or a
-/// `_score` clause, never pairs `null` scores with a numeric `max_score`).
-/// A root `prefix` is a constant-score query in ES too, but it is a SCORING
-/// query here (its plan node carries the boost) and `function_score` may
-/// score per document: neither is listed.
-fn constant_score_query(query: &SearchQuery) -> bool {
-    matches!(
-        query,
-        SearchQuery::Range { .. }
-            | SearchQuery::Exists { .. }
-            | SearchQuery::Terms { .. }
-            | SearchQuery::Wildcard { .. }
-            | SearchQuery::GeoDistance { .. }
-            | SearchQuery::GeoBoundingBox { .. }
-            | SearchQuery::GeoPolygon { .. }
-    )
-}
-
 fn compute_max_score(documents: &[ScoredDocument], scoring_enabled: bool) -> Option<f64> {
     if !scoring_enabled || documents.is_empty() {
         return None;
@@ -14580,16 +14556,16 @@ fn paginate_hits(
         // The default score sort keeps main's shape: `_score` only when the
         // request is scored.
         None => scoring_enabled,
-        // CPU Lot 3a review (P1-2): a constant-score query (`range`,
-        // `exists`, `terms`, …) scores ES 7's constant on every match, and
-        // this path computed exactly that value — so a request that reports
-        // the score (`track_scores`, a `_score` clause) renders it even
-        // though nothing had to be scored for the sort. ES never pairs
-        // `null` scores with a numeric `max_score`.
-        Some(_) => {
-            reports_field_sort_score(request)
-                && (scoring_enabled || request.query.as_ref().is_some_and(constant_score_query))
-        }
+        // CPU Lot 3a review (P1-2): the score a hit reports is the one this
+        // path computed for that document (`score_documents`, or the
+        // constant override of a match-everything query), and `max_score`
+        // reads the same page — so a request that reports the score
+        // (`track_scores`, a `_score` clause) renders it, whatever the query
+        // wrapper: `function_score` scores its inner query, never nothing.
+        // Gating on "is the query kind a scoring one" missed every wrapper
+        // whose inner clause is constant-score, and rendered `_score: null`
+        // beside a numeric `max_score` — a shape ES 7 cannot produce.
+        Some(_) => reports_field_sort_score(request),
     };
 
     documents

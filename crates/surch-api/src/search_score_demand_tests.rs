@@ -249,6 +249,25 @@ fn sort_column(answer: &Value, clause: usize) -> Vec<Value> {
         .collect()
 }
 
+/// The `_score` of every hit; a `null` one is a failure, never a `0.0`.
+fn hit_scores(answer: &Value) -> Vec<f64> {
+    answer["hits"]["hits"]
+        .as_array()
+        .expect("hits array")
+        .iter()
+        .map(|hit| {
+            hit["_score"]
+                .as_f64()
+                .unwrap_or_else(|| panic!("a reported hit carries its score: {hit}"))
+        })
+        .collect()
+}
+
+/// The `max_score` ES reports for a page: the best score of its hits.
+fn best_of(scores: &[f64]) -> f64 {
+    scores.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+}
+
 // ---------------------------------------------------------------------------
 // Lot 3a: the parse keeps what the request said.
 // ---------------------------------------------------------------------------
@@ -511,6 +530,145 @@ async fn track_scores_on_a_constant_score_query_reports_the_es_constant() {
             "{name}: no `track_scores`, no `max_score`: {clause}"
         );
     }
+}
+
+/// CPU Lot 3a review (P1-2, residual): a `function_score` WRAPPER is the
+/// deces-backend shape — `{"function_score":{"query":{"range":…}}}`. The
+/// wrapper delegates to the inner query, so the request asks for a field
+/// sort and the answer computes each hit's score anyway (the inner constant
+/// 1.0, since an empty `function_score` scores its sub-query); a request
+/// that reports it (`track_scores`, a `_score` clause) must therefore render
+/// that score on the hit, exactly the value a `_score` clause sorts on. A
+/// numeric `max_score` beside `_score: null` hits is a shape ES 7 cannot
+/// render, whatever the wrapper.
+#[tokio::test]
+async fn track_scores_through_a_wrapper_reports_the_score_it_computed() {
+    let state = deces().await;
+    let cases = [
+        (
+            "function_score/range",
+            json!({"function_score": {"query": {"range": {"AGE_DECES": {"gte": 40}}}}}),
+        ),
+        (
+            "function_score/exists",
+            json!({"function_score": {"query": {"exists": {"field": "NOM"}}}}),
+        ),
+        (
+            "function_score/terms",
+            json!({"function_score": {"query": {"terms": {"SEXE": ["F"]}}}}),
+        ),
+        (
+            "function_score/bool-filter",
+            json!({"function_score": {"query": {"bool": {
+                "filter": [{"range": {"AGE_DECES": {"gte": 40}}}]
+            }}}}),
+        ),
+    ];
+    for (name, query) in cases {
+        let tracked = same_answer(
+            &state,
+            &json!({"query": query.clone(), "sort": [{"NOM.raw": "asc"}],
+                    "size": 10, "track_scores": true, "track_total_hits": true}),
+        );
+        let hits = tracked["hits"]["hits"].as_array().expect("hits");
+        assert!(!hits.is_empty(), "{name}: no hit to check: {tracked}");
+        let scores = hit_scores(&tracked);
+        assert_eq!(
+            tracked["hits"]["max_score"].as_f64(),
+            Some(best_of(&scores)),
+            "{name}: `max_score` is the best score of the page it returned: {tracked}"
+        );
+
+        // `track_scores` reports a score, it moves nothing.
+        let plain = same_answer(
+            &state,
+            &json!({"query": query.clone(), "sort": [{"NOM.raw": "asc"}],
+                    "size": 10, "track_total_hits": true}),
+        );
+        assert_eq!(hit_ids(&plain), hit_ids(&tracked), "{name}: {plain}");
+        assert_eq!(
+            plain["hits"]["total"], tracked["hits"]["total"],
+            "{name}: {plain}"
+        );
+        assert_eq!(
+            sort_column(&plain, 0),
+            sort_column(&tracked, 0),
+            "{name}: {plain}"
+        );
+        assert!(
+            plain["hits"]["max_score"].is_null(),
+            "{name}: no `track_scores`, no `max_score`: {plain}"
+        );
+        for hit in plain["hits"]["hits"].as_array().expect("hits") {
+            assert!(
+                hit["_score"].is_null(),
+                "{name}: a field sort without `track_scores` reports no score: {hit}"
+            );
+        }
+
+        // A `_score` clause reads the same computed score: the hit and its
+        // `sort` entry agree, as ES renders them.
+        let clause = same_answer(
+            &state,
+            &json!({"query": query, "sort": [{"NOM.raw": "asc"}, {"_score": "desc"}],
+                    "size": 10, "track_total_hits": true}),
+        );
+        let clause_scores = hit_scores(&clause);
+        for hit in clause["hits"]["hits"].as_array().expect("hits") {
+            assert_eq!(
+                hit["_score"], hit["sort"][1],
+                "{name}: the hit reports the score its `_score` clause sorted on: {hit}"
+            );
+        }
+        assert!(
+            clause["hits"]["max_score"].is_null(),
+            "{name}: no `track_scores`, no `max_score`: {clause}"
+        );
+        // Same documents, same query, one score: `track_scores` and a
+        // `_score` clause read it from the same place.
+        for (hit, score) in clause["hits"]["hits"]
+            .as_array()
+            .expect("hits")
+            .iter()
+            .zip(&clause_scores)
+        {
+            let id = hit["_id"].as_str().expect("_id");
+            let tracked_hit = hits
+                .iter()
+                .find(|other| other["_id"] == id)
+                .unwrap_or_else(|| panic!("{name}: {id} in the tracked answer: {tracked}"));
+            assert_eq!(
+                tracked_hit["_score"].as_f64(),
+                Some(*score),
+                "{name}: {id} reports one score on both sides"
+            );
+        }
+    }
+}
+
+/// The deces-backend request of the review, byte for byte: a `range` under a
+/// `function_score`, sorted on `NOM.raw`, `track_scores: true`. ES 7 scores
+/// it the inner constant (`1.0`) times the empty function set
+/// (`CustomBoostFactorScorer.score`, no function => the sub-query score), so
+/// every hit carries `_score: 1.0` and `max_score` is that same `1.0` — the
+/// score the answer already computed for the document.
+#[tokio::test]
+async fn the_deces_function_score_sort_reports_the_constant_it_computed() {
+    let state = deces().await;
+    let body = json!({"query": {"function_score": {"query": {"range": {"AGE_DECES": {"gte": 40}}}}},
+                      "sort": [{"NOM.raw": "asc"}], "size": 10, "track_scores": true,
+                      "track_total_hits": true});
+    let answer = same_answer(&state, &body);
+    assert_eq!(hit_ids(&answer), ["a1", "a2", "a5"], "{answer}");
+    assert_eq!(answer["hits"]["total"]["value"], json!(3), "{answer}");
+    for hit in answer["hits"]["hits"].as_array().expect("hits") {
+        assert_eq!(
+            hit["_score"],
+            json!(1.0),
+            "the inner constant 1.0 is the score: {hit}"
+        );
+    }
+    assert_eq!(answer["hits"]["max_score"], json!(1.0), "{answer}");
 }
 
 // ---------------------------------------------------------------------------
