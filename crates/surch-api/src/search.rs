@@ -14518,6 +14518,18 @@ fn missing_sort_value(clause: &SortClause, descending: bool) -> Option<Value> {
     }
 }
 
+/// ES `missing` of a `float` / `double` sort value as reported in `sort`
+/// (CPU Lot 3a review P1-4): Jackson writes the non-finite sentinel as a
+/// string, `_last` is `"Infinity"` ascending and `"-Infinity"` descending,
+/// `_first` the other way round — the float twin of [`missing_sort_value`],
+/// which already flips the integer / date sentinel. A custom value is the
+/// absent document's key and never reaches this fallback unless it does not
+/// parse as a number, which ES refuses for a numeric sort.
+fn float_missing_sort_value(clause: &SortClause, descending: bool) -> Value {
+    let negative = matches!(clause.missing, SortMissing::First) != descending;
+    Value::String(if negative { "-Infinity" } else { "Infinity" }.to_owned())
+}
+
 fn compare_values(left: &Value, right: &Value) -> std::cmp::Ordering {
     match (left, right) {
         (Value::Number(a), Value::Number(b)) => a
@@ -14628,8 +14640,10 @@ fn append_sort_values(hit: &mut Value, values: Vec<Value>) {
 ///   (epoch millis for a date). A missing value is the `_last` sentinel of
 ///   the clause: `Long.MAX_VALUE` ascending, `Long.MIN_VALUE` descending
 ///   (`LongValuesComparatorSource` missing value).
-/// - `float` / `double`: the number; a missing one is `"Infinity"` /
-///   `"-Infinity"` (Jackson writes non-finite doubles as strings).
+/// - `float` / `double`: the number; a missing one is the clause's sentinel,
+///   `"Infinity"` ascending / `"-Infinity"` descending for `_last` and the
+///   other way round for `_first` (Jackson writes non-finite doubles as
+///   strings).
 /// - multi-valued fields: the minimum ascending, the maximum descending
 ///   (ES default `sort.mode`).
 struct SortValueContext<'a> {
@@ -14728,15 +14742,7 @@ fn sort_value_for_type(
                 Value::String(s) => s.trim().parse::<f64>().ok().map(Value::from),
                 _ => None,
             })
-            .unwrap_or_else(|| {
-                Value::String(
-                    match order {
-                        SortOrder::Asc => "Infinity",
-                        SortOrder::Desc => "-Infinity",
-                    }
-                    .to_owned(),
-                )
-            }),
+            .unwrap_or_else(|| float_missing_sort_value(clause, order == SortOrder::Desc)),
         _ => value.unwrap_or(Value::Null),
     }
 }

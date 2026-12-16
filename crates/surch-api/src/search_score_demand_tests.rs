@@ -22,9 +22,10 @@
 //! path): an option that changes the score, the order or the `sort` values
 //! must reach all of them, or the fast paths have to decline it.
 
+use axum::http::Method;
 use serde_json::{json, Value};
 
-use super::l1c_tests::{build, lot0b_scrape, lot0b_series, serialized, Layout, INDEX};
+use super::l1c_tests::{build, lot0b_scrape, lot0b_series, send, serialized, Layout, INDEX};
 use super::{
     parse_search_request, run_search, score_demand, set_field_sort_topk_disabled_for_test,
     set_keyword_sort_topk_disabled_for_test, set_ordered_sort_disabled_for_test,
@@ -33,6 +34,7 @@ use super::{
     take_scorers_prepared_for_test, ScoreDemand, SortMissing, SortMode, SortOrder,
 };
 use crate::state::AppState;
+use crate::{app_router_with_state, AppRouterState};
 use surch_index::mapping::FieldType;
 
 /// Deces-shaped corpus: `AGE_DECES` missing on `a3`, `NOM` missing on
@@ -74,6 +76,60 @@ fn corpus() -> Vec<(String, Value)> {
 
 async fn deces() -> AppState {
     build(Layout::SingleRamWithDeletes, &corpus(), &[]).await
+}
+
+/// A second index, mapped by hand: the deces mapping is `dynamic: false` and
+/// carries no `float` / `double` field, and ES reports a different `missing`
+/// sentinel for those types.
+const MEASURES: &str = "measures";
+const MEASURES_MAPPING: &str = r#"{"mappings":{"dynamic":false,"properties":{
+    "UID":{"type":"keyword"},"SEXE":{"type":"keyword"},
+    "SCORE":{"type":"double"},"RATIO":{"type":"float"}}}}"#;
+
+/// `m1` carries neither float field, so a `_first` / `_last` clause moves it
+/// and reports the type's sentinel; `m2` / `m3` carry both.
+fn measure_corpus() -> Vec<(String, Value)> {
+    vec![
+        ("m1".to_owned(), json!({"UID": "u1", "SEXE": "F"})),
+        (
+            "m2".to_owned(),
+            json!({"UID": "u2", "SEXE": "F", "SCORE": 1.5, "RATIO": 0.5}),
+        ),
+        (
+            "m3".to_owned(),
+            json!({"UID": "u3", "SEXE": "F", "SCORE": 2.5, "RATIO": 1.5}),
+        ),
+    ]
+}
+
+async fn measures() -> AppState {
+    let state = AppState::default();
+    let router = app_router_with_state(AppRouterState {
+        app: state.clone(),
+        ..Default::default()
+    });
+    let created = send(
+        &router,
+        Method::PUT,
+        &format!("/{MEASURES}"),
+        MEASURES_MAPPING.to_owned(),
+    )
+    .await;
+    assert_eq!(created["acknowledged"], true, "PUT /{MEASURES}: {created}");
+    let mut ndjson = String::new();
+    for (id, source) in measure_corpus() {
+        ndjson.push_str(&format!("{{\"index\":{{\"_id\":\"{id}\"}}}}\n{source}\n"));
+    }
+    let bulk = send(&router, Method::POST, &format!("/{MEASURES}/_bulk"), ndjson).await;
+    assert_eq!(bulk["errors"], false, "bulk failed: {bulk:?}");
+    send(
+        &router,
+        Method::POST,
+        &format!("/{MEASURES}/_refresh"),
+        String::new(),
+    )
+    .await;
+    state
 }
 
 /// The deces `rawsort` root: a scoring query over the four `F` documents.
@@ -138,8 +194,9 @@ impl Drop for Switches {
 }
 
 /// The serialized answer of every dispatch that can serve `body`, as
-/// `(dispatch, body)`.
-fn answers(state: &AppState, body: &Value) -> Vec<(Dispatch, String)> {
+/// `(dispatch, answer)`, against any index (a test that needs its own
+/// mapping).
+fn answers_on(state: &AppState, index: &str, body: &Value) -> Vec<(Dispatch, String)> {
     const DISPATCHES: [Dispatch; 6] = [
         Dispatch::Default,
         Dispatch::NoSortedMatchAllTop,
@@ -153,7 +210,7 @@ fn answers(state: &AppState, body: &Value) -> Vec<(Dispatch, String)> {
         .map(|&dispatch| {
             let _switches = Switches::apply(dispatch);
             let request = parse_search_request(&body.to_string()).expect("valid request");
-            let indices = vec![INDEX.to_owned()];
+            let indices = vec![index.to_owned()];
             (dispatch, serialized(run_search(state, &indices, &request)))
         })
         .collect()
@@ -161,7 +218,12 @@ fn answers(state: &AppState, body: &Value) -> Vec<(Dispatch, String)> {
 
 /// Every dispatch answers the same bytes; returns the parsed answer.
 fn same_answer(state: &AppState, body: &Value) -> Value {
-    let answers = answers(state, body);
+    same_answer_on(state, INDEX, body)
+}
+
+/// [`same_answer`] against any index.
+fn same_answer_on(state: &AppState, index: &str, body: &Value) -> Value {
+    let answers = answers_on(state, index, body);
     let (_, expected) = &answers[0];
     for (dispatch, answer) in &answers[1..] {
         assert_eq!(answer, expected, "{dispatch:?} diverged on {body}");
@@ -597,6 +659,77 @@ async fn missing_first_swaps_the_numeric_sentinel() {
         [json!(i64::MAX), json!(55), json!(40), json!(12)],
         "{descending}"
     );
+}
+
+/// CPU Lot 3a review (P1-4): `missing: "_first"` on a `float` / `double`
+/// sort reports ES 7's sentinel for the absent document — `-Infinity`
+/// ascending, `Infinity` descending — as integers and dates already do; the
+/// default `_last` reports the other one. The document with no value moves
+/// first with `_first` in BOTH orders, and last with `_last`.
+#[tokio::test]
+async fn missing_first_on_a_float_sort_reports_the_es_sentinel() {
+    let state = measures().await;
+    let body = |field: &str, order: &str, missing: &str| {
+        let mut clause = serde_json::Map::new();
+        clause.insert(
+            field.to_owned(),
+            json!({"order": order, "missing": missing}),
+        );
+        json!({"query": {"bool": {"must": [{"match": {"SEXE": "F"}}]}},
+               "sort": [Value::Object(clause)], "size": 10})
+    };
+
+    for (field, low, high) in [("SCORE", 1.5, 2.5), ("RATIO", 0.5, 1.5)] {
+        let ascending = same_answer_on(&state, MEASURES, &body(field, "asc", "_first"));
+        assert_eq!(
+            hit_ids(&ascending),
+            ["m1", "m2", "m3"],
+            "{field}: {ascending}"
+        );
+        assert_eq!(
+            sort_column(&ascending, 0),
+            [json!("-Infinity"), json!(low), json!(high)],
+            "{field}: `_first` reports ES's ascending sentinel: {ascending}"
+        );
+
+        let descending = same_answer_on(&state, MEASURES, &body(field, "desc", "_first"));
+        assert_eq!(
+            hit_ids(&descending),
+            ["m1", "m3", "m2"],
+            "{field}: {descending}"
+        );
+        assert_eq!(
+            sort_column(&descending, 0),
+            [json!("Infinity"), json!(high), json!(low)],
+            "{field}: `_first` reports ES's descending sentinel: {descending}"
+        );
+
+        // The default `_last` keeps the other sentinel, and moves the
+        // absent document to the other side.
+        let last = same_answer_on(&state, MEASURES, &body(field, "asc", "_last"));
+        assert_eq!(hit_ids(&last), ["m2", "m3", "m1"], "{field}: {last}");
+        assert_eq!(
+            sort_column(&last, 0),
+            [json!(low), json!(high), json!("Infinity")],
+            "{field}: {last}"
+        );
+    }
+
+    // The clause reaches the field-sort top-K, which renders through the
+    // same `sort_value_for_type` as the reference path.
+    let request =
+        parse_search_request(&body("SCORE", "asc", "_first").to_string()).expect("valid request");
+    let indices = vec![MEASURES.to_owned()];
+    {
+        let _switches = Switches::apply(Dispatch::Default);
+        take_field_sort_topk_served_for_test();
+        run_search(&state, &indices, &request);
+        assert_eq!(
+            take_field_sort_topk_served_for_test(),
+            1,
+            "the field-sort path must serve a `double` sort clause"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
