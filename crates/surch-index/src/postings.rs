@@ -7,8 +7,8 @@ use std::sync::{
 use fst::{IntoStreamer, Map, MapBuilder, Streamer};
 use surch_codec::postings_block::{
     block_directory, decode_block, decode_postings_blocked, encode_postings_blocked,
-    encode_postings_blocked_with_directory, BlockDirEntry, BlockSkipCursor, BlockSkipEntry,
-    BlockSkipList, PostingsBlockError, FOR_BLOCK_SIZE,
+    encode_postings_blocked_with_directory, visit_postings_blocks, BlockDirEntry, BlockSkipCursor,
+    BlockSkipEntry, BlockSkipList, PostingsBlockBuffers, PostingsBlockError, FOR_BLOCK_SIZE,
 };
 
 /// D2 : ré-exporté ici pour que les consommateurs de `surch-index`
@@ -3751,6 +3751,70 @@ impl TermDictionary {
         decode_term_payload(&bytes, count).ok()
     }
 
+    /// Visiteur vérifié par blocs (lot 6a) : parcourt le terme du segment en
+    /// tranches d'identifiants ordonnées NON vides, sans matérialiser `df`
+    /// identifiants ni `df` fréquences.
+    ///
+    /// Un champ ou terme absent ne visite rien (`Ok(())`). Une couverture
+    /// résolue mais illisible — y compris un bloc TARDIF corrompu — rend une
+    /// [`PostingsReadError`] : le consommateur jette alors ce qu'il a
+    /// accumulé, il ne publie jamais un préfixe.
+    ///
+    /// La validation canonique est celle de
+    /// [`surch_codec::postings_block::visit_postings_blocks`] : par bloc,
+    /// tampons réutilisés, ÉQUIVALENTE au ré-encodage complet de
+    /// [`decode_postings_payload_checked`] (aucun octet résiduel après le
+    /// dernier bloc, croissance strictement monotone d'un bloc au suivant,
+    /// plan de canal rejoué par la même fonction que l'encodeur, forme
+    /// LEB128 minimale, bits de bourrage nuls). L'argument est écrit sur
+    /// [`surch_codec::postings_block::decode_block_canonical`].
+    ///
+    /// [`decode_postings_payload_checked`] reste la RÉFÉRENCE et le repli :
+    /// aucun appelant ne doit le remplacer par le décodage non vérifié.
+    ///
+    /// Mémoire : les tampons du parcours sont bornés par
+    /// [`surch_codec::postings_block::FOR_BLOCK_SIZE`] postings, jamais par
+    /// la somme des `df` traversés.
+    pub fn visit_term_doc_ids_checked(
+        &self,
+        field: &str,
+        term: &str,
+        mut visitor: impl FnMut(&[u32]),
+    ) -> core::result::Result<(), PostingsReadError> {
+        let Some(field_postings) = self.fields.get(field) else {
+            return Ok(());
+        };
+        let Some(idx) = field_postings.fst.get(term.as_bytes()) else {
+            return Ok(());
+        };
+        let segment = self.postings_segment.as_deref();
+        let entry = field_postings.term_entry_checked(idx as usize, segment)?;
+        entry.validate()?;
+        let segment = segment.ok_or(PostingsReadError::MissingCoverage)?;
+        let bytes = segment
+            .read_checked(entry.postings_offset, entry.postings_len)
+            .map_err(|_| PostingsReadError::Io)?;
+        let count = entry.postings_count as usize;
+
+        // Lot 0b : même comptabilité que le décodeur vérifié — `count`
+        // postings et `ceil(count / BLOCK_SIZE)` blocs lus, une seule lecture
+        // du cumulateur par payload. La validation est FUSIONNÉE au décodage
+        // ici : il n'y a plus de second passage à chronométrer, donc
+        // `validate_ns` reste nul et le temps du parcours est du décodage.
+        let state = DECODE.get();
+        let started = decode_clock(state);
+        let mut buffers = PostingsBlockBuffers::new();
+        let walked = visit_postings_blocks(&bytes, count, &mut buffers, &mut visitor);
+        record_payload(
+            state,
+            count as u64,
+            count.div_ceil(BLOCK_SIZE) as u64,
+            started,
+            None,
+        );
+        walked.map_err(|_| PostingsReadError::Corrupt)
+    }
+
     /// Lot C `C1b` sous-pas 1: build a [`DiskPostingsCursor`] over
     /// `(field, term)`'s payload inside the disk segment. Originally
     /// PURELY ADDITIVE (no production read path called this) — sous-pas
@@ -6124,5 +6188,132 @@ mod tests {
         let cloned = builder.clone();
         assert_eq!(builder, cloned);
         assert_eq!(cloned.memory_bytes(), cloned.compute_memory_bytes());
+    }
+
+    /// Lot 6a : le visiteur vérifié par blocs doit rendre, bloc après bloc,
+    /// exactement les identifiants du décodeur vérifié de référence — et
+    /// sur un terme multi-blocs, chaque tranche tient dans un bloc.
+    #[test]
+    fn verified_block_visitor_matches_reference_decode() {
+        fn populate(builder: &mut PostingsBuilder) {
+            builder.add("body", "single", 3, vec![0]).expect("single");
+            // Trois blocs pleins plus un partiel, deltas irréguliers et
+            // fréquences variées : les trois plans de canal doc_id et les
+            // trois régimes de fréquence sont visités.
+            let mut doc_id = 0u32;
+            for index in 0..(BLOCK_SIZE * 3 + 17) as u32 {
+                doc_id += match index % 3 {
+                    0 => 1,
+                    1 => 7,
+                    _ => 900,
+                };
+                let positions: Vec<u32> = (0..1 + index % 4).collect();
+                builder
+                    .add("body", "wide", doc_id, positions)
+                    .expect("wide");
+            }
+        }
+
+        for disk_enabled in [false, true] {
+            let mut builder = PostingsBuilder::new();
+            populate(&mut builder);
+            let dictionary = builder.build_with_disk_flag(disk_enabled);
+
+            for (field, term) in [("body", "single"), ("body", "wide")] {
+                let reference = dictionary
+                    .decode_from_segment_checked(field, term)
+                    .expect("checked decode")
+                    .expect("term present")
+                    .0;
+                let mut blocks = Vec::new();
+                dictionary
+                    .visit_term_doc_ids_checked(field, term, |block| blocks.push(block.to_vec()))
+                    .expect("verified visit");
+                assert!(
+                    !blocks.is_empty(),
+                    "[disk={disk_enabled}] {field}/{term} must visit at least one block"
+                );
+                for block in &blocks {
+                    assert!(
+                        block.len() <= BLOCK_SIZE,
+                        "[disk={disk_enabled}] {field}/{term} block too large: {}",
+                        block.len()
+                    );
+                    assert!(
+                        block.windows(2).all(|pair| pair[0] < pair[1]),
+                        "[disk={disk_enabled}] {field}/{term} block not strictly ascending"
+                    );
+                }
+                assert!(
+                    blocks
+                        .windows(2)
+                        .all(|pair| pair[0].last() < pair[1].first()),
+                    "[disk={disk_enabled}] {field}/{term} blocks must stay globally ascending"
+                );
+                let walked: Vec<u32> = blocks.into_iter().flatten().collect();
+                assert_eq!(
+                    walked, reference,
+                    "[disk={disk_enabled}] {field}/{term} block walk must match the reference decode"
+                );
+            }
+        }
+    }
+
+    /// Lot 6a : l'absence de champ ou de terme ne visite rien et n'est pas
+    /// une erreur — le contrat que les unions de consommateurs attendent.
+    #[test]
+    fn verified_block_visitor_stays_silent_on_an_absent_term() {
+        let mut builder = PostingsBuilder::new();
+        builder.add("body", "present", 1, vec![0]).expect("present");
+        let dictionary = builder.build_with_disk_flag(true);
+        for (field, term) in [("body", "absent"), ("absent", "present")] {
+            let mut visited = 0usize;
+            dictionary
+                .visit_term_doc_ids_checked(field, term, |_| visited += 1)
+                .expect("an absent term is not an error");
+            assert_eq!(visited, 0, "{field}/{term} must visit nothing");
+        }
+    }
+
+    /// Lot 6a (RED demandé) : une corruption TARDIVE — un bit de bourrage du
+    /// DERNIER bloc, invisible au décodeur simple — doit rester une erreur,
+    /// de la même classe que celle du décodeur vérifié de référence, et ne
+    /// publier aucun résultat partiel.
+    #[cfg(unix)]
+    #[test]
+    fn verified_block_visitor_rejects_a_corrupt_late_block() {
+        let mut builder = PostingsBuilder::new();
+        let total = (BLOCK_SIZE * 4) as u32;
+        for doc_id in 0..total {
+            builder
+                .add("body", "dense", doc_id, vec![0])
+                .expect("dense posting");
+        }
+        let dictionary = builder.build_with_disk_flag(true);
+        assert_eq!(
+            dictionary.visit_term_doc_ids_checked("body", "dense", |_| {}),
+            Ok(()),
+            "the pristine term must be readable"
+        );
+
+        dictionary.test_corrupt_last_block_padding("body", "dense");
+
+        assert_eq!(
+            dictionary.decode_from_segment_checked("body", "dense"),
+            Err(PostingsReadError::Corrupt),
+            "the reference decoder must reject the corrupted block"
+        );
+        let mut committed = Vec::new();
+        assert_eq!(
+            dictionary.visit_term_doc_ids_checked("body", "dense", |block| {
+                committed.extend_from_slice(block)
+            }),
+            Err(PostingsReadError::Corrupt),
+            "a corruption confined to the LAST block must still fail the walk"
+        );
+        assert!(
+            committed.len() < total as usize,
+            "the walk streams, so the corruption is detected after earlier blocks"
+        );
     }
 }

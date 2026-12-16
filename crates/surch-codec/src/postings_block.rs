@@ -513,27 +513,7 @@ fn encode_block_into(
     }
     let plan = plan_doc_channel(&histogram, scratch.len(), varint_cost);
 
-    let freq_width = freq_chunk
-        .iter()
-        .map(|&freq| bit_width(freq))
-        .max()
-        .unwrap_or(0)
-        .max(1);
-    let freq_mode = if freq_chunk.iter().all(|&freq| freq == 1) {
-        FREQ_MODE_ALL_ONES
-    } else if freq_chunk.windows(2).all(|pair| pair[0] == pair[1]) {
-        FREQ_MODE_CONSTANT
-    } else {
-        let freq_varint_cost: usize = freq_chunk
-            .iter()
-            .map(|&freq| varint_len_for_bits(bit_width(freq)))
-            .sum();
-        if freq_varint_cost < 1 + packed_len(freq_chunk.len(), freq_width) {
-            FREQ_MODE_VARINT
-        } else {
-            FREQ_MODE_PACKED
-        }
-    };
+    let (freq_mode, freq_width) = plan_freq_channel(freq_chunk);
 
     let doc_mode = match plan {
         DocPlan::Varint => DOC_MODE_VARINT,
@@ -712,22 +692,148 @@ pub fn encode_postings_blocked_with_directory(
     })
 }
 
-/// Cœur de décodage partagé par [`decode_block`] et
-/// [`decode_postings_blocked`] : lit UN bloc de `count` postings à partir
-/// de `*position`, en avançant `*position` de ce qu'il a consommé.
+/// Tampons réutilisables d'un lecteur de postings par blocs (lot 6a).
+///
+/// Un consommateur qui visite un terme entier n'a pas besoin de
+/// matérialiser `df` identifiants et `df` fréquences : ces trois tampons
+/// sont remplis bloc par bloc (au plus [`FOR_BLOCK_SIZE`] postings chacun)
+/// et réutilisés d'un bloc à l'autre. Le pic mémoire du décodage est donc
+/// borné par la taille d'un bloc, jamais par la somme des `df` parcourus.
+#[derive(Debug, Default, Clone)]
+pub struct PostingsBlockBuffers {
+    doc_ids: Vec<u32>,
+    freqs: Vec<u32>,
+    deltas: Vec<u32>,
+}
+
+impl PostingsBlockBuffers {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Identifiants du bloc qui vient d'être décodé, strictement croissants.
+    pub fn doc_ids(&self) -> &[u32] {
+        &self.doc_ids
+    }
+
+    /// Fréquences du bloc qui vient d'être décodé, alignées sur
+    /// [`Self::doc_ids`].
+    pub fn freqs(&self) -> &[u32] {
+        &self.freqs
+    }
+
+    /// Vide les trois tampons sans rendre leur capacité : c'est ce qui fait
+    /// qu'un terme de cent blocs n'alloue qu'une fois.
+    pub fn clear(&mut self) {
+        self.doc_ids.clear();
+        self.freqs.clear();
+        self.deltas.clear();
+    }
+}
+
+/// [`read_varint_u32`], plus la CANONICITÉ de sa forme LEB128 : l'encodeur
+/// écrit toujours la forme la plus courte, donc un dernier octet dont la
+/// charge utile est nulle (`0x80 0x00` pour zéro) est une corruption que le
+/// décodeur historique lit sans broncher.
+fn read_varint_u32_canonical(
+    input: &[u8],
+    position: &mut usize,
+) -> Result<u32, PostingsBlockError> {
+    let start = *position;
+    let value = read_varint_u32(input, position)?;
+    if *position - start > 1 && input[*position - 1] == 0 {
+        return Err(PostingsBlockError::MalformedBlock);
+    }
+    Ok(value)
+}
+
+/// [`read_varint_u32`] sur le chemin canonique, [`read_varint_u32`] tel quel
+/// sinon. Une seule fonction pour que le décodeur d'un bloc n'ait qu'un
+/// appel à écrire.
+fn read_block_varint(
+    input: &[u8],
+    position: &mut usize,
+    canonical: bool,
+) -> Result<u32, PostingsBlockError> {
+    if canonical {
+        read_varint_u32_canonical(input, position)
+    } else {
+        read_varint_u32(input, position)
+    }
+}
+
+/// Les bits de bourrage du dernier octet d'un canal bit-packé doivent être à
+/// zéro : [`pack_bits`] les laisse à zéro, c'est ce qui rend l'encodage
+/// canonique. `unpack_bits` les ignore, donc seule cette vérification les
+/// distingue d'un octet corrompu.
+fn check_packed_padding(packed: &[u8], count: usize, width: u32) -> Result<(), PostingsBlockError> {
+    let used = (count * width as usize) % 8;
+    if used == 0 {
+        return Ok(());
+    }
+    let last = *packed.last().ok_or(PostingsBlockError::MalformedBlock)?;
+    if last >> used != 0 {
+        return Err(PostingsBlockError::MalformedBlock);
+    }
+    Ok(())
+}
+
+/// Le canal `freq` qu'un encodeur canonique écrit pour CES fréquences :
+/// `(mode, largeur)` — largeur nulle hors du mode bit-packé.
+///
+/// Miroir EXACT de la décision de `encode_block_into` (qui l'appelle, au
+/// lieu de la rejouer) : le mode « toutes à 1 » d'abord, puis la constante,
+/// puis le varint seulement s'il est STRICTEMENT plus court que le
+/// bit-packing. À coût égal le mode le plus simple gagne, ce qui rend la
+/// décision totale et déterministe.
+fn plan_freq_channel(freqs: &[u32]) -> (u8, u32) {
+    if freqs.iter().all(|&freq| freq == 1) {
+        return (FREQ_MODE_ALL_ONES, 0);
+    }
+    if freqs.windows(2).all(|pair| pair[0] == pair[1]) {
+        return (FREQ_MODE_CONSTANT, 0);
+    }
+    let freq_width = freqs
+        .iter()
+        .map(|&freq| bit_width(freq))
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    let freq_varint_cost: usize = freqs
+        .iter()
+        .map(|&freq| varint_len_for_bits(bit_width(freq)))
+        .sum();
+    if freq_varint_cost < 1 + packed_len(freqs.len(), freq_width) {
+        (FREQ_MODE_VARINT, 0)
+    } else {
+        (FREQ_MODE_PACKED, freq_width)
+    }
+}
+
+/// Cœur de décodage partagé par [`decode_block`], [`decode_block_at`],
+/// [`decode_block_canonical`] et [`visit_postings_blocks`] : lit UN bloc de
+/// `count` postings à partir de `*position`, en avançant `*position` de ce
+/// qu'il a consommé, et dépose le résultat dans `out`.
 ///
 /// Fail-closed : tout octet qu'un encodeur canonique n'aurait pas pu
 /// produire (bit réservé posé, mode inconnu, largeur nulle ou > 32,
 /// exception qui ne dépasse pas sa largeur, position d'exception hors
 /// bloc ou non croissante, constante de fréquence égale à 1) est une
 /// corruption explicite, jamais une omission silencieuse.
-fn decode_block_at(
+///
+/// `canonical` false reproduit exactement le décodeur historique. `true`
+/// ajoute la preuve que ces octets sont l'encodage canonique de ce qui vient
+/// d'être lu — l'argument complet est sur [`decode_block_canonical`].
+fn decode_block_core(
     bytes: &[u8],
     position: &mut usize,
     count: usize,
-) -> Result<(Vec<u32>, Vec<u32>), PostingsBlockError> {
+    out: &mut PostingsBlockBuffers,
+    canonical: bool,
+) -> Result<(), PostingsBlockError> {
+    out.clear();
     if count == 0 {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(());
     }
     let header = *bytes
         .get(*position)
@@ -739,104 +845,264 @@ fn decode_block_at(
     let doc_mode = header & DOC_MODE_MASK;
     let freq_mode = (header >> FREQ_MODE_SHIFT) & DOC_MODE_MASK;
 
-    let first = read_varint_u32(bytes, position)?;
+    let first = read_block_varint(bytes, position, canonical)?;
     let delta_count = count - 1;
-    let mut deltas: Vec<u32> = Vec::with_capacity(delta_count);
-    match doc_mode {
+    out.deltas.reserve(delta_count);
+    let observed_plan = match doc_mode {
         DOC_MODE_VARINT => {
             for _ in 0..delta_count {
-                deltas.push(read_varint_u32(bytes, position)?);
+                let delta = read_block_varint(bytes, position, canonical)?;
+                out.deltas.push(delta);
             }
+            DocPlan::Varint
         }
-        DOC_MODE_PACKED => {
+        DOC_MODE_PACKED | DOC_MODE_PATCHED => {
             let width = read_width(bytes, position)?;
-            unpack_bits(bytes, position, delta_count, width, &mut deltas)?;
-        }
-        DOC_MODE_PATCHED => {
-            let width = read_width(bytes, position)?;
-            // Une exception vaut « >= 2^width » : la largeur maximale ne
-            // laisse aucune valeur au-dessus d'elle, donc l'encodeur ne
-            // l'emploie jamais en mode patché. La refuser ici évite en
-            // prime un décalage de 32 bits sur `u32`.
-            if width >= MAX_PACKED_WIDTH {
+            if doc_mode == DOC_MODE_PATCHED && width >= MAX_PACKED_WIDTH {
+                // Une exception vaut « >= 2^width » : la largeur maximale ne
+                // laisse aucune valeur au-dessus d'elle, donc l'encodeur ne
+                // l'emploie jamais en mode patché. La refuser ici évite en
+                // prime un décalage de 32 bits sur `u32`.
                 return Err(PostingsBlockError::MalformedBlock);
             }
-            let exceptions = usize::from(
-                *bytes
-                    .get(*position)
-                    .ok_or(PostingsBlockError::UnexpectedEof)?,
-            );
-            *position += 1;
-            if exceptions == 0 || exceptions > delta_count {
-                return Err(PostingsBlockError::MalformedBlock);
-            }
-            unpack_bits(bytes, position, delta_count, width, &mut deltas)?;
-            let threshold = 1u32 << width;
-            let mut previous_index: Option<usize> = None;
-            for _ in 0..exceptions {
-                let index = usize::from(
+            let exceptions = if doc_mode == DOC_MODE_PATCHED {
+                let exceptions = usize::from(
                     *bytes
                         .get(*position)
                         .ok_or(PostingsBlockError::UnexpectedEof)?,
                 );
                 *position += 1;
-                if index >= delta_count || previous_index.is_some_and(|prev| index <= prev) {
+                if exceptions == 0 || exceptions > delta_count {
                     return Err(PostingsBlockError::MalformedBlock);
                 }
-                let value = read_varint_u32(bytes, position)?;
-                if value < threshold || deltas[index] != 0 {
-                    return Err(PostingsBlockError::MalformedBlock);
+                exceptions
+            } else {
+                0
+            };
+            let packed_start = *position;
+            unpack_bits(bytes, position, delta_count, width, &mut out.deltas)?;
+            if canonical {
+                check_packed_padding(
+                    bytes
+                        .get(packed_start..*position)
+                        .ok_or(PostingsBlockError::UnexpectedEof)?,
+                    delta_count,
+                    width,
+                )?;
+            }
+            if doc_mode == DOC_MODE_PATCHED {
+                let threshold = 1u32 << width;
+                let mut previous_index: Option<usize> = None;
+                for _ in 0..exceptions {
+                    let index = usize::from(
+                        *bytes
+                            .get(*position)
+                            .ok_or(PostingsBlockError::UnexpectedEof)?,
+                    );
+                    *position += 1;
+                    if index >= delta_count || previous_index.is_some_and(|prev| index <= prev) {
+                        return Err(PostingsBlockError::MalformedBlock);
+                    }
+                    let value = read_block_varint(bytes, position, canonical)?;
+                    if value < threshold || out.deltas[index] != 0 {
+                        return Err(PostingsBlockError::MalformedBlock);
+                    }
+                    out.deltas[index] = value;
+                    previous_index = Some(index);
                 }
-                deltas[index] = value;
-                previous_index = Some(index);
+                DocPlan::Patched { width, exceptions }
+            } else {
+                DocPlan::Packed { width }
             }
         }
         _ => return Err(PostingsBlockError::MalformedBlock),
-    }
+    };
 
-    let mut doc_ids = Vec::with_capacity(count);
-    doc_ids.push(first);
+    out.doc_ids.reserve(count);
+    out.doc_ids.push(first);
     let mut previous = first;
-    for &delta in &deltas {
+    // L'histogramme des largeurs de deltas est le SEUL fait dont
+    // `plan_doc_channel` a besoin, et ce parcours est déjà celui de la
+    // reconstruction des identifiants : il est donc calculé ici, gratuitement
+    // quand `canonical` est faux.
+    let mut histogram = [0usize; 33];
+    let mut varint_cost = 0usize;
+    for &delta in &out.deltas {
         if delta == 0 {
             return Err(PostingsBlockError::NotMonotonic);
+        }
+        if canonical {
+            let bits = bit_width(delta);
+            histogram[bits as usize] += 1;
+            varint_cost += varint_len_for_bits(bits);
         }
         let value = previous
             .checked_add(delta)
             .ok_or(PostingsBlockError::NotMonotonic)?;
-        doc_ids.push(value);
+        out.doc_ids.push(value);
         previous = value;
     }
+    if canonical && plan_doc_channel(&histogram, out.deltas.len(), varint_cost) != observed_plan {
+        return Err(PostingsBlockError::MalformedBlock);
+    }
 
-    let freqs = match freq_mode {
-        FREQ_MODE_ALL_ONES => vec![1u32; count],
+    out.freqs.reserve(count);
+    let mut observed_freq_width = 0u32;
+    match freq_mode {
+        FREQ_MODE_ALL_ONES => out.freqs.resize(count, 1),
         FREQ_MODE_CONSTANT => {
-            let constant = read_varint_u32(bytes, position)?;
+            let constant = read_block_varint(bytes, position, canonical)?;
             if constant == 1 {
                 return Err(PostingsBlockError::MalformedBlock);
             }
-            vec![constant; count]
+            out.freqs.resize(count, constant);
         }
         FREQ_MODE_PACKED => {
             let width = read_width(bytes, position)?;
-            let mut freqs = Vec::with_capacity(count);
-            unpack_bits(bytes, position, count, width, &mut freqs)?;
-            freqs
+            observed_freq_width = width;
+            let packed_start = *position;
+            unpack_bits(bytes, position, count, width, &mut out.freqs)?;
+            if canonical {
+                check_packed_padding(
+                    bytes
+                        .get(packed_start..*position)
+                        .ok_or(PostingsBlockError::UnexpectedEof)?,
+                    count,
+                    width,
+                )?;
+            }
         }
         FREQ_MODE_VARINT => {
-            let mut freqs = Vec::with_capacity(count);
             for _ in 0..count {
-                freqs.push(read_varint_u32(bytes, position)?);
+                let freq = read_block_varint(bytes, position, canonical)?;
+                out.freqs.push(freq);
             }
-            freqs
         }
         // Inatteignable : `freq_mode` est masqué sur 2 bits, donc couvert
         // par les quatre bras ci-dessus. Le bras existe parce que le type
         // porté est un `u8`, pas une énumération.
         _ => return Err(PostingsBlockError::MalformedBlock),
-    };
+    }
+    if canonical && plan_freq_channel(&out.freqs) != (freq_mode, observed_freq_width) {
+        return Err(PostingsBlockError::MalformedBlock);
+    }
 
-    Ok((doc_ids, freqs))
+    Ok(())
+}
+
+/// Décodeur historique d'UN bloc : voir [`decode_block_core`].
+fn decode_block_at(
+    bytes: &[u8],
+    position: &mut usize,
+    count: usize,
+) -> Result<(Vec<u32>, Vec<u32>), PostingsBlockError> {
+    let mut out = PostingsBlockBuffers::default();
+    decode_block_core(bytes, position, count, &mut out, false)?;
+    Ok((out.doc_ids, out.freqs))
+}
+
+/// Décodeur vérifié d'UN bloc, dans des tampons réutilisables (lot 6a).
+///
+/// Il décode le bloc dans `buffers` ET prouve que ces octets sont l'encodage
+/// canonique de ce qu'il vient de lire, **sans ré-encoder le bloc**. Les
+/// identifiants du bloc sont ensuite dans [`PostingsBlockBuffers::doc_ids`],
+/// ses fréquences dans [`PostingsBlockBuffers::freqs`].
+///
+/// # Équivalence avec « décoder puis ré-encoder »
+///
+/// La référence (`decode_postings_payload_checked`, surch-index) accepte un
+/// payload si et seulement si `encode_postings_blocked` reproduit ses
+/// octets. Or un encodeur est une fonction PURE de `(doc_ids, freqs)` : la
+/// suite d'octets qu'il produit est entièrement déterminée par
+///
+/// 1. le mode et la largeur de chaque canal,
+/// 2. les valeurs décodées,
+/// 3. la forme LEB128 de chaque varint,
+/// 4. les bits de bourrage de chaque canal bit-packé.
+///
+/// (2) est le décodage lui-même. (1) est vérifié en rejouant
+/// [`plan_doc_channel`] — la MÊME fonction que l'encodeur, donc une seule
+/// source de vérité — sur l'histogramme des deltas décodés, et
+/// [`plan_freq_channel`] sur les fréquences décodées. (3) et (4) sont
+/// refusés à la lecture ([`read_varint_u32_canonical`],
+/// [`check_packed_padding`]), là où le décodeur historique les ignore. Les
+/// deltas d'un bloc sont par construction `doc_ids[i+1] - doc_ids[i]`, donc
+/// ré-encoder les identifiants reconstruits rend exactement les mêmes
+/// deltas que ceux qui viennent d'être lus.
+///
+/// Le mode patché n'a pas besoin de vérifier la LISTE des exceptions :
+/// `unpack_bits` ne peut rendre que des valeurs `< 2^width`, donc tout delta
+/// `>= 2^width` y figure, et le décodeur exige déjà que chaque exception
+/// listée vaille `>= 2^width`, pointe une valeur nulle et soit croissante.
+/// L'ensemble listé est donc exactement `{i : delta_i >= 2^width}`, celui
+/// que [`plan_doc_channel`] compte à cette largeur.
+///
+/// Restent deux invariants de PAYLOAD, hors de la portée d'un bloc :
+/// l'absence d'octets résiduels après le dernier bloc et la croissance
+/// strictement monotone d'un bloc au suivant (la référence l'obtient via
+/// `validate_strictly_increasing` sur la liste entière, à l'intérieur de
+/// l'encodeur). [`visit_postings_blocks`] les vérifie.
+///
+/// # Coût
+///
+/// Aucune écriture d'octet, aucune allocation, aucun second parcours des
+/// deltas : l'histogramme est calculé pendant la reconstruction des
+/// identifiants.
+pub fn decode_block_canonical(
+    bytes: &[u8],
+    position: &mut usize,
+    count: usize,
+    buffers: &mut PostingsBlockBuffers,
+) -> Result<(), PostingsBlockError> {
+    decode_block_core(bytes, position, count, buffers, true)
+}
+
+/// Visite un payload complet bloc par bloc, en vérifiant la forme canonique
+/// de chaque bloc ET les deux invariants de payload que la référence obtient
+/// du ré-encodage : aucun octet résiduel après le dernier bloc, et des
+/// identifiants strictement croissants d'un bloc au suivant (lot 6a).
+///
+/// `visitor` reçoit les identifiants du bloc dans l'ordre croissant, avec une
+/// durée de vie limitée au bloc : le tampon est réutilisé au bloc suivant,
+/// donc la mémoire du parcours est bornée par [`FOR_BLOCK_SIZE`] postings,
+/// jamais par `total_count`.
+///
+/// Le visiteur peut avoir observé les blocs précédents quand un bloc tardif
+/// est corrompu : l'erreur est alors rendue et AUCUN résultat partiel n'est
+/// publié — l'appelant doit abandonner ce qu'il a accumulé.
+pub fn visit_postings_blocks(
+    bytes: &[u8],
+    total_count: usize,
+    buffers: &mut PostingsBlockBuffers,
+    mut visitor: impl FnMut(&[u32]),
+) -> Result<(), PostingsBlockError> {
+    if total_count == 0 {
+        // `encode_postings_blocked(&[], &[])` est le payload VIDE : tout
+        // octet résiduel est exactement ce que le ré-encodage rejette.
+        return if bytes.is_empty() {
+            Ok(())
+        } else {
+            Err(PostingsBlockError::MalformedBlock)
+        };
+    }
+    let mut position = 0usize;
+    let mut remaining = total_count;
+    let mut previous: Option<u32> = None;
+    while remaining > 0 {
+        let block_count = remaining.min(FOR_BLOCK_SIZE);
+        decode_block_core(bytes, &mut position, block_count, buffers, true)?;
+        let block = buffers.doc_ids();
+        if previous.is_some_and(|previous| block[0] <= previous) {
+            return Err(PostingsBlockError::NotMonotonic);
+        }
+        previous = block.last().copied();
+        visitor(block);
+        remaining -= block_count;
+    }
+    if position != bytes.len() {
+        return Err(PostingsBlockError::MalformedBlock);
+    }
+    Ok(())
 }
 
 /// Lit l'octet de largeur d'un canal bit-packé. `0` et toute valeur au-delà
@@ -2348,5 +2614,291 @@ mod tests {
                 "skip cursor must match naive walk at target {target}"
             );
         }
+    }
+
+    // ---- Lot 6a: canonical block walk --------------------------------
+
+    /// The reference every equivalence claim below is measured against: the
+    /// EXACT sequence `surch-index`'s `decode_postings_payload_checked`
+    /// runs today — decode the whole payload, re-encode it, compare byte
+    /// for byte. A payload is accepted iff it is the canonical encoding of
+    /// what it decodes to.
+    fn reference_checked_doc_ids(
+        bytes: &[u8],
+        total_count: usize,
+    ) -> Result<Vec<u32>, PostingsBlockError> {
+        let (doc_ids, freqs) = decode_postings_blocked(bytes, total_count)?;
+        let canonical = encode_postings_blocked(&doc_ids, &freqs)?;
+        if canonical != bytes {
+            return Err(PostingsBlockError::MalformedBlock);
+        }
+        Ok(doc_ids)
+    }
+
+    /// The candidate replacement: one pass, block by block, into reused
+    /// buffers.
+    fn walked_checked_doc_ids(
+        bytes: &[u8],
+        total_count: usize,
+    ) -> Result<Vec<u32>, PostingsBlockError> {
+        let mut buffers = PostingsBlockBuffers::default();
+        let mut out = Vec::new();
+        visit_postings_blocks(bytes, total_count, &mut buffers, |block| {
+            out.extend_from_slice(block);
+        })?;
+        Ok(out)
+    }
+
+    /// Deterministic payload generator mixing all three doc-channel plans
+    /// (1-bit deltas, ~8-bit deltas, wide deltas) and three frequency
+    /// regimes (all ones, constant, varying).
+    fn generated_payload(size: usize, seed: u32) -> (Vec<u32>, Vec<u32>) {
+        let mut state = seed | 1;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        let mut doc_ids = Vec::with_capacity(size);
+        let mut cursor: u32 = 0;
+        for index in 0..size {
+            let step = match index % 3 {
+                0 => 1,
+                1 => 1 + next() % 255,
+                _ => 1 + next() % 1_000_000,
+            };
+            cursor = cursor.saturating_add(step);
+            doc_ids.push(cursor);
+        }
+        let mut freqs = Vec::with_capacity(size);
+        for index in 0..size {
+            freqs.push(match index % 3 {
+                0 => 1,
+                1 => 7,
+                _ => 1 + next() % 5_000,
+            });
+        }
+        (doc_ids, freqs)
+    }
+
+    fn assert_walk_matches_reference(bytes: &[u8], total_count: usize, label: &str) {
+        let reference = reference_checked_doc_ids(bytes, total_count);
+        let walked = walked_checked_doc_ids(bytes, total_count);
+        match (reference, walked) {
+            (Ok(reference), Ok(walked)) => assert_eq!(
+                reference, walked,
+                "[{label}] the block walk must yield the reference doc ids"
+            ),
+            (Err(_), Err(_)) => {}
+            (Ok(_), Err(error)) => {
+                panic!("[{label}] the block walk rejected a payload the re-encode accepts: {error}")
+            }
+            (Err(_), Ok(_)) => panic!(
+                "[{label}] the block walk accepted a payload the re-encode rejects (silent corruption)"
+            ),
+        }
+    }
+
+    #[test]
+    fn block_walk_matches_reencode_on_every_size_edge() {
+        // The boundaries the block layout actually changes at: empty, one
+        // posting, the last short block on each side, and many blocks.
+        for size in [
+            0,
+            1,
+            FOR_BLOCK_SIZE - 1,
+            FOR_BLOCK_SIZE,
+            FOR_BLOCK_SIZE + 1,
+            3 * FOR_BLOCK_SIZE,
+            3 * FOR_BLOCK_SIZE + 7,
+        ] {
+            let (doc_ids, freqs) = generated_payload(size, 0x1234_5678);
+            let payload = encode_postings_blocked(&doc_ids, &freqs).unwrap();
+            assert_walk_matches_reference(&payload, size, &format!("generated size {size}"));
+
+            // All-ones and constant frequency channels are OMITTED or
+            // written as one varint: they have their own canonical rules.
+            let ones = vec![1u32; size];
+            let payload = encode_postings_blocked(&doc_ids, &ones).unwrap();
+            assert_walk_matches_reference(&payload, size, &format!("all-ones size {size}"));
+
+            let constant = vec![9u32; size];
+            let payload = encode_postings_blocked(&doc_ids, &constant).unwrap();
+            assert_walk_matches_reference(&payload, size, &format!("constant size {size}"));
+        }
+    }
+
+    #[test]
+    fn block_walk_sees_exactly_one_block_of_at_most_block_size_ids() {
+        let (doc_ids, freqs) = generated_payload(4 * FOR_BLOCK_SIZE + 5, 0x0bad_c0de);
+        let payload = encode_postings_blocked(&doc_ids, &freqs).unwrap();
+        let mut buffers = PostingsBlockBuffers::default();
+        let mut seen = Vec::new();
+        visit_postings_blocks(&payload, doc_ids.len(), &mut buffers, |block| {
+            seen.push(block.to_vec());
+        })
+        .unwrap();
+        assert_eq!(seen.len(), 5, "four full blocks plus the remainder");
+        for (index, block) in seen.iter().enumerate() {
+            let expected_len = if index < 4 { FOR_BLOCK_SIZE } else { 5 };
+            assert_eq!(
+                block.len(),
+                expected_len,
+                "block {index} must hold exactly its share of postings"
+            );
+            assert!(
+                block.windows(2).all(|pair| pair[0] < pair[1]),
+                "block {index} must be strictly ascending"
+            );
+        }
+        assert_eq!(
+            seen.iter().flatten().copied().collect::<Vec<u32>>(),
+            doc_ids,
+            "the concatenation of the blocks is the term's posting list"
+        );
+    }
+
+    #[test]
+    fn block_walk_matches_reencode_on_every_single_bit_mutation() {
+        // Exhaustive single-bit differential over two-block payloads: the
+        // walk must accept exactly the byte strings the re-encode accepts,
+        // and return the same doc ids whenever both accept. One payload mixes
+        // every plan, the other is dense enough to leave padding bits in its
+        // bit-packed doc channel — the corruption only a canonical check sees.
+        let dense_ids: Vec<u32> = (0..FOR_BLOCK_SIZE as u32 + 3).collect();
+        let dense_freqs = vec![1u32; dense_ids.len()];
+        let mixed_size = FOR_BLOCK_SIZE + 3;
+        let (mixed_ids, mixed_freqs) = generated_payload(mixed_size, 0x9e37_79b9);
+        let cases = [
+            ("seed-mixed", mixed_ids, mixed_freqs),
+            ("dense-ones", dense_ids, dense_freqs),
+        ];
+
+        let mut rejected = 0usize;
+        let mut invisible_to_the_plain_decoder = 0usize;
+        for (label, doc_ids, freqs) in cases {
+            let size = doc_ids.len();
+            let payload = encode_postings_blocked(&doc_ids, &freqs).unwrap();
+            assert_eq!(
+                reference_checked_doc_ids(&payload, size).unwrap(),
+                doc_ids,
+                "[{label}] the pristine payload is canonical"
+            );
+            let plain = decode_postings_blocked(&payload, size).unwrap();
+            for index in 0..payload.len() {
+                for bit in 0..8 {
+                    let mut mutated = payload.clone();
+                    mutated[index] ^= 1 << bit;
+                    assert_walk_matches_reference(
+                        &mutated,
+                        size,
+                        &format!("{label} byte {index} bit {bit}"),
+                    );
+                    if reference_checked_doc_ids(&mutated, size).is_err() {
+                        rejected += 1;
+                        if decode_postings_blocked(&mutated, size).as_ref() == Ok(&plain) {
+                            invisible_to_the_plain_decoder += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(rejected > 0, "a mutation sweep must find corrupt payloads");
+        assert!(
+            invisible_to_the_plain_decoder > 0,
+            "the canonical walk must catch corruptions the plain decoder cannot see \
+             (padding bits, non-minimal varints, plan drift)"
+        );
+    }
+
+    #[test]
+    fn block_walk_rejects_a_corrupted_last_block() {
+        // Late corruption: every block before the last is committed to the
+        // visitor, then the last block fails. The walk must return Err — a
+        // truncated prefix published as a complete posting list would be a
+        // silent data loss, exactly what the re-encode prevents today.
+        let (doc_ids, freqs) = generated_payload(5 * FOR_BLOCK_SIZE, 0x51ed_270b);
+        let payload = encode_postings_blocked(&doc_ids, &freqs).unwrap();
+        assert_eq!(
+            reference_checked_doc_ids(&payload, doc_ids.len()).unwrap(),
+            doc_ids
+        );
+        let directory = block_directory(&payload, doc_ids.len()).unwrap();
+        let last = *directory.last().unwrap();
+        let last_start = last.byte_offset_in_term_payload as usize;
+        assert!(last_start > 0, "the payload must have several blocks");
+
+        let mut late_rejections = 0usize;
+        for index in last_start..payload.len() {
+            for bit in 0..8 {
+                let mut mutated = payload.clone();
+                mutated[index] ^= 1 << bit;
+                assert_walk_matches_reference(
+                    &mutated,
+                    doc_ids.len(),
+                    &format!("last block byte {index} bit {bit}"),
+                );
+                if reference_checked_doc_ids(&mutated, doc_ids.len()).is_err() {
+                    late_rejections += 1;
+                }
+            }
+        }
+        assert!(
+            late_rejections > 0,
+            "the last block must be rejectable, otherwise the sweep proves nothing"
+        );
+    }
+
+    #[test]
+    fn block_walk_rejects_trailing_bytes_a_plain_decode_ignores() {
+        let (doc_ids, freqs) = generated_payload(FOR_BLOCK_SIZE + 1, 0xfeed_face);
+        let payload = encode_postings_blocked(&doc_ids, &freqs).unwrap();
+        let mut padded = payload.clone();
+        padded.push(0);
+        assert_eq!(
+            decode_postings_blocked(&padded, doc_ids.len()).unwrap().0,
+            doc_ids,
+            "the plain decoder stops after the announced postings"
+        );
+        assert!(reference_checked_doc_ids(&padded, doc_ids.len()).is_err());
+        assert!(
+            walked_checked_doc_ids(&padded, doc_ids.len()).is_err(),
+            "trailing bytes must stay a corruption, never a silent suffix"
+        );
+    }
+
+    #[test]
+    fn block_walk_rejects_non_monotonic_blocks() {
+        // Two blocks whose concatenation is not strictly ascending: the
+        // re-encode rejects it through `validate_strictly_increasing` on the
+        // WHOLE list; the walk has to reject it across the block boundary.
+        let first: Vec<u32> = (0..FOR_BLOCK_SIZE as u32).collect();
+        let second: Vec<u32> = (5..5 + FOR_BLOCK_SIZE as u32).collect();
+        let mut doc_ids = first.clone();
+        doc_ids.extend_from_slice(&second);
+        let payload = encode_postings_blocked(&first, &vec![1u32; first.len()]).unwrap();
+        let tail = encode_postings_blocked(&second, &vec![1u32; second.len()]).unwrap();
+        let mut stitched = payload.clone();
+        stitched.extend_from_slice(&tail);
+        assert!(
+            reference_checked_doc_ids(&stitched, doc_ids.len()).is_err(),
+            "the reference rejects a globally decreasing list"
+        );
+        assert!(
+            walked_checked_doc_ids(&stitched, doc_ids.len()).is_err(),
+            "the walk must reject it too, not publish block 2 after block 1"
+        );
+    }
+
+    #[test]
+    fn block_walk_rejects_bytes_after_an_empty_payload() {
+        assert!(reference_checked_doc_ids(&[], 0).is_ok());
+        assert_eq!(
+            reference_checked_doc_ids(&[0], 0),
+            Err(PostingsBlockError::MalformedBlock)
+        );
+        assert_walk_matches_reference(&[], 0, "empty");
+        assert_walk_matches_reference(&[0], 0, "empty announced, one byte present");
     }
 }
