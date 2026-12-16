@@ -51,6 +51,13 @@ pub struct SearchRequest {
     /// sort ES computes no score, so `_score` and `max_score` are `null`
     /// unless this is `true` (`TopDocsCollectorContext.java:278-292`).
     pub track_scores: Option<bool>,
+    /// CPU Lot 3a review (P1-1): the score-consuming keys the body declared
+    /// that Surch accepts and does not implement — a subset of
+    /// [`UNCONSUMED_SCORE_KEYS`], in that order. They are recorded because a
+    /// request carrying one reads `_score` in ES's pipeline, so it must keep
+    /// the pre-lot scoring behaviour instead of the score-free shortcut
+    /// ([`score_demand`]).
+    pub unconsumed_score_keys: Vec<&'static str>,
     /// A12.1: declared aggregations. Today only `terms` aggs are
     /// honoured; the parser rejects every other type with an explicit
     /// "phase 2" error so the wire shape stays diagnosable.
@@ -4850,6 +4857,29 @@ fn reports_field_sort_score(request: &SearchRequest) -> bool {
     request.track_scores == Some(true) || request.sort.iter().any(|clause| clause.field == "_score")
 }
 
+/// The body keys that read `_score` in ES's search pipeline and that Surch
+/// accepts through [`ES_SEARCH_BODY_KEYS`] without implementing: `explain`
+/// attaches `_explanation` to every hit, `rescore` re-scores the returned
+/// window with its own query, `collapse` groups hits on a field value,
+/// `search_after` pages from a cursor whose values include the score of the
+/// last hit, `profile` reports the scorer's own timings, `suggest` builds
+/// completion candidates from a query, `script_fields` evaluates scripts
+/// that may read `_score`.
+///
+/// None of them is implemented, so a request declaring one is still answered
+/// as if it were absent — but it is answered with the pre-lot scoring
+/// behaviour, never by a path that skipped the scoring such a key would
+/// have read (CPU Lot 3a review P1-1, [`score_demand`]).
+const UNCONSUMED_SCORE_KEYS: &[&str] = &[
+    "explain",
+    "rescore",
+    "collapse",
+    "search_after",
+    "profile",
+    "suggest",
+    "script_fields",
+];
+
 /// `max_score` of a field-sorted answer whose scores are tracked: the best
 /// score of the page it returned, the rule
 /// `docs/wp-d-matchid/l2b-response-shapes.md` already applies to a scroll
@@ -4880,9 +4910,15 @@ fn tracked_max_score(request: &SearchRequest, page: impl Iterator<Item = f64>) -
 ///
 /// A new consumer of the score MUST be added here; a consumer this
 /// decision does not know about would silently read a score that was
-/// never computed. The decision only names the consumers Surch implements
-/// — a request carrying anything else is answered by the reference path,
-/// which always scores.
+/// never computed. The consumers Surch implements are named above; a
+/// request carrying any of [`UNCONSUMED_SCORE_KEYS`] (`explain`, `rescore`,
+/// `collapse`, `search_after`, `profile`, `suggest`, `script_fields`) is
+/// forced to [`ScoreDemand::RequiredForSelection`], the pre-lot behaviour
+/// (every candidate scored), because ES reads the score through those keys.
+/// They remain unimplemented: `search_after` still returns the first page,
+/// `explain` still attaches no `_explanation`, `collapse` still returns
+/// every match, `rescore` / `profile` / `suggest` / `script_fields` are
+/// still ignored. Closing one of those gaps means implementing it here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ScoreDemand {
     None,
@@ -4891,6 +4927,11 @@ enum ScoreDemand {
 }
 
 fn score_demand(request: &SearchRequest) -> ScoreDemand {
+    // CPU Lot 3a review (P1-1): a declared consumer Surch does not
+    // implement reads the score in ES, so it keeps the pre-lot scoring.
+    if !request.unconsumed_score_keys.is_empty() {
+        return ScoreDemand::RequiredForSelection;
+    }
     if is_default_score_sort(&request.sort) {
         return ScoreDemand::RequiredForSelection;
     }
@@ -9994,6 +10035,7 @@ fn parse_search_body(body: &str) -> Result<SearchRequest, OpenSearchError> {
             highlight: None,
             min_score: None,
             track_scores: None,
+            unconsumed_score_keys: Vec::new(),
             aggs: Vec::new(),
         });
     }
@@ -10049,6 +10091,15 @@ fn parse_search_body(body: &str) -> Result<SearchRequest, OpenSearchError> {
         .get("track_scores")
         .map(parse_track_scores)
         .transpose()?;
+    // CPU Lot 3a review (P1-1): ES reads `_score` through these keys and
+    // Surch does not implement them, so their mere presence is recorded —
+    // an option Surch cannot honour is not a proof that nothing observes
+    // the score.
+    let unconsumed_score_keys: Vec<&'static str> = UNCONSUMED_SCORE_KEYS
+        .iter()
+        .copied()
+        .filter(|key| object.contains_key(*key))
+        .collect();
     // ES accepts both `aggs` and `aggregations` — matchID's UI emits
     // the short form, the analytics tab emits the long form.
     let aggs_value = object.get("aggs").or_else(|| object.get("aggregations"));
@@ -10080,6 +10131,7 @@ fn parse_search_body(body: &str) -> Result<SearchRequest, OpenSearchError> {
         highlight,
         min_score,
         track_scores,
+        unconsumed_score_keys,
         aggs,
     })
 }
