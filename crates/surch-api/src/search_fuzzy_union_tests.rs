@@ -13,7 +13,7 @@
 use super::*;
 use crate::state::{
     take_union_regimes_for_test, AppState, DocumentWriteOperation, DocumentWriteOutcome,
-    DocumentWriteResult,
+    DocumentWriteResult, UnionScratch,
 };
 use surch_index::mapping::{FieldMapping, FieldType};
 use surch_search::fuzzy::{Fuzziness, FuzzyQueryConfig};
@@ -146,8 +146,22 @@ fn config() -> FuzzyQueryConfig {
     fuzzy_config(Fuzziness::Edits(1), 0, 50, true)
 }
 
-/// The production reduction (the regime-adaptive one).
+/// The production reduction (the regime-adaptive one), on a scratch of its
+/// own — one clause, one search.
 fn adaptive(state: &AppState, value: &str, require_all: bool, within: Option<&[u32]>) -> Vec<u32> {
+    let mut scratch = UnionScratch::default();
+    adaptive_on(state, value, require_all, within, &mut scratch)
+}
+
+/// The production reduction on the SEARCH's scratch: several calls through the
+/// same one are the fuzzy clauses of one request (CPU lot 6b.4).
+fn adaptive_on(
+    state: &AppState,
+    value: &str,
+    require_all: bool,
+    within: Option<&[u32]>,
+    scratch: &mut UnionScratch,
+) -> Vec<u32> {
     state
         .documents_for_fuzzy_prepared_checked(
             INDEX,
@@ -157,6 +171,7 @@ fn adaptive(state: &AppState, value: &str, require_all: bool, within: Option<&[u
             require_all,
             within,
             None,
+            scratch,
         )
         .expect("the fixture postings are readable")
         .0
@@ -645,5 +660,263 @@ async fn minimum_should_match_counts_clauses_not_expansions() {
         total(2),
         intersection.len() as u64,
         "two should clauses match: both families, not two expansions of one"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// CPU lot 6b.4: below the dense threshold, no N-sized temporary.
+//
+// The measured mixed sample (`fuzziness+prefix(+rawsort)(+deep)`, 28.9 M docs)
+// summed 434 024 postings, `max_doc / 66`, and lot 6b.3's threshold
+// (`max_doc / 512`) sent it to a dense bitmap anyway: 3 615 000 bytes of
+// `surch_dbg_temp_bytes` where 6a reported 71 100, 14 535 µs of
+// `surch_dbg_fuzzy_dedup_us` for the walk, and +13 ms of CPU on the request.
+// The clause below is that shape at its own scale: 66 postings over 8 192
+// documents, `max_doc / 124`, and the design's `max_doc / 32` threshold.
+// ---------------------------------------------------------------------------
+
+const RARE_DOCS: usize = 8192;
+/// The four one-edit neighbours of `quasar` on [`rare_fixture`], each in one
+/// document out of its modulus.
+const RARE_TERMS: [usize; 4] = [251, 503, 701, 1103];
+
+fn rare_body(id: usize) -> String {
+    let mut words: Vec<&str> = Vec::new();
+    for (term, modulus) in ["quasar", "quasars", "quasaf", "quasarz"]
+        .into_iter()
+        .zip(RARE_TERMS)
+    {
+        if id.is_multiple_of(modulus) {
+            words.push(term);
+        }
+    }
+    if words.is_empty() {
+        words.push("filler");
+    }
+    words.join(" ")
+}
+
+/// The postings the expansions of `quasar` hold on [`rare_fixture`],
+/// recomputed from [`rare_body`]'s rule.
+fn rare_postings() -> u64 {
+    RARE_TERMS
+        .iter()
+        .map(|modulus| {
+            (0..RARE_DOCS)
+                .filter(|id| id.is_multiple_of(*modulus))
+                .count() as u64
+        })
+        .sum()
+}
+
+/// The documents holding at least one expansion of `quasar`.
+fn rare_oracle() -> Vec<u32> {
+    (0..RARE_DOCS)
+        .filter(|id| RARE_TERMS.iter().any(|modulus| id.is_multiple_of(*modulus)))
+        .map(|id| id as u32)
+        .collect()
+}
+
+/// A corpus whose fuzzy clause stays BELOW the dense threshold — the shape the
+/// mixed sample must serve without a bitmap — plus the `bucket` keyword field
+/// a `prefix` clause restricts it with.
+fn rare_fixture() -> AppState {
+    let state = AppState::default();
+    let mut mapping = IndexMapping::new();
+    mapping.set_field_mapping("body", FieldMapping::new(FieldType::Text, None));
+    mapping.set_field_mapping("bucket", FieldMapping::new(FieldType::Keyword, None));
+    state.create_index(INDEX, Some(mapping), json!({}), Default::default());
+    state.set_merge_fanin_override(INDEX, 0);
+    let writes = (0..RARE_DOCS)
+        .map(|id| DocumentWriteOperation::Index {
+            index: INDEX.to_owned(),
+            id: format!("rare-{id:05}"),
+            source: json!({ "body": rare_body(id), "bucket": format!("b{}", id % 8) }),
+        })
+        .collect();
+    assert!(
+        state
+            .apply_document_writes(writes)
+            .iter()
+            .all(|result| matches!(
+                result,
+                DocumentWriteResult::Applied {
+                    outcome: DocumentWriteOutcome::Created,
+                    ..
+                }
+            )),
+        "the rare fixture indexes"
+    );
+    state.refresh_index(INDEX);
+    state
+}
+
+/// The peak temporary buffer the answering path reported.
+fn peak_temp_bytes(scrape: &str) -> Option<f64> {
+    scrape.lines().find_map(|line| {
+        let (series, value) = line.rsplit_once(' ')?;
+        (series.starts_with("surch_dbg_temp_bytes_sum")).then(|| value.parse::<f64>().ok())?
+    })
+}
+
+/// Below the threshold the clause is `6a`'s work — one appended id vector and
+/// one sort — and NOTHING proportional to `max_doc` is materialised.
+#[test]
+fn a_below_threshold_fuzzy_clause_materialises_no_dense_bitmap() {
+    let state = rare_fixture();
+    let postings = rare_postings();
+    assert!(
+        postings < (RARE_DOCS as u64) / 32,
+        "the fixture sums {postings} postings, under the design's {}/32 threshold",
+        RARE_DOCS
+    );
+    let mut scratch = UnionScratch::default();
+    take_union_regimes_for_test();
+    let ids = adaptive_on(&state, "quasar", false, None, &mut scratch);
+    let counts = take_union_regimes_for_test();
+    assert_eq!(ids, rare_oracle(), "the expansion union");
+    assert_eq!(
+        ids,
+        reference(&state, "quasar", false, None),
+        "the frozen reduction's set"
+    );
+    assert_eq!(
+        counts.sparse_append, 1,
+        "the sparse append served the token"
+    );
+    assert_eq!(
+        counts.dense_bitmap, 0,
+        "below the threshold no token takes the bitmap"
+    );
+    assert_eq!(
+        counts.dense_bitmap_bytes, 0,
+        "no max_doc / 8 temporary: the counter a dense clause raises"
+    );
+    assert_eq!(counts.dense_bitmap_allocations, 0, "nothing was allocated");
+    assert_eq!(counts.postings, postings, "every posting appended once");
+}
+
+/// The prefix shape of the mixed sample: the fuzzy clause is resolved behind a
+/// `within` of prior candidates, which must not move it onto the bitmap either.
+#[test]
+fn a_prefix_within_does_not_move_a_below_threshold_clause_onto_the_bitmap() {
+    let state = rare_fixture();
+    let oracle = rare_oracle();
+    // The `prefix` clause of the measured shape: 1 024 candidates for the
+    // fuzzy clause to restrict to.
+    let within: Vec<u32> = (0..RARE_DOCS)
+        .filter(|id| id % 8 == 1)
+        .map(|id| id as u32)
+        .collect();
+    let expected = intersect(&oracle, &within);
+    assert!(!expected.is_empty(), "the prefix must keep candidates");
+    let mut scratch = UnionScratch::default();
+    take_union_regimes_for_test();
+    let ids = adaptive_on(&state, "quasar", false, Some(&within), &mut scratch);
+    let counts = take_union_regimes_for_test();
+    assert_eq!(ids, expected, "the restricted expansion union");
+    assert_eq!(
+        ids,
+        reference(&state, "quasar", false, Some(&within)),
+        "the frozen reduction's set"
+    );
+    assert_eq!(
+        counts.sparse_append, 1,
+        "66 postings are cheaper than 1 024 seeks: the append, not the probes"
+    );
+    assert_eq!(counts.dense_bitmap, 0, "and never the bitmap");
+    assert_eq!(
+        counts.dense_bitmap_bytes, 0,
+        "a below-threshold clause allocates nothing proportional to max_doc"
+    );
+}
+
+/// The two dense bitmaps of ONE search are the search's, not the token's: a
+/// second clause reuses the allocation the first one handed back, whatever the
+/// number of tokens.
+#[test]
+fn a_search_allocates_its_dense_bitmaps_once() {
+    let state = fixture(Layout::Ram);
+    let oracle = expected_oracle();
+    let mut scratch = UnionScratch::default();
+    let bitmap_bytes = (DOCS as u64) / 8;
+    take_union_regimes_for_test();
+    // Two clauses of one token, then a clause of two tokens — four dense
+    // tokens, three clauses, one search.
+    assert_eq!(
+        adaptive_on(&state, "commun", false, None, &mut scratch),
+        oracle,
+        "first clause"
+    );
+    assert_eq!(
+        adaptive_on(&state, "commun", false, None, &mut scratch),
+        oracle,
+        "second clause"
+    );
+    let oracle_two = oracle_union(&oracle, &garnet_oracle());
+    assert_eq!(
+        adaptive_on(&state, "commun garnet", false, None, &mut scratch),
+        oracle_two,
+        "third clause, two tokens"
+    );
+    let counts = take_union_regimes_for_test();
+    assert_eq!(counts.dense_bitmap, 4, "four dense tokens");
+    assert_eq!(
+        counts.dense_bitmap_allocations, 2,
+        "at most the two bitmaps a fold can hold are ever allocated"
+    );
+    assert_eq!(
+        counts.dense_bitmap_bytes, bitmap_bytes,
+        "the recycled bitmap keeps the width of the range ({bitmap_bytes} B)"
+    );
+}
+
+/// What the conductor measured, through the counter it measured: a
+/// below-threshold search reports no `max_doc / 8` buffer, and the same search
+/// with the regime forced dense reports exactly that buffer — so the assertion
+/// above is not vacuous.
+#[tokio::test]
+async fn a_below_threshold_search_reports_no_n_sized_temporary() {
+    let bitmap_bytes = (RARE_DOCS as f64) / 8.0;
+    let body = json!({
+        "size": 10,
+        "track_total_hits": true,
+        "query": {"match": {"body": {"query": "quasar", "fuzziness": 1, "operator": "or"}}},
+    });
+    let request = parse_search_request(&body.to_string()).expect("valid");
+    let indices = [INDEX.to_owned()];
+    let scrape = |state: &AppState| {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let response =
+            metrics::with_local_recorder(&recorder, || run_search(state, &indices, &request));
+        (handle.render(), response)
+    };
+
+    let state = rare_fixture().for_phase_metrics(true);
+    let (sparse_scrape, response) = scrape(&state);
+    let peak = peak_temp_bytes(&sparse_scrape)
+        .unwrap_or_else(|| panic!("the search must report a temporary: {sparse_scrape}"));
+    assert!(
+        peak > 0.0,
+        "the appended id vector is a temporary of this request: {sparse_scrape}"
+    );
+    assert!(
+        peak < bitmap_bytes,
+        "a {bitmap_bytes} B bitmap over {RARE_DOCS} slots must not be materialised: peak {peak} B"
+    );
+    assert_eq!(
+        response.hits.total.expect("tracked total").value,
+        rare_oracle().len() as u64
+    );
+
+    // The same clause, forced dense: the buffer the counter looks for.
+    state.set_fuzzy_union_dense_postings_override(INDEX, Some(1));
+    let (dense_scrape, _) = scrape(&state);
+    let peak = peak_temp_bytes(&dense_scrape)
+        .unwrap_or_else(|| panic!("the dense search must report a temporary: {dense_scrape}"));
+    assert!(
+        peak >= bitmap_bytes,
+        "the dense regime's bitmap is {bitmap_bytes} B: peak {peak} B"
     );
 }

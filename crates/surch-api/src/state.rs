@@ -1551,6 +1551,7 @@ pub use doc_values::{DocBitSet, DocValueKind};
 pub(crate) mod fuzzy_union;
 #[cfg(test)]
 pub(crate) use fuzzy_union::take_union_regimes_for_test;
+pub(crate) use fuzzy_union::UnionScratch;
 #[path = "state_write_history.rs"]
 mod write_history;
 pub use write_history::DocumentRevision;
@@ -2996,7 +2997,7 @@ enum DensifyBudgetOverride {
 
 /// See `InMemoryIndex`'s `fuzzy_union_dense_postings_override`. `UseDefault`
 /// (the `Default`) reads [`fuzzy_union::dense_union_threshold`] over the
-/// index's addressable range — the `max_doc / 512` production threshold.
+/// index's addressable range — the `max_doc / 32` production threshold.
 /// `Forced(_)` is set via [`AppState::set_fuzzy_union_dense_postings_override`]
 /// so a test can pin the exact summed-df threshold on ONE index instance
 /// (`0` = always dense, `u64::MAX` = never dense), independently of any other
@@ -4932,6 +4933,9 @@ impl InMemoryIndex {
         require_all_terms: bool,
         _within: Option<&[u32]>,
         read_term: &mut FuzzyTermReader<'_>,
+        // The frozen reduction materialises id vectors only: it never asks the
+        // search for a dense bitmap, so the scratch stays untouched.
+        _scratch: &mut fuzzy_union::UnionScratch,
     ) -> Result<Vec<u32>, PostingsReadError> {
         if expansions.is_empty() {
             return Ok(Vec::new());
@@ -4992,6 +4996,10 @@ impl InMemoryIndex {
     /// from the summed df of each token, the size of `within` and the
     /// addressable range. See [`fuzzy_union`] for the three regimes and their
     /// memory bound. A failed checked read aborts the clause whole.
+    ///
+    /// `scratch` is the search's own dense bitmaps (CPU lot 6b.4): the
+    /// reduction fills them instead of allocating `next_doc_id / 8` bytes per
+    /// dense token, and hands them back for the next clause of the search.
     fn fuzzy_hits_from_expansions_adaptive(
         &self,
         field: &str,
@@ -4999,6 +5007,7 @@ impl InMemoryIndex {
         require_all_terms: bool,
         within: Option<&[u32]>,
         read_term: &mut FuzzyTermReader<'_>,
+        scratch: &mut fuzzy_union::UnionScratch,
     ) -> Result<Vec<u32>, PostingsReadError> {
         if expansions.is_empty() {
             return Ok(Vec::new());
@@ -5014,7 +5023,14 @@ impl InMemoryIndex {
             max_doc: self.next_doc_id,
             dense_threshold: self.resolved_fuzzy_dense_postings(),
         };
-        fuzzy_union::reduce_expansions(&context, expansions, require_all_terms, within, read_term)
+        fuzzy_union::reduce_expansions(
+            &context,
+            expansions,
+            require_all_terms,
+            within,
+            read_term,
+            scratch,
+        )
     }
 
     /// The summed-df threshold above which a fuzzy token's expansions take
@@ -5514,6 +5530,7 @@ type FuzzyReduction = fn(
     bool,
     Option<&[u32]>,
     &mut FuzzyTermReader<'_>,
+    &mut fuzzy_union::UnionScratch,
 ) -> Result<Vec<u32>, PostingsReadError>;
 
 impl<'a> IndexReader<'a> {
@@ -6580,7 +6597,7 @@ impl AppState {
 
     /// CPU lot 6b test/ops hook: pin `index`'s summed-df threshold above
     /// which a fuzzy token's expansions are unioned in a dense bitmap,
-    /// independently of the `max_doc / 512` default (same
+    /// independently of the `max_doc / 32` default (same
     /// `OnceLock`-cannot-flip-mid-run rationale as
     /// [`Self::set_densify_budget_docs_override`]). `Some(0)` forces the
     /// bitmap on any corpus, `Some(u64::MAX)` forces the sparse append (the
@@ -8471,8 +8488,13 @@ impl AppState {
 
     /// Checked form of [`Self::documents_for_fuzzy_prepared`] for exact
     /// candidate resolution (P0-1).
+    ///
+    /// `scratch` is the search's dense-bitmap scratch (CPU lot 6b.4): one pair
+    /// of bitmaps for the whole request, so a dense clause reuses the
+    /// allocation of the previous one instead of materialising `next_doc_id /
+    /// 8` bytes per token.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    pub fn documents_for_fuzzy_prepared_checked(
+    pub(crate) fn documents_for_fuzzy_prepared_checked(
         &self,
         index: &str,
         field: &str,
@@ -8481,6 +8503,7 @@ impl AppState {
         require_all_terms: bool,
         within: Option<&[u32]>,
         prepared: Option<std::sync::Arc<Vec<FuzzyTokenExpansion>>>,
+        scratch: &mut fuzzy_union::UnionScratch,
     ) -> Result<(Vec<u32>, Option<std::sync::Arc<Vec<FuzzyTokenExpansion>>>), PostingsReadError>
     {
         self.documents_for_fuzzy_prepared_checked_with(
@@ -8493,6 +8516,7 @@ impl AppState {
             prepared,
             |data, term| data.restricted_term_ids(field, term, within),
             InMemoryIndex::fuzzy_hits_from_expansions_adaptive,
+            scratch,
         )
     }
 
@@ -8526,6 +8550,9 @@ impl AppState {
                 })
             },
             InMemoryIndex::fuzzy_hits_from_expansions_checked,
+            // The reference reduction is the pre-6b one: it has no dense
+            // regime, so the scratch it is handed stays unused.
+            &mut fuzzy_union::UnionScratch::default(),
         )
     }
 
@@ -8541,6 +8568,7 @@ impl AppState {
         prepared: Option<std::sync::Arc<Vec<FuzzyTokenExpansion>>>,
         mut read_term: impl FnMut(&InMemoryIndex, &str) -> Result<Vec<u32>, PostingsReadError>,
         reduce: FuzzyReduction,
+        scratch: &mut fuzzy_union::UnionScratch,
     ) -> Result<(Vec<u32>, Option<std::sync::Arc<Vec<FuzzyTokenExpansion>>>), PostingsReadError>
     {
         self.ensure_terms_ready(index);
@@ -8565,6 +8593,7 @@ impl AppState {
             require_all_terms,
             within,
             &mut |term| read_term(data, term),
+            scratch,
         )?;
         Ok((ids, computed.then_some(expansions)))
     }

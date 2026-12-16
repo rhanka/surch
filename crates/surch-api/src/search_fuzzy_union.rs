@@ -19,7 +19,7 @@
 //! | --- | --- | --- |
 //! | small `within`, frequent expansions | [`UnionRegime::SelectiveProbe`] | the existing probes: walk `within`, seek the postings (`probe_term_doc_ids`), never decode the union |
 //! | low summed df | [`UnionRegime::SparseAppend`] | append every ascending block to ONE buffer (one copy per posting, one order check per block), then one sort + dedup if the order broke |
-//! | summed df at `max_doc / 512` or above | [`UnionRegime::DenseBitmap`] | one [`DocBitSet`] over `max_doc`, OR-ed block by block through the verified visitor, enumerated with `trailing_zeros` |
+//! | summed df at `max_doc / 32` or above | [`UnionRegime::DenseBitmap`] | one [`DocBitSet`] over `max_doc`, OR-ed block by block through the verified visitor, enumerated with `trailing_zeros` |
 //!
 //! Both sparse regimes accumulate through [`SparseUnion`], whose per-block cost
 //! is `O(block)` — one `extend_from_slice` and ONE comparison against the last
@@ -52,12 +52,20 @@
 //! id vector of the result. A dense token is enumerated only once, after the
 //! last token of the clause has been folded in — never bitmap to ids to bitmap.
 //!
+//! Those two bitmaps belong to a [`UnionScratch`] the SEARCH owns (CPU lot
+//! 6b.4) and hands back to every fuzzy clause it resolves: the measured mixed
+//! sample allocated one 3.6 MB bitmap per dense token, zeroed it whole and
+//! walked it whole, which is the 13-14 ms of `surch_dbg_fuzzy_dedup_us` the
+//! `fuzziness+prefix` shapes paid for a 434 k-posting union. A recycled bitmap
+//! keeps its allocation and zeroes only the words it set ([`DocBitSet::clear`]),
+//! and its walks are bounded by the same word range.
+//!
 //! A sparse token holds ONE id vector of its own postings — 4 bytes per
 //! posting, the size the frozen reduction's concatenation had, without its
 //! per-term copies. The accumulator reserves the token's summed df once and
 //! never grows, so no block reallocates; the regime thresholds bound that
-//! buffer anyway (`max_doc / 512` postings above, `within` of at most
-//! 65 536 candidates on the probe side: 224 KiB and 256 KiB at 28.9 M
+//! buffer anyway (`max_doc / 32` postings above, `within` of at most
+//! 65 536 candidates on the probe side: 3.45 MiB and 256 KiB at 28.9 M
 //! documents).
 //!
 //! # Exactness
@@ -82,36 +90,39 @@ use crate::search_phases::{
 };
 
 /// Divisor of the addressable doc range above which a token's expansions take
-/// the dense bitmap: `max_doc / 512` summed postings, ~56 k at 28.9 M
-/// documents. Above it one bitmap fill beats the one sort the sparse regime
-/// pays; below it the sort of the appended ids stays cheaper than filling and
-/// walking a 3.45 MiB bitmap.
+/// the dense bitmap: `max_doc / 32` summed postings, ~903 k at 28.9 M
+/// documents — the figure CPU lot 6b's design calibrated, restored by lot 6b.4.
 ///
-/// Measured on the `fuzziness+rawsort` shape of CPU lot 6b.3 — 227 expansions
-/// read as blocks of 128 over `max_doc` 28.9 M, release build, both regimes
-/// returning the same ascending set:
+/// Lot 6b.3 lowered it to `512` (`max_doc / 512` summed postings, ~56 k at
+/// 28.9 M documents) from a microbenchmark that timed the bitmap FILL and one
+/// enumeration only — a recycled, already-zeroed bitmap, warmed by the
+/// preceding iteration, with no `within` restriction. The request-level
+/// measurement of the same lot says the opposite on the shapes it was meant to
+/// serve (`fuzziness+prefix(+rawsort)(+deep)` of the mixed median sample,
+/// summed df 434 024 / 465 078, address range 28.9 M): the canonical requests
+/// went from 17.1 / 14.4 ms CPU to 30.6 / 27.7 ms, `surch_dbg_temp_bytes` from
+/// 71 100 to 3 615 000 (one `max_doc / 8` bitmap), and the new
+/// `surch_dbg_fuzzy_dedup_us` recorded 14 535 / 12 964 µs for the enumeration.
+/// The per-token costs the microbenchmark left out are the ones that dominate
+/// at `max_doc / 66` postings: a 3.6 MB `vec![0; …]` per token (allocation,
+/// first-touch of 882 fresh pages, then free), a full-width word walk, and a
+/// `within` restriction over candidates spread across the whole range. A sparse
+/// append of the same 434 k postings plus one sort — the pre-6b reduction —
+/// costs 4.0 ms.
 ///
-/// | summed df | `max_doc / df` | sparse append + one sort | dense bitmap |
-/// | --- | --- | --- | --- |
-/// | 3 586 600 | 8 | 40.3 ms | 11.5 ms |
-/// | 1 793 300 | 16 | 18.2 ms | 4.7 ms |
-/// | 896 650 | 32 | 8.9 ms | 2.1 ms |
-/// | 434 024 | 66 | 4.0 ms | 1.2 ms |
-/// | 217 012 | 133 | 1.9 ms | 0.61 ms |
-/// | 108 506 | 266 | 0.92 ms | 0.36 ms |
-/// | 54 253 | 532 | 0.45 ms | 0.25 ms |
-/// | 27 240 | 1 060 | 0.21 ms | 0.20 ms |
-/// | 13 620 | 2 121 | 0.10 ms | 0.17 ms |
-///
-/// The crossover sits near `max_doc / 1024`, and `512` keeps a factor of two
-/// of margin on the dense side of it. Lot 6b.1 calibrated `32` before the
-/// sparse accumulation cost a sort of the whole token: the measured request
-/// summed 434 024 postings, `max_doc / 66`, and landed on the sparse side.
+/// So the crossover is the design's `32`, not `512`, and it is stated per
+/// TOKEN (a token is what allocates the bitmap). Below it, no bitmap is
+/// materialised at all — the sparse append is `6a`'s work minus its per-term
+/// copies, never more. Above it the fill is `O(postings)` against a sort of
+/// `O(postings · log postings)`, and lot 6b.4 made the two other costs of the
+/// regime theirs: the bitmap is allocated once per search
+/// ([`UnionScratch`]) and only the words it set are cleared, enumerated or
+/// restricted.
 ///
 /// The threshold is a calibration point, not a semantic one: both sides
 /// return the same set, and the tests force each regime on the same
 /// expansions.
-pub(crate) const DENSE_UNION_DIVISOR: u64 = 512;
+pub(crate) const DENSE_UNION_DIVISOR: u64 = 32;
 
 /// Largest dense bitmap the regime will materialise (CPU lot 6b.3): the bitmap
 /// is `max_doc / 8` bytes, so above 134 217 728 addressable slots it would cost
@@ -165,6 +176,13 @@ pub(crate) struct UnionRegimeCounts {
     pub(crate) dense_bitmap: u64,
     /// Combinations of two dense token sets done word by word (CPU lot 6b.2).
     pub(crate) dense_combinations: u64,
+    /// Peak bytes of the dense bitmaps taken from the search's
+    /// [`UnionScratch`] (CPU lot 6b.4) — the `max_doc / 8` temporary a dense
+    /// token materialises, and 0 when every token of the clause stayed sparse.
+    pub(crate) dense_bitmap_bytes: u64,
+    /// Times the scratch had to allocate a dense bitmap instead of reusing the
+    /// one a previous clause (or token) of the same search handed back.
+    pub(crate) dense_bitmap_allocations: u64,
     /// Postings handed to an accumulator, sparse append or bitmap feed alike
     /// (CPU lot 6b.3): one per posting decoded, whatever the block count.
     pub(crate) postings: u64,
@@ -191,6 +209,8 @@ mod regimes_for_test {
         sparse_append: u64,
         dense_bitmap: u64,
         dense_combinations: u64,
+        dense_bitmap_bytes: u64,
+        dense_bitmap_allocations: u64,
         postings: u64,
         runs: u64,
         sorted: u64,
@@ -202,6 +222,8 @@ mod regimes_for_test {
         sparse_append: 0,
         dense_bitmap: 0,
         dense_combinations: 0,
+        dense_bitmap_bytes: 0,
+        dense_bitmap_allocations: 0,
         postings: 0,
         runs: 0,
         sorted: 0,
@@ -268,6 +290,24 @@ mod regimes_for_test {
         });
     }
 
+    /// Raise the peak of the dense bitmaps the search materialised.
+    pub(super) fn record_dense_bytes(bytes: u64) {
+        COUNTS.with(|counts| {
+            let mut current = counts.get();
+            current.dense_bitmap_bytes = current.dense_bitmap_bytes.max(bytes);
+            counts.set(current);
+        });
+    }
+
+    /// Count one allocation of a dense bitmap (a reuse is not one).
+    pub(super) fn record_dense_allocation() {
+        COUNTS.with(|counts| {
+            let mut current = counts.get();
+            current.dense_bitmap_allocations = current.dense_bitmap_allocations.saturating_add(1);
+            counts.set(current);
+        });
+    }
+
     /// The regimes taken on this thread since the last call, and reset.
     pub(crate) fn take() -> UnionRegimeCounts {
         let counts = COUNTS.with(|counts| counts.replace(Counts::default()));
@@ -276,6 +316,8 @@ mod regimes_for_test {
             sparse_append: counts.sparse_append,
             dense_bitmap: counts.dense_bitmap,
             dense_combinations: counts.dense_combinations,
+            dense_bitmap_bytes: counts.dense_bitmap_bytes,
+            dense_bitmap_allocations: counts.dense_bitmap_allocations,
             postings: counts.postings,
             runs: counts.runs,
             sorted: counts.sorted,
@@ -297,6 +339,61 @@ pub(crate) struct UnionContext<'a> {
     pub(crate) dense_threshold: u64,
 }
 
+/// The dense bitmaps ONE search reuses across the fuzzy clauses it resolves
+/// (CPU lot 6b.4).
+///
+/// Before it, every dense token allocated its own `max_doc / 8` bytes — 3.45
+/// MiB of `vec![0; …]` at 28.9 M documents, first-touched page by page, fully
+/// walked, then dropped, per token. The measured `fuzziness+prefix` shapes paid
+/// the allocation, the zeroing and the full-width walk on every request even
+/// though only one or two clauses ever needed a bitmap. The scratch holds at
+/// most TWO bitmaps ([`MAX_SCRATCH_BITMAPS`]): the clause's accumulation and
+/// the token being folded in, exactly the two the dense fold can have alive.
+/// A clause hands its bitmap back as soon as it is enumerated or replaced by a
+/// sparse set, and the next clause of the same search reuses the allocation,
+/// zeroing only the words the previous one set.
+#[derive(Default)]
+pub(crate) struct UnionScratch {
+    free: Vec<DocBitSet>,
+}
+
+/// The at-most-two bitmaps a dense clause holds: the accumulation and the
+/// token being folded in.
+const MAX_SCRATCH_BITMAPS: usize = 2;
+
+impl UnionScratch {
+    /// A bitmap over `max_doc` slots, empty — the search's own buffer when it
+    /// has one of that width, a fresh `max_doc / 8` allocation on the first
+    /// dense token of the search (or of an index of a different width).
+    fn take(&mut self, max_doc: u32) -> DocBitSet {
+        match self.free.pop() {
+            Some(mut set) if set.len() == max_doc => {
+                set.clear();
+                #[cfg(test)]
+                regimes_for_test::record_dense_bytes(set.bytes());
+                set
+            }
+            _ => {
+                let set = DocBitSet::with_len(max_doc);
+                #[cfg(test)]
+                {
+                    regimes_for_test::record_dense_allocation();
+                    regimes_for_test::record_dense_bytes(set.bytes());
+                }
+                set
+            }
+        }
+    }
+
+    /// Hand a bitmap back for the next clause of the search. Both sides of a
+    /// fold are consumed, so a recycled bitmap is never observed again.
+    fn recycle(&mut self, set: DocBitSet) {
+        if self.free.len() < MAX_SCRATCH_BITMAPS {
+            self.free.push(set);
+        }
+    }
+}
+
 /// Reduce a clause's expansions to its doc set: per token the union of its
 /// expansions, then the tokens combined with OR, or AND when
 /// `require_all_terms`.
@@ -305,26 +402,32 @@ pub(crate) struct UnionContext<'a> {
 /// probes and intersects `within`). It is consumed only by the
 /// [`UnionRegime::SelectiveProbe`] regime; the other two read the postings
 /// block by block through [`DocumentIndex::visit_term_doc_ids_checked`].
+///
+/// `scratch` is the search's own pair of bitmaps (CPU lot 6b.4): a dense token
+/// fills one of them instead of allocating `max_doc / 8` bytes, and hands it
+/// back as soon as the clause is done with it — the search allocates at most
+/// once, whatever the number of fuzzy clauses and tokens it resolves.
 pub(crate) fn reduce_expansions(
     context: &UnionContext<'_>,
     expansions: &[FuzzyTokenExpansion],
     require_all_terms: bool,
     within: Option<&[u32]>,
     read_term: &mut dyn FnMut(&str) -> Result<Vec<u32>, PostingsReadError>,
+    scratch: &mut UnionScratch,
 ) -> Result<Vec<u32>, PostingsReadError> {
     if expansions.is_empty() {
         return Ok(Vec::new());
     }
     let mut matches: Option<TokenSet> = None;
     for expansion in expansions {
-        let token = token_set(context, expansion, within, read_term)?;
+        let token = token_set(context, expansion, within, read_term, scratch)?;
         matches = Some(match matches {
             None => token,
             // Lot 0b: the four costs of a fuzzy expansion stay separated —
             // each token's own union/dedup in `token_set`, the tokens'
             // combination here, each on its own series and never summed into
             // a parent.
-            Some(previous) => combine(previous, token, require_all_terms),
+            Some(previous) => combine(scratch, previous, token, require_all_terms),
         });
         if require_all_terms && matches.as_ref().is_some_and(TokenSet::is_empty) {
             break;
@@ -332,7 +435,7 @@ pub(crate) fn reduce_expansions(
     }
     Ok(matches
         .unwrap_or(TokenSet::Sparse(Vec::new()))
-        .into_ids(within))
+        .into_ids(within, scratch))
 }
 
 /// One token's doc set after the union of its expansions (CPU lot 6b.2).
@@ -347,7 +450,9 @@ enum TokenSet {
     /// sparse regime restricts its appended ids in one pass, the probe regime
     /// reads every term restricted to them).
     Sparse(Vec<u32>),
-    /// Members over `[0, max_doc)`, not yet enumerated nor restricted.
+    /// Members over `[0, max_doc)`, not yet enumerated nor restricted. It is
+    /// one of the search's [`UnionScratch`] bitmaps and goes back there when
+    /// the set is consumed.
     Dense(DocBitSet),
 }
 
@@ -361,7 +466,7 @@ impl TokenSet {
 
     /// The ascending, duplicate-free ids of the set, restricted to `within` —
     /// the same list whichever regime built the set.
-    fn into_ids(self, within: Option<&[u32]>) -> Vec<u32> {
+    fn into_ids(self, within: Option<&[u32]>, scratch: &mut UnionScratch) -> Vec<u32> {
         match self {
             Self::Sparse(ids) => ids,
             Self::Dense(set) => {
@@ -378,6 +483,7 @@ impl TokenSet {
                     }
                 };
                 record_temp_bytes(id_vector_bytes(ids.capacity() as u64));
+                scratch.recycle(set);
                 ids
             }
         }
@@ -387,19 +493,25 @@ impl TokenSet {
 /// Fold one token's set into the clause's accumulation, per operator.
 ///
 /// Both sides are consumed, so at most two bitmaps are alive at any point:
-/// the accumulation and the token being folded in.
-fn combine(accumulated: TokenSet, next: TokenSet, require_all_terms: bool) -> TokenSet {
+/// the accumulation and the token being folded in. The one that loses the fold
+/// goes back to the search's scratch.
+fn combine(
+    scratch: &mut UnionScratch,
+    accumulated: TokenSet,
+    next: TokenSet,
+    require_all_terms: bool,
+) -> TokenSet {
     if require_all_terms {
         let _intersect = FuzzyStepTimer::start(FuzzyStep::TokensIntersect);
-        intersection(accumulated, next)
+        intersection(scratch, accumulated, next)
     } else {
         let _union = FuzzyStepTimer::start(FuzzyStep::TokensUnion);
-        union(accumulated, next)
+        union(scratch, accumulated, next)
     }
 }
 
 /// `accumulated ∪ next`.
-fn union(accumulated: TokenSet, next: TokenSet) -> TokenSet {
+fn union(scratch: &mut UnionScratch, accumulated: TokenSet, next: TokenSet) -> TokenSet {
     match (accumulated, next) {
         (TokenSet::Sparse(previous), TokenSet::Sparse(next)) => {
             TokenSet::Sparse(sorted_union(&previous, &next))
@@ -408,6 +520,7 @@ fn union(accumulated: TokenSet, next: TokenSet) -> TokenSet {
             #[cfg(test)]
             regimes_for_test::record_combination();
             accumulated.union_with(&next);
+            scratch.recycle(next);
             TokenSet::Dense(accumulated)
         }
         // A dense accumulation absorbs an id vector for one forward pass.
@@ -423,7 +536,7 @@ fn union(accumulated: TokenSet, next: TokenSet) -> TokenSet {
 }
 
 /// `accumulated ∩ next`.
-fn intersection(accumulated: TokenSet, next: TokenSet) -> TokenSet {
+fn intersection(scratch: &mut UnionScratch, accumulated: TokenSet, next: TokenSet) -> TokenSet {
     match (accumulated, next) {
         (TokenSet::Sparse(previous), TokenSet::Sparse(next)) => {
             TokenSet::Sparse(sorted_intersection(&previous, &next))
@@ -432,22 +545,28 @@ fn intersection(accumulated: TokenSet, next: TokenSet) -> TokenSet {
             #[cfg(test)]
             regimes_for_test::record_combination();
             accumulated.intersect_with(&next);
+            scratch.recycle(next);
             TokenSet::Dense(accumulated)
         }
         // Filtering the sparse side by the bitmap keeps the `within` invariant
         // of the sparse shape, and stops the clause as early as the dense side
-        // does once nothing survives.
-        (TokenSet::Sparse(previous), TokenSet::Dense(next)) => TokenSet::Sparse(
-            previous
+        // does once nothing survives. The bitmap is done with either way.
+        (TokenSet::Sparse(previous), TokenSet::Dense(next)) => {
+            let kept = previous
                 .into_iter()
                 .filter(|&doc| next.contains(doc))
-                .collect(),
-        ),
-        (TokenSet::Dense(accumulated), TokenSet::Sparse(next)) => TokenSet::Sparse(
-            next.into_iter()
+                .collect();
+            scratch.recycle(next);
+            TokenSet::Sparse(kept)
+        }
+        (TokenSet::Dense(accumulated), TokenSet::Sparse(next)) => {
+            let kept = next
+                .into_iter()
                 .filter(|&doc| accumulated.contains(doc))
-                .collect(),
-        ),
+                .collect();
+            scratch.recycle(accumulated);
+            TokenSet::Sparse(kept)
+        }
     }
 }
 
@@ -457,13 +576,16 @@ fn token_set(
     expansion: &FuzzyTokenExpansion,
     within: Option<&[u32]>,
     read_term: &mut dyn FnMut(&str) -> Result<Vec<u32>, PostingsReadError>,
+    scratch: &mut UnionScratch,
 ) -> Result<TokenSet, PostingsReadError> {
     let summed_df = summed_doc_freq(context, expansion)?;
     let regime = choose_regime(context, within, summed_df);
     #[cfg(test)]
     regimes_for_test::record(regime);
     let set = match regime {
-        UnionRegime::DenseBitmap => TokenSet::Dense(dense_token_bitmap(context, expansion)?),
+        UnionRegime::DenseBitmap => {
+            TokenSet::Dense(dense_token_bitmap(context, expansion, scratch)?)
+        }
         UnionRegime::SelectiveProbe => TokenSet::Sparse(probed_token_doc_ids(
             expansion,
             read_term,
@@ -531,19 +653,23 @@ fn choose_regime(
     UnionRegime::SparseAppend
 }
 
-/// Dense regime: one bitmap over `[0, max_doc)`, OR-ed straight from the
-/// verified blocks. It is neither enumerated nor restricted here — the clause
-/// combines it with the other tokens first and materialises once.
+/// Dense regime: one bitmap over `[0, max_doc)` — the search's own, reused
+/// when it already has one (CPU lot 6b.4) — OR-ed straight from the verified
+/// blocks. It is neither enumerated nor restricted here — the clause combines
+/// it with the other tokens first and materialises once.
 fn dense_token_bitmap(
     context: &UnionContext<'_>,
     expansion: &FuzzyTokenExpansion,
+    scratch: &mut UnionScratch,
 ) -> Result<DocBitSet, PostingsReadError> {
-    let mut set = DocBitSet::with_len(context.max_doc);
-    {
+    let mut set = scratch.take(context.max_doc);
+    let feed = (|| -> Result<(), PostingsReadError> {
         let _union = FuzzyStepTimer::start(FuzzyStep::PostingsUnion);
         for scored in &expansion.terms {
             // A failed read aborts the clause: the bitmap accumulated so far
-            // is dropped whole, never answered as a prefix of the union.
+            // is dropped whole, never answered as a prefix of the union — but
+            // it goes back to the scratch, so the search keeps its one
+            // allocation even when a read fails.
             context
                 .index
                 .visit_term_doc_ids_checked(context.field, &scored.term, |block| {
@@ -552,6 +678,11 @@ fn dense_token_bitmap(
                     set.insert_block(block);
                 })?;
         }
+        Ok(())
+    })();
+    if let Err(error) = feed {
+        scratch.recycle(set);
+        return Err(error);
     }
     record_temp_bytes(set.bytes());
     Ok(set)
@@ -839,8 +970,8 @@ mod tests {
     #[test]
     fn the_dense_threshold_follows_the_range_and_caps_the_bitmap() {
         assert_eq!(dense_union_threshold(0), 1);
-        assert_eq!(dense_union_threshold(1_024), 2);
-        assert_eq!(dense_union_threshold(28_900_000), 56_445);
+        assert_eq!(dense_union_threshold(1_024), 32);
+        assert_eq!(dense_union_threshold(28_900_000), 903_125);
         // The slots whose bitmap is exactly the cap are still served densely.
         let cap = DENSE_UNION_MAX_BYTES * 8;
         assert_eq!(
