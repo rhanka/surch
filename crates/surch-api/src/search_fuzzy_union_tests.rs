@@ -46,6 +46,14 @@ fn body(id: usize) -> String {
     if id.is_multiple_of(5) {
         words.push("communa");
     }
+    // A second, disjoint token family: `garnet` expands to `garnot`, never to
+    // a `commun` term, so a two-token clause has an OR and an AND that differ.
+    if id.is_multiple_of(4) {
+        words.push("garnet");
+    }
+    if id.is_multiple_of(6) {
+        words.push("garnot");
+    }
     if id % 13 == 1 {
         words.push("quartz");
     }
@@ -63,6 +71,31 @@ fn expected_oracle() -> Vec<u32> {
                 || id.is_multiple_of(5)
         })
         .map(|id| id as u32)
+        .collect()
+}
+
+/// The documents holding an expansion of `garnet` (`garnet` or its one-edit
+/// neighbour `garnot`) — the oracle of the second token.
+fn garnet_oracle() -> Vec<u32> {
+    (0..DOCS)
+        .filter(|id| id.is_multiple_of(4) || id.is_multiple_of(6))
+        .map(|id| id as u32)
+        .collect()
+}
+
+/// `a ∪ b` of two ascending id lists, computed without the code under test.
+fn oracle_union(left: &[u32], right: &[u32]) -> Vec<u32> {
+    let mut ids: Vec<u32> = left.iter().chain(right).copied().collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// `a ∩ b` of two ascending id lists, computed without the code under test.
+fn oracle_intersection(left: &[u32], right: &[u32]) -> Vec<u32> {
+    left.iter()
+        .copied()
+        .filter(|id| right.binary_search(id).is_ok())
         .collect()
 }
 
@@ -329,5 +362,198 @@ async fn the_dense_union_reports_its_bitmap_and_keeps_the_fuzzy_steps() {
     assert_eq!(
         response.hits.total.expect("tracked total").value,
         expected_oracle().len() as u64
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Lot 6b.2: several tokens per clause — OR or AND between them, in bitmap
+// space, at most two accumulation bitmaps at once.
+// ---------------------------------------------------------------------------
+
+/// Two dense tokens: one bitmap per token, one word-wise combination, and the
+/// same union/intersection as the frozen reduction.
+#[test]
+fn two_dense_tokens_combine_on_bitmaps_under_both_operators() {
+    let commun = expected_oracle();
+    let garnet = garnet_oracle();
+    let or_expected = oracle_union(&commun, &garnet);
+    let and_expected = oracle_intersection(&commun, &garnet);
+    assert!(
+        and_expected.len() < or_expected.len(),
+        "the two token families must not collapse: {} vs {}",
+        and_expected.len(),
+        or_expected.len()
+    );
+    for layout in [Layout::Ram, Layout::Disk, Layout::MultiSegment] {
+        let state = fixture(layout);
+        for (require_all, expected) in [(false, &or_expected), (true, &and_expected)] {
+            let before = take_union_regimes_for_test();
+            let ids = adaptive(&state, "commun garnet", require_all, None);
+            let counts = take_union_regimes_for_test();
+            assert_eq!(
+                ids,
+                reference(&state, "commun garnet", require_all, None),
+                "{layout:?}: require_all={require_all} must match the frozen reduction"
+            );
+            assert_eq!(
+                &ids, expected,
+                "{layout:?}: require_all={require_all} oracle"
+            );
+            assert_eq!(
+                counts.dense_bitmap,
+                before.dense_bitmap + 2,
+                "{layout:?}: one accumulation bitmap per dense token"
+            );
+            assert_eq!(
+                counts.dense_combinations,
+                before.dense_combinations + 1,
+                "{layout:?}: the two tokens must be combined in bitmap words"
+            );
+        }
+    }
+}
+
+/// An empty expansion set is the empty set: OR keeps the other token's docs,
+/// AND empties the clause (and stops the walk there).
+#[test]
+fn an_absent_token_leaves_the_union_and_empties_the_conjunction() {
+    let oracle = expected_oracle();
+    for layout in [Layout::Ram, Layout::Disk, Layout::MultiSegment] {
+        let state = fixture(layout);
+        // Nothing in the corpus is one edit away from `zzzzzz`.
+        assert_eq!(
+            adaptive(&state, "commun zzzzzz", false, None),
+            oracle,
+            "{layout:?}: OR with an empty token"
+        );
+        assert_eq!(
+            reference(&state, "commun zzzzzz", false, None),
+            oracle,
+            "{layout:?}: the reference agrees on the OR"
+        );
+        assert!(
+            adaptive(&state, "commun zzzzzz", true, None).is_empty(),
+            "{layout:?}: AND with an empty token must be empty"
+        );
+        assert!(
+            reference(&state, "commun zzzzzz", true, None).is_empty(),
+            "{layout:?}: the reference agrees on the AND"
+        );
+    }
+}
+
+/// The same token twice is the same set under both operators — never a
+/// duplicated member, never an empty conjunction.
+#[test]
+fn a_repeated_token_is_the_same_set_under_both_operators() {
+    let oracle = expected_oracle();
+    for layout in [Layout::Ram, Layout::Disk, Layout::MultiSegment] {
+        let state = fixture(layout);
+        let before = take_union_regimes_for_test();
+        assert_eq!(
+            adaptive(&state, "commun commun", false, None),
+            oracle,
+            "{layout:?}: OR of a token with itself"
+        );
+        assert_eq!(
+            adaptive(&state, "commun commun", true, None),
+            oracle,
+            "{layout:?}: AND of a token with itself"
+        );
+        let counts = take_union_regimes_for_test();
+        assert_eq!(
+            counts.dense_bitmap,
+            before.dense_bitmap + 4,
+            "{layout:?}: two clauses of two tokens, each on a bitmap"
+        );
+        assert_eq!(
+            counts.dense_combinations,
+            before.dense_combinations + 2,
+            "{layout:?}: one combination per clause"
+        );
+    }
+}
+
+/// A rare `within` next to two frequent token families keeps the selective
+/// probes for both tokens, and restricts both.
+#[test]
+fn a_rare_within_restricts_every_token_of_the_clause() {
+    let commun = expected_oracle();
+    let garnet = garnet_oracle();
+    let within = within_of(DOCS / 32);
+    let or_expected = oracle_intersection(&oracle_union(&commun, &garnet), &within);
+    let and_expected = oracle_intersection(&oracle_intersection(&commun, &garnet), &within);
+    assert!(!and_expected.is_empty(), "the rare `within` must keep hits");
+    for layout in [Layout::Ram, Layout::Disk, Layout::MultiSegment] {
+        let state = fixture(layout);
+        for (require_all, expected) in [(false, &or_expected), (true, &and_expected)] {
+            let before = take_union_regimes_for_test();
+            let ids = adaptive(&state, "commun garnet", require_all, Some(&within));
+            let counts = take_union_regimes_for_test();
+            assert_eq!(
+                ids,
+                reference(&state, "commun garnet", require_all, Some(&within)),
+                "{layout:?}: require_all={require_all}, rare `within`"
+            );
+            assert_eq!(
+                &ids, expected,
+                "{layout:?}: require_all={require_all}, rare `within` oracle"
+            );
+            assert_eq!(
+                counts.selective_probe,
+                before.selective_probe + 2,
+                "{layout:?}: {} candidates next to two frequent families probe both",
+                within.len()
+            );
+            assert_eq!(counts.dense_bitmap, before.dense_bitmap, "{layout:?}");
+        }
+    }
+}
+
+/// `minimum_should_match` counts the two `should` clauses, never the
+/// expansions of one token: `2` needs BOTH families, not two expansions.
+#[tokio::test]
+async fn minimum_should_match_counts_clauses_not_expansions() {
+    let state = fixture(Layout::Ram);
+    let indices = [INDEX.to_owned()];
+    let commun = expected_oracle();
+    let garnet = garnet_oracle();
+    let union = oracle_union(&commun, &garnet);
+    let intersection = oracle_intersection(&commun, &garnet);
+    assert!(
+        intersection.len() < union.len(),
+        "the two totals must differ"
+    );
+    let body = |minimum_should_match: u32| {
+        json!({
+            "size": 0,
+            "track_total_hits": true,
+            "query": {"bool": {
+                "should": [
+                    {"match": {"body": {"query": "commun", "fuzziness": 1}}},
+                    {"match": {"body": {"query": "garnet", "fuzziness": 1}}}
+                ],
+                "minimum_should_match": minimum_should_match
+            }}
+        })
+    };
+    let total = |minimum_should_match: u32| {
+        let request = parse_search_request(&body(minimum_should_match).to_string())
+            .expect("the request is valid");
+        run_search(&state, &indices, &request)
+            .hits
+            .total
+            .expect("tracked total")
+            .value
+    };
+    assert_eq!(
+        total(1),
+        union.len() as u64,
+        "one should clause matches: either family"
+    );
+    assert_eq!(
+        total(2),
+        intersection.len() as u64,
+        "two should clauses match: both families, not two expansions of one"
     );
 }
