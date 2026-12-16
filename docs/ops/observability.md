@@ -67,6 +67,35 @@ answering attempt took. They are diagnostics (`surch_dbg_` prefix): not part
 of the Elasticsearch surface, and their label values are closed sets — never
 an index name, a field name or query text.
 
+### 4.0 The switch: `SURCH_PHASE_METRICS`
+
+Per-phase attribution costs clocks — two monotonic clock reads per measured
+region, thousands of them in a term scan or a block walk. It is a benchmark
+instrument, not a production one, so the whole apparatus is behind one
+runtime switch:
+
+| `SURCH_PHASE_METRICS` | behaviour |
+| --- | --- |
+| unset, `0`, or an invalid value (**the default**) | nothing is accumulated, no timer reads a clock (here or in `surch-index`'s postings decode), and the only series of this section that is emitted is `surch_search_path_total{path}` |
+| `1` | the full per-path, per-phase attribution of 4.1 to 4.5 |
+
+The flag is read **once** at startup, like `SURCH_SOURCE_FETCH_PARALLEL`
+(`crates/surch-api/src/state.rs::phase_metrics_enabled`), and carried by
+`AppState`, so every worker thread of the search pool sees the same value.
+`SURCH_ORDERED_SORT`, `SURCH_SOURCE_FETCH_PROFILE`, `surch_score_ctx_load_us`,
+`surch_fuzzy_expand_us`, `surch_postings_decoded` and `surch_blocks_decoded`
+are **not** behind this switch: they predate Lot 0b and keep their names,
+units, unconditional recording and cost.
+
+With the switch off, a phase boundary costs one thread-local flag read — a
+load and a predictable branch. Nothing is read or written per document and
+nothing per posting: `surch-index` keeps its decode counters in ONE
+thread-local cell, so a decoded payload pays the same one read and one write
+it paid before Lot 0b and reads no clock, and the term scan reads the flag
+once per walk instead of tallying a term it does not need to report.
+`AppState::for_phase_metrics` (test only) flips the flag per state, so a test
+suite exercises both modes in parallel in one process.
+
 Units: time series are **microseconds** (`f64`), count series are **counts**,
 `surch_dbg_temp_bytes` is **bytes**. The exporter
 (`metrics-exporter-prometheus`) uses second-oriented default buckets, so read
@@ -77,10 +106,10 @@ not "it took 0 µs".
 
 ### 4.1 Answered path and refusals
 
-| series | type | labels | meaning |
-| --- | --- | --- | --- |
-| `surch_search_path_total` | counter | `path` | the path that ANSWERED, once per search request; `path="error"` when the request failed before any path produced a response |
-| `surch_search_fallback_total` | counter | `path`, `reason` | one count per fast-path refusal, by refusing path and reason |
+| series | type | labels | meaning | emitted when |
+| --- | --- | --- | --- | --- |
+| `surch_search_path_total` | counter | `path` | the path that ANSWERED, once per search request; `path="error"` when the request failed before any path produced a response | always, switch or not |
+| `surch_search_fallback_total` | counter | `path`, `reason` | one count per fast-path refusal, by refusing path and reason | `SURCH_PHASE_METRICS=1` |
 
 `path` is one of `sorted_match_all_top`, `doc_values_aggs`,
 `topk_exact_prefix`, `topk_search`, `topk_constant_match_all`,
@@ -103,7 +132,8 @@ per-attempt, the `surch_search_path_total` series is per-answered-request.
 
 ### 4.2 Per-path phases
 
-All of these carry the `path` label of the path executing the phase.
+All of these carry the `path` label of the path executing the phase, and
+all of them are emitted only with `SURCH_PHASE_METRICS=1` (4.0).
 
 | series | unit | meaning |
 | --- | --- | --- |
@@ -133,7 +163,8 @@ series. Nothing records a phase it did not run.
 ### 4.3 Request-level work (no `path` label)
 
 These belong to the resolver or the postings reader, which several paths
-share, so they are request totals rather than per-path figures.
+share, so they are request totals rather than per-path figures. Emitted only
+with `SURCH_PHASE_METRICS=1` (4.0).
 
 | series | unit | meaning |
 | --- | --- | --- |
@@ -195,16 +226,34 @@ labelled sample is the same region measured under the path:
 
 ### 4.6 Overhead
 
-Instrumentation is always on (the recorder is installed at startup, scraping
-is not required) and costs:
+The recorder is installed at startup regardless, but the attribution is
+**off** unless `SURCH_PHASE_METRICS=1`, so production pays for none of it.
 
-- two reads of the monotonic clock per phase per request;
+Switch OFF (default), per request:
+
+- one thread-local flag read per phase boundary and per instrumented call
+  site, which short-circuits before the clock: no `Instant::now()` in
+  `PhaseTimer`, `RecallTimer`, `FuzzyStepTimer` or in `surch-index`'s decode
+  and validate paths — nothing per posting, nothing per document;
+- no accumulator is created, so there is no thread-local `Phases` write, no
+  per-search histogram publication and no heap traffic;
+- in `surch-index`, a decoded payload still costs one thread-local read and
+  one write — the counters and the optional timing share a single cell, so
+  gating the clock adds no second lookup — and a term scan pays one flag read
+  per walk, not one counter per dictionary term;
+- one thread-local write plus one counter increment for
+  `surch_search_path_total{path}` — the series this lot keeps because it is
+  what names the path.
+
+Switch ON, per request:
+
+- two reads of the monotonic clock per measured phase;
 - a thread-local accumulator created per search and dropped at the end (no
   heap allocation, no per-document allocation);
-- at the end of the request, one atomic add per exported sample on the
-  Prometheus recorder;
+- at the end of the request, one atomic add per run phase on the Prometheus
+  recorder;
 - for postings, two clock reads per checked payload (`decode_ns`,
-  `validate_ns`) in `surch-index`.
+  `validate_ns`) and two per decoded block in `surch-index`.
 
 Work pushed to another thread is not attributed: a search that fans out is
 timed on the thread that flushes the request.

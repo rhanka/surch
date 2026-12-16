@@ -3352,7 +3352,9 @@ fn lot0b_assert_no_unknown_path(scrape: &str) {
 #[tokio::test]
 async fn lot0b_raw_keyword_sort_is_attributed_to_the_keyword_sort_path() {
     let docs = corpus(3000);
-    let state = build(Layout::SingleRamWithDeletes, &docs, &[]).await;
+    let state = build(Layout::SingleRamWithDeletes, &docs, &[])
+        .await
+        .for_phase_metrics(true);
     let indices = vec![INDEX.to_owned()];
     set_sorted_match_all_top_disabled_for_test(true);
     // The deces `rawsort` shape: a score query sorted by two `.raw`
@@ -3430,7 +3432,9 @@ async fn lot0b_raw_keyword_sort_is_attributed_to_the_keyword_sort_path() {
 #[tokio::test]
 async fn lot0b_score_path_keeps_its_own_recall_attribution() {
     let docs = corpus(300);
-    let state = build(Layout::SingleRamWithDeletes, &docs, &[]).await;
+    let state = build(Layout::SingleRamWithDeletes, &docs, &[])
+        .await
+        .for_phase_metrics(true);
     let indices = vec![INDEX.to_owned()];
     let prefix_query = json!({"bool": {"must": [{"function_score": {"query":
         {"bool": {"must": [{"prefix": {"DATE_NAISSANCE": "1950"}}]}}}}]}});
@@ -3472,7 +3476,9 @@ async fn lot0b_score_path_keeps_its_own_recall_attribution() {
 #[tokio::test]
 async fn lot0b_fallback_reasons_name_every_refusing_path() {
     let docs = corpus(300);
-    let state = build(Layout::SingleRamWithDeletes, &docs, &[]).await;
+    let state = build(Layout::SingleRamWithDeletes, &docs, &[])
+        .await
+        .for_phase_metrics(true);
     let indices = vec![INDEX.to_owned()];
     set_sorted_match_all_top_disabled_for_test(true);
     // `highlight` is refused by every top-K path: with a `.raw` sort the
@@ -3518,7 +3524,9 @@ async fn lot0b_fallback_reasons_name_every_refusing_path() {
 #[tokio::test]
 async fn lot0b_each_phase_is_attributed_to_the_path_that_ran_it() {
     let docs = corpus(400);
-    let state = build(Layout::MultiSegment, &docs, &[]).await;
+    let state = build(Layout::MultiSegment, &docs, &[])
+        .await
+        .for_phase_metrics(true);
     let indices = vec![INDEX.to_owned()];
     let body = json!({"query": {"prefix": {"DATE_NAISSANCE": "195"}}, "size": 10,
                       "sort": [{"DATE_NAISSANCE_NORM": {"order": "asc"}}],
@@ -3570,6 +3578,138 @@ async fn lot0b_each_phase_is_attributed_to_the_path_that_ran_it() {
         )
         .is_some_and(|bytes| bytes >= 1.0),
         "peak temporary bytes missing for the answering path: {scrape}"
+    );
+    lot0b_assert_no_unknown_path(&scrape);
+}
+
+// ---------------------------------------------------------------------------
+// CPU Lot 0b: the switch. Attribution is a benchmark instrument
+// (`SURCH_PHASE_METRICS=1`), so the production path must not pay for it.
+// ---------------------------------------------------------------------------
+
+/// Switch OFF — the production default: no phase histogram, no refusal
+/// counter, and `surch_search_path_total{path}` is the one attribution series
+/// still emitted, next to the metrics main already recorded.
+#[tokio::test]
+async fn lot0b_switch_off_keeps_the_path_counter_and_emits_no_phase() {
+    let docs = corpus(3000);
+    let state = build(Layout::SingleRamWithDeletes, &docs, &[])
+        .await
+        .for_phase_metrics(false);
+    let indices = vec![INDEX.to_owned()];
+    set_sorted_match_all_top_disabled_for_test(true);
+    // The same `.raw` shape the attribution tests use: it trips refusals and
+    // runs recall, scoring, sort keys, selection and hydration — every phase
+    // the ON path would record.
+    let body = json!({"track_total_hits": true, "size": 10, "from": 0, "min_score": 0,
+                      "query": {"bool": {"must": [{"match": {"SEXE": "F"}}]}},
+                      "sort": [{"NOM.raw": "asc"}, {"PRENOM.raw": "asc"}]});
+    let request = parse_search_request(&body.to_string()).expect("valid");
+    take_keyword_sort_topk_served_for_test();
+    let scrape = lot0b_scrape(|| {
+        run_search(&state, &indices, &request);
+    });
+    set_sorted_match_all_top_disabled_for_test(false);
+
+    assert_eq!(
+        take_keyword_sort_topk_served_for_test(),
+        1,
+        "the keyword-sort path must serve this shape: {body}"
+    );
+    // 1. The path counter survives the switch.
+    assert_eq!(
+        lot0b_series(
+            &scrape,
+            "surch_search_path_total{path=\"topk_keyword_sort\"}"
+        ),
+        Some(1.0),
+        "{scrape}"
+    );
+    // 2. No attribution series is emitted at all.
+    for series in [
+        "surch_search_fallback_total",
+        "surch_dbg_generic_recall_us",
+        "surch_dbg_recall_candidates",
+        "surch_dbg_candidates_before",
+        "surch_dbg_candidates_after",
+        "surch_dbg_source_verify_us",
+        "surch_dbg_source_verify_reads",
+        "surch_dbg_scoring_us",
+        "surch_dbg_sort_keys_us",
+        "surch_dbg_selection_us",
+        "surch_dbg_hydration_us",
+        "surch_dbg_temp_bytes",
+        "surch_dbg_postings_terms_visited",
+        "surch_dbg_postings_terms_accepted",
+        "surch_dbg_postings_visited",
+        "surch_dbg_postings_decode_us",
+        "surch_dbg_postings_validate_us",
+        "surch_dbg_fuzzy_expansions",
+        "surch_dbg_fuzzy_postings_union_us",
+        "surch_dbg_fuzzy_dedup_us",
+        "surch_dbg_fuzzy_tokens_union_us",
+        "surch_dbg_fuzzy_tokens_intersect_us",
+    ] {
+        assert!(
+            !scrape.contains(series),
+            "{series} must not be emitted with the switch off: {scrape}"
+        );
+    }
+    // 3. Main's metrics keep their names and their unconditional recording.
+    for series in [
+        "surch_score_ctx_load_us_sum",
+        "surch_fuzzy_expand_us_sum",
+        "surch_postings_decoded_sum",
+        "surch_blocks_decoded_sum",
+    ] {
+        assert!(
+            scrape.contains(series),
+            "{series} is a pre-Lot 0b metric and must keep being recorded: {scrape}"
+        );
+    }
+}
+
+/// The same shape under the switch ON records what OFF does not: the OFF test
+/// above would pass on an attribution that never worked, this one pins the
+/// difference to the switch alone.
+#[tokio::test]
+async fn lot0b_switch_on_records_what_the_off_path_omits() {
+    let docs = corpus(3000);
+    let state = build(Layout::SingleRamWithDeletes, &docs, &[])
+        .await
+        .for_phase_metrics(true);
+    let indices = vec![INDEX.to_owned()];
+    set_sorted_match_all_top_disabled_for_test(true);
+    let body = json!({"track_total_hits": true, "size": 10, "from": 0, "min_score": 0,
+                      "query": {"bool": {"must": [{"match": {"SEXE": "F"}}]}},
+                      "sort": [{"NOM.raw": "asc"}, {"PRENOM.raw": "asc"}]});
+    let request = parse_search_request(&body.to_string()).expect("valid");
+    let scrape = lot0b_scrape(|| {
+        run_search(&state, &indices, &request);
+    });
+    set_sorted_match_all_top_disabled_for_test(false);
+
+    assert_eq!(
+        lot0b_series(
+            &scrape,
+            "surch_search_path_total{path=\"topk_keyword_sort\"}"
+        ),
+        Some(1.0),
+        "{scrape}"
+    );
+    for series in ["surch_dbg_generic_recall_us", "surch_dbg_sort_keys_us"] {
+        assert_eq!(
+            lot0b_series(
+                &scrape,
+                &format!("{series}_count{{path=\"topk_keyword_sort\"}}")
+            ),
+            Some(1.0),
+            "{series} must be recorded with the switch on: {scrape}"
+        );
+    }
+    assert!(
+        scrape.contains("surch_search_fallback_total"),
+        "refusals must be counted with the switch on: {scrape}"
     );
     lot0b_assert_no_unknown_path(&scrape);
 }

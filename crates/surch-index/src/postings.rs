@@ -2848,15 +2848,33 @@ fn decode_block_dir_entries(bytes: &[u8], count: usize) -> Option<Vec<BlockDirEn
 pub struct PostingsDecodeWork {
     pub postings: u64,
     pub blocks: u64,
-    /// Wall time spent decoding payloads, in nanoseconds.
+}
+
+/// Wall time of the decode and validate steps of the current thread, in
+/// nanoseconds. Collected only when [`PostingsDecodeWork::measure_profiled`]
+/// armed it (CPU Lot 0b): every clock read of the decode path is behind that
+/// gate, so the production path reads no clock at all.
+#[derive(Clone, Copy, Default)]
+pub struct PostingsDecodeTiming {
+    /// Time spent decoding payloads.
     pub decode_ns: u64,
-    /// Wall time spent re-encoding payloads to check their canonical shape,
-    /// in nanoseconds.
+    /// Time spent re-encoding payloads to check their canonical shape.
     pub validate_ns: u64,
 }
 
+/// The accumulator of the current thread: the counters above, plus the timing
+/// when [`PostingsDecodeWork::measure_profiled`] armed it. ONE cell on purpose
+/// — a decoded payload then costs one read and one write, exactly what CPU
+/// Lot 0b's predecessor paid. A second cell for the timing would tax every
+/// payload of a range walk for a clock nobody asked for.
+#[derive(Clone, Copy, Default)]
+struct DecodeState {
+    work: PostingsDecodeWork,
+    timing: Option<PostingsDecodeTiming>,
+}
+
 thread_local! {
-    static DECODE_WORK: std::cell::Cell<Option<PostingsDecodeWork>> = const {
+    static DECODE: std::cell::Cell<Option<DecodeState>> = const {
         std::cell::Cell::new(None)
     };
 }
@@ -2864,57 +2882,95 @@ thread_local! {
 impl PostingsDecodeWork {
     /// Measure a synchronous operation without collecting work on other threads.
     pub fn measure<T>(operation: impl FnOnce() -> T) -> (T, Self) {
-        struct Restore(Option<PostingsDecodeWork>);
+        let (result, work, _) = Self::measure_profiled(false, operation);
+        (result, work)
+    }
+
+    /// [`Self::measure`], plus the decode and validate wall time when `timed`
+    /// is set. With `timed` false this is [`Self::measure`] exactly: no clock
+    /// is read on the decode path and the timing is never armed.
+    pub fn measure_profiled<T>(
+        timed: bool,
+        operation: impl FnOnce() -> T,
+    ) -> (T, Self, PostingsDecodeTiming) {
+        struct Restore(Option<DecodeState>);
         impl Drop for Restore {
             fn drop(&mut self) {
-                let inner = DECODE_WORK.replace(self.0);
-                if let Some(inner) = inner {
-                    record_decoded(inner);
+                if let Some(inner) = DECODE.replace(self.0) {
+                    record_decoded(inner.work.postings, inner.work.blocks);
                 }
             }
         }
-        let _restore = Restore(DECODE_WORK.replace(Some(Self::default())));
+        let armed = DecodeState {
+            work: PostingsDecodeWork::default(),
+            timing: timed.then(PostingsDecodeTiming::default),
+        };
+        let _restore = Restore(DECODE.replace(Some(armed)));
         let result = operation();
-        (result, DECODE_WORK.get().unwrap_or_default())
+        let collected = DECODE.get().unwrap_or(armed);
+        (result, collected.work, collected.timing.unwrap_or_default())
     }
 }
 
-fn record_decoded(work: PostingsDecodeWork) {
-    if let Some(mut outer) = DECODE_WORK.get() {
-        outer.postings += work.postings;
-        outer.blocks += work.blocks;
-        outer.decode_ns += work.decode_ns;
-        outer.validate_ns += work.validate_ns;
-        DECODE_WORK.set(Some(outer));
-    }
-}
-
-/// Add one decoded payload to the current thread's counters.
-fn record_decoded_payload(postings: u64, blocks: u64, decode_ns: u64) {
-    if let Some(mut work) = DECODE_WORK.get() {
+fn record_decoded(postings: u64, blocks: u64) {
+    if let Some(DecodeState { mut work, timing }) = DECODE.get() {
         work.postings += postings;
         work.blocks += blocks;
-        work.decode_ns += decode_ns;
-        DECODE_WORK.set(Some(work));
+        DECODE.set(Some(DecodeState { work, timing }));
     }
 }
 
-/// Add one validation pass to the current thread's counters.
-fn record_validated(validate_ns: u64) {
-    if let Some(mut work) = DECODE_WORK.get() {
-        work.validate_ns += validate_ns;
-        DECODE_WORK.set(Some(work));
+/// The decode clock of one payload, read ONLY when the timing is armed. The
+/// accumulator is handed back so the payload pays one thread-local read
+/// before the decode and one write after it, armed or not.
+#[inline]
+fn decode_clock(state: Option<DecodeState>) -> Option<std::time::Instant> {
+    state.and_then(|state| state.timing.map(|_| std::time::Instant::now()))
+}
+
+/// Credit one decoded payload — and the validation that followed it, when it
+/// was measured — to the accumulator [`decode_clock`] read.
+fn record_payload(
+    state: Option<DecodeState>,
+    postings: u64,
+    blocks: u64,
+    decode_started: Option<std::time::Instant>,
+    validate_started: Option<std::time::Instant>,
+) {
+    let Some(mut state) = state else {
+        return;
+    };
+    state.work.postings += postings;
+    state.work.blocks += blocks;
+    if let Some(timing) = state.timing.as_mut() {
+        if let Some(started) = decode_started {
+            timing.decode_ns += elapsed_ns(started);
+        }
+        if let Some(started) = validate_started {
+            timing.validate_ns += elapsed_ns(started);
+        }
     }
+    DECODE.set(Some(state));
+}
+
+fn elapsed_ns(started: std::time::Instant) -> u64 {
+    started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
 }
 
 fn decode_term_payload(
     bytes: &[u8],
     count: usize,
 ) -> std::result::Result<(Vec<u32>, Vec<u32>), PostingsReadError> {
-    let started = std::time::Instant::now();
+    let state = DECODE.get();
+    let started = decode_clock(state);
     let decoded = decode_postings_blocked(bytes, count).map_err(|_| PostingsReadError::Corrupt)?;
-    let ns = started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
-    record_decoded_payload(count as u64, count.div_ceil(BLOCK_SIZE) as u64, ns);
+    record_payload(
+        state,
+        count as u64,
+        count.div_ceil(BLOCK_SIZE) as u64,
+        started,
+        None,
+    );
     Ok(decoded)
 }
 
@@ -2926,10 +2982,20 @@ fn decode_postings_payload_checked(
     bytes: &[u8],
     postings_count: usize,
 ) -> core::result::Result<(Vec<u32>, Vec<u32>), PostingsReadError> {
-    let (doc_ids, freqs) = decode_term_payload(bytes, postings_count)?;
-    let started = std::time::Instant::now();
-    validate_postings_encoding(bytes, &doc_ids, &freqs)?;
-    record_validated(started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
+    let state = DECODE.get();
+    let decode_started = decode_clock(state);
+    let (doc_ids, freqs) =
+        decode_postings_blocked(bytes, postings_count).map_err(|_| PostingsReadError::Corrupt)?;
+    let validate_started = decode_started.map(|_| std::time::Instant::now());
+    let validated = validate_postings_encoding(bytes, &doc_ids, &freqs);
+    record_payload(
+        state,
+        postings_count as u64,
+        postings_count.div_ceil(BLOCK_SIZE) as u64,
+        decode_started,
+        validate_started,
+    );
+    validated?;
     Ok((doc_ids, freqs))
 }
 
@@ -4890,12 +4956,12 @@ impl<'seg> DiskPostingsCursor<'seg> {
             let Ok(block_bytes) = self.segment.read_checked(block_offset, block_len) else {
                 return Err(PostingsReadError::Corrupt);
             };
-            let block_started = std::time::Instant::now();
+            let state = DECODE.get();
+            let block_started = decode_clock(state);
             let Ok((doc_ids, freqs)) = decode_block(&block_bytes, entry.count as usize) else {
                 return Err(PostingsReadError::Corrupt);
             };
-            let block_ns = block_started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
-            record_decoded_payload(u64::from(entry.count), 1, block_ns);
+            record_payload(state, u64::from(entry.count), 1, block_started, None);
             if !self.decoded_block_matches_directory(entry, &doc_ids, &freqs) {
                 // Un bloc chargé doit confirmer ses deux bornes, son
                 // count et son ordre strict. Sans ces preuves, une

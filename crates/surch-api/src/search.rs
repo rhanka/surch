@@ -3013,15 +3013,33 @@ pub(crate) fn run_search_with_context(
     request: &SearchRequest,
     execution: Option<&ExecutionContext>,
 ) -> Result<SearchResponse, OpenSearchError> {
-    // Lot 0b: one request-scoped accumulator, flushed before the response
-    // leaves — an error still reports the phases it measured.
-    let scope = search_phases::begin();
-    let (response, decoded) = surch_index::postings::PostingsDecodeWork::measure(|| {
-        run_search_paths(state, indices, request, execution)
-    });
-    if let Some(phases) = search_phases::collected() {
-        search_phases::flush(&phases, decoded);
+    struct RestorePhases(Option<SearchWork>);
+    impl Drop for RestorePhases {
+        fn drop(&mut self) {
+            SEARCH_PHASES.set(self.0);
+        }
     }
+    // The legacy accumulator of `surch_score_ctx_load_us` and
+    // `surch_fuzzy_expand_us`: unchanged from main, armed and recorded on
+    // every request whatever `SURCH_PHASE_METRICS` says.
+    let restore = RestorePhases(SEARCH_PHASES.replace(Some(SearchWork::default())));
+    // Lot 0b attribution: armed ONLY when the request asked for it, so the
+    // production path reads no clock and accumulates nothing.
+    let attribution = state.phase_metrics();
+    let scope = search_phases::begin(attribution);
+    let (response, decoded, timing) =
+        surch_index::postings::PostingsDecodeWork::measure_profiled(attribution, || {
+            run_search_paths(state, indices, request, execution)
+        });
+    let legacy = SEARCH_PHASES.get().unwrap_or_default();
+    drop(restore);
+    metrics::histogram!("surch_score_ctx_load_us").record(legacy.score_ctx_load_us);
+    metrics::histogram!("surch_fuzzy_expand_us").record(legacy.fuzzy_expand_us);
+    metrics::histogram!("surch_postings_decoded").record(decoded.postings as f64);
+    metrics::histogram!("surch_blocks_decoded").record(decoded.blocks as f64);
+    // `surch_search_path_total` is counted here, before `response?`, so a
+    // request that failed still names the path that did not answer.
+    search_phases::finish(timing);
     drop(scope);
     let mut response = response?;
     // L2b: `size: 0` runs ES's `EmptyTopDocsCollectorContext`, whose max
@@ -3033,11 +3051,53 @@ pub(crate) fn run_search_with_context(
     Ok(response)
 }
 
+/// The two legacy phase timings of the campaign, `f64` microseconds, exactly
+/// as on main: `SearchPhaseTimer` is armed whenever a search runs, so these
+/// keep their unconditional recording and their cost.
+#[derive(Clone, Copy, Default)]
+struct SearchWork {
+    score_ctx_load_us: f64,
+    fuzzy_expand_us: f64,
+}
+
+thread_local! {
+    static SEARCH_PHASES: std::cell::Cell<Option<SearchWork>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
+pub(crate) struct SearchPhaseTimer {
+    start: Option<Instant>,
+    field: fn(&mut SearchWork) -> &mut f64,
+}
+
+impl SearchPhaseTimer {
+    fn start(field: fn(&mut SearchWork) -> &mut f64) -> Self {
+        Self {
+            start: SEARCH_PHASES.get().map(|_| Instant::now()),
+            field,
+        }
+    }
+
+    pub(crate) fn fuzzy_expand() -> Self {
+        Self::start(|work| &mut work.fuzzy_expand_us)
+    }
+}
+
+impl Drop for SearchPhaseTimer {
+    fn drop(&mut self) {
+        if let (Some(start), Some(mut work)) = (self.start, SEARCH_PHASES.get()) {
+            *(self.field)(&mut work) += start.elapsed().as_secs_f64() * 1e6;
+            SEARCH_PHASES.set(Some(work));
+        }
+    }
+}
+
 // Lot 0b: the phase accumulators and their timers live in
-// [`crate::search_phases`]; `SearchPhaseTimer` stays reachable here because
-// the frozen scorer (`search_score_main`) and the fuzzy resolver (`state`)
-// name it through `super::*` / `crate::search`.
-pub(crate) use crate::search_phases::{FallbackReason, SearchPath, SearchPhaseTimer};
+// [`crate::search_phases`]; the frozen scorer (`search_score_main`) and the
+// fuzzy resolver (`state`) name their counters through `super::*` /
+// `crate::search`.
+pub(crate) use crate::search_phases::{FallbackReason, SearchPath};
 
 use crate::search_phases::{refuse, Phase, PhaseTimer};
 

@@ -460,6 +460,9 @@ struct Run {
 
 async fn run(state: &AppState, body: &str, mode: Mode) -> Run {
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    // Lot 0b: this harness reads the phase attribution, so it arms the switch
+    // itself — the suite runs with `SURCH_PHASE_METRICS` off.
+    let state = &state.for_phase_metrics(true);
     let _ = WORK.take();
     MODE.set(mode);
     let wall = Instant::now();
