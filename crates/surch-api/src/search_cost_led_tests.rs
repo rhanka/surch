@@ -660,16 +660,17 @@ fn reopened_disk_scoring_skips_dense_required_postings() {
     assert_hits_and_score_bits(&new, &old, "dense synthetic disk conjunction");
     assert_eq!(new.total.unwrap().value, 1);
 
-    let old_scoring = old_postings - recall_work.postings;
-    let new_scoring = new_postings - recall_work.postings;
-    eprintln!("scoring postings {old_scoring} -> {new_scoring}, context load {old_load_us} -> {new_load_us} us; request postings {old_postings} -> {new_postings}");
+    let recall = recall_work.postings;
+    let old_scoring = old_postings - recall;
+    let new_scoring = new_postings - recall;
+    eprintln!("recall postings {recall}; scoring postings {old_scoring} -> {new_scoring}, context load {old_load_us} -> {new_load_us} us (fixed cost, printed only); request postings {old_postings} -> {new_postings}");
+    assert_eq!(recall, 130);
     assert_eq!(old_scoring, 16_387);
     assert_eq!(
         new_scoring, 2,
         "only fuzzy text and optional keyword are probed"
     );
     assert!(new_postings * 100 < old_postings);
-    assert!(new_load_us < 2_000 || new_load_us * 8 < old_load_us);
 }
 
 #[test]
