@@ -5,8 +5,8 @@ and PR #51 (`89f893a`): Lot 0b served-path accounting, Lot 6a verified
 per-block postings visitor and Lot 4a certified lexical range column, with
 Lot 6b (PR #50) parked as a draft. Base-images packaging, Elasticsearch 7
 write-surface and bench-script portability work stand as recorded through
-PR #45 (`df87a22`), and CPU Lot 5d is open as PR #41. Earlier track entries
-retain their original evidence.
+PR #45 (`df87a22`), and CPU Lot 5c/5d merged on 2026-12-15 as PR #41
+(`f4451bd`). Earlier track entries retain their original evidence.
 
 This is the live conductor plan for Surch. It tracks the repo by the
 official tracks A-E and points to branch-level plans under `plan/`.
@@ -72,9 +72,9 @@ single-threaded status loops advanced too little per user turn.
   in matchID on a node half the memory; lives on `main`; detailed plan:
   `plan/mvp-matchid.md`. This is the priority line.
 - [ ] Search CPU and execution: completed lots are on `main` through
-  `89f893a`, including Lots 0b, 6a and 4a; Lot 5d is open as PR #41 on
-  `lot5c-fuzzy-profile`, Lot 6b is parked as draft PR #50, and PR #39
-  stays draft until #41 lands. Detailed plans:
+  `89f893a`, including Lots 0b, 6a and 4a; Lots 5c and 5d merged on
+  2026-12-15 as PR #41 (`f4451bd`), Lot 6b is parked as draft PR #50, and
+  PR #39 stays draft. Detailed plans:
   [CPU per request](plan/cpu-per-request.md) and
   [search execution](plan/exec-lot.md).
 - [ ] Packaging base images: merged on `main` through PR #42 and PR #45,
