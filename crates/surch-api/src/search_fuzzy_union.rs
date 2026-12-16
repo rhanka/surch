@@ -62,11 +62,24 @@
 //!
 //! A sparse token holds ONE id vector of its own postings — 4 bytes per
 //! posting, the size the frozen reduction's concatenation had, without its
-//! per-term copies. The accumulator reserves the token's summed df once and
-//! never grows, so no block reallocates; the regime thresholds bound that
-//! buffer anyway (`max_doc / 32` postings above, `within` of at most
-//! 65 536 candidates on the probe side: 3.45 MiB and 256 KiB at 28.9 M
-//! documents).
+//! per-term copies. [`sparse_capacity`] reserves it up front, but the two
+//! sparse regimes do not get the same guarantee out of that reservation:
+//!
+//! * the append regime hands every block to the vector unfiltered, so the
+//!   reservation IS the token's summed df and the vector never grows. The
+//!   regime's own threshold bounds it: `max_doc / 32` postings, 3.45 MiB at
+//!   28.9 M documents.
+//! * the probe regime reserves `min(summed_df, within.len())` — at most the
+//!   65 536 candidates of `within`, 256 KiB — but appends one restricted list
+//!   per expansion, each up to `min(df_term, within.len())`. A probed token
+//!   therefore holds up to `min(summed_df, terms · within.len())` ids and its
+//!   vector GROWS past the reservation, reallocating (by doubling, so the
+//!   allocated buffer can reach twice the ids it holds). With
+//!   `max_expansions` at its default 50 that ceiling is 50 × 256 KiB ≈
+//!   12.5 MiB of ids, and this regime bounds neither factor: a `within`
+//!   dwarfed by the postings is exactly what it selects for. The reservation
+//!   is a first guess of the result size, never a cap — only the summed df
+//!   bounds what the vector can hold.
 //!
 //! # Exactness
 //!
@@ -80,6 +93,15 @@
 //! it. The regime is a cost decision; it never changes the candidate set
 //! observably, and `documents_for_fuzzy_prepared_main_checked` keeps the frozen
 //! reduction available so the parity tests drive both over the same expansions.
+//!
+//! Ids at or past `max_doc` are the one membership the shapes could disagree
+//! on: a dense bitmap DROPS them ([`DocBitSet::insert_block`], which is
+//! [`DocBitSet::insert`] per block), while an id vector keeps whatever the
+//! postings or the `within` list held, and a sparse side folded into a dense
+//! one loses them there or to [`DocBitSet::contains`]. Such an id names no
+//! document — `max_doc` is `next_doc_id`, the first free slot — so the
+//! difference is unobservable in a result; it only means a dense clause bounds
+//! its members by the address range and a sparse clause does not.
 
 use surch_index::document_index::DocumentIndex;
 use surch_index::postings::PostingsReadError;

@@ -444,6 +444,14 @@ impl DocBitSet {
     /// order is still correct (the OR is idempotent, the count is raised only
     /// by the bits that were absent); ascending is the order the visitor
     /// guarantees and the one the grouping exploits.
+    ///
+    /// Ids at or past `len` are DROPPED, word by word as [`Self::insert`]
+    /// drops them: `len` is the index's `next_doc_id`, so such an id names no
+    /// document and has no bit to set. A dense fuzzy union is therefore the
+    /// only reduction that filters them — the id vectors of the sparse
+    /// regimes keep whatever the postings or the `within` list held, and lose
+    /// it only when a bitmap takes them over (the bound `state::fuzzy_union`
+    /// states from the search side).
     pub fn insert_block(&mut self, docs: &[u32]) {
         let mut start = 0;
         while start < docs.len() {
