@@ -204,6 +204,59 @@ async fn version_shape_sorted_top_is_es_byte_identical_on_both_paths() {
     );
 }
 
+// es-source-derived: `track_scores` (SearchSourceBuilder.trackScores) keeps
+// the field-sorted collector scoring, so every returned hit writes its
+// `_score` and `max_score` is the best score of the returned page
+// (TopDocsCollectorContext.java:278-292, SearchPhaseController.java:384-392,
+// `TopScoreDocCollector.topDocs`); without it both are `null`. The
+// `match_all` documents all score its 1.0 boost.
+#[tokio::test]
+async fn track_scores_with_a_field_sort_writes_the_page_scores() {
+    let router = deces_router().await;
+    let tracked = format!(
+        concat!(
+            r#"{{"took":0,"timed_out":false,{shards},"hits":{{"total":{{"value":3,"relation":"eq"}},"#,
+            r#""max_score":1.0,"hits":[{{"_index":"deces","_id":"d2","_score":1.0,"_source":{d2},"#,
+            r#""sort":["2020 m03","20200310"]}}]}}}}"#
+        ),
+        shards = SHARDS,
+        d2 = D2
+    );
+    let body = search(
+        &router,
+        r#"{"query":{"bool":{"must":[{"match_all":{}}]}},"sort":[{"SOURCE":"desc"},{"DATE_DECES.raw":"desc"}],"size":1,"track_scores":true}"#,
+    )
+    .await;
+    assert_eq!(body, tracked);
+
+    // The same request through the general path (`min_score` makes the walk
+    // decline): identical bytes.
+    let general = search(
+        &router,
+        r#"{"query":{"bool":{"must":[{"match_all":{}}]}},"sort":[{"SOURCE":"desc"},{"DATE_DECES.raw":"desc"}],"size":1,"track_scores":true,"min_score":0}"#,
+    )
+    .await;
+    assert_eq!(general, tracked);
+
+    // `track_scores: false` answers the default shape: no `_score`, no
+    // `max_score`.
+    let untracked = format!(
+        concat!(
+            r#"{{"took":0,"timed_out":false,{shards},"hits":{{"total":{{"value":3,"relation":"eq"}},"#,
+            r#""max_score":null,"hits":[{{"_index":"deces","_id":"d2","_score":null,"_source":{d2},"#,
+            r#""sort":["2020 m03","20200310"]}}]}}}}"#
+        ),
+        shards = SHARDS,
+        d2 = D2
+    );
+    let body = search(
+        &router,
+        r#"{"query":{"bool":{"must":[{"match_all":{}}]}},"sort":[{"SOURCE":"desc"},{"DATE_DECES.raw":"desc"}],"size":1,"track_scores":false}"#,
+    )
+    .await;
+    assert_eq!(body, untracked);
+}
+
 // es-source-derived: SearchSourceBuilder `_source` includes are applied by
 // `SourceFilter.filterBytes` (search/lookup/SourceFilter.java:63-107): a
 // Jackson filtering copy of the stored bytes, so the kept keys come out in

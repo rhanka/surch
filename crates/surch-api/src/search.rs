@@ -46,6 +46,18 @@ pub struct SearchRequest {
     pub sort: Vec<SortClause>,
     pub highlight: Option<HighlightRequest>,
     pub min_score: Option<f64>,
+    /// CPU Lot 3a: ES `track_scores`. Accepted by
+    /// [`ES_SEARCH_BODY_KEYS`] and then dropped until Lot 3a. With a field
+    /// sort ES computes no score, so `_score` and `max_score` are `null`
+    /// unless this is `true` (`TopDocsCollectorContext.java:278-292`).
+    pub track_scores: Option<bool>,
+    /// CPU Lot 3a review (P1-1): the score-consuming keys the body declared
+    /// that Surch accepts and does not implement — a subset of
+    /// [`UNCONSUMED_SCORE_KEYS`], in that order. They are recorded because a
+    /// request carrying one reads `_score` in ES's pipeline, so it must keep
+    /// the pre-lot scoring behaviour instead of the score-free shortcut
+    /// ([`score_demand`]).
+    pub unconsumed_score_keys: Vec<&'static str>,
     /// A12.1: declared aggregations. Today only `terms` aggs are
     /// honoured; the parser rejects every other type with an explicit
     /// "phase 2" error so the wire shape stays diagnosable.
@@ -162,10 +174,26 @@ pub enum CalendarInterval {
 const DEFAULT_TERMS_AGG_SIZE: usize = 10;
 
 /// Single OpenSearch `sort` clause.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// CPU Lot 3a: the clause keeps every option Surch honours instead of
+/// re-deriving it later. `missing`, `mode` and `unmapped_type` were
+/// parsed away (or silently ignored), which made "no score consumer"
+/// claims unsound: an option thrown away at parse time cannot be proven
+/// unobservable.
+#[derive(Clone, Debug, PartialEq)]
 pub struct SortClause {
     pub field: String,
     pub order: SortOrder,
+    /// ES `missing`: how a document without a value for the field sorts.
+    /// `_last` unless the request says otherwise.
+    pub missing: SortMissing,
+    /// ES `mode`: how a multi-valued field reduces to its sort key.
+    /// Absent means ES's per-order default (`min` ascending, `max`
+    /// descending).
+    pub mode: Option<SortMode>,
+    /// ES `unmapped_type`: the type the clause sorts as when the index
+    /// does not map the field.
+    pub unmapped_type: Option<FieldType>,
 }
 
 /// Direction component of a `sort` clause.
@@ -173,6 +201,41 @@ pub struct SortClause {
 pub enum SortOrder {
     Asc,
     Desc,
+}
+
+/// ES `missing` (`SortBuilder.MISSING_FIELD`): the two sentinels keep a
+/// document without a value on one side whatever the order, and a custom
+/// value is compared as if the document carried it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum SortMissing {
+    /// `_first`: before every document with a value, in both directions.
+    First,
+    /// `_last`: after every document with a value, in both directions
+    /// (ES's default).
+    #[default]
+    Last,
+    /// A JSON value the absent document is ordered and reported as.
+    Value(Value),
+}
+
+/// ES `sort.mode`: the reduction of a multi-valued field to its sort key.
+/// The aggregate modes (`avg`, `sum`, `median`) are refused at parse time
+/// — Surch computes no such key, and answering the default order for them
+/// would be a silent wrong order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortMode {
+    Min,
+    Max,
+}
+
+impl SortMode {
+    /// The reduction ES applies when the clause declares no `mode`.
+    fn default_for(order: SortOrder) -> Self {
+        match order {
+            SortOrder::Asc => SortMode::Min,
+            SortOrder::Desc => SortMode::Max,
+        }
+    }
 }
 
 /// Boolean combination of analyzed query tokens for `match`/`multi_match`.
@@ -2694,6 +2757,10 @@ mod range_ordinal_tests;
 mod cost_led_tests;
 
 #[cfg(test)]
+#[path = "search_score_demand_tests.rs"]
+mod score_demand_tests;
+
+#[cfg(test)]
 #[path = "search_fuzzy_union_tests.rs"]
 mod fuzzy_union_tests;
 
@@ -3455,7 +3522,14 @@ fn run_search_paths(
     let max_score = if default_sort {
         compute_max_score(&matched_documents, scoring_enabled)
     } else {
-        None
+        let from = usize::try_from(request.from.unwrap_or(0)).unwrap_or(usize::MAX);
+        let size = usize::try_from(request.size.unwrap_or(10)).unwrap_or(usize::MAX);
+        let page = matched_documents
+            .iter()
+            .skip(from)
+            .take(size)
+            .map(|document| document.score);
+        tracked_max_score(request, page)
     };
     let total = matched_documents.len() as u64;
     let aggregations = compute_aggregations(
@@ -4479,6 +4553,13 @@ fn run_sorted_match_all_top(
         if clause.field == "_score" || resolved.field_type != FieldType::Keyword {
             return Ok(refuse(FallbackReason::SortFieldUnsupported));
         }
+        // CPU Lot 3a: the walk emits a document after every document that
+        // has a term, and orders a multi-valued field by its ascending
+        // term (`mode: min`). Any other `missing` or `mode` is the
+        // keyword-sort path's or the reference path's job.
+        if clause.missing != SortMissing::Last || clause.mode.is_some() {
+            return Ok(refuse(FallbackReason::SortOptionUnsupported));
+        }
     }
     let Ok(from) = usize::try_from(request.from.unwrap_or(0)) else {
         return Ok(refuse(FallbackReason::WindowTooLarge));
@@ -4530,24 +4611,42 @@ fn run_sorted_match_all_top(
         }
     }
 
+    // `match_all` (or no query) scores every document the same constant
+    // (`MatchAllDocsQuery` + `ConstantScoreScorer`), so a `track_scores`
+    // request is answered without scoring anything: hits and `max_score`
+    // carry that constant.
+    let tracked_score = request.track_scores == Some(true);
+    let constant_score = match request.query.as_ref() {
+        Some(query) => constant_match_all_score(query).unwrap_or(1.0),
+        None => 1.0,
+    };
     let hits: Vec<Value> = walk
         .out
         .into_iter()
         .skip(from)
         .take(size)
         .map(|(document, values)| {
-            let mut hit = build_hit(&document, request.source.as_ref(), None, None, None);
+            let mut hit = build_hit(
+                &document,
+                request.source.as_ref(),
+                tracked_score.then_some(constant_score),
+                None,
+                None,
+            );
             append_sort_values(&mut hit, values);
             hit
         })
         .collect();
     let total = state.document_count(index);
     let total_summary = resolve_total_hits(total, request.track_total_hits.as_ref());
-    Ok(Some(build_search_response_with_total(
+    let max_score = tracked_max_score(request, hits.iter().map(|_| constant_score));
+    let mut response = build_search_response_with_total(
         hits,
         total_summary,
         started_at.elapsed().as_millis() as u64,
-    )))
+    );
+    response.hits.max_score = max_score;
+    Ok(Some(response))
 }
 
 /// State of [`run_sorted_match_all_top`]'s depth-first term walk.
@@ -4760,6 +4859,188 @@ fn run_topk_search(
 fn is_default_score_sort(sort: &[SortClause]) -> bool {
     sort.is_empty()
         || (sort.len() == 1 && sort[0].field == "_score" && sort[0].order == SortOrder::Desc)
+}
+
+/// Whether a field-sorted request reports its scores (CPU Lot 3a): ES
+/// computes none for a field sort, so `_score` is written only when a
+/// `_score` clause is part of the sort or the request sets
+/// `track_scores: true` (`SearchPhaseController.java:384-392, 421-428`).
+fn reports_field_sort_score(request: &SearchRequest) -> bool {
+    request.track_scores == Some(true) || request.sort.iter().any(|clause| clause.field == "_score")
+}
+
+/// The body keys that read `_score` in ES's search pipeline and that Surch
+/// accepts through [`ES_SEARCH_BODY_KEYS`] without implementing: `explain`
+/// attaches `_explanation` to every hit, `rescore` re-scores the returned
+/// window with its own query, `collapse` groups hits on a field value,
+/// `search_after` pages from a cursor whose values include the score of the
+/// last hit, `profile` reports the scorer's own timings, `suggest` builds
+/// completion candidates from a query, `script_fields` evaluates scripts
+/// that may read `_score`.
+///
+/// None of them is implemented, so a request declaring one is still answered
+/// as if it were absent — but it is answered with the pre-lot scoring
+/// behaviour, never by a path that skipped the scoring such a key would
+/// have read (CPU Lot 3a review P1-1, [`score_demand`]).
+const UNCONSUMED_SCORE_KEYS: &[&str] = &[
+    "explain",
+    "rescore",
+    "collapse",
+    "search_after",
+    "profile",
+    "suggest",
+    "script_fields",
+];
+
+/// `max_score` of a field-sorted answer whose scores are tracked: the best
+/// score of the page it returned, the rule
+/// `docs/wp-d-matchid/l2b-response-shapes.md` already applies to a scroll
+/// page. `None` when nothing is tracked — ES leaves `max_score` `NaN` ->
+/// `null` for a field sort without `track_scores`
+/// (TopDocsCollectorContext.java:278-292).
+fn tracked_max_score(request: &SearchRequest, page: impl Iterator<Item = f64>) -> Option<f64> {
+    if request.track_scores != Some(true) || is_default_score_sort(&request.sort) {
+        return None;
+    }
+    page.reduce(|best, score| if score > best { score } else { best })
+}
+
+/// What a request asks the scorer for (CPU Lot 3b), decided once per
+/// request so every path agrees on who reads the score:
+///
+/// - [`ScoreDemand::RequiredForSelection`]: the score decides which
+///   documents are returned or in what order — a score sort, a `_score`
+///   clause among the sort clauses, or `min_score` (ES drops the documents
+///   below it before the sort, so every candidate is scored).
+/// - [`ScoreDemand::Returned`]: nobody selects on the score, but the
+///   returned hits report it (`track_scores: true` on a field sort). Only
+///   the page is scored.
+/// - [`ScoreDemand::None`]: a field sort with no consumer at all. No
+///   scorer is prepared, no score buffer is filled, and `_score` /
+///   `max_score` stay `null` (ES's shape, `TopDocsCollectorContext.java:
+///   278-292`).
+///
+/// A new consumer of the score MUST be added here; a consumer this
+/// decision does not know about would silently read a score that was
+/// never computed. The consumers Surch implements are named above; a
+/// request carrying any of [`UNCONSUMED_SCORE_KEYS`] (`explain`, `rescore`,
+/// `collapse`, `search_after`, `profile`, `suggest`, `script_fields`) is
+/// forced to [`ScoreDemand::RequiredForSelection`], the pre-lot behaviour
+/// (every candidate scored), because ES reads the score through those keys.
+/// They remain unimplemented: `search_after` still returns the first page,
+/// `explain` still attaches no `_explanation`, `collapse` still returns
+/// every match, `rescore` / `profile` / `suggest` / `script_fields` are
+/// still ignored. Closing one of those gaps means implementing it here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScoreDemand {
+    None,
+    Returned,
+    RequiredForSelection,
+}
+
+fn score_demand(request: &SearchRequest) -> ScoreDemand {
+    // CPU Lot 3a review (P1-1): a declared consumer Surch does not
+    // implement reads the score in ES, so it keeps the pre-lot scoring.
+    if !request.unconsumed_score_keys.is_empty() {
+        return ScoreDemand::RequiredForSelection;
+    }
+    if is_default_score_sort(&request.sort) {
+        return ScoreDemand::RequiredForSelection;
+    }
+    if request.min_score.is_some() || request.sort.iter().any(|clause| clause.field == "_score") {
+        return ScoreDemand::RequiredForSelection;
+    }
+    if request.track_scores == Some(true) {
+        return ScoreDemand::Returned;
+    }
+    ScoreDemand::None
+}
+
+/// The score of every id, aligned with `ids` (ascending internal id).
+/// `None` when the reader cannot answer for this request — the caller
+/// declines to the reference path, which reads the index once and scores
+/// everything.
+fn score_internal_ids(
+    state: &AppState,
+    index: &str,
+    query: &SearchQuery,
+    ctx: &CandidateCtx<'_>,
+    snapshot: Option<ScoringPostingsSnapshot>,
+    ids: &[u32],
+) -> Result<Option<Vec<f64>>, OpenSearchError> {
+    if ids.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    state.with_search_reader(
+        index,
+        |reader| -> Result<Option<Vec<f64>>, OpenSearchError> {
+            let Some(reader) = reader else {
+                return Ok(None);
+            };
+            // P1-4: a failed exact-prefix read propagates as the 500.
+            let mut scoring_context = SearchScoringContext::new_prepared(
+                &reader,
+                query,
+                Some(&ctx.fuzzy_expansions.borrow()),
+                Some(&ctx.exact_prefix_terms.borrow()),
+                snapshot.is_some_and(|before| reader.scoring_postings_snapshot() == Some(before)),
+            )?;
+            // Link lot 2 (review F3): `ctx` and the reader each read the
+            // mapping; decline unless every prefix `ctx` declared exact is
+            // scorable here.
+            if !scoring_context.holds_exact_prefixes(query, ctx) {
+                return Ok(None);
+            }
+            scoring_context.prepare_batch(query, ids);
+            let mut scores = Vec::with_capacity(ids.len());
+            for (slot, &id) in ids.iter().enumerate() {
+                scoring_context.set_batch_slot(ids, slot)?;
+                #[cfg(test)]
+                count_scored_document();
+                scores.push(score_for_query(query, id, &scoring_context, None)?);
+            }
+            Ok(Some(scores))
+        },
+    )
+}
+
+/// Score the page a [`ScoreDemand::Returned`] request returns, under the
+/// `Scoring` phase. `constant` short-circuits a `match_every_document`
+/// query, whose score every document shares. `false` when the reader
+/// cannot answer: the caller declines to the reference path.
+fn score_page(
+    state: &AppState,
+    index: &str,
+    query: Option<&SearchQuery>,
+    constant: Option<f64>,
+    ctx: &CandidateCtx<'_>,
+    snapshot: Option<ScoringPostingsSnapshot>,
+    page: &mut [FieldSortRanked],
+) -> Result<bool, OpenSearchError> {
+    if page.is_empty() {
+        return Ok(true);
+    }
+    let _scoring = PhaseTimer::start(Phase::Scoring);
+    if let Some(constant) = constant {
+        for ranked in page.iter_mut() {
+            ranked.score = constant;
+        }
+        return Ok(true);
+    }
+    let Some(query) = query else {
+        return Ok(false);
+    };
+    if !is_scoring_query(query) || scoring_needs_source(query, ctx) {
+        return Ok(false);
+    }
+    let ids: Vec<u32> = page.iter().map(|ranked| ranked.id).collect();
+    let Some(scores) = score_internal_ids(state, index, query, ctx, snapshot, &ids)? else {
+        return Ok(false);
+    };
+    for (ranked, score) in page.iter_mut().zip(scores) {
+        ranked.score = score;
+    }
+    Ok(true)
 }
 
 /// Whether scoring `query` reads `_source` — only a `function_score` with
@@ -5249,6 +5530,31 @@ fn run_topk_exact_bool(
 
 #[cfg(test)]
 thread_local! {
+    /// CPU Lot 3b: what a request really asked the scorers for — the number
+    /// of scoring contexts it prepared and the number of documents it
+    /// scored. A request whose score demand is [`ScoreDemand::None`] leaves
+    /// both at zero.
+    static SCORERS_PREPARED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static SCORED_DOCUMENTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_scorers_prepared_for_test() -> u64 {
+    SCORERS_PREPARED.with(|cell| cell.replace(0))
+}
+
+#[cfg(test)]
+pub(crate) fn take_scored_documents_for_test() -> u64 {
+    SCORED_DOCUMENTS.with(|cell| cell.replace(0))
+}
+
+#[cfg(test)]
+fn count_scored_document() {
+    SCORED_DOCUMENTS.with(|cell| cell.set(cell.get().saturating_add(1)));
+}
+
+#[cfg(test)]
+thread_local! {
     /// Test-only switches of [`run_topk_field_sort`]: disable it (to get the
     /// general-path reference) and count the requests it served.
     static FIELD_SORT_TOPK_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -5404,11 +5710,11 @@ fn sort_key_for_clause(
     SortKey::Field(normalized.or_else(|| value.cloned()))
 }
 
-fn compare_sort_keys(left: &SortKey, right: &SortKey, order: SortOrder) -> std::cmp::Ordering {
+fn compare_sort_keys(left: &SortKey, right: &SortKey, clause: &SortClause) -> std::cmp::Ordering {
     match (left, right) {
-        (SortKey::Score(left), SortKey::Score(right)) => compare_score(*left, *right, order),
+        (SortKey::Score(left), SortKey::Score(right)) => compare_score(*left, *right, clause.order),
         (SortKey::Field(left), SortKey::Field(right)) => {
-            compare_field(left.as_ref(), right.as_ref(), order)
+            compare_sort_position(left.as_ref(), right.as_ref(), clause)
         }
         // One clause always yields keys of one kind.
         _ => std::cmp::Ordering::Equal,
@@ -5527,44 +5833,32 @@ fn run_topk_field_sort(
 
     // Scores of every match, aligned with `ids` (ascending internal id).
     // Two parallel vectors, 12 bytes per match, instead of `(u32, f64)`
-    // pairs (16 bytes with padding) next to `ids`.
+    // pairs (16 bytes with padding) next to `ids`. CPU Lot 3b: only a
+    // request whose score decides the selection fills the score vector —
+    // `min_score` filters on it, a `_score` clause sorts on it. A field
+    // sort that merely reports its scores (`track_scores`) scores the page
+    // below; one that reads none prepares no scorer at all.
+    let demand = score_demand(request);
     let mut ids = ids;
-    let mut scores: Vec<f64> = match state.with_search_reader(
-        index,
-        |reader| -> Result<Option<Vec<f64>>, OpenSearchError> {
-            let Some(reader) = reader else {
-                return Ok(None);
-            };
-            // Review F3: the borrow ends with the constructor (it clones).
-            // P1-4: a failed exact-prefix read propagates as the 500.
-            let mut scoring_context = SearchScoringContext::new_prepared(
-                &reader,
-                query,
-                Some(&ctx.fuzzy_expansions.borrow()),
-                Some(&ctx.exact_prefix_terms.borrow()),
-                snapshot.is_some_and(|before| reader.scoring_postings_snapshot() == Some(before)),
-            )?;
-            // Link lot 2 (review F3): `ctx` and the reader each read the mapping;
-            // decline unless every prefix `ctx` declared exact is scorable here.
-            if !scoring_context.holds_exact_prefixes(query, &ctx) {
-                return Ok(None);
-            }
-            scoring_context.prepare_batch(query, &ids);
-            let mut scores = Vec::with_capacity(ids.len());
-            for (slot, &id) in ids.iter().enumerate() {
-                scoring_context.set_batch_slot(&ids, slot)?;
-                scores.push(score_for_query(query, id, &scoring_context, None)?);
-            }
-            Ok(Some(scores))
-        },
-    ) {
-        Ok(Some(scores)) => scores,
-        Ok(None) => return Ok(None),
-        Err(error) => return Err(error),
+    let mut scores: Option<Vec<f64>> = if demand == ScoreDemand::RequiredForSelection {
+        let Some(scores) = score_internal_ids(state, index, query, &ctx, snapshot, &ids)? else {
+            return Ok(None);
+        };
+        let elapsed = t_phase.elapsed();
+        metrics::histogram!("surch_dbg_fsort_score_us").record(elapsed.as_micros() as f64);
+        // Lot 0b: the same region, under the path label (`fsort_score_us`
+        // stays the unlabelled series of this path only).
+        search_phases::add_phase_elapsed(Phase::Scoring, elapsed);
+        Some(scores)
+    } else {
+        None
     };
     // `min_score`, applied in place (the general path retains after scoring,
     // before sorting).
     if let Some(min) = request.min_score {
+        // `score_demand` makes `min_score` a selection consumer, so the
+        // scores are there.
+        let scores = scores.as_mut().expect("min_score reads every score");
         let mut kept = 0;
         for position in 0..ids.len() {
             if !below_min_score(scores[position], min) {
@@ -5579,11 +5873,6 @@ fn run_topk_field_sort(
         scores.shrink_to_fit();
     }
 
-    let elapsed = t_phase.elapsed();
-    metrics::histogram!("surch_dbg_fsort_score_us").record(elapsed.as_micros() as f64);
-    // Lot 0b: the same region, under the path label (`fsort_score_us` stays
-    // the unlabelled series of this path only).
-    search_phases::add_phase_elapsed(Phase::Scoring, elapsed);
     let t_phase = Instant::now();
     let mapping = state.index_mapping(index);
     // Stored sub-field clauses read their key from the write-time column
@@ -5612,7 +5901,7 @@ fn run_topk_field_sort(
     let clauses = &request.sort;
     let ordering = |left: &FieldSortRanked, right: &FieldSortRanked| {
         for ((clause, left), right) in clauses.iter().zip(&left.keys).zip(&right.keys) {
-            let ordering = compare_sort_keys(left, right, clause.order);
+            let ordering = compare_sort_keys(left, right, clause);
             if ordering != std::cmp::Ordering::Equal {
                 return ordering;
             }
@@ -5653,12 +5942,12 @@ fn run_topk_field_sort(
                     Some(FieldSortRanked {
                         keys: Vec::new(),
                         id,
-                        score: scores[position],
+                        score: scores.as_ref().map_or(0.0, |scores| scores[position]),
                     })
                 })
                 .collect()
         };
-        let Some(window) = window else {
+        let Some(mut window) = window else {
             return Ok(None);
         };
         let total = ids.len() as u64;
@@ -5668,6 +5957,17 @@ fn run_topk_field_sort(
         metrics::histogram!("surch_dbg_fsort_keys_us").record(elapsed.as_micros() as f64);
         search_phases::add_phase_elapsed(Phase::SortKeys, elapsed);
         let t_phase = Instant::now();
+        // CPU Lot 3b: `track_scores` scores the page, nothing before it.
+        // That cost is the `Scoring` phase's; it is subtracted from the
+        // legacy `fsort_window_us` below so one measurement is not
+        // recorded twice (review P2).
+        let t_scoring = Instant::now();
+        if demand == ScoreDemand::Returned
+            && !score_page(state, index, Some(query), None, &ctx, snapshot, &mut window)?
+        {
+            return Ok(None);
+        }
+        let scoring_elapsed = t_scoring.elapsed();
         let Some(response) = field_sort_response(
             state,
             index,
@@ -5680,8 +5980,12 @@ fn run_topk_field_sort(
         else {
             return Ok(None);
         };
-        metrics::histogram!("surch_dbg_fsort_window_us")
-            .record(t_phase.elapsed().as_micros() as f64);
+        metrics::histogram!("surch_dbg_fsort_window_us").record(
+            t_phase
+                .elapsed()
+                .saturating_sub(scoring_elapsed)
+                .as_micros() as f64,
+        );
         metrics::counter!("surch_field_sort_ordered_terms_total").increment(1);
         #[cfg(test)]
         ORDERED_SORT_SERVED.with(|cell| cell.set(cell.get().saturating_add(1)));
@@ -5727,7 +6031,7 @@ fn run_topk_field_sort(
             }
         }
     }
-    for (chunk_ids, chunk_scores) in ids.chunks(chunk_len).zip(scores.chunks(chunk_len)) {
+    for (chunk_index, chunk_ids) in ids.chunks(chunk_len).enumerate() {
         // `size: 0` (empty window) still owes the total — counted over
         // the exact candidate chunk, with no key extraction, no column
         // snapshot and no `_source` hydration.
@@ -5767,10 +6071,17 @@ fn run_topk_field_sort(
             let Ok(position) = chunk_ids.binary_search(&id) else {
                 continue;
             };
-            let document = ScoredDocument {
-                doc,
-                score: chunk_scores[position],
-            };
+            let score = scores.as_ref().map_or(0.0, |scores| {
+                scores
+                    .get(
+                        chunk_index
+                            .saturating_mul(chunk_len)
+                            .saturating_add(position),
+                    )
+                    .copied()
+                    .unwrap_or(0.0)
+            });
+            let document = ScoredDocument { doc, score };
             let mut keys = Vec::with_capacity(clauses.len());
             for (((clause, (normalizer, ignore_above)), seen), stored) in clauses
                 .iter()
@@ -5813,7 +6124,7 @@ fn run_topk_field_sort(
     search_phases::add_phase_elapsed(Phase::SortKeys, elapsed);
     let t_phase = Instant::now();
 
-    let window: Vec<FieldSortRanked> = {
+    let mut window: Vec<FieldSortRanked> = {
         let _selection = PhaseTimer::start(Phase::Selection);
         topn.into_sorted_vec()
             .into_iter()
@@ -5821,6 +6132,17 @@ fn run_topk_field_sort(
             .take(size)
             .collect()
     };
+    // CPU Lot 3b: `track_scores` scores the page, nothing before it. That
+    // cost is the `Scoring` phase's; it is subtracted from the legacy
+    // `fsort_window_us` below so one measurement is not recorded twice
+    // (review P2).
+    let t_scoring = Instant::now();
+    if demand == ScoreDemand::Returned
+        && !score_page(state, index, Some(query), None, &ctx, snapshot, &mut window)?
+    {
+        return Ok(None);
+    }
+    let scoring_elapsed = t_scoring.elapsed();
     let response = field_sort_response(
         state,
         index,
@@ -5830,7 +6152,12 @@ fn run_topk_field_sort(
         total,
         started_at,
     )?;
-    metrics::histogram!("surch_dbg_fsort_window_us").record(t_phase.elapsed().as_micros() as f64);
+    metrics::histogram!("surch_dbg_fsort_window_us").record(
+        t_phase
+            .elapsed()
+            .saturating_sub(scoring_elapsed)
+            .as_micros() as f64,
+    );
     Ok(response)
 }
 
@@ -5868,6 +6195,13 @@ fn ordered_sort_field<'r>(
     };
     let field = clause.field.as_str();
     if field == "_score" || field.contains('.') {
+        return None;
+    }
+    // CPU Lot 3a: the walk appends the documents without a term after the
+    // others, and reads one term per document (`mode: min`). Any other
+    // `missing` / `mode` keeps the `_source` key path, which compares the
+    // clause itself.
+    if clause.missing != SortMissing::Last || clause.mode.is_some() {
         return None;
     }
     let mapping = state.index_mapping(index)?;
@@ -5919,7 +6253,10 @@ fn field_sort_response(
     // only (fetched by internal id, keyed back by public id for
     // `SortValueContext`) — never a whole-index projection map.
     let projections = window_subfield_projections(state, index, request, &window_ids, &documents)?;
-    let show_score = request.sort.iter().any(|clause| clause.field == "_score");
+    // CPU Lot 3a: a `_score` clause or `track_scores` makes the score
+    // observable; `max_score` is then the best score of the page.
+    let show_score = reports_field_sort_score(request);
+    let max_score = tracked_max_score(request, window.iter().map(|ranked| ranked.score));
     let sort_values = SortValueContext::new(&request.sort, mapping, &projections);
     let hits: Vec<Value> = window
         .iter()
@@ -5948,7 +6285,7 @@ fn field_sort_response(
         total_summary,
         started_at.elapsed().as_millis() as u64,
     );
-    response.hits.max_score = None;
+    response.hits.max_score = max_score;
     Ok(Some(response))
 }
 
@@ -6122,6 +6459,12 @@ fn run_topk_keyword_sort(
     let mut has_score = false;
     let mut has_source = false;
     let mut has_keyword = false;
+    // CPU Lot 3a: an explicit `sort.mode` is a reduction this path does not
+    // redo (a stored column was already reduced at index time), so the
+    // reference path answers instead of this path's own default order.
+    if request.sort.iter().any(|clause| clause.mode.is_some()) {
+        return Ok(refuse(FallbackReason::SortOptionUnsupported));
+    }
     for clause in &request.sort {
         if clause.field == "_score" {
             sources.push(KeywordClauseSource::Score);
@@ -6184,7 +6527,12 @@ fn run_topk_keyword_sort(
     {
         return Ok(refuse(FallbackReason::NotColumnBacked));
     }
-    let scoring_needed = has_score || request.min_score.is_some();
+    // CPU Lot 3b: the score demand decides who reads the score. Only a
+    // score-clause sort, a `_score` clause or `min_score` scores every
+    // candidate (the score decides the selection); `track_scores` scores
+    // the page after selection (3a); anything else scores nothing.
+    let demand = score_demand(request);
+    let scoring_needed = demand == ScoreDemand::RequiredForSelection;
     let ctx = CandidateCtx::new(state, index);
     let effective_constant = constant_score
         .or_else(|| query.and_then(constant_match_all_score))
@@ -6194,7 +6542,7 @@ fn run_topk_keyword_sort(
     // document for a match-everything query). Nothing per-document
     // for sorting exists before this point.
     let all_live = query.is_none() || query.is_some_and(matches_every_document);
-    let snapshot = if scoring_needed && !all_live {
+    let snapshot = if demand != ScoreDemand::None && !all_live {
         state.scoring_postings_snapshot(index)
     } else {
         None
@@ -6240,36 +6588,8 @@ fn run_topk_keyword_sort(
             return Ok(refuse(FallbackReason::ScoringNeedsSource));
         }
         let scoring_timer = PhaseTimer::start(Phase::Scoring);
-        let scored = match state.with_search_reader(
-            index,
-            |reader| -> Result<Option<Vec<f64>>, OpenSearchError> {
-                let Some(reader) = reader else {
-                    return Ok(refuse(FallbackReason::ReadUnavailable));
-                };
-                // P1-4: a failed exact-prefix read propagates as the 500.
-                let mut scoring_context = SearchScoringContext::new_prepared(
-                    &reader,
-                    query,
-                    Some(&ctx.fuzzy_expansions.borrow()),
-                    Some(&ctx.exact_prefix_terms.borrow()),
-                    snapshot
-                        .is_some_and(|before| reader.scoring_postings_snapshot() == Some(before)),
-                )?;
-                if !scoring_context.holds_exact_prefixes(query, &ctx) {
-                    return Ok(refuse(FallbackReason::CandidatesNotExact));
-                }
-                scoring_context.prepare_batch(query, &ids);
-                let mut scores = Vec::with_capacity(ids.len());
-                for (slot, &id) in ids.iter().enumerate() {
-                    scoring_context.set_batch_slot(&ids, slot)?;
-                    scores.push(score_for_query(query, id, &scoring_context, None)?);
-                }
-                Ok(Some(scores))
-            },
-        ) {
-            Ok(Some(scored)) => scored,
-            Ok(None) => return Ok(None),
-            Err(error) => return Err(error),
+        let Some(scored) = score_internal_ids(state, index, query, &ctx, snapshot, &ids)? else {
+            return Ok(None);
         };
         drop(scoring_timer);
         Some(scored)
@@ -6315,7 +6635,7 @@ fn run_topk_keyword_sort(
     let clauses = &request.sort;
     let ordering = |left: &FieldSortRanked, right: &FieldSortRanked| {
         for ((clause, left), right) in clauses.iter().zip(&left.keys).zip(&right.keys) {
-            let ordering = compare_sort_keys(left, right, clause.order);
+            let ordering = compare_sort_keys(left, right, clause);
             if ordering != std::cmp::Ordering::Equal {
                 return ordering;
             }
@@ -6438,7 +6758,7 @@ fn run_topk_keyword_sort(
     drop(sort_keys_timer);
 
     let selection_timer = PhaseTimer::start(Phase::Selection);
-    let window: Vec<FieldSortRanked> = topn
+    let mut window: Vec<FieldSortRanked> = topn
         .into_sorted_vec()
         .into_iter()
         .skip(from)
@@ -6446,6 +6766,14 @@ fn run_topk_keyword_sort(
         .collect();
     let window_ids: Vec<u32> = window.iter().map(|ranked| ranked.id).collect();
     drop(selection_timer);
+    // CPU Lot 3b: `track_scores` scores the page after the sort, nothing
+    // before it — the score never decides the order here.
+    if demand == ScoreDemand::Returned {
+        let constant = if all_live { effective_constant } else { None };
+        if !score_page(state, index, query, constant, &ctx, snapshot, &mut window)? {
+            return Ok(None);
+        }
+    }
     search_phases::record_temp_bytes(search_phases::id_vector_bytes(window.len() as u64));
     let hydration_timer = PhaseTimer::start(Phase::Hydration);
     let mut documents: HashMap<u32, StoredDocument> = if window_ids.is_empty() {
@@ -6462,6 +6790,10 @@ fn run_topk_keyword_sort(
         // read of the index.
         return Ok(refuse(FallbackReason::DeletedSinceRanking));
     }
+    // CPU Lot 3a: a `_score` clause or `track_scores` makes the score
+    // observable, and then `max_score` is the best score of the page.
+    let show_score = has_score || request.track_scores == Some(true);
+    let max_score = tracked_max_score(request, window.iter().map(|ranked| ranked.score));
     let hits: Vec<Value> = window
         .iter()
         .map(|ranked| {
@@ -6471,16 +6803,21 @@ fn run_topk_keyword_sort(
             let mut hit = build_hit(
                 &document,
                 request.source.as_ref(),
-                has_score.then_some(ranked.score),
+                show_score.then_some(ranked.score),
                 None,
                 query,
             );
             let sort_values: Vec<Value> = ranked
                 .keys
                 .iter()
-                .map(|key| match key {
+                .zip(clauses)
+                .map(|(key, clause)| match key {
                     SortKey::Score(score) => Value::from(*score),
-                    SortKey::Field(value) => value.clone().unwrap_or(Value::Null),
+                    // CPU Lot 3a review (P1-3): a document without a value
+                    // reports the clause's `missing`, as the reference path
+                    // renders it — never a bare `null` beside the declared
+                    // value the ordering used.
+                    SortKey::Field(value) => keyword_sort_value(value.as_ref(), clause),
                 })
                 .collect();
             append_sort_values(&mut hit, sort_values);
@@ -6490,11 +6827,13 @@ fn run_topk_keyword_sort(
     metrics::counter!("surch_keyword_sort_topk_total").increment(1);
     #[cfg(test)]
     KEYWORD_SORT_TOPK_SERVED.with(|cell| cell.set(cell.get().saturating_add(1)));
-    Ok(Some(build_search_response_with_total(
+    let mut response = build_search_response_with_total(
         hits,
         resolve_total_hits(total, request.track_total_hits.as_ref()),
         started_at.elapsed().as_millis() as u64,
-    )))
+    );
+    response.hits.max_score = max_score;
+    Ok(Some(response))
 }
 
 /// Réduit seulement une racine `bool.must` de deux `match` sans autre clause;
@@ -8955,6 +9294,8 @@ impl<'a> SearchScoringContext<'a> {
         required_terms_known: bool,
     ) -> Result<Self, OpenSearchError> {
         #[cfg(test)]
+        SCORERS_PREPARED.with(|cell| cell.set(cell.get().saturating_add(1)));
+        #[cfg(test)]
         if MAIN_SCORING.get() {
             return Ok(Self {
                 reference: Some(search_score_main::SearchScoringContext::new_prepared(
@@ -9729,6 +10070,8 @@ fn parse_search_body(body: &str) -> Result<SearchRequest, OpenSearchError> {
             sort: Vec::new(),
             highlight: None,
             min_score: None,
+            track_scores: None,
+            unconsumed_score_keys: Vec::new(),
             aggs: Vec::new(),
         });
     }
@@ -9780,6 +10123,19 @@ fn parse_search_body(body: &str) -> Result<SearchRequest, OpenSearchError> {
         .unwrap_or_default();
     let highlight = object.get("highlight").map(parse_highlight).transpose()?;
     let min_score = object.get("min_score").map(parse_min_score).transpose()?;
+    let track_scores = object
+        .get("track_scores")
+        .map(parse_track_scores)
+        .transpose()?;
+    // CPU Lot 3a review (P1-1): ES reads `_score` through these keys and
+    // Surch does not implement them, so their mere presence is recorded —
+    // an option Surch cannot honour is not a proof that nothing observes
+    // the score.
+    let unconsumed_score_keys: Vec<&'static str> = UNCONSUMED_SCORE_KEYS
+        .iter()
+        .copied()
+        .filter(|key| object.contains_key(*key))
+        .collect();
     // ES accepts both `aggs` and `aggregations` — matchID's UI emits
     // the short form, the analytics tab emits the long form.
     let aggs_value = object.get("aggs").or_else(|| object.get("aggregations"));
@@ -9810,6 +10166,8 @@ fn parse_search_body(body: &str) -> Result<SearchRequest, OpenSearchError> {
         sort,
         highlight,
         min_score,
+        track_scores,
+        unconsumed_score_keys,
         aggs,
     })
 }
@@ -10499,6 +10857,9 @@ fn parse_sort(value: &Value) -> Result<Vec<SortClause>, OpenSearchError> {
         Value::String(field) => Ok(vec![SortClause {
             field: parse_sort_field_name(field)?,
             order: SortOrder::Asc,
+            missing: SortMissing::Last,
+            mode: None,
+            unmapped_type: None,
         }]),
         Value::Array(items) => items.iter().map(parse_sort_entry).collect(),
         Value::Object(_) => parse_sort_entry(value).map(|clause| vec![clause]),
@@ -10515,6 +10876,9 @@ fn parse_sort_entry(value: &Value) -> Result<SortClause, OpenSearchError> {
         Value::String(field) => Ok(SortClause {
             field: parse_sort_field_name(field)?,
             order: SortOrder::Asc,
+            missing: SortMissing::Last,
+            mode: None,
+            unmapped_type: None,
         }),
         Value::Object(object) => {
             if object.len() != 1 {
@@ -10527,7 +10891,16 @@ fn parse_sort_entry(value: &Value) -> Result<SortClause, OpenSearchError> {
             let (field, body) = object.iter().next().expect("object has one field");
             let field = parse_sort_field_name(field)?;
             let order = parse_sort_order(body)?;
-            Ok(SortClause { field, order })
+            // CPU Lot 3a: the per-clause options ES reads next to `order`
+            // (`SortBuilder.fromXContent`) are kept in the clause — a
+            // parsed-away option cannot be proven unobservable.
+            Ok(SortClause {
+                field,
+                order,
+                missing: parse_sort_missing(body)?,
+                mode: parse_sort_mode(body)?,
+                unmapped_type: parse_sort_unmapped_type(body)?,
+            })
         }
         _ => Err(OpenSearchError::new(
             StatusCode::BAD_REQUEST,
@@ -10584,6 +10957,100 @@ fn parse_sort_order(value: &Value) -> Result<SortOrder, OpenSearchError> {
             None,
         )),
     }
+}
+
+/// ES `track_scores` (`SearchSourceBuilder.fromXContent`: a boolean
+/// token). A scalar of another kind is a parse error, never a silent
+/// `false` — the field-sort paths decide from this value whether the
+/// answer reports a score at all.
+fn parse_track_scores(value: &Value) -> Result<bool, OpenSearchError> {
+    value.as_bool().ok_or_else(|| {
+        OpenSearchError::new(
+            StatusCode::BAD_REQUEST,
+            "parsing_exception",
+            "`track_scores` must be a boolean",
+        )
+    })
+}
+
+/// ES `sort.missing`: the `_first` / `_last` sentinels, or a custom value
+/// the absent document is ordered as (ES reads it with the field's doc
+/// value format, i.e. a JSON scalar).
+fn parse_sort_missing(value: &Value) -> Result<SortMissing, OpenSearchError> {
+    let Some(object) = value.as_object() else {
+        return Ok(SortMissing::Last);
+    };
+    let Some(missing) = object.get("missing") else {
+        return Ok(SortMissing::Last);
+    };
+    match missing {
+        Value::String(text) if text == "_first" => Ok(SortMissing::First),
+        Value::String(text) if text == "_last" => Ok(SortMissing::Last),
+        Value::Number(_) | Value::String(_) | Value::Bool(_) => {
+            Ok(SortMissing::Value(missing.clone()))
+        }
+        _ => Err(OpenSearchError::new(
+            StatusCode::BAD_REQUEST,
+            "parsing_exception",
+            "`sort.missing` must be `_first`, `_last` or a value",
+        )),
+    }
+}
+
+/// ES `sort.mode` (`SortMode.fromString`): `min` and `max` are the two
+/// Surch reduces a multi-valued key with; the aggregate modes are refused
+/// instead of silently answered with the default order.
+fn parse_sort_mode(value: &Value) -> Result<Option<SortMode>, OpenSearchError> {
+    let Some(object) = value.as_object() else {
+        return Ok(None);
+    };
+    let Some(mode) = object.get("mode") else {
+        return Ok(None);
+    };
+    let text = mode.as_str().ok_or_else(|| {
+        OpenSearchError::new(
+            StatusCode::BAD_REQUEST,
+            "parsing_exception",
+            "`sort.mode` must be a string",
+        )
+    })?;
+    match text {
+        "min" => Ok(Some(SortMode::Min)),
+        "max" => Ok(Some(SortMode::Max)),
+        "avg" | "sum" | "median" => Err(OpenSearchError::new(
+            StatusCode::BAD_REQUEST,
+            "parsing_exception",
+            format!("`sort.mode` [{text}] is not implemented (only `min` and `max` are)"),
+        )),
+        // `SortMode.fromString`: `IllegalArgumentException: Unsupported
+        // sort mode: [x]`.
+        unknown => Err(OpenSearchError::request(
+            StatusCode::BAD_REQUEST,
+            "illegal_argument_exception",
+            format!("Unsupported sort mode: [{unknown}]"),
+            None,
+        )),
+    }
+}
+
+/// ES `sort.unmapped_type`: the field type the clause sorts as when the
+/// index does not map the field (`FieldSortBuilder.build` resolves the
+/// sort on it instead of failing).
+fn parse_sort_unmapped_type(value: &Value) -> Result<Option<FieldType>, OpenSearchError> {
+    let Some(object) = value.as_object() else {
+        return Ok(None);
+    };
+    let Some(unmapped_type) = object.get("unmapped_type") else {
+        return Ok(None);
+    };
+    let text = unmapped_type.as_str().ok_or_else(|| {
+        OpenSearchError::new(
+            StatusCode::BAD_REQUEST,
+            "parsing_exception",
+            "`sort.unmapped_type` must be a string",
+        )
+    })?;
+    Ok(FieldType::from_name(text))
 }
 
 fn parse_track_total_hits(value: &Value) -> Result<TrackTotalHits, OpenSearchError> {
@@ -13900,7 +14367,7 @@ fn compare_sort_clause(
     if subfield_projections.is_stored_subfield(&clause.field) {
         let left_value = subfield_projections.value(&clause.field, &left.doc.id);
         let right_value = subfield_projections.value(&clause.field, &right.doc.id);
-        return compare_field(left_value.as_ref(), right_value.as_ref(), clause.order);
+        return compare_sort_position(left_value.as_ref(), right_value.as_ref(), clause);
     }
 
     let left_value = lookup_sort_value(&left.doc.source, &clause.field);
@@ -13929,10 +14396,10 @@ fn compare_sort_clause(
         ),
         None => (None, None),
     };
-    compare_field(
+    compare_sort_position(
         left_norm.as_ref().or(left_value),
         right_norm.as_ref().or(right_value),
-        clause.order,
+        clause,
     )
 }
 
@@ -13972,6 +14439,68 @@ fn lookup_sort_value<'a>(source: &'a Value, field: &str) -> Option<&'a Value> {
         .filter(|value| !value.is_null())
 }
 
+/// The sort key of one document for one clause, as ES's doc values
+/// expose it: a multi-valued field reduces to the clause's `mode` (or the
+/// per-order default), and `null` is no value at all.
+///
+/// CPU Lot 3a: the reduction used to live in the keyword-sort path only
+/// (an array compared `Equal` to everything on the general path), and the
+/// clause's `mode` was not read anywhere.
+fn reduce_sort_key(value: &Value, clause: &SortClause) -> Option<Value> {
+    let Value::Array(items) = value else {
+        return (!value.is_null()).then(|| value.clone());
+    };
+    let mode = clause
+        .mode
+        .unwrap_or_else(|| SortMode::default_for(clause.order));
+    items
+        .iter()
+        .filter(|item| !item.is_null())
+        .reduce(|best, item| {
+            let ordering = compare_values(item, best);
+            let better = match mode {
+                SortMode::Min => ordering.is_lt(),
+                SortMode::Max => ordering.is_gt(),
+            };
+            if better {
+                item
+            } else {
+                best
+            }
+        })
+        .cloned()
+}
+
+/// Order two documents for a field clause, honouring the clause's
+/// `missing`: `_first` / `_last` keep the absent document on one side
+/// whatever the direction, and a custom `missing` value is compared as if
+/// the document carried it.
+fn compare_sort_position(
+    left: Option<&Value>,
+    right: Option<&Value>,
+    clause: &SortClause,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let order = |base: Ordering| match clause.order {
+        SortOrder::Asc => base,
+        SortOrder::Desc => base.reverse(),
+    };
+    let left = left.and_then(|value| reduce_sort_key(value, clause));
+    let right = right.and_then(|value| reduce_sort_key(value, clause));
+    match (&clause.missing, &left, &right) {
+        // A custom `missing` value is the absent document's key.
+        (SortMissing::Value(_), None, None) => Ordering::Equal,
+        (SortMissing::Value(missing), None, Some(right)) => order(compare_values(missing, right)),
+        (SortMissing::Value(missing), Some(left), None) => order(compare_values(left, missing)),
+        (SortMissing::First, None, Some(_)) => Ordering::Less,
+        (SortMissing::First, Some(_), None) => Ordering::Greater,
+        (SortMissing::Last, None, Some(_)) => Ordering::Greater,
+        (SortMissing::Last, Some(_), None) => Ordering::Less,
+        (_, None, None) => Ordering::Equal,
+        (_, Some(left), Some(right)) => order(compare_values(left, right)),
+    }
+}
+
 fn compare_score(left: f64, right: f64, order: SortOrder) -> std::cmp::Ordering {
     let base = left
         .partial_cmp(&right)
@@ -13982,23 +14511,30 @@ fn compare_score(left: f64, right: f64, order: SortOrder) -> std::cmp::Ordering 
     }
 }
 
-fn compare_field(
-    left: Option<&Value>,
-    right: Option<&Value>,
-    order: SortOrder,
-) -> std::cmp::Ordering {
-    match (left, right) {
-        (None, None) => std::cmp::Ordering::Equal,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (Some(a), Some(b)) => {
-            let base = compare_values(a, b);
-            match order {
-                SortOrder::Asc => base,
-                SortOrder::Desc => base.reverse(),
-            }
-        }
+/// ES `missing` of a numeric / date sort value as reported in `sort`:
+/// `_last` is `Long.MAX_VALUE` ascending and `Long.MIN_VALUE` descending
+/// (`LongValuesComparatorSource`), `_first` the other way round, and a
+/// custom value is printed as itself.
+fn missing_sort_value(clause: &SortClause, descending: bool) -> Option<Value> {
+    match &clause.missing {
+        SortMissing::Value(value) => Some(value.clone()),
+        SortMissing::Last if descending => Some(Value::from(i64::MIN)),
+        SortMissing::Last => Some(Value::from(i64::MAX)),
+        SortMissing::First if descending => Some(Value::from(i64::MAX)),
+        SortMissing::First => Some(Value::from(i64::MIN)),
     }
+}
+
+/// ES `missing` of a `float` / `double` sort value as reported in `sort`
+/// (CPU Lot 3a review P1-4): Jackson writes the non-finite sentinel as a
+/// string, `_last` is `"Infinity"` ascending and `"-Infinity"` descending,
+/// `_first` the other way round — the float twin of [`missing_sort_value`],
+/// which already flips the integer / date sentinel. A custom value is the
+/// absent document's key and never reaches this fallback unless it does not
+/// parse as a number, which ES refuses for a numeric sort.
+fn float_missing_sort_value(clause: &SortClause, descending: bool) -> Value {
+    let negative = matches!(clause.missing, SortMissing::First) != descending;
+    Value::String(if negative { "-Infinity" } else { "Infinity" }.to_owned())
 }
 
 fn compare_values(left: &Value, right: &Value) -> std::cmp::Ordering {
@@ -14017,9 +14553,9 @@ fn compare_values(left: &Value, right: &Value) -> std::cmp::Ordering {
 /// (`[]` or `[{"_score":"desc"}]`, which ES `SortBuilder.buildSort`
 /// collapses to "no sort") a hit carries its score when `scoring_enabled`;
 /// with a field sort ES reports `_score` only when a `_score` clause is
-/// part of the sort (`SearchPhaseController.getHits`,
-/// SearchPhaseController.java:384-392, 421-428) and every hit carries its
-/// `sort` values.
+/// part of the sort or the request tracks the scores
+/// (`SearchPhaseController.getHits`, SearchPhaseController.java:384-392,
+/// 421-428) and every hit carries its `sort` values.
 fn paginate_hits(
     request: &SearchRequest,
     documents: &[ScoredDocument],
@@ -14029,8 +14565,19 @@ fn paginate_hits(
     let from = usize::try_from(request.from.unwrap_or(0)).unwrap_or(usize::MAX);
     let size = usize::try_from(request.size.unwrap_or(10)).unwrap_or(usize::MAX);
     let show_score = match sort_values {
+        // The default score sort keeps main's shape: `_score` only when the
+        // request is scored.
         None => scoring_enabled,
-        Some(_) => scoring_enabled && request.sort.iter().any(|c| c.field == "_score"),
+        // CPU Lot 3a review (P1-2): the score a hit reports is the one this
+        // path computed for that document (`score_documents`, or the
+        // constant override of a match-everything query), and `max_score`
+        // reads the same page — so a request that reports the score
+        // (`track_scores`, a `_score` clause) renders it, whatever the query
+        // wrapper: `function_score` scores its inner query, never nothing.
+        // Gating on "is the query kind a scoring one" missed every wrapper
+        // whose inner clause is constant-score, and rendered `_score: null`
+        // beside a numeric `max_score` — a shape ES 7 cannot produce.
+        Some(_) => reports_field_sort_score(request),
     };
 
     documents
@@ -14100,8 +14647,10 @@ fn append_sort_values(hit: &mut Value, values: Vec<Value>) {
 ///   (epoch millis for a date). A missing value is the `_last` sentinel of
 ///   the clause: `Long.MAX_VALUE` ascending, `Long.MIN_VALUE` descending
 ///   (`LongValuesComparatorSource` missing value).
-/// - `float` / `double`: the number; a missing one is `"Infinity"` /
-///   `"-Infinity"` (Jackson writes non-finite doubles as strings).
+/// - `float` / `double`: the number; a missing one is the clause's sentinel,
+///   `"Infinity"` ascending / `"-Infinity"` descending for `_last` and the
+///   other way round for `_first` (Jackson writes non-finite doubles as
+///   strings).
 /// - multi-valued fields: the minimum ascending, the maximum descending
 ///   (ES default `sort.mode`).
 struct SortValueContext<'a> {
@@ -14117,7 +14666,15 @@ impl<'a> SortValueContext<'a> {
     ) -> Self {
         let views = clauses
             .iter()
-            .map(|clause| FieldValueView::new(&clause.field, mapping, projections))
+            .map(|clause| {
+                let mut view = FieldValueView::new(&clause.field, mapping, projections);
+                // CPU Lot 3a: `unmapped_type` types a clause the index does
+                // not map, so its reported sort value is that type's
+                // missing value instead of `null`
+                // (`FieldSortBuilder.build` resolves the sort on it).
+                view.field_type = view.field_type.or(clause.unmapped_type);
+                view
+            })
             .collect();
         Self { clauses, views }
     }
@@ -14130,37 +14687,50 @@ impl<'a> SortValueContext<'a> {
                 if clause.field == "_score" {
                     return Value::from(scored.score);
                 }
-                let picked =
-                    view.value(scored).and_then(|value| match value {
-                        Value::Array(items) => items
-                            .into_iter()
-                            .filter(|item| !item.is_null())
-                            .reduce(|best, item| {
-                                let ordering = compare_values(&item, &best);
-                                let better = match clause.order {
-                                    SortOrder::Asc => ordering.is_lt(),
-                                    SortOrder::Desc => ordering.is_gt(),
-                                };
-                                if better {
-                                    item
-                                } else {
-                                    best
-                                }
-                            }),
-                        Value::Null => None,
-                        other => Some(other),
-                    });
-                sort_value_for_type(picked, view, clause.order)
+                let picked = view
+                    .value(scored)
+                    .and_then(|value| reduce_sort_key(&value, clause));
+                sort_value_for_type(picked, view, clause)
             })
             .collect()
     }
 }
 
-fn sort_value_for_type(value: Option<Value>, view: &FieldValueView<'_>, order: SortOrder) -> Value {
-    let long_missing = || match order {
-        SortOrder::Asc => Value::from(i64::MAX),
-        SortOrder::Desc => Value::from(i64::MIN),
-    };
+/// The reported `sort` value of one keyword clause (CPU Lot 3a review
+/// P1-3): the term the `SortedSetSortField` sorted on, or the clause's
+/// `missing` — a custom value printed as itself, `_first` / `_last` as no
+/// term at all (`null`). Exactly what [`sort_value_for_type`] renders for a
+/// keyword clause on the reference path, so the bounded paths cannot report
+/// a key the ordering never used.
+fn keyword_sort_value(value: Option<&Value>, clause: &SortClause) -> Value {
+    match value {
+        Some(value) => value.clone(),
+        None => match &clause.missing {
+            SortMissing::Value(missing) => missing.clone(),
+            SortMissing::First | SortMissing::Last => Value::Null,
+        },
+    }
+}
+
+/// The reported `sort` value of one clause: the type's `DocValueFormat`
+/// rendering of `value`, and its `missing` value when the document has
+/// none (CPU Lot 3a: `_first` flips the numeric sentinel, a custom
+/// `missing` is printed as itself).
+fn sort_value_for_type(
+    value: Option<Value>,
+    view: &FieldValueView<'_>,
+    clause: &SortClause,
+) -> Value {
+    let order = clause.order;
+    // A custom `missing` value is the absent document's key, whatever the
+    // field type: it is printed as itself.
+    let value = value.or_else(|| match &clause.missing {
+        SortMissing::Value(missing) => Some(missing.clone()),
+        _ => None,
+    });
+    let long_missing =
+        || missing_sort_value(clause, order == SortOrder::Desc).unwrap_or(Value::Null);
+
     match view.field_type {
         Some(FieldType::Integer | FieldType::Long | FieldType::Short | FieldType::Byte) => value
             .and_then(|v| match v {
@@ -14179,15 +14749,7 @@ fn sort_value_for_type(value: Option<Value>, view: &FieldValueView<'_>, order: S
                 Value::String(s) => s.trim().parse::<f64>().ok().map(Value::from),
                 _ => None,
             })
-            .unwrap_or_else(|| {
-                Value::String(
-                    match order {
-                        SortOrder::Asc => "Infinity",
-                        SortOrder::Desc => "-Infinity",
-                    }
-                    .to_owned(),
-                )
-            }),
+            .unwrap_or_else(|| float_missing_sort_value(clause, order == SortOrder::Desc)),
         _ => value.unwrap_or(Value::Null),
     }
 }
