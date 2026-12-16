@@ -3306,3 +3306,410 @@ async fn deces_backend_body_with_min_score_is_served_above_the_threshold() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// CPU Lot 0b: exact per-path, per-phase attribution.
+//
+// `surch_dbg_generic_recall_us` used to be fed only by
+// [`super::run_topk_exact_bool`], which refuses every non-`_score` sort.
+// A `.raw` keyword sort therefore ran its recall on the keyword-sort path
+// while the only recall histogram in the process belonged to the score
+// path. The counters below name the path that really answered and the
+// reason each fast path refused.
+// ---------------------------------------------------------------------------
+
+/// The scrape of one fresh local recorder that observed `operation`.
+fn lot0b_scrape(operation: impl FnOnce()) -> String {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, operation);
+    handle.render()
+}
+
+/// The value of the series whose full rendered key (name plus labels) is
+/// `key`, e.g. `surch_search_path_total{path="general"}`.
+fn lot0b_series(scrape: &str, key: &str) -> Option<f64> {
+    scrape.lines().find_map(|line| {
+        let (series, value) = line.rsplit_once(' ')?;
+        if series != key {
+            return None;
+        }
+        value.parse::<f64>().ok()
+    })
+}
+
+/// No attribution series may fall back to an unlabelled/unknown path: the
+/// path that refused or ran a phase is always known.
+fn lot0b_assert_no_unknown_path(scrape: &str) {
+    assert!(
+        !scrape.contains("path=\"unknown\""),
+        "an attribution series lost its path label: {scrape}"
+    );
+}
+
+/// RED (Lot 0b): a `.raw` keyword sort is served by the keyword-sort path
+/// and its recall is attributed to THAT path, never to the score path.
+#[tokio::test]
+async fn lot0b_raw_keyword_sort_is_attributed_to_the_keyword_sort_path() {
+    let docs = corpus(3000);
+    let state = build(Layout::SingleRamWithDeletes, &docs, &[])
+        .await
+        .for_phase_metrics(true);
+    let indices = vec![INDEX.to_owned()];
+    set_sorted_match_all_top_disabled_for_test(true);
+    // The deces `rawsort` shape: a score query sorted by two `.raw`
+    // keyword sub-fields. `run_topk_exact_bool` refuses it (non-score
+    // sort), `run_topk_keyword_sort` serves it.
+    let body = json!({"track_total_hits": true, "size": 10, "from": 0, "min_score": 0,
+                      "query": {"bool": {"must": [{"match": {"SEXE": "F"}}]}},
+                      "sort": [{"NOM.raw": "asc"}, {"PRENOM.raw": "asc"}]});
+    let request = parse_search_request(&body.to_string()).expect("valid");
+    take_keyword_sort_topk_served_for_test();
+    take_exact_bool_topk_served_for_test();
+    let scrape = lot0b_scrape(|| {
+        run_search(&state, &indices, &request);
+    });
+    set_sorted_match_all_top_disabled_for_test(false);
+
+    assert_eq!(
+        take_keyword_sort_topk_served_for_test(),
+        1,
+        "the keyword-sort path must serve this shape: {body}"
+    );
+    assert_eq!(take_exact_bool_topk_served_for_test(), 0, "{body}");
+
+    // 1. The served path is named.
+    assert_eq!(
+        lot0b_series(
+            &scrape,
+            "surch_search_path_total{path=\"topk_keyword_sort\"}"
+        ),
+        Some(1.0),
+        "{scrape}"
+    );
+    assert_eq!(
+        lot0b_series(&scrape, "surch_search_path_total{path=\"general\"}"),
+        None,
+        "{scrape}"
+    );
+    // 2. The recall this request really ran belongs to the keyword-sort
+    //    path, and the score path's recall series never appears.
+    assert_eq!(
+        lot0b_series(
+            &scrape,
+            "surch_dbg_generic_recall_us_count{path=\"topk_keyword_sort\"}"
+        ),
+        Some(1.0),
+        "{scrape}"
+    );
+    assert_eq!(
+        lot0b_series(
+            &scrape,
+            "surch_dbg_generic_recall_us_count{path=\"topk_exact_bool\"}"
+        ),
+        None,
+        "{scrape}"
+    );
+    assert_eq!(
+        lot0b_series(&scrape, "surch_search_path_total{path=\"topk_exact_bool\"}"),
+        None,
+        "{scrape}"
+    );
+    // 3. The score path's refusal carries its reason.
+    assert_eq!(
+        lot0b_series(
+            &scrape,
+            "surch_search_fallback_total{path=\"topk_exact_bool\",reason=\"non_score_sort\"}"
+        ),
+        Some(1.0),
+        "{scrape}"
+    );
+    lot0b_assert_no_unknown_path(&scrape);
+}
+
+/// The score path keeps its own attribution when it really serves: the
+/// exact-bool top-K records recall, the keyword-sort path records none.
+#[tokio::test]
+async fn lot0b_score_path_keeps_its_own_recall_attribution() {
+    let docs = corpus(300);
+    let state = build(Layout::SingleRamWithDeletes, &docs, &[])
+        .await
+        .for_phase_metrics(true);
+    let indices = vec![INDEX.to_owned()];
+    let prefix_query = json!({"bool": {"must": [{"function_score": {"query":
+        {"bool": {"must": [{"prefix": {"DATE_NAISSANCE": "1950"}}]}}}}]}});
+    let body = json!({"query": prefix_query, "sort": [{"_score": "desc"}],
+                      "size": 20, "min_score": 0, "track_total_hits": true});
+    let request = parse_search_request(&body.to_string()).expect("valid");
+    take_exact_bool_topk_served_for_test();
+    let scrape = lot0b_scrape(|| {
+        run_search(&state, &indices, &request);
+    });
+    assert_eq!(take_exact_bool_topk_served_for_test(), 1, "{body}");
+
+    assert_eq!(
+        lot0b_series(&scrape, "surch_search_path_total{path=\"topk_exact_bool\"}"),
+        Some(1.0),
+        "{scrape}"
+    );
+    assert_eq!(
+        lot0b_series(
+            &scrape,
+            "surch_dbg_generic_recall_us_count{path=\"topk_exact_bool\"}"
+        ),
+        Some(1.0),
+        "{scrape}"
+    );
+    assert_eq!(
+        lot0b_series(
+            &scrape,
+            "surch_dbg_generic_recall_us_count{path=\"topk_keyword_sort\"}"
+        ),
+        None,
+        "{scrape}"
+    );
+    lot0b_assert_no_unknown_path(&scrape);
+}
+
+/// A refused fast path records one reason per gate it trips, and the
+/// general path is named when it answers.
+#[tokio::test]
+async fn lot0b_fallback_reasons_name_every_refusing_path() {
+    let docs = corpus(300);
+    let state = build(Layout::SingleRamWithDeletes, &docs, &[])
+        .await
+        .for_phase_metrics(true);
+    let indices = vec![INDEX.to_owned()];
+    set_sorted_match_all_top_disabled_for_test(true);
+    // `highlight` is refused by every top-K path: with a `.raw` sort the
+    // score path trips `non_score_sort` first, the keyword and field-sort
+    // paths trip `highlight`, and the general path answers.
+    let body = json!({"track_total_hits": true, "size": 10,
+                      "query": {"bool": {"must": [{"match": {"SEXE": "F"}}]}},
+                      "sort": [{"NOM.raw": "asc"}],
+                      "highlight": {"fields": {"NOM": {}}}});
+    let request = parse_search_request(&body.to_string()).expect("valid");
+    let scrape = lot0b_scrape(|| {
+        run_search(&state, &indices, &request);
+    });
+    set_sorted_match_all_top_disabled_for_test(false);
+
+    assert_eq!(
+        lot0b_series(&scrape, "surch_search_path_total{path=\"general\"}"),
+        Some(1.0),
+        "{scrape}"
+    );
+    for (path, reason) in [
+        ("topk_exact_bool", "non_score_sort"),
+        ("topk_keyword_sort", "highlight"),
+        ("topk_field_sort", "highlight"),
+        ("topk_search", "non_score_sort"),
+    ] {
+        assert_eq!(
+            lot0b_series(
+                &scrape,
+                &format!("surch_search_fallback_total{{path=\"{path}\",reason=\"{reason}\"}}")
+            ),
+            Some(1.0),
+            "{path}/{reason} missing: {scrape}"
+        );
+    }
+    lot0b_assert_no_unknown_path(&scrape);
+}
+
+/// Every phase the answering path runs is recorded under THAT path: the
+/// field-sort top-K (ordered term walk) reports recall, scoring, sort keys,
+/// selection and hydration as `path="topk_field_sort"`, and no other path's
+/// phase series appears.
+#[tokio::test]
+async fn lot0b_each_phase_is_attributed_to_the_path_that_ran_it() {
+    let docs = corpus(400);
+    let state = build(Layout::MultiSegment, &docs, &[])
+        .await
+        .for_phase_metrics(true);
+    let indices = vec![INDEX.to_owned()];
+    let body = json!({"query": {"prefix": {"DATE_NAISSANCE": "195"}}, "size": 10,
+                      "sort": [{"DATE_NAISSANCE_NORM": {"order": "asc"}}],
+                      "track_total_hits": true});
+    let request = parse_search_request(&body.to_string()).expect("valid");
+    take_field_sort_topk_served_for_test();
+    let scrape = lot0b_scrape(|| {
+        run_search(&state, &indices, &request);
+    });
+    assert_eq!(
+        take_field_sort_topk_served_for_test(),
+        1,
+        "the field-sort path must serve this shape: {body}"
+    );
+    assert_eq!(
+        lot0b_series(&scrape, "surch_search_path_total{path=\"topk_field_sort\"}"),
+        Some(1.0),
+        "{scrape}"
+    );
+    for series in [
+        "surch_dbg_generic_recall_us",
+        "surch_dbg_recall_candidates",
+        "surch_dbg_scoring_us",
+        "surch_dbg_sort_keys_us",
+        "surch_dbg_selection_us",
+        "surch_dbg_hydration_us",
+    ] {
+        assert_eq!(
+            lot0b_series(
+                &scrape,
+                &format!("{series}_count{{path=\"topk_field_sort\"}}")
+            ),
+            Some(1.0),
+            "{series} missing for the answering path: {scrape}"
+        );
+        for other in ["topk_exact_bool", "topk_keyword_sort", "general"] {
+            assert_eq!(
+                lot0b_series(&scrape, &format!("{series}_count{{path=\"{other}\"}}")),
+                None,
+                "{series} leaked to {other}: {scrape}"
+            );
+        }
+    }
+    // The peak temporary bytes of the attempt belong to the answering path.
+    assert!(
+        lot0b_series(
+            &scrape,
+            "surch_dbg_temp_bytes_sum{path=\"topk_field_sort\"}"
+        )
+        .is_some_and(|bytes| bytes >= 1.0),
+        "peak temporary bytes missing for the answering path: {scrape}"
+    );
+    lot0b_assert_no_unknown_path(&scrape);
+}
+
+// ---------------------------------------------------------------------------
+// CPU Lot 0b: the switch. Attribution is a benchmark instrument
+// (`SURCH_PHASE_METRICS=1`), so the production path must not pay for it.
+// ---------------------------------------------------------------------------
+
+/// Switch OFF — the production default: no phase histogram, no refusal
+/// counter, and `surch_search_path_total{path}` is the one attribution series
+/// still emitted, next to the metrics main already recorded.
+#[tokio::test]
+async fn lot0b_switch_off_keeps_the_path_counter_and_emits_no_phase() {
+    let docs = corpus(3000);
+    let state = build(Layout::SingleRamWithDeletes, &docs, &[])
+        .await
+        .for_phase_metrics(false);
+    let indices = vec![INDEX.to_owned()];
+    set_sorted_match_all_top_disabled_for_test(true);
+    // The same `.raw` shape the attribution tests use: it trips refusals and
+    // runs recall, scoring, sort keys, selection and hydration — every phase
+    // the ON path would record.
+    let body = json!({"track_total_hits": true, "size": 10, "from": 0, "min_score": 0,
+                      "query": {"bool": {"must": [{"match": {"SEXE": "F"}}]}},
+                      "sort": [{"NOM.raw": "asc"}, {"PRENOM.raw": "asc"}]});
+    let request = parse_search_request(&body.to_string()).expect("valid");
+    take_keyword_sort_topk_served_for_test();
+    let scrape = lot0b_scrape(|| {
+        run_search(&state, &indices, &request);
+    });
+    set_sorted_match_all_top_disabled_for_test(false);
+
+    assert_eq!(
+        take_keyword_sort_topk_served_for_test(),
+        1,
+        "the keyword-sort path must serve this shape: {body}"
+    );
+    // 1. The path counter survives the switch.
+    assert_eq!(
+        lot0b_series(
+            &scrape,
+            "surch_search_path_total{path=\"topk_keyword_sort\"}"
+        ),
+        Some(1.0),
+        "{scrape}"
+    );
+    // 2. No attribution series is emitted at all.
+    for series in [
+        "surch_search_fallback_total",
+        "surch_dbg_generic_recall_us",
+        "surch_dbg_recall_candidates",
+        "surch_dbg_candidates_before",
+        "surch_dbg_candidates_after",
+        "surch_dbg_source_verify_us",
+        "surch_dbg_source_verify_reads",
+        "surch_dbg_scoring_us",
+        "surch_dbg_sort_keys_us",
+        "surch_dbg_selection_us",
+        "surch_dbg_hydration_us",
+        "surch_dbg_temp_bytes",
+        "surch_dbg_postings_terms_visited",
+        "surch_dbg_postings_terms_accepted",
+        "surch_dbg_postings_visited",
+        "surch_dbg_postings_decode_us",
+        "surch_dbg_postings_validate_us",
+        "surch_dbg_fuzzy_expansions",
+        "surch_dbg_fuzzy_postings_union_us",
+        "surch_dbg_fuzzy_dedup_us",
+        "surch_dbg_fuzzy_tokens_union_us",
+        "surch_dbg_fuzzy_tokens_intersect_us",
+    ] {
+        assert!(
+            !scrape.contains(series),
+            "{series} must not be emitted with the switch off: {scrape}"
+        );
+    }
+    // 3. Main's metrics keep their names and their unconditional recording.
+    for series in [
+        "surch_score_ctx_load_us_sum",
+        "surch_fuzzy_expand_us_sum",
+        "surch_postings_decoded_sum",
+        "surch_blocks_decoded_sum",
+    ] {
+        assert!(
+            scrape.contains(series),
+            "{series} is a pre-Lot 0b metric and must keep being recorded: {scrape}"
+        );
+    }
+}
+
+/// The same shape under the switch ON records what OFF does not: the OFF test
+/// above would pass on an attribution that never worked, this one pins the
+/// difference to the switch alone.
+#[tokio::test]
+async fn lot0b_switch_on_records_what_the_off_path_omits() {
+    let docs = corpus(3000);
+    let state = build(Layout::SingleRamWithDeletes, &docs, &[])
+        .await
+        .for_phase_metrics(true);
+    let indices = vec![INDEX.to_owned()];
+    set_sorted_match_all_top_disabled_for_test(true);
+    let body = json!({"track_total_hits": true, "size": 10, "from": 0, "min_score": 0,
+                      "query": {"bool": {"must": [{"match": {"SEXE": "F"}}]}},
+                      "sort": [{"NOM.raw": "asc"}, {"PRENOM.raw": "asc"}]});
+    let request = parse_search_request(&body.to_string()).expect("valid");
+    let scrape = lot0b_scrape(|| {
+        run_search(&state, &indices, &request);
+    });
+    set_sorted_match_all_top_disabled_for_test(false);
+
+    assert_eq!(
+        lot0b_series(
+            &scrape,
+            "surch_search_path_total{path=\"topk_keyword_sort\"}"
+        ),
+        Some(1.0),
+        "{scrape}"
+    );
+    for series in ["surch_dbg_generic_recall_us", "surch_dbg_sort_keys_us"] {
+        assert_eq!(
+            lot0b_series(
+                &scrape,
+                &format!("{series}_count{{path=\"topk_keyword_sort\"}}")
+            ),
+            Some(1.0),
+            "{series} must be recorded with the switch on: {scrape}"
+        );
+    }
+    assert!(
+        scrape.contains("surch_search_fallback_total"),
+        "refusals must be counted with the switch on: {scrape}"
+    );
+    lot0b_assert_no_unknown_path(&scrape);
+}
