@@ -24,11 +24,13 @@
 
 use serde_json::{json, Value};
 
-use super::l1c_tests::{build, serialized, Layout, INDEX};
+use super::l1c_tests::{build, lot0b_scrape, lot0b_series, serialized, Layout, INDEX};
 use super::{
     parse_search_request, run_search, set_field_sort_topk_disabled_for_test,
     set_keyword_sort_topk_disabled_for_test, set_ordered_sort_disabled_for_test,
-    set_sorted_match_all_top_disabled_for_test, SortMissing, SortMode, SortOrder,
+    set_sorted_match_all_top_disabled_for_test, take_field_sort_topk_served_for_test,
+    take_keyword_sort_topk_served_for_test, take_scored_documents_for_test,
+    take_scorers_prepared_for_test, SortMissing, SortMode, SortOrder,
 };
 use crate::state::AppState;
 use surch_index::mapping::FieldType;
@@ -92,6 +94,9 @@ enum Dispatch {
     /// The field-sort top-K disabled (and the keyword sort, which would
     /// otherwise take the keyword shapes).
     NoFieldSort,
+    /// Only the field-sort top-K disabled: a keyword shape must reach the
+    /// bounded keyword sort (`NoFieldSort` disables it too).
+    NoFieldSortOnly,
     /// The ordered term walk disabled: the field-sort top-K reads its keys
     /// from `_source` instead.
     NoOrderedWalk,
@@ -116,7 +121,7 @@ impl Switches {
         ));
         set_field_sort_topk_disabled_for_test(matches!(
             dispatch,
-            Dispatch::NoFieldSort | Dispatch::Reference
+            Dispatch::NoFieldSort | Dispatch::NoFieldSortOnly | Dispatch::Reference
         ));
         set_ordered_sort_disabled_for_test(dispatch == Dispatch::NoOrderedWalk);
         Self
@@ -524,4 +529,189 @@ async fn unmapped_type_types_the_missing_sort_value() {
         &json!({"query": female_query(), "sort": [{"NOT_MAPPED": "asc"}], "size": 10}),
     );
     assert_eq!(sort_column(&untyped, 0), vec![Value::Null; 4], "{untyped}");
+}
+
+// ---------------------------------------------------------------------------
+// Lot 3b: one score-demand decision per request.
+// ---------------------------------------------------------------------------
+
+/// A field sort with no score consumer prepares no scorer and records no
+/// scoring phase, and its answer is the reference answer. `min_score` is a
+/// consumer: the same shape scores again, on the same path.
+#[tokio::test]
+async fn a_sort_only_request_prepares_no_scorer() {
+    let state = deces().await.for_phase_metrics(true);
+    let indices = vec![INDEX.to_owned()];
+    let body = json!({"query": female_query(), "sort": [{"AGE_DECES": "asc"}],
+                      "size": 10, "track_total_hits": true});
+
+    let request = parse_search_request(&body.to_string()).expect("valid request");
+    take_scorers_prepared_for_test();
+    take_scored_documents_for_test();
+    take_field_sort_topk_served_for_test();
+    let scrape = lot0b_scrape(|| {
+        run_search(&state, &indices, &request);
+    });
+    assert_eq!(
+        take_field_sort_topk_served_for_test(),
+        1,
+        "the field-sort path must serve this shape: {body}"
+    );
+    assert_eq!(
+        take_scorers_prepared_for_test(),
+        0,
+        "a field sort with no score consumer prepared a scorer: {scrape}"
+    );
+    assert_eq!(
+        take_scored_documents_for_test(),
+        0,
+        "a field sort with no score consumer scored a document: {scrape}"
+    );
+    assert_eq!(
+        lot0b_series(
+            &scrape,
+            "surch_dbg_scoring_us_count{path=\"topk_field_sort\"}"
+        ),
+        None,
+        "the scoring phase must be absent: {scrape}"
+    );
+
+    // `min_score` reads every candidate's score: the phase is back.
+    let filtered = json!({"query": female_query(), "sort": [{"AGE_DECES": "asc"}],
+                          "size": 10, "min_score": 0});
+    let request = parse_search_request(&filtered.to_string()).expect("valid request");
+    take_scorers_prepared_for_test();
+    take_scored_documents_for_test();
+    let scrape = lot0b_scrape(|| {
+        run_search(&state, &indices, &request);
+    });
+    assert_eq!(
+        take_scorers_prepared_for_test(),
+        1,
+        "min_score must prepare a scorer: {scrape}"
+    );
+    assert_eq!(
+        take_scored_documents_for_test(),
+        4,
+        "min_score scores every candidate: {scrape}"
+    );
+    assert_eq!(
+        lot0b_series(
+            &scrape,
+            "surch_dbg_scoring_us_count{path=\"topk_field_sort\"}"
+        ),
+        Some(1.0),
+        "min_score keeps the scoring phase: {scrape}"
+    );
+
+    // Whether a scorer ran, the bytes are the reference bytes: field sort
+    // order, `_score` and `max_score` `null`.
+    let answer = same_answer(&state, &body);
+    assert_eq!(hit_ids(&answer), ["a4", "a1", "a5", "a3"], "{answer}");
+    assert_eq!(
+        sort_column(&answer, 0),
+        [json!(12), json!(40), json!(55), json!(i64::MAX)]
+    );
+    assert_eq!(answer["hits"]["max_score"], Value::Null, "{answer}");
+}
+
+/// `track_scores` is a consumer of the page only: the returned hits keep
+/// their score, and the documents outside the page are never scored.
+#[tokio::test]
+async fn track_scores_scores_the_page_and_nothing_else() {
+    let state = deces().await.for_phase_metrics(true);
+    let indices = vec![INDEX.to_owned()];
+    let body = json!({"query": female_query(), "sort": [{"AGE_DECES": "asc"}],
+                      "size": 1, "track_scores": true});
+
+    let request = parse_search_request(&body.to_string()).expect("valid request");
+    take_scorers_prepared_for_test();
+    take_scored_documents_for_test();
+    let scrape = lot0b_scrape(|| {
+        run_search(&state, &indices, &request);
+    });
+    assert_eq!(
+        take_scorers_prepared_for_test(),
+        1,
+        "track_scores must prepare a scorer: {scrape}"
+    );
+    assert_eq!(
+        take_scored_documents_for_test(),
+        1,
+        "only the returned page is scored: {scrape}"
+    );
+    let answer = same_answer(&state, &body);
+    assert_eq!(hit_ids(&answer), ["a4"], "{answer}");
+    assert!(
+        answer["hits"]["hits"][0]["_score"].is_number(),
+        "the tracked hit carries its score: {answer}"
+    );
+    assert_eq!(
+        answer["hits"]["max_score"], answer["hits"]["hits"][0]["_score"],
+        "max_score is the page's best (here its only) score: {answer}"
+    );
+}
+
+/// The bounded keyword sort follows the same demand: `track_scores` is a
+/// consumer of the page only, and a request with no consumer at all
+/// prepares no scorer and records no scoring phase.
+#[tokio::test]
+async fn a_keyword_sort_scores_the_page_only_when_tracked() {
+    let state = deces().await.for_phase_metrics(true);
+    let indices = vec![INDEX.to_owned()];
+    let _switches = Switches::apply(Dispatch::NoFieldSortOnly);
+
+    let tracked = json!({"query": female_query(), "sort": [{"NOM.raw": "asc"}],
+                         "size": 1, "track_scores": true});
+    let request = parse_search_request(&tracked.to_string()).expect("valid request");
+    take_keyword_sort_topk_served_for_test();
+    take_scorers_prepared_for_test();
+    take_scored_documents_for_test();
+    let scrape = lot0b_scrape(|| {
+        run_search(&state, &indices, &request);
+    });
+    assert_eq!(
+        take_keyword_sort_topk_served_for_test(),
+        1,
+        "the keyword sort must serve this shape: {tracked}"
+    );
+    assert_eq!(
+        take_scorers_prepared_for_test(),
+        1,
+        "track_scores must prepare a scorer: {scrape}"
+    );
+    assert_eq!(
+        take_scored_documents_for_test(),
+        1,
+        "only the returned page is scored: {scrape}"
+    );
+
+    let plain = json!({"query": female_query(), "sort": [{"NOM.raw": "asc"}],
+                       "size": 1, "track_total_hits": true});
+    let request = parse_search_request(&plain.to_string()).expect("valid request");
+    take_keyword_sort_topk_served_for_test();
+    take_scorers_prepared_for_test();
+    take_scored_documents_for_test();
+    let scrape = lot0b_scrape(|| {
+        run_search(&state, &indices, &request);
+    });
+    assert_eq!(take_keyword_sort_topk_served_for_test(), 1, "{plain}");
+    assert_eq!(
+        take_scorers_prepared_for_test(),
+        0,
+        "a keyword sort with no score consumer prepared a scorer: {scrape}"
+    );
+    assert_eq!(
+        take_scored_documents_for_test(),
+        0,
+        "a keyword sort with no score consumer scored a document: {scrape}"
+    );
+    assert_eq!(
+        lot0b_series(
+            &scrape,
+            "surch_dbg_scoring_us_count{path=\"topk_keyword_sort\"}"
+        ),
+        None,
+        "the scoring phase must be absent: {scrape}"
+    );
 }
