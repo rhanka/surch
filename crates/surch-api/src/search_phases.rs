@@ -474,6 +474,43 @@ pub(crate) fn add_source_verify(read: u64) {
     });
 }
 
+/// The strategy that answered one `range` clause of the measured family:
+/// the `_source` verification of a small sibling set, the certified lexical
+/// column (CPU lot 4a.2), or the term dictionary walk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RangeRegime {
+    /// The sibling candidate set's `_source` was verified.
+    SourceVerify,
+    /// The certified lexical column was read at the sibling set's ids.
+    Ordinal,
+    /// The field's term dictionary was walked and its postings unioned.
+    TermWalk,
+}
+
+impl RangeRegime {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            RangeRegime::SourceVerify => "source_verify",
+            RangeRegime::Ordinal => "ordinal",
+            RangeRegime::TermWalk => "term_walk",
+        }
+    }
+}
+
+/// Count one `range` clause resolved under `regime`. Recorded only for an
+/// attributed search (`SURCH_PHASE_METRICS=1`): the label exists to read the
+/// measured family, it is not a production counter.
+pub(crate) fn add_range_regime(regime: RangeRegime) {
+    if !enabled() {
+        return;
+    }
+    metrics::counter!(
+        "surch_dbg_range_regime_total",
+        "regime" => regime.as_str(),
+    )
+    .increment(1);
+}
+
 /// Dictionary terms visited by a term scan (`range`, geo).
 pub(crate) fn add_terms_visited(count: u64) {
     with_phases(|phases| phases.terms_visited = phases.terms_visited.saturating_add(count));

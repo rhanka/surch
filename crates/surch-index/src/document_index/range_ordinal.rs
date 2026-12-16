@@ -83,6 +83,18 @@ pub(super) fn raw_path(parent: &str) -> String {
     format!("{parent}.{RAW_SUBFIELD}")
 }
 
+/// Lot 4a.2: the field whose certified `raw` column answers a `range` on
+/// `field` — `field` itself when it is the parent (`DATE_DECES`), or that
+/// parent when `field` IS the `raw` sub-field (`DATE_DECES.raw`): the column
+/// holds exactly the values the sub-field's postings hold, and the
+/// certificate's value rule pins both to the parent's own terms.
+fn ordinal_parent(field: &str) -> &str {
+    field
+        .strip_suffix(RAW_SUBFIELD)
+        .and_then(|trimmed| trimmed.strip_suffix('.'))
+        .unwrap_or(field)
+}
+
 /// Lot 4a.1: code <-> lexical rank bijection of ONE segment column.
 #[derive(Debug)]
 pub struct RangeOrdinalMap {
@@ -412,11 +424,12 @@ impl super::DocumentIndex {
         mapping: &IndexMapping,
         field: &str,
     ) -> Vec<Option<Arc<RangeOrdinalMap>>> {
-        let path = raw_path(field);
+        let parent = ordinal_parent(field);
+        let path = raw_path(parent);
         self.segments
             .iter()
             .filter(|segment| segment.subfield_values.contains_key(&path))
-            .map(|segment| segment.range_ordinal_map(mapping, field))
+            .map(|segment| segment.range_ordinal_map(mapping, parent))
             .collect()
     }
 
@@ -434,7 +447,8 @@ impl super::DocumentIndex {
         bounds: &RangeOrdinalBounds<'_>,
         ids: &[u32],
     ) -> Result<Option<Vec<u32>>, SubfieldColumnReadError> {
-        let path = raw_path(field);
+        let parent = ordinal_parent(field);
+        let path = raw_path(parent);
         if !self.has_subfield_values(&path) {
             return Ok(None);
         }
@@ -454,7 +468,7 @@ impl super::DocumentIndex {
                 // documents can match a range.
                 continue;
             }
-            match segment.range_ordinal_keep(mapping, field, bounds, &ids[start..stop])? {
+            match segment.range_ordinal_keep(mapping, parent, bounds, &ids[start..stop])? {
                 Some(kept_here) => kept.extend(kept_here),
                 None => return Ok(None),
             }
