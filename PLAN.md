@@ -1,9 +1,12 @@
 # Surch Global Plan
 
-Updated 2026-12-14 for the base-images packaging, Elasticsearch 7
-write-surface and bench-script portability work merged through PR #45
-(`df87a22`), with CPU Lot 5d open as PR #41. Earlier track entries retain
-their original evidence.
+Updated 2026-12-16 for the CPU lot sequence merged through PR #48, PR #49
+and PR #51 (`89f893a`): Lot 0b served-path accounting, Lot 6a verified
+per-block postings visitor and Lot 4a certified lexical range column, with
+Lot 6b (PR #50) parked as a draft. Base-images packaging, Elasticsearch 7
+write-surface and bench-script portability work stand as recorded through
+PR #45 (`df87a22`), and CPU Lot 5d is open as PR #41. Earlier track entries
+retain their original evidence.
 
 This is the live conductor plan for Surch. It tracks the repo by the
 official tracks A-E and points to branch-level plans under `plan/`.
@@ -68,9 +71,10 @@ single-threaded status loops advanced too little per user turn.
 - [ ] MVP matchID (owner order 2026-11-15): Surch replaces Elasticsearch
   in matchID on a node half the memory; lives on `main`; detailed plan:
   `plan/mvp-matchid.md`. This is the priority line.
-- [ ] Search CPU and execution: completed lots are on `main`, Lot 5d is
-  open as PR #41 on `lot5c-fuzzy-profile`, and PR #39 stays draft until
-  #41 lands. Detailed plans:
+- [ ] Search CPU and execution: completed lots are on `main` through
+  `89f893a`, including Lots 0b, 6a and 4a; Lot 5d is open as PR #41 on
+  `lot5c-fuzzy-profile`, Lot 6b is parked as draft PR #50, and PR #39
+  stays draft until #41 lands. Detailed plans:
   [CPU per request](plan/cpu-per-request.md) and
   [search execution](plan/exec-lot.md).
 - [ ] Packaging base images: merged on `main` through PR #42 and PR #45,
@@ -117,7 +121,10 @@ caps, S3 restore time and artefact size measured.
 
 Lot 5d walks postings term-at-a-time for scored fuzzy disjunctions and is
 open as PR #41. Lot 5c reproduced the expensive fuzzy-only shape, with 73%
-of CPU spent probing postings. The [CPU plan](plan/cpu-per-request.md)
+of CPU spent probing postings. Lots 0b, 6a and 4a then merged through
+`89f893a`: served-path accounting, a verified per-block postings visitor,
+and a certified lexical column for restricted ranges, while Lot 6b stays a
+parked draft. The [CPU plan](plan/cpu-per-request.md)
 records the ordered follow-ups, measurements and release benchmark gate.
 Track A needs decomposition before a remaining percentage can be
 calculated: the open leaves span the Lot 5d merge gate, the E3-E10
@@ -163,6 +170,35 @@ historical replay line lives in
   279 ms with Lot 1 and 27 ms with Lots 1 and 2. The median sample mean
   was about 26–33 ms depending on host load. See the
   [CPU evidence](plan/cpu-per-request.md#evidence) for all families.
+- [x] PR #48 (`1de2930`) merged CPU Lot 0b, served-path accounting: the
+  `surch_search_path_total{path}` counter and its fallback reasons record
+  which path served each request, while the per-phase counters stay behind
+  `SURCH_PHASE_METRICS`, default off. The first version cost 10-17% on the
+  range and `.raw`-sort families; with `SURCH_PHASE_METRICS` unset, the
+  served path is back at main level on the 26 slow requests (main
+  80.8/86.1/87.2 ms against 83.1/76.5/81.6 ms). Attribution put postings
+  decode plus canonical validation at the top, and showed that most
+  `rawsort` requests are served by the score-sorted path
+  (`topk_exact_bool`), not by the keyword-sort path.
+- [x] PR #49 (`b906f67`) merged CPU Lot 6a, a verified per-block postings
+  visitor with the canonical check fused into the block walk and streamed
+  doc-id unions. DeepSeek review GO and a Muse Wonder full review GO. The
+  26 slow requests fell from 75.9/76.6/75.4 to 55.6/55.3/56.0 ms (-27%),
+  range plus `rawsort` from 161 to 104 ms (-36%), fuzziness plus `rawsort`
+  from 122 to 93 ms (-24%), and the median sample from 19.4/19.9 to
+  16.4/16.5 ms (-16%).
+- [x] PR #51 (`89f893a`) merged CPU Lot 4a, a certified lexical
+  `RangeOrdinalMap` answering a restricted range from the `.raw` column.
+  Muse review returned NO-GO on a P0 false negative, because the
+  certificate did not validate the `.raw` column itself after a RAM merge;
+  `61fce7d` fixed it and the Muse closure returned GO. Range plus
+  `rawsort` fell from 113/107/106 to 86/78 ms (about -20%), with the
+  median sample neutral.
+- [x] Cumulative sequence since `main` `9c182b0`, release images over the
+  28.9 M-document `deces` bench volume at 1 CPU, cgroup CPU per request in
+  alternated ABBA passes with 920/920 response parity against `main` on
+  the load corpus: the 26 slow requests went from about 80 to about 52 ms
+  of CPU, and the median sample from about 19.6 to about 17 ms.
 - [ ] PR #41 merges CPU Lot 5d on `lot5c-fuzzy-profile`: term-at-a-time
   postings walk for scored fuzzy disjunctions, round 2 sharing one block
   directory per term and segment and releasing batch cursors on fallback.
@@ -176,14 +212,28 @@ historical replay line lives in
   least 62 GB free).
 - [ ] PR #39 (draft, Lot 5/5b) is superseded by Lot 5d; close it after
   PR #41 merges.
+- [ ] PR #50 (Lot 6b) stays a parked draft: after two fixes (quadratic
+  merges, then a dense threshold silently lowered to `N/512`) it gains 9%
+  on the slow fuzziness plus `rawsort` shape (91 to 83 ms) but regresses
+  the traffic-weighted median family fuzziness plus prefix plus `rawsort`
+  by 3% (17.9 to 18.5 ms) against Lot 6a, so it is not merged.
 - [ ] Follow up on the unbounded fuzzy filter in `function_score` and
   permissive segment merge with corrupt source segments.
 - [ ] Complete E3–E7, E8b, E9 and E10 in the execution plan; that queue is
   unchanged since PR #38.
-- [ ] Design CPU Lots 6, 3 and 4 in the ChatGPT web lane (GPT-6.2 Extra
-  High) once the Lot 5d ABBA returns a fresh CPU breakdown, then run
-  release A/B/B/A with host load recorded and the next matchID VM
+- [ ] Lot 3: an explicit score request keeps scoring observable on a
+  field-sorted path, while a sort-only request skips it.
+- [ ] Lot 4b: ordinal top-K on the Lot 4a certified lexical column, which
+  now answers restricted ranges (`89f893a`).
+- [ ] Design CPU Lots 3 and 4b in the ChatGPT web lane (GPT-6.2 Extra
+  High) now that Lots 6a, 4a and the parked 6b carry measurements, then
+  run release A/B/B/A with host load recorded and the next matchID VM
   benchmark.
+- [ ] Remove the flaky time bound in `search_cost_led_tests.rs`,
+  `reopened_disk_scoring_skips_dense_required_postings`.
+- [ ] latf harness: read `surch_dbg_range_regime_total` so a bench run
+  reports which range regime (`ordinal` or `source_verify`) serves a
+  restricted shape.
 
 ### Earlier performance work
 
@@ -459,8 +509,9 @@ leaves.
 
 The current [MVP plan](plan/mvp-matchid.md#december-performance-qualification)
 records run G, two merged matchID fixes and the next Elasticsearch VM
-comparison. Track D needs decomposition before a remaining percentage
-can be calculated across the MVP and Phase 4 queues.
+comparison; runs H and I carry the CPU, throughput, `_msearch` and
+tie-equivalent parity state below. Track D needs decomposition before a
+remaining percentage can be calculated across the MVP and Phase 4 queues.
 
 The Elasticsearch 7 write surface is read here only for its matchID
 impact: PR #43 auto-generated document ids leave `deces` indexing
@@ -495,6 +546,20 @@ deces_v2. Tracked in that file.
   0.60 at 2.5 CPU / 8 GiB and 0.54 at 2 CPU / 4 GiB. Surch had zero OOMs
   at 2 CPU / 2 GiB. The warm passes are invalid because the harness left
   the response cache enabled.
+- [x] Run H (`f4451bd`, before the CPU lot sequence): Surch/Elasticsearch
+  CPU was 0.44 warm and 0.52 cold at P1, and 0.19 warm and 0.40 cold at
+  P2. Closed-loop P1 throughput was 40 req/s for Elasticsearch against 95
+  for Surch (`x2.38`), warm p95 `/search` at P1 fell from 109 to 76 ms,
+  and `_msearch` matched rows per CPU-second were 9.5 for Elasticsearch
+  against 12.9 for Surch, so `x1.36` leaves the `x2` target unmet.
+- [x] Run I (`5e240ce`): full reindex ran at 15 325 documents/s against
+  13 239 for Elasticsearch with zero OOMs, `total_diff` 0 and zero score
+  differences. Tie-equivalent parity was 291/292; the single miss is
+  index 9, the first tie group cut by `from`, so it is probable but
+  unverified. Strict parity stays indicative only, and the decision is
+  that tie-equivalent parity is the reference parity.
+- [ ] Re-measure `_msearch` bulk matching on `main` `89f893a` with a
+  matchID run, against the `x2` target that run H left at `x1.36`.
 - [ ] Compare nested `minimum_should_match`, low-selectivity fuzzy and
   bulk CSV `_msearch` shapes in the next cache-disabled matchID VM run.
 
@@ -544,6 +609,9 @@ records the VM diagnostics and preserves historical Kubernetes evidence.
 - [x] Owner rule (2026-12-10): Codex is reserved to tkm. Surch build lanes
   use DeepSeek flash, or Muse Ember outside freezes; reviews go through
   the ChatGPT web queue or a read-only DeepSeek pass as the merge gate.
+- [x] Owner rule (2026-12-16): a code review is done by another model
+  family than the one that built the lot. When the merge-gate reviewer
+  shares the builder's family, another family reviews instead.
 - [x] Host incident (2026-12-13 around 22:2x): dm-crypt without TRIM
   saturated the disk. Fleet rule since then: one heavy kiri job at a time
   under `~/.kiri/fleet.lock`, with `timeout --foreground` and stdin from
