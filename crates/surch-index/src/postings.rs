@@ -3767,7 +3767,8 @@ impl TermDictionary {
     /// dernier bloc, croissance strictement monotone d'un bloc au suivant,
     /// plan de canal rejoué par la même fonction que l'encodeur, forme
     /// LEB128 minimale, bits de bourrage nuls). L'argument est écrit sur
-    /// [`surch_codec::postings_block::decode_block_canonical`].
+    /// [`surch_codec::postings_block::visit_postings_blocks`], le seul point
+    /// d'entrée public qui arme la validation canonique.
     ///
     /// [`decode_postings_payload_checked`] reste la RÉFÉRENCE et le repli :
     /// aucun appelant ne doit le remplacer par le décodage non vérifié.
@@ -3775,6 +3776,21 @@ impl TermDictionary {
     /// Mémoire : les tampons du parcours sont bornés par
     /// [`surch_codec::postings_block::FOR_BLOCK_SIZE`] postings, jamais par
     /// la somme des `df` traversés.
+    ///
+    /// Disposition : ce parcours lit le canal SEGMENT, là où
+    /// [`Self::extend_prefix_doc_set`] lit les canaux résidents — les deux
+    /// fonctions ne sont donc pas interchangeables selon la disposition. Un
+    /// terme RÉSOLU sur un dictionnaire sans segment
+    /// (`postings_segment == None`) rend [`PostingsReadError::MissingCoverage`],
+    /// jamais un silence : c'est le cas que
+    /// `term_prefix_doc_set_refuse_un_segment_illisible_sans_union_partielle`
+    /// épingle. L'appelant doit donc brancher sur la disposition, comme
+    /// `DocumentIndex::visit_term_doc_ids_checked` le fait (disque → ici,
+    /// RAM → la tranche résidente). Pas de `debug_assert!` de disposition ici,
+    /// contrairement à [`Self::extend_prefix_doc_set`] : ce dernier mentirait
+    /// en silence sur la mauvaise disposition, alors que celui-ci rend une
+    /// erreur vérifiée, et l'état « segment absent » est une entrée LÉGITIME
+    /// (segment de merge non créé) que les tests provoquent exprès.
     pub fn visit_term_doc_ids_checked(
         &self,
         field: &str,
@@ -6273,6 +6289,43 @@ mod tests {
                 .expect("an absent term is not an error");
             assert_eq!(visited, 0, "{field}/{term} must visit nothing");
         }
+    }
+
+    /// P2-7 : la disposition est une PRÉCONDITION documentée par le contrat,
+    /// pas un silence. Sur un dictionnaire dont le segment manque — l'état
+    /// d'un merge qui n'a pas créé le sien, que l'appelant doit distinguer par
+    /// la disposition — un terme RÉSOLU rend `MissingCoverage` et JAMAIS
+    /// `Ok(())` : le parcours ne peut donc pas lire les canaux résidents en
+    /// croyant lire le segment, et le décodeur de référence rend la même
+    /// erreur. Un terme absent, lui, reste silencieux.
+    #[test]
+    fn verified_block_visitor_reports_a_missing_segment_on_a_resolved_term() {
+        let mut builder = PostingsBuilder::new();
+        builder.add("body", "present", 1, vec![0]).expect("present");
+        let mut dictionary = builder.build_with_disk_flag(true);
+        assert_eq!(
+            dictionary.visit_term_doc_ids_checked("body", "present", |_| {}),
+            Ok(()),
+            "the pristine term must be readable through the segment"
+        );
+
+        dictionary.test_remove_postings_segment();
+
+        assert_eq!(
+            dictionary.visit_term_doc_ids_checked("body", "present", |_| {}),
+            Err(PostingsReadError::MissingCoverage),
+            "a resolved term without a segment is an error, never a silent empty walk"
+        );
+        assert_eq!(
+            dictionary.decode_from_segment_checked("body", "present"),
+            Err(PostingsReadError::MissingCoverage),
+            "the reference decoder agrees on the missing coverage"
+        );
+        let mut visited = 0usize;
+        dictionary
+            .visit_term_doc_ids_checked("body", "absent", |_| visited += 1)
+            .expect("an absent term is not an error");
+        assert_eq!(visited, 0, "an absent term visits nothing");
     }
 
     /// Lot 6a (RED demandé) : une corruption TARDIVE — un bit de bourrage du

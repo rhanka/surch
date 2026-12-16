@@ -699,6 +699,13 @@ pub fn encode_postings_blocked_with_directory(
 /// sont remplis bloc par bloc (au plus [`FOR_BLOCK_SIZE`] postings chacun)
 /// et réutilisés d'un bloc à l'autre. Le pic mémoire du décodage est donc
 /// borné par la taille d'un bloc, jamais par la somme des `df` parcourus.
+///
+/// **Contenu après `Err`** : non spécifié. Un décodage qui échoue peut avoir
+/// rempli, vidé ou partiellement écrit ces tampons — ils ne contiennent plus
+/// le dernier bloc valide. Un appelant qui a accumulé des résultats doit les
+/// jeter (le contrat de [`visit_postings_blocks`]), et ne jamais relire
+/// [`Self::doc_ids`] / [`Self::freqs`] après une erreur ; s'il veut réutiliser
+/// les tampons, il repart d'un [`Self::clear`].
 #[derive(Debug, Default, Clone)]
 pub struct PostingsBlockBuffers {
     doc_ids: Vec<u32>,
@@ -712,12 +719,19 @@ impl PostingsBlockBuffers {
     }
 
     /// Identifiants du bloc qui vient d'être décodé, strictement croissants.
+    ///
+    /// Après un décodage en erreur le contenu est NON SPÉCIFIÉ — voir la note
+    /// de [`PostingsBlockBuffers`].
     pub fn doc_ids(&self) -> &[u32] {
         &self.doc_ids
     }
 
     /// Fréquences du bloc qui vient d'être décodé, alignées sur
     /// [`Self::doc_ids`].
+    ///
+    /// Après un décodage en erreur le contenu est NON SPÉCIFIÉ, et les deux
+    /// canaux peuvent ne plus être alignés — voir la note de
+    /// [`PostingsBlockBuffers`].
     pub fn freqs(&self) -> &[u32] {
         &self.freqs
     }
@@ -810,10 +824,10 @@ fn plan_freq_channel(freqs: &[u32]) -> (u8, u32) {
     }
 }
 
-/// Cœur de décodage partagé par [`decode_block`], [`decode_block_at`],
-/// [`decode_block_canonical`] et [`visit_postings_blocks`] : lit UN bloc de
-/// `count` postings à partir de `*position`, en avançant `*position` de ce
-/// qu'il a consommé, et dépose le résultat dans `out`.
+/// Cœur de décodage partagé par [`decode_block`], [`decode_block_at`] et
+/// [`visit_postings_blocks`] : lit UN bloc de `count` postings à partir de
+/// `*position`, en avançant `*position` de ce qu'il a consommé, et dépose le
+/// résultat dans `out`.
 ///
 /// Fail-closed : tout octet qu'un encodeur canonique n'aurait pas pu
 /// produire (bit réservé posé, mode inconnu, largeur nulle ou > 32,
@@ -823,7 +837,8 @@ fn plan_freq_channel(freqs: &[u32]) -> (u8, u32) {
 ///
 /// `canonical` false reproduit exactement le décodeur historique. `true`
 /// ajoute la preuve que ces octets sont l'encodage canonique de ce qui vient
-/// d'être lu — l'argument complet est sur [`decode_block_canonical`].
+/// d'être lu — l'argument complet est sur [`visit_postings_blocks`], seul
+/// point d'entrée public qui l'arme.
 fn decode_block_core(
     bytes: &[u8],
     position: &mut usize,
@@ -1001,12 +1016,10 @@ fn decode_block_at(
     Ok((out.doc_ids, out.freqs))
 }
 
-/// Décodeur vérifié d'UN bloc, dans des tampons réutilisables (lot 6a).
-///
-/// Il décode le bloc dans `buffers` ET prouve que ces octets sont l'encodage
-/// canonique de ce qu'il vient de lire, **sans ré-encoder le bloc**. Les
-/// identifiants du bloc sont ensuite dans [`PostingsBlockBuffers::doc_ids`],
-/// ses fréquences dans [`PostingsBlockBuffers::freqs`].
+/// Visite un payload complet bloc par bloc, en vérifiant la forme canonique
+/// de chaque bloc ET les deux invariants de payload que la référence obtient
+/// du ré-encodage : aucun octet résiduel après le dernier bloc, et des
+/// identifiants strictement croissants d'un bloc au suivant (lot 6a).
 ///
 /// # Équivalence avec « décoder puis ré-encoder »
 ///
@@ -1037,30 +1050,21 @@ fn decode_block_at(
 /// L'ensemble listé est donc exactement `{i : delta_i >= 2^width}`, celui
 /// que [`plan_doc_channel`] compte à cette largeur.
 ///
-/// Restent deux invariants de PAYLOAD, hors de la portée d'un bloc :
-/// l'absence d'octets résiduels après le dernier bloc et la croissance
-/// strictement monotone d'un bloc au suivant (la référence l'obtient via
+/// Restent deux invariants de PAYLOAD, hors de la portée d'un bloc : l'absence
+/// d'octets résiduels après le dernier bloc et la croissance strictement
+/// monotone d'un bloc au suivant (la référence l'obtient via
 /// `validate_strictly_increasing` sur la liste entière, à l'intérieur de
-/// l'encodeur). [`visit_postings_blocks`] les vérifie.
+/// l'encodeur). Cette fonction les vérifie, et c'est pour cela qu'elle est le
+/// SEUL point d'entrée qui arme le contrôle canonique : un décodage de bloc
+/// isolé (`decode_block`) ne peut pas les voir.
 ///
 /// # Coût
 ///
-/// Aucune écriture d'octet, aucune allocation, aucun second parcours des
-/// deltas : l'histogramme est calculé pendant la reconstruction des
-/// identifiants.
-pub fn decode_block_canonical(
-    bytes: &[u8],
-    position: &mut usize,
-    count: usize,
-    buffers: &mut PostingsBlockBuffers,
-) -> Result<(), PostingsBlockError> {
-    decode_block_core(bytes, position, count, buffers, true)
-}
-
-/// Visite un payload complet bloc par bloc, en vérifiant la forme canonique
-/// de chaque bloc ET les deux invariants de payload que la référence obtient
-/// du ré-encodage : aucun octet résiduel après le dernier bloc, et des
-/// identifiants strictement croissants d'un bloc au suivant (lot 6a).
+/// Aucune écriture d'octet, aucun second parcours des deltas : l'histogramme
+/// est calculé pendant la reconstruction des identifiants. Les trois tampons
+/// de `buffers` sont réutilisés d'un bloc à l'autre, donc le parcours n'alloue
+/// qu'au PREMIER bloc — la croissance initiale de chaque canal — et jamais par
+/// bloc.
 ///
 /// `visitor` reçoit les identifiants du bloc dans l'ordre croissant, avec une
 /// durée de vie limitée au bloc : le tampon est réutilisé au bloc suivant,
@@ -2809,6 +2813,368 @@ mod tests {
             invisible_to_the_plain_decoder > 0,
             "the canonical walk must catch corruptions the plain decoder cannot see \
              (padding bits, non-minimal varints, plan drift)"
+        );
+    }
+
+    // ---- Channel-mode coverage of the fused check (review P2-1) ---------
+
+    /// Modes `(doc, freq)` du PREMIER bloc d'un payload, lus dans son
+    /// en-tête. Un test qui prétend exercer le mode patché ou le canal
+    /// `freq` bit-packé doit le LIRE dans les octets, pas l'espérer.
+    fn header_modes(payload: &[u8]) -> (u8, u8) {
+        let header = payload[0];
+        (
+            header & DOC_MODE_MASK,
+            (header >> FREQ_MODE_SHIFT) & DOC_MODE_MASK,
+        )
+    }
+
+    /// Deltas dont la largeur utile vaut EXACTEMENT `width`, sans jamais
+    /// dépasser `u32` : le nombre de deltas est donc borné par
+    /// `u32::MAX / 2^(width-1)`. Le premier identifiant reste `0` (varint
+    /// d'un octet), donc l'octet de largeur du canal doc_id est en position 2.
+    fn deltas_at_width(width: u32, wanted: usize) -> Vec<u32> {
+        let base = 1u32 << (width - 1);
+        let fitting = (u32::MAX / base) as usize;
+        let low_mask = base - 1;
+        (0..wanted.min(fitting))
+            .map(|index| base + (index as u32 & low_mask))
+            .collect()
+    }
+
+    fn ids_from_deltas(deltas: &[u32]) -> Vec<u32> {
+        let mut ids = Vec::with_capacity(deltas.len() + 1);
+        let mut cursor = 0u32;
+        ids.push(cursor);
+        for &delta in deltas {
+            cursor += delta;
+            ids.push(cursor);
+        }
+        ids
+    }
+
+    /// Largeur du canal `doc_id` d'un payload à UN bloc, ou `None` hors
+    /// bit-packing : l'octet de largeur suit l'en-tête et l'identifiant
+    /// absolu du premier posting.
+    fn doc_width(payload: &[u8]) -> Option<u32> {
+        let mut position = 1usize;
+        read_varint_u32(payload, &mut position).unwrap();
+        match header_modes(payload).0 {
+            DOC_MODE_PACKED | DOC_MODE_PATCHED => Some(u32::from(payload[position])),
+            _ => None,
+        }
+    }
+
+    /// Largeur du canal `freq` d'un payload à UN bloc, ou `None` hors
+    /// bit-packing. Traverse le canal doc_id en suivant la disposition
+    /// documentée de `encode_postings_blocked` — c'est un SECOND lecteur,
+    /// indépendant du décodeur, qui prouve ce que l'encodeur a écrit.
+    fn freq_width(payload: &[u8], count: usize) -> Option<u32> {
+        let (doc_mode, freq_mode) = header_modes(payload);
+        let mut position = 1usize;
+        read_varint_u32(payload, &mut position).unwrap();
+        match doc_mode {
+            DOC_MODE_VARINT => {
+                for _ in 0..count - 1 {
+                    read_varint_u32(payload, &mut position).unwrap();
+                }
+            }
+            _ => {
+                let width = u32::from(payload[position]);
+                position += 1;
+                let exceptions = if doc_mode == DOC_MODE_PATCHED {
+                    let exceptions = usize::from(payload[position]);
+                    position += 1;
+                    exceptions
+                } else {
+                    0
+                };
+                position += packed_len(count - 1, width);
+                for _ in 0..exceptions {
+                    position += 1;
+                    read_varint_u32(payload, &mut position).unwrap();
+                }
+            }
+        }
+        if freq_mode == FREQ_MODE_PACKED {
+            Some(u32::from(payload[position]))
+        } else {
+            None
+        }
+    }
+
+    /// Les cinq canaux `freq` que l'encodeur peut émettre pour `count`
+    /// fréquences : toutes à 1 (canal ABSENT), constante != 1 (un seul
+    /// varint), bit-packée sur 2 puis 8 bits, et repli varint (fréquences
+    /// trop dispersées pour que le bit-packing gagne).
+    fn freq_channel_cases(count: usize) -> [(&'static str, u8, Vec<u32>); 5] {
+        [
+            ("all-ones", FREQ_MODE_ALL_ONES, vec![1u32; count]),
+            ("constant", FREQ_MODE_CONSTANT, vec![9u32; count]),
+            (
+                "packed-2",
+                FREQ_MODE_PACKED,
+                (0..count).map(|i| 2 + (i as u32 % 2)).collect(),
+            ),
+            (
+                "packed-8",
+                FREQ_MODE_PACKED,
+                (0..count).map(|i| 200 + (i as u32 % 28)).collect(),
+            ),
+            (
+                "varint",
+                FREQ_MODE_VARINT,
+                (0..count)
+                    .map(|i| if i % 2 == 0 { 1 } else { 100_000 })
+                    .collect(),
+            ),
+        ]
+    }
+
+    /// Un canal `freq` bit-packé à la largeur EXACTE `width` (2..=32) : des
+    /// fréquences de largeur uniforme `width`, non constantes. La largeur 1
+    /// est inatteignable — la seule valeur de largeur 1 est 1, donc le mode
+    /// « toutes à 1 » gagne toujours.
+    fn freq_at_width(width: u32, count: usize) -> Vec<u32> {
+        let base = 1u32 << (width - 1);
+        let low_mask = base - 1;
+        (0..count).map(|i| base + (i as u32 & low_mask)).collect()
+    }
+
+    /// Les canaux `doc_id` que l'encodeur peut émettre : varint (largeurs
+    /// mêlées), bit-packé à CHAQUE largeur atteignable, et patché sur
+    /// plusieurs largeurs de base.
+    ///
+    /// Largeurs atteignables en bit-packé : `1..=29` et `31`. La largeur 30
+    /// ne peut pas gagner — sept deltas de 30 bits saturent déjà `u32`, et à
+    /// sept deltas le bit-packing et le varint coûtent exactement pareil, donc
+    /// le varint l'emporte. La largeur 32 est inatteignable pour la même
+    /// raison : un seul delta de 32 bits tient dans le bloc, et il n'économise
+    /// rien.
+    fn doc_channel_cases() -> Vec<(String, u8, Vec<u32>)> {
+        let mut cases = Vec::new();
+        let mixed = generated_payload(FOR_BLOCK_SIZE, 0x1234_5678).0;
+        cases.push(("varint-mixed".to_owned(), DOC_MODE_VARINT, mixed));
+        for width in (1..=29).chain(std::iter::once(31)) {
+            cases.push((
+                format!("packed-{width}"),
+                DOC_MODE_PACKED,
+                ids_from_deltas(&deltas_at_width(width, FOR_BLOCK_SIZE - 1)),
+            ));
+        }
+        for (base_width, exception_width, positions) in PATCHED_SHAPES {
+            cases.push((
+                format!("patched-{base_width}x{exception_width}"),
+                DOC_MODE_PATCHED,
+                ids_from_deltas(&patched_deltas(base_width, exception_width, positions)),
+            ));
+        }
+        cases
+    }
+
+    /// Les largeurs de base et d'exception du canal patché, avec la position
+    /// des exceptions dans le bloc.
+    const PATCHED_SHAPES: [(u32, u32, &[usize]); 4] = [
+        (1, 31, &[3, 77]),
+        (2, 20, &[3, 77]),
+        (8, 20, &[3, 77]),
+        (16, 31, &[61]),
+    ];
+
+    /// Deltas patchés : `FOR_BLOCK_SIZE - 1` deltas étroits de largeur
+    /// `base_width`, dont `positions` sont remplacés par une exception de
+    /// largeur `exception_width`. Le bloc reste exactement un bloc, donc
+    /// chaque exception tient sur l'octet de position du format.
+    fn patched_deltas(base_width: u32, exception_width: u32, positions: &[usize]) -> Vec<u32> {
+        let mut deltas = deltas_at_width(base_width, FOR_BLOCK_SIZE - 1);
+        for (slot, &index) in positions.iter().enumerate() {
+            deltas[index] = (1u32 << (exception_width - 1)) + slot as u32;
+        }
+        deltas
+    }
+
+    /// P2-1 : l'oracle différentiel doit couvrir CHAQUE mode et CHAQUE largeur
+    /// de canal que l'encodeur émet — le contrôle fusionné doit accepter un
+    /// payload exactement quand le ré-encodage l'accepte, et rendre les mêmes
+    /// identifiants. La couverture est PROUVÉE en relisant les en-têtes et les
+    /// octets de largeur : un générateur qui n'atteint plus le mode patché
+    /// (par exemple parce que l'encodeur a changé de plan) fait échouer ce test
+    /// au lieu de le laisser passer silencieusement.
+    #[test]
+    fn block_walk_matches_reencode_on_every_channel_mode_and_width() {
+        let mut doc_modes = std::collections::BTreeSet::new();
+        let mut freq_modes = std::collections::BTreeSet::new();
+        let mut doc_widths = std::collections::BTreeSet::new();
+        let mut freq_widths = std::collections::BTreeSet::new();
+
+        for (doc_label, expected_doc_mode, doc_ids) in doc_channel_cases() {
+            let count = doc_ids.len();
+            for (freq_label, expected_freq_mode, freqs) in freq_channel_cases(count) {
+                let payload = encode_postings_blocked(&doc_ids, &freqs).unwrap();
+                let (doc_mode, freq_mode) = header_modes(&payload);
+                assert_eq!(
+                    doc_mode, expected_doc_mode,
+                    "[{doc_label}] canal doc_id : l'encodeur a changé de plan"
+                );
+                assert_eq!(
+                    freq_mode, expected_freq_mode,
+                    "[{doc_label} × {freq_label}] canal freq : l'encodeur a changé de plan"
+                );
+                assert_walk_matches_reference(
+                    &payload,
+                    count,
+                    &format!("{doc_label} × {freq_label}"),
+                );
+                doc_modes.insert(doc_mode);
+                freq_modes.insert(freq_mode);
+                if let Some(width) = doc_width(&payload) {
+                    doc_widths.insert(width);
+                }
+                if let Some(width) = freq_width(&payload, count) {
+                    freq_widths.insert(width);
+                }
+            }
+        }
+
+        assert_eq!(
+            doc_modes,
+            std::collections::BTreeSet::from([DOC_MODE_VARINT, DOC_MODE_PACKED, DOC_MODE_PATCHED]),
+            "les trois canaux doc_id doivent être exercés"
+        );
+        assert_eq!(
+            freq_modes,
+            std::collections::BTreeSet::from([
+                FREQ_MODE_ALL_ONES,
+                FREQ_MODE_CONSTANT,
+                FREQ_MODE_PACKED,
+                FREQ_MODE_VARINT,
+            ]),
+            "les quatre canaux freq doivent être exercés"
+        );
+        assert_eq!(
+            doc_widths,
+            (1..=29).chain(std::iter::once(31)).collect(),
+            "toutes les largeurs doc_id atteignables doivent être exercées"
+        );
+
+        // Le canal freq bit-packé, à toutes ses largeurs atteignables. Vingt
+        // postings : c'est le plus petit bloc où le bit-packing bat le varint à
+        // TOUTES ces largeurs (largeur 7 : 20 varints contre 1 + 18 octets). Le
+        // canal doc_id y reste en varint — des largeurs mêlées 1/9/17.
+        let doc_ids: Vec<u32> = ids_from_deltas(
+            &(0..19)
+                .map(|index| match index % 3 {
+                    0 => 1,
+                    1 => 300,
+                    _ => 70_000,
+                })
+                .collect::<Vec<u32>>(),
+        );
+        for width in 2..=MAX_PACKED_WIDTH {
+            let freqs = freq_at_width(width, doc_ids.len());
+            let payload = encode_postings_blocked(&doc_ids, &freqs).unwrap();
+            assert_eq!(
+                header_modes(&payload),
+                (DOC_MODE_VARINT, FREQ_MODE_PACKED),
+                "largeur freq {width} : plan inattendu"
+            );
+            assert_eq!(
+                freq_width(&payload, doc_ids.len()),
+                Some(width),
+                "largeur freq {width} : octet de largeur incohérent"
+            );
+            assert_walk_matches_reference(&payload, doc_ids.len(), &format!("freq packed {width}"));
+            freq_widths.insert(width);
+        }
+        assert_eq!(
+            freq_widths,
+            (2..=MAX_PACKED_WIDTH).collect(),
+            "toutes les largeurs freq atteignables doivent être exercées"
+        );
+    }
+
+    /// P2-1 : le même balayage bit à bit que
+    /// [`block_walk_matches_reencode_on_every_single_bit_mutation`], mais sur
+    /// les canaux que ce test-là n'atteint jamais — doc patché et freq
+    /// bit-packé compris. Une mutation d'un bit de bourrage, d'une position
+    /// d'exception ou d'un varint non minimal doit être rejetée par les deux
+    /// chemins, et acceptée par les deux quand elle reste canonique.
+    #[test]
+    fn block_walk_matches_reencode_on_every_mode_under_single_bit_mutation() {
+        // Six canaux doc_id : varint, bit-packé étroit (1), à cheval sur les
+        // octets (9), le plus large atteignable (31), et deux patchés de
+        // largeur de base différente.
+        let doc_cases = [
+            ("varint", generated_payload(FOR_BLOCK_SIZE, 0x9e37_79b9).0),
+            (
+                "packed-1",
+                ids_from_deltas(&deltas_at_width(1, FOR_BLOCK_SIZE - 1)),
+            ),
+            (
+                "packed-9",
+                ids_from_deltas(&deltas_at_width(9, FOR_BLOCK_SIZE - 1)),
+            ),
+            (
+                "packed-31",
+                ids_from_deltas(&deltas_at_width(31, FOR_BLOCK_SIZE - 1)),
+            ),
+            (
+                "patched-2x20",
+                ids_from_deltas(&patched_deltas(2, 20, &[3, 77])),
+            ),
+            (
+                "patched-8x20",
+                ids_from_deltas(&patched_deltas(8, 20, &[3, 77])),
+            ),
+        ];
+        let mut cases: Vec<(String, Vec<u32>, Vec<u32>)> = Vec::new();
+        for (doc_label, doc_ids) in doc_cases {
+            for (freq_label, _, freqs) in freq_channel_cases(doc_ids.len()) {
+                cases.push((
+                    format!("{doc_label} × {freq_label}"),
+                    doc_ids.clone(),
+                    freqs,
+                ));
+            }
+        }
+        assert_eq!(cases.len(), 30, "six canaux doc_id × cinq canaux freq");
+
+        let mut invisible_to_the_plain_decoder = 0usize;
+        for (label, doc_ids, freqs) in &cases {
+            let payload = encode_postings_blocked(doc_ids, freqs).unwrap();
+            let plain = decode_postings_blocked(&payload, doc_ids.len()).unwrap();
+            assert_eq!(
+                reference_checked_doc_ids(&payload, doc_ids.len()).unwrap(),
+                *doc_ids,
+                "[{label}] the pristine payload is canonical"
+            );
+            let mut rejected = 0usize;
+            for index in 0..payload.len() {
+                for bit in 0..8 {
+                    let mut mutated = payload.clone();
+                    mutated[index] ^= 1 << bit;
+                    assert_walk_matches_reference(
+                        &mutated,
+                        doc_ids.len(),
+                        &format!("{label} byte {index} bit {bit}"),
+                    );
+                    if reference_checked_doc_ids(&mutated, doc_ids.len()).is_err() {
+                        rejected += 1;
+                        if decode_postings_blocked(&mutated, doc_ids.len()).as_ref() == Ok(&plain) {
+                            invisible_to_the_plain_decoder += 1;
+                        }
+                    }
+                }
+            }
+            assert!(
+                rejected > 0,
+                "[{label}] the sweep must reject at least one mutation, \
+                 otherwise this channel mode proves nothing"
+            );
+        }
+        assert!(
+            invisible_to_the_plain_decoder > 0,
+            "the canonical walk must catch corruptions the plain decoder cannot see"
         );
     }
 

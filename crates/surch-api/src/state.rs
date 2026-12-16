@@ -8512,9 +8512,13 @@ impl AppState {
     /// through [`DocumentIndex::visit_term_doc_ids_checked`]; the decline
     /// (`accept` returning `None`) is preserved as `Ok(None)`.
     ///
-    /// Lot 6a.2: the union is fed block by block straight into the bitset, so
-    /// a term costs at most one `BLOCK_SIZE` slice of identifiers — the `df`
-    /// `Vec` (and its frequencies) of a broad range walk is gone.
+    /// Lot 6a.2: the union is fed straight into the bitset, so a broad range
+    /// walk no longer materializes a `df` `Vec` and its `df` frequencies per
+    /// term. The slice handed to the visitor is layout-dependent: on a
+    /// disk-backed dictionary it is ONE block (`BLOCK_SIZE` identifiers at
+    /// most, from the walk's reused buffers), while on the RAM layout it is
+    /// the term's whole resident slice, borrowed without a copy — that slice
+    /// is already in memory, so its width costs no allocation here.
     pub fn documents_for_term_scan_internal_checked(
         &self,
         index: &str,

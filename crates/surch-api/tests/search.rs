@@ -1527,6 +1527,115 @@ async fn search_router_range_query_unions_many_terms_exactly() {
     assert_eq!(matched, (10..260).collect::<Vec<usize>>());
 }
 
+/// Lot 6a.2 (review P2-2): the terms a `range` accepts must be unioned across
+/// SEVERAL blocks, not the one-postings-per-term shape the test above uses.
+/// Three keyword buckets of 300 documents each give every accepted term
+/// `df = 300 > BLOCK_SIZE`, so each of them spans three blocks and the union
+/// has to cross a block boundary six times. The candidate set and the total
+/// are compared with an oracle computed from the documents this test indexed
+/// itself, never with the engine's own answer.
+#[tokio::test]
+async fn search_router_range_query_crosses_block_boundaries_per_term() {
+    const PER_BUCKET: usize = 300;
+    let buckets = ["aaa", "bbb", "ccc"];
+    let router = app_router();
+    let created = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/catalogue")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"mappings":{"properties":{"bucket":{"type":"keyword"},"label":{"type":"keyword"}}}}"#,
+                ))
+                .expect("request should build"),
+        )
+        .await
+        .expect("router should respond");
+    assert!(created.status().is_success(), "{created:?}");
+
+    let mut expected: Vec<String> = Vec::new();
+    let mut ndjson = String::new();
+    for (ordinal, bucket) in buckets.iter().enumerate() {
+        for index in 0..PER_BUCKET {
+            let id = format!("{bucket}-{index:03}");
+            ndjson.push_str(&format!(
+                "{{\"index\":{{\"_id\":\"{id}\"}}}}\n{{\"bucket\":\"{bucket}\",\"label\":\"{bucket}\"}}\n"
+            ));
+            if ordinal < 2 {
+                expected.push(id);
+            }
+        }
+    }
+    expected.sort_unstable();
+    assert_eq!(expected.len(), 2 * PER_BUCKET);
+
+    let bulk = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/catalogue/_bulk?refresh=true")
+                .header("content-type", "application/x-ndjson")
+                .body(Body::from(ndjson))
+                .expect("request should build"),
+        )
+        .await
+        .expect("router should respond");
+    assert_eq!(bulk.status(), StatusCode::OK);
+    assert_eq!(response_json(bulk).await["errors"], false);
+
+    let range = r#"{"query":{"range":{"bucket":{"gte":"aaa","lte":"bbb"}}},
+        "_source":false,"size":1000}"#;
+    let search = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/catalogue/_search")
+                .header("content-type", "application/json")
+                .body(Body::from(range))
+                .expect("request should build"),
+        )
+        .await
+        .expect("router should respond");
+    assert_eq!(search.status(), StatusCode::OK);
+    let body = response_json(search).await;
+    assert_eq!(
+        body["hits"]["total"]["value"].as_u64(),
+        Some(expected.len() as u64),
+        "the total must count every document of the interval: {body}"
+    );
+    let mut matched = hit_ids(&body);
+    matched.sort_unstable();
+    assert_eq!(
+        matched, expected,
+        "every document of the two multi-block terms, none dropped at a block boundary"
+    );
+
+    // `_count` is an independent computation of the same interval: a union
+    // that silently stopped at a block boundary would disagree here too.
+    let count = router
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/catalogue/_count")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"query":{"range":{"bucket":{"gte":"aaa","lte":"bbb"}}}}"#,
+                ))
+                .expect("request should build"),
+        )
+        .await
+        .expect("router should respond");
+    assert_eq!(count.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(count).await["count"].as_u64(),
+        Some(expected.len() as u64)
+    );
+}
+
 #[tokio::test]
 async fn search_router_range_query_excludes_strict_bounds_for_text_field() {
     let router = app_router();
