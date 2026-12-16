@@ -1547,6 +1547,10 @@ use surch_search::topk::MinCompetitiveScore;
 #[path = "state_doc_values.rs"]
 pub(crate) mod doc_values;
 pub use doc_values::{DocBitSet, DocValueKind};
+#[path = "search_fuzzy_union.rs"]
+pub(crate) mod fuzzy_union;
+#[cfg(test)]
+pub(crate) use fuzzy_union::take_union_regimes_for_test;
 #[path = "state_write_history.rs"]
 mod write_history;
 pub use write_history::DocumentRevision;
@@ -2959,6 +2963,11 @@ struct InMemoryIndex {
     /// `OnceLock`-cannot-flip-mid-run rationale as `DocumentIndex`'s
     /// `FlushBudgetOverride`/`MergeFaninOverride` (`surch_index::document_index`).
     densify_budget_override: DensifyBudgetOverride,
+    /// CPU lot 6b test/ops hook: per-index override of the summed-df threshold
+    /// above which a fuzzy token's expansions are unioned in a dense bitmap —
+    /// same `OnceLock`-cannot-flip-mid-run rationale as the other overrides
+    /// ([`Self::resolved_fuzzy_dense_postings`]).
+    fuzzy_union_dense_postings_override: FuzzyDensePostingsOverride,
     /// MVP L6: bumped every time [`Self::densify`] actually rewrites
     /// `dense`, so a persist rewrites the id-maps file only when it changed.
     dense_epoch: u64,
@@ -2983,6 +2992,20 @@ enum DensifyBudgetOverride {
     #[default]
     UseEnv,
     Forced(Option<u64>),
+}
+
+/// See `InMemoryIndex`'s `fuzzy_union_dense_postings_override`. `UseDefault`
+/// (the `Default`) reads [`fuzzy_union::dense_union_threshold`] over the
+/// index's addressable range — the `max_doc / 32` production threshold.
+/// `Forced(_)` is set via [`AppState::set_fuzzy_union_dense_postings_override`]
+/// so a test can pin the exact summed-df threshold on ONE index instance
+/// (`0` = always dense, `u64::MAX` = never dense), independently of any other
+/// test in the same process.
+#[derive(Debug, Clone, Copy, Default)]
+enum FuzzyDensePostingsOverride {
+    #[default]
+    UseDefault,
+    Forced(u64),
 }
 
 /// C1 fix: env-configured doc-count threshold for
@@ -4894,10 +4917,21 @@ impl InMemoryIndex {
 
     /// Checked form of [`Self::fuzzy_hits_from_expansions`] for exact
     /// candidate resolution (P0-1): every expanded term uses a checked reader.
+    ///
+    /// CPU lot 6b: the FROZEN reduction — concatenate the expanded postings,
+    /// sort the concatenation, de-duplicate it, then combine the tokens with
+    /// OR or AND. Production runs the regime-adaptive reduction of
+    /// [`Self::fuzzy_hits_from_expansions_adaptive`]; this one stays as the
+    /// reference the parity tests compare it to
+    /// ([`AppState::documents_for_fuzzy_prepared_main_checked`]).
+    #[cfg(test)]
     fn fuzzy_hits_from_expansions_checked(
+        _data: &InMemoryIndex,
+        _field: &str,
         expansions: &[FuzzyTokenExpansion],
         require_all_terms: bool,
-        mut read_term: impl FnMut(&str) -> Result<Vec<u32>, PostingsReadError>,
+        _within: Option<&[u32]>,
+        read_term: &mut FuzzyTermReader<'_>,
     ) -> Result<Vec<u32>, PostingsReadError> {
         if expansions.is_empty() {
             return Ok(Vec::new());
@@ -4949,6 +4983,51 @@ impl InMemoryIndex {
             }
         }
         Ok(matches.unwrap_or_default())
+    }
+
+    /// CPU lot 6b: the regime-adaptive reduction of one fuzzy clause's
+    /// expansions to its doc set — the production path.
+    ///
+    /// The expansions are the frozen ones; only their reduction is chosen,
+    /// from the summed df of each token, the size of `within` and the
+    /// addressable range. See [`fuzzy_union`] for the three regimes and their
+    /// memory bound. A failed checked read aborts the clause whole.
+    fn fuzzy_hits_from_expansions_adaptive(
+        &self,
+        field: &str,
+        expansions: &[FuzzyTokenExpansion],
+        require_all_terms: bool,
+        within: Option<&[u32]>,
+        read_term: &mut FuzzyTermReader<'_>,
+    ) -> Result<Vec<u32>, PostingsReadError> {
+        if expansions.is_empty() {
+            return Ok(Vec::new());
+        }
+        // The pre-existing test hook: one injected failure fails the clause
+        // before any read, whichever regime would have run.
+        if consume_term_read_error_injection() {
+            return Err(PostingsReadError::Io);
+        }
+        let context = fuzzy_union::UnionContext {
+            index: &self.index,
+            field,
+            max_doc: self.next_doc_id,
+            dense_threshold: self.resolved_fuzzy_dense_postings(),
+        };
+        fuzzy_union::reduce_expansions(&context, expansions, require_all_terms, within, read_term)
+    }
+
+    /// The summed-df threshold above which a fuzzy token's expansions take
+    /// the dense bitmap: the per-index override if one was set, otherwise
+    /// [`fuzzy_union::dense_union_threshold`] over this index's addressable
+    /// range.
+    fn resolved_fuzzy_dense_postings(&self) -> u64 {
+        match self.fuzzy_union_dense_postings_override {
+            FuzzyDensePostingsOverride::UseDefault => {
+                fuzzy_union::dense_union_threshold(self.next_doc_id)
+            }
+            FuzzyDensePostingsOverride::Forced(threshold) => threshold,
+        }
     }
 
     fn restricted_term_ids(
@@ -5416,6 +5495,26 @@ pub struct FuzzyTokenExpansion {
     pub token: String,
     pub terms: Vec<ScoredFuzzyTerm>,
 }
+
+/// The checked reader one fuzzy clause hands its reductions: given an
+/// expanded term, its ascending doc ids (`within`-restricted for the
+/// production reader, the whole list for the frozen one).
+type FuzzyTermReader<'a> = dyn FnMut(&str) -> Result<Vec<u32>, PostingsReadError> + 'a;
+
+/// How one fuzzy clause's expansions become its doc set. Two functions have
+/// that shape: the regime-adaptive reduction production runs
+/// ([`InMemoryIndex::fuzzy_hits_from_expansions_adaptive`]) and the frozen
+/// pre-lot-6b one
+/// ([`InMemoryIndex::fuzzy_hits_from_expansions_checked`]) the parity tests
+/// compare it to.
+type FuzzyReduction = fn(
+    &InMemoryIndex,
+    &str,
+    &[FuzzyTokenExpansion],
+    bool,
+    Option<&[u32]>,
+    &mut FuzzyTermReader<'_>,
+) -> Result<Vec<u32>, PostingsReadError>;
 
 impl<'a> IndexReader<'a> {
     /// The name of the index this reader borrows (for error shaping).
@@ -6476,6 +6575,29 @@ impl AppState {
             .expect("in-memory API state lock should not be poisoned");
         if let Some(data) = store.indices.get_mut(index) {
             data.densify_budget_override = DensifyBudgetOverride::Forced(budget);
+        }
+    }
+
+    /// CPU lot 6b test/ops hook: pin `index`'s summed-df threshold above
+    /// which a fuzzy token's expansions are unioned in a dense bitmap,
+    /// independently of the `max_doc / 32` default (same
+    /// `OnceLock`-cannot-flip-mid-run rationale as
+    /// [`Self::set_densify_budget_docs_override`]). `Some(0)` forces the
+    /// bitmap on any corpus, `Some(u64::MAX)` forces the ordered merge (the
+    /// probe regime still depends on `within` alone, so a small `within`
+    /// keeps its probes); `None` restores the default. No-op if `index` does
+    /// not exist.
+    #[doc(hidden)]
+    pub fn set_fuzzy_union_dense_postings_override(&self, index: &str, postings: Option<u64>) {
+        let mut store = self
+            .store
+            .write()
+            .expect("in-memory API state lock should not be poisoned");
+        if let Some(data) = store.indices.get_mut(index) {
+            data.fuzzy_union_dense_postings_override = match postings {
+                Some(threshold) => FuzzyDensePostingsOverride::Forced(threshold),
+                None => FuzzyDensePostingsOverride::UseDefault,
+            };
         }
     }
 
@@ -8367,8 +8489,10 @@ impl AppState {
             value,
             config,
             require_all_terms,
+            within,
             prepared,
             |data, term| data.restricted_term_ids(field, term, within),
+            InMemoryIndex::fuzzy_hits_from_expansions_adaptive,
         )
     }
 
@@ -8392,6 +8516,7 @@ impl AppState {
             value,
             config,
             require_all_terms,
+            within,
             prepared,
             |data, term| {
                 let ids = data.index.term_doc_ids_checked(field, term)?;
@@ -8400,6 +8525,7 @@ impl AppState {
                     None => ids,
                 })
             },
+            InMemoryIndex::fuzzy_hits_from_expansions_checked,
         )
     }
 
@@ -8411,8 +8537,10 @@ impl AppState {
         value: &str,
         config: FuzzyQueryConfig,
         require_all_terms: bool,
+        within: Option<&[u32]>,
         prepared: Option<std::sync::Arc<Vec<FuzzyTokenExpansion>>>,
         mut read_term: impl FnMut(&InMemoryIndex, &str) -> Result<Vec<u32>, PostingsReadError>,
+        reduce: FuzzyReduction,
     ) -> Result<(Vec<u32>, Option<std::sync::Arc<Vec<FuzzyTokenExpansion>>>), PostingsReadError>
     {
         self.ensure_terms_ready(index);
@@ -8430,10 +8558,13 @@ impl AppState {
                 true,
             ),
         };
-        let ids = InMemoryIndex::fuzzy_hits_from_expansions_checked(
+        let ids = reduce(
+            data,
+            field,
             &expansions,
             require_all_terms,
-            |term| read_term(data, term),
+            within,
+            &mut |term| read_term(data, term),
         )?;
         Ok((ids, computed.then_some(expansions)))
     }
