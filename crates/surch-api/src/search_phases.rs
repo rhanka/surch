@@ -167,6 +167,9 @@ pub(crate) enum FallbackReason {
     /// A sort clause names a field the mapping cannot resolve, or a type the
     /// path does not read.
     SortFieldUnsupported,
+    /// A sort clause carries a `missing` or `mode` the path computes
+    /// differently from ES (CPU Lot 3a): the reference path owns it.
+    SortOptionUnsupported,
     /// The keyword top-K serves a bool/function_score/fuzzy root only when
     /// the sort carries a stored column.
     NotColumnBacked,
@@ -202,6 +205,7 @@ impl FallbackReason {
             Self::ScoringDisabled => "scoring_disabled",
             Self::ScoringNeedsSource => "scoring_needs_source",
             Self::SortFieldUnsupported => "sort_field_unsupported",
+            Self::SortOptionUnsupported => "sort_option_unsupported",
             Self::NotColumnBacked => "not_column_backed",
             Self::ColumnUnavailable => "column_unavailable",
             Self::SourceKindMixed => "source_kind_mixed",

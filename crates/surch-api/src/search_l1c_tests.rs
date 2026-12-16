@@ -3522,9 +3522,11 @@ async fn lot0b_fallback_reasons_name_every_refusing_path() {
 }
 
 /// Every phase the answering path runs is recorded under THAT path: the
-/// field-sort top-K (ordered term walk) reports recall, scoring, sort keys,
-/// selection and hydration as `path="topk_field_sort"`, and no other path's
-/// phase series appears.
+/// field-sort top-K (ordered term walk) reports recall, sort keys, selection
+/// and hydration as `path="topk_field_sort"`, and no other path's phase
+/// series appears. CPU Lot 3b: this request reads no score (a field sort
+/// without `_score`, `min_score` or `track_scores`), so the path prepares no
+/// scorer and records no scoring phase at all.
 #[tokio::test]
 async fn lot0b_each_phase_is_attributed_to_the_path_that_ran_it() {
     let docs = corpus(400);
@@ -3553,7 +3555,6 @@ async fn lot0b_each_phase_is_attributed_to_the_path_that_ran_it() {
     for series in [
         "surch_dbg_generic_recall_us",
         "surch_dbg_recall_candidates",
-        "surch_dbg_scoring_us",
         "surch_dbg_sort_keys_us",
         "surch_dbg_selection_us",
         "surch_dbg_hydration_us",
@@ -3573,6 +3574,23 @@ async fn lot0b_each_phase_is_attributed_to_the_path_that_ran_it() {
                 "{series} leaked to {other}: {scrape}"
             );
         }
+    }
+    // No score consumer in this request (CPU Lot 3b): the scoring phase is
+    // absent on every path, not only unattributed.
+    for path in [
+        "topk_field_sort",
+        "topk_exact_bool",
+        "topk_keyword_sort",
+        "general",
+    ] {
+        assert_eq!(
+            lot0b_series(
+                &scrape,
+                &format!("surch_dbg_scoring_us_count{{path=\"{path}\"}}")
+            ),
+            None,
+            "the scoring phase must be absent ({path}): {scrape}"
+        );
     }
     // The peak temporary bytes of the attempt belong to the answering path.
     assert!(
