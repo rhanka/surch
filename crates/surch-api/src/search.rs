@@ -4863,6 +4863,133 @@ fn tracked_max_score(request: &SearchRequest, page: impl Iterator<Item = f64>) -
     page.reduce(|best, score| if score > best { score } else { best })
 }
 
+/// What a request asks the scorer for (CPU Lot 3b), decided once per
+/// request so every path agrees on who reads the score:
+///
+/// - [`ScoreDemand::RequiredForSelection`]: the score decides which
+///   documents are returned or in what order — a score sort, a `_score`
+///   clause among the sort clauses, or `min_score` (ES drops the documents
+///   below it before the sort, so every candidate is scored).
+/// - [`ScoreDemand::Returned`]: nobody selects on the score, but the
+///   returned hits report it (`track_scores: true` on a field sort). Only
+///   the page is scored.
+/// - [`ScoreDemand::None`]: a field sort with no consumer at all. No
+///   scorer is prepared, no score buffer is filled, and `_score` /
+///   `max_score` stay `null` (ES's shape, `TopDocsCollectorContext.java:
+///   278-292`).
+///
+/// A new consumer of the score MUST be added here; a consumer this
+/// decision does not know about would silently read a score that was
+/// never computed. The decision only names the consumers Surch implements
+/// — a request carrying anything else is answered by the reference path,
+/// which always scores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScoreDemand {
+    None,
+    Returned,
+    RequiredForSelection,
+}
+
+fn score_demand(request: &SearchRequest) -> ScoreDemand {
+    if is_default_score_sort(&request.sort) {
+        return ScoreDemand::RequiredForSelection;
+    }
+    if request.min_score.is_some() || request.sort.iter().any(|clause| clause.field == "_score") {
+        return ScoreDemand::RequiredForSelection;
+    }
+    if request.track_scores == Some(true) {
+        return ScoreDemand::Returned;
+    }
+    ScoreDemand::None
+}
+
+/// The score of every id, aligned with `ids` (ascending internal id).
+/// `None` when the reader cannot answer for this request — the caller
+/// declines to the reference path, which reads the index once and scores
+/// everything.
+fn score_internal_ids(
+    state: &AppState,
+    index: &str,
+    query: &SearchQuery,
+    ctx: &CandidateCtx<'_>,
+    snapshot: Option<ScoringPostingsSnapshot>,
+    ids: &[u32],
+) -> Result<Option<Vec<f64>>, OpenSearchError> {
+    if ids.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    state.with_search_reader(
+        index,
+        |reader| -> Result<Option<Vec<f64>>, OpenSearchError> {
+            let Some(reader) = reader else {
+                return Ok(None);
+            };
+            // P1-4: a failed exact-prefix read propagates as the 500.
+            let mut scoring_context = SearchScoringContext::new_prepared(
+                &reader,
+                query,
+                Some(&ctx.fuzzy_expansions.borrow()),
+                Some(&ctx.exact_prefix_terms.borrow()),
+                snapshot.is_some_and(|before| reader.scoring_postings_snapshot() == Some(before)),
+            )?;
+            // Link lot 2 (review F3): `ctx` and the reader each read the
+            // mapping; decline unless every prefix `ctx` declared exact is
+            // scorable here.
+            if !scoring_context.holds_exact_prefixes(query, ctx) {
+                return Ok(None);
+            }
+            scoring_context.prepare_batch(query, ids);
+            let mut scores = Vec::with_capacity(ids.len());
+            for (slot, &id) in ids.iter().enumerate() {
+                scoring_context.set_batch_slot(ids, slot)?;
+                #[cfg(test)]
+                count_scored_document();
+                scores.push(score_for_query(query, id, &scoring_context, None)?);
+            }
+            Ok(Some(scores))
+        },
+    )
+}
+
+/// Score the page a [`ScoreDemand::Returned`] request returns, under the
+/// `Scoring` phase. `constant` short-circuits a `match_every_document`
+/// query, whose score every document shares. `false` when the reader
+/// cannot answer: the caller declines to the reference path.
+fn score_page(
+    state: &AppState,
+    index: &str,
+    query: Option<&SearchQuery>,
+    constant: Option<f64>,
+    ctx: &CandidateCtx<'_>,
+    snapshot: Option<ScoringPostingsSnapshot>,
+    page: &mut [FieldSortRanked],
+) -> Result<bool, OpenSearchError> {
+    if page.is_empty() {
+        return Ok(true);
+    }
+    let _scoring = PhaseTimer::start(Phase::Scoring);
+    if let Some(constant) = constant {
+        for ranked in page.iter_mut() {
+            ranked.score = constant;
+        }
+        return Ok(true);
+    }
+    let Some(query) = query else {
+        return Ok(false);
+    };
+    if !is_scoring_query(query) || scoring_needs_source(query, ctx) {
+        return Ok(false);
+    }
+    let ids: Vec<u32> = page.iter().map(|ranked| ranked.id).collect();
+    let Some(scores) = score_internal_ids(state, index, query, ctx, snapshot, &ids)? else {
+        return Ok(false);
+    };
+    for (ranked, score) in page.iter_mut().zip(scores) {
+        ranked.score = score;
+    }
+    Ok(true)
+}
+
 /// Whether scoring `query` reads `_source` — only a `function_score` with
 /// non-empty `functions` does (they evaluate against field values). BM25
 /// (match/term/multi_match/bool/empty-`function_score`) scores from the term
@@ -5350,6 +5477,31 @@ fn run_topk_exact_bool(
 
 #[cfg(test)]
 thread_local! {
+    /// CPU Lot 3b: what a request really asked the scorers for — the number
+    /// of scoring contexts it prepared and the number of documents it
+    /// scored. A request whose score demand is [`ScoreDemand::None`] leaves
+    /// both at zero.
+    static SCORERS_PREPARED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static SCORED_DOCUMENTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_scorers_prepared_for_test() -> u64 {
+    SCORERS_PREPARED.with(|cell| cell.replace(0))
+}
+
+#[cfg(test)]
+pub(crate) fn take_scored_documents_for_test() -> u64 {
+    SCORED_DOCUMENTS.with(|cell| cell.replace(0))
+}
+
+#[cfg(test)]
+fn count_scored_document() {
+    SCORED_DOCUMENTS.with(|cell| cell.set(cell.get().saturating_add(1)));
+}
+
+#[cfg(test)]
+thread_local! {
     /// Test-only switches of [`run_topk_field_sort`]: disable it (to get the
     /// general-path reference) and count the requests it served.
     static FIELD_SORT_TOPK_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -5628,44 +5780,32 @@ fn run_topk_field_sort(
 
     // Scores of every match, aligned with `ids` (ascending internal id).
     // Two parallel vectors, 12 bytes per match, instead of `(u32, f64)`
-    // pairs (16 bytes with padding) next to `ids`.
+    // pairs (16 bytes with padding) next to `ids`. CPU Lot 3b: only a
+    // request whose score decides the selection fills the score vector —
+    // `min_score` filters on it, a `_score` clause sorts on it. A field
+    // sort that merely reports its scores (`track_scores`) scores the page
+    // below; one that reads none prepares no scorer at all.
+    let demand = score_demand(request);
     let mut ids = ids;
-    let mut scores: Vec<f64> = match state.with_search_reader(
-        index,
-        |reader| -> Result<Option<Vec<f64>>, OpenSearchError> {
-            let Some(reader) = reader else {
-                return Ok(None);
-            };
-            // Review F3: the borrow ends with the constructor (it clones).
-            // P1-4: a failed exact-prefix read propagates as the 500.
-            let mut scoring_context = SearchScoringContext::new_prepared(
-                &reader,
-                query,
-                Some(&ctx.fuzzy_expansions.borrow()),
-                Some(&ctx.exact_prefix_terms.borrow()),
-                snapshot.is_some_and(|before| reader.scoring_postings_snapshot() == Some(before)),
-            )?;
-            // Link lot 2 (review F3): `ctx` and the reader each read the mapping;
-            // decline unless every prefix `ctx` declared exact is scorable here.
-            if !scoring_context.holds_exact_prefixes(query, &ctx) {
-                return Ok(None);
-            }
-            scoring_context.prepare_batch(query, &ids);
-            let mut scores = Vec::with_capacity(ids.len());
-            for (slot, &id) in ids.iter().enumerate() {
-                scoring_context.set_batch_slot(&ids, slot)?;
-                scores.push(score_for_query(query, id, &scoring_context, None)?);
-            }
-            Ok(Some(scores))
-        },
-    ) {
-        Ok(Some(scores)) => scores,
-        Ok(None) => return Ok(None),
-        Err(error) => return Err(error),
+    let mut scores: Option<Vec<f64>> = if demand == ScoreDemand::RequiredForSelection {
+        let Some(scores) = score_internal_ids(state, index, query, &ctx, snapshot, &ids)? else {
+            return Ok(None);
+        };
+        let elapsed = t_phase.elapsed();
+        metrics::histogram!("surch_dbg_fsort_score_us").record(elapsed.as_micros() as f64);
+        // Lot 0b: the same region, under the path label (`fsort_score_us`
+        // stays the unlabelled series of this path only).
+        search_phases::add_phase_elapsed(Phase::Scoring, elapsed);
+        Some(scores)
+    } else {
+        None
     };
     // `min_score`, applied in place (the general path retains after scoring,
     // before sorting).
     if let Some(min) = request.min_score {
+        // `score_demand` makes `min_score` a selection consumer, so the
+        // scores are there.
+        let scores = scores.as_mut().expect("min_score reads every score");
         let mut kept = 0;
         for position in 0..ids.len() {
             if !below_min_score(scores[position], min) {
@@ -5680,11 +5820,6 @@ fn run_topk_field_sort(
         scores.shrink_to_fit();
     }
 
-    let elapsed = t_phase.elapsed();
-    metrics::histogram!("surch_dbg_fsort_score_us").record(elapsed.as_micros() as f64);
-    // Lot 0b: the same region, under the path label (`fsort_score_us` stays
-    // the unlabelled series of this path only).
-    search_phases::add_phase_elapsed(Phase::Scoring, elapsed);
     let t_phase = Instant::now();
     let mapping = state.index_mapping(index);
     // Stored sub-field clauses read their key from the write-time column
@@ -5754,12 +5889,12 @@ fn run_topk_field_sort(
                     Some(FieldSortRanked {
                         keys: Vec::new(),
                         id,
-                        score: scores[position],
+                        score: scores.as_ref().map_or(0.0, |scores| scores[position]),
                     })
                 })
                 .collect()
         };
-        let Some(window) = window else {
+        let Some(mut window) = window else {
             return Ok(None);
         };
         let total = ids.len() as u64;
@@ -5769,6 +5904,12 @@ fn run_topk_field_sort(
         metrics::histogram!("surch_dbg_fsort_keys_us").record(elapsed.as_micros() as f64);
         search_phases::add_phase_elapsed(Phase::SortKeys, elapsed);
         let t_phase = Instant::now();
+        // CPU Lot 3b: `track_scores` scores the page, nothing before it.
+        if demand == ScoreDemand::Returned
+            && !score_page(state, index, Some(query), None, &ctx, snapshot, &mut window)?
+        {
+            return Ok(None);
+        }
         let Some(response) = field_sort_response(
             state,
             index,
@@ -5828,7 +5969,7 @@ fn run_topk_field_sort(
             }
         }
     }
-    for (chunk_ids, chunk_scores) in ids.chunks(chunk_len).zip(scores.chunks(chunk_len)) {
+    for (chunk_index, chunk_ids) in ids.chunks(chunk_len).enumerate() {
         // `size: 0` (empty window) still owes the total — counted over
         // the exact candidate chunk, with no key extraction, no column
         // snapshot and no `_source` hydration.
@@ -5868,10 +6009,17 @@ fn run_topk_field_sort(
             let Ok(position) = chunk_ids.binary_search(&id) else {
                 continue;
             };
-            let document = ScoredDocument {
-                doc,
-                score: chunk_scores[position],
-            };
+            let score = scores.as_ref().map_or(0.0, |scores| {
+                scores
+                    .get(
+                        chunk_index
+                            .saturating_mul(chunk_len)
+                            .saturating_add(position),
+                    )
+                    .copied()
+                    .unwrap_or(0.0)
+            });
+            let document = ScoredDocument { doc, score };
             let mut keys = Vec::with_capacity(clauses.len());
             for (((clause, (normalizer, ignore_above)), seen), stored) in clauses
                 .iter()
@@ -5914,7 +6062,7 @@ fn run_topk_field_sort(
     search_phases::add_phase_elapsed(Phase::SortKeys, elapsed);
     let t_phase = Instant::now();
 
-    let window: Vec<FieldSortRanked> = {
+    let mut window: Vec<FieldSortRanked> = {
         let _selection = PhaseTimer::start(Phase::Selection);
         topn.into_sorted_vec()
             .into_iter()
@@ -5922,6 +6070,12 @@ fn run_topk_field_sort(
             .take(size)
             .collect()
     };
+    // CPU Lot 3b: `track_scores` scores the page, nothing before it.
+    if demand == ScoreDemand::Returned
+        && !score_page(state, index, Some(query), None, &ctx, snapshot, &mut window)?
+    {
+        return Ok(None);
+    }
     let response = field_sort_response(
         state,
         index,
@@ -6301,10 +6455,12 @@ fn run_topk_keyword_sort(
     {
         return Ok(refuse(FallbackReason::NotColumnBacked));
     }
-    // CPU Lot 3a: `track_scores` is a score consumer too — the hits of a
-    // field sort report it only when the request asks for it.
-    let scoring_needed =
-        has_score || request.min_score.is_some() || request.track_scores == Some(true);
+    // CPU Lot 3b: the score demand decides who reads the score. Only a
+    // score-clause sort, a `_score` clause or `min_score` scores every
+    // candidate (the score decides the selection); `track_scores` scores
+    // the page after selection (3a); anything else scores nothing.
+    let demand = score_demand(request);
+    let scoring_needed = demand == ScoreDemand::RequiredForSelection;
     let ctx = CandidateCtx::new(state, index);
     let effective_constant = constant_score
         .or_else(|| query.and_then(constant_match_all_score))
@@ -6314,7 +6470,7 @@ fn run_topk_keyword_sort(
     // document for a match-everything query). Nothing per-document
     // for sorting exists before this point.
     let all_live = query.is_none() || query.is_some_and(matches_every_document);
-    let snapshot = if scoring_needed && !all_live {
+    let snapshot = if demand != ScoreDemand::None && !all_live {
         state.scoring_postings_snapshot(index)
     } else {
         None
@@ -6360,36 +6516,8 @@ fn run_topk_keyword_sort(
             return Ok(refuse(FallbackReason::ScoringNeedsSource));
         }
         let scoring_timer = PhaseTimer::start(Phase::Scoring);
-        let scored = match state.with_search_reader(
-            index,
-            |reader| -> Result<Option<Vec<f64>>, OpenSearchError> {
-                let Some(reader) = reader else {
-                    return Ok(refuse(FallbackReason::ReadUnavailable));
-                };
-                // P1-4: a failed exact-prefix read propagates as the 500.
-                let mut scoring_context = SearchScoringContext::new_prepared(
-                    &reader,
-                    query,
-                    Some(&ctx.fuzzy_expansions.borrow()),
-                    Some(&ctx.exact_prefix_terms.borrow()),
-                    snapshot
-                        .is_some_and(|before| reader.scoring_postings_snapshot() == Some(before)),
-                )?;
-                if !scoring_context.holds_exact_prefixes(query, &ctx) {
-                    return Ok(refuse(FallbackReason::CandidatesNotExact));
-                }
-                scoring_context.prepare_batch(query, &ids);
-                let mut scores = Vec::with_capacity(ids.len());
-                for (slot, &id) in ids.iter().enumerate() {
-                    scoring_context.set_batch_slot(&ids, slot)?;
-                    scores.push(score_for_query(query, id, &scoring_context, None)?);
-                }
-                Ok(Some(scores))
-            },
-        ) {
-            Ok(Some(scored)) => scored,
-            Ok(None) => return Ok(None),
-            Err(error) => return Err(error),
+        let Some(scored) = score_internal_ids(state, index, query, &ctx, snapshot, &ids)? else {
+            return Ok(None);
         };
         drop(scoring_timer);
         Some(scored)
@@ -6558,7 +6686,7 @@ fn run_topk_keyword_sort(
     drop(sort_keys_timer);
 
     let selection_timer = PhaseTimer::start(Phase::Selection);
-    let window: Vec<FieldSortRanked> = topn
+    let mut window: Vec<FieldSortRanked> = topn
         .into_sorted_vec()
         .into_iter()
         .skip(from)
@@ -6566,6 +6694,14 @@ fn run_topk_keyword_sort(
         .collect();
     let window_ids: Vec<u32> = window.iter().map(|ranked| ranked.id).collect();
     drop(selection_timer);
+    // CPU Lot 3b: `track_scores` scores the page after the sort, nothing
+    // before it — the score never decides the order here.
+    if demand == ScoreDemand::Returned {
+        let constant = if all_live { effective_constant } else { None };
+        if !score_page(state, index, query, constant, &ctx, snapshot, &mut window)? {
+            return Ok(None);
+        }
+    }
     search_phases::record_temp_bytes(search_phases::id_vector_bytes(window.len() as u64));
     let hydration_timer = PhaseTimer::start(Phase::Hydration);
     let mut documents: HashMap<u32, StoredDocument> = if window_ids.is_empty() {
@@ -9080,6 +9216,8 @@ impl<'a> SearchScoringContext<'a> {
         prepared_prefixes: Option<&PreparedExactPrefixes>,
         required_terms_known: bool,
     ) -> Result<Self, OpenSearchError> {
+        #[cfg(test)]
+        SCORERS_PREPARED.with(|cell| cell.set(cell.get().saturating_add(1)));
         #[cfg(test)]
         if MAIN_SCORING.get() {
             return Ok(Self {
