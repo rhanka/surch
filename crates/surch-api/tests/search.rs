@@ -1483,6 +1483,50 @@ async fn search_router_range_query_filters_numeric_field_with_inclusive_bounds()
     assert_eq!(ids, vec!["sku-2", "sku-3"]);
 }
 
+/// Lot 6a.2: a `range` that accepts hundreds of dictionary terms unions them
+/// through the verified block visitor, one term at a time and one block at a
+/// time. The union must stay EXACT — every document in the interval, none
+/// dropped (a block boundary or a declined term would silently shrink it).
+#[tokio::test]
+async fn search_router_range_query_unions_many_terms_exactly() {
+    let router = app_router();
+    for price in 0..260usize {
+        index_product(
+            &router,
+            &format!("sku-{price}"),
+            &format!(r#"{{"price":{price}}}"#),
+        )
+        .await;
+    }
+
+    let body = search_with_body(
+        &router,
+        r#"{"query":{"range":{"price":{"gte":10,"lt":260}}},"_source":false,"size":300}"#,
+    )
+    .await;
+
+    assert_eq!(
+        body["hits"]["total"]["value"].as_u64(),
+        Some(250),
+        "the total must count every document of the interval"
+    );
+    let mut matched: Vec<usize> = body["hits"]["hits"]
+        .as_array()
+        .expect("hits array")
+        .iter()
+        .map(|hit| {
+            hit["_id"]
+                .as_str()
+                .expect("id")
+                .trim_start_matches("sku-")
+                .parse()
+                .expect("numeric id")
+        })
+        .collect();
+    matched.sort_unstable();
+    assert_eq!(matched, (10..260).collect::<Vec<usize>>());
+}
+
 #[tokio::test]
 async fn search_router_range_query_excludes_strict_bounds_for_text_field() {
     let router = app_router();
