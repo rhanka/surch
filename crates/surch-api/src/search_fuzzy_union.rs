@@ -18,8 +18,24 @@
 //! | Situation | Regime | Work |
 //! | --- | --- | --- |
 //! | small `within`, frequent expansions | [`UnionRegime::SelectiveProbe`] | the existing probes: walk `within`, seek the postings (`probe_term_doc_ids`), never decode the union |
-//! | low summed df | [`UnionRegime::SortedMerge`] | ordered merge of the ascending blocks with on-line dedup — no concatenation, no sort |
-//! | summed df at `max_doc / 32` or above | [`UnionRegime::DenseBitmap`] | one [`DocBitSet`] over `max_doc`, OR-ed block by block through the verified visitor, enumerated with `trailing_zeros` |
+//! | low summed df | [`UnionRegime::SparseAppend`] | append every ascending block to ONE buffer (one copy per posting, one order check per block), then one sort + dedup if the order broke |
+//! | summed df at `max_doc / 512` or above | [`UnionRegime::DenseBitmap`] | one [`DocBitSet`] over `max_doc`, OR-ed block by block through the verified visitor, enumerated with `trailing_zeros` |
+//!
+//! Both sparse regimes accumulate through [`SparseUnion`], whose per-block cost
+//! is `O(block)` — one `extend_from_slice` and ONE comparison against the last
+//! id written. A token therefore costs `O(postings)` whatever its number of
+//! blocks, and no block allocates (the buffer is reserved once, from the
+//! token's summed df) nor re-walks what the previous blocks wrote. That
+//! invariant is what CPU lot 6b.3 restores, and it is what the fused
+//! [`FuzzyStep::PostingsUnion`] timer measures: the first cut of lot 6b merged
+//! every block into the ids accumulated so far, so a token of `b` blocks over
+//! `n` postings re-walked `Θ(n·b)` ids — 3 405 blocks of 128 over 434 k
+//! postings cost 8.7 s of a debug build where the append costs 122 ms — and its
+//! `within` restriction restarted its candidate cursor at 0 for every block
+//! (682 ms on the same shape, `within` of 451 563 ids). Both costs landed in
+//! `surch_dbg_postings_decode_us`, because the verified visitor times its
+//! consumer: a per-posting decode time of 814 ns where the same postings
+//! decode at 5 ns is the signature of a callback that stopped being `O(block)`.
 //!
 //! A clause with several tokens folds them one after the other — OR between
 //! the tokens of a `should`, AND under `and` — and the accumulation keeps the
@@ -33,22 +49,29 @@
 //! 3.45 MiB at 28.9 M documents. A clause accumulates in ONE bitmap and
 //! combines it with at most ONE other (the next token's), so a dense search
 //! holds 2 bitmaps ≈ 6.89 MiB at the top of the addressable range, plus the
-//! id vector of the result. No buffer is proportional to the summed df, and a
-//! dense token is enumerated only once, after the last token of the clause has
-//! been folded in — never bitmap to ids to bitmap.
+//! id vector of the result. A dense token is enumerated only once, after the
+//! last token of the clause has been folded in — never bitmap to ids to bitmap.
+//!
+//! A sparse token holds ONE id vector of its own postings — 4 bytes per
+//! posting, the size the frozen reduction's concatenation had, without its
+//! per-term copies. The accumulator reserves the token's summed df once and
+//! never grows, so no block reallocates; the regime thresholds bound that
+//! buffer anyway (`max_doc / 512` postings above, `within` of at most
+//! 65 536 candidates on the probe side: 224 KiB and 256 KiB at 28.9 M
+//! documents).
 //!
 //! # Exactness
 //!
 //! Every regime returns the ascending, duplicate-free set the frozen
 //! reduction returned: unions are ORs, conjunctions are ANDs (one token's
 //! expansions are already collapsed, so a token can never satisfy several
-//! tokens of its clause), `within` restricts the same membership question
-//! (per block, on the bitmap's members, or by filtering the sparse side
-//! against the bitmap), and a failed checked read aborts the whole clause —
-//! never a prefix of it. The regime is a cost decision; it never changes the
-//! candidate set observably, and
-//! `documents_for_fuzzy_prepared_main_checked` keeps the frozen reduction
-//! available so the parity tests drive both over the same expansions.
+//! tokens of its clause), and `within` restricts the same membership question
+//! (one galloping intersection at the end of a sparse token, on the bitmap's
+//! members for the dense one, or by filtering the sparse side against the
+//! bitmap). A failed checked read aborts the whole clause — never a prefix of
+//! it. The regime is a cost decision; it never changes the candidate set
+//! observably, and `documents_for_fuzzy_prepared_main_checked` keeps the frozen
+//! reduction available so the parity tests drive both over the same expansions.
 
 use surch_index::document_index::DocumentIndex;
 use surch_index::postings::PostingsReadError;
@@ -59,23 +82,58 @@ use crate::search_phases::{
 };
 
 /// Divisor of the addressable doc range above which a token's expansions take
-/// the dense bitmap: `max_doc / 32` summed postings, ~900 k at 28.9 M
-/// documents. Below it the ordered merge stays cheaper than filling and
+/// the dense bitmap: `max_doc / 512` summed postings, ~56 k at 28.9 M
+/// documents. Above it one bitmap fill beats the one sort the sparse regime
+/// pays; below it the sort of the appended ids stays cheaper than filling and
 /// walking a 3.45 MiB bitmap.
+///
+/// Measured on the `fuzziness+rawsort` shape of CPU lot 6b.3 — 227 expansions
+/// read as blocks of 128 over `max_doc` 28.9 M, release build, both regimes
+/// returning the same ascending set:
+///
+/// | summed df | `max_doc / df` | sparse append + one sort | dense bitmap |
+/// | --- | --- | --- | --- |
+/// | 3 586 600 | 8 | 40.3 ms | 11.5 ms |
+/// | 1 793 300 | 16 | 18.2 ms | 4.7 ms |
+/// | 896 650 | 32 | 8.9 ms | 2.1 ms |
+/// | 434 024 | 66 | 4.0 ms | 1.2 ms |
+/// | 217 012 | 133 | 1.9 ms | 0.61 ms |
+/// | 108 506 | 266 | 0.92 ms | 0.36 ms |
+/// | 54 253 | 532 | 0.45 ms | 0.25 ms |
+/// | 27 240 | 1 060 | 0.21 ms | 0.20 ms |
+/// | 13 620 | 2 121 | 0.10 ms | 0.17 ms |
+///
+/// The crossover sits near `max_doc / 1024`, and `512` keeps a factor of two
+/// of margin on the dense side of it. Lot 6b.1 calibrated `32` before the
+/// sparse accumulation cost a sort of the whole token: the measured request
+/// summed 434 024 postings, `max_doc / 66`, and landed on the sparse side.
 ///
 /// The threshold is a calibration point, not a semantic one: both sides
 /// return the same set, and the tests force each regime on the same
 /// expansions.
-pub(crate) const DENSE_UNION_DIVISOR: u64 = 32;
+pub(crate) const DENSE_UNION_DIVISOR: u64 = 512;
+
+/// Largest dense bitmap the regime will materialise (CPU lot 6b.3): the bitmap
+/// is `max_doc / 8` bytes, so above 134 217 728 addressable slots it would cost
+/// more than `16 MiB` — 537 MiB at the top of the `u32` range — and the
+/// expanded ids are appended and sorted instead. Below the cap the measured
+/// crossover of [`DENSE_UNION_DIVISOR`] decides, so the sort this cap falls
+/// back to is the `6a` behaviour: bounded by the postings, never by the
+/// address range.
+const DENSE_UNION_MAX_BYTES: u64 = 16 << 20;
 
 /// Largest `within` that still justifies the selective probes. Above it the
 /// candidates are numerous enough that walking them costs what decoding the
-/// postings costs, and the dense or merged regimes win.
+/// postings costs, and the dense or appended regimes win.
 const SELECTIVE_PROBE_WITHIN_MAX: usize = 1 << 16;
 
 /// Default dense threshold for an addressable range of `max_doc` slots
-/// (`next_doc_id`, holes included).
+/// (`next_doc_id`, holes included): [`DENSE_UNION_DIVISOR`], or `u64::MAX`
+/// (never dense) when the bitmap would exceed [`DENSE_UNION_MAX_BYTES`].
 pub(crate) const fn dense_union_threshold(max_doc: u32) -> u64 {
+    if ((max_doc as u64) / 8) > DENSE_UNION_MAX_BYTES {
+        return u64::MAX;
+    }
     let threshold = (max_doc as u64) / DENSE_UNION_DIVISOR;
     if threshold == 0 {
         1
@@ -90,22 +148,35 @@ pub(crate) enum UnionRegime {
     /// Small `within` next to expansions that dwarf it: the existing
     /// selective probes (each term read restricted to the candidates).
     SelectiveProbe,
-    /// Low summed df: ordered merge of the ascending blocks, dedup on line.
-    SortedMerge,
+    /// Low summed df: the ascending blocks appended to one buffer, sorted and
+    /// de-duplicated once if they did not arrive in order.
+    SparseAppend,
     /// Large summed df: a dense bitmap fed by the verified block visitor.
     DenseBitmap,
 }
 
-/// The per-regime counters the tests read back
+/// The per-regime and per-posting counters the tests read back
 /// ([`take_union_regimes_for_test`]).
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct UnionRegimeCounts {
     pub(crate) selective_probe: u64,
-    pub(crate) sorted_merge: u64,
+    pub(crate) sparse_append: u64,
     pub(crate) dense_bitmap: u64,
     /// Combinations of two dense token sets done word by word (CPU lot 6b.2).
     pub(crate) dense_combinations: u64,
+    /// Postings handed to an accumulator, sparse append or bitmap feed alike
+    /// (CPU lot 6b.3): one per posting decoded, whatever the block count.
+    pub(crate) postings: u64,
+    /// Runs (one postings block, or one probed term list) handed to an
+    /// accumulator.
+    pub(crate) runs: u64,
+    /// Ids that entered the one sort of their token. A sparse token pays at
+    /// most one sort of its own ids; the dense regime sorts nothing.
+    pub(crate) sorted: u64,
+    /// Elements a `within` restriction scanned: one pass of the token's ids
+    /// plus the candidates, never one pass per block.
+    pub(crate) scanned: u64,
 }
 
 #[cfg(test)]
@@ -117,16 +188,24 @@ mod regimes_for_test {
     #[derive(Clone, Copy, Default)]
     struct Counts {
         selective_probe: u64,
-        sorted_merge: u64,
+        sparse_append: u64,
         dense_bitmap: u64,
         dense_combinations: u64,
+        postings: u64,
+        runs: u64,
+        sorted: u64,
+        scanned: u64,
     }
 
     const ZERO: Counts = Counts {
         selective_probe: 0,
-        sorted_merge: 0,
+        sparse_append: 0,
         dense_bitmap: 0,
         dense_combinations: 0,
+        postings: 0,
+        runs: 0,
+        sorted: 0,
+        scanned: 0,
     };
 
     thread_local! {
@@ -141,8 +220,8 @@ mod regimes_for_test {
                 UnionRegime::SelectiveProbe => {
                     current.selective_probe = current.selective_probe.saturating_add(1);
                 }
-                UnionRegime::SortedMerge => {
-                    current.sorted_merge = current.sorted_merge.saturating_add(1);
+                UnionRegime::SparseAppend => {
+                    current.sparse_append = current.sparse_append.saturating_add(1);
                 }
                 UnionRegime::DenseBitmap => {
                     current.dense_bitmap = current.dense_bitmap.saturating_add(1);
@@ -161,14 +240,46 @@ mod regimes_for_test {
         });
     }
 
+    /// Count one run (`ids` postings) handed to an accumulator.
+    pub(super) fn record_feed(ids: usize) {
+        COUNTS.with(|counts| {
+            let mut current = counts.get();
+            current.postings = current.postings.saturating_add(ids as u64);
+            current.runs = current.runs.saturating_add(1);
+            counts.set(current);
+        });
+    }
+
+    /// Count one sort of `ids` ids.
+    pub(super) fn record_sort(ids: usize) {
+        COUNTS.with(|counts| {
+            let mut current = counts.get();
+            current.sorted = current.sorted.saturating_add(ids as u64);
+            counts.set(current);
+        });
+    }
+
+    /// Count `ids` elements scanned by a `within` restriction.
+    pub(super) fn record_scan(ids: usize) {
+        COUNTS.with(|counts| {
+            let mut current = counts.get();
+            current.scanned = current.scanned.saturating_add(ids as u64);
+            counts.set(current);
+        });
+    }
+
     /// The regimes taken on this thread since the last call, and reset.
     pub(crate) fn take() -> UnionRegimeCounts {
         let counts = COUNTS.with(|counts| counts.replace(Counts::default()));
         UnionRegimeCounts {
             selective_probe: counts.selective_probe,
-            sorted_merge: counts.sorted_merge,
+            sparse_append: counts.sparse_append,
             dense_bitmap: counts.dense_bitmap,
             dense_combinations: counts.dense_combinations,
+            postings: counts.postings,
+            runs: counts.runs,
+            sorted: counts.sorted,
+            scanned: counts.scanned,
         }
     }
 }
@@ -233,7 +344,7 @@ pub(crate) fn reduce_expansions(
 /// needs the de-duplication the other two regimes merge away.
 enum TokenSet {
     /// Ascending, duplicate-free ids — always already inside `within` (the
-    /// merge regime retains the candidates block by block, the probe regime
+    /// sparse regime restricts its appended ids in one pass, the probe regime
     /// reads every term restricted to them).
     Sparse(Vec<u32>),
     /// Members over `[0, max_doc)`, not yet enumerated nor restricted.
@@ -353,15 +464,32 @@ fn token_set(
     regimes_for_test::record(regime);
     let set = match regime {
         UnionRegime::DenseBitmap => TokenSet::Dense(dense_token_bitmap(context, expansion)?),
-        UnionRegime::SelectiveProbe => {
-            TokenSet::Sparse(probed_token_doc_ids(expansion, read_term)?)
-        }
-        UnionRegime::SortedMerge => {
-            TokenSet::Sparse(merged_token_doc_ids(context, expansion, within)?)
-        }
+        UnionRegime::SelectiveProbe => TokenSet::Sparse(probed_token_doc_ids(
+            expansion,
+            read_term,
+            // Every probed list is already restricted to the candidates.
+            sparse_capacity(summed_df, within),
+        )?),
+        UnionRegime::SparseAppend => TokenSet::Sparse(appended_token_doc_ids(
+            context,
+            expansion,
+            within,
+            // The blocks are appended unfiltered: reserve the whole df.
+            sparse_capacity(summed_df, None),
+        )?),
     };
     add_fuzzy_terms(expansion.terms.len() as u64);
     Ok(set)
+}
+
+/// The one allocation of a sparse token: its summed df, capped by the
+/// candidates when the appended ids are already restricted to them.
+fn sparse_capacity(summed_df: u64, within: Option<&[u32]>) -> usize {
+    let ids = match within {
+        Some(within) => summed_df.min(within.len() as u64),
+        None => summed_df,
+    };
+    usize::try_from(ids).unwrap_or(usize::MAX)
 }
 
 /// Summed df of a token's expansions — a dictionary statistic, never a
@@ -400,7 +528,7 @@ fn choose_regime(
     if summed_df >= context.dense_threshold {
         return UnionRegime::DenseBitmap;
     }
-    UnionRegime::SortedMerge
+    UnionRegime::SparseAppend
 }
 
 /// Dense regime: one bitmap over `[0, max_doc)`, OR-ed straight from the
@@ -419,6 +547,8 @@ fn dense_token_bitmap(
             context
                 .index
                 .visit_term_doc_ids_checked(context.field, &scored.term, |block| {
+                    #[cfg(test)]
+                    regimes_for_test::record_feed(block.len());
                     set.insert_block(block);
                 })?;
         }
@@ -429,128 +559,300 @@ fn dense_token_bitmap(
 
 /// Probe regime: the caller's reader already restricted every term to
 /// `within` (galloping probes when the postings dwarf the candidates), so the
-/// union is only merged.
+/// union only appends the read lists and de-duplicates them once.
 fn probed_token_doc_ids(
     expansion: &FuzzyTokenExpansion,
     read_term: &mut dyn FnMut(&str) -> Result<Vec<u32>, PostingsReadError>,
+    capacity: usize,
 ) -> Result<Vec<u32>, PostingsReadError> {
-    let mut union = SortedUnion::default();
+    let mut union = SparseUnion::with_capacity(capacity);
     {
         let _union = FuzzyStepTimer::start(FuzzyStep::PostingsUnion);
         for scored in &expansion.terms {
-            union.extend_sorted(&read_term(&scored.term)?);
+            union.push_run(&read_term(&scored.term)?);
         }
     }
     record_temp_bytes(id_vector_bytes(union.capacity() as u64));
-    Ok(union.into_ids())
+    // Every list already came in restricted to `within`: no second pass.
+    Ok(union.finish(None))
 }
 
-/// Merge regime: the blocks of each expansion, intersected with `within` as
-/// they arrive, merged into one ascending union with dedup on line.
-fn merged_token_doc_ids(
+/// Sparse regime: every ascending block of every expansion appended to one
+/// buffer, then sorted and de-duplicated once, and restricted to `within` in
+/// one pass — the frozen reduction's work without its per-term concatenations.
+fn appended_token_doc_ids(
     context: &UnionContext<'_>,
     expansion: &FuzzyTokenExpansion,
     within: Option<&[u32]>,
+    capacity: usize,
 ) -> Result<Vec<u32>, PostingsReadError> {
-    let mut union = SortedUnion::default();
-    let mut block_buffer: Vec<u32> = Vec::new();
+    let mut union = SparseUnion::with_capacity(capacity);
     {
         let _union = FuzzyStepTimer::start(FuzzyStep::PostingsUnion);
         for scored in &expansion.terms {
             context
                 .index
-                .visit_term_doc_ids_checked(context.field, &scored.term, |block| match within {
-                    Some(within) => {
-                        retain_block(block, within, &mut block_buffer);
-                        union.extend_sorted(&block_buffer);
-                    }
-                    None => union.extend_sorted(block),
+                .visit_term_doc_ids_checked(context.field, &scored.term, |block| {
+                    union.push_run(block)
                 })?;
         }
     }
     record_temp_bytes(id_vector_bytes(union.capacity() as u64));
-    Ok(union.into_ids())
+    Ok(union.finish(within))
 }
 
-/// `block ∩ within`, both ascending, written into `out` (cleared first).
-fn retain_block(block: &[u32], within: &[u32], out: &mut Vec<u32>) {
-    out.clear();
-    let mut candidate = 0;
-    for &doc in block {
-        while candidate < within.len() && within[candidate] < doc {
-            candidate += 1;
-        }
-        if within.get(candidate) == Some(&doc) {
-            out.push(doc);
+/// The ids of ONE token, appended one ascending run at a time (CPU lot 6b.3).
+///
+/// Every append costs `O(run.len())`: one `extend_from_slice` and ONE
+/// comparison against the last id written. A token therefore costs
+/// `O(postings)` whatever its block count — no run re-walks what the previous
+/// ones wrote, no run allocates (the capacity is reserved once), and no run
+/// scans `within` from the start.
+///
+/// The blocks of ONE term arrive strictly ascending, so a token whose
+/// expansions do not overlap (or a token with a single expansion) is already
+/// ordered and never pays a sort. When a run lands at or below the current
+/// maximum the order is broken for good, and the ids are sorted and
+/// de-duplicated ONCE, at the end of the token — which is exactly the frozen
+/// reduction's `O(n log n)`, never the `Θ(n·b)` of a per-block merge.
+struct SparseUnion {
+    ids: Vec<u32>,
+    /// `ids` is strictly ascending, hence free of duplicates: no sort, no
+    /// dedup. Set to `false` for good by the first run that breaks the order.
+    ordered: bool,
+}
+
+impl SparseUnion {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            ids: Vec::with_capacity(capacity),
+            ordered: true,
         }
     }
-}
 
-/// An ascending, duplicate-free doc-id union built one ascending block at a
-/// time (CPU lot 6b).
-///
-/// A block that starts past the current maximum is appended (the common case:
-/// consecutive blocks of ONE term, and every block of the first term); any
-/// other block is merged with dedup. That is `O(total ids)` for a whole token
-/// instead of the frozen `O(n log n)` sort of a concatenation, and the
-/// concatenation is never materialised.
-#[derive(Default)]
-struct SortedUnion {
-    ids: Vec<u32>,
-    scratch: Vec<u32>,
-}
-
-impl SortedUnion {
-    /// Merge one ascending block (it may repeat ids it already holds).
-    fn extend_sorted(&mut self, block: &[u32]) {
-        let Some(&first) = block.first() else {
+    /// Append one ascending run (the ids of one postings block, or one probed
+    /// term list). Its ids must not repeat each other: the visitor guarantees
+    /// it per block, `probe_term_doc_ids` per list.
+    fn push_run(&mut self, run: &[u32]) {
+        let Some(&first) = run.first() else {
             return;
         };
-        if self.ids.last().is_none_or(|&last| last < first) {
-            self.ids.extend_from_slice(block);
-            return;
+        #[cfg(test)]
+        regimes_for_test::record_feed(run.len());
+        if self.ordered && self.ids.last().is_some_and(|&last| last >= first) {
+            self.ordered = false;
         }
-        self.scratch.clear();
-        self.scratch
-            .reserve(self.ids.len().saturating_add(block.len()));
-        let (mut left, mut right) = (0, 0);
-        while left < self.ids.len() && right < block.len() {
-            let existing = self.ids[left];
-            let incoming = block[right];
-            if existing < incoming {
-                push_unique(&mut self.scratch, existing);
-                left += 1;
-            } else if incoming < existing {
-                push_unique(&mut self.scratch, incoming);
-                right += 1;
-            } else {
-                push_unique(&mut self.scratch, existing);
-                left += 1;
-                right += 1;
+        self.ids.extend_from_slice(run);
+    }
+
+    /// The ascending, duplicate-free ids of the token, restricted to `within`
+    /// in one pass when it is given.
+    fn finish(mut self, within: Option<&[u32]>) -> Vec<u32> {
+        if !self.ordered {
+            // Lot 0b: the de-duplication this token really pays — one sort of
+            // its own ids, never one per block.
+            let _dedup = FuzzyStepTimer::start(FuzzyStep::Dedup);
+            #[cfg(test)]
+            regimes_for_test::record_sort(self.ids.len());
+            self.ids.sort_unstable();
+            self.ids.dedup();
+        }
+        match within {
+            Some(within) => {
+                // One galloping pass instead of a candidate cursor restarted
+                // for every block.
+                let _union = FuzzyStepTimer::start(FuzzyStep::PostingsUnion);
+                #[cfg(test)]
+                regimes_for_test::record_scan(self.ids.len().saturating_add(within.len()));
+                sorted_intersection(&self.ids, within)
             }
+            None => self.ids,
         }
-        for &doc in &self.ids[left..] {
-            push_unique(&mut self.scratch, doc);
-        }
-        for &doc in &block[right..] {
-            push_unique(&mut self.scratch, doc);
-        }
-        std::mem::swap(&mut self.ids, &mut self.scratch);
     }
 
     fn capacity(&self) -> usize {
         self.ids.capacity()
     }
-
-    fn into_ids(self) -> Vec<u32> {
-        self.ids
-    }
 }
 
-/// Push `doc` unless the last id written is already `doc` — both inputs of
-/// [`SortedUnion::extend_sorted`] are ascending.
-fn push_unique(out: &mut Vec<u32>, doc: u32) {
-    if out.last() != Some(&doc) {
-        out.push(doc);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The measured `fuzziness+rawsort` shape of CPU lot 6b.3: 227 expansions
+    /// of ~1 900 postings over a 28.9 M-doc address range — 434 k postings
+    /// arriving as ~3 400 blocks of 128, the expansions interleaved with each
+    /// other exactly like postings of one-edit neighbours.
+    const MEASURED_TERMS: usize = 227;
+    const MEASURED_POSTINGS_PER_TERM: usize = 1912;
+    const MEASURED_MAX_DOC: u32 = 28_900_000;
+    const BLOCK: usize = 128;
+
+    /// One ascending run per block: the term's ids are `i · 15 731 +
+    /// ⌊t / 8⌋ · 97 777` modulo `max_doc`, sorted. Eight consecutive expansions
+    /// therefore share one id set — fuzzy expansions of one-edit neighbours
+    /// overlap the same way — and a block of a later term lands below the
+    /// previous maximum, which is what makes the token interleaved.
+    fn measured_runs() -> Vec<Vec<u32>> {
+        let mut runs = Vec::new();
+        for term in 0..MEASURED_TERMS {
+            let group = (term / 8) as u64;
+            let mut ids: Vec<u32> = (0..MEASURED_POSTINGS_PER_TERM)
+                .map(|i| (((i as u64) * 15_731 + group * 97_777) % MEASURED_MAX_DOC as u64) as u32)
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+            runs.extend(ids.chunks(BLOCK).map(<[u32]>::to_vec));
+        }
+        runs
+    }
+
+    fn oracle(runs: &[Vec<u32>]) -> Vec<u32> {
+        let mut ids: Vec<u32> = runs.iter().flatten().copied().collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    fn fed() -> UnionRegimeCounts {
+        regimes_for_test::take()
+    }
+
+    /// CPU lot 6b.3's work invariant: a sparse token hands each of its
+    /// postings to the accumulator ONCE, never once per block, and sorts them
+    /// once at the end. The regression this pins re-walked the ids accumulated
+    /// so far for every block — `Θ(n·b)`, 8.7 s of a debug build (461 ms
+    /// release) on this exact shape where the append costs 122 ms (0.43 ms
+    /// release) — and its per-block `within` cursor restarted at 0, scanning
+    /// the candidates once per block (244 ms release, one pass now: 0.75 ms).
+    #[test]
+    fn a_sparse_token_appends_each_posting_once_whatever_its_block_count() {
+        let runs = measured_runs();
+        let postings: usize = runs.iter().map(Vec::len).sum();
+        assert_eq!(
+            runs.len(),
+            MEASURED_TERMS * MEASURED_POSTINGS_PER_TERM.div_ceil(BLOCK)
+        );
+        assert_eq!(postings, 434_024, "the measured shape");
+
+        let mut union = SparseUnion::with_capacity(postings);
+        let reserved = union.capacity();
+        for run in &runs {
+            union.push_run(run);
+        }
+        assert_eq!(
+            union.capacity(),
+            reserved,
+            "the buffer is reserved once: no block reallocates"
+        );
+        let appended = fed();
+        assert_eq!(
+            appended.runs,
+            runs.len() as u64,
+            "one run per block, never a re-feed"
+        );
+        assert_eq!(
+            appended.postings, postings as u64,
+            "each posting appended exactly once — a per-block walk of the \
+             accumulation would multiply this by the block count"
+        );
+        assert_eq!(
+            appended.sorted, 0,
+            "nothing is sorted before the last block"
+        );
+
+        let ids = union.finish(None);
+        let finished = fed();
+        assert_eq!(
+            finished.sorted, postings as u64,
+            "ONE sort of the token's own ids, and it covers every posting once"
+        );
+        assert_eq!(finished.scanned, 0, "no `within`, no restriction pass");
+        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]), "ascending");
+        assert_eq!(ids, oracle(&runs));
+    }
+
+    /// The same token restricted to a broad `within` pays ONE pass over its
+    /// ids and the candidates — not a candidate cursor restarted per block.
+    #[test]
+    fn a_sparse_token_restricts_to_within_in_one_pass() {
+        let runs = measured_runs();
+        let postings: usize = runs.iter().map(Vec::len).sum();
+        let members = oracle(&runs);
+        let within: Vec<u32> = (0..MEASURED_MAX_DOC).step_by(64).collect();
+        let mut accumulator = SparseUnion::with_capacity(postings);
+        for run in &runs {
+            accumulator.push_run(run);
+        }
+        let ids = accumulator.finish(Some(&within));
+        let finished = fed();
+        assert_eq!(
+            finished.scanned,
+            (members.len() + within.len()) as u64,
+            "one pass over the union and the candidates, whatever the block count"
+        );
+        let expected: Vec<u32> = members
+            .into_iter()
+            .filter(|doc| within.binary_search(doc).is_ok())
+            .collect();
+        assert_eq!(ids, expected);
+    }
+
+    /// The blocks of one expansion arrive strictly ascending, so a token whose
+    /// expansions do not interleave never pays a sort at all.
+    #[test]
+    fn an_ordered_token_is_never_sorted() {
+        let runs: Vec<Vec<u32>> = (0..8)
+            .map(|term| (0..BLOCK as u32).map(|doc| doc + 1_000 * term).collect())
+            .collect();
+        let postings: usize = runs.iter().map(Vec::len).sum();
+        let mut union = SparseUnion::with_capacity(postings);
+        for run in &runs {
+            union.push_run(run);
+        }
+        let ids = union.finish(None);
+        let finished = fed();
+        assert_eq!(finished.postings, postings as u64);
+        assert_eq!(finished.sorted, 0, "ordered appends never sort");
+        assert_eq!(ids, oracle(&runs));
+    }
+
+    /// An ascending run that repeats an id already appended still de-duplicates
+    /// once, at the end of the token.
+    #[test]
+    fn a_repeated_run_is_de_duplicated_by_the_one_sort() {
+        let runs: Vec<Vec<u32>> = vec![vec![0, 2, 4, 6], vec![6, 8, 10], vec![10, 12], vec![1, 3]];
+        let mut union = SparseUnion::with_capacity(16);
+        for run in &runs {
+            union.push_run(run);
+        }
+        let ids = union.finish(None);
+        assert_eq!(fed().sorted, 11, "one sort of the eleven appended ids");
+        assert_eq!(ids, oracle(&runs));
+        assert_eq!(ids, vec![0, 1, 2, 3, 4, 6, 8, 10, 12]);
+    }
+
+    /// The dense threshold divides the address range down to the measured
+    /// crossover, and never asks for a bitmap larger than
+    /// [`DENSE_UNION_MAX_BYTES`]: `u64::MAX` means "never dense", the same
+    /// sentinel the per-index test override uses.
+    #[test]
+    fn the_dense_threshold_follows_the_range_and_caps_the_bitmap() {
+        assert_eq!(dense_union_threshold(0), 1);
+        assert_eq!(dense_union_threshold(1_024), 2);
+        assert_eq!(dense_union_threshold(28_900_000), 56_445);
+        // The slots whose bitmap is exactly the cap are still served densely.
+        let cap = DENSE_UNION_MAX_BYTES * 8;
+        assert_eq!(
+            dense_union_threshold((cap + 7) as u32),
+            (cap + 7) / DENSE_UNION_DIVISOR,
+            "a bitmap of exactly the cap is still allowed"
+        );
+        assert_eq!(
+            dense_union_threshold((cap + 8) as u32),
+            u64::MAX,
+            "one slot more would exceed the bitmap cap: sort instead"
+        );
+        assert_eq!(dense_union_threshold(u32::MAX), u64::MAX);
     }
 }

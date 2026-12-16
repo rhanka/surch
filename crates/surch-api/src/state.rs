@@ -2996,7 +2996,7 @@ enum DensifyBudgetOverride {
 
 /// See `InMemoryIndex`'s `fuzzy_union_dense_postings_override`. `UseDefault`
 /// (the `Default`) reads [`fuzzy_union::dense_union_threshold`] over the
-/// index's addressable range — the `max_doc / 32` production threshold.
+/// index's addressable range — the `max_doc / 512` production threshold.
 /// `Forced(_)` is set via [`AppState::set_fuzzy_union_dense_postings_override`]
 /// so a test can pin the exact summed-df threshold on ONE index instance
 /// (`0` = always dense, `u64::MAX` = never dense), independently of any other
@@ -6580,10 +6580,10 @@ impl AppState {
 
     /// CPU lot 6b test/ops hook: pin `index`'s summed-df threshold above
     /// which a fuzzy token's expansions are unioned in a dense bitmap,
-    /// independently of the `max_doc / 32` default (same
+    /// independently of the `max_doc / 512` default (same
     /// `OnceLock`-cannot-flip-mid-run rationale as
     /// [`Self::set_densify_budget_docs_override`]). `Some(0)` forces the
-    /// bitmap on any corpus, `Some(u64::MAX)` forces the ordered merge (the
+    /// bitmap on any corpus, `Some(u64::MAX)` forces the sparse append (the
     /// probe regime still depends on `within` alone, so a small `within`
     /// keeps its probes); `None` restores the default. No-op if `index` does
     /// not exist.
