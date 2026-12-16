@@ -901,6 +901,21 @@ fn source_fetch_profile_enabled_from(value: Option<&str>) -> bool {
     value.is_some_and(|value| value.trim() == "1")
 }
 
+/// Drapeau benchmark-only `SURCH_PHASE_METRICS`, lu UNE FOIS par process
+/// comme [`source_fetch_parallel_enabled`]. Absent, `0` ou une valeur
+/// invalide = OFF : l'attribution par chemin et par phase de la Lot 0b n'est
+/// alors ni accumulee ni emise, aucun timer ne lit l'horloge, et la seule
+/// serie conservee est `surch_search_path_total{path}` (plus les metriques
+/// preexistantes de main, inchangees). `1` active l'attribution complete.
+fn phase_metrics_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("SURCH_PHASE_METRICS")
+            .ok()
+            .is_some_and(|value| value.trim() == "1")
+    })
+}
+
 /// Agregat local a UNE hydratation top-K. Il n'est jamais partage entre les
 /// workers Rayon : chaque worker produit son propre echantillon, fusionne
 /// sequentiellement apres le `collect` indexe. Ainsi, les compteurs restent
@@ -1674,15 +1689,34 @@ static ID_MAP_MATERIALIZATIONS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 /// Shared in-memory API state used by API handlers.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct AppState {
     store: Arc<RwLock<MemoryStore>>,
     search_cache: Arc<RwLock<BTreeMap<String, IndexSearchCache>>>,
     search_executor: Arc<std::sync::OnceLock<crate::search_executor::SearchExecutor>>,
     bounded_search: bool,
+    /// Lot 0b: attribute every search phase to the path that ran it
+    /// (`SURCH_PHASE_METRICS=1`). OFF on every production build: the phase
+    /// timers then read no clock at all and only `surch_search_path_total`
+    /// is emitted. Carried by the state rather than read from a process
+    /// global so a test can run both modes in parallel.
+    phase_metrics: bool,
     /// Server-side state backing `_search?scroll=…` and
     /// `POST /_search/scroll`. Shared across handlers; lazy GC.
     pub scroll_table: Arc<ScrollTable>,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self {
+            store: Arc::default(),
+            search_cache: Arc::default(),
+            search_executor: Arc::default(),
+            bounded_search: false,
+            phase_metrics: phase_metrics_enabled(),
+            scroll_table: Arc::default(),
+        }
+    }
 }
 
 const SEARCH_CACHE_CAPACITY: usize = 256;
@@ -4873,16 +4907,42 @@ impl InMemoryIndex {
         }
         let mut matches: Option<Vec<u32>> = None;
         for expansion in expansions {
+            // Lot 0b: the four costs of a fuzzy expansion are separated —
+            // concatenating the expanded postings, de-duplicating that
+            // concatenation, then merging the tokens with OR or AND. Each is
+            // recorded on its own series and never summed into a parent.
             let mut current: Vec<u32> = Vec::new();
-            for scored in &expansion.terms {
-                current.extend(read_term(&scored.term)?);
+            {
+                let _union = crate::search_phases::FuzzyStepTimer::start(
+                    crate::search_phases::FuzzyStep::PostingsUnion,
+                );
+                for scored in &expansion.terms {
+                    current.extend(read_term(&scored.term)?);
+                }
             }
-            current.sort_unstable();
-            current.dedup();
+            crate::search_phases::add_fuzzy_terms(expansion.terms.len() as u64);
+            crate::search_phases::record_temp_bytes(current.capacity() as u64 * 4);
+            {
+                let _dedup = crate::search_phases::FuzzyStepTimer::start(
+                    crate::search_phases::FuzzyStep::Dedup,
+                );
+                current.sort_unstable();
+                current.dedup();
+            }
             matches = Some(match matches {
                 None => current,
-                Some(previous) if require_all_terms => sorted_intersection(&previous, &current),
-                Some(previous) => sorted_union(&previous, &current),
+                Some(previous) if require_all_terms => {
+                    let _intersect = crate::search_phases::FuzzyStepTimer::start(
+                        crate::search_phases::FuzzyStep::TokensIntersect,
+                    );
+                    sorted_intersection(&previous, &current)
+                }
+                Some(previous) => {
+                    let _union = crate::search_phases::FuzzyStepTimer::start(
+                        crate::search_phases::FuzzyStep::TokensUnion,
+                    );
+                    sorted_union(&previous, &current)
+                }
             });
             if require_all_terms && matches.as_ref().is_some_and(Vec::is_empty) {
                 break;
@@ -6234,6 +6294,24 @@ impl AppState {
             bounded_search: true,
             ..self.clone()
         }
+    }
+
+    /// Lot 0b: attribute every search phase to the path that ran it, whatever
+    /// `SURCH_PHASE_METRICS` says. Test-only: it lets one test observe the
+    /// attribution and another observe the production path, in parallel, in
+    /// the same process.
+    #[cfg(test)]
+    pub(crate) fn for_phase_metrics(&self, attribution: bool) -> Self {
+        Self {
+            phase_metrics: attribution,
+            ..self.clone()
+        }
+    }
+
+    /// Whether the searches of this state attribute their phases. ONE field
+    /// read per search; `false` on every production build.
+    pub(crate) fn phase_metrics(&self) -> bool {
+        self.phase_metrics
     }
 
     pub fn search_cache_get(&self, index: &str, key: u64) -> Option<(Vec<u8>, bool)> {
@@ -8453,23 +8531,50 @@ impl AppState {
         if consume_term_read_error_injection() {
             return Err(PostingsReadError::Io);
         }
+        // Lot 0b: how much dictionary the term scan walked, how much of it it
+        // accepted, and how many postings the union then read. The switch is
+        // read ONCE: a production range walk keeps no counter at all, rather
+        // than one register add per dictionary term.
+        let counting = crate::search_phases::counting();
         let mut accepted = Vec::new();
+        let mut visited = 0_u64;
         for term in data.index.range_terms(field, lower, upper) {
+            if counting {
+                visited += 1;
+            }
             match accept(&term) {
-                None => return Ok(None),
+                None => {
+                    if counting {
+                        crate::search_phases::add_terms_visited(visited);
+                    }
+                    return Ok(None);
+                }
                 Some(true) => accepted.push(term),
                 Some(false) => {}
             }
         }
+        if counting {
+            crate::search_phases::add_terms_visited(visited);
+            crate::search_phases::add_terms_accepted(accepted.len() as u64);
+        }
         let mut bits: Vec<u64> = Vec::new();
+        let mut postings_visited = 0_u64;
         for term in &accepted {
-            for doc_id in data.index.term_doc_ids_checked(field, term)? {
+            let ids = data.index.term_doc_ids_checked(field, term)?;
+            if counting {
+                postings_visited += ids.len() as u64;
+            }
+            for doc_id in ids {
                 let word = (doc_id >> 6) as usize;
                 if word >= bits.len() {
                     bits.resize(word + 1, 0);
                 }
                 bits[word] |= 1_u64 << (doc_id & 63);
             }
+        }
+        if counting {
+            crate::search_phases::add_postings_visited(postings_visited);
+            crate::search_phases::record_temp_bytes(bits.capacity() as u64 * 8);
         }
         let is_set = |doc_id: u32| {
             bits.get((doc_id >> 6) as usize)

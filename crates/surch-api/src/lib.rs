@@ -36,6 +36,7 @@ pub mod root;
 pub mod scroll;
 pub mod search;
 mod search_executor;
+mod search_phases;
 pub mod slm;
 pub mod snapshot;
 pub mod snapshot_es;
