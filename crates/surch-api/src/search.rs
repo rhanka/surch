@@ -1252,6 +1252,58 @@ fn term_scan_source_check_max() -> usize {
     TERM_SCAN_SOURCE_CHECK_MAX
 }
 
+/// CPU lot 4a.2: largest sibling candidate set for which a restricted
+/// `range` reads the certified lexical column instead of walking the term
+/// dictionary. The read is one code per candidate id plus two binary
+/// searches per segment, so it stays bounded by the set; above this, a
+/// candidate set larger than the range's own postings is walked the old way
+/// whatever the estimate says. 65 536 ids: the deces `within` sets the
+/// measured family keeps (63 k) fit, a whole-index restriction does not.
+const RANGE_ORDINAL_MAX_IDS: usize = 65_536;
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only switch (per thread) that turns the Lot 4a.2 restricted
+    /// column read off, so a test can compare both regimes on one index.
+    static RANGE_ORDINAL_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test-only count of `range` clauses the certified column answered.
+    static RANGE_ORDINAL_SERVED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Test-only count of posting estimates the restricted range regime
+    /// walked the term dictionary for.
+    static RANGE_ORDINAL_ESTIMATES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_range_ordinal_disabled_for_test(disabled: bool) {
+    RANGE_ORDINAL_DISABLED.with(|cell| cell.set(disabled));
+}
+
+/// Test-only: how many `range` clauses the certified column answered since
+/// the last call (thread-local).
+#[cfg(test)]
+pub(crate) fn take_range_ordinal_served_for_test() -> u64 {
+    RANGE_ORDINAL_SERVED.with(|cell| cell.replace(0))
+}
+
+/// Test-only: how many posting estimates the restricted range regime walked
+/// the term dictionary for since the last call (thread-local). An
+/// uncertified clause must never be counted here.
+#[cfg(test)]
+pub(crate) fn take_range_ordinal_estimates_for_test() -> u64 {
+    RANGE_ORDINAL_ESTIMATES.with(|cell| cell.replace(0))
+}
+
+fn range_ordinal_disabled() -> bool {
+    #[cfg(test)]
+    {
+        RANGE_ORDINAL_DISABLED.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
 #[cfg(test)]
 #[path = "search_cost_led_main.rs"]
 mod search_cost_led_main;
@@ -1455,6 +1507,9 @@ fn posting_candidates_inner(
             drop(verify_timer);
             search_phases::add_source_verify(within.len() as u64);
             search_phases::add_restriction(within.len() as u64, kept.len() as u64);
+            if let SearchQuery::Range { .. } = query {
+                search_phases::add_range_regime(search_phases::RangeRegime::SourceVerify);
+            }
             Ok(Some(Candidates::exact(kept)))
         }
         // MVP L1b: `range` on a mapped text / keyword / numeric field walks
@@ -1472,6 +1527,15 @@ fn posting_candidates_inner(
                 return Ok(Some(Candidates::exact(Vec::new())));
             }
             let (lower, upper) = plan.fst_bounds();
+            // CPU lot 4a.2: a range clause already restricted by a selective
+            // sibling clause reads those candidates' certified lexical
+            // column instead of unioning the postings of every term in its
+            // window (the deces family: 2.7 M postings visited to keep 63 k).
+            if let Some(served) =
+                restricted_range_ordinal_candidates(state, index, field, &plan, within)?
+            {
+                return Ok(Some(served));
+            }
             let Some(ids) = state
                 .documents_for_term_scan_internal_checked(
                     index,
@@ -1489,6 +1553,7 @@ fn posting_candidates_inner(
             if let Some(within) = within {
                 search_phases::add_restriction(within.len() as u64, ids.len() as u64);
             }
+            search_phases::add_range_regime(search_phases::RangeRegime::TermWalk);
             Ok(Some(Candidates::exact(ids)))
         }
         // MVP L1b: geo filters on a `geo_point` field walk the field's term
@@ -1929,6 +1994,68 @@ fn minimum_should_match_ids(sets: Vec<Vec<u32>>, minimum: usize) -> Vec<u32> {
         }
     }
     matches
+}
+
+/// CPU lot 4a.2: answer a `range` clause from the certified lexical column
+/// of the sibling candidate set `within` instead of the term walk.
+///
+/// The cost choice compares the two sides of the same restriction: the walk
+/// reads the postings of every accepted dictionary term (`estimate`, the
+/// exact sum of their document frequencies), the column read costs one code
+/// per candidate id plus two `O(log D)` binary searches per segment. The
+/// column wins only when the estimate is strictly larger than the set, and
+/// the set is at most [`RANGE_ORDINAL_MAX_IDS`]. `Ok(None)` = keep the walk:
+/// no `within`, a plan that is not a lexical byte window (a numeric plan
+/// parses every term, `Nothing` never reaches here), no certificate — in
+/// which case the index refuses before returning any document, so the
+/// fallback is never a partial answer — or a set the walk serves cheaper.
+fn restricted_range_ordinal_candidates(
+    state: &AppState,
+    index: &str,
+    field: &str,
+    plan: &RangeTermPlan,
+    within: Option<&[u32]>,
+) -> Result<Option<Candidates>, OpenSearchError> {
+    let Some(within) = within else {
+        return Ok(None);
+    };
+    if range_ordinal_disabled()
+        || !matches!(plan, RangeTermPlan::Bytes { .. })
+        || within.len() > RANGE_ORDINAL_MAX_IDS
+    {
+        return Ok(None);
+    }
+    // CPU lot 4a review (P2): the certificate FIRST. Pricing the term walk
+    // below walks the field's dictionary and sums its per-term document
+    // frequencies, which a clause no column can serve (a normalised `.raw`
+    // twin, a `date` parent, a multi-valued column) must not pay at all.
+    let certified = state
+        .certifies_range_ordinal(index, field, within)
+        .map_err(|error| keyword_column_error(index, &error))?;
+    if !certified {
+        return Ok(None);
+    }
+    let (lower, upper) = plan.fst_bounds();
+    #[cfg(test)]
+    RANGE_ORDINAL_ESTIMATES.with(|cell| cell.set(cell.get().saturating_add(1)));
+    let estimate = state
+        .estimated_range_postings(index, field, lower, upper, &mut |term| plan.accepts(term))
+        .map_err(|error| term_read_error(index, field, "", error))?
+        .unwrap_or(0);
+    if estimate <= within.len() as u64 {
+        return Ok(None);
+    }
+    let Some(ids) = state
+        .candidates_for_range_ordinal(index, field, lower, upper, within)
+        .map_err(|error| keyword_column_error(index, &error))?
+    else {
+        return Ok(None);
+    };
+    search_phases::add_restriction(within.len() as u64, ids.len() as u64);
+    search_phases::add_range_regime(search_phases::RangeRegime::Ordinal);
+    #[cfg(test)]
+    RANGE_ORDINAL_SERVED.with(|cell| cell.set(cell.get().saturating_add(1)));
+    Ok(Some(Candidates::exact(ids)))
 }
 
 /// MVP L1b: candidate set of a geo filter on a `geo_point` field, from a
@@ -2549,6 +2676,10 @@ mod doc_values_aggs;
 #[cfg(test)]
 #[path = "search_l1c_tests.rs"]
 mod l1c_tests;
+
+#[cfg(test)]
+#[path = "search_range_ordinal_tests.rs"]
+mod range_ordinal_tests;
 
 #[cfg(test)]
 #[path = "search_cost_led_tests.rs"]

@@ -8605,6 +8605,96 @@ impl AppState {
         }))
     }
 
+    /// CPU lot 4a review (P2): the certificate gate of the restricted range
+    /// regime, on its own — the caller asks this BEFORE walking the term
+    /// dictionary for the posting estimate, so a clause no column can serve
+    /// pays nothing but the refusal. `Ok(false)` = keep the term walk.
+    /// A column that cannot be read back is a
+    /// [`surch_index::document_index::SubfieldColumnReadError`], never a
+    /// refusal.
+    pub fn certifies_range_ordinal(
+        &self,
+        index: &str,
+        field: &str,
+        within: &[u32],
+    ) -> Result<bool, surch_index::document_index::SubfieldColumnReadError> {
+        #[cfg(test)]
+        if SUBFIELD_READ_FAIL_FOR_TEST.with(std::cell::Cell::get) {
+            return Err(surch_index::document_index::SubfieldColumnReadError {
+                field_path: field.to_owned(),
+            });
+        }
+        self.ensure_terms_ready(index);
+        let store = self
+            .store
+            .read()
+            .expect("in-memory API state lock should not be poisoned");
+        let Some(data) = store.indices.get(index) else {
+            return Ok(false);
+        };
+        data.index
+            .certifies_range_ordinal(&data.mapping, field, within)
+    }
+
+    /// CPU lot 4a.2: keep the members of `within` (ascending internal ids)
+    /// whose `field` value lies in the clause's byte window, answered from
+    /// the segment's certified lexical column — one code read per candidate,
+    /// instead of one postings block per dictionary term. `Ok(None)` means a
+    /// segment refuses the certificate (or holds no such column): the caller
+    /// keeps the term walk, never a partial answer. A column that cannot be
+    /// read back is a [`surch_index::document_index::SubfieldColumnReadError`],
+    /// never a silently missing document.
+    pub fn candidates_for_range_ordinal(
+        &self,
+        index: &str,
+        field: &str,
+        lower: std::ops::Bound<&[u8]>,
+        upper: std::ops::Bound<&[u8]>,
+        within: &[u32],
+    ) -> Result<Option<Vec<u32>>, surch_index::document_index::SubfieldColumnReadError> {
+        if !self.certifies_range_ordinal(index, field, within)? {
+            return Ok(None);
+        }
+        let store = self
+            .store
+            .read()
+            .expect("in-memory API state lock should not be poisoned");
+        let Some(data) = store.indices.get(index) else {
+            return Ok(None);
+        };
+        let bounds = surch_index::document_index::RangeOrdinalBounds::new(lower, upper);
+        data.index
+            .range_ordinal_candidates(&data.mapping, field, &bounds, within)
+    }
+
+    /// CPU lot 4a.2: the number of postings a `range` term walk would union
+    /// for the same window — the cost the restricted column read is compared
+    /// against. Dictionary metadata only, no postings decode.
+    pub fn estimated_range_postings(
+        &self,
+        index: &str,
+        field: &str,
+        lower: std::ops::Bound<&[u8]>,
+        upper: std::ops::Bound<&[u8]>,
+        accept: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<Option<u64>, PostingsReadError> {
+        self.ensure_terms_ready(index);
+        let store = self
+            .store
+            .read()
+            .expect("in-memory API state lock should not be poisoned");
+        let Some(data) = store.indices.get(index) else {
+            return Ok(Some(0));
+        };
+        let mut total = 0_u64;
+        for term in data.index.range_terms(field, lower, upper) {
+            if accept(&term) {
+                total = total.saturating_add(data.index.estimated_term_doc_freq(field, &term)?);
+            }
+        }
+        Ok(Some(total))
+    }
+
     /// Optimisation #11: leapfrog conjunction over single-term clauses.
     /// `clauses` is the FULL conjunction — every `(field, value)` must match.
     /// Returns `Some(intersected internal doc-ids)` when EVERY clause analyses

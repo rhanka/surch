@@ -341,10 +341,15 @@ mod subfield_segment {
 use subfield_segment::SubfieldSegment;
 
 mod persist;
+mod range_ordinal;
+#[cfg(test)]
+mod range_ordinal_tests;
 mod segment_list;
 pub use persist::{
     set_prefix_cache_override, PersistedSegment, SegmentPersistCache, SEGMENT_FORMAT_VERSION,
 };
+use range_ordinal::OrdinalSlot;
+pub use range_ordinal::{RangeOrdinalBounds, RangeOrdinalMap};
 use segment_list::SegmentList;
 
 /// Memory lot M3: a prefix posting borrowed from the heap, or shared with
@@ -1176,6 +1181,12 @@ pub struct SubfieldColumn {
     /// every column still being written to (a column is only ever spilled
     /// once, at seal time, by [`Segment::seal_subfield_columns`]).
     disk: Option<SubfieldColumnDisk>,
+    /// CPU lot 4a.1: the certified ordinal map of this column (code ->
+    /// lexical rank), built at most once and invalidated when the segment
+    /// lengths it depends on move — see
+    /// [`range_ordinal`](self::range_ordinal). Shared with clones (a
+    /// request snapshot reuses the map instead of rebuilding it).
+    ordinal: OrdinalSlot,
 }
 
 /// Plan segments S5c: `pread` descriptor for one disk-spilled
@@ -1344,17 +1355,29 @@ impl<'c> SelectiveSubfieldColumn<'c> {
         &mut self,
         local: u32,
     ) -> std::result::Result<Option<&str>, SubfieldColumnReadError> {
+        let Some(code) = self.code_at(local)? else {
+            return Ok(None);
+        };
+        self.value_for_code(code).map(Some)
+    }
+
+    /// CPU lot 4a.2: the dictionary CODE of LOCAL `local` — `None` when the
+    /// document carries no value ([`SubfieldColumn::ABSENT`] or past the
+    /// codes table), [`SubfieldColumnReadError`] when the stored code is
+    /// outside the dictionary (corruption, never a missing value). Reads the
+    /// codes region only: the ordinal restriction never needs the strings.
+    fn code_at(&mut self, local: u32) -> std::result::Result<Option<u32>, SubfieldColumnReadError> {
         let Some(disk) = self.column.disk else {
             return match self.column.codes.get(local as usize) {
-                Some(&code) if code != SubfieldColumn::ABSENT => self
-                    .column
-                    .dict
-                    .get(code as usize)
-                    .map(|value| Ok(Some(value.as_ref())))
-                    .unwrap_or_else(|| Err(self.error())),
+                Some(&code) if code != SubfieldColumn::ABSENT => {
+                    if (code as usize) < self.column.dict.len() {
+                        Ok(Some(code))
+                    } else {
+                        Err(self.error())
+                    }
+                }
                 // No entry past the codes table, or the `ABSENT`
-                // sentinel: the document carries no value. Any other
-                // code outside `dict` is corruption, handled above.
+                // sentinel: the document carries no value.
                 _ => Ok(None),
             };
         };
@@ -1390,6 +1413,20 @@ impl<'c> SelectiveSubfieldColumn<'c> {
             // read error (the ES-shaped 500), never a missing value.
             return Err(self.error());
         }
+        Ok(Some(code))
+    }
+
+    /// The dictionary value of a CODE already known to be inside the
+    /// dictionary ([`Self::code_at`] validated it).
+    fn value_for_code(&mut self, code: u32) -> std::result::Result<&str, SubfieldColumnReadError> {
+        let Some(disk) = self.column.disk else {
+            return self
+                .column
+                .dict
+                .get(code as usize)
+                .map(|value| value.as_ref())
+                .ok_or_else(|| self.error());
+        };
         self.dict_value(code, disk)
     }
 
@@ -1397,7 +1434,7 @@ impl<'c> SelectiveSubfieldColumn<'c> {
         &mut self,
         code: u32,
         disk: SubfieldColumnDisk,
-    ) -> std::result::Result<Option<&str>, SubfieldColumnReadError> {
+    ) -> std::result::Result<&str, SubfieldColumnReadError> {
         if self.whole_dict {
             if self.whole_dict_loaded.is_none() {
                 let dict = self
@@ -1411,12 +1448,12 @@ impl<'c> SelectiveSubfieldColumn<'c> {
                 .as_ref()
                 .expect("whole dict just loaded")
                 .get(code as usize)
-                .map(|value| Ok(Some(value.as_ref())))
-                .unwrap_or_else(|| Err(self.error()));
+                .map(|value| value.as_ref())
+                .ok_or_else(|| self.error());
         }
         if self.cache.contains_key(&code) {
             let value = self.cache.get(&code).expect("checked above");
-            return Ok(Some(value.as_ref()));
+            return Ok(value.as_ref());
         }
         let value = self
             .store
@@ -1425,8 +1462,8 @@ impl<'c> SelectiveSubfieldColumn<'c> {
         self.cache.insert(code, value);
         self.cache
             .get(&code)
-            .map(|value| Ok(Some(value.as_ref())))
-            .unwrap_or_else(|| Err(self.error()))
+            .map(|value| value.as_ref())
+            .ok_or_else(|| self.error())
     }
 }
 
@@ -1841,6 +1878,7 @@ impl SubfieldColumn {
             codes,
             intern_index: HashMap::new(),
             disk: None,
+            ordinal: OrdinalSlot::default(),
         })
     }
 
@@ -1858,6 +1896,12 @@ impl SubfieldColumn {
     /// [`Self::spill`] succeeded, so this naturally reads ~0 for a spilled
     /// column (just the tiny [`SubfieldColumnDisk`] descriptor, added
     /// explicitly below for an exact count) — no separate branch needed.
+    ///
+    /// CPU lot 4a review (P2): the cached ordinal map
+    /// (`range_ordinal::RangeOrdinalMap`, two `u32` per distinct value) is
+    /// resident memory this column pins for an index that answered a
+    /// restricted `range`, so it is counted too — a gauge that ignored it
+    /// would under-report by 8 B per distinct value, per segment and field.
     pub fn memory_bytes(&self) -> u64 {
         let box_str_header = std::mem::size_of::<Box<str>>() as u64;
         let dict_bytes: u64 = self
@@ -1880,7 +1924,7 @@ impl SubfieldColumn {
         } else {
             0
         };
-        dict_bytes + codes_bytes + intern_bytes + disk_descriptor_bytes
+        dict_bytes + codes_bytes + intern_bytes + disk_descriptor_bytes + self.ordinal_map_bytes()
     }
 }
 
@@ -4367,6 +4411,7 @@ impl DocumentIndex {
                     codes: borrowed.codes.clone(),
                     intern_index: HashMap::new(),
                     disk: None,
+                    ordinal: OrdinalSlot::default(),
                 },
                 Cow::Owned(owned) => owned,
             };
@@ -4979,6 +5024,7 @@ fn merge_subfield_column_streamed(
             codes_base,
             codes_len,
         }),
+        ordinal: OrdinalSlot::default(),
     })
 }
 
