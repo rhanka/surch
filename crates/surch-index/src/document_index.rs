@@ -342,6 +342,8 @@ use subfield_segment::SubfieldSegment;
 
 mod persist;
 mod range_ordinal;
+#[cfg(test)]
+mod range_ordinal_tests;
 mod segment_list;
 pub use persist::{
     set_prefix_cache_override, PersistedSegment, SegmentPersistCache, SEGMENT_FORMAT_VERSION,
@@ -1894,6 +1896,12 @@ impl SubfieldColumn {
     /// [`Self::spill`] succeeded, so this naturally reads ~0 for a spilled
     /// column (just the tiny [`SubfieldColumnDisk`] descriptor, added
     /// explicitly below for an exact count) — no separate branch needed.
+    ///
+    /// CPU lot 4a review (P2): the cached ordinal map
+    /// (`range_ordinal::RangeOrdinalMap`, two `u32` per distinct value) is
+    /// resident memory this column pins for an index that answered a
+    /// restricted `range`, so it is counted too — a gauge that ignored it
+    /// would under-report by 8 B per distinct value, per segment and field.
     pub fn memory_bytes(&self) -> u64 {
         let box_str_header = std::mem::size_of::<Box<str>>() as u64;
         let dict_bytes: u64 = self
@@ -1916,7 +1924,7 @@ impl SubfieldColumn {
         } else {
             0
         };
-        dict_bytes + codes_bytes + intern_bytes + disk_descriptor_bytes
+        dict_bytes + codes_bytes + intern_bytes + disk_descriptor_bytes + self.ordinal_map_bytes()
     }
 }
 

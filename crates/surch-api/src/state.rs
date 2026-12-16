@@ -8605,6 +8605,37 @@ impl AppState {
         }))
     }
 
+    /// CPU lot 4a review (P2): the certificate gate of the restricted range
+    /// regime, on its own — the caller asks this BEFORE walking the term
+    /// dictionary for the posting estimate, so a clause no column can serve
+    /// pays nothing but the refusal. `Ok(false)` = keep the term walk.
+    /// A column that cannot be read back is a
+    /// [`surch_index::document_index::SubfieldColumnReadError`], never a
+    /// refusal.
+    pub fn certifies_range_ordinal(
+        &self,
+        index: &str,
+        field: &str,
+        within: &[u32],
+    ) -> Result<bool, surch_index::document_index::SubfieldColumnReadError> {
+        #[cfg(test)]
+        if SUBFIELD_READ_FAIL_FOR_TEST.with(std::cell::Cell::get) {
+            return Err(surch_index::document_index::SubfieldColumnReadError {
+                field_path: field.to_owned(),
+            });
+        }
+        self.ensure_terms_ready(index);
+        let store = self
+            .store
+            .read()
+            .expect("in-memory API state lock should not be poisoned");
+        let Some(data) = store.indices.get(index) else {
+            return Ok(false);
+        };
+        data.index
+            .certifies_range_ordinal(&data.mapping, field, within)
+    }
+
     /// CPU lot 4a.2: keep the members of `within` (ascending internal ids)
     /// whose `field` value lies in the clause's byte window, answered from
     /// the segment's certified lexical column — one code read per candidate,
@@ -8621,19 +8652,15 @@ impl AppState {
         upper: std::ops::Bound<&[u8]>,
         within: &[u32],
     ) -> Result<Option<Vec<u32>>, surch_index::document_index::SubfieldColumnReadError> {
-        #[cfg(test)]
-        if SUBFIELD_READ_FAIL_FOR_TEST.with(std::cell::Cell::get) {
-            return Err(surch_index::document_index::SubfieldColumnReadError {
-                field_path: field.to_owned(),
-            });
+        if !self.certifies_range_ordinal(index, field, within)? {
+            return Ok(None);
         }
-        self.ensure_terms_ready(index);
         let store = self
             .store
             .read()
             .expect("in-memory API state lock should not be poisoned");
         let Some(data) = store.indices.get(index) else {
-            return Ok(Some(Vec::new()));
+            return Ok(None);
         };
         let bounds = surch_index::document_index::RangeOrdinalBounds::new(lower, upper);
         data.index
