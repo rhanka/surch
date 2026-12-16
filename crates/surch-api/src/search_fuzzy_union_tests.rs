@@ -215,7 +215,7 @@ fn dense_union_of_heavily_overlapping_expansions_matches_the_reference() {
             DOCS
         );
         assert_eq!(after.selective_probe, before.selective_probe, "{layout:?}");
-        assert_eq!(after.sorted_merge, before.sorted_merge, "{layout:?}");
+        assert_eq!(after.sparse_append, before.sparse_append, "{layout:?}");
     }
 }
 
@@ -279,40 +279,85 @@ fn a_small_within_next_to_frequent_expansions_keeps_the_selective_probes() {
     }
 }
 
-/// Low summed df takes the ordered merge: the same ascending unique set,
-/// without concatenating and re-sorting every expansion.
+/// Low summed df takes the sparse append: the same ascending unique set, and
+/// every posting handed to the accumulator exactly once — the work invariant
+/// CPU lot 6b.3 restored (a per-block merge multiplied it by the block count).
 #[test]
-fn the_ordered_merge_returns_the_same_set_when_the_dense_path_is_off() {
+fn the_sparse_append_returns_the_same_set_when_the_dense_path_is_off() {
     let oracle = expected_oracle();
+    let postings = postings_expected();
     for layout in [Layout::Ram, Layout::Disk, Layout::MultiSegment] {
         let state = fixture(layout);
-        // `u64::MAX` is "never dense": this pins the merge regime on a corpus
+        // The dense regime first: it visits the same blocks, so it pins the
+        // run sequence the sparse regime must be fed with.
+        take_union_regimes_for_test();
+        assert_eq!(
+            adaptive(&state, "commun", false, None),
+            oracle,
+            "{layout:?}"
+        );
+        let dense = take_union_regimes_for_test();
+        assert_eq!(
+            dense.postings, postings,
+            "{layout:?}: the bitmap is fed every posting once"
+        );
+        // `u64::MAX` is "never dense": this pins the sparse regime on a corpus
         // whose df would otherwise take the bitmap.
         state.set_fuzzy_union_dense_postings_override(INDEX, Some(u64::MAX));
-        let before = take_union_regimes_for_test();
         let ids = adaptive(&state, "commun", false, None);
-        let after = take_union_regimes_for_test();
-        assert_eq!(ids, oracle, "{layout:?}: merged expansion union");
+        let sparse = take_union_regimes_for_test();
+        assert_eq!(ids, oracle, "{layout:?}: appended expansion union");
+        assert_eq!(sparse.sparse_append, 1, "{layout:?}: the sparse regime ran");
+        assert_eq!(sparse.dense_bitmap, 0, "{layout:?}");
         assert_eq!(
-            after.sorted_merge,
-            before.sorted_merge + 1,
-            "{layout:?}: the merge regime must be the one that ran"
+            sparse.postings, postings,
+            "{layout:?}: every posting appended once, never once per block"
         );
-        assert_eq!(after.dense_bitmap, before.dense_bitmap, "{layout:?}");
-        // And the same restriction under `within`.
+        assert_eq!(
+            sparse.runs, dense.runs,
+            "{layout:?}: one run per block the visitor emits, no re-feed"
+        );
+        assert!(
+            sparse.sorted <= sparse.postings,
+            "{layout:?}: at most one sort of the token's own ids ({} sorted for {} postings)",
+            sparse.sorted,
+            sparse.postings
+        );
+        // And the same restriction under `within`: one pass over the union and
+        // the candidates, never a candidate cursor restarted per block.
         let within = within_of(5);
-        let before = take_union_regimes_for_test();
+        take_union_regimes_for_test();
         assert_eq!(
             adaptive(&state, "commun", false, Some(&within)),
             intersect(&oracle, &within),
-            "{layout:?}: merged union restricted to `within`"
+            "{layout:?}: appended union restricted to `within`"
         );
+        let restricted = take_union_regimes_for_test();
         assert_eq!(
-            take_union_regimes_for_test().sorted_merge,
-            before.sorted_merge + 1,
-            "{layout:?}: the merge regime must be the one that ran under `within`"
+            restricted.sparse_append, 1,
+            "{layout:?}: the sparse regime must be the one that ran under `within`"
+        );
+        assert!(
+            restricted.scanned <= restricted.postings + within.len() as u64,
+            "{layout:?}: the `within` restriction is one pass ({} scanned), not one per block",
+            restricted.scanned
         );
     }
+}
+
+/// The postings the expansions of `commun` hold on the fixture, recomputed
+/// from [`body`]'s rule: `commun` (not a multiple of 11), `commune` (2),
+/// `communs` (3), `communa` (5) — what every regime must hand its accumulator,
+/// once each.
+fn postings_expected() -> u64 {
+    (0..DOCS)
+        .map(|id| {
+            u64::from(!id.is_multiple_of(11))
+                + u64::from(id.is_multiple_of(2))
+                + u64::from(id.is_multiple_of(3))
+                + u64::from(id.is_multiple_of(5))
+        })
+        .sum()
 }
 
 /// The dense bitmap is a temporary buffer of this request: it is reported in
@@ -408,6 +453,51 @@ fn two_dense_tokens_combine_on_bitmaps_under_both_operators() {
                 counts.dense_combinations,
                 before.dense_combinations + 1,
                 "{layout:?}: the two tokens must be combined in bitmap words"
+            );
+        }
+    }
+}
+
+/// A clause whose two tokens take DIFFERENT regimes — the dense bitmap for
+/// `commun`, the sparse append for the rarer `garnet` — folds through the mixed
+/// arms whatever the token order, and returns the frozen reduction's set.
+#[test]
+fn a_dense_and_a_sparse_token_fold_in_either_order() {
+    let or_expected = oracle_union(&expected_oracle(), &garnet_oracle());
+    let and_expected = oracle_intersection(&expected_oracle(), &garnet_oracle());
+    assert!(!and_expected.is_empty(), "the conjunction must keep hits");
+    for layout in [Layout::Ram, Layout::Disk, Layout::MultiSegment] {
+        let state = fixture(layout);
+        // A threshold between the two summed dfs (`commun` 7 956, `garnet`
+        // 1 707): the frequent family stays on the bitmap, the rare one falls
+        // back to the sparse append.
+        state.set_fuzzy_union_dense_postings_override(INDEX, Some(4_000));
+        for (value, require_all, expected) in [
+            ("commun garnet", false, &or_expected),
+            ("commun garnet", true, &and_expected),
+            ("garnet commun", false, &or_expected),
+            ("garnet commun", true, &and_expected),
+        ] {
+            let before = take_union_regimes_for_test();
+            let ids = adaptive(&state, value, require_all, None);
+            let counts = take_union_regimes_for_test();
+            assert_eq!(
+                ids,
+                reference(&state, value, require_all, None),
+                "{layout:?}: `{value}` require_all={require_all} must match the frozen reduction"
+            );
+            assert_eq!(&ids, expected, "{layout:?}: `{value}` oracle");
+            assert_eq!(
+                (
+                    counts.dense_bitmap - before.dense_bitmap,
+                    counts.sparse_append - before.sparse_append
+                ),
+                (1, 1),
+                "{layout:?}: `{value}` is one dense and one sparse token"
+            );
+            assert_eq!(
+                counts.dense_combinations, before.dense_combinations,
+                "{layout:?}: mixed shapes never combine word by word"
             );
         }
     }
