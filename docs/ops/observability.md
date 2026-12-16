@@ -189,7 +189,14 @@ adaptive union of lot 6b, but not every regime pays every step separately:
   reduction paid (sort plus `dedup`). The merge regime deduplicates on line,
   inside the union above, so it reports no dedup of its own; the dense regime
   cannot duplicate a doc at all and reports the ascending walk that
-  materialises the unique ids.
+  materialises the unique ids — once for the whole clause, after the last
+  token, never once per token.
+- `surch_dbg_fuzzy_tokens_union_us` and `surch_dbg_fuzzy_tokens_intersect_us`
+  are one token folded into its clause: a word-wise pass over the accumulation
+  bitmaps when both sides are dense (a clause with several dense tokens pays
+  one pass per extra token), the ordered merge or intersection of the id
+  vectors otherwise, or a filter of the sparse side against the bitmap when
+  the two shapes mix.
 
 ### 4.4 Nesting — never sum a child into its parent
 
@@ -214,10 +221,11 @@ parent's series already contains the child's time; summing them double-counts.
 
 `surch_dbg_temp_bytes` is a lower bound, not a total: it is the peak of the
 largest temporary buffer observed at one of four sites — the candidate id
-vector, the term-scan bitset, the fuzzy accumulation (the merged union, or the
-dense bitmap when that regime runs), and the keyword-sort window. Buffers
-owned by other crates (postings block decode, `_source` payloads) are not
-counted.
+vector, the term-scan bitset, the fuzzy accumulation (the merged union, the
+dense accumulation bitmaps when that regime runs — at most two of them alive
+at a time, `max_doc / 4` bytes for the pair — or the id vector materialised
+from the final bitmap), and the keyword-sort window. Buffers owned by other
+crates (postings block decode, `_source` payloads) are not counted.
 
 ### 4.5 Legacy phase series kept as-is
 
