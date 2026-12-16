@@ -499,6 +499,55 @@ async fn missing_first_and_last_on_a_keyword_sort() {
     );
 }
 
+/// CPU Lot 3a review (P1-3): a custom `missing` on a keyword sort is the
+/// absent document's key AND its reported `sort` value — the declared value
+/// as itself, on every dispatch. The bounded keyword path used to print
+/// `null` there while the reference path printed the value.
+#[tokio::test]
+async fn custom_missing_on_a_keyword_sort_reaches_every_dispatch() {
+    let state = deces().await;
+    let ascending = same_answer(
+        &state,
+        &json!({"query": female_query(),
+                "sort": [{"NOM.raw": {"order": "asc", "missing": "aaa"}}], "size": 10}),
+    );
+    assert_eq!(hit_ids(&ascending), ["a5", "a1", "a3", "a4"], "{ascending}");
+    assert_eq!(
+        sort_column(&ascending, 0),
+        [
+            json!("aaa"),
+            json!("alpha"),
+            json!("charlie"),
+            json!("delta")
+        ],
+        "a custom `missing` is the reported sort value: {ascending}"
+    );
+
+    // Descending: the declared value still decides the position — a small
+    // one now sorts the absent document last — and is still what the hit
+    // reports.
+    let descending = same_answer(
+        &state,
+        &json!({"query": female_query(),
+                "sort": [{"NOM.raw": {"order": "desc", "missing": "aaa"}}], "size": 10}),
+    );
+    assert_eq!(
+        hit_ids(&descending),
+        ["a4", "a3", "a1", "a5"],
+        "{descending}"
+    );
+    assert_eq!(
+        sort_column(&descending, 0),
+        [
+            json!("delta"),
+            json!("charlie"),
+            json!("alpha"),
+            json!("aaa")
+        ],
+        "{descending}"
+    );
+}
+
 /// ES `missing` on a numeric sort: the absent document takes the declared
 /// value, so it is ordered and reported as if the field carried it.
 #[tokio::test]
