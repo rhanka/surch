@@ -509,11 +509,16 @@ impl DocBitSet {
     }
 
     /// AND the set with `other` word by word (`other` must have the same
-    /// length).
+    /// length). A word `other` does not hold counts as 0, so the AND empties
+    /// it — `other.words` shorter than the span leaves members nowhere.
     pub fn intersect_with(&mut self, other: &Self) {
         let (start, end) = self.word_bounds();
-        for word in start..end {
-            self.words[word] &= other.words.get(word).copied().unwrap_or(0);
+        // Walk the span and `other` together: past the last word `other`
+        // holds, the cursor yields nothing and the word is AND-ed with the
+        // same 0 the indexed `get(word).unwrap_or(0)` substituted for it.
+        let mut other_words = other.words.iter().skip(start);
+        for word in &mut self.words[start..end] {
+            *word &= other_words.next().copied().unwrap_or(0);
         }
         if start < end {
             self.refresh_span_and_count(start..=end - 1);
@@ -663,6 +668,32 @@ mod tests {
         assert_eq!(set.count(), 0);
         assert!(set.iter().next().is_none());
         assert!(set.bytes() > 0, "clearing keeps the allocation");
+    }
+
+    /// The word-wise AND counts a word `other` does not hold as 0 — the
+    /// `unwrap_or(0)` of the index loop it is written with — so a right-hand
+    /// set shorter than this set's span empties the words it does not reach.
+    #[test]
+    fn intersecting_a_shorter_set_clears_the_words_it_does_not_hold() {
+        // `other` holds word 0 only: the members of words 1.. are AND-ed with
+        // 0 and the set keeps the bit of the one word both share.
+        let mut set = DocBitSet::with_len(300);
+        set.insert_block(&[0, 63, 64, 65, 200, 299]);
+        let mut shorter = DocBitSet::with_len(64);
+        shorter.insert_block(&[0, 63]);
+        set.intersect_with(&shorter);
+        assert_eq!(set.iter().collect::<Vec<_>>(), vec![0, 63]);
+        assert_eq!(set.count(), 2);
+        assert_eq!(set.word_bounds_for_test(), (0, 1));
+
+        // `other` ends before the span starts: every word of the span is
+        // AND-ed with a word `other` does not have, so the set empties.
+        let mut set = DocBitSet::with_len(300);
+        set.insert_block(&[128, 200]);
+        set.intersect_with(&shorter);
+        assert_eq!(set.count(), 0);
+        assert!(set.iter().next().is_none());
+        assert_eq!(set.word_bounds_for_test(), (0, 0));
     }
 
     /// CPU lot 6b.4: a bitmap over a 28.9 M-doc range that holds a handful of
