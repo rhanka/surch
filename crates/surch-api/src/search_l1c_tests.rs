@@ -54,10 +54,10 @@ use surch_index::document_index::{
 
 const DECES_INDEX_REAL: &str =
     include_str!("../../../tests/matchid_compat/deces/mapping_real.json");
-const INDEX: &str = "deces";
+pub(super) const INDEX: &str = "deces";
 
 #[derive(Clone, Copy, Debug)]
-enum Layout {
+pub(super) enum Layout {
     /// One RAM segment, documents deleted after the bulk (full rebuild).
     SingleRamWithDeletes,
     /// One segment per bulk chunk (flush budget 1 byte), RAM postings.
@@ -68,14 +68,14 @@ enum Layout {
     DiskMultiSegment,
 }
 
-const LAYOUTS: [Layout; 4] = [
+pub(super) const LAYOUTS: [Layout; 4] = [
     Layout::SingleRamWithDeletes,
     Layout::MultiSegment,
     Layout::DiskBackedWithDeletes,
     Layout::DiskMultiSegment,
 ];
 
-async fn send(router: &axum::Router, method: Method, uri: &str, body: String) -> Value {
+pub(super) async fn send(router: &axum::Router, method: Method, uri: &str, body: String) -> Value {
     let response = router
         .clone()
         .oneshot(
@@ -157,7 +157,11 @@ fn corpus(total: usize) -> Vec<(String, Value)> {
         .collect()
 }
 
-async fn build(layout: Layout, docs: &[(String, Value)], extra: &[(String, Value)]) -> AppState {
+pub(super) async fn build(
+    layout: Layout,
+    docs: &[(String, Value)],
+    extra: &[(String, Value)],
+) -> AppState {
     let state = AppState::default();
     let router = app_router_with_state(AppRouterState {
         app: state.clone(),
@@ -212,7 +216,7 @@ async fn build(layout: Layout, docs: &[(String, Value)], extra: &[(String, Value
     state
 }
 
-fn serialized(mut response: super::SearchResponse) -> String {
+pub(super) fn serialized(mut response: super::SearchResponse) -> String {
     response.took = 0;
     String::from_utf8(crate::es_json::to_es_json_vec(&response).expect("serializes")).expect("utf8")
 }
@@ -3319,7 +3323,7 @@ async fn deces_backend_body_with_min_score_is_served_above_the_threshold() {
 // ---------------------------------------------------------------------------
 
 /// The scrape of one fresh local recorder that observed `operation`.
-fn lot0b_scrape(operation: impl FnOnce()) -> String {
+pub(super) fn lot0b_scrape(operation: impl FnOnce()) -> String {
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();
     metrics::with_local_recorder(&recorder, operation);
@@ -3328,7 +3332,7 @@ fn lot0b_scrape(operation: impl FnOnce()) -> String {
 
 /// The value of the series whose full rendered key (name plus labels) is
 /// `key`, e.g. `surch_search_path_total{path="general"}`.
-fn lot0b_series(scrape: &str, key: &str) -> Option<f64> {
+pub(super) fn lot0b_series(scrape: &str, key: &str) -> Option<f64> {
     scrape.lines().find_map(|line| {
         let (series, value) = line.rsplit_once(' ')?;
         if series != key {
