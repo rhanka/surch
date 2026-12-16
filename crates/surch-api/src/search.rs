@@ -1268,6 +1268,9 @@ thread_local! {
     static RANGE_ORDINAL_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Test-only count of `range` clauses the certified column answered.
     static RANGE_ORDINAL_SERVED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Test-only count of posting estimates the restricted range regime
+    /// walked the term dictionary for.
+    static RANGE_ORDINAL_ESTIMATES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -1280,6 +1283,14 @@ pub(crate) fn set_range_ordinal_disabled_for_test(disabled: bool) {
 #[cfg(test)]
 pub(crate) fn take_range_ordinal_served_for_test() -> u64 {
     RANGE_ORDINAL_SERVED.with(|cell| cell.replace(0))
+}
+
+/// Test-only: how many posting estimates the restricted range regime walked
+/// the term dictionary for since the last call (thread-local). An
+/// uncertified clause must never be counted here.
+#[cfg(test)]
+pub(crate) fn take_range_ordinal_estimates_for_test() -> u64 {
+    RANGE_ORDINAL_ESTIMATES.with(|cell| cell.replace(0))
 }
 
 fn range_ordinal_disabled() -> bool {
@@ -1995,9 +2006,9 @@ fn minimum_should_match_ids(sets: Vec<Vec<u32>>, minimum: usize) -> Vec<u32> {
 /// column wins only when the estimate is strictly larger than the set, and
 /// the set is at most [`RANGE_ORDINAL_MAX_IDS`]. `Ok(None)` = keep the walk:
 /// no `within`, a plan that is not a lexical byte window (a numeric plan
-/// parses every term, `Nothing` never reaches here), a set the walk serves
-/// cheaper, or no certificate — in which case the index refuses before
-/// returning any document, so the fallback is never a partial answer.
+/// parses every term, `Nothing` never reaches here), no certificate — in
+/// which case the index refuses before returning any document, so the
+/// fallback is never a partial answer — or a set the walk serves cheaper.
 fn restricted_range_ordinal_candidates(
     state: &AppState,
     index: &str,
@@ -2014,7 +2025,19 @@ fn restricted_range_ordinal_candidates(
     {
         return Ok(None);
     }
+    // CPU lot 4a review (P2): the certificate FIRST. Pricing the term walk
+    // below walks the field's dictionary and sums its per-term document
+    // frequencies, which a clause no column can serve (a normalised `.raw`
+    // twin, a `date` parent, a multi-valued column) must not pay at all.
+    let certified = state
+        .certifies_range_ordinal(index, field, within)
+        .map_err(|error| keyword_column_error(index, &error))?;
+    if !certified {
+        return Ok(None);
+    }
     let (lower, upper) = plan.fst_bounds();
+    #[cfg(test)]
+    RANGE_ORDINAL_ESTIMATES.with(|cell| cell.set(cell.get().saturating_add(1)));
     let estimate = state
         .estimated_range_postings(index, field, lower, upper, &mut |term| plan.accepts(term))
         .map_err(|error| term_read_error(index, field, "", error))?

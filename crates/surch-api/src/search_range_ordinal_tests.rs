@@ -12,15 +12,22 @@
 
 use std::collections::BTreeSet;
 
+use axum::http::Method;
 use serde_json::{json, Value};
 
-use super::l1c_tests::{build, lot0b_scrape, lot0b_series, serialized, Layout, INDEX, LAYOUTS};
+use super::l1c_tests::{
+    build, lot0b_scrape, lot0b_series, send, serialized, Layout, INDEX, LAYOUTS,
+};
 use super::{
     parse_search_request, query_matches, run_search, run_search_checked,
     set_range_ordinal_disabled_for_test, set_term_scan_source_check_max_for_test,
-    take_range_ordinal_served_for_test,
+    take_range_ordinal_estimates_for_test, take_range_ordinal_served_for_test,
 };
 use crate::state::{set_subfield_read_fail_for_test, AppState};
+use crate::{app_router_with_state, AppRouterState};
+
+const DECES_INDEX_REAL: &str =
+    include_str!("../../../tests/matchid_compat/deces/mapping_real.json");
 
 const NOMS: [&str; 3] = ["DUPONT", "Dupond", "LE GALL"];
 const DEPARTEMENTS: [&str; 3] = ["75", "42", "69"];
@@ -98,6 +105,45 @@ fn small_corpus() -> Vec<(String, Value)> {
             )
         })
         .collect()
+}
+
+/// The measured family's write path: one sealed segment per bulk chunk (flush
+/// budget of 1 byte so every chunk seals) with the tiered RAM merge ON
+/// (fan-in 2, disk-back off), so the corpus always ends on MERGED segments
+/// whose `.raw` columns are resident. [`build`] pins the fan-in to 0 (never
+/// merge), which would hide anything a merge does to a column.
+async fn build_merged(docs: &[(String, Value)]) -> AppState {
+    let state = AppState::default();
+    let router = app_router_with_state(AppRouterState {
+        app: state.clone(),
+        ..Default::default()
+    });
+    let created = send(
+        &router,
+        Method::PUT,
+        &format!("/{INDEX}"),
+        DECES_INDEX_REAL.to_owned(),
+    )
+    .await;
+    assert_eq!(created["acknowledged"], true, "PUT /{INDEX}: {created}");
+    state.set_merge_fanin_override(INDEX, 2);
+    state.set_flush_budget_bytes_override(INDEX, Some(1));
+    for chunk in docs.chunks(docs.len().div_ceil(4).max(1)) {
+        let mut ndjson = String::new();
+        for (id, source) in chunk {
+            ndjson.push_str(&format!("{{\"index\":{{\"_id\":\"{id}\"}}}}\n{source}\n"));
+        }
+        let body = send(&router, Method::POST, &format!("/{INDEX}/_bulk"), ndjson).await;
+        assert_eq!(body["errors"], false, "bulk failed: {body:?}");
+    }
+    send(
+        &router,
+        Method::POST,
+        &format!("/{INDEX}/_refresh"),
+        String::new(),
+    )
+    .await;
+    state
 }
 
 /// The shape cases and whether the certified column may answer them. The
@@ -495,6 +541,175 @@ async fn lot4a_the_regime_label_exists_only_for_an_attributed_search() {
         lot0b_series(&scrape, "surch_dbg_range_regime_total{regime=\"ordinal\"}"),
         Some(1.0),
         "the ordinal regime must be labelled: {scrape}"
+    );
+    set_term_scan_source_check_max_for_test(None);
+    set_range_ordinal_disabled_for_test(false);
+}
+
+/// The certificate must validate the `.raw` COLUMN, not just the parent's
+/// statistics — review P0.
+///
+/// The corpus is the review's: 6 000 deces documents carrying
+/// `DATE_NAISSANCE: [" ", "19900101"]`, written the way the measured family
+/// writes them (one sealed segment per bulk chunk, RAM merges on). The
+/// analysed parent indexes only `19900101` (a blank has no token under the
+/// standard analyzer), so the parent's `sumTotalTermFreq` equals its
+/// `docCount` and the pre-review certificate stopped there — while the
+/// `DATE_NAISSANCE.raw` FIELD indexes BOTH values and its column, one code per
+/// document, kept only the last one (`19900101`).
+///
+/// `range DATE_NAISSANCE.raw {lt: "0"}` therefore finds the term `" "` (df
+/// 6 000) in the term walk and keeps the 2 500 documents the sibling clause
+/// selected, but the column's dictionary has no value below `"0"` and answered
+/// 0 hits and a total of 0 — a false negative. Both regimes must return the
+/// term walk's answer, so the certificate has to refuse this column.
+#[tokio::test]
+async fn lot4a_a_raw_column_that_dropped_a_value_keeps_the_term_walk() {
+    let docs: Vec<(String, Value)> = (0..6_000)
+        .map(|number| {
+            let mut source = json!({
+                "UID": format!("uid{number:05}"),
+                "NOM": NOMS[number % NOMS.len()],
+                "SEXE": "F",
+                "DEPARTEMENT_DECES": if number < 2_500 { "75" } else { "42" },
+            });
+            source["DATE_NAISSANCE"] = json!([" ", "19900101"]);
+            source["DATE_NAISSANCE_NORM"] = json!("19900101");
+            (format!("d{number:05}"), source)
+        })
+        .collect();
+    let state = build_merged(&docs).await;
+    let indices = vec![INDEX.to_owned()];
+    let body = json!({
+        "track_total_hits": true,
+        "size": 10_000,
+        "query": {"bool": {
+            "must": [{"term": {"DEPARTEMENT_DECES": "75"}}],
+            "filter": [{"range": {"DATE_NAISSANCE.raw": {"lt": "0"}}}],
+        }},
+    });
+    let (walk, column, served) = both_regimes(&state, &body);
+    assert_eq!(
+        served, 0,
+        "a column that dropped one of the values its field indexes must refuse the certificate"
+    );
+    assert_eq!(
+        column, walk,
+        "the column answered differently from the term walk"
+    );
+    let request = parse_search_request(&body.to_string()).expect("valid request");
+    let response =
+        serde_json::to_value(run_search(&state, &indices, &request)).expect("serialises");
+    assert_eq!(
+        total(&response),
+        2_500,
+        "the blank is below \"0\": the term walk keeps every sibling candidate"
+    );
+    assert_eq!(
+        hit_ids(&response),
+        oracle(&state, &body["query"]),
+        "the answer must be the `_source` oracle's"
+    );
+}
+
+/// A segment the sibling clause reaches but which declares no `raw` column
+/// must refuse the WHOLE regime — review P1.
+///
+/// Skipping such a segment silently subtracts its documents from the answer
+/// the day its `.raw` postings hold a value (the column is a cache of the
+/// field's index, not a proof that the field is empty). Fail closed: the
+/// clause keeps the term walk, exactly like a segment whose certificate
+/// refuses.
+#[tokio::test]
+async fn lot4a_a_segment_without_the_column_makes_the_regime_refuse() {
+    // Four bulk chunks of 1 500 documents; the LAST chunk carries no
+    // `DATE_NAISSANCE` at all, so its segment declares no `.raw` column. The
+    // sibling clause keeps every other document, across all four chunks.
+    let docs: Vec<(String, Value)> = (0..6_000)
+        .map(|number| {
+            let date = (number < 4_500)
+                .then(|| format!("1990{:02}{:02}", 1 + number % 12, 1 + number % 28));
+            let sexe = if number % 2 == 0 { "F" } else { "M" };
+            let departement = if number % 2 == 0 { "75" } else { "42" };
+            (
+                format!("d{number:05}"),
+                doc(number, Some(sexe), Some(departement), date.as_deref()),
+            )
+        })
+        .collect();
+    let state = build(Layout::MultiSegment, &docs, &[]).await;
+    let body = json!({
+        "track_total_hits": true,
+        "size": 10_000,
+        "query": {"bool": {
+            "must": [{"term": {"DEPARTEMENT_DECES": "75"}}],
+            "filter": [{"range": {"DATE_NAISSANCE": {"gte": "19000101", "lte": "19991231"}}}],
+        }},
+    });
+    let (walk, column, served) = both_regimes(&state, &body);
+    assert_eq!(
+        served, 0,
+        "a reached segment without the column must refuse the whole regime"
+    );
+    assert_eq!(
+        column, walk,
+        "the column answered differently from the term walk"
+    );
+}
+
+/// An uncertified restricted `range` must not pay the posting estimate —
+/// review P2. The certificate is decided first, so a clause no column can
+/// serve (a normalised `.raw` column) costs one refusal and nothing else; a
+/// certified one still walks the estimate exactly once, and serves.
+#[tokio::test]
+async fn lot4a_an_uncertified_range_never_pays_the_posting_estimate() {
+    let docs = small_corpus();
+    let state = build(Layout::MultiSegment, &docs, &[]).await;
+    let indices = vec![INDEX.to_owned()];
+    set_term_scan_source_check_max_for_test(Some(0));
+    let restrict = |range: Value| {
+        json!({
+            "track_total_hits": true,
+            "size": 10_000,
+            "query": {"bool": {
+                "must": [{"term": {"DEPARTEMENT_DECES": "75"}}],
+                "filter": [range],
+            }},
+        })
+    };
+    // `NOM.raw` carries the `norm` normaliser: no certificate.
+    let body = restrict(json!({"range": {"NOM.raw": {"gte": "dupont"}}}));
+    let request = parse_search_request(&body.to_string()).expect("valid request");
+    take_range_ordinal_served_for_test();
+    take_range_ordinal_estimates_for_test();
+    let _ = run_search(&state, &indices, &request);
+    assert_eq!(
+        take_range_ordinal_served_for_test(),
+        0,
+        "a normalised column is never admitted"
+    );
+    assert_eq!(
+        take_range_ordinal_estimates_for_test(),
+        0,
+        "an uncertified range must not walk the term dictionary for its estimate"
+    );
+    // Positive control: a certified column pays exactly one estimate, then
+    // reads its codes.
+    let body =
+        restrict(json!({"range": {"DATE_NAISSANCE": {"gte": "19000101", "lte": "19991231"}}}));
+    let request = parse_search_request(&body.to_string()).expect("valid request");
+    take_range_ordinal_served_for_test();
+    take_range_ordinal_estimates_for_test();
+    let _ = run_search(&state, &indices, &request);
+    assert_eq!(
+        take_range_ordinal_estimates_for_test(),
+        1,
+        "a certified range still compares the walk's cost once"
+    );
+    assert_eq!(
+        take_range_ordinal_served_for_test(),
+        1,
+        "and serves from the column"
     );
     set_term_scan_source_check_max_for_test(None);
     set_range_ordinal_disabled_for_test(false);

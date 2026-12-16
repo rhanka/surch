@@ -477,3 +477,46 @@ fn the_map_costs_eight_bytes_per_distinct_value() {
     // The design budget: ~0.76 MiB per segment and field at 100 k values.
     assert_eq!(RangeOrdinalMap::bytes_for_distinct_values(100_000), 800_000);
 }
+
+/// Review P2: the cached map is resident memory the column pins for an index
+/// that answered one restricted `range`, so the column's own accounting must
+/// include it — 8 B per distinct value, per segment and field. Without it the
+/// memory gauge under-reports by exactly the cache the lot adds.
+#[test]
+fn the_cached_map_is_counted_in_the_column_memory_bytes() {
+    let mapping = deces_mapping_raw();
+    let distinct = 1_000_u32;
+    let mut index = DocumentIndex::new();
+    let documents: Vec<(u32, [(&str, String); 1])> = (0..distinct)
+        .map(|n| (n, [(PARENT, format!("{:08}", 19_000_000 + n))]))
+        .collect();
+    index
+        .add_documents_with_mapping(documents, &mapping)
+        .expect("documents");
+    index.finalize_postings();
+    let path = format!("{PARENT}.raw");
+    let column_bytes = |index: &DocumentIndex| {
+        index
+            .subfield_values_map()
+            .get(&path)
+            .expect("the segment declares the column")
+            .memory_bytes()
+    };
+    let before = column_bytes(&index);
+    let maps = index.range_ordinal_maps(&mapping, PARENT);
+    let map = maps[0].as_ref().expect("certificate");
+    assert_eq!(map.distinct_values(), distinct as usize);
+    let after = column_bytes(&index);
+    assert_eq!(
+        after.saturating_sub(before),
+        RangeOrdinalMap::bytes_for_distinct_values(distinct as usize) as u64,
+        "the cached map must be counted in the column's resident bytes"
+    );
+    // Built once: a second certificate walk adds nothing.
+    assert!(index.range_ordinal_maps(&mapping, PARENT)[0].is_some());
+    assert_eq!(
+        column_bytes(&index),
+        after,
+        "the map is cached, not rebuilt per call"
+    );
+}
