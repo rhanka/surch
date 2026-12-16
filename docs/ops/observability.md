@@ -183,14 +183,17 @@ The four fuzzy step series keep their names and their meaning under the
 adaptive union of lot 6b, but not every regime pays every step separately:
 
 - `surch_dbg_fuzzy_postings_union_us` is the accumulation of one token's
-  expansions — the concatenation of the frozen reduction, the ordered merge of
-  the low-df regime, or the bitmap fill of the dense regime (all three pay it).
-- `surch_dbg_fuzzy_dedup_us` is the separate de-duplication pass the frozen
-  reduction paid (sort plus `dedup`). The merge regime deduplicates on line,
-  inside the union above, so it reports no dedup of its own; the dense regime
-  cannot duplicate a doc at all and reports the ascending walk that
-  materialises the unique ids — once for the whole clause, after the last
-  token, never once per token.
+  expansions — every ascending block appended to ONE buffer (the frozen
+  reduction and the low-df regime alike), the `within` restriction of that
+  buffer, or the bitmap fill of the dense regime (all three pay it). The
+  per-block callback is `O(block)` by contract: nothing re-walks the ids an
+  earlier block appended, and nothing restarts a candidate cursor.
+- `surch_dbg_fuzzy_dedup_us` is the separate de-duplication pass a sparse token
+  pays at most ONCE, and only when its blocks did not arrive in order (sort
+  plus `dedup`, exactly what the frozen reduction paid); a token whose
+  expansions arrive ordered sorts nothing. The dense regime cannot duplicate a
+  doc at all and reports the ascending walk that materialises the unique ids —
+  once for the whole clause, after the last token, never once per token.
 - `surch_dbg_fuzzy_tokens_union_us` and `surch_dbg_fuzzy_tokens_intersect_us`
   are one token folded into its clause: a word-wise pass over the accumulation
   bitmaps when both sides are dense (a clause with several dense tokens pays
@@ -221,10 +224,11 @@ parent's series already contains the child's time; summing them double-counts.
 
 `surch_dbg_temp_bytes` is a lower bound, not a total: it is the peak of the
 largest temporary buffer observed at one of four sites — the candidate id
-vector, the term-scan bitset, the fuzzy accumulation (the merged union, the
-dense accumulation bitmaps when that regime runs — at most two of them alive
-at a time, `max_doc / 4` bytes for the pair — or the id vector materialised
-from the final bitmap), and the keyword-sort window. Buffers owned by other
+vector, the term-scan bitset, the fuzzy accumulation (the appended union — one
+id vector of the token's postings, reserved once — the dense accumulation
+bitmaps when that regime runs — at most two of them alive at a time,
+`max_doc / 4` bytes for the pair — or the id vector materialised from the
+final bitmap), and the keyword-sort window. Buffers owned by other
 crates (postings block decode, `_source` payloads) are not counted.
 
 ### 4.5 Legacy phase series kept as-is
