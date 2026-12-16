@@ -2685,6 +2685,10 @@ mod range_ordinal_tests;
 #[path = "search_cost_led_tests.rs"]
 mod cost_led_tests;
 
+#[cfg(test)]
+#[path = "search_fuzzy_union_tests.rs"]
+mod fuzzy_union_tests;
+
 #[cfg(all(test, target_os = "linux"))]
 #[path = "search_fuzzy_disk_profile.rs"]
 mod fuzzy_disk_profile;

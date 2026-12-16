@@ -374,6 +374,110 @@ impl DocBitSet {
             })
         })
     }
+
+    /// OR a block of doc ids into the set (CPU lot 6b).
+    ///
+    /// The blocks of a checked term visit arrive ascending, so the bits of one
+    /// 64-slot word are built once instead of one `insert` per posting. Any
+    /// order is still correct (the OR is idempotent, the count is raised only
+    /// by the bits that were absent); ascending is the order the visitor
+    /// guarantees and the one the grouping exploits.
+    pub fn insert_block(&mut self, docs: &[u32]) {
+        let mut start = 0;
+        while start < docs.len() {
+            if docs[start] >= self.len {
+                start += 1;
+                continue;
+            }
+            let word_index = docs[start] / 64;
+            let mut bits = 0u64;
+            let mut end = start;
+            while end < docs.len() && docs[end] < self.len && docs[end] / 64 == word_index {
+                bits |= 1u64 << (docs[end] % 64);
+                end += 1;
+            }
+            let word = &mut self.words[word_index as usize];
+            let added = !*word & bits;
+            *word |= bits;
+            self.count += u64::from(added.count_ones());
+            start = end;
+        }
+    }
+
+    /// Empty every word, keeping the allocation (CPU lot 6b reuses one
+    /// accumulation bitmap across the tokens of a clause).
+    pub fn clear(&mut self) {
+        self.words.fill(0);
+        self.count = 0;
+    }
+
+    /// OR `other` into the set word by word (`other` must have the same
+    /// length).
+    pub fn union_with(&mut self, other: &Self) {
+        for (word, &other_word) in self.words.iter_mut().zip(&other.words) {
+            *word |= other_word;
+        }
+        self.count = self.count_members();
+    }
+
+    /// AND the set with `other` word by word (`other` must have the same
+    /// length).
+    pub fn intersect_with(&mut self, other: &Self) {
+        for (word, &other_word) in self.words.iter_mut().zip(&other.words) {
+            *word &= other_word;
+        }
+        self.count = self.count_members();
+    }
+
+    /// Recompute [`Self::count`] from the words (the word-wise operations
+    /// above leave it stale by construction).
+    fn count_members(&self) -> u64 {
+        self.words
+            .iter()
+            .map(|word| u64::from(word.count_ones()))
+            .sum()
+    }
+
+    /// Bytes the words occupy — the temporary buffer a dense fuzzy union
+    /// materialises.
+    pub fn bytes(&self) -> u64 {
+        (self.words.len() as u64).saturating_mul(std::mem::size_of::<u64>() as u64)
+    }
+
+    /// Append the members of `within` (ascending, unique ids) that belong to
+    /// the set — `bitmap ∩ within`, ascending.
+    ///
+    /// Either side drives the walk: iterating `within` and testing each slot
+    /// is `O(within)`, materialising the members and galloping them into
+    /// `within` is `O(members · log within)`. The first is cheaper as soon as
+    /// the candidate set is not much larger than the result.
+    pub fn restricted_members(&self, within: &[u32]) -> Vec<u32> {
+        if within.is_empty() || self.count == 0 {
+            return Vec::new();
+        }
+        if within.len() <= self.count as usize {
+            return within
+                .iter()
+                .copied()
+                .filter(|&doc| self.contains(doc))
+                .collect();
+        }
+        let mut members = Vec::with_capacity(within.len().min(self.count as usize));
+        let mut rest = within;
+        for doc in self.iter() {
+            let position = rest.partition_point(|&candidate| candidate < doc);
+            rest = &rest[position..];
+            match rest.first() {
+                Some(&candidate) if candidate == doc => {
+                    members.push(doc);
+                    rest = &rest[1..];
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        members
+    }
 }
 
 #[cfg(test)]
@@ -405,6 +509,53 @@ mod tests {
         for (slot, doc) in [0, 63, 64, 130, 199].iter().enumerate() {
             assert_eq!(set.rank_with_prefix(&prefix, *doc), slot, "doc {doc}");
         }
+    }
+
+    /// CPU lot 6b: the block feed, the word-wise combination and the
+    /// `within` restriction the dense fuzzy union is built on.
+    #[test]
+    fn bitset_block_feed_combination_and_restriction() {
+        let mut set = DocBitSet::with_len(300);
+        // Ascending blocks as the postings visitor emits them, including a
+        // repeat and a slot past the end.
+        set.insert_block(&[0, 1, 64, 65, 290]);
+        set.insert_block(&[65, 66, 300]);
+        assert_eq!(set.count(), 6);
+        assert_eq!(set.iter().collect::<Vec<_>>(), vec![0, 1, 64, 65, 66, 290]);
+        assert_eq!(set.bytes(), 5 * 8);
+
+        let mut other = DocBitSet::with_len(300);
+        other.insert_block(&[1, 2, 290, 299]);
+        let mut union = set.clone();
+        union.union_with(&other);
+        assert_eq!(
+            union.iter().collect::<Vec<_>>(),
+            vec![0, 1, 2, 64, 65, 66, 290, 299]
+        );
+        assert_eq!(union.count(), 8);
+        let mut intersection = set.clone();
+        intersection.intersect_with(&other);
+        assert_eq!(intersection.iter().collect::<Vec<_>>(), vec![1, 290]);
+        assert_eq!(intersection.count(), 2);
+
+        // `within` drives the walk when it is the smaller side…
+        assert_eq!(
+            set.restricted_members(&[0, 64, 65, 290]),
+            vec![0, 64, 65, 290]
+        );
+        assert_eq!(set.restricted_members(&[3, 64, 200]), vec![64]);
+        assert!(set.restricted_members(&[]).is_empty());
+        // …and the members drive it when they are.
+        let dense: Vec<u32> = (0..300).collect();
+        assert_eq!(
+            set.restricted_members(&dense),
+            set.iter().collect::<Vec<_>>()
+        );
+
+        set.clear();
+        assert_eq!(set.count(), 0);
+        assert!(set.iter().next().is_none());
+        assert!(set.bytes() > 0, "clearing keeps the allocation");
     }
 
     #[test]
