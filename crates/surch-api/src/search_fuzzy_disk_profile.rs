@@ -486,10 +486,19 @@ async fn run(state: &AppState, body: &str, mode: Mode) -> Run {
 }
 
 fn metric(run: &Run, key: &str) -> f64 {
-    let prefix = format!("{key}_sum ");
+    // Lot 0b: `surch_dbg_generic_recall_us` carries a `path` label now, so the
+    // series key ends at the label set instead of the name.
+    let unlabelled = format!("{key}_sum ");
+    let labelled = format!("{key}_sum{{");
     run.scrape
         .lines()
-        .find_map(|line| line.strip_prefix(&prefix))
+        .find_map(|line| {
+            if let Some(rest) = line.strip_prefix(&unlabelled) {
+                return Some(rest.to_owned());
+            }
+            let rest = line.strip_prefix(&labelled)?;
+            rest.rsplit_once(' ').map(|(_, value)| value.to_owned())
+        })
         .unwrap_or_else(|| panic!("missing {key}: {}", run.scrape))
         .parse()
         .unwrap()

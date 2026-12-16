@@ -2848,6 +2848,11 @@ fn decode_block_dir_entries(bytes: &[u8], count: usize) -> Option<Vec<BlockDirEn
 pub struct PostingsDecodeWork {
     pub postings: u64,
     pub blocks: u64,
+    /// Wall time spent decoding payloads, in nanoseconds.
+    pub decode_ns: u64,
+    /// Wall time spent re-encoding payloads to check their canonical shape,
+    /// in nanoseconds.
+    pub validate_ns: u64,
 }
 
 thread_local! {
@@ -2864,7 +2869,7 @@ impl PostingsDecodeWork {
             fn drop(&mut self) {
                 let inner = DECODE_WORK.replace(self.0);
                 if let Some(inner) = inner {
-                    record_decoded(inner.postings, inner.blocks);
+                    record_decoded(inner);
                 }
             }
         }
@@ -2874,10 +2879,30 @@ impl PostingsDecodeWork {
     }
 }
 
-fn record_decoded(postings: u64, blocks: u64) {
+fn record_decoded(work: PostingsDecodeWork) {
+    if let Some(mut outer) = DECODE_WORK.get() {
+        outer.postings += work.postings;
+        outer.blocks += work.blocks;
+        outer.decode_ns += work.decode_ns;
+        outer.validate_ns += work.validate_ns;
+        DECODE_WORK.set(Some(outer));
+    }
+}
+
+/// Add one decoded payload to the current thread's counters.
+fn record_decoded_payload(postings: u64, blocks: u64, decode_ns: u64) {
     if let Some(mut work) = DECODE_WORK.get() {
         work.postings += postings;
         work.blocks += blocks;
+        work.decode_ns += decode_ns;
+        DECODE_WORK.set(Some(work));
+    }
+}
+
+/// Add one validation pass to the current thread's counters.
+fn record_validated(validate_ns: u64) {
+    if let Some(mut work) = DECODE_WORK.get() {
+        work.validate_ns += validate_ns;
         DECODE_WORK.set(Some(work));
     }
 }
@@ -2886,8 +2911,10 @@ fn decode_term_payload(
     bytes: &[u8],
     count: usize,
 ) -> std::result::Result<(Vec<u32>, Vec<u32>), PostingsReadError> {
+    let started = std::time::Instant::now();
     let decoded = decode_postings_blocked(bytes, count).map_err(|_| PostingsReadError::Corrupt)?;
-    record_decoded(count as u64, count.div_ceil(BLOCK_SIZE) as u64);
+    let ns = started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+    record_decoded_payload(count as u64, count.div_ceil(BLOCK_SIZE) as u64, ns);
     Ok(decoded)
 }
 
@@ -2900,7 +2927,9 @@ fn decode_postings_payload_checked(
     postings_count: usize,
 ) -> core::result::Result<(Vec<u32>, Vec<u32>), PostingsReadError> {
     let (doc_ids, freqs) = decode_term_payload(bytes, postings_count)?;
+    let started = std::time::Instant::now();
     validate_postings_encoding(bytes, &doc_ids, &freqs)?;
+    record_validated(started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
     Ok((doc_ids, freqs))
 }
 
@@ -4861,10 +4890,12 @@ impl<'seg> DiskPostingsCursor<'seg> {
             let Ok(block_bytes) = self.segment.read_checked(block_offset, block_len) else {
                 return Err(PostingsReadError::Corrupt);
             };
+            let block_started = std::time::Instant::now();
             let Ok((doc_ids, freqs)) = decode_block(&block_bytes, entry.count as usize) else {
                 return Err(PostingsReadError::Corrupt);
             };
-            record_decoded(u64::from(entry.count), 1);
+            let block_ns = block_started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+            record_decoded_payload(u64::from(entry.count), 1, block_ns);
             if !self.decoded_block_matches_directory(entry, &doc_ids, &freqs) {
                 // Un bloc chargé doit confirmer ses deux bornes, son
                 // count et son ordre strict. Sans ces preuves, une
