@@ -5946,11 +5946,16 @@ fn run_topk_field_sort(
         search_phases::add_phase_elapsed(Phase::SortKeys, elapsed);
         let t_phase = Instant::now();
         // CPU Lot 3b: `track_scores` scores the page, nothing before it.
+        // That cost is the `Scoring` phase's; it is subtracted from the
+        // legacy `fsort_window_us` below so one measurement is not
+        // recorded twice (review P2).
+        let t_scoring = Instant::now();
         if demand == ScoreDemand::Returned
             && !score_page(state, index, Some(query), None, &ctx, snapshot, &mut window)?
         {
             return Ok(None);
         }
+        let scoring_elapsed = t_scoring.elapsed();
         let Some(response) = field_sort_response(
             state,
             index,
@@ -5963,8 +5968,12 @@ fn run_topk_field_sort(
         else {
             return Ok(None);
         };
-        metrics::histogram!("surch_dbg_fsort_window_us")
-            .record(t_phase.elapsed().as_micros() as f64);
+        metrics::histogram!("surch_dbg_fsort_window_us").record(
+            t_phase
+                .elapsed()
+                .saturating_sub(scoring_elapsed)
+                .as_micros() as f64,
+        );
         metrics::counter!("surch_field_sort_ordered_terms_total").increment(1);
         #[cfg(test)]
         ORDERED_SORT_SERVED.with(|cell| cell.set(cell.get().saturating_add(1)));
@@ -6111,12 +6120,17 @@ fn run_topk_field_sort(
             .take(size)
             .collect()
     };
-    // CPU Lot 3b: `track_scores` scores the page, nothing before it.
+    // CPU Lot 3b: `track_scores` scores the page, nothing before it. That
+    // cost is the `Scoring` phase's; it is subtracted from the legacy
+    // `fsort_window_us` below so one measurement is not recorded twice
+    // (review P2).
+    let t_scoring = Instant::now();
     if demand == ScoreDemand::Returned
         && !score_page(state, index, Some(query), None, &ctx, snapshot, &mut window)?
     {
         return Ok(None);
     }
+    let scoring_elapsed = t_scoring.elapsed();
     let response = field_sort_response(
         state,
         index,
@@ -6126,7 +6140,12 @@ fn run_topk_field_sort(
         total,
         started_at,
     )?;
-    metrics::histogram!("surch_dbg_fsort_window_us").record(t_phase.elapsed().as_micros() as f64);
+    metrics::histogram!("surch_dbg_fsort_window_us").record(
+        t_phase
+            .elapsed()
+            .saturating_sub(scoring_elapsed)
+            .as_micros() as f64,
+    );
     Ok(response)
 }
 

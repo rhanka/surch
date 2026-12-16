@@ -215,7 +215,10 @@ labelled sample is the same region measured under the path:
 - `surch_dbg_fsort_candidates_us` contains `surch_dbg_generic_recall_us`;
   `surch_dbg_fsort_score_us` is `surch_dbg_scoring_us{path="topk_field_sort"}`;
   `surch_dbg_fsort_keys_us` contains `surch_dbg_selection_us`;
-  `surch_dbg_fsort_window_us` contains `surch_dbg_hydration_us`.
+  `surch_dbg_fsort_window_us` contains `surch_dbg_hydration_us`, and does
+  not contain the `track_scores` page scoring of a `Returned` request (that
+  is the `scoring` phase's sample, subtracted here so one measurement is not
+  recorded twice).
 - `surch_dbg_general_path_total`, `surch_dbg_general_match_us`,
   `surch_dbg_general_matched` are the general path's own figures.
 - `surch_dbg_generic_ids`, `surch_dbg_generic_score_us`,
