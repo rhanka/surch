@@ -6779,9 +6779,14 @@ fn run_topk_keyword_sort(
             let sort_values: Vec<Value> = ranked
                 .keys
                 .iter()
-                .map(|key| match key {
+                .zip(clauses)
+                .map(|(key, clause)| match key {
                     SortKey::Score(score) => Value::from(*score),
-                    SortKey::Field(value) => value.clone().unwrap_or(Value::Null),
+                    // CPU Lot 3a review (P1-3): a document without a value
+                    // reports the clause's `missing`, as the reference path
+                    // renders it — never a bare `null` beside the declared
+                    // value the ordering used.
+                    SortKey::Field(value) => keyword_sort_value(value.as_ref(), clause),
                 })
                 .collect();
             append_sort_values(&mut hit, sort_values);
@@ -14667,6 +14672,22 @@ impl<'a> SortValueContext<'a> {
                 sort_value_for_type(picked, view, clause)
             })
             .collect()
+    }
+}
+
+/// The reported `sort` value of one keyword clause (CPU Lot 3a review
+/// P1-3): the term the `SortedSetSortField` sorted on, or the clause's
+/// `missing` — a custom value printed as itself, `_first` / `_last` as no
+/// term at all (`null`). Exactly what [`sort_value_for_type`] renders for a
+/// keyword clause on the reference path, so the bounded paths cannot report
+/// a key the ordering never used.
+fn keyword_sort_value(value: Option<&Value>, clause: &SortClause) -> Value {
+    match value {
+        Some(value) => value.clone(),
+        None => match &clause.missing {
+            SortMissing::Value(missing) => missing.clone(),
+            SortMissing::First | SortMissing::Last => Value::Null,
+        },
     }
 }
 
