@@ -233,11 +233,30 @@ pub(crate) fn value_from_term(term: &str, kind: DocValueKind) -> Option<Value> {
 }
 
 /// A dense set of internal doc ids `[0, len)`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct DocBitSet {
     words: Vec<u64>,
     len: u32,
     count: u64,
+    /// First and last word index that can hold a member, `[first_word,
+    /// last_word]`; `first_word > last_word` when the set holds none (CPU lot
+    /// 6b.4). Every walk over the words is bounded by it, so a bitmap over a
+    /// 28.9 M-doc range whose members sit in the first tenth of the range is
+    /// never cleared nor enumerated over the other nine tenths.
+    first_word: usize,
+    last_word: usize,
+}
+
+impl Default for DocBitSet {
+    fn default() -> Self {
+        Self {
+            words: Vec::new(),
+            len: 0,
+            count: 0,
+            first_word: usize::MAX,
+            last_word: 0,
+        }
+    }
 }
 
 impl DocBitSet {
@@ -246,7 +265,44 @@ impl DocBitSet {
             words: vec![0; (len as usize).div_ceil(64)],
             len,
             count: 0,
+            ..Self::default()
         }
+    }
+
+    /// The word indices `[start, end)` that can hold a member — empty when the
+    /// set holds none, so both the walks and the clears of a reused bitmap are
+    /// bounded by what it really holds.
+    fn word_bounds(&self) -> (usize, usize) {
+        if self.first_word > self.last_word {
+            (0, 0)
+        } else {
+            (self.first_word, self.last_word + 1)
+        }
+    }
+
+    /// Record that `word` may now hold a member.
+    fn touch_word(&mut self, word: usize) {
+        self.first_word = self.first_word.min(word);
+        self.last_word = self.last_word.max(word);
+    }
+
+    /// Recompute the count and the word span from the words in `words`, which
+    /// must cover every non-zero word left in the set.
+    fn refresh_span_and_count(&mut self, words: std::ops::RangeInclusive<usize>) {
+        let mut first = usize::MAX;
+        let mut last = 0;
+        let mut count = 0u64;
+        for word in words {
+            let bits = self.words[word];
+            if bits != 0 {
+                first = first.min(word);
+                last = word;
+                count += u64::from(bits.count_ones());
+            }
+        }
+        self.first_word = first;
+        self.last_word = last;
+        self.count = count;
     }
 
     /// Number of slots (`next_doc_id` of the index).
@@ -267,11 +323,13 @@ impl DocBitSet {
         if doc >= self.len {
             return;
         }
-        let word = &mut self.words[(doc / 64) as usize];
+        let index = (doc / 64) as usize;
+        let word = &mut self.words[index];
         let bit = 1u64 << (doc % 64);
         if *word & bit == 0 {
             *word |= bit;
             self.count += 1;
+            self.touch_word(index);
         }
     }
 
@@ -359,20 +417,186 @@ impl DocBitSet {
         (prefix[word_index] + below.count_ones() as u64) as usize
     }
 
-    /// Members in ascending order.
+    /// Members in ascending order, over the words that can hold one.
     pub fn iter(&self) -> impl Iterator<Item = u32> + '_ {
-        self.words.iter().enumerate().flat_map(|(index, &word)| {
-            let base = (index as u32) * 64;
-            let mut rest = word;
-            std::iter::from_fn(move || {
-                if rest == 0 {
-                    return None;
-                }
-                let bit = rest.trailing_zeros();
-                rest &= rest - 1;
-                Some(base + bit)
+        let (start, end) = self.word_bounds();
+        self.words[start..end]
+            .iter()
+            .enumerate()
+            .flat_map(move |(index, &word)| {
+                let base = ((start + index) as u32) * 64;
+                let mut rest = word;
+                std::iter::from_fn(move || {
+                    if rest == 0 {
+                        return None;
+                    }
+                    let bit = rest.trailing_zeros();
+                    rest &= rest - 1;
+                    Some(base + bit)
+                })
             })
-        })
+    }
+
+    /// OR a block of doc ids into the set (CPU lot 6b).
+    ///
+    /// The blocks of a checked term visit arrive ascending, so the bits of one
+    /// 64-slot word are built once instead of one `insert` per posting. Any
+    /// order is still correct (the OR is idempotent, the count is raised only
+    /// by the bits that were absent); ascending is the order the visitor
+    /// guarantees and the one the grouping exploits.
+    ///
+    /// Ids at or past `len` are DROPPED, word by word as [`Self::insert`]
+    /// drops them: `len` is the index's `next_doc_id`, so such an id names no
+    /// document and has no bit to set. A dense fuzzy union is therefore the
+    /// only reduction that filters them — the id vectors of the sparse
+    /// regimes keep whatever the postings or the `within` list held, and lose
+    /// it only when a bitmap takes them over (the bound `state::fuzzy_union`
+    /// states from the search side).
+    pub fn insert_block(&mut self, docs: &[u32]) {
+        let mut start = 0;
+        while start < docs.len() {
+            if docs[start] >= self.len {
+                start += 1;
+                continue;
+            }
+            let word_index = docs[start] / 64;
+            let mut bits = 0u64;
+            let mut end = start;
+            while end < docs.len() && docs[end] < self.len && docs[end] / 64 == word_index {
+                bits |= 1u64 << (docs[end] % 64);
+                end += 1;
+            }
+            let word = &mut self.words[word_index as usize];
+            let added = !*word & bits;
+            *word |= bits;
+            self.count += u64::from(added.count_ones());
+            self.touch_word(word_index as usize);
+            start = end;
+        }
+    }
+
+    /// Empty every word that can hold a member, keeping the allocation (CPU
+    /// lot 6b.4: one accumulation bitmap per search reuses the buffer of the
+    /// previous clause, and only the words it really set are zeroed).
+    pub fn clear(&mut self) {
+        let (start, end) = self.word_bounds();
+        self.words[start..end].fill(0);
+        self.first_word = usize::MAX;
+        self.last_word = 0;
+        self.count = 0;
+    }
+
+    /// Resize the set to `len` slots and empty it, keeping the allocation when
+    /// the range did not change — the call a search makes to reuse its dense
+    /// fuzzy bitmap for the next clause.
+    pub fn reuse_for(&mut self, len: u32) {
+        if self.len == len {
+            self.clear();
+        } else {
+            *self = Self::with_len(len);
+        }
+    }
+
+    /// OR `other` into the set word by word (`other` must have the same
+    /// length).
+    pub fn union_with(&mut self, other: &Self) {
+        let (start, end) = self.word_bounds();
+        let (other_start, other_end) = other.word_bounds();
+        if other_start >= other_end {
+            return;
+        }
+        let (first, last) = if start >= end {
+            (other_start, other_end)
+        } else {
+            (start.min(other_start), end.max(other_end))
+        };
+        for word in first..last {
+            self.words[word] |= other.words[word];
+        }
+        self.refresh_span_and_count(first..=last - 1);
+    }
+
+    /// AND the set with `other` word by word (`other` must have the same
+    /// length). A word `other` does not hold counts as 0, so the AND empties
+    /// it — `other.words` shorter than the span leaves members nowhere.
+    pub fn intersect_with(&mut self, other: &Self) {
+        let (start, end) = self.word_bounds();
+        // Walk the span and `other` together: past the last word `other`
+        // holds, the cursor yields nothing and the word is AND-ed with the
+        // same 0 the indexed `get(word).unwrap_or(0)` substituted for it.
+        let mut other_words = other.words.iter().skip(start);
+        for word in &mut self.words[start..end] {
+            *word &= other_words.next().copied().unwrap_or(0);
+        }
+        if start < end {
+            self.refresh_span_and_count(start..=end - 1);
+        } else {
+            self.first_word = usize::MAX;
+            self.last_word = 0;
+            self.count = 0;
+        }
+    }
+
+    /// Bytes the words occupy — the temporary buffer a dense fuzzy union
+    /// materialises.
+    pub fn bytes(&self) -> u64 {
+        (self.words.len() as u64).saturating_mul(std::mem::size_of::<u64>() as u64)
+    }
+
+    /// The word indices `[start, end)` every walk and every clear of the set is
+    /// bounded by (CPU lot 6b.4) — for the tests that pin that bound.
+    #[cfg(test)]
+    pub(crate) fn word_bounds_for_test(&self) -> (usize, usize) {
+        self.word_bounds()
+    }
+
+    /// Append the members of `within` (ascending, unique ids) that belong to
+    /// the set — `bitmap ∩ within`, ascending.
+    ///
+    /// Either side drives the walk: iterating `within` and testing each slot
+    /// is `O(within)`, materialising the members and galloping them into
+    /// `within` is `O(members · log within)`. The first is cheaper as soon as
+    /// the candidate set is not much larger than the result. Both walks are
+    /// bounded by the slot range the set really covers ([`Self::word_bounds`]),
+    /// so a `within` spread over the whole address range costs what it costs
+    /// inside the set's own range (CPU lot 6b.4).
+    pub fn restricted_members(&self, within: &[u32]) -> Vec<u32> {
+        if within.is_empty() || self.count == 0 {
+            return Vec::new();
+        }
+        let (start, end) = self.word_bounds();
+        // In `u64`: the end of the word range rounds the slot range up to 64.
+        let low = ((start as u64) * 64).min(self.len as u64) as u32;
+        let high = ((end as u64) * 64).min(self.len as u64) as u32;
+        let low_index = within.partition_point(|&candidate| candidate < low);
+        let within = &within[low_index..];
+        let high_index = within.partition_point(|&candidate| candidate < high);
+        let within = &within[..high_index];
+        if within.is_empty() {
+            return Vec::new();
+        }
+        if within.len() <= self.count as usize {
+            return within
+                .iter()
+                .copied()
+                .filter(|&doc| self.contains(doc))
+                .collect();
+        }
+        let mut members = Vec::with_capacity(within.len().min(self.count as usize));
+        let mut rest = within;
+        for doc in self.iter() {
+            let position = rest.partition_point(|&candidate| candidate < doc);
+            rest = &rest[position..];
+            match rest.first() {
+                Some(&candidate) if candidate == doc => {
+                    members.push(doc);
+                    rest = &rest[1..];
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        members
     }
 }
 
@@ -405,6 +629,130 @@ mod tests {
         for (slot, doc) in [0, 63, 64, 130, 199].iter().enumerate() {
             assert_eq!(set.rank_with_prefix(&prefix, *doc), slot, "doc {doc}");
         }
+    }
+
+    /// CPU lot 6b: the block feed, the word-wise combination and the
+    /// `within` restriction the dense fuzzy union is built on.
+    #[test]
+    fn bitset_block_feed_combination_and_restriction() {
+        let mut set = DocBitSet::with_len(300);
+        // Ascending blocks as the postings visitor emits them, including a
+        // repeat and a slot past the end.
+        set.insert_block(&[0, 1, 64, 65, 290]);
+        set.insert_block(&[65, 66, 300]);
+        assert_eq!(set.count(), 6);
+        assert_eq!(set.iter().collect::<Vec<_>>(), vec![0, 1, 64, 65, 66, 290]);
+        assert_eq!(set.bytes(), 5 * 8);
+
+        let mut other = DocBitSet::with_len(300);
+        other.insert_block(&[1, 2, 290, 299]);
+        let mut union = set.clone();
+        union.union_with(&other);
+        assert_eq!(
+            union.iter().collect::<Vec<_>>(),
+            vec![0, 1, 2, 64, 65, 66, 290, 299]
+        );
+        assert_eq!(union.count(), 8);
+        let mut intersection = set.clone();
+        intersection.intersect_with(&other);
+        assert_eq!(intersection.iter().collect::<Vec<_>>(), vec![1, 290]);
+        assert_eq!(intersection.count(), 2);
+
+        // `within` drives the walk when it is the smaller side…
+        assert_eq!(
+            set.restricted_members(&[0, 64, 65, 290]),
+            vec![0, 64, 65, 290]
+        );
+        assert_eq!(set.restricted_members(&[3, 64, 200]), vec![64]);
+        assert!(set.restricted_members(&[]).is_empty());
+        // …and the members drive it when they are.
+        let dense: Vec<u32> = (0..300).collect();
+        assert_eq!(
+            set.restricted_members(&dense),
+            set.iter().collect::<Vec<_>>()
+        );
+
+        set.clear();
+        assert_eq!(set.count(), 0);
+        assert!(set.iter().next().is_none());
+        assert!(set.bytes() > 0, "clearing keeps the allocation");
+    }
+
+    /// The word-wise AND counts a word `other` does not hold as 0 — the
+    /// `unwrap_or(0)` of the index loop it is written with — so a right-hand
+    /// set shorter than this set's span empties the words it does not reach.
+    #[test]
+    fn intersecting_a_shorter_set_clears_the_words_it_does_not_hold() {
+        // `other` holds word 0 only: the members of words 1.. are AND-ed with
+        // 0 and the set keeps the bit of the one word both share.
+        let mut set = DocBitSet::with_len(300);
+        set.insert_block(&[0, 63, 64, 65, 200, 299]);
+        let mut shorter = DocBitSet::with_len(64);
+        shorter.insert_block(&[0, 63]);
+        set.intersect_with(&shorter);
+        assert_eq!(set.iter().collect::<Vec<_>>(), vec![0, 63]);
+        assert_eq!(set.count(), 2);
+        assert_eq!(set.word_bounds_for_test(), (0, 1));
+
+        // `other` ends before the span starts: every word of the span is
+        // AND-ed with a word `other` does not have, so the set empties.
+        let mut set = DocBitSet::with_len(300);
+        set.insert_block(&[128, 200]);
+        set.intersect_with(&shorter);
+        assert_eq!(set.count(), 0);
+        assert!(set.iter().next().is_none());
+        assert_eq!(set.word_bounds_for_test(), (0, 0));
+    }
+
+    /// CPU lot 6b.4: a bitmap over a 28.9 M-doc range that holds a handful of
+    /// ids away from the start is walked, restricted and cleared only over the
+    /// words it set — the per-request cost of reusing one dense fuzzy bitmap
+    /// instead of allocating `max_doc / 8` bytes per token.
+    #[test]
+    fn a_reused_bitmap_walks_and_clears_only_the_words_it_set() {
+        let len = 28_900_000u32;
+        let full_width = (len as usize).div_ceil(64);
+        let mut set = DocBitSet::with_len(len);
+        assert_eq!(
+            set.word_bounds_for_test(),
+            (0, 0),
+            "an empty set has nothing to walk"
+        );
+        set.insert_block(&[1_000_000, 1_000_001]);
+        let (start, end) = set.word_bounds_for_test();
+        assert_eq!((start, end), (15_625, 15_626), "one word holds both ids");
+        assert!(
+            end < full_width / 10,
+            "the walk covers the set's words ({start}..{end}), not the range's \
+             ({full_width} words)"
+        );
+        set.insert(len - 1);
+        assert_eq!(set.word_bounds_for_test(), (start, full_width));
+        assert_eq!(
+            set.iter().collect::<Vec<_>>(),
+            vec![1_000_000, 1_000_001, len - 1]
+        );
+        // `within` is read only inside the span: the ids before it are dropped
+        // by a binary search, never tested one by one.
+        let within: Vec<u32> = vec![0, 500, 1_000_000, len - 1];
+        assert_eq!(
+            set.restricted_members(&within),
+            vec![1_000_000, len - 1],
+            "the restriction keeps the members inside the span"
+        );
+
+        set.clear();
+        assert_eq!(set.word_bounds_for_test(), (0, 0), "cleared over the span");
+        assert_eq!(set.count(), 0);
+        assert!(set.iter().next().is_none());
+        assert!(set.bytes() > 0, "clearing keeps the allocation");
+
+        set.insert_block(&[7, 8]);
+        let bytes = set.bytes();
+        set.reuse_for(len);
+        assert_eq!(set.bytes(), bytes, "the reuse keeps the allocation");
+        assert_eq!(set.count(), 0, "and empties the set");
+        assert!(set.iter().next().is_none());
     }
 
     #[test]

@@ -179,6 +179,34 @@ with `SURCH_PHASE_METRICS=1` (4.0).
 | `surch_dbg_fuzzy_tokens_union_us` | µs | union of fuzzy tokens per position |
 | `surch_dbg_fuzzy_tokens_intersect_us` | µs | intersection of those token sets |
 
+The four fuzzy step series keep their names and their meaning under the
+adaptive union of lot 6b, but not every regime pays every step separately:
+
+- `surch_dbg_fuzzy_postings_union_us` is the accumulation of one token's
+  expansions — every ascending block appended to ONE buffer (the frozen
+  reduction and the low-df regime alike), the `within` restriction of that
+  buffer, or the bitmap fill of the dense regime (all three pay it). The
+  per-block callback is `O(block)` by contract: nothing re-walks the ids an
+  earlier block appended, and nothing restarts a candidate cursor.
+- `surch_dbg_fuzzy_dedup_us` is the separate de-duplication pass a sparse token
+  pays at most ONCE, and only when its blocks did not arrive in order (sort
+  plus `dedup`, exactly what the frozen reduction paid); a token whose
+  expansions arrive ordered sorts nothing. The dense regime cannot duplicate a
+  doc at all and reports the ascending walk that materialises the unique ids —
+  once for the whole clause, after the last token, never once per token.
+- `surch_dbg_fuzzy_tokens_union_us` and `surch_dbg_fuzzy_tokens_intersect_us`
+  are one token folded into its clause: a word-wise pass over the accumulation
+  bitmaps when both sides are dense (a clause with several dense tokens pays
+  one pass per extra token), the ordered merge or intersection of the id
+  vectors otherwise, or a filter of the sparse side against the bitmap when
+  the two shapes mix.
+- The dense regime is taken above `max_doc / 32` summed postings of a token
+  (`max_doc / 32` ≈ 903 k at 28.9 M documents, lot 6b.4); below it the clause
+  is the pre-6b append/sort/dedup, so it never materialises a buffer
+  proportional to the address range. Its two bitmaps belong to the SEARCH:
+  one pair for every fuzzy clause of the request, allocated once and zeroed
+  only over the words the previous clause set.
+
 ### 4.4 Nesting — never sum a child into its parent
 
 Some phases run inside others. They are counted in their own series, and a
@@ -202,9 +230,13 @@ parent's series already contains the child's time; summing them double-counts.
 
 `surch_dbg_temp_bytes` is a lower bound, not a total: it is the peak of the
 largest temporary buffer observed at one of four sites — the candidate id
-vector, the term-scan bitset, the fuzzy expansion concatenation, and the
-keyword-sort window. Buffers owned by other crates (postings block decode,
-`_source` payloads) are not counted.
+vector, the term-scan bitset, the fuzzy accumulation (the appended union — one
+id vector of the token's postings, reserved once — the dense accumulation
+bitmaps when that regime runs — at most two of them alive at a time,
+`max_doc / 4` bytes for the pair, and only above the dense threshold), or the
+id vector materialised from the final bitmap), and the keyword-sort window.
+Buffers owned by other
+crates (postings block decode, `_source` payloads) are not counted.
 
 ### 4.5 Legacy phase series kept as-is
 
