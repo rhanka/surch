@@ -141,6 +141,7 @@ mod tests {
             sort: Vec::new(),
             highlight: None,
             min_score: None,
+            track_scores: None,
             aggs: Vec::new(),
         }
     }
