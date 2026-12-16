@@ -8509,8 +8509,16 @@ impl AppState {
 
     /// Checked form of [`Self::documents_for_term_scan_internal`] for
     /// exact candidate resolution (P0-1): every accepted term reads
-    /// through [`DocumentIndex::term_doc_ids_checked`]; the decline
+    /// through [`DocumentIndex::visit_term_doc_ids_checked`]; the decline
     /// (`accept` returning `None`) is preserved as `Ok(None)`.
+    ///
+    /// Lot 6a.2: the union is fed straight into the bitset, so a broad range
+    /// walk no longer materializes a `df` `Vec` and its `df` frequencies per
+    /// term. The slice handed to the visitor is layout-dependent: on a
+    /// disk-backed dictionary it is ONE block (`BLOCK_SIZE` identifiers at
+    /// most, from the walk's reused buffers), while on the RAM layout it is
+    /// the term's whole resident slice, borrowed without a copy — that slice
+    /// is already in memory, so its width costs no allocation here.
     pub fn documents_for_term_scan_internal_checked(
         &self,
         index: &str,
@@ -8560,17 +8568,19 @@ impl AppState {
         let mut bits: Vec<u64> = Vec::new();
         let mut postings_visited = 0_u64;
         for term in &accepted {
-            let ids = data.index.term_doc_ids_checked(field, term)?;
-            if counting {
-                postings_visited += ids.len() as u64;
-            }
-            for doc_id in ids {
-                let word = (doc_id >> 6) as usize;
-                if word >= bits.len() {
-                    bits.resize(word + 1, 0);
-                }
-                bits[word] |= 1_u64 << (doc_id & 63);
-            }
+            data.index
+                .visit_term_doc_ids_checked(field, term, |block| {
+                    if counting {
+                        postings_visited += block.len() as u64;
+                    }
+                    for &doc_id in block {
+                        let word = (doc_id >> 6) as usize;
+                        if word >= bits.len() {
+                            bits.resize(word + 1, 0);
+                        }
+                        bits[word] |= 1_u64 << (doc_id & 63);
+                    }
+                })?;
         }
         if counting {
             crate::search_phases::add_postings_visited(postings_visited);
