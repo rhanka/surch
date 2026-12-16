@@ -3629,11 +3629,14 @@ impl DocumentIndex {
     ///
     /// Checked (PR #29 review, P0): on a disk-backed or multi-segment
     /// layout every term's postings go through
-    /// [`Self::decode_from_segment_checked`], and one unreadable term
+    /// [`Self::visit_term_doc_ids_checked`], and one unreadable term
     /// fails the WHOLE build — a partial union must never be published as
     /// the exact prefix set. Callers decline (no exact set) on `Err`.
     /// The RAM path reads the resident `doc_ids_flat` channel, which has
     /// no read error to propagate.
+    ///
+    /// Lot 6a.2: the union is fed block by block straight into the roaring
+    /// set, so the `df` identifiers of a term are never materialized.
     pub fn term_prefix_doc_set(
         &self,
         field: &str,
@@ -3648,11 +3651,11 @@ impl DocumentIndex {
             };
             for term in self.range_terms(field, std::ops::Bound::Included(prefix.as_bytes()), upper)
             {
-                if let Some((doc_ids, _freqs)) = self.decode_from_segment_checked(field, &term)? {
-                    for doc_id in doc_ids {
+                self.visit_term_doc_ids_checked(field, &term, |block| {
+                    for &doc_id in block {
                         set.insert(doc_id);
                     }
-                }
+                })?;
             }
         } else {
             for segment in &self.segments {
@@ -3780,29 +3783,64 @@ impl DocumentIndex {
             .postings_with_block_metas_checked(field, term)
     }
 
+    /// Visiteur vérifié multi-segment (lot 6a.2) : parcourt `(field, term)`
+    /// segment par segment et bloc par bloc, en tranches d'identifiants
+    /// ordonnées, SANS vecteur global d'identifiants ni de fréquences.
+    ///
+    /// Les segments couvrent des plages de `doc_id` disjointes et croissantes,
+    /// donc la concaténation des tranches visitées est globalement croissante
+    /// — le même argument que [`Self::decode_from_segment`]. Chaque segment
+    /// est lu selon sa PROPRE disposition : disque →
+    /// [`TermDictionary::visit_term_doc_ids_checked`], RAM → sa tranche
+    /// résidente (une seule visite, aucune erreur de lecture possible).
+    ///
+    /// Un terme absent de tous les segments ne visite rien (`Ok(())`) ; un
+    /// terme résolu mais illisible, y compris dans le DERNIER segment ou le
+    /// dernier bloc, est une [`PostingsReadError`] — l'appelant jette alors
+    /// ce qu'il a accumulé, jamais un préfixe de l'union.
+    pub fn visit_term_doc_ids_checked(
+        &self,
+        field: &str,
+        term: &str,
+        mut visitor: impl FnMut(&[u32]),
+    ) -> core::result::Result<(), PostingsReadError> {
+        for segment in &self.segments {
+            if segment.terms.disk_backed() {
+                segment
+                    .terms
+                    .visit_term_doc_ids_checked(field, term, &mut visitor)?;
+            } else if let Some(list) = segment
+                .terms
+                .postings_with_block_metas_checked(field, term)?
+            {
+                visitor(list.doc_ids());
+            }
+        }
+        Ok(())
+    }
+
     /// Checked form of [`Self::term_doc_ids`]: `Ok` carries the full
     /// ascending doc-id list (empty when the term is absent from every
     /// segment); a resolved-but-unreadable term is
     /// [`PostingsReadError`], never a partial or empty list. Disk-backed
     /// and multi-segment layouts decode through
-    /// [`Self::decode_from_segment_checked`]; the single RAM segment
+    /// [`Self::visit_term_doc_ids_checked`]; the single RAM segment
     /// validates its resident channels through
     /// [`Self::postings_with_block_metas_checked`].
+    ///
+    /// Lot 6a.2: the list is filled block by block from the verified visitor,
+    /// so the frequencies (never used here) are neither materialized nor
+    /// re-encoded for this call.
     pub fn term_doc_ids_checked(
         &self,
         field: &str,
         term: &str,
     ) -> core::result::Result<Vec<u32>, PostingsReadError> {
-        if self.postings_disk_backed() {
-            return Ok(self
-                .decode_from_segment_checked(field, term)?
-                .map(|(doc_ids, _freqs)| doc_ids)
-                .unwrap_or_default());
-        }
-        Ok(self
-            .postings_with_block_metas_checked(field, term)?
-            .map(|list| list.doc_ids().to_vec())
-            .unwrap_or_default())
+        let mut doc_ids = Vec::new();
+        self.visit_term_doc_ids_checked(field, term, |block| {
+            doc_ids.extend_from_slice(block);
+        })?;
+        Ok(doc_ids)
     }
 
     /// Sum of per-segment term counts, with no postings decode.
@@ -5689,6 +5727,104 @@ mod tests {
             .expect("docs 2-3");
         index.materialize_terms_and_finalize_postings();
         (index, mapping)
+    }
+
+    #[test]
+    fn verified_block_visitor_unions_segments_without_global_vectors() {
+        // Lot 6a.2 : le visiteur multi-segment doit rendre la MÊME union que
+        // le décodeur vérifié de référence (concaténation des segments dans
+        // l'ordre des doc_id), bloc par bloc, et rester muet sur un terme
+        // absent. Les trois dispositions de segment sont couvertes.
+        for disk_enabled in [false, true] {
+            let (index, _) = multi_segment_index_with_disk(disk_enabled);
+            let reference = index
+                .decode_from_segment_checked("BODY", "commun")
+                .expect("checked decode")
+                .expect("BODY=commun exists")
+                .0;
+            assert_eq!(reference, vec![0, 1, 2, 3], "reference union");
+
+            let mut blocks = Vec::new();
+            index
+                .visit_term_doc_ids_checked("BODY", "commun", |block| blocks.push(block.to_vec()))
+                .expect("verified visit");
+            assert!(blocks.len() >= 2, "one block run per segment at least");
+            for block in &blocks {
+                assert!(
+                    block.windows(2).all(|pair| pair[0] < pair[1]),
+                    "[disk={disk_enabled}] each block must stay ascending"
+                );
+            }
+            assert!(
+                blocks
+                    .windows(2)
+                    .all(|pair| pair[0].last() < pair[1].first()),
+                "[disk={disk_enabled}] segment blocks must concatenate in doc_id order"
+            );
+            assert_eq!(
+                blocks.into_iter().flatten().collect::<Vec<u32>>(),
+                reference,
+                "[disk={disk_enabled}] the visitor must reproduce the reference union"
+            );
+            assert_eq!(
+                index.term_doc_ids_checked("BODY", "commun"),
+                Ok(reference),
+                "[disk={disk_enabled}] the checked list is the same union"
+            );
+
+            let mut visited = 0usize;
+            index
+                .visit_term_doc_ids_checked("BODY", "absent", |_| visited += 1)
+                .expect("an absent term is not an error");
+            assert_eq!(
+                visited, 0,
+                "[disk={disk_enabled}] absent term visits nothing"
+            );
+            let mut visited = 0usize;
+            index
+                .visit_term_doc_ids_checked("absent", "commun", |_| visited += 1)
+                .expect("an absent field is not an error");
+            assert_eq!(
+                visited, 0,
+                "[disk={disk_enabled}] absent field visits nothing"
+            );
+        }
+    }
+
+    #[test]
+    fn term_prefix_doc_set_still_unions_every_visited_term() {
+        // Lot 6a.2 : la consommation directe des blocs doit rendre EXACTEMENT
+        // le même ensemble qu'avant sur une marche de préfixe qui traverse
+        // beaucoup de termes (600 termes, un document chacun).
+        const DOCS: u32 = 600;
+        let mut index = DocumentIndex::new();
+        index.set_postings_disk_enabled(true);
+        for doc_id in 0..DOCS {
+            let term = format!("ab{doc_id:04}");
+            index
+                .add_documents_with_mapping_deferred(
+                    std::iter::once((doc_id, [("tag", term.as_str())])),
+                    &IndexMapping::default(),
+                )
+                .expect("document");
+        }
+        index.materialize_terms_and_finalize_postings();
+
+        let set = index
+            .term_prefix_doc_set("tag", "ab")
+            .expect("prefix union");
+        assert_eq!(set.len(), DOCS as usize, "every document of the prefix");
+        for doc_id in 0..DOCS {
+            assert!(set.contains(doc_id), "doc {doc_id} must be in the union");
+        }
+
+        // The narrower prefix keeps the same per-block consumption and only
+        // the documents whose term matches.
+        let narrow = index
+            .term_prefix_doc_set("tag", "ab001")
+            .expect("narrow prefix union");
+        assert_eq!(narrow.len(), 10, "ab0010..ab0019");
+        assert!(!narrow.contains(0) && narrow.contains(10) && narrow.contains(19));
     }
 
     #[test]
