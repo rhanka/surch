@@ -1302,6 +1302,29 @@ fn posting_candidates(
         return search_cost_led_main::resolve(ctx, query, within);
     }
 
+    // Lot 0b: recall is timed HERE, by the resolver every top-K path calls,
+    // so the path that really ran it owns `surch_dbg_generic_recall_us{path}`.
+    // A nested resolution (`function_score` unwrap, bool arms) is part of its
+    // parent and is neither timed nor counted twice.
+    let recall = search_phases::start_recall();
+    let outermost = recall.outermost();
+    let candidates = posting_candidates_inner(ctx, query, within);
+    if outermost {
+        if let Ok(Some(candidates)) = &candidates {
+            let count = candidates.ids.len() as u64;
+            search_phases::add_candidates(count);
+            search_phases::record_temp_bytes(search_phases::id_vector_bytes(count));
+        }
+    }
+    drop(recall);
+    candidates
+}
+
+fn posting_candidates_inner(
+    ctx: &CandidateCtx<'_>,
+    query: &SearchQuery,
+    within: Option<&[u32]>,
+) -> Result<Option<Candidates>, OpenSearchError> {
     let (state, index) = (ctx.state, ctx.index);
     // Link lot 1: a postings-backed leaf given `within` returns only its
     // matches inside `within` (the contract term-scan clauses already
@@ -1418,16 +1441,21 @@ fn posting_candidates(
         {
             let within = within.expect("the arm guard requires `within`");
             let Some(mapping) = ctx.mapping() else {
-                return Ok(None);
+                return Ok(refuse(FallbackReason::CandidatesUnresolved));
             };
-            Ok(Some(Candidates::exact(
-                state
-                    .sources_with_internal_ids(index, within)
-                    .into_iter()
-                    .filter(|(_, source)| query_matches(query, source, mapping))
-                    .map(|(id, _)| id)
-                    .collect(),
-            )))
+            // Lot 0b: the `_source` verification reads of this arm are what
+            // the deces range family pays when a sibling clause is selective.
+            let verify_timer = PhaseTimer::start(Phase::SourceVerify);
+            let kept: Vec<u32> = state
+                .sources_with_internal_ids(index, within)
+                .into_iter()
+                .filter(|(_, source)| query_matches(query, source, mapping))
+                .map(|(id, _)| id)
+                .collect();
+            drop(verify_timer);
+            search_phases::add_source_verify(within.len() as u64);
+            search_phases::add_restriction(within.len() as u64, kept.len() as u64);
+            Ok(Some(Candidates::exact(kept)))
         }
         // MVP L1b: `range` on a mapped text / keyword / numeric field walks
         // the term dictionary (FST byte range, or every term filtered
@@ -1455,8 +1483,12 @@ fn posting_candidates(
                 )
                 .map_err(|error| term_read_error(index, field, "", error))?
             else {
-                return Ok(None);
+                return Ok(refuse(FallbackReason::CandidatesUnresolved));
             };
+            // Lot 0b: the term scan narrowed its union to `within`.
+            if let Some(within) = within {
+                search_phases::add_restriction(within.len() as u64, ids.len() as u64);
+            }
             Ok(Some(Candidates::exact(ids)))
         }
         // MVP L1b: geo filters on a `geo_point` field walk the field's term
@@ -2981,22 +3013,16 @@ pub(crate) fn run_search_with_context(
     request: &SearchRequest,
     execution: Option<&ExecutionContext>,
 ) -> Result<SearchResponse, OpenSearchError> {
-    struct RestorePhases(Option<SearchWork>);
-    impl Drop for RestorePhases {
-        fn drop(&mut self) {
-            SEARCH_PHASES.set(self.0);
-        }
-    }
-    let restore = RestorePhases(SEARCH_PHASES.replace(Some(SearchWork::default())));
+    // Lot 0b: one request-scoped accumulator, flushed before the response
+    // leaves — an error still reports the phases it measured.
+    let scope = search_phases::begin();
     let (response, decoded) = surch_index::postings::PostingsDecodeWork::measure(|| {
         run_search_paths(state, indices, request, execution)
     });
-    let phases = SEARCH_PHASES.get().unwrap_or_default();
-    drop(restore);
-    metrics::histogram!("surch_score_ctx_load_us").record(phases.score_ctx_load_us);
-    metrics::histogram!("surch_fuzzy_expand_us").record(phases.fuzzy_expand_us);
-    metrics::histogram!("surch_postings_decoded").record(decoded.postings as f64);
-    metrics::histogram!("surch_blocks_decoded").record(decoded.blocks as f64);
+    if let Some(phases) = search_phases::collected() {
+        search_phases::flush(&phases, decoded);
+    }
+    drop(scope);
     let mut response = response?;
     // L2b: `size: 0` runs ES's `EmptyTopDocsCollectorContext`, whose max
     // score is `NaN` -> `"max_score":null` whatever matched
@@ -3007,44 +3033,15 @@ pub(crate) fn run_search_with_context(
     Ok(response)
 }
 
-#[derive(Clone, Copy, Default)]
-struct SearchWork {
-    score_ctx_load_us: f64,
-    fuzzy_expand_us: f64,
-}
+// Lot 0b: the phase accumulators and their timers live in
+// [`crate::search_phases`]; `SearchPhaseTimer` stays reachable here because
+// the frozen scorer (`search_score_main`) and the fuzzy resolver (`state`)
+// name it through `super::*` / `crate::search`.
+pub(crate) use crate::search_phases::{FallbackReason, SearchPath, SearchPhaseTimer};
 
-thread_local! {
-    static SEARCH_PHASES: std::cell::Cell<Option<SearchWork>> = const {
-        std::cell::Cell::new(None)
-    };
-}
+use crate::search_phases::{refuse, Phase, PhaseTimer};
 
-pub(crate) struct SearchPhaseTimer {
-    start: Option<Instant>,
-    field: fn(&mut SearchWork) -> &mut f64,
-}
-
-impl SearchPhaseTimer {
-    fn start(field: fn(&mut SearchWork) -> &mut f64) -> Self {
-        Self {
-            start: SEARCH_PHASES.get().map(|_| Instant::now()),
-            field,
-        }
-    }
-
-    pub(crate) fn fuzzy_expand() -> Self {
-        Self::start(|work| &mut work.fuzzy_expand_us)
-    }
-}
-
-impl Drop for SearchPhaseTimer {
-    fn drop(&mut self) {
-        if let (Some(start), Some(mut work)) = (self.start, SEARCH_PHASES.get()) {
-            *(self.field)(&mut work) += start.elapsed().as_secs_f64() * 1e6;
-            SEARCH_PHASES.set(Some(work));
-        }
-    }
-}
+use crate::search_phases;
 
 fn run_search_paths(
     state: &AppState,
@@ -3071,7 +3068,9 @@ fn run_search_paths(
     // size 1) served from the term dictionaries instead of hydrating and
     // sorting the whole index.
     if request.aggs.is_empty() {
+        search_phases::enter_path(SearchPath::SortedMatchAllTop);
         if let Some(response) = run_sorted_match_all_top(state, indices, request, started_at)? {
+            search_phases::served(SearchPath::SortedMatchAllTop);
             return Ok(response);
         }
     }
@@ -3082,6 +3081,7 @@ fn run_search_paths(
     // resolved before declining is reused below (single index only).
     let mut resolved_candidates: Option<ResolvedCandidates> = None;
     if !request.aggs.is_empty() {
+        search_phases::enter_path(SearchPath::DocValuesAggs);
         if let Some(response) = doc_values_aggs::run_doc_values_aggregations(
             state,
             indices,
@@ -3091,6 +3091,7 @@ fn run_search_paths(
             started_at,
             &mut resolved_candidates,
         )? {
+            search_phases::served(SearchPath::DocValuesAggs);
             return Ok(response);
         }
     }
@@ -3109,20 +3110,26 @@ fn run_search_paths(
         #[cfg(not(test))]
         let exact_prefix_topk = true;
         if exact_prefix_topk {
+            search_phases::enter_path(SearchPath::TopkExactPrefix);
             if let Some(response) = run_topk_exact_prefix(state, indices, request, started_at)? {
                 #[cfg(test)]
                 EXACT_PREFIX_TOPK_SERVED.with(|cell| cell.set(cell.get().saturating_add(1)));
+                search_phases::served(SearchPath::TopkExactPrefix);
                 return Ok(response);
             }
         }
+        search_phases::enter_path(SearchPath::TopkSearch);
         if let Some(response) =
             run_topk_search(state, indices, request, scoring_enabled, started_at)?
         {
+            search_phases::served(SearchPath::TopkSearch);
             return Ok(response);
         }
+        search_phases::enter_path(SearchPath::TopkConstantMatchAll);
         if let Some(response) =
             run_topk_constant_match_all(state, indices, request, scoring_enabled, started_at)
         {
+            search_phases::served(SearchPath::TopkConstantMatchAll);
             return Ok(response);
         }
         // Exact bool/function_score top-K (source-independent scoring): the deces
@@ -3134,11 +3141,13 @@ fn run_search_paths(
         #[cfg(not(test))]
         let exact_bool_topk = true;
         if exact_bool_topk {
+            search_phases::enter_path(SearchPath::TopkExactBool);
             if let Some(response) =
                 run_topk_exact_bool(state, indices, request, scoring_enabled, started_at)?
             {
                 #[cfg(test)]
                 EXACT_BOOL_TOPK_SERVED.with(|cell| cell.set(cell.get().saturating_add(1)));
+                search_phases::served(SearchPath::TopkExactBool);
                 return Ok(response);
             }
         }
@@ -3151,20 +3160,27 @@ fn run_search_paths(
         // 500, never a partial 200. Requests without a keyword sort
         // clause (default `_score`, date or numeric sorts) decline
         // inside and keep main's paths exactly.
+        search_phases::enter_path(SearchPath::TopkKeywordSort);
         if let Some(response) =
             run_topk_keyword_sort(state, indices, request, constant_score, started_at)?
         {
+            search_phases::served(SearchPath::TopkKeywordSort);
             return Ok(response);
         }
         // Field-sorted search on an exact candidate set: sort keys read in
         // bounded chunks, only the window hydrated (falls through when its
         // gates do not hold).
+        search_phases::enter_path(SearchPath::TopkFieldSort);
         if let Some(response) =
             run_topk_field_sort(state, indices, request, scoring_enabled, started_at)?
         {
+            search_phases::served(SearchPath::TopkFieldSort);
             return Ok(response);
         }
     }
+
+    search_phases::enter_path(SearchPath::General);
+    search_phases::served(SearchPath::General);
 
     // #20: the general full-scan fallback (both top-K paths declined). The
     // bool/full tail (~10ms) is suspected to land here — count it, time the
@@ -4231,42 +4247,47 @@ fn run_sorted_match_all_top(
 ) -> Result<Option<SearchResponse>, OpenSearchError> {
     #[cfg(test)]
     if SORTED_MATCH_ALL_TOP_DISABLED.with(std::cell::Cell::get) {
-        return Ok(None);
+        return Ok(refuse(FallbackReason::TestDisabled));
     }
-    if indices.len() != 1
-        || is_default_score_sort(&request.sort)
-        || request.highlight.is_some()
-        || request.min_score.is_some()
-    {
-        return Ok(None);
+    if indices.len() != 1 {
+        return Ok(refuse(FallbackReason::MultipleIndices));
+    }
+    if is_default_score_sort(&request.sort) {
+        return Ok(refuse(FallbackReason::ScoreSort));
+    }
+    if request.highlight.is_some() {
+        return Ok(refuse(FallbackReason::Highlight));
+    }
+    if request.min_score.is_some() {
+        return Ok(refuse(FallbackReason::MinScore));
     }
     match request.query.as_ref() {
         None | Some(SearchQuery::MatchAll { .. }) => {}
-        Some(_) => return Ok(None),
+        Some(_) => return Ok(refuse(FallbackReason::UnsupportedShape)),
     }
     let index = &indices[0];
     let Some(mapping) = state.index_mapping(index) else {
-        return Ok(None);
+        return Ok(refuse(FallbackReason::SortFieldUnsupported));
     };
     for clause in &request.sort {
         let Some(resolved) = mapping.resolve_field(&clause.field) else {
-            return Ok(None);
+            return Ok(refuse(FallbackReason::SortFieldUnsupported));
         };
         if clause.field == "_score" || resolved.field_type != FieldType::Keyword {
-            return Ok(None);
+            return Ok(refuse(FallbackReason::SortFieldUnsupported));
         }
     }
     let Ok(from) = usize::try_from(request.from.unwrap_or(0)) else {
-        return Ok(None);
+        return Ok(refuse(FallbackReason::WindowTooLarge));
     };
     let Ok(size) = usize::try_from(request.size.unwrap_or(10)) else {
-        return Ok(None);
+        return Ok(refuse(FallbackReason::WindowTooLarge));
     };
     let Some(window) = from.checked_add(size) else {
-        return Ok(None);
+        return Ok(refuse(FallbackReason::WindowTooLarge));
     };
     if window > SORTED_TOP_MAX_WINDOW {
-        return Ok(None);
+        return Ok(refuse(FallbackReason::WindowTooLarge));
     }
 
     let mut walk = SortedTermWalk {
@@ -4302,7 +4323,7 @@ fn run_sorted_match_all_top(
             return Err(error);
         }
         if descended.is_none() {
-            return Ok(None);
+            return Ok(refuse(FallbackReason::UnsupportedShape));
         }
     }
 
@@ -4452,20 +4473,23 @@ fn run_topk_search(
     scoring_enabled: bool,
     started_at: Instant,
 ) -> Result<Option<SearchResponse>, OpenSearchError> {
-    if indices.len() != 1 || !is_default_score_sort(&request.sort) {
-        return Ok(None);
+    if indices.len() != 1 {
+        return Ok(refuse(FallbackReason::MultipleIndices));
+    }
+    if !is_default_score_sort(&request.sort) {
+        return Ok(refuse(FallbackReason::NonScoreSort));
     }
     if request.highlight.is_some() {
-        return Ok(None);
+        return Ok(refuse(FallbackReason::Highlight));
     }
     // min_score requires scoring every candidate to know the post-filter
     // total; the top-K shortcut can't deliver that cheaply, so we hand
     // off to the full-scan path.
     if request.min_score.is_some() {
-        return Ok(None);
+        return Ok(refuse(FallbackReason::MinScore));
     }
     let Some(query) = request.query.as_ref() else {
-        return Ok(None);
+        return Ok(refuse(FallbackReason::MissingQuery));
     };
 
     // `match_all` is a non-scoring query whose result set is the whole
@@ -4486,13 +4510,14 @@ fn run_topk_search(
         )));
     }
 
-    if !scoring_enabled
-        || !matches!(
-            query,
-            SearchQuery::Match { .. } | SearchQuery::MultiMatch { .. }
-        )
-    {
-        return Ok(None);
+    if !scoring_enabled {
+        return Ok(refuse(FallbackReason::ScoringDisabled));
+    }
+    if !matches!(
+        query,
+        SearchQuery::Match { .. } | SearchQuery::MultiMatch { .. }
+    ) {
+        return Ok(refuse(FallbackReason::UnsupportedShape));
     }
 
     let from = usize::try_from(request.from.unwrap_or(0)).unwrap_or(usize::MAX);
@@ -4500,7 +4525,7 @@ fn run_topk_search(
     let limit = requested_hit_window_limit(from, size);
 
     let Some((scored, total)) = topk_scored_documents(state, &indices[0], query, limit)? else {
-        return Ok(None);
+        return Ok(refuse(FallbackReason::CandidatesUnresolved));
     };
 
     let max_score = compute_max_score(&scored, scoring_enabled);
@@ -4625,18 +4650,24 @@ fn run_topk_exact_prefix(
     request: &SearchRequest,
     started_at: Instant,
 ) -> Result<Option<SearchResponse>, OpenSearchError> {
-    if indices.len() != 1 || !is_default_score_sort(&request.sort) || request.highlight.is_some() {
-        return Ok(None);
+    if indices.len() != 1 {
+        return Ok(refuse(FallbackReason::MultipleIndices));
+    }
+    if !is_default_score_sort(&request.sort) {
+        return Ok(refuse(FallbackReason::NonScoreSort));
+    }
+    if request.highlight.is_some() {
+        return Ok(refuse(FallbackReason::Highlight));
     }
     let Some(query) = request.query.as_ref() else {
-        return Ok(None);
+        return Ok(refuse(FallbackReason::MissingQuery));
     };
     let SearchQuery::Prefix { field, value } = query else {
-        return Ok(None);
+        return Ok(refuse(FallbackReason::UnsupportedShape));
     };
     let ctx = CandidateCtx::new(state, &indices[0]);
     if !ctx.prefix_is_exact(field, value) {
-        return Ok(None);
+        return Ok(refuse(FallbackReason::CandidatesNotExact));
     }
     let from = usize::try_from(request.from.unwrap_or(0)).unwrap_or(usize::MAX);
     let size = usize::try_from(request.size.unwrap_or(10)).unwrap_or(usize::MAX);
@@ -4646,7 +4677,7 @@ fn run_topk_exact_prefix(
     // the materialisation and the guard would otherwise make `total` 0.
     let response = state.with_materialized_terms_reader(&indices[0], |reader| {
         let Some(reader) = reader else {
-            return Ok(None);
+            return Ok(refuse(FallbackReason::ReadUnavailable));
         };
         // Outer `None` = not exact here: decline. `Err` = failed read (P1-4).
         let postings = match reader.exact_prefix_postings_checked(field, value) {
@@ -4656,7 +4687,7 @@ fn run_topk_exact_prefix(
             }
         };
         let Some(postings) = postings else {
-            return Ok(None);
+            return Ok(refuse(FallbackReason::CandidatesNotExact));
         };
         let score = 1.0;
         let below_min = request
@@ -4706,7 +4737,7 @@ fn run_topk_exact_prefix(
         // The general path re-reads the prefix through its own checked guard
         // (`CandidateCtx::exact_term_prefix_set`), so it answers the exact
         // total instead of this path's stale one.
-        None => Ok(None),
+        None => Ok(refuse(FallbackReason::WriteRace)),
     }
 }
 
@@ -4734,15 +4765,20 @@ fn run_topk_exact_bool(
     scoring_enabled: bool,
     started_at: Instant,
 ) -> Result<Option<SearchResponse>, OpenSearchError> {
-    if indices.len() != 1
-        || !is_default_score_sort(&request.sort)
-        || request.highlight.is_some()
-        || !scoring_enabled
-    {
-        return Ok(None);
+    if indices.len() != 1 {
+        return Ok(refuse(FallbackReason::MultipleIndices));
+    }
+    if !is_default_score_sort(&request.sort) {
+        return Ok(refuse(FallbackReason::NonScoreSort));
+    }
+    if request.highlight.is_some() {
+        return Ok(refuse(FallbackReason::Highlight));
+    }
+    if !scoring_enabled {
+        return Ok(refuse(FallbackReason::ScoringDisabled));
     }
     let Some(query) = request.query.as_ref() else {
-        return Ok(None);
+        return Ok(refuse(FallbackReason::MissingQuery));
     };
     let ctx = CandidateCtx::new(state, &indices[0]);
     // MVP L1: a root `Fuzzy` (deces `match`+`fuzziness`) takes the same
@@ -4751,10 +4787,14 @@ fn run_topk_exact_bool(
     if !matches!(
         query,
         SearchQuery::Bool { .. } | SearchQuery::FunctionScore { .. } | SearchQuery::Fuzzy { .. }
-    ) || !candidate_set_is_exact(query, &ctx)
-        || scoring_needs_source(query, &ctx)
-    {
-        return Ok(None);
+    ) {
+        return Ok(refuse(FallbackReason::UnsupportedShape));
+    }
+    if !candidate_set_is_exact(query, &ctx) {
+        return Ok(refuse(FallbackReason::CandidatesNotExact));
+    }
+    if scoring_needs_source(query, &ctx) {
+        return Ok(refuse(FallbackReason::ScoringNeedsSource));
     }
 
     let from = usize::try_from(request.from.unwrap_or(0)).unwrap_or(usize::MAX);
@@ -4819,10 +4859,9 @@ fn run_topk_exact_bool(
     let profile = fuzzy_disk_profile::mode();
     #[cfg(all(test, target_os = "linux"))]
     let recall_timer = fuzzy_disk_profile::Phase::Recall.start();
-    let t_grecall = std::time::Instant::now();
     let snapshot = state.scoring_postings_snapshot(&indices[0]);
     let Some(candidates) = posting_candidates(&ctx, query, None)? else {
-        return Ok(None);
+        return Ok(refuse(FallbackReason::CandidatesUnresolved));
     };
     let candidates_exact = candidates.exact;
     let ids: Vec<u32> = if candidates_exact || candidates.ids.is_empty() {
@@ -4835,17 +4874,24 @@ fn run_topk_exact_bool(
         let mapping = ctx.mapping().cloned().unwrap_or_default();
         let expansions = ctx.fuzzy_expansions_for_verification(query)?;
         let ids: Vec<u32> = candidates.ids;
-        state
+        let before = ids.len() as u64;
+        let verify_timer = PhaseTimer::start(Phase::SourceVerify);
+        let kept: Vec<u32> = state
             .sources_with_internal_ids(&indices[0], &ids)
             .into_iter()
             .filter(|(_, source)| {
                 query_matches_with_expansions(query, source, &mapping, Some(&expansions))
             })
             .map(|(id, _)| id)
-            .collect()
+            .collect();
+        drop(verify_timer);
+        search_phases::add_source_verify(before);
+        search_phases::add_restriction(before, kept.len() as u64);
+        kept
     };
-    metrics::histogram!("surch_dbg_generic_recall_us")
-        .record(t_grecall.elapsed().as_micros() as f64);
+    // Lot 0b: the recall time of THIS shape is recorded by the resolver that
+    // ran it (`surch_dbg_generic_recall_us{path="topk_exact_bool"}`), so a
+    // `.raw` sort served elsewhere can no longer be attributed here.
     metrics::histogram!("surch_dbg_generic_ids").record(ids.len() as f64);
     let t_gscore = std::time::Instant::now();
     #[cfg(all(test, target_os = "linux"))]
@@ -4858,7 +4904,7 @@ fn run_topk_exact_bool(
                 #[cfg(all(test, target_os = "linux"))]
                 let prepare_timer = fuzzy_disk_profile::Phase::Prepare.start();
                 let Some(reader) = reader else {
-                    return Ok(None);
+                    return Ok(refuse(FallbackReason::ReadUnavailable));
                 };
                 // Review F3: the borrow ends with the constructor (it clones).
                 // P1-4: a failed exact-prefix read here is the explicit 500,
@@ -4876,7 +4922,7 @@ fn run_topk_exact_bool(
                 // Link lot 2 (review F3): `ctx` and the reader each read the mapping;
                 // decline unless every prefix `ctx` declared exact is scorable here.
                 if !scoring_context.holds_exact_prefixes(query, &ctx) {
-                    return Ok(None);
+                    return Ok(refuse(FallbackReason::CandidatesNotExact));
                 }
                 // MVP L1c: fuzzy clauses scored in one merged pass over the batch.
                 scoring_context.prepare_batch(query, &ids);
@@ -4888,6 +4934,7 @@ fn run_topk_exact_bool(
                 let mut topn = TopN::new(limit, scored_pair_ordering);
                 let mut total: u64 = 0;
                 let mut max_score = f64::NEG_INFINITY;
+                let scoring_timer = PhaseTimer::start(Phase::Scoring);
                 #[cfg(all(test, target_os = "linux"))]
                 let loop_timer = fuzzy_disk_profile::Phase::Documents.start();
                 for (slot, &id) in ids.iter().enumerate() {
@@ -4936,6 +4983,8 @@ fn run_topk_exact_bool(
                     loop_timer.finish();
                     fuzzy_disk_profile::record_documents(ids.len(), total);
                 }
+                drop(scoring_timer);
+                let selection_timer = PhaseTimer::start(Phase::Selection);
                 #[cfg(all(test, target_os = "linux"))]
                 let window_timer = fuzzy_disk_profile::Phase::Window.start();
                 let window: Vec<(f64, u32)> = topn
@@ -4947,6 +4996,8 @@ fn run_topk_exact_bool(
                 let winner_ids: Vec<u32> = window.iter().map(|(_, id)| *id).collect();
                 #[cfg(all(test, target_os = "linux"))]
                 window_timer.finish();
+                drop(selection_timer);
+                let hydration_timer = PhaseTimer::start(Phase::Hydration);
                 #[cfg(all(test, target_os = "linux"))]
                 let hydrate_timer = fuzzy_disk_profile::Phase::Hydrate.start();
                 let hydrated = if winner_ids.is_empty() {
@@ -4954,6 +5005,7 @@ fn run_topk_exact_bool(
                 } else {
                     reader.documents_by_internal_ids(&winner_ids)
                 };
+                drop(hydration_timer);
                 let hits: Vec<_> = window
                     .iter()
                     .zip(hydrated)
@@ -5209,18 +5261,22 @@ fn run_topk_field_sort(
 ) -> Result<Option<SearchResponse>, OpenSearchError> {
     #[cfg(test)]
     if FIELD_SORT_TOPK_DISABLED.with(std::cell::Cell::get) {
-        return Ok(None);
+        return Ok(refuse(FallbackReason::TestDisabled));
     }
-    if indices.len() != 1
-        || request.sort.is_empty()
-        || is_default_score_sort(&request.sort)
-        || request.highlight.is_some()
-        || !scoring_enabled
-    {
-        return Ok(None);
+    if indices.len() != 1 {
+        return Ok(refuse(FallbackReason::MultipleIndices));
+    }
+    if request.sort.is_empty() || is_default_score_sort(&request.sort) {
+        return Ok(refuse(FallbackReason::NonScoreSort));
+    }
+    if request.highlight.is_some() {
+        return Ok(refuse(FallbackReason::Highlight));
+    }
+    if !scoring_enabled {
+        return Ok(refuse(FallbackReason::ScoringDisabled));
     }
     let Some(query) = request.query.as_ref() else {
-        return Ok(None);
+        return Ok(refuse(FallbackReason::MissingQuery));
     };
     let ctx = CandidateCtx::new(state, &indices[0]);
     // P1-2: a ROOT exact `prefix` takes this path too (its constant score
@@ -5233,11 +5289,17 @@ fn run_topk_field_sort(
             | SearchQuery::FunctionScore { .. }
             | SearchQuery::Fuzzy { .. }
             | SearchQuery::Prefix { .. }
-    ) || !candidate_set_is_exact(query, &ctx)
-        || scoring_needs_source(query, &ctx)
-        || !is_scoring_query(query)
-    {
-        return Ok(None);
+    ) {
+        return Ok(refuse(FallbackReason::UnsupportedShape));
+    }
+    if !candidate_set_is_exact(query, &ctx) {
+        return Ok(refuse(FallbackReason::CandidatesNotExact));
+    }
+    if scoring_needs_source(query, &ctx) {
+        return Ok(refuse(FallbackReason::ScoringNeedsSource));
+    }
+    if !is_scoring_query(query) {
+        return Ok(refuse(FallbackReason::UnsupportedShape));
     }
     let index = &indices[0];
     let from = usize::try_from(request.from.unwrap_or(0)).unwrap_or(usize::MAX);
@@ -5249,10 +5311,10 @@ fn run_topk_field_sort(
     let t_phase = Instant::now();
     let snapshot = state.scoring_postings_snapshot(index);
     let Some(candidates) = posting_candidates(&ctx, query, None)? else {
-        return Ok(None);
+        return Ok(refuse(FallbackReason::CandidatesUnresolved));
     };
     if !candidates.exact {
-        return Ok(None);
+        return Ok(refuse(FallbackReason::CandidatesNotExact));
     }
     let ids: Vec<u32> = candidates.ids;
     metrics::histogram!("surch_dbg_fsort_candidates_us")
@@ -5314,7 +5376,11 @@ fn run_topk_field_sort(
         scores.shrink_to_fit();
     }
 
-    metrics::histogram!("surch_dbg_fsort_score_us").record(t_phase.elapsed().as_micros() as f64);
+    let elapsed = t_phase.elapsed();
+    metrics::histogram!("surch_dbg_fsort_score_us").record(elapsed.as_micros() as f64);
+    // Lot 0b: the same region, under the path label (`fsort_score_us` stays
+    // the unlabelled series of this path only).
+    search_phases::add_phase_elapsed(Phase::Scoring, elapsed);
     let t_phase = Instant::now();
     let mapping = state.index_mapping(index);
     // Stored sub-field clauses read their key from the write-time column
@@ -5373,26 +5439,31 @@ fn run_topk_field_sort(
     };
     if let Some(order) = walked {
         // Every walked id is one of `ids`; otherwise keep the key path.
-        let window: Option<Vec<FieldSortRanked>> = order
-            .into_iter()
-            .skip(from)
-            .take(size)
-            .map(|id| {
-                let position = ids.binary_search(&id).ok()?;
-                Some(FieldSortRanked {
-                    keys: Vec::new(),
-                    id,
-                    score: scores[position],
+        let window: Option<Vec<FieldSortRanked>> = {
+            let _selection = PhaseTimer::start(Phase::Selection);
+            order
+                .into_iter()
+                .skip(from)
+                .take(size)
+                .map(|id| {
+                    let position = ids.binary_search(&id).ok()?;
+                    Some(FieldSortRanked {
+                        keys: Vec::new(),
+                        id,
+                        score: scores[position],
+                    })
                 })
-            })
-            .collect();
+                .collect()
+        };
         let Some(window) = window else {
             return Ok(None);
         };
         let total = ids.len() as u64;
         drop(ids);
         drop(scores);
-        metrics::histogram!("surch_dbg_fsort_keys_us").record(t_phase.elapsed().as_micros() as f64);
+        let elapsed = t_phase.elapsed();
+        metrics::histogram!("surch_dbg_fsort_keys_us").record(elapsed.as_micros() as f64);
+        search_phases::add_phase_elapsed(Phase::SortKeys, elapsed);
         let t_phase = Instant::now();
         let Some(response) = field_sort_response(
             state,
@@ -5534,15 +5605,19 @@ fn run_topk_field_sort(
     }
     drop(ids);
     drop(scores);
-    metrics::histogram!("surch_dbg_fsort_keys_us").record(t_phase.elapsed().as_micros() as f64);
+    let elapsed = t_phase.elapsed();
+    metrics::histogram!("surch_dbg_fsort_keys_us").record(elapsed.as_micros() as f64);
+    search_phases::add_phase_elapsed(Phase::SortKeys, elapsed);
     let t_phase = Instant::now();
 
-    let window: Vec<FieldSortRanked> = topn
-        .into_sorted_vec()
-        .into_iter()
-        .skip(from)
-        .take(size)
-        .collect();
+    let window: Vec<FieldSortRanked> = {
+        let _selection = PhaseTimer::start(Phase::Selection);
+        topn.into_sorted_vec()
+            .into_iter()
+            .skip(from)
+            .take(size)
+            .collect()
+    };
     let response = field_sort_response(
         state,
         index,
@@ -5619,6 +5694,9 @@ fn field_sort_response(
     total: u64,
     started_at: Instant,
 ) -> Result<Option<SearchResponse>, OpenSearchError> {
+    // Lot 0b: `_source` reads and hit building of the window, under the
+    // path label; the caller's `fsort_window_us` covers this plus selection.
+    let _hydration = PhaseTimer::start(Phase::Hydration);
     let window_ids: Vec<u32> = window.iter().map(|ranked| ranked.id).collect();
     let mut documents: HashMap<u32, StoredDocument> = if window_ids.is_empty() {
         HashMap::new()
@@ -5632,7 +5710,7 @@ fn field_sort_response(
     // longer reflects one state of the index; let the general path answer
     // from a single read instead.
     if documents.len() != window_ids.len() {
-        return Ok(None);
+        return Ok(refuse(FallbackReason::DeletedSinceRanking));
     }
     // Sort values read the stored sub-field projection of the WINDOW
     // only (fetched by internal id, keyed back by public id for
@@ -5817,19 +5895,23 @@ fn run_topk_keyword_sort(
 ) -> Result<Option<SearchResponse>, OpenSearchError> {
     #[cfg(test)]
     if KEYWORD_SORT_TOPK_DISABLED.with(std::cell::Cell::get) {
-        return Ok(None);
+        return Ok(refuse(FallbackReason::TestDisabled));
     }
-    if indices.len() != 1
-        || request.sort.is_empty()
-        || is_default_score_sort(&request.sort)
-        || request.highlight.is_some()
-        || !request.aggs.is_empty()
-    {
-        return Ok(None);
+    if indices.len() != 1 {
+        return Ok(refuse(FallbackReason::MultipleIndices));
+    }
+    if request.sort.is_empty() || is_default_score_sort(&request.sort) {
+        return Ok(refuse(FallbackReason::NonScoreSort));
+    }
+    if request.highlight.is_some() {
+        return Ok(refuse(FallbackReason::Highlight));
+    }
+    if !request.aggs.is_empty() {
+        return Ok(refuse(FallbackReason::Aggregations));
     }
     let index = &indices[0];
     let Some(mapping) = state.index_mapping(index) else {
-        return Ok(None);
+        return Ok(refuse(FallbackReason::SortFieldUnsupported));
     };
     let mut column_fields: Vec<String> = Vec::new();
     let mut sources: Vec<KeywordClauseSource> = Vec::with_capacity(request.sort.len());
@@ -5844,10 +5926,10 @@ fn run_topk_keyword_sort(
             continue;
         }
         let Some(resolved) = mapping.resolve_field(&clause.field) else {
-            return Ok(None);
+            return Ok(refuse(FallbackReason::SortFieldUnsupported));
         };
         if resolved.field_type != FieldType::Keyword {
-            return Ok(None);
+            return Ok(refuse(FallbackReason::SortFieldUnsupported));
         }
         has_keyword = true;
         if state.has_subfield_column(index, &clause.field) {
@@ -5880,7 +5962,7 @@ fn run_topk_keyword_sort(
     // already declined per clause above, so date sorts keep
     // [`run_topk_field_sort`]'s path as on main.
     if !has_keyword {
-        return Ok(None);
+        return Ok(refuse(FallbackReason::NonKeywordSort));
     }
     let query = request.query.as_ref();
     // A top-level-only sort under a bool/function_score/fuzzy root is
@@ -5897,7 +5979,7 @@ fn run_topk_keyword_sort(
             )
         )
     {
-        return Ok(None);
+        return Ok(refuse(FallbackReason::NotColumnBacked));
     }
     let scoring_needed = has_score || request.min_score.is_some();
     let ctx = CandidateCtx::new(state, index);
@@ -5920,16 +6002,16 @@ fn run_topk_keyword_sort(
         })
     } else {
         let Some(query) = query else {
-            return Ok(None);
+            return Ok(refuse(FallbackReason::MissingQuery));
         };
         if !candidate_set_is_exact(query, &ctx) {
-            return Ok(None);
+            return Ok(refuse(FallbackReason::CandidatesNotExact));
         }
         let Some(candidates) = posting_candidates(&ctx, query, None)? else {
-            return Ok(None);
+            return Ok(refuse(FallbackReason::CandidatesUnresolved));
         };
         if !candidates.exact {
-            return Ok(None);
+            return Ok(refuse(FallbackReason::CandidatesNotExact));
         }
         candidates.ids
     };
@@ -5946,16 +6028,20 @@ fn run_topk_keyword_sort(
         Some(vec![constant; ids.len()])
     } else {
         let Some(query) = query else {
-            return Ok(None);
+            return Ok(refuse(FallbackReason::MissingQuery));
         };
-        if !is_scoring_query(query) || scoring_needs_source(query, &ctx) {
-            return Ok(None);
+        if !is_scoring_query(query) {
+            return Ok(refuse(FallbackReason::UnsupportedShape));
         }
+        if scoring_needs_source(query, &ctx) {
+            return Ok(refuse(FallbackReason::ScoringNeedsSource));
+        }
+        let scoring_timer = PhaseTimer::start(Phase::Scoring);
         let scored = match state.with_search_reader(
             index,
             |reader| -> Result<Option<Vec<f64>>, OpenSearchError> {
                 let Some(reader) = reader else {
-                    return Ok(None);
+                    return Ok(refuse(FallbackReason::ReadUnavailable));
                 };
                 // P1-4: a failed exact-prefix read propagates as the 500.
                 let mut scoring_context = SearchScoringContext::new_prepared(
@@ -5967,7 +6053,7 @@ fn run_topk_keyword_sort(
                         .is_some_and(|before| reader.scoring_postings_snapshot() == Some(before)),
                 )?;
                 if !scoring_context.holds_exact_prefixes(query, &ctx) {
-                    return Ok(None);
+                    return Ok(refuse(FallbackReason::CandidatesNotExact));
                 }
                 scoring_context.prepare_batch(query, &ids);
                 let mut scores = Vec::with_capacity(ids.len());
@@ -5982,6 +6068,7 @@ fn run_topk_keyword_sort(
             Ok(None) => return Ok(None),
             Err(error) => return Err(error),
         };
+        drop(scoring_timer);
         Some(scored)
     };
     if let Some(min) = request.min_score {
@@ -6033,6 +6120,9 @@ fn run_topk_keyword_sort(
         left.id.cmp(&right.id)
     };
     let mut topn = TopN::new(limit, ordering);
+    // Lot 0b: key extraction owns its own phase, separate from selection and
+    // hydration — the three costs the CPU campaign needs to tell apart.
+    let sort_keys_timer = PhaseTimer::start(Phase::SortKeys);
     let total: u64;
     if has_source {
         // Mixed sort: chunked `_source` keys, stored values from the
@@ -6046,7 +6136,7 @@ fn run_topk_keyword_sort(
                 .map_err(|error| keyword_column_error(index, &error))?
             {
                 Some(snapshot) => snapshots.push(snapshot),
-                None => return Ok(None),
+                None => return Ok(refuse(FallbackReason::ColumnUnavailable)),
             }
         }
         let mut clause_kinds: Vec<Option<u8>> = vec![None; clauses.len()];
@@ -6088,10 +6178,10 @@ fn run_topk_keyword_sort(
                                     Value::Number(_) => 0,
                                     Value::String(_) => 1,
                                     Value::Bool(_) => 2,
-                                    _ => return Ok(None),
+                                    _ => return Ok(refuse(FallbackReason::SourceKindMixed)),
                                 };
                                 if *clause_kinds[slot].get_or_insert(kind) != kind {
-                                    return Ok(None);
+                                    return Ok(refuse(FallbackReason::SourceKindMixed));
                                 }
                             }
                             SortKey::Field(picked)
@@ -6139,10 +6229,12 @@ fn run_topk_keyword_sort(
             })
             .map_err(|error| keyword_column_error(index, &error))?;
         if found.iter().any(|present| !present) {
-            return Ok(None);
+            return Ok(refuse(FallbackReason::ColumnUnavailable));
         }
     }
+    drop(sort_keys_timer);
 
+    let selection_timer = PhaseTimer::start(Phase::Selection);
     let window: Vec<FieldSortRanked> = topn
         .into_sorted_vec()
         .into_iter()
@@ -6150,6 +6242,9 @@ fn run_topk_keyword_sort(
         .take(size)
         .collect();
     let window_ids: Vec<u32> = window.iter().map(|ranked| ranked.id).collect();
+    drop(selection_timer);
+    search_phases::record_temp_bytes(search_phases::id_vector_bytes(window.len() as u64));
+    let hydration_timer = PhaseTimer::start(Phase::Hydration);
     let mut documents: HashMap<u32, StoredDocument> = if window_ids.is_empty() {
         HashMap::new()
     } else {
@@ -6158,10 +6253,11 @@ fn run_topk_keyword_sort(
             .into_iter()
             .collect()
     };
+    drop(hydration_timer);
     if documents.len() != window_ids.len() {
         // Deleted since ranking: let the general path answer from one
         // read of the index.
-        return Ok(None);
+        return Ok(refuse(FallbackReason::DeletedSinceRanking));
     }
     let hits: Vec<Value> = window
         .iter()
@@ -6476,17 +6572,26 @@ fn run_topk_constant_match_all(
     scoring_enabled: bool,
     started_at: Instant,
 ) -> Option<SearchResponse> {
-    if indices.len() != 1 || !is_default_score_sort(&request.sort) || request.highlight.is_some() {
-        return None;
+    if indices.len() != 1 {
+        return refuse(FallbackReason::MultipleIndices);
+    }
+    if !is_default_score_sort(&request.sort) {
+        return refuse(FallbackReason::NonScoreSort);
+    }
+    if request.highlight.is_some() {
+        return refuse(FallbackReason::Highlight);
     }
     // L2b: no `query` is ES `match_all` (score 1.0), served the same way.
     let constant_score = match request.query.as_ref() {
         None => 1.0,
         Some(query) => {
             if !matches_every_document(query) {
-                return None;
+                return refuse(FallbackReason::UnsupportedShape);
             }
-            constant_match_all_score(query)?
+            match constant_match_all_score(query) {
+                Some(score) => score,
+                None => return refuse(FallbackReason::UnsupportedShape),
+            }
         }
     };
     if scoring_enabled

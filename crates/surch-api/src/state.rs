@@ -4873,16 +4873,42 @@ impl InMemoryIndex {
         }
         let mut matches: Option<Vec<u32>> = None;
         for expansion in expansions {
+            // Lot 0b: the four costs of a fuzzy expansion are separated —
+            // concatenating the expanded postings, de-duplicating that
+            // concatenation, then merging the tokens with OR or AND. Each is
+            // recorded on its own series and never summed into a parent.
             let mut current: Vec<u32> = Vec::new();
-            for scored in &expansion.terms {
-                current.extend(read_term(&scored.term)?);
+            {
+                let _union = crate::search_phases::FuzzyStepTimer::start(
+                    crate::search_phases::FuzzyStep::PostingsUnion,
+                );
+                for scored in &expansion.terms {
+                    current.extend(read_term(&scored.term)?);
+                }
             }
-            current.sort_unstable();
-            current.dedup();
+            crate::search_phases::add_fuzzy_terms(expansion.terms.len() as u64);
+            crate::search_phases::record_temp_bytes(current.capacity() as u64 * 4);
+            {
+                let _dedup = crate::search_phases::FuzzyStepTimer::start(
+                    crate::search_phases::FuzzyStep::Dedup,
+                );
+                current.sort_unstable();
+                current.dedup();
+            }
             matches = Some(match matches {
                 None => current,
-                Some(previous) if require_all_terms => sorted_intersection(&previous, &current),
-                Some(previous) => sorted_union(&previous, &current),
+                Some(previous) if require_all_terms => {
+                    let _intersect = crate::search_phases::FuzzyStepTimer::start(
+                        crate::search_phases::FuzzyStep::TokensIntersect,
+                    );
+                    sorted_intersection(&previous, &current)
+                }
+                Some(previous) => {
+                    let _union = crate::search_phases::FuzzyStepTimer::start(
+                        crate::search_phases::FuzzyStep::TokensUnion,
+                    );
+                    sorted_union(&previous, &current)
+                }
             });
             if require_all_terms && matches.as_ref().is_some_and(Vec::is_empty) {
                 break;
@@ -8454,16 +8480,28 @@ impl AppState {
             return Err(PostingsReadError::Io);
         }
         let mut accepted = Vec::new();
+        let mut visited = 0_u64;
         for term in data.index.range_terms(field, lower, upper) {
+            visited = visited.saturating_add(1);
             match accept(&term) {
-                None => return Ok(None),
+                None => {
+                    crate::search_phases::add_terms_visited(visited);
+                    return Ok(None);
+                }
                 Some(true) => accepted.push(term),
                 Some(false) => {}
             }
         }
+        // Lot 0b: how much dictionary the term scan walked, how much of it it
+        // accepted, and how many postings the union then read.
+        crate::search_phases::add_terms_visited(visited);
+        crate::search_phases::add_terms_accepted(accepted.len() as u64);
         let mut bits: Vec<u64> = Vec::new();
+        let mut postings_visited = 0_u64;
         for term in &accepted {
-            for doc_id in data.index.term_doc_ids_checked(field, term)? {
+            let ids = data.index.term_doc_ids_checked(field, term)?;
+            postings_visited = postings_visited.saturating_add(ids.len() as u64);
+            for doc_id in ids {
                 let word = (doc_id >> 6) as usize;
                 if word >= bits.len() {
                     bits.resize(word + 1, 0);
@@ -8471,6 +8509,8 @@ impl AppState {
                 bits[word] |= 1_u64 << (doc_id & 63);
             }
         }
+        crate::search_phases::add_postings_visited(postings_visited);
+        crate::search_phases::record_temp_bytes(bits.capacity() as u64 * 8);
         let is_set = |doc_id: u32| {
             bits.get((doc_id >> 6) as usize)
                 .is_some_and(|word| word & (1_u64 << (doc_id & 63)) != 0)

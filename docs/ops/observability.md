@@ -59,7 +59,157 @@ caller-facing API change is expected.
 - Sampler configurable via `OTEL_TRACES_SAMPLER_ARG`
   (`parent_based(trace_id_ratio_based(N))`).
 
-## 4. RSS sampling (offline benches only)
+## 4. Search attribution counters (`surch_dbg_*`)
+
+Every search is answered by one of nine execution paths. These series say
+which path answered, why the others refused, and how long each phase of the
+answering attempt took. They are diagnostics (`surch_dbg_` prefix): not part
+of the Elasticsearch surface, and their label values are closed sets — never
+an index name, a field name or query text.
+
+Units: time series are **microseconds** (`f64`), count series are **counts**,
+`surch_dbg_temp_bytes` is **bytes**. The exporter
+(`metrics-exporter-prometheus`) uses second-oriented default buckets, so read
+the `_sum` and `_count` samples; `_sum / _count` is the mean of the requests
+in which the phase actually ran. A phase that did not run emits no sample, so
+absence of a `{path=...}` series means "that path never ran that phase",
+not "it took 0 µs".
+
+### 4.1 Answered path and refusals
+
+| series | type | labels | meaning |
+| --- | --- | --- | --- |
+| `surch_search_path_total` | counter | `path` | the path that ANSWERED, once per search request; `path="error"` when the request failed before any path produced a response |
+| `surch_search_fallback_total` | counter | `path`, `reason` | one count per fast-path refusal, by refusing path and reason |
+
+`path` is one of `sorted_match_all_top`, `doc_values_aggs`,
+`topk_exact_prefix`, `topk_search`, `topk_constant_match_all`,
+`topk_exact_bool`, `topk_keyword_sort`, `topk_field_sort`, `general`.
+
+`reason` is one of `multiple_indices`, `aggregations`, `highlight`,
+`non_score_sort`, `score_sort`, `test_disabled`, `write_race`,
+`non_keyword_sort`, `min_score`, `missing_query`, `unsupported_shape`,
+`candidates_not_exact`, `candidates_unresolved`, `scoring_disabled`,
+`scoring_needs_source`, `sort_field_unsupported`, `not_column_backed`,
+`column_unavailable`, `source_kind_mixed`, `deleted_since_ranking`,
+`window_too_large`, `read_unavailable`.
+
+Both vocabularies are Rust enums in
+`crates/surch-api/src/search_phases.rs` (`SearchPath`, `FallbackReason`), so
+cardinality is bounded by 9 paths and 22 reasons. A request that a fast path
+refuses after doing work records the work it did under that path *and* the
+refusal, then the next path records its own: the phase series are
+per-attempt, the `surch_search_path_total` series is per-answered-request.
+
+### 4.2 Per-path phases
+
+All of these carry the `path` label of the path executing the phase.
+
+| series | unit | meaning |
+| --- | --- | --- |
+| `surch_dbg_generic_recall_us` | µs | candidate resolution (postings recall) of the request, outermost resolver call only; recursion is not re-timed |
+| `surch_dbg_recall_candidates` | count | candidates the resolver returned |
+| `surch_dbg_candidates_before` | count | candidates entering a restriction step |
+| `surch_dbg_candidates_after` | count | candidates kept by that restriction step |
+| `surch_dbg_source_verify_us` | µs | `_source` re-check of a candidate set that is only a superset |
+| `surch_dbg_source_verify_reads` | count | documents read from `_source` for that re-check |
+| `surch_dbg_scoring_us` | µs | scoring loop (the score path's own scoring, under its path label) |
+| `surch_dbg_sort_keys_us` | µs | sort-key extraction |
+| `surch_dbg_selection_us` | µs | top-K selection / window pick |
+| `surch_dbg_hydration_us` | µs | `_source` hydration of the window and hit building |
+| `surch_dbg_temp_bytes` | bytes | peak temporary bytes of the search (see 4.4) |
+
+Which path records what today: `topk_exact_bool` records recall, source
+verify, candidates before/after, scoring, selection and hydration;
+`topk_keyword_sort` records recall, scoring, sort keys, selection and
+hydration; `topk_field_sort` records the same phases through its own legacy
+timers (4.5); `general` records recall, plus source verify and the
+before/after counts when a `range`/geo clause restricts the candidate set.
+`sorted_match_all_top`, `doc_values_aggs`, `topk_exact_prefix`,
+`topk_search` and `topk_constant_match_all` resolve their candidates without
+the shared resolver, so they report `surch_search_path_total` but no phase
+series. Nothing records a phase it did not run.
+
+### 4.3 Request-level work (no `path` label)
+
+These belong to the resolver or the postings reader, which several paths
+share, so they are request totals rather than per-path figures.
+
+| series | unit | meaning |
+| --- | --- | --- |
+| `surch_dbg_postings_terms_visited` | count | dictionary terms examined (term scan) |
+| `surch_dbg_postings_terms_accepted` | count | of those, the terms whose postings were read |
+| `surch_dbg_postings_visited` | count | posting entries read |
+| `surch_dbg_postings_decode_us` | µs | postings payload decode, whole request |
+| `surch_dbg_postings_validate_us` | µs | postings encoding validation, whole request |
+| `surch_dbg_fuzzy_expansions` | count | fuzzy terms expanded |
+| `surch_dbg_fuzzy_postings_union_us` | µs | union of the per-expansion posting sets |
+| `surch_dbg_fuzzy_dedup_us` | µs | dedup of that union |
+| `surch_dbg_fuzzy_tokens_union_us` | µs | union of fuzzy tokens per position |
+| `surch_dbg_fuzzy_tokens_intersect_us` | µs | intersection of those token sets |
+
+### 4.4 Nesting — never sum a child into its parent
+
+Some phases run inside others. They are counted in their own series, and a
+parent's series already contains the child's time; summing them double-counts.
+
+- `surch_dbg_generic_recall_us` **contains** `surch_dbg_postings_decode_us`,
+  `surch_dbg_postings_validate_us`, the fuzzy step series, the term and
+  postings counters, `surch_dbg_recall_candidates` and, when the resolver
+  restricts a candidate set, `surch_dbg_candidates_before` /
+  `surch_dbg_candidates_after`.
+- `surch_dbg_source_verify_us` **contains** its reads
+  (`surch_dbg_source_verify_reads`). Source verification is *not* part of
+  hydration: it reads `_source` to decide membership, hydration reads it to
+  build hits.
+- `surch_dbg_hydration_us` contains the `_source` reads of the window; no
+  finer series is recorded inside it.
+- For `path="topk_field_sort"`, `surch_dbg_selection_us` (the window pick)
+  runs inside the legacy `surch_dbg_fsort_keys_us` region, so it is nested in
+  it. In `topk_keyword_sort` and `topk_exact_bool`, scoring, sort keys and
+  selection are consecutive siblings, none containing another.
+
+`surch_dbg_temp_bytes` is a lower bound, not a total: it is the peak of the
+largest temporary buffer observed at one of four sites — the candidate id
+vector, the term-scan bitset, the fuzzy expansion concatenation, and the
+keyword-sort window. Buffers owned by other crates (postings block decode,
+`_source` payloads) are not counted.
+
+### 4.5 Legacy phase series kept as-is
+
+`fsort_*` and `general_*` predate the `path` label and remain the field-sort
+and general paths' own series; where they overlap the labelled ones, the
+labelled sample is the same region measured under the path:
+
+- `surch_dbg_fsort_candidates_us` contains `surch_dbg_generic_recall_us`;
+  `surch_dbg_fsort_score_us` is `surch_dbg_scoring_us{path="topk_field_sort"}`;
+  `surch_dbg_fsort_keys_us` contains `surch_dbg_selection_us`;
+  `surch_dbg_fsort_window_us` contains `surch_dbg_hydration_us`.
+- `surch_dbg_general_path_total`, `surch_dbg_general_match_us`,
+  `surch_dbg_general_matched` are the general path's own figures.
+- `surch_dbg_generic_ids`, `surch_dbg_generic_score_us`,
+  `surch_dbg_fsort_matched`, `surch_score_ctx_load_us`,
+  `surch_fuzzy_expand_us`, `surch_postings_decoded`, `surch_blocks_decoded`
+  keep their old names, units and unconditional recording; panels built on
+  them keep working.
+
+### 4.6 Overhead
+
+Instrumentation is always on (the recorder is installed at startup, scraping
+is not required) and costs:
+
+- two reads of the monotonic clock per phase per request;
+- a thread-local accumulator created per search and dropped at the end (no
+  heap allocation, no per-document allocation);
+- at the end of the request, one atomic add per exported sample on the
+  Prometheus recorder;
+- for postings, two clock reads per checked payload (`decode_ns`,
+  `validate_ns`) in `surch-index`.
+
+Work pushed to another thread is not attributed: a search that fans out is
+timed on the thread that flushes the request.
+
+## 5. RSS sampling (offline benches only)
 
 `scripts/bench/rss-sample.sh` polls `pidstat` and emits a JSON envelope
 under the `surch.bench.rss.v1` schema; consumed by
