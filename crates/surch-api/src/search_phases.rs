@@ -14,11 +14,36 @@
 //! - `surch_search_fallback_total{path,reason}` — one count per fast-path
 //!   refusal, with the closed reason vocabulary of [`FallbackReason`].
 //!
+//! # The switch
+//!
+//! Per-phase attribution costs clocks: [`PhaseTimer`], [`RecallTimer`],
+//! [`FuzzyStepTimer`] and the postings decode timing of `surch-index` each
+//! read the monotonic clock twice, and a term scan or a block walk runs
+//! thousands of them per request. That cost is a benchmark instrument, not a
+//! production one, so the whole attribution apparatus is behind ONE runtime
+//! switch, `SURCH_PHASE_METRICS`, read once at startup
+//! ([`super::state::phase_metrics_enabled`]) and carried by
+//! [`super::AppState`]:
+//!
+//! - OFF (the default, every production build): no accumulator is armed, no
+//!   clock is read by any timer here or in `surch-index`, and the only series
+//!   this module still emits is `surch_search_path_total{path}`. Every gate
+//!   is a thread-local flag read at a phase boundary — never per document,
+//!   never per posting.
+//! - ON (`SURCH_PHASE_METRICS=1`): the full per-path, per-phase attribution
+//!   described below.
+//!
+//! Because the flag lives on [`super::AppState`] and not in a process global,
+//! a test can run both modes, in parallel, without leaking into its
+//! neighbours (`AppState::for_phase_metrics`).
+//!
+//! # Attribution
+//!
 //! Every phase histogram that more than one path can run carries a `path`
 //! label and is recorded by the code that actually runs the phase, under
 //! the path that is executing at that moment ([`enter_path`]). Phases are
 //! accumulated in a thread-local and flushed once per request
-//! ([`flush`]), so the per-request cost is a handful of atomic adds on the
+//! ([`finish`]), so the per-request cost is a handful of atomic adds on the
 //! exporter and no allocation per document. A phase nested inside another
 //! (recall inside the keyword-sort path, postings decode inside recall) is
 //! counted in its own series and is NEVER summed into its parent; the
@@ -28,10 +53,10 @@
 //! another thread is not attributed (the same limitation the postings
 //! decode counters already have).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::time::Instant;
 
-use surch_index::postings::PostingsDecodeWork;
+use surch_index::postings::PostingsDecodeTiming;
 
 /// Number of [`SearchPath`] variants: the per-path phase arrays are keyed by
 /// [`SearchPath::index`].
@@ -207,8 +232,6 @@ pub(crate) enum Phase {
 /// allocation.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Phases {
-    /// The path that answered, set by [`served`].
-    served: Option<SearchPath>,
     /// The path executing on this thread, set by [`enter_path`].
     current: Option<SearchPath>,
     /// Nesting depth of the candidate resolution, see [`RecallTimer`].
@@ -234,19 +257,43 @@ pub(crate) struct Phases {
     fuzzy_dedup_ns: u64,
     fuzzy_tokens_union_ns: u64,
     fuzzy_tokens_intersect_ns: u64,
-    /// The generic scorer's statistics load, `f64` microseconds as on main.
-    pub(crate) score_ctx_load_us: f64,
-    /// The fuzzy expansion walk, `f64` microseconds as on main.
-    pub(crate) fuzzy_expand_us: f64,
 }
 
 thread_local! {
+    /// Armed only when the request asked for attribution: `None` on every
+    /// production request, so every accumulator below is a no-op.
     static PHASES: RefCell<Option<Phases>> = const { RefCell::new(None) };
+    /// The one flag every instrumentation site reads. A plain `Cell<bool>`
+    /// (no borrow flag, no clock) so the OFF path pays a TLS load and a
+    /// branch at each phase boundary — never inside a document loop.
+    static ARMED: Cell<bool> = const { Cell::new(false) };
+    /// The path that answered the request running on this thread. Armed for
+    /// EVERY search, switch or not: `surch_search_path_total` is the one
+    /// Lot 0b series that must survive the switch.
+    static SERVED: Cell<Option<SearchPath>> = const { Cell::new(None) };
+}
+
+/// Whether phase attribution is armed on this thread.
+#[inline]
+fn enabled() -> bool {
+    ARMED.with(Cell::get)
+}
+
+/// [`enabled`], for the rare loop that would otherwise count something per
+/// term or per document. Read ONCE before the loop: a production walk then
+/// pays a loop-invariant branch and keeps no counter at all, while the
+/// attribution sees exactly the counts it saw in Lot 0b.
+#[inline]
+pub(crate) fn counting() -> bool {
+    enabled()
 }
 
 /// Run `operation` against the accumulators of the search running on this
-/// thread; a no-op outside a search.
+/// thread; a no-op outside an attributed search.
 fn with_phases(operation: impl FnOnce(&mut Phases)) {
+    if !enabled() {
+        return;
+    }
     PHASES.with(|cell| {
         if let Some(phases) = cell.borrow_mut().as_mut() {
             operation(phases);
@@ -254,29 +301,61 @@ fn with_phases(operation: impl FnOnce(&mut Phases)) {
     });
 }
 
-/// The path executing on this thread, if a search is running.
+/// The path executing on this thread, if an attributed search is running.
+#[inline]
 fn current_path() -> Option<SearchPath> {
+    if !enabled() {
+        return None;
+    }
     PHASES.with(|cell| cell.borrow().as_ref().and_then(|phases| phases.current))
 }
 
-/// Arms the accumulators for one search; the drop restores whatever the
+/// Arms the attribution for one search; the drop restores whatever the
 /// enclosing scope held (a search nested in a search keeps its own).
-pub(crate) struct SearchScope(Option<Phases>);
+pub(crate) struct SearchScope {
+    previous_armed: bool,
+    armed: bool,
+    previous_phases: Option<Phases>,
+    previous_served: Option<SearchPath>,
+}
 
-/// Start accumulating the phases of a search on this thread.
-pub(crate) fn begin() -> SearchScope {
-    SearchScope(PHASES.with(|cell| cell.replace(Some(Phases::default()))))
+/// Start one search on this thread. `attribution` is the request's
+/// [`super::AppState::phase_metrics`]; the path counter is armed either way.
+///
+/// `PHASES` holds an accumulator exactly when `ARMED` is set, so a search
+/// that does not want attribution touches none: the production path writes
+/// one flag, records one path counter at [`finish`], and allocates nothing.
+pub(crate) fn begin(attribution: bool) -> SearchScope {
+    let previous_armed = ARMED.with(|armed| armed.replace(attribution));
+    let previous_phases = if attribution {
+        PHASES.with(|cell| cell.replace(Some(Phases::default())))
+    } else if previous_armed {
+        // A search that does not want attribution must not inherit the
+        // accumulator of an enclosing one.
+        PHASES.with(|cell| cell.take())
+    } else {
+        None
+    };
+    let previous_served = SERVED.with(|cell| cell.replace(None));
+    SearchScope {
+        previous_armed,
+        armed: attribution,
+        previous_phases,
+        previous_served,
+    }
 }
 
 impl Drop for SearchScope {
     fn drop(&mut self) {
-        PHASES.with(|cell| cell.replace(self.0.take()));
+        ARMED.with(|armed| armed.set(self.previous_armed));
+        // Neither this scope nor the enclosing one armed an accumulator, so
+        // there is none to put back: the production path skips the write.
+        if self.armed || self.previous_armed {
+            let phases = self.previous_phases.take();
+            PHASES.with(|cell| cell.replace(phases));
+        }
+        SERVED.with(|cell| cell.set(self.previous_served));
     }
-}
-
-/// The accumulators collected by the search that just ran.
-pub(crate) fn collected() -> Option<Phases> {
-    PHASES.with(|cell| cell.borrow().clone())
 }
 
 /// Name the path that is about to run, so every phase and every refusal of
@@ -288,12 +367,18 @@ pub(crate) fn enter_path(path: SearchPath) {
 
 /// Name the path that answered the request.
 pub(crate) fn served(path: SearchPath) {
-    with_phases(|phases| phases.served = Some(path));
+    SERVED.with(|cell| cell.set(Some(path)));
 }
 
 /// Count one refusal of the path currently executing.
 pub(crate) fn fallback(reason: FallbackReason) {
-    let path = current_path().map_or(UNKNOWN_PATH, SearchPath::as_str);
+    // One flag read for the whole refusal; `current_path` would read it again.
+    if !enabled() {
+        return;
+    }
+    let path = PHASES
+        .with(|cell| cell.borrow().as_ref().and_then(|phases| phases.current))
+        .map_or(UNKNOWN_PATH, SearchPath::as_str);
     metrics::counter!(
         "surch_search_fallback_total",
         "path" => path,
@@ -315,8 +400,9 @@ pub(crate) struct PhaseTimer {
 }
 
 impl PhaseTimer {
-    /// Start timing `phase` under the path currently entered; discarded when
-    /// no search is running on this thread.
+    /// Start timing `phase` under the path currently entered; discarded — and
+    /// without reading the clock — when no attributed search is running.
+    #[inline]
     pub(crate) fn start(phase: Phase) -> Self {
         Self {
             armed: current_path().map(|path| (Instant::now(), path.index())),
@@ -357,38 +443,6 @@ fn add_phase_ns(phase: Phase, path: usize, ns: u64) {
         };
         slot[path] = slot[path].saturating_add(ns);
     });
-}
-
-/// The two legacy phase timers of the campaign (`surch_score_ctx_load_us`,
-/// `surch_fuzzy_expand_us`), kept with their names and `f64` microsecond
-/// units so existing panels and the fuzzy profile keep reading them.
-pub(crate) struct SearchPhaseTimer {
-    start: Option<Instant>,
-    field: fn(&mut Phases) -> &mut f64,
-}
-
-impl SearchPhaseTimer {
-    pub(crate) fn start(field: fn(&mut Phases) -> &mut f64) -> Self {
-        let active = PHASES.with(|cell| cell.borrow().is_some());
-        Self {
-            start: active.then(Instant::now),
-            field,
-        }
-    }
-
-    pub(crate) fn fuzzy_expand() -> Self {
-        Self::start(|work| &mut work.fuzzy_expand_us)
-    }
-}
-
-impl Drop for SearchPhaseTimer {
-    fn drop(&mut self) {
-        let Some(start) = self.start else {
-            return;
-        };
-        let us = start.elapsed().as_secs_f64() * 1e6;
-        with_phases(|phases| *(self.field)(phases) += us);
-    }
 }
 
 /// The number of candidates a resolver returned (after restriction).
@@ -496,6 +550,13 @@ pub(crate) struct RecallTimer {
 /// Start (or nest into) the candidate resolution of the path currently
 /// entered.
 pub(crate) fn start_recall() -> RecallTimer {
+    if !enabled() {
+        return RecallTimer {
+            start: None,
+            outermost: false,
+            entered: false,
+        };
+    }
     PHASES.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(phases) = borrow.as_mut() else {
@@ -549,18 +610,27 @@ impl Drop for RecallTimer {
 /// Emit every series of the search that just ran. Called once per request,
 /// before the response is handed back, so a request that ends in an error
 /// still reports what it measured (`path="error"`).
-pub(crate) fn flush(phases: &Phases, decoded: PostingsDecodeWork) {
-    // Legacy series: same names, same units, same unconditional recording.
-    metrics::histogram!("surch_score_ctx_load_us").record(phases.score_ctx_load_us);
-    metrics::histogram!("surch_fuzzy_expand_us").record(phases.fuzzy_expand_us);
-    metrics::histogram!("surch_postings_decoded").record(decoded.postings as f64);
-    metrics::histogram!("surch_blocks_decoded").record(decoded.blocks as f64);
-
-    match phases.served {
-        Some(path) => count_served(path.as_str()),
-        None => count_served("error"),
+///
+/// `surch_search_path_total` is emitted before the switch is consulted: it is
+/// the one attribution series that survives `SURCH_PHASE_METRICS` being off.
+/// With the switch off nothing else is recorded here — the pre-existing
+/// `surch_score_ctx_load_us`, `surch_fuzzy_expand_us`, `surch_postings_decoded`
+/// and `surch_blocks_decoded` keep being recorded by their own call sites, as
+/// before Lot 0b.
+pub(crate) fn finish(timing: PostingsDecodeTiming) {
+    let served = SERVED.with(|cell| cell.replace(None));
+    count_served(served.map_or("error", SearchPath::as_str));
+    if !enabled() {
+        return;
     }
+    let Some(phases) = PHASES.with(|cell| cell.borrow().clone()) else {
+        return;
+    };
+    finish_phases(&phases, timing);
+}
 
+/// The attribution series of one measured request, and nothing else.
+fn finish_phases(phases: &Phases, timing: PostingsDecodeTiming) {
     for path in SearchPath::ALL {
         let index = path.index();
         let label = path.as_str();
@@ -628,8 +698,8 @@ pub(crate) fn flush(phases: &Phases, decoded: PostingsDecodeWork) {
         "",
         phases.fuzzy_tokens_intersect_ns,
     );
-    record_ns("surch_dbg_postings_decode_us", "", decoded.decode_ns);
-    record_ns("surch_dbg_postings_validate_us", "", decoded.validate_ns);
+    record_ns("surch_dbg_postings_decode_us", "", timing.decode_ns);
+    record_ns("surch_dbg_postings_validate_us", "", timing.validate_ns);
 }
 
 fn count_served(path: &'static str) {
@@ -661,9 +731,13 @@ fn record_count(name: &'static str, path: &'static str, count: u64) {
 pub(crate) struct FuzzyStepTimer(Option<(Instant, FuzzyStep)>);
 
 impl FuzzyStepTimer {
+    #[inline]
     pub(crate) fn start(step: FuzzyStep) -> Self {
-        let active = PHASES.with(|cell| cell.borrow().is_some());
-        Self(active.then(|| (Instant::now(), step)))
+        Self(if enabled() {
+            Some((Instant::now(), step))
+        } else {
+            None
+        })
     }
 }
 
@@ -673,5 +747,58 @@ impl Drop for FuzzyStepTimer {
             let ns = start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
             add_fuzzy_step(step, ns);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Switch OFF (the production default): nothing is armed, so no timer can
+    /// read a clock and no accumulator exists. The path counter does not
+    /// depend on it.
+    #[test]
+    fn switch_off_arms_nothing() {
+        let scope = begin(false);
+        assert!(!enabled());
+        assert!(current_path().is_none());
+        // A path entered while OFF is not remembered: `enter_path` must not
+        // allocate an accumulator to hold it.
+        enter_path(SearchPath::General);
+        assert!(current_path().is_none());
+        assert!(PHASES.with(|cell| cell.borrow().is_none()));
+        drop(scope);
+        assert!(!enabled());
+    }
+
+    /// Switch ON: the accumulator exists, the entered path is remembered, and
+    /// dropping the scope restores the previous (unarmed) state.
+    #[test]
+    fn switch_on_arms_the_accumulator_and_restores_it() {
+        let scope = begin(true);
+        assert!(enabled());
+        assert!(PHASES.with(|cell| cell.borrow().is_some()));
+        enter_path(SearchPath::TopkFieldSort);
+        assert_eq!(current_path(), Some(SearchPath::TopkFieldSort));
+        drop(scope);
+        assert!(!enabled());
+        assert!(PHASES.with(|cell| cell.borrow().is_none()));
+    }
+
+    /// A search that does not ask for attribution must not inherit the
+    /// accumulator of an enclosing one.
+    #[test]
+    fn a_disabled_search_shadows_an_enabled_one() {
+        let outer = begin(true);
+        enter_path(SearchPath::General);
+        assert!(enabled());
+        let inner = begin(false);
+        assert!(!enabled());
+        assert!(current_path().is_none());
+        drop(inner);
+        assert!(enabled());
+        assert_eq!(current_path(), Some(SearchPath::General));
+        drop(outer);
+        assert!(!enabled());
     }
 }
