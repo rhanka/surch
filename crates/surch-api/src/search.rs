@@ -1375,6 +1375,41 @@ fn range_ordinal_disabled() -> bool {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// CPU lot 7: test-only switch (per thread) that turns the fold of an
+    /// all-required `should` pool into the eager cost-ordered pool off, so a
+    /// test can compare one index against the pre-lot resolution.
+    static MSM_CONJUNCTION_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// CPU lot 7: test-only count of the bools the fold answered (thread
+    /// local). A shape the preconditions reject resolves exactly as main did,
+    /// so parity alone cannot prove the fold declined — this can.
+    static MSM_CONJUNCTION_FOLDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_msm_conjunction_disabled_for_test(disabled: bool) {
+    MSM_CONJUNCTION_DISABLED.with(|cell| cell.set(disabled));
+}
+
+/// Test-only: how many bools the fold answered since the last call (thread
+/// local).
+#[cfg(test)]
+pub(crate) fn take_msm_conjunction_folds_for_test() -> u64 {
+    MSM_CONJUNCTION_FOLDS.with(|cell| cell.replace(0))
+}
+
+fn msm_conjunction_disabled() -> bool {
+    #[cfg(test)]
+    {
+        MSM_CONJUNCTION_DISABLED.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+#[cfg(test)]
 #[path = "search_cost_led_main.rs"]
 mod search_cost_led_main;
 
@@ -1868,6 +1903,127 @@ fn estimate_clause_cost(
     }
 }
 
+/// CPU lot 7 — fold an all-required `should` pool into the eager pool.
+///
+/// A `bool` whose `minimum_should_match` equals `should.len()` requires every
+/// `should` clause, so its candidate set IS the intersection of those clauses —
+/// exactly what the eager loop of [`bool_generic_candidates`] already computes
+/// for `must`/`filter`: order the clauses by [`estimate_clause_cost`],
+/// materialise the cheapest against the incoming `within`, then resolve each
+/// later clause with `within = running`. Folding the all-required `should`
+/// clauses into that pool is what makes the expensive side of matchID's
+/// `bool{minimum_should_match: 2, should: [fuzzy, match]}` cheap: the rare
+/// sibling materialises first, and lot 6b then serves the fuzzy clause from its
+/// selective probes instead of decoding a dense union.
+///
+/// The preconditions are strict, and any of them failing returns `Ok(None)` so
+/// the caller runs the pre-lot resolution verbatim:
+///
+/// - `should` is non-empty, `minimum_should_match == should.len()` (the
+///   EFFECTIVE value the parser clamps) and `must_not` is empty, whose clauses
+///   this resolver never applies;
+/// - no pooled clause is a term scan or an out-of-window exact prefix, so the
+///   scan-last ordering of the eager loop keeps its invariants;
+/// - every pooled clause is orderable ([`orderable_postings_leaf`]: a `term`,
+///   `match` or `fuzzy{or}` leaf, an exact prefix, a `function_score` unwrap, or
+///   the `bool{minimum_should_match: 0, must_not: []}` wrapper the parser puts
+///   around a boosted clause — the matchID sub-bool), has a provably exact
+///   match set ([`candidate_set_is_exact`]) and a known cost
+///   ([`estimate_clause_cost`] of its LEAF: the wrapper itself costs nothing);
+/// - at least two clauses are pooled.
+///
+/// Exactness holds because intersection is commutative and every restricted
+/// resolution returns exactly its clause's matches inside `within`: the ids,
+/// the `total`, the hit order and every `_score` bit are the pre-lot ones.
+/// Scoring is untouched — the expansions costing caches are the ones the
+/// scoring context reuses.
+#[allow(clippy::too_many_arguments)]
+fn msm_conjunction_candidates(
+    ctx: &CandidateCtx<'_>,
+    must: &[SearchQuery],
+    filter: &[SearchQuery],
+    must_not: &[SearchQuery],
+    should: &[SearchQuery],
+    minimum_should_match: u32,
+    within: Option<&[u32]>,
+) -> Result<Option<Candidates>, OpenSearchError> {
+    if msm_conjunction_disabled()
+        || should.is_empty()
+        || minimum_should_match as usize != should.len()
+        || !must_not.is_empty()
+    {
+        return Ok(None);
+    }
+    let mut pool: Vec<&SearchQuery> = Vec::with_capacity(must.len() + filter.len() + should.len());
+    for clause in must.iter().chain(filter).chain(should) {
+        // A `match_all` required clause restricts nothing and is not orderable:
+        // it keeps the pre-lot resolution, which skips it.
+        if matches!(clause, SearchQuery::MatchAll { .. })
+            || contains_term_scan(clause)
+            || is_out_of_window_exact_prefix(ctx, clause)
+            || !candidate_set_is_exact(clause, ctx)
+        {
+            return Ok(None);
+        }
+        pool.push(clause);
+    }
+    if pool.len() < 2 {
+        return Ok(None);
+    }
+    // Cost every pooled clause from its orderable leaf — dictionary counts
+    // only, never a postings decode. One clause without a price keeps the
+    // pre-lot resolution.
+    let costs = ctx.state.with_search_reader(ctx.index, |reader| {
+        let reader = reader?;
+        pool.iter()
+            .map(|clause| {
+                let leaf = orderable_postings_leaf(ctx, clause)?;
+                estimate_clause_cost(ctx, &reader, leaf)
+            })
+            .collect::<Option<Vec<u64>>>()
+    });
+    let Some(costs) = costs else {
+        return Ok(None);
+    };
+    // Cheapest first, written order on a tie — the order the eager loop's
+    // `sort_by_cached_key` gives its group.
+    let mut order: Vec<usize> = (0..pool.len()).collect();
+    order.sort_by_key(|&index| (costs[index], index));
+
+    let mut exact = true;
+    let mut running: Option<Vec<u32>> = None;
+    for &index in &order {
+        let Some(candidates) = posting_candidates(ctx, pool[index], running.as_deref().or(within))?
+        else {
+            // Every pooled clause is orderable, so this cannot happen; decline
+            // to the pre-lot resolution rather than publish a partial
+            // intersection.
+            return Ok(None);
+        };
+        exact &= candidates.exact;
+        running = Some(match running.take() {
+            Some(previous) => sorted_intersection(&previous, &candidates.ids),
+            None => candidates.ids,
+        });
+        if running.as_ref().is_some_and(Vec::is_empty) {
+            // Every pooled clause is a superset of its matches inside
+            // `within`: an empty intersection is exact.
+            return Ok(Some(folded_conjunction(Vec::new(), true)));
+        }
+    }
+    // Every pooled clause resolved, so `running` is the intersection of the
+    // whole pool — the set the pre-lot resolution computed clause by clause.
+    Ok(Some(folded_conjunction(running.unwrap_or_default(), exact)))
+}
+
+/// The candidate set the all-required `should` fold publishes, counted for the
+/// tests and a plain construction in production.
+fn folded_conjunction(ids: Vec<u32>, exact: bool) -> Candidates {
+    #[cfg(test)]
+    MSM_CONJUNCTION_FOLDS.with(|cell| cell.set(cell.get().saturating_add(1)));
+    Candidates { ids, exact }
+}
+
 /// Sort consecutive exact postings clauses by estimated cardinality. Their
 /// final intersection supplies the same input to the next clause as written
 /// order. Keep main's phase ordering and inputs for all other resolutions,
@@ -1882,6 +2038,20 @@ fn bool_generic_candidates(
     minimum_should_match: u32,
     within: Option<&[u32]>,
 ) -> Result<Option<Candidates>, OpenSearchError> {
+    // CPU lot 7: an all-required `should` pool is a conjunction, so it joins
+    // the eager pool below instead of being resolved clause by clause against
+    // the same `within`.
+    if let Some(candidates) = msm_conjunction_candidates(
+        ctx,
+        must,
+        filter,
+        must_not,
+        should,
+        minimum_should_match,
+        within,
+    )? {
+        return Ok(Some(candidates));
+    }
     let mut exact = must_not.is_empty();
     let mut used_postings = false;
     let should_restricts = !should.is_empty() && minimum_should_match >= 1;
@@ -2763,6 +2933,10 @@ mod score_demand_tests;
 #[cfg(test)]
 #[path = "search_fuzzy_union_tests.rs"]
 mod fuzzy_union_tests;
+
+#[cfg(test)]
+#[path = "search_msm_conjunction_tests.rs"]
+mod msm_conjunction_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "search_fuzzy_disk_profile.rs"]
