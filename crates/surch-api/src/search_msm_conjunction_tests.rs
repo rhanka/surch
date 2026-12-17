@@ -799,6 +799,56 @@ fn scrape_with(state: AppState, body: Value) -> String {
     handle.render()
 }
 
+/// Compare shares from the same request, never elapsed times across runs.
+/// The dense visitor validates inline. Two checked scoring reads exercise
+/// the separate validation clock in count-only scopes like pooled clauses.
+#[test]
+fn folded_decode_time_is_part_of_the_request_total() {
+    let state = fixture(Layout::Disk);
+    let query = query_of(search_body(dense_pair_query()));
+    let measure = || {
+        let _scope = search_phases::begin(true);
+        take_msm_conjunction_folds_for_test();
+        let ((recall, scoring), total, timing) = PostingsDecodeWork::measure_profiled(true, || {
+            let (candidates, work, recall) =
+                PostingsDecodeWork::measure_profiled(true, || candidates_of(&state, &query));
+            assert_eq!(candidates.ids, expected_dense_pair_matches());
+            assert!(work.blocks > 0 && recall.decode_ns > 0);
+            let scoring = ["commun", "commune"].map(|term| {
+                let (_, _, share) = PostingsDecodeWork::measure_profiled(false, || {
+                    state.with_search_reader(INDEX, |reader| {
+                        reader
+                            .unwrap()
+                            .decode_term_for_scoring_checked("PRENOMS", term)
+                            .unwrap()
+                            .unwrap()
+                    })
+                });
+                assert!(share.decode_ns > 0 && share.validate_ns > 0);
+                share
+            });
+            (recall, scoring)
+        });
+        let [a, b] = scoring;
+        assert_eq!(
+            timing.decode_ns,
+            recall.decode_ns + a.decode_ns + b.decode_ns
+        );
+        assert_eq!(
+            timing.validate_ns,
+            recall.validate_ns + a.validate_ns + b.validate_ns
+        );
+        (
+            take_msm_conjunction_folds_for_test(),
+            total.blocks,
+            total.postings,
+        )
+    };
+    let (folds, blocks, postings) = measure();
+    assert_eq!(folds, 1);
+    assert_eq!(without_conjunction(measure), (0, blocks, postings));
+}
+
 /// One fold, five counters: the cheap side's price, the expensive side's, the
 /// set the cheap side left in play, the expansion terms the restricted side
 /// walked and the postings blocks the conjunction decoded. With the switch OFF
