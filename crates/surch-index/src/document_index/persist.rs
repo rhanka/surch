@@ -307,10 +307,12 @@ impl DocumentIndex {
         cache: &SegmentPersistCache,
         next_file_id: &mut u64,
     ) -> Result<(Vec<PersistedSegment>, SegmentPersistCache)> {
-        debug_assert!(
-            !self.terms_dirty,
-            "persist_segments requires a materialized term dictionary"
-        );
+        if self.merge_pending || self.terms_dirty {
+            return Err(PersistError::corrupt(
+                dir,
+                "cannot publish an unsealed index or an aborted merge",
+            ));
+        }
         let mut persisted = Vec::with_capacity(self.segments.len());
         let mut next_cache = SegmentPersistCache::default();
         for segment in &self.segments {
@@ -338,6 +340,16 @@ impl DocumentIndex {
                                 .trim_to_written()
                                 .map_err(|source| PersistError::io(path, source))?;
                             Some((path.to_path_buf(), store.bytes_written()))
+                        }
+                        None if segment
+                            .subfield_values
+                            .values()
+                            .any(|column| column.disk.is_some()) =>
+                        {
+                            return Err(PersistError::corrupt(
+                                dir,
+                                "spilled columns have no segment",
+                            ));
                         }
                         None => None,
                     };
@@ -1061,9 +1073,9 @@ mod tests {
             index
                 .add_documents_with_mapping_deferred(docs, &mapping)
                 .expect("chunk indexes");
-            index.maybe_flush_by_budget();
+            index.maybe_flush_by_budget().unwrap();
         }
-        index.materialize_terms_and_finalize_postings();
+        index.materialize_terms_and_finalize_postings().unwrap();
         index
     }
 
@@ -1167,7 +1179,7 @@ mod tests {
                 index
                     .add_documents_with_mapping_deferred(docs, &mapping())
                     .unwrap();
-                index.maybe_flush_by_budget();
+                index.maybe_flush_by_budget().unwrap();
             }
             assert_eq!(index.segment_count(), 3);
             index
@@ -1216,7 +1228,15 @@ mod tests {
             std::mem::swap(&mut index.segments[1], &mut copy.segments[1]);
             let sources = index.segments.to_vec();
             index.set_merge_fanin_override(2);
-            index.maybe_merge_after_seal();
+            let error = index.maybe_merge_after_seal().unwrap_err();
+            use crate::document_index::MergeError;
+            match fault {
+                "subfield" | "code" => assert!(matches!(error, MergeError::Subfield(_))),
+                _ => assert!(matches!(error, MergeError::Postings { .. })),
+            }
+            assert!(index
+                .persist_segments(&dir, &SegmentPersistCache::default(), &mut 100)
+                .is_err());
             assert_eq!(
                 index.segment_count(),
                 sources.len(),
@@ -1230,7 +1250,7 @@ mod tests {
             assert_eq!(fingerprint(&index), expected);
             assert_eq!(snapshot(), original);
             assert_eq!(fingerprint(&reopen(&dir, &files).unwrap().0), expected);
-            index.maybe_merge_after_seal();
+            index.maybe_merge_after_seal().unwrap();
             assert_eq!(index.segment_count(), 2);
             assert_eq!(
                 index
@@ -1256,6 +1276,14 @@ mod tests {
             abort("late");
         }
         #[test]
+        fn late_block_decode_error() {
+            abort("decode");
+        }
+        #[test]
+        fn corrupted_block_directory() {
+            abort("directory");
+        }
+        #[test]
         fn read_failed() {
             abort("read");
         }
@@ -1277,10 +1305,71 @@ mod tests {
         }
 
         #[test]
+        fn later_failure_rolls_back_an_entire_cascade() {
+            let mut index = fixture(false);
+            // A size cap selects two independent runs, leftmost first.
+            for first in [1024, 1536] {
+                let docs = (first..first + 512)
+                    .map(|id| (id, vec![("BODY".to_owned(), "commun".to_owned())]))
+                    .collect::<Vec<_>>();
+                index
+                    .add_documents_with_mapping_deferred(docs, &mapping())
+                    .unwrap();
+                index.maybe_flush_by_budget().unwrap();
+            }
+            let good = index.segments[3].clone();
+            Arc::make_mut(&mut index.segments[3])
+                .terms
+                .test_remove_postings_segment();
+            index.set_merge_max_docs_override(Some(1024));
+            index.set_merge_fanin_override(2);
+            let original = index.segments.to_vec();
+            assert!(index.materialize_terms_and_finalize_postings().is_err());
+            assert_eq!(index.segment_count(), original.len());
+            assert!(original[..4]
+                .iter()
+                .zip(index.segments.iter())
+                .all(|(a, b)| Arc::ptr_eq(a, b)));
+            index.segments[3] = good;
+            index.materialize_terms_and_finalize_postings().unwrap();
+            assert_eq!(index.segment_count(), 3);
+            assert!(!index.merge_pending());
+        }
+
+        #[test]
+        fn short_spills_cannot_be_zero_extended_at_publication() {
+            for subfield in [false, true] {
+                let dir = scratch("short-spill");
+                let index = fixture(false);
+                let segment = &index.segments[1];
+                let path = if subfield {
+                    segment
+                        .subfield_segment
+                        .as_ref()
+                        .unwrap()
+                        .backing_path()
+                        .unwrap()
+                        .to_owned()
+                } else {
+                    postings_file_for_persist(&segment.terms)
+                        .unwrap()
+                        .unwrap()
+                        .0
+                };
+                std::fs::write(&path, []).unwrap();
+                assert!(index
+                    .persist_segments(&dir, &SegmentPersistCache::default(), &mut 1)
+                    .is_err());
+                assert_eq!(std::fs::metadata(path).unwrap().len(), 0);
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
+
+        #[test]
         fn absent_term_keeps_every_document() {
             let mut index = fixture(false);
             index.set_merge_fanin_override(2);
-            index.maybe_merge_after_seal();
+            index.maybe_merge_after_seal().unwrap();
             assert_eq!(index.segment_count(), 2);
             for (term, count) in [("commun", 1024), ("unique", 512)] {
                 assert_eq!(

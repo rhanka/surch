@@ -3290,6 +3290,7 @@ dependencies = [
  "blake3",
  "constant_time_eq",
  "fst",
+ "metrics",
  "rayon",
  "serde_json",
  "surch-analysis",
