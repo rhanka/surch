@@ -27,7 +27,7 @@ use crate::state::fuzzy_union::UnionRegimeCounts;
 use crate::state::{
     take_union_regimes_for_test, DocumentWriteOperation, DocumentWriteOutcome, DocumentWriteResult,
 };
-use surch_index::mapping::{FieldMapping, FieldType};
+use surch_index::mapping::{FieldMapping, FieldPrefixes, FieldType};
 
 const INDEX: &str = "msm-conjunction";
 const DOCS: usize = 4096;
@@ -92,6 +92,7 @@ fn source(id: usize) -> Value {
         "NOM": nom(id),
         "tag": if id.is_multiple_of(64) { "keep" } else { "drop" },
         "year": 1950 + (id % 60),
+        "date": format!("{}0101", 1950 + (id % 60)),
     })
 }
 
@@ -107,6 +108,12 @@ fn mapping() -> IndexMapping {
     mapping.set_field_mapping("NOM", nom);
     mapping.set_field_mapping("tag", FieldMapping::new(FieldType::Keyword, None));
     mapping.set_field_mapping("year", FieldMapping::new(FieldType::Integer, None));
+    let mut date = FieldMapping::new(FieldType::Text, None);
+    date.index_prefixes = Some(FieldPrefixes {
+        min_chars: 2,
+        max_chars: 3,
+    });
+    mapping.set_field_mapping("date", date);
     mapping
 }
 
@@ -615,6 +622,82 @@ fn the_matchid_nested_shape_is_unchanged() {
                 "{layout:?}, {name}: the nested conjunctions keep the candidate set"
             );
         }
+    }
+}
+
+/// Check the decision separately from parity. Both paths must return the
+/// same candidates and scores even when the fold is required to decline.
+fn assert_fold_decision(state: &AppState, query: Value, expected: bool) {
+    let body = search_body(query);
+    let parsed = query_of(body.clone());
+    take_msm_conjunction_folds_for_test();
+    let candidates = candidates_of(state, &parsed);
+    assert_eq!(
+        take_msm_conjunction_folds_for_test(),
+        u64::from(expected),
+        "{body}"
+    );
+    assert!(candidates.exact && !candidates.ids.is_empty(), "{body}");
+    assert_eq!(
+        candidates.ids,
+        without_conjunction(|| candidates_of(state, &parsed).ids),
+        "{body}"
+    );
+    let context = body.to_string();
+    let hits = hits_of(state, body.clone());
+    assert_same_hits(
+        &hits,
+        &without_conjunction(|| hits_of(state, body.clone())),
+        &context,
+    );
+    assert_same_hits(
+        &hits,
+        &with_main_candidates(|| hits_of(state, body)),
+        &context,
+    );
+}
+
+#[test]
+fn fold_decision_respects_prefix_window_through_function_score() {
+    for layout in LAYOUTS {
+        let state = fixture(layout);
+        for (value, expected) in [("195", true), ("1950", false)] {
+            let prefix = json!({"prefix": {"date": value}});
+            let wrapped = json!({"function_score": {"query": prefix, "boost": 2}});
+            for clause in [prefix, wrapped] {
+                let mut query = pair_query();
+                query["bool"]["should"][1] = clause;
+                assert_fold_decision(&state, query, expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn fold_decision_uses_the_parsed_minimum_should_match() {
+    let state = fixture(Layout::Disk);
+    for (raw, effective) in [
+        (json!("100%"), 2),
+        (json!("50%"), 1),
+        (json!(-1), 1),
+        (json!("-50%"), 1),
+        // A strictly negative integer always drops at least one clause.
+        // This negative percentage is small enough that the parser's f64
+        // subtraction rounds back to two before it takes the floor.
+        (json!("-0.000000000000001%"), 2),
+    ] {
+        let mut query = pair_query();
+        query["bool"]["minimum_should_match"] = raw;
+        let SearchQuery::Bool {
+            minimum_should_match,
+            should,
+            ..
+        } = query_of(search_body(query.clone()))
+        else {
+            panic!("expected a bool query");
+        };
+        assert_eq!(minimum_should_match, effective, "{query}");
+        assert_fold_decision(&state, query, effective as usize == should.len());
     }
 }
 
