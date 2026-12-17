@@ -1134,6 +1134,168 @@ mod tests {
         Ok(reopened)
     }
 
+    #[cfg(unix)]
+    mod merge_integrity {
+        use super::*;
+
+        fn fixture(resident_descriptors: bool) -> DocumentIndex {
+            let mut index = DocumentIndex::new();
+            index.set_flush_budget_bytes_override(Some(1));
+            index.set_postings_disk_enabled(true);
+            index.set_merge_fanin_override(0);
+            index.set_merge_max_docs_override(None);
+            if resident_descriptors {
+                index.set_p2_integrity_max_bytes_for_test(0);
+            }
+            for first in [0, 512] {
+                let docs = (first..first + 512)
+                    .map(|id| {
+                        let body = if first == 0 {
+                            "commun unique"
+                        } else {
+                            "commun"
+                        };
+                        (
+                            id,
+                            vec![
+                                ("BODY".to_owned(), body.to_owned()),
+                                ("NOM".to_owned(), "Martin".to_owned()),
+                            ],
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                index
+                    .add_documents_with_mapping_deferred(docs, &mapping())
+                    .unwrap();
+                index.maybe_flush_by_budget();
+            }
+            assert_eq!(index.segment_count(), 3);
+            index
+        }
+
+        fn abort(fault: &str) {
+            let dir = scratch(fault);
+            let resident = matches!(fault, "count" | "payload");
+            let mut index = fixture(resident);
+            let expected = fingerprint(&index);
+            let (files, _) = persist(&index, &dir, &SegmentPersistCache::default(), &mut 1);
+            let snapshot = || {
+                std::fs::read_dir(&dir)
+                    .unwrap()
+                    .map(|entry| {
+                        let path = entry.unwrap().path();
+                        let bytes = std::fs::read(&path).unwrap();
+                        (path, bytes)
+                    })
+                    .collect::<BTreeMap<_, _>>()
+            };
+            let original = snapshot();
+            // Committed files are hard links. Give only the merge reader a
+            // damaged copy, so the test itself never edits the generation.
+            let mut copy = fixture(resident);
+            let source = Arc::make_mut(&mut copy.segments[1]);
+            match fault {
+                "subfield" | "code" => {
+                    let path = source
+                        .subfield_segment
+                        .as_ref()
+                        .unwrap()
+                        .backing_path()
+                        .unwrap();
+                    let disk = source.subfield_values["NOM.raw"].disk.unwrap();
+                    let mut bytes = std::fs::read(path).unwrap();
+                    if fault == "code" {
+                        bytes[disk.codes_base as usize] = 42;
+                    } else {
+                        bytes.truncate(disk.codes_base as usize);
+                    }
+                    std::fs::write(path, bytes).unwrap();
+                }
+                _ => source.terms.test_damage_merge_source(fault),
+            }
+            std::mem::swap(&mut index.segments[1], &mut copy.segments[1]);
+            let sources = index.segments.to_vec();
+            index.set_merge_fanin_override(2);
+            index.maybe_merge_after_seal();
+            assert_eq!(
+                index.segment_count(),
+                sources.len(),
+                "published after {fault}"
+            );
+            assert!(sources
+                .iter()
+                .zip(index.segments.iter())
+                .all(|(a, b)| Arc::ptr_eq(a, b)));
+            std::mem::swap(&mut index.segments[1], &mut copy.segments[1]);
+            assert_eq!(fingerprint(&index), expected);
+            assert_eq!(snapshot(), original);
+            assert_eq!(fingerprint(&reopen(&dir, &files).unwrap().0), expected);
+            index.maybe_merge_after_seal();
+            assert_eq!(index.segment_count(), 2);
+            assert_eq!(
+                index
+                    .decode_from_segment_checked("BODY", "commun")
+                    .unwrap()
+                    .unwrap()
+                    .0,
+                (0..1024).collect::<Vec<_>>()
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[test]
+        fn descriptor_corrupt() {
+            abort("descriptor");
+        }
+        #[test]
+        fn payload_truncated() {
+            abort("payload");
+        }
+        #[test]
+        fn late_block_corrupt() {
+            abort("late");
+        }
+        #[test]
+        fn read_failed() {
+            abort("read");
+        }
+        #[test]
+        fn segment_missing() {
+            abort("missing");
+        }
+        #[test]
+        fn count_hides_suffix() {
+            abort("count");
+        }
+        #[test]
+        fn spilled_column_unreadable() {
+            abort("subfield");
+        }
+        #[test]
+        fn spilled_code_invalid() {
+            abort("code");
+        }
+
+        #[test]
+        fn absent_term_keeps_every_document() {
+            let mut index = fixture(false);
+            index.set_merge_fanin_override(2);
+            index.maybe_merge_after_seal();
+            assert_eq!(index.segment_count(), 2);
+            for (term, count) in [("commun", 1024), ("unique", 512)] {
+                assert_eq!(
+                    index
+                        .decode_from_segment_checked("BODY", term)
+                        .unwrap()
+                        .unwrap()
+                        .0,
+                    (0..count).collect::<Vec<_>>()
+                );
+            }
+            assert_eq!(index.live_doc_count(), 1024);
+        }
+    }
+
     #[test]
     fn a_zero_only_norms_column_reopens_empty() {
         assert!(reopened_doc_len_column(vec![0; 4096]).is_empty());
