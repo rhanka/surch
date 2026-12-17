@@ -2004,7 +2004,7 @@ fn msm_conjunction_candidates(
     for (position, &index) in order.iter().enumerate() {
         let restricted = running.as_deref().or(within);
         let Some((candidates, terms, decoded)) =
-            resolve_pooled_clause(ctx, pool[index], restricted, attributed, position > 0)?
+            resolve_pooled_clause(ctx, pool[index], restricted, attributed)?
         else {
             // Every pooled clause is orderable, so this cannot happen; decline
             // to the pre-lot resolution rather than publish a partial
@@ -2044,20 +2044,19 @@ fn msm_conjunction_candidates(
 
 /// One pooled clause of a folded conjunction, plus the work CPU lot 7.2
 /// attributes to the conjunction when the request asked for it: `terms` is the
-/// number of fuzzy expansion terms the clause resolved (`0` for the cheapest
-/// clause, whose expansions nothing restricts, and for a non-fuzzy clause),
-/// `blocks` the postings blocks it decoded.
+/// number of fuzzy expansion terms resolved with a restriction, including
+/// the first clause when it inherits `within` from its parent. `blocks` counts
+/// the postings blocks the clause decoded.
 fn resolve_pooled_clause(
     ctx: &CandidateCtx<'_>,
     clause: &SearchQuery,
     within: Option<&[u32]>,
     attributed: bool,
-    restricted: bool,
 ) -> Result<Option<(Candidates, u64, u64)>, OpenSearchError> {
     if !attributed {
         return Ok(posting_candidates(ctx, clause, within)?.map(|candidates| (candidates, 0, 0)));
     }
-    let terms = if restricted {
+    let terms = if within.is_some() {
         fuzzy_leaf_terms(ctx, clause)
     } else {
         0

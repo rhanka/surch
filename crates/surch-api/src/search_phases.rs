@@ -535,9 +535,8 @@ pub(crate) struct MsmConjunctionWork {
     /// Ids the cheapest clause left in play. Zero means the conjunction was
     /// answered empty without resolving the later clauses at all.
     pub(crate) cheap_ids: u64,
-    /// Fuzzy expansion terms the clauses AFTER the first resolved with
-    /// `within = |cheap|`: one probed term list each where lot 6b picks the
-    /// selective regime, the same terms read whole where it does not.
+    /// Fuzzy expansion terms resolved within the parent's restriction or
+    /// the running intersection, whether probed or read whole.
     pub(crate) probe_terms: u64,
     /// Postings blocks the conjunction decoded, all its clauses together.
     pub(crate) blocks: u64,
