@@ -1,0 +1,716 @@
+//! CPU lot 7 RED: a `bool` whose `should` clauses are ALL required
+//! (`minimum_should_match == should.len()`) is a plain conjunction, so its
+//! clauses join the eager cost-ordered candidate pool of
+//! [`super::bool_generic_candidates`] instead of being resolved one after the
+//! other against the same `within`: the cheapest clause materialises first,
+//! every later clause resolves with `within = running`, and the expensive
+//! fuzzy side therefore reaches lot 6b's selective probes as soon as the cheap
+//! side is small.
+//!
+//! Nothing here is allowed to change observably. Intersection is commutative,
+//! so the matched set, the `total`, the hit order and the `_score` bits must
+//! equal the pre-lot resolution, which this file drives three times:
+//!
+//! - with the fold's test kill-switch on (the pre-lot code verbatim),
+//! - with the fold on (the production path),
+//! - through the frozen `main` resolver ([`super::search_cost_led_main`]), an
+//!   independent copy of the pre-lot resolver the Lot 1 differential tests
+//!   already use.
+//!
+//! The fixture mirrors [`super::search_fuzzy_union_tests`]: the same
+//! RAM / disk / multi-segment layouts over one synthetic corpus, with the
+//! oracle recomputed from the rule that writes the documents, never from the
+//! index.
+
+use super::*;
+use crate::state::fuzzy_union::UnionRegimeCounts;
+use crate::state::{
+    take_union_regimes_for_test, DocumentWriteOperation, DocumentWriteOutcome, DocumentWriteResult,
+};
+use surch_index::mapping::{FieldMapping, FieldType};
+
+const INDEX: &str = "msm-conjunction";
+const DOCS: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Layout {
+    Ram,
+    Disk,
+    MultiSegment,
+}
+
+const LAYOUTS: [Layout; 3] = [Layout::Ram, Layout::Disk, Layout::MultiSegment];
+
+/// The first-name family: `commun` in 10/11 of the documents and its three
+/// one-edit neighbours in 1/2, 1/3 and 1/5 of them, so the fuzzy clause on
+/// `PRENOMS` is the expensive side (four expansions, a dense union).
+fn prenoms(id: usize) -> String {
+    let mut words: Vec<&str> = Vec::new();
+    if !id.is_multiple_of(11) {
+        words.push("commun");
+    }
+    if id.is_multiple_of(2) {
+        words.push("commune");
+    }
+    if id.is_multiple_of(3) {
+        words.push("communs");
+    }
+    if id.is_multiple_of(5) {
+        words.push("communa");
+    }
+    words.join(" ")
+}
+
+/// The last-name family: one token per document, all three one edit apart, so
+/// `match NOM {fuzziness: 1}` is as dense as the first-name family while
+/// `NOM.raw` matches one exact value of it.
+fn nom(id: usize) -> &'static str {
+    if id.is_multiple_of(9) {
+        "martini"
+    } else if id.is_multiple_of(4) {
+        "martine"
+    } else {
+        "martin"
+    }
+}
+
+/// The scored first name of the matchID shape (`match PRENOM` boosts).
+fn prenom(id: usize) -> &'static str {
+    if id.is_multiple_of(13) {
+        "jeannine"
+    } else if id.is_multiple_of(5) {
+        "jeanne"
+    } else {
+        "jean"
+    }
+}
+
+fn source(id: usize) -> Value {
+    json!({
+        "PRENOMS": prenoms(id),
+        "PRENOM": prenom(id),
+        "NOM": nom(id),
+        "tag": if id.is_multiple_of(64) { "keep" } else { "drop" },
+        "year": 1950 + (id % 60),
+    })
+}
+
+fn mapping() -> IndexMapping {
+    let mut mapping = IndexMapping::new();
+    mapping.set_field_mapping("PRENOMS", FieldMapping::new(FieldType::Text, None));
+    mapping.set_field_mapping("PRENOM", FieldMapping::new(FieldType::Text, None));
+    let mut nom = FieldMapping::new(FieldType::Text, None);
+    nom.fields.insert(
+        "raw".to_owned(),
+        FieldMapping::new(FieldType::Keyword, None),
+    );
+    mapping.set_field_mapping("NOM", nom);
+    mapping.set_field_mapping("tag", FieldMapping::new(FieldType::Keyword, None));
+    mapping.set_field_mapping("year", FieldMapping::new(FieldType::Integer, None));
+    mapping
+}
+
+fn fixture(layout: Layout) -> AppState {
+    let state = AppState::default();
+    state.create_index(INDEX, Some(mapping()), json!({}), Default::default());
+    state.set_postings_disk_enabled(INDEX, !matches!(layout, Layout::Ram));
+    state.set_merge_fanin_override(INDEX, 0);
+    state.set_flush_budget_bytes_override(
+        INDEX,
+        matches!(layout, Layout::MultiSegment).then_some(1),
+    );
+    let batch = if matches!(layout, Layout::MultiSegment) {
+        DOCS.div_ceil(4)
+    } else {
+        DOCS
+    };
+    for start in (0..DOCS).step_by(batch) {
+        let end = (start + batch).min(DOCS);
+        let writes = (start..end)
+            .map(|id| DocumentWriteOperation::Index {
+                index: INDEX.to_owned(),
+                id: document_id(id),
+                source: source(id),
+            })
+            .collect();
+        assert!(
+            state
+                .apply_document_writes(writes)
+                .iter()
+                .all(|result| matches!(
+                    result,
+                    DocumentWriteResult::Applied {
+                        outcome: DocumentWriteOutcome::Created,
+                        ..
+                    }
+                )),
+            "{layout:?}"
+        );
+    }
+    state.refresh_index(INDEX);
+    state
+}
+
+fn document_id(id: usize) -> String {
+    format!("doc-{id:05}")
+}
+
+/// The documents the all-required pair below matches: `tag: keep` (one in 64)
+/// intersected with the fuzzy union of `PRENOMS: commun`. Every kept document
+/// is even, so it holds `commune` — the intersection is the whole `keep` set.
+fn expected_pair_matches() -> Vec<u32> {
+    (0..DOCS)
+        .filter(|id| id.is_multiple_of(64))
+        .map(|id| id as u32)
+        .collect()
+}
+
+/// `bool{should: [term tag:keep, match PRENOMS fuzziness 1], msm: 2}`: two
+/// clauses, both required, one cheap (64 postings) and one expensive (a dense
+/// four-term union over ~3.7 k documents).
+fn pair_query() -> Value {
+    json!({
+        "bool": {
+            "should": [
+                {"term": {"tag": "keep"}},
+                {"match": {"PRENOMS": {"query": "commun", "fuzziness": 1}}},
+            ],
+            "minimum_should_match": 2,
+        }
+    })
+}
+
+/// The bodies every layout must answer exactly as the pre-lot resolution.
+fn parity_bodies() -> Vec<(&'static str, Value)> {
+    vec![
+        (
+            "a cheap term beside a dense fuzzy clause",
+            search_body(pair_query()),
+        ),
+        (
+            "a required filter clause scores nothing",
+            search_body(json!({
+                "bool": {
+                    "filter": [{"term": {"tag": "keep"}}],
+                    "should": [{"match": {"PRENOMS": {"query": "commun", "fuzziness": 1}}}],
+                    "minimum_should_match": 1,
+                }
+            })),
+        ),
+        (
+            "three required should clauses under one conjunction",
+            search_body(json!({
+                "bool": {
+                    "should": [
+                        {"term": {"tag": "keep"}},
+                        {"match": {"PRENOMS": {"query": "communs", "fuzziness": 1}}},
+                        {"match": {"NOM": {"query": "martin", "fuzziness": 1}}},
+                    ],
+                    "minimum_should_match": 3,
+                }
+            })),
+        ),
+        (
+            "the matchID nested shape",
+            search_body(matchid_nested_shape()),
+        ),
+    ]
+}
+
+fn search_body(query: Value) -> Value {
+    json!({"size": 20, "track_total_hits": true, "query": query})
+}
+
+/// matchID's deces shape: `function_score` > `bool.must` > `bool{msm 1}` > a
+/// pair of `bool{msm 0}` wrappers, each `must` a fuzzy name and each `should`
+/// a pair of boosted scoring clauses — `[must fuzzy PRENOMS + should PRENOM
+/// boosts]` and `[must fuzzy NOM + should NOM.raw boosts]`.
+fn matchid_nested_shape() -> Value {
+    matchid_shape([matchid_prenoms_conjunction(), matchid_nom_conjunction()])
+}
+
+/// The same response with the two inner conjunctions listed the other way
+/// round: the fold orders the pool by cost, so the written order must not
+/// matter, and increment 3's shared `FuzzyClauseKey` question would start
+/// here.
+fn matchid_nested_shape_swapped() -> Value {
+    matchid_shape([matchid_nom_conjunction(), matchid_prenoms_conjunction()])
+}
+
+fn matchid_shape(conjunctions: [Value; 2]) -> Value {
+    json!({
+        "function_score": {
+            "query": {
+                "bool": {
+                    "must": [{
+                        "bool": {
+                            "should": conjunctions,
+                            "minimum_should_match": 1,
+                        }
+                    }]
+                }
+            }
+        }
+    })
+}
+
+/// `bool{msm 2}` over `[must fuzzy PRENOMS, should PRENOM boosts]` — the
+/// boosted plain `match` clauses are the parser's single-leaf `bool{msm 0}`
+/// wrappers, so the fold costs and resolves the inner match of each.
+fn matchid_prenoms_conjunction() -> Value {
+    json!({
+        "bool": {
+            "must": [{"match": {"PRENOMS": {"query": "commun", "fuzziness": 1}}}],
+            "should": [
+                {"match": {"PRENOM": {"query": prenom(0), "boost": 2}}},
+                {"match": {"PRENOM": {"query": prenom(0), "boost": 0.5}}},
+            ],
+            "minimum_should_match": 2,
+        }
+    })
+}
+
+/// `bool{msm 2}` over `[must fuzzy NOM, should NOM.raw boosts]`.
+fn matchid_nom_conjunction() -> Value {
+    json!({
+        "bool": {
+            "must": [{"match": {"NOM": {"query": "martin", "fuzziness": 1}}}],
+            "should": [
+                {"match": {"NOM.raw": {"query": nom(0), "boost": 4}}},
+                {"match": {"NOM.raw": {"query": nom(0), "boost": 0.5}}},
+            ],
+            "minimum_should_match": 2,
+        }
+    })
+}
+
+fn request(body: Value) -> SearchRequest {
+    parse_search_request(&body.to_string()).expect("the fixture body parses")
+}
+fn query_of(body: Value) -> SearchQuery {
+    request(body)
+        .query
+        .expect("the fixture body declares a query")
+}
+
+fn hits_of(state: &AppState, body: Value) -> SearchHits {
+    run_search(state, &[INDEX.to_owned()], &request(body)).hits
+}
+
+/// Resolve the candidates of `query` alone: the recall side of one request,
+/// isolated from scoring (which reads the same fuzzy postings again).
+fn candidates_of(state: &AppState, query: &SearchQuery) -> Candidates {
+    let ctx = CandidateCtx::new(state, INDEX);
+    posting_candidates(&ctx, query, None)
+        .expect("the fixture postings are readable")
+        .expect("an all-required bool of postings leaves resolves its candidates")
+}
+
+/// The pre-lot resolution: the fold's test kill-switch on.
+fn without_conjunction<T>(run: impl FnOnce() -> T) -> T {
+    let previous = MSM_CONJUNCTION_DISABLED.with(std::cell::Cell::get);
+    set_msm_conjunction_disabled_for_test(true);
+    let result = run();
+    set_msm_conjunction_disabled_for_test(previous);
+    result
+}
+
+/// The frozen pre-lot resolver of [`super::search_cost_led_main`].
+fn with_main_candidates<T>(run: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MAIN_CANDIDATES.set(self.0);
+        }
+    }
+    let _restore = Restore(MAIN_CANDIDATES.replace(true));
+    run()
+}
+
+fn assert_same_hits(new: &SearchHits, old: &SearchHits, context: &str) {
+    assert_eq!(new.total, old.total, "{context}: total");
+    assert_eq!(
+        new.max_score.map(f64::to_bits),
+        old.max_score.map(f64::to_bits),
+        "{context}: max_score bits"
+    );
+    assert_eq!(new.hits.len(), old.hits.len(), "{context}: window size");
+    for (new, old) in new.hits.iter().zip(&old.hits) {
+        assert_eq!(new["_id"], old["_id"], "{context}: hit order");
+        assert_eq!(
+            new["_score"].as_f64().map(f64::to_bits),
+            old["_score"].as_f64().map(f64::to_bits),
+            "{context}: _score bits of {}",
+            new["_id"]
+        );
+    }
+}
+
+fn ids_of(hits: &SearchHits) -> Vec<String> {
+    hits.hits
+        .iter()
+        .filter_map(|hit| hit["_id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// The fold is candidate-only work: every body of the battery must answer the
+/// same ids, the same `total` and the same `_score` bits as the pre-lot
+/// resolution, on every layout and against the frozen `main` resolver.
+#[test]
+fn the_fold_keeps_ids_totals_and_score_bits() {
+    for layout in LAYOUTS {
+        let state = fixture(layout);
+        for (name, body) in parity_bodies() {
+            let folded = hits_of(&state, body.clone());
+            let pre_lot = without_conjunction(|| hits_of(&state, body.clone()));
+            assert_same_hits(
+                &folded,
+                &pre_lot,
+                &format!("{layout:?}, {name}, kill-switch"),
+            );
+            let main = with_main_candidates(|| hits_of(&state, body.clone()));
+            assert_same_hits(&folded, &main, &format!("{layout:?}, {name}, frozen main"));
+            assert_eq!(
+                folded
+                    .total
+                    .as_ref()
+                    .map(|total| (total.value, total.relation)),
+                pre_lot
+                    .total
+                    .as_ref()
+                    .map(|total| (total.value, total.relation)),
+                "{layout:?}, {name}: total{{relation}}"
+            );
+        }
+    }
+}
+
+/// Once the cheap side is small, the expensive fuzzy side must reach lot 6b's
+/// selective probes instead of decoding its whole union: the fold materialises
+/// the 64-document `tag: keep` set first and resolves the fuzzy clause with
+/// `within = running`. Before the fold both clauses resolved against the same
+/// `within` (`None`), so the fuzzy union was dense.
+#[test]
+fn the_expensive_side_probes_once_the_cheap_side_is_small() {
+    let expected = expected_pair_matches();
+    let query = query_of(json!({ "query": pair_query() }));
+    for layout in LAYOUTS {
+        let state = fixture(layout);
+        take_union_regimes_for_test();
+        take_msm_conjunction_folds_for_test();
+        let folded = candidates_of(&state, &query);
+        let regimes = take_union_regimes_for_test();
+        assert_eq!(
+            take_msm_conjunction_folds_for_test(),
+            1,
+            "{layout:?}: the bool is one folded conjunction"
+        );
+        assert!(folded.exact, "{layout:?}: the fold publishes an exact set");
+        assert_eq!(folded.ids, expected, "{layout:?}: the conjunction matches");
+        assert_eq!(
+            regimes.selective_probe,
+            1,
+            "{layout:?}: {} candidates next to a dense union take the probes",
+            expected.len()
+        );
+        assert_eq!(
+            regimes.dense_bitmap, 0,
+            "{layout:?}: the restricted fuzzy clause must not decode a bitmap"
+        );
+
+        let (unfolded, pre_lot, pre_lot_folds): (Candidates, UnionRegimeCounts, u64) =
+            without_conjunction(|| {
+                take_union_regimes_for_test();
+                take_msm_conjunction_folds_for_test();
+                let candidates = candidates_of(&state, &query);
+                (
+                    candidates,
+                    take_union_regimes_for_test(),
+                    take_msm_conjunction_folds_for_test(),
+                )
+            });
+        assert_eq!(unfolded.ids, folded.ids, "{layout:?}: same matched set");
+        assert_eq!(
+            pre_lot_folds, 0,
+            "{layout:?}: the pre-lot resolution folds nothing"
+        );
+        assert_eq!(
+            pre_lot.selective_probe, 0,
+            "{layout:?}: the pre-lot resolution has no cheap side to probe against"
+        );
+        assert_eq!(
+            pre_lot.dense_bitmap, 1,
+            "{layout:?}: the pre-lot resolution decodes the whole fuzzy union"
+        );
+    }
+}
+
+/// A `min_score` equal to a hit's score is a boundary of the `f32` comparison
+/// in the untouched top-K loop: the document must stay in on both paths.
+#[test]
+fn min_score_equal_to_a_hit_score_keeps_it() {
+    let body = json!({
+        "size": 10,
+        "track_total_hits": true,
+        "query": pair_query(),
+    });
+    for layout in LAYOUTS {
+        let state = fixture(layout);
+        let unfiltered = hits_of(&state, body.clone());
+        let best = unfiltered
+            .hits
+            .first()
+            .expect("the conjunction matches documents");
+        let best_id = best["_id"].as_str().expect("_id").to_owned();
+        let best_score = best["_score"].as_f64().expect("_score");
+
+        let mut bounded = body.clone();
+        bounded["min_score"] = json!(best_score);
+        let folded = hits_of(&state, bounded.clone());
+        let pre_lot = without_conjunction(|| hits_of(&state, bounded.clone()));
+        assert_same_hits(&folded, &pre_lot, &format!("{layout:?}, min_score tie"));
+        assert!(
+            ids_of(&folded).contains(&best_id),
+            "{layout:?}: min_score == the hit's own score keeps {best_id}"
+        );
+        assert_eq!(
+            folded.hits.first().map(|hit| hit["_score"].as_f64()),
+            Some(Some(best_score)),
+            "{layout:?}: the best score is unchanged"
+        );
+    }
+}
+
+/// Duplicate required clauses collapse without double counting, and documents
+/// whose scores tie are ordered by ascending id — both decisions belong to the
+/// untouched top-K loop, so the fold must not disturb either.
+#[test]
+fn tied_scores_order_by_ascending_id_and_duplicates_count_once() {
+    let body = json!({
+        "size": 100,
+        "track_total_hits": true,
+        "query": {
+            "bool": {
+                "should": [
+                    {"term": {"tag": "keep"}},
+                    {"term": {"tag": "keep"}},
+                ],
+                "minimum_should_match": 2,
+            }
+        },
+    });
+    let expected: Vec<String> = (0..DOCS)
+        .filter(|id| id.is_multiple_of(64))
+        .map(document_id)
+        .collect();
+    for layout in LAYOUTS {
+        let state = fixture(layout);
+        let folded = hits_of(&state, body.clone());
+        let pre_lot = without_conjunction(|| hits_of(&state, body.clone()));
+        assert_same_hits(&folded, &pre_lot, &format!("{layout:?}, duplicate should"));
+        assert_eq!(ids_of(&folded), expected, "{layout:?}: ascending ids, once");
+        assert_eq!(
+            folded.total.as_ref().map(|total| total.value),
+            Some(expected.len() as u64),
+            "{layout:?}: a duplicated clause is one required clause"
+        );
+        let scores: Vec<_> = folded
+            .hits
+            .iter()
+            .filter_map(|hit| hit["_score"].as_f64().map(f64::to_bits))
+            .collect();
+        assert!(
+            scores.windows(2).all(|pair| pair[0] == pair[1]),
+            "{layout:?}: this shape ties every hit, so ids decide the order"
+        );
+    }
+}
+
+/// Boosts 2, 0.5 and 4 on the required `should` clauses: a boosted plain match
+/// is a single-leaf `bool{boost}` wrapper and a boosted fuzzy match carries its
+/// own `boost`, so the fold costs the inner leaf of each and scores are
+/// untouched. Compared against both references.
+#[test]
+fn boosted_should_clauses_score_like_the_general_path() {
+    let body = search_body(json!({
+        "bool": {
+            "should": [
+                {"term": {"tag": "keep"}},
+                {"match": {"PRENOMS": {"query": "commun", "fuzziness": 1, "boost": 2}}},
+                {"match": {"PRENOMS": {"query": "commune", "boost": 0.5}}},
+                {"match": {"PRENOMS": {"query": "commune", "boost": 4}}},
+            ],
+            "minimum_should_match": 4,
+        }
+    }));
+    let expected: Vec<String> = (0..DOCS)
+        .filter(|id| id.is_multiple_of(64))
+        .map(document_id)
+        .collect();
+    for layout in LAYOUTS {
+        let state = fixture(layout);
+        let mut body = body.clone();
+        body["size"] = json!(expected.len());
+        let folded = hits_of(&state, body.clone());
+        let mut matched = ids_of(&folded);
+        matched.sort();
+        assert_eq!(
+            matched, expected,
+            "{layout:?}: the boosted conjunction matches the cheap side"
+        );
+        let pre_lot = without_conjunction(|| hits_of(&state, body.clone()));
+        assert_same_hits(
+            &folded,
+            &pre_lot,
+            &format!("{layout:?}, boosts, kill-switch"),
+        );
+        let main = with_main_candidates(|| hits_of(&state, body.clone()));
+        assert_same_hits(&folded, &main, &format!("{layout:?}, boosts, frozen main"));
+    }
+}
+
+/// The whole shape matchID sends: the outer `msm 1` union is untouched
+/// (increment 3), but each `msm 2` conjunction inside it is folded. The
+/// swapped variant lists the two conjunctions the other way round.
+#[test]
+fn the_matchid_nested_shape_is_unchanged() {
+    for (name, shape) in [
+        ("matchID", matchid_nested_shape()),
+        (
+            "matchID, conjunctions swapped",
+            matchid_nested_shape_swapped(),
+        ),
+    ] {
+        let body = json!({
+            "size": 20,
+            "track_total_hits": true,
+            "query": shape.clone(),
+        });
+        let query = query_of(json!({ "query": shape }));
+        for layout in LAYOUTS {
+            let state = fixture(layout);
+            let folded = hits_of(&state, body.clone());
+            let pre_lot = without_conjunction(|| hits_of(&state, body.clone()));
+            assert_same_hits(
+                &folded,
+                &pre_lot,
+                &format!("{layout:?}, {name}, kill-switch"),
+            );
+            let main = with_main_candidates(|| hits_of(&state, body.clone()));
+            assert_same_hits(&folded, &main, &format!("{layout:?}, {name}, frozen main"));
+            assert!(
+                !folded.hits.is_empty(),
+                "{layout:?}, {name}: the shape matches documents"
+            );
+            take_msm_conjunction_folds_for_test();
+            let candidates = candidates_of(&state, &query);
+            assert_eq!(
+                take_msm_conjunction_folds_for_test(),
+                2,
+                "{layout:?}, {name}: both inner msm-2 bools fold"
+            );
+            assert_eq!(
+                candidates.ids,
+                without_conjunction(|| candidates_of(&state, &query).ids),
+                "{layout:?}, {name}: the nested conjunctions keep the candidate set"
+            );
+        }
+    }
+}
+
+/// Every precondition of the fold that can be reached from the wire: the shape
+/// keeps the pre-lot resolution verbatim, which the fold count proves (parity
+/// alone would also hold if the fold had answered). Each body answers the same
+/// ids, `total` and `_score` bits with the switch on and off.
+#[test]
+fn a_failed_precondition_keeps_the_pre_lot_resolution() {
+    let shapes = [
+        (
+            "minimum_should_match below should.len()",
+            json!({
+                "bool": {
+                    "should": [{"term": {"tag": "keep"}}, {"match": {"NOM": {"query": "martin", "fuzziness": 1}}}],
+                    "minimum_should_match": 1,
+                }
+            }),
+        ),
+        (
+            "must_not present",
+            json!({
+                "bool": {
+                    "should": [{"term": {"tag": "keep"}}, {"match": {"NOM": {"query": "martin", "fuzziness": 1}}}],
+                    "must_not": [{"term": {"NOM.raw": "martini"}}],
+                    "minimum_should_match": 2,
+                }
+            }),
+        ),
+        (
+            "a term-scan clause (range)",
+            json!({
+                "bool": {
+                    "should": [{"term": {"tag": "keep"}}, {"range": {"year": {"gte": 1950}}}],
+                    "minimum_should_match": 2,
+                }
+            }),
+        ),
+        (
+            "a fuzzy clause with operator AND",
+            json!({
+                "bool": {
+                    "should": [
+                        {"term": {"tag": "keep"}},
+                        {"match": {"PRENOMS": {"query": "commun commune", "fuzziness": 1, "operator": "and"}}},
+                    ],
+                    "minimum_should_match": 2,
+                }
+            }),
+        ),
+        (
+            "a required match_all",
+            json!({
+                "bool": {
+                    "must": [{"match_all": {}}],
+                    "should": [{"term": {"tag": "keep"}}, {"match": {"NOM": {"query": "martin", "fuzziness": 1}}}],
+                    "minimum_should_match": 2,
+                }
+            }),
+        ),
+        (
+            "a single required should clause is no conjunction",
+            json!({
+                "bool": {
+                    "should": [{"match": {"NOM": {"query": "martin", "fuzziness": 1}}}],
+                    "minimum_should_match": 1,
+                }
+            }),
+        ),
+        (
+            "a clause with no cost estimate (multi_match)",
+            json!({
+                "bool": {
+                    "should": [
+                        {"multi_match": {"query": "martin", "fields": ["NOM", "PRENOM"]}},
+                        {"term": {"tag": "keep"}},
+                    ],
+                    "minimum_should_match": 2,
+                }
+            }),
+        ),
+    ];
+    for layout in LAYOUTS {
+        let state = fixture(layout);
+        for (name, query) in &shapes {
+            let body = search_body(query.clone());
+            let folded = hits_of(&state, body.clone());
+            take_msm_conjunction_folds_for_test();
+            candidates_of(&state, &query_of(body.clone()));
+            assert_eq!(
+                take_msm_conjunction_folds_for_test(),
+                0,
+                "{layout:?}, {name}: the fold must decline"
+            );
+            let pre_lot = without_conjunction(|| hits_of(&state, body.clone()));
+            assert_same_hits(&folded, &pre_lot, &format!("{layout:?}, {name}"));
+        }
+    }
+}
