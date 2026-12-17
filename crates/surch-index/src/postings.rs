@@ -4383,6 +4383,35 @@ impl TermDictionary {
     }
 
     #[cfg(all(test, unix))]
+    pub(crate) fn test_damage_merge_source(&mut self, fault: &str) {
+        let segment = self.postings_segment.as_deref().unwrap();
+        let field = self.fields.get_mut("BODY").unwrap();
+        let idx = field.fst.get("commun").unwrap() as usize;
+        let entry = field.term_entry(idx, Some(segment)).unwrap();
+        match fault {
+            "descriptor" => {
+                let base = field.term_entries_directory.unwrap().0;
+                // Damage only the directory locator. The payload still decodes.
+                assert!(segment.test_flip_byte(base + idx as u64 * TERM_ENTRY_ENCODED_LEN + 16));
+            }
+            "count" => {
+                // Lose the last whole block, leaving a decodable prefix.
+                assert!(field.term_entries_directory.is_none());
+                field.offsets[idx + 1] -= BLOCK_SIZE as u32;
+            }
+            "payload" => {
+                assert!(field.term_entries_directory.is_none());
+                assert!(segment
+                    .test_truncate(entry.postings_offset + u64::from(entry.postings_len) - 1));
+            }
+            "read" => assert!(segment.test_truncate(0)),
+            "missing" => self.test_remove_postings_segment(),
+            "late" => self.test_corrupt_last_block_padding("BODY", "commun"),
+            _ => panic!("unexpected fault"),
+        }
+    }
+
+    #[cfg(all(test, unix))]
     pub(crate) fn test_corrupt_last_block_padding(&self, field: &str, term: &str) {
         let segment = self.postings_segment.as_deref().unwrap();
         let field = &self.fields[field];
