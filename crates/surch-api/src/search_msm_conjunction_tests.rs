@@ -903,6 +903,41 @@ fn conjunction_counters_report_the_fold_under_the_switch() {
     );
 }
 
+#[test]
+fn probe_terms_include_the_first_clause_restricted_by_the_parent() {
+    let state = fixture(Layout::Ram);
+    let standalone = attributed_scrape(&state, search_body(dense_pair_query()));
+    // Only the four PRENOMS expansions have a restriction at the top level.
+    assert_eq!(
+        metric_value(&standalone, "surch_dbg_msm_probe_terms_sum"),
+        Some(4.0)
+    );
+
+    // The parent supplies 64 ids before the inner bool visits any of its
+    // clauses, so even the cheaper NOM clause probes its three expansions.
+    let body = search_body(json!({
+        "bool": {"must": [{"term": {"tag": "keep"}}, dense_pair_query()]}
+    }));
+    let nested = attributed_scrape(&state, body.clone());
+    assert_eq!(
+        counter_value(&nested, "surch_dbg_msm_conjunction_total"),
+        Some(1.0)
+    );
+    assert_eq!(
+        metric_value(&nested, "surch_dbg_msm_cheap_ids_sum"),
+        Some(64.0)
+    );
+    assert_eq!(
+        metric_value(&nested, "surch_dbg_msm_probe_terms_sum"),
+        Some(7.0)
+    );
+    assert_same_hits(
+        &hits_of(&state, body.clone()),
+        &without_conjunction(|| hits_of(&state, body)),
+        "inherited restriction",
+    );
+}
+
 /// `SURCH_PHASE_METRICS` off is the production default: the fold is measured
 /// by nothing and publishes no series — the kill-switch tests above already
 /// pin that it still answers.
