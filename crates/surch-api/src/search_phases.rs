@@ -261,6 +261,15 @@ pub(crate) struct Phases {
     fuzzy_dedup_ns: u64,
     fuzzy_tokens_union_ns: u64,
     fuzzy_tokens_intersect_ns: u64,
+    /// CPU lot 7.2: the all-required `should` conjunctions folded into the
+    /// eager candidate pool, and what each one cost. Request totals: a
+    /// conjunction belongs to the resolver, whichever path asked for it.
+    msm_conjunctions: u64,
+    msm_cheap_df: u64,
+    msm_expensive_df: u64,
+    msm_cheap_ids: u64,
+    msm_probe_terms: u64,
+    msm_blocks: u64,
 }
 
 thread_local! {
@@ -515,6 +524,39 @@ pub(crate) fn add_range_regime(regime: RangeRegime) {
     .increment(1);
 }
 
+/// CPU lot 7.2: what one all-required `should` conjunction cost the resolver
+/// — the fold `bool_generic_candidates` applies to `msm == n_should` bools.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MsmConjunctionWork {
+    /// Summed df of the cheapest pooled clause: the set materialised first.
+    pub(crate) cheap_df: u64,
+    /// Summed df of the most expensive pooled clause.
+    pub(crate) expensive_df: u64,
+    /// Ids the cheapest clause left in play. Zero means the conjunction was
+    /// answered empty without resolving the later clauses at all.
+    pub(crate) cheap_ids: u64,
+    /// Fuzzy expansion terms the clauses AFTER the first resolved with
+    /// `within = |cheap|`: one probed term list each where lot 6b picks the
+    /// selective regime, the same terms read whole where it does not.
+    pub(crate) probe_terms: u64,
+    /// Postings blocks the conjunction decoded, all its clauses together.
+    pub(crate) blocks: u64,
+}
+
+/// Add one folded conjunction of the request. Recorded only for an attributed
+/// search (`SURCH_PHASE_METRICS=1`): a production request keeps no counter and
+/// pays one flag read at the fold.
+pub(crate) fn add_msm_conjunction(work: MsmConjunctionWork) {
+    with_phases(|phases| {
+        phases.msm_conjunctions = phases.msm_conjunctions.saturating_add(1);
+        phases.msm_cheap_df = phases.msm_cheap_df.saturating_add(work.cheap_df);
+        phases.msm_expensive_df = phases.msm_expensive_df.saturating_add(work.expensive_df);
+        phases.msm_cheap_ids = phases.msm_cheap_ids.saturating_add(work.cheap_ids);
+        phases.msm_probe_terms = phases.msm_probe_terms.saturating_add(work.probe_terms);
+        phases.msm_blocks = phases.msm_blocks.saturating_add(work.blocks);
+    });
+}
+
 /// Dictionary terms visited by a term scan (`range`, geo).
 pub(crate) fn add_terms_visited(count: u64) {
     with_phases(|phases| phases.terms_visited = phases.terms_visited.saturating_add(count));
@@ -741,6 +783,23 @@ fn finish_phases(phases: &Phases, timing: PostingsDecodeTiming) {
     );
     record_ns("surch_dbg_postings_decode_us", "", timing.decode_ns);
     record_ns("surch_dbg_postings_validate_us", "", timing.validate_ns);
+
+    // CPU lot 7.2: the all-required `should` conjunctions of the request. A
+    // request that folded none publishes nothing at all.
+    if phases.msm_conjunctions > 0 {
+        metrics::counter!("surch_dbg_msm_conjunction_total").increment(phases.msm_conjunctions);
+        for (name, value) in [
+            ("surch_dbg_msm_cheap_df", phases.msm_cheap_df),
+            ("surch_dbg_msm_expensive_df", phases.msm_expensive_df),
+            ("surch_dbg_msm_cheap_ids", phases.msm_cheap_ids),
+            ("surch_dbg_msm_probe_terms", phases.msm_probe_terms),
+            ("surch_dbg_msm_blocks", phases.msm_blocks),
+        ] {
+            if value > 0 {
+                metrics::histogram!(name).record(value as f64);
+            }
+        }
+    }
 }
 
 fn count_served(path: &'static str) {

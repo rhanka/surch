@@ -714,3 +714,326 @@ fn a_failed_precondition_keeps_the_pre_lot_resolution() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// CPU lot 7.2 — the per-conjunction counters of `SURCH_PHASE_METRICS`.
+// ---------------------------------------------------------------------------
+
+/// The documents `bool{msm 2, should: [fuzzy PRENOMS commun, fuzzy NOM
+/// martin]}` matches: the NOM clause covers every document (one of `martin`,
+/// `martine`, `martini` each), so the pair is the `commun` family.
+fn expected_dense_pair_matches() -> Vec<u32> {
+    (0..DOCS)
+        .filter(|id| {
+            !id.is_multiple_of(11)
+                || id.is_multiple_of(2)
+                || id.is_multiple_of(3)
+                || id.is_multiple_of(5)
+        })
+        .map(|id| id as u32)
+        .collect()
+}
+
+/// Both sides dense: `PRENOMS: commun` expands over four common terms and
+/// `NOM: martin` over the three names every document carries, so the dead
+/// centre of this lot — no cheap side to probe against, and the answer must
+/// stay a bounded decode rather than a probe storm.
+fn dense_pair_query() -> Value {
+    json!({
+        "bool": {
+            "should": [
+                {"match": {"PRENOMS": {"query": "commun", "fuzziness": 1}}},
+                {"match": {"NOM": {"query": "martin", "fuzziness": 1}}},
+            ],
+            "minimum_should_match": 2,
+        }
+    })
+}
+
+/// The value of the series rendered under exactly `name` (`{}` labels or
+/// none), for the classic-histogram `_sum`/`_count` series of the counters.
+fn metric_value(scrape: &str, name: &str) -> Option<f64> {
+    scrape.lines().find_map(|line| {
+        let (series, value) = line.rsplit_once(' ')?;
+        if series.split('{').next() != Some(name) {
+            return None;
+        }
+        value.parse::<f64>().ok()
+    })
+}
+
+/// A counter's request total, whether the exporter kept the `_total` suffix it
+/// was given or appended its own.
+fn counter_value(scrape: &str, name: &str) -> Option<f64> {
+    scrape.lines().find_map(|line| {
+        let (series, value) = line.rsplit_once(' ')?;
+        let metric = series.split('{').next().unwrap_or(series);
+        if metric != name && metric != format!("{name}_total") {
+            return None;
+        }
+        value.parse::<f64>().ok()
+    })
+}
+
+/// Run `body` on an attributed copy of `state`, returning the scrape of the
+/// request. The recorder is local: the switch is one `AppState` flag, so the
+/// neighbouring tests are untouched.
+fn attributed_scrape(state: &AppState, body: Value) -> String {
+    scrape_with(state.for_phase_metrics(true), body)
+}
+
+/// [`attributed_scrape`] with the switch in its production state: the request
+/// pays no accumulator, so it publishes no series.
+fn unattributed_scrape(state: &AppState, body: Value) -> String {
+    scrape_with(state.for_phase_metrics(false), body)
+}
+
+fn scrape_with(state: AppState, body: Value) -> String {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let indices = [INDEX.to_owned()];
+    let request = request(body);
+    metrics::with_local_recorder(&recorder, || {
+        run_search(&state, &indices, &request);
+    });
+    handle.render()
+}
+
+/// One fold, five counters: the cheap side's price, the expensive side's, the
+/// set the cheap side left in play, the expansion terms the restricted side
+/// walked and the postings blocks the conjunction decoded. With the switch OFF
+/// (the default state) none of them exists.
+#[test]
+fn conjunction_counters_report_the_fold_under_the_switch() {
+    let state = fixture(Layout::Ram);
+    let scrape = attributed_scrape(&state, search_body(pair_query()));
+    assert_eq!(
+        counter_value(&scrape, "surch_dbg_msm_conjunction_total"),
+        Some(1.0),
+        "{scrape}"
+    );
+    // `term tag:keep` is 64 postings; `commun` expands over 3 723 + 2 048 +
+    // 1 366 + 820 = 7 957 postings.
+    for (name, expected) in [
+        ("surch_dbg_msm_cheap_df_sum", 64.0),
+        ("surch_dbg_msm_expensive_df_sum", 7957.0),
+        ("surch_dbg_msm_cheap_ids_sum", 64.0),
+        ("surch_dbg_msm_probe_terms_sum", 4.0),
+    ] {
+        assert_eq!(
+            metric_value(&scrape, name),
+            Some(expected),
+            "{name}: {scrape}"
+        );
+    }
+
+    // The matchID shape folds twice per request; the request totals add up.
+    let nested = attributed_scrape(&state, search_body(matchid_nested_shape()));
+    assert_eq!(
+        counter_value(&nested, "surch_dbg_msm_conjunction_total"),
+        Some(2.0),
+        "{nested}"
+    );
+
+    // The dense pair is still one fold, and its append/dense regime reads
+    // whole postings payloads — the work the RAM layout above never decodes
+    // and the selective probes never do.
+    let dense_state = fixture(Layout::Disk);
+    let dense = attributed_scrape(&dense_state, search_body(dense_pair_query()));
+    assert_eq!(
+        counter_value(&dense, "surch_dbg_msm_conjunction_total"),
+        Some(1.0),
+        "{dense}"
+    );
+    let blocks = metric_value(&dense, "surch_dbg_msm_blocks_sum")
+        .unwrap_or_else(|| panic!("the append/dense regime decodes payloads: {dense}"));
+    assert!(
+        blocks > 0.0,
+        "the append/dense regime decodes payloads: {dense}"
+    );
+}
+
+/// `SURCH_PHASE_METRICS` off is the production default: the fold is measured
+/// by nothing and publishes no series — the kill-switch tests above already
+/// pin that it still answers.
+#[test]
+fn conjunction_counters_stay_dark_without_the_switch() {
+    let state = fixture(Layout::Ram);
+    let scrape = unattributed_scrape(&state, search_body(pair_query()));
+    assert!(
+        !scrape.contains("surch_dbg_msm_"),
+        "the switch off must publish no conjunction series: {scrape}"
+    );
+}
+
+/// Dense on both sides: the fold still materialises the cheaper clause first,
+/// but the restricted fuzzy clause is now too large for lot 6b's selective
+/// probes and takes its append/dense regime. Postings stay bounded by one
+/// decode of each expansion, never one probe per term and candidate.
+#[test]
+fn the_dense_pair_takes_the_append_or_dense_regime() {
+    let expected = expected_dense_pair_matches();
+    let query = query_of(search_body(dense_pair_query()));
+    for layout in LAYOUTS {
+        let state = fixture(layout);
+        take_union_regimes_for_test();
+        take_msm_conjunction_folds_for_test();
+        let folded = candidates_of(&state, &query);
+        let regimes = take_union_regimes_for_test();
+        assert_eq!(
+            take_msm_conjunction_folds_for_test(),
+            1,
+            "{layout:?}: the dense pair is one folded conjunction"
+        );
+        assert_eq!(folded.ids, expected, "{layout:?}: the dense pair matches");
+        assert_eq!(
+            regimes.selective_probe, 0,
+            "{layout:?}: a dense cheap side leaves nothing to probe: {regimes:?}"
+        );
+        assert!(
+            regimes.dense_bitmap + regimes.sparse_append >= 1,
+            "{layout:?}: the restricted clause takes the append/dense regime: {regimes:?}"
+        );
+        // Every expansion term of both clauses is decoded at most once:
+        // 3 723 + 2 048 + 1 366 + 820 = 7 957 for `commun`, 4 096 for `martin`.
+        assert!(
+            regimes.postings > 0 && regimes.postings <= 12_053,
+            "{layout:?}: {} postings decoded, bounded by one decode of each expansion",
+            regimes.postings
+        );
+        assert_eq!(
+            folded.ids,
+            without_conjunction(|| candidates_of(&state, &query).ids),
+            "{layout:?}: same matched set as the pre-lot resolution"
+        );
+    }
+}
+
+/// The shapes the fold must keep on the pre-lot path, and the two edge shapes
+/// it does answer: a fallback publishes no conjunction counter at all, while
+/// the empty-expansion and duplicated-clause pairs are one fold each.
+#[test]
+fn conjunction_counters_follow_the_edge_shapes() {
+    let state = fixture(Layout::Ram);
+    let falls_back = [
+        (
+            "must_not present",
+            json!({
+                "bool": {
+                    "should": [
+                        {"match": {"PRENOMS": {"query": "commun", "fuzziness": 1}}},
+                        {"match": {"NOM": {"query": "martin", "fuzziness": 1}}},
+                    ],
+                    "must_not": [{"term": {"NOM.raw": "martini"}}],
+                    "minimum_should_match": 2,
+                }
+            }),
+        ),
+        (
+            "a fuzzy clause with operator AND",
+            json!({
+                "bool": {
+                    "should": [
+                        {"match": {"PRENOMS": {"query": "commun commune", "fuzziness": 1, "operator": "and"}}},
+                        {"match": {"NOM": {"query": "martin", "fuzziness": 1}}},
+                    ],
+                    "minimum_should_match": 2,
+                }
+            }),
+        ),
+        (
+            "a term-scan clause (range)",
+            json!({
+                "bool": {
+                    "should": [
+                        {"match": {"PRENOMS": {"query": "commun", "fuzziness": 1}}},
+                        {"range": {"year": {"gte": 1950}}},
+                    ],
+                    "minimum_should_match": 2,
+                }
+            }),
+        ),
+    ];
+    for (name, query) in &falls_back {
+        let body = search_body(query.clone());
+        let scrape = attributed_scrape(&state, body.clone());
+        assert!(
+            !scrape.contains("surch_dbg_msm_"),
+            "{name}: the fold declines, so no counter is published: {scrape}"
+        );
+        assert_same_hits(
+            &hits_of(&state, body.clone()),
+            &without_conjunction(|| hits_of(&state, body.clone())),
+            name,
+        );
+    }
+
+    // One side expands to nothing: the fold materialises the empty set first
+    // and answers empty without decoding the other side at all.
+    let empty_side = search_body(json!({
+        "bool": {
+            "should": [
+                {"match": {"PRENOMS": {"query": "commun", "fuzziness": 1}}},
+                {"match": {"PRENOMS": {"query": "zzzz", "fuzziness": 1}}},
+            ],
+            "minimum_should_match": 2,
+        }
+    }));
+    let scrape = attributed_scrape(&state, empty_side.clone());
+    assert_eq!(
+        counter_value(&scrape, "surch_dbg_msm_conjunction_total"),
+        Some(1.0),
+        "{scrape}"
+    );
+    assert_eq!(
+        metric_value(&scrape, "surch_dbg_msm_cheap_df_sum"),
+        None,
+        "the empty side costs nothing, so its histogram records no sample: {scrape}"
+    );
+    let empty = candidates_of(&state, &query_of(empty_side.clone()));
+    assert!(empty.ids.is_empty(), "an empty expansion matches nothing");
+    assert!(empty.exact, "the empty conjunction is exact");
+    assert_same_hits(
+        &hits_of(&state, empty_side.clone()),
+        &without_conjunction(|| hits_of(&state, empty_side.clone())),
+        "one side with empty expansions",
+    );
+
+    // The same required clause twice: still one conjunction, priced once.
+    let duplicate = search_body(json!({
+        "bool": {
+            "should": [
+                {"match": {"NOM": {"query": "martin", "fuzziness": 1}}},
+                {"match": {"NOM": {"query": "martin", "fuzziness": 1}}},
+            ],
+            "minimum_should_match": 2,
+        }
+    }));
+    let scrape = attributed_scrape(&state, duplicate.clone());
+    assert_eq!(
+        counter_value(&scrape, "surch_dbg_msm_conjunction_total"),
+        Some(1.0),
+        "{scrape}"
+    );
+    assert_eq!(
+        metric_value(&scrape, "surch_dbg_msm_cheap_df_sum"),
+        metric_value(&scrape, "surch_dbg_msm_expensive_df_sum"),
+        "two identical clauses cost the same: {scrape}"
+    );
+    let duplicated = candidates_of(&state, &query_of(duplicate.clone()));
+    let single = candidates_of(
+        &state,
+        &query_of(search_body(
+            json!({ "match": {"NOM": {"query": "martin", "fuzziness": 1}} }),
+        )),
+    );
+    assert_eq!(
+        duplicated.ids, single.ids,
+        "a duplicated required clause is one required clause"
+    );
+    assert_same_hits(
+        &hits_of(&state, duplicate.clone()),
+        &without_conjunction(|| hits_of(&state, duplicate.clone())),
+        "duplicate fuzzy clauses",
+    );
+}
