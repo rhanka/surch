@@ -138,7 +138,7 @@ fn fixture(layout: Layout) -> AppState {
             "{layout:?}"
         );
     }
-    state.refresh_index(INDEX);
+    state.refresh_index(INDEX).unwrap();
     state
 }
 
@@ -747,7 +747,7 @@ fn rare_fixture() -> AppState {
             )),
         "the rare fixture indexes"
     );
-    state.refresh_index(INDEX);
+    state.refresh_index(INDEX).unwrap();
     state
 }
 

@@ -210,7 +210,14 @@ pub async fn refresh_index_handler(
         return error.into_response();
     }
 
-    state.refresh_index(&index);
+    if let Err(error) = state.refresh_index(&index) {
+        return OpenSearchError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "index_shard_exception",
+            error.to_string(),
+        )
+        .into_response();
+    }
 
     (
         StatusCode::OK,

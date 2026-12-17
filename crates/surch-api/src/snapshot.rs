@@ -172,7 +172,9 @@ pub fn restore_index_tarball_for_es_snapshot(
     for (id, source) in parsed.documents {
         state.index_document(target, &id, source);
     }
-    state.refresh_index(target);
+    state
+        .refresh_index(target)
+        .map_err(|error| error.to_string())?;
     Ok(state.document_count(target))
 }
 
