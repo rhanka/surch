@@ -84,7 +84,7 @@ fn fixture() -> AppState {
     for (id, doc) in docs.into_iter().enumerate() {
         state.index_document(INDEX, &id.to_string(), doc);
     }
-    state.refresh_index(INDEX);
+    state.refresh_index(INDEX).unwrap();
     state
 }
 

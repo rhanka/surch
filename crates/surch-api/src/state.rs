@@ -13,8 +13,8 @@ use rayon::prelude::*;
 use serde_json::Value;
 use surch_index::{
     document_index::{
-        DocumentIndex, SegmentPostingsAdvance, SegmentPostingsCursor, SegmentedPostings,
-        SegmentedPostingsError,
+        DocumentIndex, MergeError, SegmentPostingsAdvance, SegmentPostingsCursor,
+        SegmentedPostings, SegmentedPostingsError,
     },
     fuzzy::DamerauLevenshteinAutomaton,
     mapping::{
@@ -164,6 +164,9 @@ mod source_segment {
         /// manifest only ever points at durable bytes. The next append
         /// re-reserves a fresh chunk.
         pub(super) fn trim_and_sync(&mut self) -> std::io::Result<()> {
+            if self.file.metadata()?.len() < self.next_offset {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
             self.file.set_len(self.next_offset)?;
             self.fallocated_len = self.next_offset as i64;
             self.file.sync_all()
@@ -2009,14 +2012,14 @@ impl DenseIdMaps {
     /// a write rebuilds them (`densify` takes the heap tables). Writes do
     /// it earlier, outside the write lock
     /// ([`AppState::bring_id_maps_to_heap`]); this is the backstop.
-    fn materialize(&mut self) {
-        let Some(disk) = &self.disk else {
-            return;
-        };
-        let heap = disk
-            .to_heap()
-            .unwrap_or_else(|error| panic!("{}: id maps unreadable: {error}", disk.path.display()));
-        self.install(heap);
+    fn materialize(&mut self) -> Result<(), PersistError> {
+        if let Some(disk) = &self.disk {
+            let heap = disk
+                .to_heap()
+                .map_err(|error| PersistError::io(&disk.path, error))?;
+            self.install(heap);
+        }
+        Ok(())
     }
 }
 
@@ -2271,6 +2274,25 @@ impl IdMapRegions {
             u64::from(self.doc_slots),
             u64::from_le_bytes,
         )?;
+        // These bytes can change after open. Recheck boundaries before
+        // uid() can mistake malformed UTF-8 for a deleted document.
+        let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidData);
+        if let Some(map) = &forward {
+            map.as_fst().verify().map_err(|_| invalid())?;
+        }
+        let text = std::str::from_utf8(&uids).map_err(|_| invalid())?;
+        for (id, pair) in offsets.windows(2).enumerate() {
+            let uid = text
+                .get(pair[0] as usize..pair[1] as usize)
+                .ok_or_else(invalid)?;
+            let present = unpack_document_slot(documents[id]).is_some();
+            if present == uid.is_empty()
+                || present != self.has_slot(id as u32)
+                || present != self.has_uid(id as u32)
+            {
+                return Err(invalid());
+            }
+        }
         Ok((forward, uids, offsets, documents))
     }
 }
@@ -3518,9 +3540,9 @@ impl InMemoryIndex {
     /// the next incremental append. The trade-off is an extra builder
     /// snapshot in RAM until the next full `rebuild_index()` (e.g. on
     /// `set_mapping`, single-doc PUT/DELETE, or a bulk with updates).
-    fn append_to_index(&mut self, new_doc_ids: &[u32]) {
+    fn append_to_index(&mut self, new_doc_ids: &[u32]) -> Result<(), RefreshError> {
         if new_doc_ids.is_empty() {
-            return;
+            return Ok(());
         }
         if self.terms_finalized {
             // Lot 1.5: the `PostingsBuilder` snapshot was dropped by a
@@ -3530,7 +3552,7 @@ impl InMemoryIndex {
             // subsequent appends within the same bulk batch run
             // incrementally on top of the now-live builder.
             self.rebuild_index();
-            return;
+            return Ok(());
         }
         // Étape 1 du plan indexation 2× ES : parallélisation tokenization.
         // À ce point, `ensure_fields` a déjà été appelé pour CHAQUE doc du
@@ -3594,12 +3616,15 @@ impl InMemoryIndex {
         // reversibility flag). Deliberately NOT called from
         // `rebuild_index()`, which must always reproduce a mono-segment
         // index (see `DocumentIndex::clear`'s doc).
-        self.index.maybe_flush_by_budget();
+        // The chunk has already been indexed. A failed optional compaction
+        // keeps all its sealed inputs and is logged and counted by the
+        // scheduler. Leave the overlays live and retry at the next seal.
+        self.index.maybe_flush_by_budget()?;
         // C1 fix: same chunk-boundary hook, for the id-maps overlay this
         // time — see `maybe_densify_by_budget`'s doc comment. No-op when
         // `SURCH_DENSIFY_BUDGET_DOCS` is unset, and (like the postings
         // budget above) deliberately not called from `rebuild_index()`.
-        self.maybe_densify_by_budget();
+        self.maybe_densify_by_budget()
     }
 
     /// C1 fix (design doc §C1): resolve this index's densify budget,
@@ -3637,15 +3662,15 @@ impl InMemoryIndex {
     /// method's doc comment) — smaller and far less frequent than the
     /// overlay problem this budget exists to bound, but not literally
     /// zero.
-    fn maybe_densify_by_budget(&mut self) {
+    fn maybe_densify_by_budget(&mut self) -> Result<(), RefreshError> {
         let Some(budget) = self.resolved_densify_budget_docs() else {
-            return;
+            return Ok(());
         };
         let overlay_docs = u64::from(self.next_doc_id - self.dense.doc_count());
         if overlay_docs < budget {
-            return;
+            return Ok(());
         }
-        self.densify();
+        self.densify()
     }
 
     /// Track A `wp-a-perf-followups.md` Lot 1.5: free the in-memory
@@ -3660,7 +3685,7 @@ impl InMemoryIndex {
     /// defers the FST rebuild. We materialize once here so the
     /// caller's post-refresh searches see every previously-bulked
     /// doc, then drop the builder.
-    fn finalize_terms_for_refresh(&mut self) {
+    fn finalize_terms_for_refresh(&mut self) -> Result<(), RefreshError> {
         if self.terms_finalized {
             // Invariant : `terms_finalized == true` only happens right
             // after this method ran (and every write path resets it to
@@ -3676,17 +3701,13 @@ impl InMemoryIndex {
                  a write path bypassed rebuild_index/append_to_index's \
                  terms_finalized reset"
             );
-            return;
+            return Ok(());
         }
-        // Lot C `C2` : densifie les id maps dans le meme mouvement que la
-        // finalisation des postings ci-dessous — les deux "builders"
-        // (postings_builder ici, les 4 overlays dirty pour `densify`)
-        // sont draines ensemble a chaque refresh.
-        self.densify();
-        // Lot C Phase 0 : méthode combinée sans clone du builder — évite le
-        // pic transitoire ~1,3 GiB (builder + clone) au refresh, prérequis
-        // anti-OOM sous limite mémoire. Cf. document_index.rs.
-        self.index.materialize_terms_and_finalize_postings();
+        // Validate the id maps before consuming the active builder. If the
+        // segment merge then fails, merge_pending forces a retry even
+        // though the id overlays are now empty.
+        self.densify()?;
+        self.index.materialize_terms_and_finalize_postings()?;
         self.terms_finalized = true;
         // P1 mmap M1 + Option B se neutralisent : Option B compressait
         // OnDisk -> Compressed(Arc<[u8]>) en RAM, ce qui rapatriait les
@@ -3694,6 +3715,7 @@ impl InMemoryIndex {
         // Gain attendu : −stored_fields_bytes sur la gauge. Le segment
         // `source.dat` conserve les bytes (pread O(1) sur la lecture).
         // Voir docs/paper/persistence-iceberg-architecture.md.
+        Ok(())
     }
 
     /// Lot C `C2` : fusionne les 4 overlays mutables
@@ -3748,7 +3770,14 @@ impl InMemoryIndex {
     /// plus petit en pratique), on retombe sur [`Self::densify_full`],
     /// l'algorithme EXISTANT (from-scratch, correct et inchange pour ce
     /// cas).
-    fn densify(&mut self) {
+    fn densify(&mut self) -> Result<(), RefreshError> {
+        self.try_densify().inspect_err(|error| {
+            metrics::counter!("surch_merge_aborted_total", "reason" => "id_maps").increment(1);
+            tracing::error!(%error, "id map merge aborted, retaining previous maps");
+        })
+    }
+
+    fn try_densify(&mut self) -> Result<(), RefreshError> {
         // D1 : scelle le bloc `_source` en cours a chaque densify. Sans
         // cet appel, un index de petite taille (< 16 Kio de `_source`)
         // n'ecrirait JAMAIS rien dans `source.dat` et les jauges disque
@@ -3764,13 +3793,12 @@ impl InMemoryIndex {
             // Rien de neuf depuis le dernier densify (ex: deux
             // `_refresh` consecutifs sans ecriture) — `self.dense` est
             // deja a jour, evite un rescan O(doc_count) inutile.
-            return;
+            return Ok(());
         }
         // Memory lot M4: both densify paths rebuild heap tables (normally
         // already done before the write lock, see
         // `AppState::bring_id_maps_to_heap`); the epoch moves after.
-        self.dense.materialize();
-        self.dense_epoch += 1;
+        self.dense.materialize()?;
 
         let old_boundary = self.dense.doc_count();
         // Interference = un update OU un delete touchant un doc_id DEJA
@@ -3789,10 +3817,22 @@ impl InMemoryIndex {
                 .any(|&doc_id| doc_id < old_boundary);
 
         if has_old_interference {
-            self.densify_full();
+            self.densify_full()?;
         } else {
+            // Gaps from create-then-delete are valid only when both
+            // channels are absent. Check before taking any dense buffer.
+            if self.reverse_dirty.len() != self.documents_dirty.len()
+                || self
+                    .reverse_dirty
+                    .keys()
+                    .any(|id| !self.documents_dirty.contains_key(id))
+            {
+                return Err(RefreshError::IdMaps);
+            }
             self.densify_append_only(old_boundary);
         }
+        self.dense_epoch += 1;
+        Ok(())
     }
 
     /// Chemin complet (from-scratch) — l'algorithme `densify` historique,
@@ -3828,19 +3868,9 @@ impl InMemoryIndex {
     /// doublement transitoire, borne et libere des la sortie de cette
     /// methode (`self.dense = ...` droppe l'ancien).
     ///
-    /// C1 fix : `self.dense.forward` (le FST), lui, n'est JAMAIS lu par
-    /// la boucle ci-dessous (`dense.blob`/`dense.uid` ne touchent que
-    /// `documents`/`reverse_uids`/`reverse_offsets` — `forward` ne sert
-    /// qu'a `resolve_uid`, hors de cette methode) : on peut donc le
-    /// liberer des MAINTENANT plutot qu'a l'affectation finale, sans
-    /// attendre. Sans risque pour un lecteur concurrent : le
-    /// verrou d'ecriture pris par `AppState::refresh_index` (ou
-    /// `maybe_densify_by_budget`, appele sous le meme verrou que
-    /// `append_to_index`) couvre TOUTE la duree de cet appel — aucune
-    /// recherche ne peut observer `forward` absent entre-temps.
-    fn densify_full(&mut self) {
-        self.dense.forward = None;
-
+    /// Keep the old forward map until the uid and source slots have
+    /// been checked, so a failed merge leaves the old maps intact.
+    fn densify_full(&mut self) -> Result<(), RefreshError> {
         let doc_count = self.next_doc_id;
         // `live_uids[i]` correspond a `documents[i]` par construction (la
         // meme condition `Some(blob) && Some(uid)` remplit les deux au
@@ -3876,14 +3906,14 @@ impl InMemoryIndex {
                     live_uids.push((doc_id, uid));
                     documents.push(pack_source_blob(&blob));
                 }
-                // Defensif : un `doc_id < doc_count` non tombstonne doit
-                // toujours avoir un blob ET un uid (invariant maintenu
-                // par `upsert_document_deferred`/`delete_document_deferred`).
-                // Ne devrait jamais arriver ; on reste sur le trou plutot
-                // que de paniquer sur un etat interne incoherent.
-                _ => documents.push(0),
+                (None, None) => documents.push(0),
+                _ => return Err(RefreshError::IdMaps),
             }
         }
+        if live_uids.len() != self.live_count as usize {
+            return Err(RefreshError::IdMaps);
+        }
+        self.dense.forward = None;
         debug_assert_eq!(
             documents.len(),
             doc_count as usize,
@@ -3952,6 +3982,7 @@ impl InMemoryIndex {
         self.documents_dirty.shrink_to_fit();
         self.deleted_since_dense.clear();
         self.deleted_since_dense.shrink_to_fit();
+        Ok(())
     }
 
     /// C1 fix: chemin rapide de [`Self::densify`], valide UNIQUEMENT
@@ -6492,7 +6523,9 @@ impl AppState {
         );
         // MVP L6: an explicitly created index (and its aliases) is durable
         // from the moment the call returns, even before any document.
-        store.persist_index(index);
+        if store.persist_index(index).is_err() {
+            return;
+        }
         store.persist_aliases();
         drop(store);
         // Empty index, but seed the gauges at zero so the scrape advertises
@@ -6918,17 +6951,17 @@ impl AppState {
     /// `_bulk`/single-doc write triggers a one-shot `rebuild_index()`
     /// (via `IndexData::append_to_index`'s finalized-state guard) to
     /// preserve the previously-indexed postings.
-    pub fn refresh_index(&self, index: &str) {
+    pub fn refresh_index(&self, index: &str) -> Result<(), RefreshError> {
         let mut store = self
             .store
             .write()
             .expect("in-memory API state lock should not be poisoned");
         if let Some(data) = store.indices.get_mut(index) {
-            data.finalize_terms_for_refresh();
+            data.finalize_terms_for_refresh()?;
         }
         // MVP L6: `_refresh` is the durability point — the sealed state
         // just materialized becomes the new committed generation.
-        store.persist_index(index);
+        store.persist_index(index)?;
         store.persist_aliases();
         drop(store);
         // Match the post-bulk cache + gauge maintenance contract so a
@@ -6948,6 +6981,7 @@ impl AppState {
         // détail de l'API jemalloc utilisée.
         refresh_jemalloc_purge();
         refresh_memory_gauges(self, index);
+        Ok(())
     }
 
     pub fn index_exists(&self, index: &str) -> bool {
@@ -7015,9 +7049,12 @@ impl AppState {
                 InMemoryIndex::new(IndexMapping::default(), Value::Object(Default::default()))
             })
             .set_mapping(mapping);
-        store.persist_mapping_change(index);
+        let persisted = store.persist_mapping_change(index);
         drop(store);
         self.invalidate_search_cache(index);
+        if persisted.is_err() {
+            return;
+        }
         // A mapping change triggers a `rebuild_index()` on the
         // DocumentIndex, so postings/prefix-postings sizes can swing
         // wildly — refresh gauges.
@@ -7053,9 +7090,10 @@ impl AppState {
         }
 
         data.set_mapping(merged);
-        store.persist_mapping_change(index);
+        let persisted = store.persist_mapping_change(index);
         drop(store);
         self.invalidate_search_cache(index);
+        persisted.map_err(|error| error.to_string())?;
         refresh_memory_gauges(self, index);
         Ok(())
     }
@@ -7349,7 +7387,11 @@ impl AppState {
                 if needs_full_rebuild.contains(index) {
                     data.rebuild_index();
                 } else if let Some(new_ids) = new_doc_ids_per_index.get(index) {
-                    data.append_to_index(new_ids);
+                    if let Err(error) = data.append_to_index(new_ids) {
+                        // The inserts are live in their original segments.
+                        // Report the failed compaction separately from writes.
+                        tracing::warn!(%index, %error, "bulk compaction deferred until the next seal");
+                    }
                 }
             }
         }
@@ -10259,17 +10301,24 @@ fn sync_source_file(
     from: u64,
     to: u64,
 ) -> Result<(), PersistError> {
-    if !target.exists() {
+    if !target
+        .try_exists()
+        .map_err(|error| PersistError::io(target, error))?
+    {
         return link_or_copy(live, target);
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let same = match (std::fs::metadata(live), std::fs::metadata(target)) {
-            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
-            _ => false,
-        };
-        if same {
+        let a = std::fs::metadata(live).map_err(|error| PersistError::io(live, error))?;
+        let b = std::fs::metadata(target).map_err(|error| PersistError::io(target, error))?;
+        if b.len() < from {
+            return Err(PersistError::corrupt(
+                target,
+                "short committed source prefix",
+            ));
+        }
+        if a.dev() == b.dev() && a.ino() == b.ino() {
             return Ok(());
         }
         use std::os::unix::fs::FileExt;
@@ -10324,13 +10373,16 @@ impl InMemoryIndex {
         // documents. A brand-new or freshly refreshed index has nothing
         // pending and is left untouched (same in-memory state as without a
         // data directory).
-        let pending = self.index.terms_dirty()
+        let pending = self.index.merge_pending()
+            || self.index.terms_dirty()
             || !self.forward_dirty.is_empty()
             || !self.reverse_dirty.is_empty()
             || !self.documents_dirty.is_empty()
             || !self.deleted_since_dense.is_empty();
         if pending {
-            self.finalize_terms_for_refresh();
+            self.finalize_terms_for_refresh().map_err(|error| {
+                PersistError::corrupt(data_dir.index_dir(name), error.to_string())
+            })?;
         }
         self.source_store.flush_pending_block();
         let mut state = match self.persist.take() {
@@ -10370,7 +10422,11 @@ impl InMemoryIndex {
             ));
         }
         let mut source_chunks = state.source_chunks.clone();
-        if source_len > state.source_len || !source_target.exists() {
+        if source_len > state.source_len
+            || !source_target
+                .try_exists()
+                .map_err(|error| PersistError::io(&source_target, error))?
+        {
             self.source_store
                 .segment
                 .trim_and_sync()
@@ -10645,36 +10701,42 @@ impl InMemoryIndex {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum RefreshError {
+    #[error("document identifiers and stored source slots disagree")]
+    IdMaps,
+    #[error("segment merge aborted: {0}")]
+    Merge(#[from] MergeError),
+    #[error("index persistence failed")]
+    Persist(#[from] PersistError),
+}
+
 impl MemoryStore {
     /// MVP L6: persist `index` if a data directory is open. A failure keeps
     /// the previous generation committed (crash-safe by construction) and
     /// is reported loudly: error log + `surch_persist_failures_total`.
-    fn persist_index(&mut self, index: &str) {
+    fn persist_index(&mut self, index: &str) -> Result<(), PersistError> {
         let Some(data_dir) = self.data_dir.clone() else {
-            return;
+            return Ok(());
         };
         let Some(data) = self.indices.get_mut(index) else {
-            return;
+            return Ok(());
         };
-        if let Err(error) = data.persist(&data_dir, index) {
+        data.persist(&data_dir, index).inspect_err(|error| {
             metrics::counter!("surch_persist_failures_total").increment(1);
             tracing::error!(target: "surch_api::persist", index, %error,
                 "persisting the index failed; the previous generation stays committed");
-        }
+        })
     }
 
-    /// MVP L6: a mapping change rebuilds the index in memory; with a data
-    /// directory it is also sealed (as `_refresh` would) and committed, so
-    /// the persisted mapping never disagrees with the persisted segments.
-    /// No-op without a data directory (historical behaviour unchanged).
-    fn persist_mapping_change(&mut self, index: &str) {
-        if self.data_dir.is_none() {
-            return;
+    fn persist_mapping_change(&mut self, index: &str) -> Result<(), RefreshError> {
+        if self.data_dir.is_some() {
+            if let Some(data) = self.indices.get_mut(index) {
+                data.finalize_terms_for_refresh()?;
+            }
+            self.persist_index(index)?;
         }
-        if let Some(data) = self.indices.get_mut(index) {
-            data.finalize_terms_for_refresh();
-        }
-        self.persist_index(index);
+        Ok(())
     }
 
     fn persist_aliases(&self) {
@@ -10790,8 +10852,11 @@ impl AppState {
         let mut next = BTreeMap::new();
         for (name, fingerprint) in dirty {
             if previous.get(&name) == Some(&fingerprint) {
-                self.refresh_index(&name);
-                committed.push(name);
+                if self.refresh_index(&name).is_ok() {
+                    committed.push(name);
+                } else {
+                    next.insert(name, fingerprint);
+                }
             } else {
                 next.insert(name, fingerprint);
             }
@@ -10945,7 +11010,7 @@ impl AppState {
     /// `PUT /<index>/_settings`: mutate the stored settings object of
     /// `index` and commit it (with `SURCH_DATA_DIR`, as a new generation —
     /// pending writes are sealed first, as for a mapping change). `false`
-    /// when the index does not exist.
+    /// when the index does not exist or the commit failed.
     pub fn update_index_settings(&self, index: &str, update: impl FnOnce(&mut Value)) -> bool {
         let mut store = self
             .store
@@ -10954,8 +11019,14 @@ impl AppState {
         let Some(data) = store.indices.get_mut(index) else {
             return false;
         };
+        let previous = data.settings.clone();
         update(&mut data.settings);
-        store.persist_index(index);
+        if store.persist_index(index).is_err() {
+            if let Some(data) = store.indices.get_mut(index) {
+                data.settings = previous;
+            }
+            return false;
+        }
         true
     }
 
@@ -11588,6 +11659,104 @@ mod write_store_for_tests {
     use serde_json::json;
 
     #[test]
+    fn id_map_merge_rejects_a_decode_failure_without_losing_the_old_map() {
+        let mut data = InMemoryIndex::new(IndexMapping::new(), json!({}));
+        data.upsert_document("old", json!({"body": "original"}));
+        data.finalize_terms_for_refresh().unwrap();
+        data.upsert_document("old", json!({"body": "changed"}));
+        let epoch = data.dense_epoch;
+        data.dense.reverse_uids[0] = 0xff;
+        assert!(matches!(
+            data.finalize_terms_for_refresh(),
+            Err(RefreshError::IdMaps)
+        ));
+        assert_eq!(data.dense_epoch, epoch);
+        assert_eq!(data.resolve_uid("old"), Some(0));
+        assert!(data.documents_dirty.contains_key(&0));
+        assert!(!data.terms_finalized);
+        data.dense.reverse_uids[0] = b'o';
+        data.finalize_terms_for_refresh().unwrap();
+        assert_eq!(data.term_hits("body", "changed"), ["old"]);
+    }
+
+    #[test]
+    fn failed_merge_blocks_refresh_snapshot_and_idle_commit() {
+        let dir = std::env::temp_dir().join(format!("surch-merge-{}", std::process::id()));
+        let scratch = dir.join("scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let app = AppState::open_with_data_dir(&dir).unwrap();
+        let index = "items";
+        app.create_index(index, None, json!({}), BTreeMap::new());
+        app.set_postings_disk_enabled(index, true);
+        app.set_flush_budget_bytes_override(index, Some(1));
+        app.set_densify_budget_docs_override(index, Some(1));
+        app.set_merge_fanin_override(index, 0);
+        app.set_merge_max_docs_override(index, None);
+        app.index_document(index, "old", json!({"body":"kept"}));
+        app.refresh_index(index).unwrap();
+        let manifest = dir.join("indices/i-items/MANIFEST");
+        let before = std::fs::read(&manifest).unwrap();
+        let hits = |app: &AppState| {
+            app.documents_for_term_internal_checked(index, "body", "kept")
+                .unwrap()
+        };
+        assert_eq!(hits(&app), [0]);
+
+        // First append after refresh rebuilds the builder, then two budget
+        // seals. Densification drains the overlays before the merge retry.
+        for id in ["a", "b", "c"] {
+            app.apply_document_writes(vec![DocumentWriteOperation::Index {
+                index: index.into(),
+                id: id.into(),
+                source: json!({"body":"pending"}),
+            }]);
+        }
+        let path = {
+            let store = app.store.read().unwrap();
+            let data = &store.indices[index];
+            assert!(data.forward_dirty.is_empty() && !data.index.terms_dirty());
+            let (segments, _) = data
+                .index
+                .persist_segments(&scratch, &Default::default(), &mut 1)
+                .unwrap();
+            assert_eq!(segments.len(), 3);
+            // Only the new, uncommitted spill file is faulted.
+            scratch.join(&segments[1].postings.as_ref().unwrap().name)
+        };
+        std::fs::write(&path, []).unwrap();
+        app.set_merge_fanin_override(index, 2);
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let result = metrics::with_local_recorder(&recorder, || app.refresh_index(index));
+        assert!(matches!(
+            result,
+            Err(RefreshError::Merge(MergeError::Postings { .. }))
+        ));
+        let metrics = recorder.handle().render();
+        assert!(
+            metrics.contains("surch_merge_aborted_total{reason=\"postings_corrupt\"} 1"),
+            "{metrics}"
+        );
+        assert!(app.pin_index_for_snapshot(index).is_err());
+        assert!(!app.update_index_settings(index, |settings| settings["test"] = json!(true)));
+        let mut previous = BTreeMap::new();
+        for _ in 0..2 {
+            assert!(app
+                .auto_commit_idle_small_indices(&mut previous, 100)
+                .is_empty());
+        }
+        assert_eq!(app.index_segment_count(index), 3);
+        assert_eq!(hits(&app), [0]);
+        assert_eq!(std::fs::read(&manifest).unwrap(), before);
+        drop(app);
+        let reopened = AppState::open_with_data_dir(&dir).unwrap();
+        assert_eq!(hits(&reopened), [0]);
+        assert_eq!(reopened.count(index), 1);
+        assert_eq!(std::fs::read(&manifest).unwrap(), before);
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_refused_write_releases_the_lock_and_keeps_the_disk_postings() {
         let dir = std::env::temp_dir().join(format!(
             "surch-write-store-for-{}-{}",
@@ -11613,7 +11782,7 @@ mod write_store_for_tests {
                     json!({"BIRTH": format!("19{:02}0101", 20 + i)}),
                 );
             }
-            app.refresh_index("big");
+            app.refresh_index("big").unwrap();
         }
         set_prefix_disk_override(Some(true));
         let app = AppState::open_with_data_dir(&dir).unwrap();
