@@ -11,7 +11,9 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::time::Instant;
 use surch_index::document_index::{SubfieldValuesSnapshot, TermFrequencyCursor};
 use surch_index::mapping::{exceeds_ignore_above, FieldType, IndexMapping, ResolvedAnalyzer};
-use surch_index::postings::{for_each_common_doc, BlockMeta, PostingsReadError, BLOCK_SIZE};
+use surch_index::postings::{
+    for_each_common_doc, BlockMeta, PostingsDecodeWork, PostingsReadError, BLOCK_SIZE,
+};
 use surch_index::roaring::RoaringDocSet;
 use surch_search::fuzzy::{
     bounded_damerau_levenshtein, edits_for_term_len, fuzzy_token_plan, parse_fuzziness, Fuzziness,
@@ -1992,28 +1994,97 @@ fn msm_conjunction_candidates(
 
     let mut exact = true;
     let mut running: Option<Vec<u32>> = None;
-    for &index in &order {
-        let Some(candidates) = posting_candidates(ctx, pool[index], running.as_deref().or(within))?
+    // CPU lot 7.2: one observation per conjunction, and only when the request
+    // asked for attribution. The production path reads the flag once and keeps
+    // no counter.
+    let attributed = search_phases::counting();
+    let mut cheap_ids = 0u64;
+    let mut probe_terms = 0u64;
+    let mut blocks = 0u64;
+    for (position, &index) in order.iter().enumerate() {
+        let restricted = running.as_deref().or(within);
+        let Some((candidates, terms, decoded)) =
+            resolve_pooled_clause(ctx, pool[index], restricted, attributed, position > 0)?
         else {
             // Every pooled clause is orderable, so this cannot happen; decline
             // to the pre-lot resolution rather than publish a partial
             // intersection.
             return Ok(None);
         };
+        probe_terms = probe_terms.saturating_add(terms);
+        blocks = blocks.saturating_add(decoded);
         exact &= candidates.exact;
         running = Some(match running.take() {
             Some(previous) => sorted_intersection(&previous, &candidates.ids),
             None => candidates.ids,
         });
+        if position == 0 {
+            cheap_ids = running.as_ref().map_or(0, |ids| ids.len() as u64);
+        }
         if running.as_ref().is_some_and(Vec::is_empty) {
             // Every pooled clause is a superset of its matches inside
             // `within`: an empty intersection is exact.
-            return Ok(Some(folded_conjunction(Vec::new(), true)));
+            break;
         }
     }
-    // Every pooled clause resolved, so `running` is the intersection of the
-    // whole pool — the set the pre-lot resolution computed clause by clause.
-    Ok(Some(folded_conjunction(running.unwrap_or_default(), exact)))
+    search_phases::add_msm_conjunction(search_phases::MsmConjunctionWork {
+        cheap_df: costs[order[0]],
+        expensive_df: costs[order[order.len() - 1]],
+        cheap_ids,
+        probe_terms,
+        blocks,
+    });
+    // Every pooled clause resolved (or the intersection emptied, which is
+    // exact too), so `running` is the set the pre-lot resolution computed
+    // clause by clause.
+    let ids = running.unwrap_or_default();
+    let exact = exact || ids.is_empty();
+    Ok(Some(folded_conjunction(ids, exact)))
+}
+
+/// One pooled clause of a folded conjunction, plus the work CPU lot 7.2
+/// attributes to the conjunction when the request asked for it: `terms` is the
+/// number of fuzzy expansion terms the clause resolved (`0` for the cheapest
+/// clause, whose expansions nothing restricts, and for a non-fuzzy clause),
+/// `blocks` the postings blocks it decoded.
+fn resolve_pooled_clause(
+    ctx: &CandidateCtx<'_>,
+    clause: &SearchQuery,
+    within: Option<&[u32]>,
+    attributed: bool,
+    restricted: bool,
+) -> Result<Option<(Candidates, u64, u64)>, OpenSearchError> {
+    if !attributed {
+        return Ok(posting_candidates(ctx, clause, within)?.map(|candidates| (candidates, 0, 0)));
+    }
+    let terms = if restricted {
+        fuzzy_leaf_terms(ctx, clause)
+    } else {
+        0
+    };
+    let (resolved, work) = PostingsDecodeWork::measure(|| posting_candidates(ctx, clause, within));
+    Ok(resolved?.map(|candidates| (candidates, terms, work.blocks)))
+}
+
+/// CPU lot 7.2: the fuzzy expansion terms `clause` resolves — one probed term
+/// list each where lot 6b picks the selective regime, the same terms read
+/// whole where it does not. A non-fuzzy clause walks none.
+fn fuzzy_leaf_terms(ctx: &CandidateCtx<'_>, clause: &SearchQuery) -> u64 {
+    let Some(leaf) = orderable_postings_leaf(ctx, clause) else {
+        return 0;
+    };
+    let Some(key) = fuzzy_clause_key(leaf) else {
+        return 0;
+    };
+    // Costing priced every pooled clause already, so its expansions are the
+    // ones this resolution reads.
+    let prepared = ctx.fuzzy_expansions.borrow().get(&key).cloned();
+    prepared.as_ref().map_or(0, |expansions| {
+        expansions
+            .iter()
+            .map(|expansion| expansion.terms.len() as u64)
+            .sum()
+    })
 }
 
 /// The candidate set the all-required `should` fold publishes, counted for the
