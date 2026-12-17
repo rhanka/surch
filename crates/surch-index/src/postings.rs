@@ -16,6 +16,7 @@ use surch_codec::postings_block::{
 /// ventilation du codec sans dépendre directement de `surch-codec`.
 pub use surch_codec::postings_block::BlockedEncodeStats;
 
+use crate::document_index::MergeError;
 use crate::fuzzy::FuzzyTermHit;
 use crate::roaring::RoaringDocSet;
 use postings_segment::PostingsSegment;
@@ -589,6 +590,11 @@ mod postings_segment {
         /// once built), and every read is bounded by `next_offset`, so
         /// shrinking the logical length is invisible to readers.
         pub(crate) fn trim_to_written(&self) -> std::io::Result<()> {
+            // set_len must only discard preallocation. Extending a short
+            // file would silently hash and publish zero-filled postings.
+            if self.file.metadata()?.len() < self.next_offset {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
             if self.persistent {
                 return Ok(());
             }
@@ -1983,23 +1989,20 @@ fn create_merge_fst_tempfile() -> Option<(std::fs::File, std::path::PathBuf)> {
 /// the MERGE path, which can span a whole large tier, gets the streaming
 /// treatment.
 ///
-/// Known residual risk (flagged by independent review, design doc §C1
-/// fix): the best-effort contract above only covers the tempfile OPEN.
-/// Once opened, a LATE write/flush/read-back failure (`ENOSPC`/`EIO` on
-/// `TMPDIR` mid-merge) still propagates as a panic via the caller's
-/// `.expect()` (`FieldMergeAccumulator::push_term`/`finish`) — a
-/// narrower failure mode than `MapBuilder::memory()` ever had (an
-/// in-memory `Vec<u8>` write essentially cannot fail short of the
-/// process already being OOM), so this is NOT a strict risk regression
-/// in the impossible-in-practice sense, but it IS a new, real, rare
-/// panic surface (a full disk under a big merge) this pass accepts
-/// rather than solves: recovering would need buffering enough state to
-/// replay the merge in memory, which re-introduces the very transient
-/// this fix exists to avoid. Left as a documented follow-up.
+/// Once streaming starts, any error aborts the merge. Unlink scratch
+/// even when an earlier input read fails before the builder is finished.
+struct MergeScratch(std::path::PathBuf);
+
+impl Drop for MergeScratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 enum MergeFstBuilder {
     Streamed {
         builder: MapBuilder<std::io::BufWriter<std::fs::File>>,
-        path: std::path::PathBuf,
+        scratch: MergeScratch,
     },
     Memory(MapBuilder<Vec<u8>>),
 }
@@ -2008,7 +2011,10 @@ impl MergeFstBuilder {
     fn new() -> Self {
         if let Some((file, path)) = create_merge_fst_tempfile() {
             if let Ok(builder) = MapBuilder::new(std::io::BufWriter::new(file)) {
-                return MergeFstBuilder::Streamed { builder, path };
+                return MergeFstBuilder::Streamed {
+                    builder,
+                    scratch: MergeScratch(path),
+                };
             }
             let _ = std::fs::remove_file(&path);
         }
@@ -2029,23 +2035,17 @@ impl MergeFstBuilder {
     /// read it back with a single `fs::read` — then removed, the same
     /// tempfile-cleanup contract every other disk-backed segment in this
     /// crate follows.
-    fn finish(self) -> Vec<u8> {
-        match self {
-            MergeFstBuilder::Streamed { builder, path } => {
-                let bytes = builder
-                    .into_inner()
-                    .ok()
-                    .and_then(|_flushed_writer| std::fs::read(&path).ok())
-                    .expect(
-                        "streamed fst tempfile should flush and be readable right after writing it",
-                    );
-                let _ = std::fs::remove_file(&path);
-                bytes
+    fn finish(self) -> core::result::Result<Map<Vec<u8>>, MergeError> {
+        let bytes = match self {
+            Self::Streamed { builder, scratch } => {
+                builder.into_inner().map_err(|_| MergeError::Dictionary)?;
+                std::fs::read(&scratch.0).map_err(|_| MergeError::Dictionary)?
             }
-            MergeFstBuilder::Memory(builder) => builder
-                .into_inner()
-                .expect("fst::MapBuilder memory writer never fails I/O"),
-        }
+            Self::Memory(builder) => builder.into_inner().map_err(|_| MergeError::Dictionary)?,
+        };
+        let fst = Map::new(bytes).map_err(|_| MergeError::Dictionary)?;
+        fst.as_fst().verify().map_err(|_| MergeError::Dictionary)?;
+        Ok(fst)
     }
 }
 
@@ -2071,7 +2071,6 @@ struct FieldMergeAccumulator {
     field_payload: Vec<u8>,
     block_directory_flat: Vec<BlockDirEntry>,
     block_dir_offsets: Vec<u32>,
-    postings_skipped_terms: u64,
     next_term_idx: u32,
     /// D2 : mêmes compteurs de codec que sur le chemin de construction —
     /// un segment issu d'un merge doit être observable de la même façon
@@ -2103,7 +2102,6 @@ impl FieldMergeAccumulator {
             field_payload: Vec::new(),
             block_directory_flat: Vec::new(),
             block_dir_offsets,
-            postings_skipped_terms: 0,
             next_term_idx: 0,
             codec_stats: BlockedEncodeStats::default(),
         }
@@ -2123,8 +2121,7 @@ impl FieldMergeAccumulator {
     /// already strictly ascending with NO overlap: unlike
     /// `PostingsBuilder::build`'s `dedup_merge_postings` (which exists for
     /// a same-DOCUMENT multi-valued field, a write-time concern), there is
-    /// no run of equal doc_ids to merge here — only a debug-only sanity
-    /// check that the invariant actually holds.
+    /// no run of equal doc_ids to merge here. Abort on a broken invariant.
     ///
     /// v1 (this commit) is decode+concat+re-encode: the caller already
     /// materialized `doc_ids`/`freqs` by reading back each source
@@ -2140,27 +2137,33 @@ impl FieldMergeAccumulator {
     /// here (FST insert, CSR offsets, roaring, directory) is already
     /// agnostic to how the payload bytes were produced, so this is the
     /// ONLY hook that path needs to change.
-    fn push_term(&mut self, term: &[u8], doc_ids: &[u32], freqs: &[u32]) {
-        debug_assert_eq!(doc_ids.len(), freqs.len());
-        debug_assert!(
-            doc_ids.windows(2).all(|pair| pair[0] < pair[1]),
-            "merged term postings must be strictly ascending doc_id — adjacent \
-             sealed segments must never overlap (S3 carries no tombstones yet)"
-        );
+    fn push_term(
+        &mut self,
+        term: &[u8],
+        doc_ids: &[u32],
+        freqs: &[u32],
+    ) -> core::result::Result<(), MergeError> {
+        if doc_ids.len() != freqs.len() || !doc_ids.windows(2).all(|pair| pair[0] < pair[1]) {
+            return Err(MergeError::InvalidRun);
+        }
         let term_idx = self.next_term_idx;
-        self.next_term_idx += 1;
-        self.builder.insert(term, u64::from(term_idx)).expect(
-            "fst union stream must yield strictly increasing keys (a failure here is a \
-             logic bug) OR, in MergeFstBuilder::Streamed mode, the tempfile write just \
-             failed (ENOSPC/EIO on TMPDIR) — a narrower, accepted best-effort risk this \
-             pass does not recover from gracefully, see MergeFstBuilder's doc comment",
-        );
+        self.next_term_idx = term_idx.checked_add(1).ok_or(MergeError::Dictionary)?;
+        self.builder
+            .insert(term, u64::from(term_idx))
+            .map_err(|_| MergeError::Dictionary)?;
+        let count = u32::try_from(doc_ids.len()).map_err(|_| MergeError::Output)?;
+        let end = self
+            .offsets
+            .last()
+            .copied()
+            .unwrap_or(0)
+            .checked_add(count)
+            .ok_or(MergeError::Output)?;
+        self.offsets.push(end);
 
         if self.disk_enabled {
             // MVP M1: no roaring side table in disk mode (see the build).
-            self.offsets
-                .push(self.offsets.last().copied().unwrap_or(0) + doc_ids.len() as u32);
-            self.encode_and_store(doc_ids, freqs);
+            self.encode_and_store(doc_ids, freqs)?;
             self.block_dir_offsets
                 .push(self.block_directory_flat.len() as u32);
         } else {
@@ -2177,47 +2180,43 @@ impl FieldMergeAccumulator {
                 ));
             }
             self.freqs_flat.extend_from_slice(freqs);
-            self.offsets.push(self.freqs_flat.len() as u32);
-            self.encode_and_store(doc_ids, freqs);
+            self.encode_and_store(doc_ids, freqs)?;
         }
+        Ok(())
     }
 
     /// FoR-encode `(doc_ids, freqs)` and accumulate into `field_payload`,
     /// mirroring [`PostingsBuilder::build_with_disk_flag`]'s per-term
-    /// encode step (persisted block directory only when `disk_enabled`,
-    /// same sentinel-on-failure contract).
-    fn encode_and_store(&mut self, doc_ids: &[u32], freqs: &[u32]) {
-        match encode_postings_blocked_with_directory(doc_ids, freqs) {
-            Ok(encoded) => {
-                let payload_offset = self.field_payload.len() as u64;
-                self.codec_stats.merge(encoded.stats);
-                if self.disk_enabled {
-                    self.block_directory_flat.extend(encoded.directory);
-                }
-                self.field_payload.extend_from_slice(&encoded.payload);
-                self.segment_descriptors
-                    .push((payload_offset, encoded.payload.len() as u32));
-            }
-            Err(_) => {
-                self.segment_descriptors.push((0, 0));
-                self.postings_skipped_terms += 1;
-            }
+    /// encode step. Never turn a failed merge output into a sentinel.
+    fn encode_and_store(
+        &mut self,
+        doc_ids: &[u32],
+        freqs: &[u32],
+    ) -> core::result::Result<(), MergeError> {
+        let encoded = encode_postings_blocked_with_directory(doc_ids, freqs)
+            .map_err(|_| MergeError::Output)?;
+        let len = u32::try_from(encoded.payload.len()).map_err(|_| MergeError::Output)?;
+        self.codec_stats.merge(encoded.stats);
+        if self.disk_enabled {
+            self.block_directory_flat.extend(encoded.directory);
         }
+        self.segment_descriptors
+            .push((self.field_payload.len() as u64, len));
+        self.field_payload.extend_from_slice(&encoded.payload);
+        Ok(())
     }
 
     /// Finish this field: flush `field_payload` into the SHARED
     /// `postings_segment` with ONE `append()` call (same per-field
     /// batching contract as [`PostingsBuilder::build_with_disk_flag`]),
     /// rebase `segment_descriptors`, and assemble the final
-    /// [`FieldPostings`]. Returns the skipped-terms count for the caller
-    /// to fold into [`TermDictionary::postings_skipped_terms`], et la
-    /// ventilation D2 du codec pour [`TermDictionary::postings_codec_stats`].
+    /// [`FieldPostings`] and its codec statistics.
     fn finish(
         mut self,
         postings_segment: &mut Option<PostingsSegment>,
         field_ordinal: Option<u32>,
         p2_integrity: &mut P2IntegrityBuilder,
-    ) -> (FieldPostings, u64, BlockedEncodeStats) {
+    ) -> core::result::Result<(FieldPostings, BlockedEncodeStats), MergeError> {
         self.roaring.shrink_to_fit();
         let field_base_offset = if self.field_payload.is_empty() {
             None
@@ -2238,34 +2237,32 @@ impl FieldMergeAccumulator {
                     }
                 }
             }
+            None if self.disk_enabled && !self.field_payload.is_empty() => {
+                return Err(MergeError::Output)
+            }
             None => {
                 self.segment_descriptors.fill((0, 0));
             }
         }
 
-        // SHADOW validation, same contract (and same free-in-release
-        // `debug_assert!`) as `PostingsBuilder::build_with_disk_flag`'s
-        // post-loop round trip: re-`pread` every merged term's
-        // just-flushed bytes from the actual segment file and compare
-        // against the RAM channels. RAM mode only — under `disk_enabled`
-        // the flat channels are intentionally empty (the per-term encode
-        // was instead sanity-checked by `push_term`'s strict-ascending
-        // `debug_assert!` on the exact slices that were encoded).
-        if !self.disk_enabled {
-            debug_assert!(
-                validate_field_segment_round_trip(
-                    postings_segment.as_ref(),
-                    &self.segment_descriptors,
-                    &self.offsets,
-                    &self.doc_ids_flat,
-                    &self.freqs_flat,
-                ),
-                "merged postings segment blocked round-trip mismatch"
-            );
+        // Debug builds also read back the optional RAM shadow copy.
+        if cfg!(debug_assertions)
+            && !self.disk_enabled
+            && !validate_field_segment_round_trip(
+                postings_segment.as_ref(),
+                &self.segment_descriptors,
+                &self.offsets,
+                &self.doc_ids_flat,
+                &self.freqs_flat,
+            )
+        {
+            return Err(MergeError::Output);
         }
 
-        let bytes = self.builder.finish();
-        let fst = Map::new(bytes).expect("fst::Map from valid MapBuilder bytes");
+        let fst = self.builder.finish()?;
+        if fst.len() != self.next_term_idx as usize {
+            return Err(MergeError::Dictionary);
+        }
         // Plan segments S5b: same best-effort disk-back as
         // `PostingsBuilder::build_with_disk_flag` — see
         // `persist_or_keep_term_directory`'s doc comment.
@@ -2282,7 +2279,7 @@ impl FieldMergeAccumulator {
             field_ordinal,
             p2_integrity,
         );
-        (
+        Ok((
             FieldPostings {
                 fst,
                 doc_ids_flat: self.doc_ids_flat.into_boxed_slice(),
@@ -2298,9 +2295,144 @@ impl FieldMergeAccumulator {
                 block_dir_offsets: tables.block_dir_offsets,
                 p2_integrity: tables.p2_integrity,
             },
-            self.postings_skipped_terms,
             self.codec_stats,
-        )
+        ))
+    }
+}
+
+/// The FST union visits every input in ordinal order. Amortize P2 page
+/// verification over adjacent records, without loading a whole term table.
+#[derive(Default)]
+struct MergeWindow {
+    base: u64,
+    bytes: Vec<u8>,
+}
+
+impl MergeWindow {
+    fn read(
+        &mut self,
+        source: &TermDictionary,
+        segment: &PostingsSegment,
+        region: P2VerifiedRegion,
+        base: u64,
+        len: u64,
+    ) -> core::result::Result<&[u8], PostingsReadError> {
+        let end = base.checked_add(len).ok_or(PostingsReadError::Corrupt)?;
+        if base < self.base || end > self.base + self.bytes.len() as u64 {
+            let region_end = region
+                .data_base
+                .checked_add(region.data_len)
+                .ok_or(PostingsReadError::Corrupt)?;
+            if end > region_end {
+                return Err(PostingsReadError::Corrupt);
+            }
+            let read_len = len.max(4 * P2_INTEGRITY_PAGE_LEN).min(region_end - base);
+            self.bytes = read_verified_range(
+                segment,
+                region,
+                &source.p2_integrity,
+                &source.p2_runtime_metrics,
+                base,
+                read_len,
+            )?;
+            self.base = base;
+        }
+        self.bytes
+            .get((base - self.base) as usize..(end - self.base) as usize)
+            .ok_or(PostingsReadError::Corrupt)
+    }
+}
+
+#[derive(Default)]
+struct MergeReader {
+    entries: MergeWindow,
+    directory: MergeWindow,
+}
+
+impl MergeReader {
+    fn append(
+        &mut self,
+        source: &TermDictionary,
+        fp: &FieldPostings,
+        idx: usize,
+        ids: &mut Vec<u32>,
+        freqs: &mut Vec<u32>,
+    ) -> core::result::Result<(), PostingsReadError> {
+        use PostingsReadError::Corrupt;
+        if !source.disk_backed() {
+            let list = fp.postings_at_checked(idx)?;
+            ids.extend_from_slice(list.doc_ids());
+            freqs.extend_from_slice(list.freqs());
+            return Ok(());
+        }
+        let segment = source
+            .postings_segment
+            .as_deref()
+            .ok_or(PostingsReadError::MissingCoverage)?;
+        let entry = if let Some((base, count)) = fp.term_entries_directory {
+            let region = fp.p2_integrity.ok_or(Corrupt)?.entries;
+            if idx >= count as usize || base != region.data_base {
+                return Err(Corrupt);
+            }
+            let offset = base
+                .checked_add(idx as u64 * TERM_ENTRY_ENCODED_LEN)
+                .ok_or(Corrupt)?;
+            decode_term_entry(self.entries.read(
+                source,
+                segment,
+                region,
+                offset,
+                TERM_ENTRY_ENCODED_LEN,
+            )?)
+            .ok_or(Corrupt)?
+        } else {
+            fp.term_entry_checked(idx, Some(segment))?
+        };
+        // Only an actual sentinel (after verifying its descriptor) is absent.
+        if entry.postings_len == 0 {
+            return Ok(());
+        }
+        entry.validate()?;
+        let bytes = segment
+            .read_checked(entry.postings_offset, entry.postings_len)
+            .map_err(|_| PostingsReadError::Io)?;
+        let count = entry.postings_count as usize;
+        let (docs, frequencies) = decode_postings_blocked(&bytes, count).map_err(|_| Corrupt)?;
+        if docs.len() != count || frequencies.len() != count {
+            return Err(Corrupt);
+        }
+        // A plain decode accepts a prefix. Check the complete canonical
+        // payload (including padding) and every available block boundary.
+        let encoded =
+            encode_postings_blocked_with_directory(&docs, &frequencies).map_err(|_| Corrupt)?;
+        if bytes != encoded.payload {
+            return Err(Corrupt);
+        }
+        if entry.block_dir_count != 0 {
+            if entry.block_dir_count as usize != encoded.directory.len() {
+                return Err(Corrupt);
+            }
+            let directory = if let Some(p2) = fp.p2_integrity {
+                let len = u64::from(entry.block_dir_count) * BLOCK_DIR_ENTRY_ENCODED_LEN;
+                let raw = self.directory.read(
+                    source,
+                    segment,
+                    p2.directory,
+                    entry.block_dir_offset,
+                    len,
+                )?;
+                decode_block_dir_entries(raw, entry.block_dir_count as usize).ok_or(Corrupt)?
+            } else {
+                fp.block_directory_entries_checked(entry, Some(segment))?
+                    .ok_or(Corrupt)?
+            };
+            if encoded.directory != directory {
+                return Err(Corrupt);
+            }
+        }
+        ids.extend(docs);
+        freqs.extend(frequencies);
+        Ok(())
     }
 }
 
@@ -2332,14 +2464,9 @@ impl FieldMergeAccumulator {
 /// per-source postings are resolved with NO second FST lookup: a
 /// RAM-backed source is read from its resident CSR `offsets` +
 /// `doc_ids_flat`/`freqs_flat` slices, a disk-backed one through its
-/// [`FieldPostings::term_entry`] record (resident-or-pread — plan
-/// segments S5b — then one `pread` + [`decode_postings_blocked`] for the
-/// payload, the same bytes [`TermDictionary::decode_from_segment`] would
-/// read, minus that method's redundant FST resolution). A disk source
-/// term carrying the sentinel `postings_len == 0` (no disk coverage — an
-/// I/O failure at ITS build; those postings are then already unreadable
-/// by every production query on that segment) contributes nothing,
-/// matching `decode_from_segment`'s best-effort contract.
+/// checked descriptor, directory and canonical payload. A missing key
+/// or a verified zero-length sentinel contributes nothing. Any failed
+/// read aborts the candidate before publication.
 ///
 /// `disk_enabled` selects the MERGED dictionary's own RAM/disk layout. The
 /// caller passes `DocumentIndex`'s resolved postings-disk flag, which
@@ -2350,14 +2477,13 @@ pub(crate) fn merge_term_dictionaries(
     sources: &[&TermDictionary],
     disk_enabled: bool,
     p2_integrity_max_bytes: u64,
-) -> TermDictionary {
+) -> core::result::Result<TermDictionary, MergeError> {
     let mut field_names: BTreeSet<&str> = BTreeSet::new();
     for source in sources {
         field_names.extend(source.fields.keys().map(String::as_str));
     }
 
     let mut postings_segment = PostingsSegment::try_new();
-    let mut postings_skipped_terms: u64 = 0;
     let mut codec_stats = BlockedEncodeStats::default();
     let mut fields: BTreeMap<String, FieldPostings> = BTreeMap::new();
     let mut p2_integrity = P2IntegrityBuilder::with_max_bytes(p2_integrity_max_bytes);
@@ -2372,6 +2498,14 @@ pub(crate) fn merge_term_dictionaries(
             continue;
         }
 
+        let mut readers = Vec::with_capacity(participants.len());
+        for (_, fp) in &participants {
+            fp.fst
+                .as_fst()
+                .verify()
+                .map_err(|_| MergeError::Dictionary)?;
+            readers.push(MergeReader::default());
+        }
         let mut op = participants[0].1.fst.op();
         for (_, fp) in &participants[1..] {
             op = op.add(&fp.fst);
@@ -2396,63 +2530,39 @@ pub(crate) fn merge_term_dictionaries(
                 else {
                     continue;
                 };
-                let term_idx = indexed.value as usize;
-                if source.disk_backed() {
-                    // Plan segments S5b: a disk-backed source's CSR
-                    // `offsets` may be EMPTY (spilled into its TermEntry
-                    // table), so everything — descriptor AND df — comes
-                    // from the unified accessor, resident-or-pread. The
-                    // resident indexing below is RAM-branch-only.
-                    let segment = source.postings_segment.as_deref();
-                    let Some(entry) = fp.term_entry(term_idx, segment) else {
-                        continue;
-                    };
-                    if entry.postings_len == 0 {
-                        continue;
-                    }
-                    let Some(segment) = segment else {
-                        continue;
-                    };
-                    let Some(bytes) = segment.read(entry.postings_offset, entry.postings_len)
-                    else {
-                        continue;
-                    };
-                    let Ok((ids, freqs)) =
-                        decode_postings_blocked(&bytes, entry.postings_count as usize)
-                    else {
-                        continue;
-                    };
-                    merged_doc_ids.extend(ids);
-                    merged_freqs.extend(freqs);
-                } else {
-                    let start = fp.offsets[term_idx] as usize;
-                    let end = fp.offsets[term_idx + 1] as usize;
-                    merged_doc_ids.extend_from_slice(&fp.doc_ids_flat[start..end]);
-                    merged_freqs.extend_from_slice(&fp.freqs_flat[start..end]);
+                let idx = usize::try_from(indexed.value).map_err(|_| MergeError::Dictionary)?;
+                if idx >= fp.fst.len() {
+                    return Err(MergeError::Dictionary);
                 }
+                readers[participant_idx]
+                    .append(source, fp, idx, &mut merged_doc_ids, &mut merged_freqs)
+                    .map_err(|error| MergeError::Postings {
+                        field: field.to_owned(),
+                        participant: participant_idx,
+                        error,
+                    })?;
             }
-            acc.push_term(term_bytes, &merged_doc_ids, &merged_freqs);
+            acc.push_term(term_bytes, &merged_doc_ids, &merged_freqs)?;
         }
 
-        let (field_postings, skipped, field_codec_stats) = acc.finish(
+        let (field_postings, field_codec_stats) = acc.finish(
             &mut postings_segment,
             u32::try_from(field_ordinal).ok(),
             &mut p2_integrity,
-        );
-        postings_skipped_terms += skipped;
+        )?;
         codec_stats.merge(field_codec_stats);
         fields.insert(field.to_string(), field_postings);
     }
 
-    TermDictionary {
+    Ok(TermDictionary {
         fields,
         postings_segment: postings_segment.map(Arc::new),
-        postings_skipped_terms,
+        postings_skipped_terms: 0,
         disk_enabled,
         p2_integrity: Arc::new(p2_integrity.finish()),
         p2_runtime_metrics: Arc::default(),
         postings_codec_stats: codec_stats,
-    }
+    })
 }
 
 /// SHADOW validation (Lot C `C1a-batché`, only ever called from inside a
@@ -3376,6 +3486,16 @@ impl FieldPostings {
             return Ok(None);
         };
         let idx = usize::try_from(raw_idx).map_err(|_| PostingsReadError::Corrupt)?;
+        self.postings_at_checked(idx).map(Some)
+    }
+
+    fn postings_at_checked(
+        &self,
+        idx: usize,
+    ) -> core::result::Result<PostingsList<'_>, PostingsReadError> {
+        if idx >= self.fst.len() {
+            return Err(PostingsReadError::Corrupt);
+        }
         let start = usize::try_from(*self.offsets.get(idx).ok_or(PostingsReadError::Corrupt)?)
             .map_err(|_| PostingsReadError::Corrupt)?;
         let end = usize::try_from(
@@ -3424,12 +3544,12 @@ impl FieldPostings {
             return Err(PostingsReadError::Corrupt);
         }
         let roaring_idx = u32::try_from(idx).map_err(|_| PostingsReadError::Corrupt)?;
-        Ok(Some(PostingsList {
+        Ok(PostingsList {
             doc_ids,
             freqs,
             block_metas,
             roaring: self.lookup_roaring(roaring_idx),
-        }))
+        })
     }
 
     fn sorted_terms(&self) -> Vec<String> {
@@ -4405,6 +4525,17 @@ impl TermDictionary {
                     .test_truncate(entry.postings_offset + u64::from(entry.postings_len) - 1));
             }
             "read" => assert!(segment.test_truncate(0)),
+            "directory" => assert!(segment.test_flip_byte(entry.block_dir_offset)),
+            "decode" => {
+                let blocks = field.block_directory_entries(entry, Some(segment)).unwrap();
+                let last = blocks.last().unwrap();
+                let base = entry.postings_offset + u64::from(last.byte_offset_in_term_payload);
+                assert!(segment.test_xor_byte(base, 0x80)); // reserved header bit
+                let bytes = segment
+                    .read(entry.postings_offset, entry.postings_len)
+                    .unwrap();
+                assert!(decode_postings_blocked(&bytes, entry.postings_count as usize).is_err());
+            }
             "missing" => self.test_remove_postings_segment(),
             "late" => self.test_corrupt_last_block_padding("BODY", "commun"),
             _ => panic!("unexpected fault"),
@@ -5228,6 +5359,59 @@ pub fn for_each_common_doc(ids: &[u32], doc_ids: &[u32], mut visit: impl FnMut(u
 mod tests {
     use super::*;
 
+    #[test]
+    fn merge_accepts_verified_zero_length_entries() {
+        let mut first = PostingsBuilder::new();
+        first.add("body", "alpha", 0, vec![0]).unwrap();
+        let mut second = PostingsBuilder::new();
+        second.add("body", "beta", 1, vec![0]).unwrap();
+        second
+            .fields
+            .get_mut("body")
+            .unwrap()
+            .insert("alpha".into(), Vec::new());
+        let first = first.build_with_disk_flag(true);
+        let second = second.build_with_disk_flag(true);
+        let field = &second.fields["body"];
+        assert_eq!(
+            field
+                .term_entry(0, second.postings_segment.as_deref())
+                .unwrap()
+                .postings_len,
+            0
+        );
+        let merged =
+            merge_term_dictionaries(&[&first, &second], true, P2_INTEGRITY_MAX_BYTES).unwrap();
+        for (term, id) in [("alpha", 0), ("beta", 1)] {
+            assert_eq!(
+                merged.decode_from_segment_checked("body", term),
+                Ok(Some((vec![id], vec![1])))
+            );
+        }
+    }
+
+    #[test]
+    fn merge_rejects_incomplete_resident_metadata() {
+        for disk in [false, true] {
+            let mut builder = PostingsBuilder::new();
+            builder.add("body", "alpha", 0, vec![0]).unwrap();
+            let mut dict = builder.build_with_disk_flag_and_p2_integrity_limit(disk, 0);
+            let field = dict.fields.get_mut("body").unwrap();
+            if disk {
+                field.segment_descriptors = Box::default();
+            } else {
+                field.postings_counts[0] += 1;
+            }
+            assert!(matches!(
+                merge_term_dictionaries(&[&dict], disk, 0),
+                Err(MergeError::Postings {
+                    error: PostingsReadError::Corrupt,
+                    ..
+                })
+            ));
+        }
+    }
+
     /// Plan segments S5b (`docs/paper/design-segments-pic-borne-2026-07-05.md`
     /// §"Dimensionnement S5"): white-box counterpart to
     /// `crates/surch-index/tests/postings.rs`'s read-parity tests — those
@@ -5382,7 +5566,8 @@ mod tests {
                 .map(|s| build_segment(s, disk_enabled))
                 .collect();
             let refs: Vec<&TermDictionary> = segments.iter().collect();
-            let merged = merge_term_dictionaries(&refs, disk_enabled, P2_INTEGRITY_MAX_BYTES);
+            let merged =
+                merge_term_dictionaries(&refs, disk_enabled, P2_INTEGRITY_MAX_BYTES).unwrap();
 
             // Every segment-unique term resolves to EXACTLY its own
             // doc_id — proves the merge-joined FST correctly threads

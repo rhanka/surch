@@ -278,9 +278,9 @@ fn segmented_index(disk: bool) -> DocumentIndex {
                 &Default::default(),
             )
             .expect("add chunk");
-        index.maybe_flush_by_budget();
+        index.maybe_flush_by_budget().unwrap();
     }
-    index.materialize_terms_and_finalize_postings();
+    index.materialize_terms_and_finalize_postings().unwrap();
     index
 }
 
