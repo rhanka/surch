@@ -65,6 +65,8 @@ pub struct RestoreRequest {
     #[serde(default)]
     pub include_aliases: Option<Value>,
     #[serde(default)]
+    pub require_payload_digest: Option<Value>,
+    #[serde(default)]
     pub partial: Option<Value>,
     #[serde(default)]
     pub rename_pattern: Option<String>,
@@ -541,6 +543,11 @@ pub fn parse_restore_request(request: &RestoreRequest) -> Result<RestoreOptions,
             false,
         )?,
         include_aliases: parse_bool(request.include_aliases.as_ref(), "include_aliases", true)?,
+        require_payload_digest: parse_bool(
+            request.require_payload_digest.as_ref(),
+            "require_payload_digest",
+            false,
+        )?,
         partial: parse_bool(request.partial.as_ref(), "partial", false)?,
         rename_pattern: request.rename_pattern.clone(),
         rename_replacement: request.rename_replacement.clone(),

@@ -94,6 +94,10 @@ pub struct SnapshotEntry {
     /// metadata digests, but still verify their segment blobs or gzip CRC.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata_blake3: Option<BTreeMap<String, String>>,
+    /// A missing payload digest on a sealed entry is corruption, even
+    /// when the caller accepts unsealed legacy snapshots.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sealed_payloads: bool,
 }
 
 impl SnapshotEntry {
@@ -390,7 +394,7 @@ pub fn create_snapshot_with_report(
         let index_meta = if segments_mode {
             snapshot_index_segments(repo, state, index, &snap_uuid, &mut report.upload)?
         } else {
-            snapshot_index_logical(repo, state, index, &idx_uuid, &snap_uuid)?
+            snapshot_index_logical(&mut put_metadata, state, index, &idx_uuid, &snap_uuid)?
         };
         put_metadata(
             index_meta_key(&idx_uuid, &snap_uuid),
@@ -453,6 +457,7 @@ pub fn create_snapshot_with_report(
         end_time_millis: end,
         format: Some(report.format.clone()),
         metadata_blake3: Some(metadata_blake3),
+        sealed_payloads: !segments_mode,
     };
     manifest.snapshots.push(entry.clone());
     write_manifest(repo, &manifest, etag.as_deref())?;
@@ -461,7 +466,7 @@ pub fn create_snapshot_with_report(
 
 /// v1: the logical tarball (`crate::snapshot` shape) + metadata.
 fn snapshot_index_logical(
-    repo: &dyn SnapshotRepository,
+    put: &mut impl FnMut(String, Vec<u8>) -> ServiceResult<()>,
     state: &AppState,
     index: &str,
     idx_uuid: &str,
@@ -477,7 +482,7 @@ fn snapshot_index_logical(
     let payload =
         crate::snapshot::build_index_tarball_for_es_snapshot(index, &metadata, &documents)
             .map_err(SnapshotServiceError::BadRequest)?;
-    repo.put_object(&payload_key(idx_uuid, snap_uuid), Bytes::from(payload))?;
+    put(payload_key(idx_uuid, snap_uuid), payload)?;
     Ok(IndexSnapshotMetadata {
         format_version: ES_SNAPSHOT_FORMAT_VERSION,
         index: index.to_owned(),
@@ -662,6 +667,7 @@ pub struct RestoreOptions {
     pub ignore_unavailable: bool,
     pub include_global_state: bool,
     pub include_aliases: bool,
+    pub require_payload_digest: bool,
     pub partial: bool,
     pub rename_pattern: Option<String>,
     pub rename_replacement: Option<String>,
@@ -678,6 +684,7 @@ impl Default for RestoreOptions {
             ignore_unavailable: false,
             include_global_state: false,
             include_aliases: true,
+            require_payload_digest: false,
             partial: false,
             rename_pattern: None,
             rename_replacement: None,
@@ -982,11 +989,29 @@ pub fn execute_restore(
                 restore_index_segments(repo, plan, state, segments, target, patch, aliases)?
             }
             None => {
-                let payload = repo.get_object(&payload_key(idx_uuid, &plan.entry.uuid))?;
+                let key = payload_key(idx_uuid, &plan.entry.uuid);
+                let payload = if plan
+                    .entry
+                    .metadata_blake3
+                    .as_ref()
+                    .is_some_and(|m| m.contains_key(&key))
+                {
+                    plan.entry.read_metadata(repo, &key)?
+                } else {
+                    if plan.entry.sealed_payloads || plan.options.require_payload_digest {
+                        return Err(SnapshotServiceError::Integrity(format!(
+                            "{key}: missing payload blake3 checksum"
+                        )));
+                    }
+                    tracing::warn!(snapshot = %plan.entry.name, %key,
+                        "restoring a legacy logical snapshot without a payload checksum");
+                    repo.get_object(&key)?
+                };
                 crate::snapshot::restore_index_tarball_for_es_snapshot(
                     state,
                     target,
                     &payload,
+                    &meta,
                     patch,
                     plan.options.include_aliases,
                 )
@@ -1030,7 +1055,7 @@ fn restore_index_segments(
         })?;
     let result = segments::download_into(repo, segments, &dir).and_then(|()| {
         state
-            .install_restored_index(&dir, target, patch, aliases)
+            .install_restored_index_checked(&dir, target, patch, aliases, Some(segments.doc_count))
             .map_err(|error| match error {
                 SnapshotStateError::IndexExists(_) | SnapshotStateError::AliasConflict(_) => {
                     restore_error(&plan.repo_name, &plan.entry, error.to_string())

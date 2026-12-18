@@ -144,6 +144,7 @@ pub fn restore_index_tarball_for_es_snapshot(
     state: &AppState,
     target: &str,
     body: &[u8],
+    expected: &crate::snapshot_es::service::IndexSnapshotMetadata,
     patch_settings: impl FnOnce(&mut Value) -> Result<(), String>,
     include_aliases: bool,
 ) -> Result<u64, String> {
@@ -156,6 +157,16 @@ pub fn restore_index_tarball_for_es_snapshot(
             "unsupported snapshot format_version {} (expected {})",
             parsed.manifest.format_version, SNAPSHOT_FORMAT_VERSION
         ));
+    }
+    // Compare the unfiltered archive, even if aliases will be suppressed.
+    if parsed.manifest.index != expected.index
+        || parsed.manifest.doc_count != expected.doc_count
+        || parsed.aliases != expected.aliases
+    {
+        return Err(
+            "logical payload index, document count or aliases disagree with snapshot metadata"
+                .into(),
+        );
     }
     let mut settings = parsed.settings;
     patch_settings(&mut settings)?;
