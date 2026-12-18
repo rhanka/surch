@@ -473,3 +473,56 @@ async fn scroll_expiry_and_renewal() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn scroll_bytes_limit_is_separate_from_count_and_released_on_clear() {
+    let router = app_router();
+    seed_five_docs(&router).await;
+    let settings = |n| json!({"transient":{"search.max_open_scroll_bytes":n}});
+    call(&router, Method::PUT, "/_cluster/settings", settings(1), 200).await;
+    let failed = open(&router, "1m", 429).await;
+    assert_eq!(
+        failed["error"]["root_cause"][0]["type"],
+        "circuit_breaking_exception"
+    );
+    call(
+        &router,
+        Method::PUT,
+        "/_cluster/settings",
+        settings(1_000_000),
+        200,
+    )
+    .await;
+    let id = open(&router, "1m", 200).await;
+    call(&router, Method::PUT, "/_cluster/settings", settings(1), 200).await;
+    let next = call(
+        &router,
+        Method::POST,
+        "/_search/scroll",
+        json!({"scroll_id":id["_scroll_id"]}),
+        200,
+    )
+    .await;
+    assert_eq!(next["hits"]["hits"].as_array().unwrap().len(), 2);
+    open(&router, "1m", 429).await;
+    assert_eq!(
+        call(
+            &router,
+            Method::DELETE,
+            "/_search/scroll/_all",
+            json!({}),
+            200
+        )
+        .await["num_freed"],
+        1
+    );
+    call(
+        &router,
+        Method::PUT,
+        "/_cluster/settings",
+        settings(1_000_000),
+        200,
+    )
+    .await;
+    open(&router, "1m", 200).await;
+}

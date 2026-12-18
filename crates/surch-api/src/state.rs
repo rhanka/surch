@@ -1782,6 +1782,7 @@ struct SearchCacheEntry {
 
 #[derive(Default)]
 struct MemoryStore {
+    scroll_charges: Vec<Arc<crate::scroll::Charge>>,
     indices: BTreeMap<String, InMemoryIndex>,
     aliases: BTreeMap<String, BTreeMap<String, Value>>,
     component_templates: BTreeMap<String, StoredComponentTemplate>,
@@ -3043,6 +3044,7 @@ struct InMemoryIndex {
     mapping: Arc<IndexMapping>,
     settings: Arc<Value>,
     index: Arc<DocumentIndex>,
+    scroll_generation: Arc<crate::scroll::Generation>,
     /// Track A `wp-a-perf-followups.md` Lot 1.5: the `_refresh`
     /// handler drops the in-memory `PostingsBuilder` snapshot via
     /// `DocumentIndex::finalize_postings()` to recover the ~1 GiB
@@ -3810,6 +3812,7 @@ impl InMemoryIndex {
         Arc::get_mut(&mut self.index)
             .expect("private writer")
             .materialize_terms_and_finalize_postings()?;
+        self.scroll_generation = Arc::default();
         self.terms_finalized = true;
         // P1 mmap M1 + Option B se neutralisent : Option B compressait
         // OnDisk -> Compressed(Arc<[u8]>) en RAM, ce qui rapatriait les
@@ -6648,6 +6651,7 @@ impl AppState {
                     mapping: data.mapping.clone(),
                     settings: data.settings.clone(),
                     index: data.index.clone(),
+                    scroll_generation: data.scroll_generation.clone(),
                     terms_finalized: true,
                     fuzzy_union_dense_postings_override: data.fuzzy_union_dense_postings_override,
                     value_kinds: data.value_kinds.clone(),
@@ -6666,6 +6670,49 @@ impl AppState {
             phase_metrics: self.phase_metrics,
             ..Self::default()
         })
+    }
+
+    /// Charge this private view before executing page one. The first
+    /// reader measures a sealed generation outside the live store lock.
+    pub(crate) fn charge_scroll(
+        &self,
+        table: &ScrollTable,
+        index: &str,
+        request_bytes: usize,
+    ) -> Result<(), crate::OpenSearchError> {
+        let mut snapshot = self.store.write().expect("snapshot lock");
+        let mut charges = vec![table.charge(
+            index,
+            4096u64.saturating_add((request_bytes as u64).saturating_mul(16)),
+        )?];
+        for (name, data) in &snapshot.indices {
+            charges.push(table.charge(name, 4096 + name.len() as u64 * 2)?);
+            charges.push(data.scroll_generation.pin(table, name, || {
+                let (slots, reverse) = data.dense.reverse_bytes();
+                let forward = data
+                    .dense
+                    .forward
+                    .as_ref()
+                    .map_or(0, |m| m.as_fst().as_bytes().len() as u64);
+                let disk = data.dense.disk.as_ref().map_or(0, |d| {
+                    d.forward_at.map_or(0, |(_, len)| len)
+                        + (d.uid_present.capacity() + d.slot_present.capacity()) as u64 * 8
+                });
+                let index = document_index_memory_usage(&data.index);
+                index
+                    .total_bytes()
+                    .saturating_add(index.prefix_postings_bytes)
+                    .saturating_add(data.index.disk_prefix_heap_bytes())
+                    .saturating_add(slots + reverse + forward + disk)
+                    .saturating_add(data.source_store.blocks.capacity() as u64 * 8)
+                    .saturating_add(surch_index::memory::approximate_value_bytes(&data.settings))
+                    .saturating_add(surch_index::memory::approximate_value_bytes(
+                        &data.mapping_value(),
+                    ))
+            })?);
+        }
+        snapshot.scroll_charges = charges;
+        Ok(())
     }
 
     pub(crate) fn search_executor(&self) -> &crate::search_executor::SearchExecutor {
