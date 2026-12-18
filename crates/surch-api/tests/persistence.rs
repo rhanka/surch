@@ -1109,3 +1109,31 @@ async fn single_alias_write_failures_leave_memory_and_disk_unchanged() {
     assert_eq!(app.aliases_for_index("old"), ["live"]);
     assert!(!app.index_exists("created"));
 }
+
+#[test]
+fn recovery_preserves_unknown_generation_names_and_directories() {
+    let root = TestDir::new("owned");
+    {
+        let (_, app) = open(root.path());
+        app.create_index("items", None, json!({}), Default::default());
+    }
+    let dir = index_dir(root.path(), "items");
+    let unknown = [
+        "notes.tmp.1.2.3",
+        "seg-00000042.future",
+        "meta-invalid.meta",
+        "other.pst",
+    ];
+    for name in unknown {
+        std::fs::write(dir.join(name), "sidecar").unwrap();
+    }
+    std::fs::create_dir(dir.join("seg-00000345.seg")).unwrap();
+    std::fs::write(dir.join("seg-00000042.pst"), "orphan").unwrap();
+    let (_, app) = open(root.path());
+    assert!(app.index_exists("items"));
+    assert!(dir.join("seg-00000345.seg").is_dir());
+    for name in unknown {
+        assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"sidecar");
+    }
+    assert!(!dir.join("seg-00000042.pst").exists());
+}
