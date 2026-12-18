@@ -1,5 +1,10 @@
 # Surch packaging plan
 
+> Historical design record from May 2026. For current image tags, signed
+> archives, verification and persistent Helm deployment, follow the
+> [release runbook](release-verification.md) and [base image policy](base-images.md).
+> The commands and key status below describe the earlier design.
+
 Date: 2026-05-15. Last checked against the repo: 2026-05-18.
 Surch is still `0.1.0` alpha and in-memory only, but the packaging
 baseline has moved: Dockerfile, Helm chart, release workflow,

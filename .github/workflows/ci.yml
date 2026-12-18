@@ -28,6 +28,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: scripts/check-dockerfile-pins.sh
       - run: scripts/check-release-workflows.sh
+      - run: scripts/check-release-docs.sh
       - run: scripts/test-verify-release.sh
       - uses: azure/setup-helm@v4
         with:
