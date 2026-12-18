@@ -1,5 +1,5 @@
 use axum::{
-    extract::{Path, State},
+    extract::{Path, RawQuery, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
@@ -143,7 +143,7 @@ pub fn build_bulk_response(
     operations: &[BulkItemParseResult],
     took: u64,
 ) -> Result<BulkResponse, OpenSearchError> {
-    let (items, errors) = apply_bulk_operations(&AppState::default(), operations)?;
+    let (items, errors) = apply_bulk_operations(&AppState::default(), operations, false)?;
     Ok(BulkResponse {
         took,
         errors,
@@ -152,10 +152,14 @@ pub fn build_bulk_response(
 }
 
 /// Axum handler for the OpenSearch-compatible `_bulk` endpoint.
-pub async fn bulk_state_handler(State(state): State<AppState>, body: String) -> impl IntoResponse {
+pub async fn bulk_state_handler(
+    State(state): State<AppState>,
+    RawQuery(query): RawQuery,
+    body: String,
+) -> impl IntoResponse {
     let started_at = Instant::now();
     match require_any_valid_operation(parse_bulk_ndjson(&body)) {
-        Ok(operations) => bulk_response(&state, &operations, started_at),
+        Ok(operations) => bulk_response(&state, &operations, started_at, query.as_deref()),
         Err(error) => bulk_parse_error_response(error),
     }
 }
@@ -164,6 +168,7 @@ pub async fn bulk_state_handler(State(state): State<AppState>, body: String) -> 
 pub async fn index_bulk_state_handler(
     State(state): State<AppState>,
     Path(index): Path<String>,
+    RawQuery(query): RawQuery,
     body: String,
 ) -> impl IntoResponse {
     if let Err(error) = validate_index_name(&index) {
@@ -180,7 +185,7 @@ pub async fn index_bulk_state_handler(
                 })
                 .collect();
 
-            bulk_response(&state, &operations, started_at)
+            bulk_response(&state, &operations, started_at, query.as_deref())
         }
         Err(error) => bulk_parse_error_response(error),
     }
@@ -204,8 +209,13 @@ fn bulk_response(
     state: &AppState,
     operations: &[BulkItemParseResult],
     started_at: Instant,
+    query: Option<&str>,
 ) -> Response {
-    match apply_bulk_operations(state, operations) {
+    let refresh = match crate::write_validation::refresh_requested(query) {
+        Ok(refresh) => refresh,
+        Err(error) => return error.into_response(),
+    };
+    match apply_bulk_operations(state, operations, refresh) {
         Ok((items, errors)) => (
             StatusCode::OK,
             Json(BulkResponse {
@@ -222,6 +232,7 @@ fn bulk_response(
 fn apply_bulk_operations(
     state: &AppState,
     operations: &[BulkItemParseResult],
+    refresh: bool,
 ) -> Result<(Vec<BulkResponseItem>, bool), OpenSearchError> {
     let prepared = prepare_bulk_items(state, operations)?;
     let mut items = vec![None; prepared.len()];
@@ -239,6 +250,16 @@ fn apply_bulk_operations(
     }
 
     let write_results = state.apply_conditional_document_writes(writes);
+    if refresh {
+        let mut seen = std::collections::HashSet::new();
+        for result in &write_results {
+            if let DocumentWriteResult::Applied { index, .. } = result {
+                if seen.insert(index) {
+                    state.ensure_terms_ready(index);
+                }
+            }
+        }
+    }
     for ((position, kind), result) in positions.into_iter().zip(write_results) {
         items[position] = Some(bulk_item_from_write_result(
             kind,

@@ -41,7 +41,6 @@ async fn seed_five_docs(router: &axum::Router) {
             .expect("router should respond");
         assert_eq!(response.status(), StatusCode::CREATED, "doc {id} indexed");
     }
-    call(router, Method::POST, "/docs/_refresh", json!({}), 200).await;
 }
 
 #[tokio::test]
@@ -596,4 +595,38 @@ async fn review_cluster_settings_merge_and_report_known_limits() {
         call(&router, Method::GET, "/_cluster/settings", json!({}), 200).await,
         expected
     );
+}
+
+#[tokio::test]
+async fn bulk_refresh_is_visible_before_search_and_scroll_agrees() {
+    for (url, builds) in [
+        ("/docs/_bulk?refresh=wait_for", 1),
+        ("/_bulk?refresh=true", 1),
+        ("/docs/_bulk", 0),
+    ] {
+        let shared = surch_api::AppRouterState::default();
+        let state = shared.app.clone();
+        let router = surch_api::app_router_with_state(shared);
+        let body = (0..8)
+            .map(|n| format!("{{\"index\":{{\"_index\":\"docs\",\"_id\":\"{n}\"}}}}\n{{\"name\":\"marie\"}}\n"))
+            .collect::<String>();
+        let res = router
+            .clone()
+            .oneshot(
+                Request::post(url)
+                    .header("content-type", "application/x-ndjson")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        assert_eq!(response_json(res).await["errors"], false);
+        assert_eq!(state.index_terms_build_count("docs"), builds, "{url}");
+        let query = json!({"query":{"term":{"name":"marie"}}});
+        let search = call(&router, Method::POST, "/docs/_search", query.clone(), 200).await;
+        let scroll = call(&router, Method::POST, "/docs/_search?scroll=1m", query, 200).await;
+        assert_eq!(search["hits"]["total"]["value"], 8);
+        assert_eq!(scroll["hits"], search["hits"]);
+    }
 }

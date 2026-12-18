@@ -3597,8 +3597,8 @@ impl InMemoryIndex {
         self.resolve_uid(id).is_some()
     }
 
-    fn scroll_view(&self) -> Self {
-        let mut view = InMemoryIndex {
+    fn scroll_view(&self, index: Arc<DocumentIndex>) -> Self {
+        InMemoryIndex {
             dense: self.dense.clone(),
             forward_dirty: Default::default(),
             reverse_dirty: Default::default(),
@@ -3614,7 +3614,7 @@ impl InMemoryIndex {
             next_doc_id: self.next_doc_id,
             mapping: self.mapping.clone(),
             settings: self.settings.clone(),
-            index: self.index.clone(),
+            index,
             scroll_generation: self.scroll_generation.clone(),
             terms_finalized: true,
             fuzzy_union_dense_postings_override: self.fuzzy_union_dense_postings_override,
@@ -3624,18 +3624,7 @@ impl InMemoryIndex {
             dense_epoch: self.dense_epoch,
             densify_budget_override: Default::default(),
             persist: None,
-        };
-        if !self.terms_finalized {
-            // Before the first refresh even a budget-densified writer is
-            // invisible. Do not retain its pending sources or builder.
-            view.index = Arc::default();
-            view.dense = Arc::default();
-            view.live_count = 0;
-            view.next_doc_id = 0;
-            view.value_kinds = Arc::default();
-            view.source_store.blocks = Arc::default();
         }
-        view
     }
 
     fn has_scroll_readers(&self) -> bool {
@@ -3643,6 +3632,7 @@ impl InMemoryIndex {
     }
 
     fn rebuild_index(&mut self) {
+        self.scroll_generation = Arc::default();
         // A pinned DocumentIndex is sealed. Its empty builder and Arc
         // directory can be detached cheaply. clear() drops shared segments
         // instead of copying their postings. Bound the extra analysis
@@ -3715,7 +3705,8 @@ impl InMemoryIndex {
         if new_doc_ids.is_empty() {
             return Ok(());
         }
-        if self.terms_finalized {
+        self.scroll_generation = Arc::default();
+        if self.terms_finalized || self.index.active_segment_shared() {
             // Keep the sealed postings in place, even without readers. Only
             // a real scroll can require detaching the Arc directory.
             Arc::make_mut(&mut self.index).resume_after_scroll();
@@ -6657,19 +6648,69 @@ fn scalar_values(document: &Value, mapping: &IndexMapping, field: &str) -> Vec<S
 }
 
 impl AppState {
-    /// Opening a scroll never seals the writer, even on a multi-index request.
+    /// Build dirty dictionaries under a shared lock. A racing mutation
+    /// replaces the generation token, in which case we seal the current
+    /// writer under the same exclusive lock used for all requested indices.
     pub(crate) fn scroll_snapshot(
         &self,
         indices: &[String],
     ) -> Result<Self, crate::OpenSearchError> {
         let store = self.store.read().expect("state lock");
         let mut snapshot = MemoryStore::default();
+        let mut pending = Vec::new();
         for name in indices {
             let data = store
                 .indices
                 .get(name)
                 .ok_or_else(|| crate::OpenSearchError::index_not_found(name))?;
-            snapshot.indices.insert(name.clone(), data.scroll_view());
+            if !data.terms_finalized {
+                pending.push((
+                    name,
+                    data.scroll_generation.clone(),
+                    data.index.terms_dirty().then(|| data.index.prepare_terms()),
+                ));
+            }
+        }
+        if pending.is_empty() {
+            for name in indices {
+                let data = &store.indices[name];
+                snapshot
+                    .indices
+                    .insert(name.clone(), data.scroll_view(data.index.clone()));
+            }
+        } else {
+            drop(store);
+            let mut store = self.store.write().expect("state lock");
+            for (name, generation, terms) in pending {
+                if let (Some(data), Some(terms)) = (store.indices.get_mut(name), terms) {
+                    if Arc::ptr_eq(&data.scroll_generation, &generation) && data.index.terms_dirty()
+                    {
+                        Arc::get_mut(&mut data.index)
+                            .expect("private writer")
+                            .install_terms(terms);
+                    }
+                }
+            }
+            for name in indices {
+                let data = store
+                    .indices
+                    .get_mut(name)
+                    .ok_or_else(|| crate::OpenSearchError::index_not_found(name))?;
+                let reader = if data.terms_finalized {
+                    data.index.clone()
+                } else {
+                    data.densify()
+                        .map_err(|_| crate::OpenSearchError::internal_server_error())?;
+                    Arc::new(
+                        Arc::get_mut(&mut data.index)
+                            .expect("private writer")
+                            .scroll_reader(),
+                    )
+                };
+                snapshot
+                    .indices
+                    .insert(name.clone(), data.scroll_view(reader));
+            }
         }
         Ok(Self {
             store: Arc::new(RwLock::new(snapshot)),
@@ -12476,7 +12517,7 @@ mod write_store_for_tests {
     }
 
     #[test]
-    fn scroll_uses_only_the_last_refresh_and_keeps_the_builder() {
+    fn scroll_sees_current_writes_and_keeps_the_builder() {
         let app = AppState::default();
         let put = |id: &str, name: &str| DocumentWriteOperation::Index {
             index: "docs".into(),
@@ -12484,25 +12525,25 @@ mod write_store_for_tests {
             source: json!({"name":name}),
         };
         app.apply_document_writes(vec![put("1", "old")]);
-        let empty = app.scroll_snapshot(&["docs".into()]).unwrap();
-        assert_eq!(empty.document_count("docs"), 0);
-        drop(empty);
+        let first = app.scroll_snapshot(&["docs".into()]).unwrap();
+        assert_eq!(first.document_count("docs"), 1);
+        assert_eq!(first.documents_for_term("docs", "name", "old"), ["1"]);
         {
             let store = app.store.read().unwrap();
             let data = &store.indices["docs"];
-            assert!(data.index.terms_dirty());
+            assert!(!data.index.terms_dirty());
             assert!(data.index.postings_builder_bytes() > 0);
-            assert_eq!(data.index.terms_build_count(), 0);
+            assert_eq!(data.index.terms_build_count(), 1);
         }
         app.apply_document_writes(vec![put("2", "second")]);
         app.refresh_index("docs").unwrap();
         app.apply_document_writes(vec![put("1", "new"), put("3", "third")]);
         assert_eq!(app.documents_for_term("docs", "name", "new"), ["1"]);
         let old = app.scroll_snapshot(&["docs".into()]).unwrap();
-        assert_eq!(old.document_count("docs"), 2);
-        assert_eq!(old.documents_for_term("docs", "name", "old"), ["1"]);
+        assert_eq!(old.document_count("docs"), 3);
+        assert_eq!(old.documents_for_term("docs", "name", "new"), ["1"]);
         app.refresh_index("docs").unwrap();
-        assert_eq!(old.get_document("docs", "1").unwrap()["name"], "old");
+        assert_eq!(first.get_document("docs", "1").unwrap()["name"], "old");
         assert_eq!(
             app.scroll_snapshot(&["docs".into()])
                 .unwrap()
