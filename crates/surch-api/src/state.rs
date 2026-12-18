@@ -312,7 +312,7 @@ mod source_segment {
 mod source_segment {
     #[derive(Debug, Default)]
     pub(super) struct SourceSegment {
-        buf: Vec<u8>,
+        buf: std::sync::Arc<Vec<u8>>,
     }
 
     impl SourceSegment {
@@ -327,7 +327,7 @@ mod source_segment {
         pub(super) fn open_persisted(path: &std::path::Path, len: u64) -> std::io::Result<Self> {
             let mut buf = std::fs::read(path)?;
             buf.truncate(len as usize);
-            Ok(Self { buf })
+            Ok(Self { buf: buf.into() })
         }
 
         pub(super) fn path(&self) -> &std::path::Path {
@@ -343,7 +343,7 @@ mod source_segment {
 
         pub(super) fn append(&mut self, bytes: &[u8]) -> (u64, u32) {
             let offset = self.buf.len() as u64;
-            self.buf.extend_from_slice(bytes);
+            std::sync::Arc::make_mut(&mut self.buf).extend_from_slice(bytes);
             (offset, bytes.len() as u32)
         }
 
@@ -354,8 +354,7 @@ mod source_segment {
         }
 
         pub(super) fn reset(&mut self) {
-            self.buf.clear();
-            self.buf.shrink_to_fit();
+            self.buf = Default::default();
         }
 
         pub(super) fn bytes_written(&self) -> u64 {
@@ -2998,9 +2997,9 @@ struct InMemoryIndex {
     next_doc_id: u32,
     write_history: WriteHistory,
     committed_next_seq_no: u64,
-    mapping: IndexMapping,
-    settings: Value,
-    index: DocumentIndex,
+    mapping: Arc<IndexMapping>,
+    settings: Arc<Value>,
+    index: Arc<DocumentIndex>,
     /// Track A `wp-a-perf-followups.md` Lot 1.5: the `_refresh`
     /// handler drops the in-memory `PostingsBuilder` snapshot via
     /// `DocumentIndex::finalize_postings()` to recover the ~1 GiB
@@ -3031,7 +3030,7 @@ struct InMemoryIndex {
     /// MVP L1c: JSON value kinds of every top-level scalar field across the
     /// indexed documents, so aggregations can prove per field that the
     /// index terms rebuild the values they would read from `_source`.
-    value_kinds: doc_values::FieldValueKinds,
+    value_kinds: Arc<doc_values::FieldValueKinds>,
 }
 
 /// See `InMemoryIndex`'s `densify_budget_override` field. `UseEnv` (the
@@ -3323,8 +3322,8 @@ pub struct StoredIndexTemplate {
 impl InMemoryIndex {
     fn new(mapping: IndexMapping, settings: Value) -> Self {
         Self {
-            mapping,
-            settings,
+            mapping: mapping.into(),
+            settings: settings.into(),
             next_doc_id: 0,
             ..Self::default()
         }
@@ -3441,7 +3440,7 @@ impl InMemoryIndex {
         // pour P1 ; P2/P3 ajoutent une compaction segments). En pratique
         // le bulk matchID est append-only par construction, donc zero
         // orphelin.
-        self.mapping.ensure_fields(&source);
+        Arc::make_mut(&mut self.mapping).ensure_fields(&source);
         let serialized =
             serde_json::to_vec(&source).expect("a validated _source serialises to JSON");
         let blob = store_source_bytes(&mut self.source_store, &serialized, source_write_mode());
@@ -3508,7 +3507,7 @@ impl InMemoryIndex {
     }
 
     fn settings_value(&self) -> Value {
-        self.settings.clone()
+        (*self.settings).clone()
     }
 
     fn has_document(&self, id: &str) -> bool {
@@ -3516,7 +3515,7 @@ impl InMemoryIndex {
     }
 
     fn rebuild_index(&mut self) {
-        self.index.clear();
+        Arc::make_mut(&mut self.index).clear();
         let mut documents: Vec<(u32, Vec<(String, String)>)> = Vec::new();
         // MVP L1c: a full rebuild re-records the value kinds from scratch
         // (deleted / overwritten documents no longer count).
@@ -3537,13 +3536,12 @@ impl InMemoryIndex {
             documents.push((doc_id, indexed_fields_for_document(&parsed, &self.mapping)));
         }
         drop(tracker);
-        self.value_kinds = value_kinds;
+        self.value_kinds = value_kinds.into();
         // Lot 1.6: defer the FST rebuild. The bulk path then chains
         // several rebuild/append calls without paying the per-call
         // build cost; the next `_refresh` or first search will
         // materialize once via `ensure_terms_ready`.
-        let _ = self
-            .index
+        let _ = Arc::make_mut(&mut self.index)
             .add_documents_with_mapping_deferred(documents, &self.mapping);
         // Lot 1.5: keep the postings builder live across rebuilds. It is
         // the source of truth for `append_to_index`, and `refresh_index`
@@ -3622,7 +3620,7 @@ impl InMemoryIndex {
                 ))
             })
             .collect::<Vec<_>>();
-        let mut value_kinds = self.value_kinds.clone();
+        let mut value_kinds = (*self.value_kinds).clone();
         let documents = analyzed
             .into_iter()
             .map(|(doc_id, fields, kinds)| {
@@ -3633,12 +3631,11 @@ impl InMemoryIndex {
             })
             .collect::<Vec<_>>();
         drop(tracker);
-        self.value_kinds = value_kinds;
+        self.value_kinds = value_kinds.into();
         // Lot 1.6: defer the FST rebuild on the bulk hot path. Reads
         // arriving between two `_bulk` POSTs go through
         // `AppState::ensure_terms_ready`, which materializes lazily.
-        let _ = self
-            .index
+        let _ = Arc::make_mut(&mut self.index)
             .add_documents_with_mapping_deferred(documents, &self.mapping);
         // Plan segments S2: check the flush-by-budget threshold ONCE per
         // bulk chunk — this function IS the chunk boundary (one call per
@@ -3650,7 +3647,7 @@ impl InMemoryIndex {
         // The chunk has already been indexed. A failed optional compaction
         // keeps all its sealed inputs and is logged and counted by the
         // scheduler. Subsequent seals respect the index retry delay.
-        self.index.maybe_flush_by_budget()?;
+        Arc::make_mut(&mut self.index).maybe_flush_by_budget()?;
         // C1 fix: same chunk-boundary hook, for the id-maps overlay this
         // time — see `maybe_densify_by_budget`'s doc comment. No-op when
         // `SURCH_DENSIFY_BUDGET_DOCS` is unset, and (like the postings
@@ -3738,7 +3735,7 @@ impl InMemoryIndex {
         // segment merge then fails, merge_pending forces a retry even
         // though the id overlays are now empty.
         self.densify()?;
-        self.index.materialize_terms_and_finalize_postings()?;
+        Arc::make_mut(&mut self.index).materialize_terms_and_finalize_postings()?;
         self.terms_finalized = true;
         // P1 mmap M1 + Option B se neutralisent : Option B compressait
         // OnDisk -> Compressed(Arc<[u8]>) en RAM, ce qui rapatriait les
@@ -4213,7 +4210,7 @@ impl InMemoryIndex {
     }
 
     fn set_mapping(&mut self, mapping: IndexMapping) {
-        self.mapping = mapping;
+        self.mapping = mapping.into();
         self.rebuild_index();
     }
 
@@ -6491,16 +6488,41 @@ fn scalar_values(document: &Value, mapping: &IndexMapping, field: &str) -> Vec<S
 }
 
 impl AppState {
-    /// Capture every resolved shard under one read lock, before page one.
-    /// DocumentIndex shares immutable segments. The dense maps and source
-    /// directory stay pinned, while unrefreshed writes and the pending
-    /// source block belong to this view. Never attach the live scroll
-    /// table (a reference cycle), executor, or persistence state.
+    /// Pin one sealed generation per resolved shard. A dirty index needs
+    /// one in-memory seal (no commit or source replay) before it can be
+    /// shared. Consume the builder on the live side, never on a reader.
+    /// Already sealed indices only need a read lock and Arc increments.
     pub(crate) fn scroll_snapshot(
         &self,
         indices: &[String],
     ) -> Result<Self, crate::OpenSearchError> {
         let store = self.store.read().expect("state lock");
+        if indices.iter().all(|name| {
+            store
+                .indices
+                .get(name)
+                .is_some_and(|data| data.terms_finalized)
+        }) {
+            return self.pin_scroll(&store, indices);
+        }
+        drop(store);
+        let mut store = self.store.write().expect("state lock");
+        for name in indices {
+            store
+                .indices
+                .get_mut(name)
+                .ok_or_else(|| crate::OpenSearchError::index_not_found(name))?
+                .finalize_terms_for_refresh()
+                .map_err(|_| crate::OpenSearchError::internal_server_error())?;
+        }
+        self.pin_scroll(&store, indices)
+    }
+
+    fn pin_scroll(
+        &self,
+        store: &MemoryStore,
+        indices: &[String],
+    ) -> Result<Self, crate::OpenSearchError> {
         let mut snapshot = MemoryStore::default();
         for name in indices {
             let data = store
@@ -6512,22 +6534,22 @@ impl AppState {
                 name.clone(),
                 InMemoryIndex {
                     dense: data.dense.clone(),
-                    forward_dirty: data.forward_dirty.clone(),
-                    reverse_dirty: data.reverse_dirty.clone(),
-                    documents_dirty: data.documents_dirty.clone(),
-                    deleted_since_dense: data.deleted_since_dense.clone(),
+                    forward_dirty: Default::default(),
+                    reverse_dirty: Default::default(),
+                    documents_dirty: Default::default(),
+                    deleted_since_dense: Default::default(),
                     live_count: data.live_count,
                     source_store: SourceStore {
                         segment: source.segment.pin(),
                         blocks: source.blocks.clone(),
-                        pending: source.pending.clone(),
+                        pending: Vec::new(),
                         epoch: source.epoch,
                     },
                     next_doc_id: data.next_doc_id,
                     mapping: data.mapping.clone(),
                     settings: data.settings.clone(),
                     index: data.index.clone(),
-                    terms_finalized: data.terms_finalized,
+                    terms_finalized: true,
                     fuzzy_union_dense_postings_override: data.fuzzy_union_dense_postings_override,
                     value_kinds: data.value_kinds.clone(),
                     write_history: Default::default(),
@@ -6745,7 +6767,7 @@ impl AppState {
             .write()
             .expect("in-memory API state lock should not be poisoned");
         if let Some(data) = store.indices.get_mut(index) {
-            data.index.set_postings_disk_enabled(enabled);
+            Arc::make_mut(&mut data.index).set_postings_disk_enabled(enabled);
         }
     }
 
@@ -6763,7 +6785,7 @@ impl AppState {
             .write()
             .expect("in-memory API state lock should not be poisoned");
         if let Some(data) = store.indices.get_mut(index) {
-            data.index.set_flush_budget_bytes_override(budget);
+            Arc::make_mut(&mut data.index).set_flush_budget_bytes_override(budget);
         }
     }
 
@@ -6780,7 +6802,7 @@ impl AppState {
             .write()
             .expect("in-memory API state lock should not be poisoned");
         if let Some(data) = store.indices.get_mut(index) {
-            data.index.set_merge_fanin_override(fanin);
+            Arc::make_mut(&mut data.index).set_merge_fanin_override(fanin);
         }
     }
 
@@ -6798,7 +6820,7 @@ impl AppState {
             .write()
             .expect("in-memory API state lock should not be poisoned");
         if let Some(data) = store.indices.get_mut(index) {
-            data.index.set_merge_max_docs_override(max_docs);
+            Arc::make_mut(&mut data.index).set_merge_max_docs_override(max_docs);
         }
     }
 
@@ -7005,7 +7027,7 @@ impl AppState {
                 }
             }
             if let Some(heap) = prefixes {
-                data.index.install_prefix_postings(heap);
+                Arc::make_mut(&mut data.index).install_prefix_postings(heap);
             }
         }
     }
@@ -7023,10 +7045,12 @@ impl AppState {
     ) -> std::sync::RwLockWriteGuard<'_, MemoryStore> {
         let mut store = self.catalog_write();
         for index in indices {
-            let refused = store
-                .indices
-                .get_mut(index)
-                .is_some_and(|data| data.index.materialize_prefix_postings().is_err());
+            let refused = store.indices.get_mut(index).is_some_and(|data| {
+                data.index.prefix_postings_on_disk()
+                    && Arc::make_mut(&mut data.index)
+                        .materialize_prefix_postings()
+                        .is_err()
+            });
             if refused {
                 drop(store);
                 panic!("prefix postings cannot be read back; write refused");
@@ -7120,7 +7144,7 @@ impl AppState {
             // that ran while we were upgrading the lock will have
             // flipped `terms_dirty` back to `false`, and this call
             // becomes a no-op.
-            data.index.materialize_terms();
+            Arc::make_mut(&mut data.index).materialize_terms();
         }
     }
 
@@ -7252,7 +7276,7 @@ impl AppState {
             return Err(format!("index [{index}] missing"));
         };
 
-        let mut merged = data.mapping.clone();
+        let mut merged = (*data.mapping).clone();
         for (field, mapping) in new_fields {
             if let Some(existing) = merged.field(field) {
                 if existing.field_type != mapping.field_type {
@@ -7616,7 +7640,7 @@ impl AppState {
             .store
             .read()
             .expect("in-memory API state lock should not be poisoned");
-        store.indices.get(index).map(|data| data.mapping.clone())
+        store.indices.get(index).map(|data| (*data.mapping).clone())
     }
 
     /// A10 → A12 (Phase 4): per-document stored projection of a
@@ -7875,8 +7899,7 @@ impl AppState {
         let Some(data) = store.indices.get_mut(index) else {
             return false;
         };
-        data.index
-            .corrupt_subfield_code_for_test(field_path, doc_id, code)
+        Arc::make_mut(&mut data.index).corrupt_subfield_code_for_test(field_path, doc_id, code)
     }
 
     pub fn index_metadata(&self, index: &str) -> Option<IndexMetadata> {
@@ -10897,15 +10920,15 @@ impl InMemoryIndex {
             next_doc_id,
             committed_next_seq_no: write_history.next_seq_no,
             write_history,
-            mapping,
-            settings,
-            index,
+            mapping: mapping.into(),
+            settings: settings.into(),
+            index: index.into(),
             // Same state a `_refresh` leaves behind: the next write takes
             // the `rebuild_index()` path exactly as it would in-process.
             terms_finalized: true,
             dense_epoch: 0,
             persist: Some(state),
-            value_kinds,
+            value_kinds: value_kinds.into(),
             ..InMemoryIndex::default()
         };
         Ok((manifest.name, index))
@@ -11230,7 +11253,7 @@ impl AppState {
             return false;
         };
         let previous = data.settings.clone();
-        update(&mut data.settings);
+        update(Arc::make_mut(&mut data.settings));
         if store.persist_index(index).is_err() {
             if let Some(data) = store.indices.get_mut(index) {
                 data.settings = previous;
@@ -11356,7 +11379,7 @@ impl AppState {
             )
             .into());
         }
-        patch_settings(&mut index.settings).map_err(SnapshotStateError::Settings)?;
+        patch_settings(Arc::make_mut(&mut index.settings)).map_err(SnapshotStateError::Settings)?;
         index.persist(&data_dir, target)?;
         self.publish_restored_index(target, index, aliases)
     }
@@ -11979,6 +12002,45 @@ fn record_exact_prefix_construction() {
 mod write_store_for_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn scroll_shares_prefixes_and_excludes_writer_state() {
+        let app = AppState::default();
+        let mut mapping = IndexMapping::new();
+        mapping.set_field_mapping(
+            "PRENOMS",
+            FieldMapping::new(FieldType::Text, None).with_index_prefixes(Some(
+                surch_index::mapping::FieldPrefixes {
+                    min_chars: 2,
+                    max_chars: 10,
+                },
+            )),
+        );
+        app.set_mapping("docs", mapping);
+        app.apply_document_writes(vec![DocumentWriteOperation::Index {
+            index: "docs".into(),
+            id: "1".into(),
+            source: json!({"PRENOMS":"Marie"}),
+        }]);
+        let view = app.scroll_snapshot(&["docs".into()]).unwrap();
+        let live = app.store.read().unwrap();
+        let pinned = view.store.read().unwrap();
+        let a = &live.indices["docs"];
+        let b = &pinned.indices["docs"];
+        assert_eq!(b.index.prefix_postings_count("PRENOMS", "mar"), 1);
+        assert!(std::ptr::eq(
+            a.index.prefix_postings_map(),
+            b.index.prefix_postings_map()
+        ));
+        assert!(Arc::ptr_eq(&a.index, &b.index));
+        assert!(Arc::ptr_eq(&a.dense, &b.dense));
+        assert!(!b.index.terms_dirty());
+        assert_eq!(b.index.postings_builder_bytes(), 0);
+        assert!(b.forward_dirty.is_empty() && b.reverse_dirty.is_empty());
+        assert!(b.documents_dirty.is_empty() && b.deleted_since_dense.is_empty());
+        assert!(b.source_store.pending.is_empty());
+        assert_eq!(b.term_hits("PRENOMS", "marie"), ["1"]);
+    }
 
     #[test]
     fn id_map_merge_rejects_a_decode_failure_without_losing_the_old_map() {
