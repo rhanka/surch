@@ -31,6 +31,7 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - run: scripts/check-dockerfile-pins.sh
+      - run: scripts/test-dockerfile-pins.sh
       - run: scripts/check-release-workflows.sh
       - run: scripts/check-release-docs.sh
       - run: scripts/test-verify-release.sh

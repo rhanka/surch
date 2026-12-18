@@ -49,6 +49,24 @@ retains the manifest and the human-readable `verification.txt` when
 available, including on verifier failure. Both files ship with a successful
 release. The transcript documents the CI run. Recheck the assets yourself.
 
+## What the SBOM proves
+
+The signed `surch-sbom-<tag>.cdx.json` is the **Cargo dependency
+inventory for the surch-api workspace member** at the release commit.
+In the Linux verification job, `cargo-cyclonedx 0.5.7` runs with
+`--format json --spec-version 1.5 --all --target all`. It generates
+workspace member reports across targets. Only `crates/surch-api/bom.json`
+ships. The keyless CycloneDX attestation binds that JSON predicate to
+the SHA256 of the multi-platform runtime **index**. The verifier checks
+the subject digest and compares the predicate to the signed download
+as JSON. `verification.txt` is an unsigned diagnostic outside SHA256SUMS.
+
+The dependency graph can include target-specific crates absent from a
+given binary. There is no inspection of image layers, Wolfi packages,
+linked libraries or individual archives, and no claim of reproducible
+binary provenance. For the separate per-architecture base image SPDX
+attestations, see [base image verification](base-images.md#verify-an-image).
+
 ## Verify the public assets
 
 Use Linux with Bash, curl, GNU coreutils, awk, grep, GNU tar, xz, cmp,
@@ -123,8 +141,20 @@ downtime while the old writer releases its lock. A ReadWriteOnce PVC
 mounts at `/var/lib/surch`, the value of `SURCH_DATA_DIR`. The volume
 must be writable by group 65532 and support file locking, hard links and
 atomic rename. See [persistence](persistence.md) for commit and reopen
-semantics. Startup and liveness probe `GET /`. Readiness probes
-`GET /_cluster/health`. Increase startup tolerance for large indexes.
+semantics. On SIGTERM the server drains HTTP requests and commits all
+persistent indexes. Set `terminationGracePeriodSeconds` (default 120)
+above the measured total for your volume.
+
+Startup and readiness query `GET /_cat/indices?h=index` to read the open
+catalog. The server starts handling HTTP only after every committed
+index has reopened. A corrupt index aborts startup. An empty catalog is
+valid. This probe cannot tell whether an application-specific restore
+has loaded the expected documents. Liveness uses `GET /`.
+The default startup budget is 120 attempts every 5 seconds with a
+3-second timeout per attempt. For a slow reopen use, for example,
+`--set probes.startup.failureThreshold=360,probes.startup.timeoutSeconds=5`
+for about 30 minutes. Increase Helm's `--timeout` to cover shutdown
+and startup together.
 
 For a staging persistence check, write a known document, refresh its
 index, restart the Deployment and read the document after readiness.

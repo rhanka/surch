@@ -36,8 +36,11 @@ only OpenSSL-based clients scan.
 
 ## Digest pinning rule
 
-- Every `FROM` includes a tag and the SHA256 digest of the multi-platform
-  index. Run `scripts/check-dockerfile-pins.sh` after editing Dockerfile.
+- Every external image used in `FROM`, `COPY --from=` or
+  `RUN --mount=...,from=...` requires a literal tag and SHA256 index
+  digest. Local stages and `scratch` require no registry pull. Run
+  `scripts/check-dockerfile-pins.sh` for all Dockerfiles including the
+  archive. The offline check validates syntax only.
   Resolve Rust and Debian with `docker buildx imagetools inspect <image:tag>`
   and check both Linux amd64 and arm64. Use the top-level digest.
 - For the owner's runtime base the digest is authoritative. `rollout.json` records
