@@ -2487,18 +2487,12 @@ impl DocumentIndex {
     /// or a forced `1`, which is not a merge). With budget flush unset
     /// (S1/S2 reversibility) `segments.len()` never exceeds 1, so there is
     /// never more than zero sealed segments to consider either way.
-    fn maybe_merge_after_seal(&mut self, retiring: Option<&Self>) -> MergeResult<()> {
+    fn maybe_merge_after_seal(&mut self) -> MergeResult<()> {
         // Take the boundary before acquiring rollback references.
         let first = self.scroll_base.map_or(0, |base| {
             base + self.segments[base..]
                 .iter()
-                .enumerate()
-                .rposition(|(i, s)| {
-                    let internal = retiring
-                        .and_then(|old| old.segments.get(base + i))
-                        .is_some_and(|old| Arc::ptr_eq(old, s));
-                    Arc::strong_count(s) > 1 + usize::from(internal)
-                })
+                .rposition(|s| Arc::strong_count(s) > 1)
                 .map_or(0, |i| i + 1)
         });
         let fanin = match self.resolved_merge_fanin() {
@@ -2758,7 +2752,7 @@ impl DocumentIndex {
         if self.merge_retry.as_ref().is_some_and(MergeRetry::deferred) {
             return Ok(());
         }
-        self.maybe_merge_after_seal(None)
+        self.maybe_merge_after_seal()
     }
 
     pub fn add_document<I, K, V>(&mut self, doc_id: u32, fields: I) -> Result<()>
@@ -3024,16 +3018,10 @@ impl DocumentIndex {
     /// `SURCH_MERGE_FANIN=0`/forcé off, donc ce chemin reste EXACTEMENT le
     /// comportement S2 quand le merge est désactivé.
     pub fn materialize_terms_and_finalize_postings(&mut self) -> MergeResult<()> {
-        self.finalize_replacing(None)
-    }
-
-    /// Ignore the writer's own previous view for merge eligibility when
-    /// it has no readers. Keep that view intact until the seal succeeds.
-    pub fn finalize_replacing(&mut self, retiring: Option<&Self>) -> MergeResult<()> {
         self.materialize_active_segment_terms();
         if self.scroll_base.is_some() || self.resolved_flush_budget_bytes().is_some() {
             self.start_new_active_segment_if_nonempty();
-            self.maybe_merge_after_seal(retiring)?;
+            self.maybe_merge_after_seal()?;
         }
         Ok(())
     }
