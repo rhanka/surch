@@ -4,7 +4,7 @@ set -euo pipefail
 build=.github/workflows/docker-build.yml
 release=.github/workflows/release.yml
 if grep -En 'type=semver|value=latest|^    tags:' "$build" ||
-   grep -En 'docker/(build-push|metadata)-action|:latest|type=sha' "$release"; then
+   grep -En 'docker/(build-push|metadata)-action|docker[[:space:]]+(buildx[[:space:]]+)?build[[:space:]]|:latest|type=sha' "$release"; then
   echo "Conflicting release image publishers" >&2
   exit 1
 fi
