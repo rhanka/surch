@@ -23,7 +23,37 @@ const DEFAULT_SCROLL_TTL: Duration = Duration::from_secs(60);
 const MAX_OPEN: &str = "search.max_open_scroll_context";
 const DEFAULT_MAX_OPEN: usize = 500;
 const MAX_BYTES: &str = "search.max_open_scroll_bytes";
-const DEFAULT_MAX_BYTES: u64 = 8 << 30;
+const PINNED_BYTES: &str = "surch_scroll_pinned_bytes";
+
+fn default_max_bytes() -> u64 {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let configured = std::env::var("SURCH_MEMORY_LIMIT_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|v| *v > 0);
+        // A container normally mounts its own cgroup at the root. A
+        // systemd service can also inherit a tighter parent slice limit.
+        let group = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+        let root = std::path::Path::new("/sys/fs/cgroup");
+        let relative = group
+            .lines()
+            .find_map(|line| line.strip_prefix("0::/"))
+            .filter(|path| !path.split('/').any(|p| p == "..") && !path.starts_with('/'))
+            .unwrap_or_default();
+        let limits = root.join(relative);
+        let cgroup = limits
+            .ancestors()
+            .take_while(|dir| dir.starts_with(root))
+            .filter_map(|dir| std::fs::read_to_string(dir.join("memory.max")).ok())
+            .filter_map(|value| value.trim().parse::<u64>().ok());
+        configured
+            .into_iter()
+            .chain(cgroup)
+            .min()
+            .map_or(8 << 30, |cap| cap / 4)
+    })
+}
 
 #[derive(Debug)]
 pub(crate) struct Charge {
@@ -34,6 +64,7 @@ pub(crate) struct Charge {
 impl Drop for Charge {
     fn drop(&mut self) {
         self.used.fetch_sub(self.bytes, Ordering::Relaxed);
+        metrics::gauge!(PINNED_BYTES).decrement(self.bytes as f64);
     }
 }
 
@@ -224,13 +255,14 @@ impl ScrollTable {
         let limit = registry
             .transient_bytes
             .or(registry.persistent_bytes)
-            .unwrap_or(DEFAULT_MAX_BYTES);
+            .unwrap_or_else(default_max_bytes);
         self.used.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
             used.checked_add(bytes).filter(|sum| *sum <= limit)
         }).map_err(|used| OpenSearchError::query_shard_failure(
             StatusCode::TOO_MANY_REQUESTS, index, "circuit_breaking_exception",
             &format!("Scroll needs [{bytes}] bytes with [{used}] pinned, exceeding [{MAX_BYTES}] of [{limit}]"),
         ))?;
+        metrics::gauge!(PINNED_BYTES).increment(bytes as f64);
         Ok(Arc::new(Charge {
             used: self.used.clone(),
             bytes,
@@ -495,6 +527,29 @@ mod tests {
         assert_eq!(parse_scroll_ttl(""), DEFAULT_SCROLL_TTL);
         assert_eq!(parse_scroll_ttl("nope"), DEFAULT_SCROLL_TTL);
         assert_eq!(parse_scroll_ttl("1d"), DEFAULT_SCROLL_TTL);
+    }
+
+    #[test]
+    fn scroll_budget_tracks_the_process_memory_cap() {
+        // Exercise startup configuration without changing the environment
+        // of other tests or relying on their initialization order.
+        if std::env::var_os("SURCH_TEST_SCROLL_CHILD").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("scroll_budget_tracks_the_process_memory_cap")
+                .env("SURCH_TEST_SCROLL_CHILD", "1")
+                .env("SURCH_MEMORY_LIMIT_BYTES", "4096")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let table = ScrollTable::new();
+        let full = table.charge("docs", 1024).unwrap();
+        assert!(table.charge("docs", 1).is_err());
+        drop(full);
+        assert_eq!(table.used.load(Ordering::Relaxed), 0);
+        table.shared.lock().persistent_bytes = Some(2048);
+        assert!(table.charge("docs", 2048).is_ok());
     }
 
     #[test]
