@@ -10,7 +10,7 @@ accepts the human report.
 ## Primary track, branch and ownership
 
 Track B owns the qualification record. The docs lane tracks run L and
-merges through `8b1bacd` on `plans-run-l` (2026-12-18). Each lot below
+merges through `1c965ad` on `plans-a2-a3` (2026-12-18). Each lot below
 has one primary track, given by its first letter. Module owners deliver
 on separate branches targeting `main`. The matchID session owns the
 backend, ephemeral VMs and deployment. The owner controls spend and cutover.
@@ -41,6 +41,11 @@ Build lots require targeted tests, formatting, Clippy, CI and one
 independent cross-family review. Data integrity changes require a
 correctness review. The workstation limits in [AGENTS.md](../AGENTS.md)
 apply to each build.
+
+Muse's subscription quota is exhausted until `2026-12-21T00:00Z`.
+Claude performed the cross-family reviews for A3 and A3b. The
+[execution plan](exec-lot.md#evidence-and-merge-status) records the
+review verdicts, passing `es-oracle` checks and local measurements.
 
 - [x] **B0 — Reconcile tracking.** Docs lane, `PLAN.md` and `plan/*.md`.
   RED — The previous plans listed merged changes as pending and mixed
@@ -92,30 +97,32 @@ apply to each build.
   on 28.9 M documents). A keys-only comparison found no overlap between
   the refused features and 292 matchID `_msearch` bodies or 17,782
   production request shapes.
-- [ ] **A2 — Stop running work on cancellation.** #3 SearchEngine,
-  execution context, postings, search and aggregation loops. PR #62
-  (`exec-a2-cancel`) is in review for cooperative cancellation and
-  Elasticsearch timeout semantics.
-  RED — The five-second deadline in `search_executor.rs` line 421 reaches
-  an unused context in `search.rs` line 3320. Cancel during expansion,
-  decode, scoring, aggregation and hydration. Gate — measure bounded
-  stop latency at each stage and reject successful incomplete results.
-- [ ] **A3 — Complete request and cursor lifecycles.** #4 APIServer,
-  executor, HTTP, scroll and cache. RED — Disconnect active children,
-  expire cursors, trigger timeouts and race refresh against publication
-  (`search.rs` line 2412 and `state.rs` line 6444). Scroll already uses
-  admission at line 2463. Gate — verify ES timeout behaviour, zero leaked
-  jobs, consistent cursor state and no stale cache publication.
+- [x] **A2 — Stop running work on cancellation.** #3 SearchEngine,
+  PR #62 (`d328736`). Disconnects and internal deadlines abort work
+  across all five search stages, including `_msearch` children. Explicit
+  ES timeouts allow uncached partial results with lower-bound totals
+  and aggregations. Scrolls are exempt from query timeouts.
+- [x] **A3 — Complete request and cursor lifecycles.** #4 APIServer,
+  PR #65 (`30c85e8`). Cache publication checks index generations and
+  disconnects. The executor drains after job panics. Scrolls share
+  sealed generations with limits on context count and pinned bytes.
+- [x] **A3b — Keep writes available during scrolls.** #4 APIServer and
+  #1 StorageEngine, PR #66 (`1c965ad`). Writes honour refresh policies
+  while scrolls stay open. Private writers, bounded deltas and retained
+  byte accounting limit memory growth. E1 owns full-scale measurement.
 - [ ] **A4 — Decide the next CPU change from measurements.** #3 SearchEngine,
   `search_fuzzy_union.rs` lines 656–676, scoring or ordinal selection.
-  RED — Compare nested MSM and low-selectivity fuzzy shapes in K and L.
+  Wait for per-route p95 from the D3 production-hour replay before
+  choosing a change. Compare nested MSM and low-selectivity fuzzy
+  shapes in K and L.
   Reproduce the largest remaining family. Compare two and three P1
   workers on CSV and count fold eligibility, probing regime,
   expansion cost, decoded blocks, temporary bytes, scoring and source reads.
   Gate — document a skip if targets hold. Otherwise demonstrate a whole-mix
   ABBA gain without memory or quality regression. Profile expansion reuse,
   restricted postings and repeated probes before ordinal top-K. Check
-  composite pages separately (historically 3.9 s vs ES 1.96 s).
+  composite pages separately. The 3.9 s vs ES 1.96 s gap is historical.
+  See the [later local measurements](mvp-matchid.md#owner-replay).
 - [x] **C2 — Bind release packaging to the tested build.** Packaging lane, `Dockerfile`,
   `docker-build.yml`, `release.yml`, `scripts/verify-release.sh` and Helm.
   PR #60 (`dec0ee3`) merged pinned base images, actions pinned by SHA,
@@ -156,13 +163,14 @@ apply to each build.
   runner and diagnostics. RED — Saturate mixed traffic, inject disconnects,
   start cold and overload the queue. Gate — pass the protocol below with
   queue, throttling, `cpu.stat`, `io.stat`, `memory.events` and teardown
-  evidence even on failure. Include the 2 CPU / 2 GiB tier, enforce approved
+  evidence even on failure. Measure RSS and scroll admission on full-scale
+  `deces` with A3b included. Include the 2 CPU / 2 GiB tier, enforce approved
   cost and time limits and preserve diagnostics before VM destruction.
 - [ ] **D3 — Obtain release acceptance.** matchID integration lane, unchanged
-  backend and release checklist. The next owner step uses matchID PR #155
-  to capture one production hour. Replay individual searches alongside one
-  real CSV matching job on the frozen post-D2 digest and on `6f21b85`
-  as the reference. RED — Replay search, ID, CSV, scroll,
+  backend and release checklist. The read-only [owner replay](mvp-matchid.md#owner-replay)
+  awaits matchID PR #155 and the production capture. Compare the frozen
+  A3 image (`30c85e8`) with `6f21b85`. The replay excludes A3b writes.
+  The wider acceptance gate covers search, ID, CSV, scroll,
   pagination, aggregates, version and readiness through restart, monthly
   reload and rollback. Gate — verify source, totals, sort values, score
   bits, `min_score`, `after_key`, errors, every `_msearch` item and accepted
