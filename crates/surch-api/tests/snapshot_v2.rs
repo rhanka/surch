@@ -1489,3 +1489,42 @@ async fn corrupt_logical_gzip_footer_fails_restore() {
     );
     assert!(!app.index_exists(TARGET));
 }
+
+#[tokio::test]
+async fn future_repository_version_refuses_restore_and_manifest_overwrite() {
+    let root = TestDir::new("repository-version");
+    let (repo, _) = small_snapshot(&root).await;
+    let path = repo.join("index-0");
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    manifest["min_version"] = json!(u32::MAX);
+    let bytes = serde_json::to_vec(&manifest).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    let (router, app) = open(&root.sub("target"));
+    must(
+        &router,
+        Method::PUT,
+        "/_snapshot/r",
+        fs_repo_body(&repo, false),
+    )
+    .await;
+    for (method, uri, body) in [
+        (
+            Method::POST,
+            "/_snapshot/r/s/_restore?wait_for_completion=true",
+            job_restore_body(TARGET),
+        ),
+        (Method::DELETE, "/_snapshot/r/s", Value::Null),
+    ] {
+        let (status, error) = req(&router, method, uri, body).await;
+        assert_eq!(status, 500, "{error}");
+        assert!(
+            error["error"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("4294967295"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert!(!app.index_exists(TARGET));
+    }
+}
