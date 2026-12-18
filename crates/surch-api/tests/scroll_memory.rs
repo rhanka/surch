@@ -121,3 +121,61 @@ async fn full_scroll_table_allows_bulk_and_matches_unpinned_search() {
     );
     report("cleared");
 }
+
+/// Compare the same append workload on a refreshed index. Keep request
+/// construction, scroll admission and final refresh outside the timed region.
+/// Alternate order to reduce warm-cache and CPU-frequency bias.
+#[tokio::test]
+#[ignore = "manual bulk timing, run with --ignored --nocapture"]
+async fn bulk_timing_with_and_without_scroll() {
+    const DOCS: usize = 4096;
+    const BATCH: usize = 512;
+    let mut samples = [Vec::new(), Vec::new()];
+    for round in 0..8 {
+        for mode in [round % 2, 1 - round % 2] {
+            let shared = AppRouterState::default();
+            let state = shared.app.clone();
+            let router = app_router_with_state(shared);
+            let op = |n: usize| DocumentWriteOperation::Index {
+                index: "docs".into(),
+                id: n.to_string(),
+                source: json!({"name":format!("marie martin {n}")}),
+            };
+            state.apply_document_writes((0..DOCS).map(op).collect());
+            state.refresh_index("docs").unwrap();
+            if mode == 1 {
+                let page = call(
+                    &router,
+                    Method::POST,
+                    "/docs/_search?scroll=5m",
+                    &json!({"size":1}),
+                    200,
+                )
+                .await;
+                assert_eq!(page["hits"]["total"]["value"], DOCS);
+            }
+            let batches: Vec<_> = (DOCS..2 * DOCS)
+                .step_by(BATCH)
+                .map(|start| (start..start + BATCH).map(op).collect())
+                .collect();
+            let start = std::time::Instant::now();
+            for batch in batches {
+                state.apply_document_writes(batch);
+            }
+            let elapsed = start.elapsed();
+            assert_eq!(state.document_count("docs") as usize, 2 * DOCS);
+            if round > 0 {
+                samples[mode].push(elapsed);
+            }
+        }
+    }
+    for (mode, mut times) in samples.into_iter().enumerate() {
+        times.sort();
+        let median = times[times.len() / 2];
+        println!(
+            "open_scroll={mode} docs={DOCS} batch={BATCH} times={times:?} median={median:?} docs/s={:.0}",
+            DOCS as f64 / median.as_secs_f64()
+        );
+    }
+    report("end");
+}

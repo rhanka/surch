@@ -20,7 +20,7 @@ use surch_index::{
     mapping::{
         AnalysisSettings, AnalyzerName, FieldMapping, FieldType, IndexMapping, ResolvedAnalyzer,
     },
-    memory::{document_index_memory_usage, MemoryUsage},
+    memory::MemoryUsage,
     postings::{
         BlockMeta, BlockedEncodeStats, PostingsBlockSkipIter, PostingsList, PostingsReadError,
     },
@@ -31,6 +31,17 @@ use surch_search::fuzzy::{
 };
 use surch_types::execution::{ExecutionContext, Stage};
 use zstd::bulk::{Compressor as ZstdCompressor, Decompressor as ZstdDecompressor};
+
+#[cfg(test)]
+thread_local! {
+    static MEMORY_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn document_index_memory_usage(index: &DocumentIndex) -> MemoryUsage {
+    #[cfg(test)]
+    MEMORY_WALKS.set(MEMORY_WALKS.get() + 1);
+    surch_index::memory::document_index_memory_usage(index)
+}
 
 /// `mmap M1` (P1 du plan persistance segments + manifest, cf.
 /// `docs/paper/persistence-iceberg-architecture.md` §10) — cherry-pick
@@ -3575,9 +3586,7 @@ impl InMemoryIndex {
     // never need this replay, even on a very large pinned index.
     fn scroll_blocks_rebuild(&self) -> bool {
         self.has_scroll_readers()
-            && (self.next_doc_id > 65_536
-                || self.source_store.bytes_written() > 64 << 20
-                || document_index_memory_usage(&self.index).total_bytes() > 64 << 20)
+            && (self.next_doc_id > 65_536 || self.source_store.bytes_written() > 64 << 20)
     }
 
     fn rebuild_index(&mut self) {
@@ -12317,6 +12326,28 @@ mod write_store_for_tests {
         assert!(app.get_document("docs", "1").is_none());
         assert_eq!(app.documents_for_term("docs", "name", "bulk"), ["2"]);
         assert_eq!(app.documents_for_term("docs", "name", "single"), ["3"]);
+    }
+
+    #[test]
+    fn scroll_bulk_updates_do_not_walk_the_dictionary_for_admission() {
+        let app = AppState::default();
+        app.index_document("docs", "1", json!({"name":"old"}));
+        app.refresh_index("docs").unwrap();
+        let _pin = app.scroll_snapshot(&["docs".into()]).unwrap();
+        MEMORY_WALKS.set(0);
+        let results = app.apply_document_writes(
+            (0..8)
+                .map(|n| DocumentWriteOperation::Index {
+                    index: "docs".into(),
+                    id: "1".into(),
+                    source: json!({"name":n.to_string()}),
+                })
+                .collect(),
+        );
+        assert!(results
+            .iter()
+            .all(|r| matches!(r, DocumentWriteResult::Applied { .. })));
+        assert_eq!(MEMORY_WALKS.get(), 0);
     }
 
     #[test]
