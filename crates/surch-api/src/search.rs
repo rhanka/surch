@@ -3523,7 +3523,9 @@ pub fn run_search_checked(
     run_search_with_context(state, indices, request, None)
 }
 
-pub(crate) fn run_search_with_context(
+/// Run one search with the worker's cancellation token. Give each request
+/// its own token, including when benchmarking in-process.
+pub fn run_search_with_context(
     state: &AppState,
     indices: &[String],
     request: &SearchRequest,
