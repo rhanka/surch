@@ -168,14 +168,7 @@ pub fn restore_index_tarball_for_es_snapshot(
     } else {
         BTreeMap::new()
     };
-    state.create_index(target, Some(mapping), settings, aliases);
-    for (id, source) in parsed.documents {
-        state.index_document(target, &id, source);
-    }
-    state
-        .refresh_index(target)
-        .map_err(|error| error.to_string())?;
-    Ok(state.document_count(target))
+    state.restore_logical_index(target, mapping, settings, aliases, parsed.documents)
 }
 
 /// `POST /_surch/snapshot/export?index=<name>` → tar.gz body.
@@ -298,14 +291,15 @@ pub async fn import_handler(
         .into_response();
     }
 
-    state.create_index(
+    if let Err(reason) = state.restore_logical_index(
         &index,
-        Some(parsed.mapping),
+        parsed.mapping,
         parsed.settings,
         parsed.aliases,
-    );
-    for (id, source) in parsed.documents {
-        state.index_document(&index, &id, source);
+        parsed.documents,
+    ) {
+        return OpenSearchError::new(StatusCode::BAD_REQUEST, "snapshot_import_exception", reason)
+            .into_response();
     }
 
     let response_body = json!({
