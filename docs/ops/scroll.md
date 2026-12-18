@@ -27,7 +27,13 @@ Analysis during that replay runs in batches of 4,096 documents.
 
 Set `search.max_open_scroll_bytes` to an integer byte count in the
 `persistent` or `transient` group of `PUT /_cluster/settings`. The default
-is 8 GiB per process. The independent `search.max_open_scroll_context`
+is one quarter of the smaller of `SURCH_MEMORY_LIMIT_BYTES` (a positive
+integer) and the finite Linux cgroup v2 `memory.max` limits visible to
+the process. Surch reads these once on first use. With neither limit
+available it keeps the 8 GiB fallback. The environment variable sizes
+scroll admission only. Enforce the actual process limit separately.
+
+The independent `search.max_open_scroll_context`
 limit defaults to 500. Null resets either setting. A lower limit affects
 new contexts. Existing pages keep their reservation until released.
 
@@ -46,3 +52,22 @@ Over-budget opens fail with 429 and `circuit_breaking_exception`.
 groups. Transient overrides persistent. Both groups are process-local
 and reset on restart. Other keys in the two groups are accepted as
 no-ops and omitted from the response.
+
+## Sizing deces
+
+Use the 28,917,511-document index with the same disk settings as
+production. Measure the Prometheus gauge `surch_scroll_pinned_bytes`
+before and after opening a representative scroll on the refreshed
+index. The increase estimates the generation plus one context. Open
+another on the same generation to measure context overhead alone.
+Repeat across a refresh if clients can overlap generations.
+
+For example, a 32 GiB process cap gives an 8 GiB scroll budget. If the
+first reader adds 3 GiB, plan for about 6 GiB plus context overhead
+for two concurrent generations. These figures illustrate the calculation.
+Use measured values for deces. If the default rejects the first reader,
+the 429 reason gives the requested bytes and current reservation.
+Check peak RSS during a simultaneous live rebuild and search before
+raising the budget. Leave room for both and for the page cache.
+Set `search.max_open_scroll_bytes` explicitly only when the measured
+overlap fits. Shorter keepalives and clearing unused scrolls reduce it.
