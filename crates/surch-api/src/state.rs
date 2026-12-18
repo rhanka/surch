@@ -3015,7 +3015,6 @@ mod source_block_store_tests {
 
 #[derive(Debug, Default)]
 struct InMemoryIndex {
-    last_refreshed: Option<Box<Self>>,
     /// Lot C `C2` : snapshot immuable, dense, materialise au dernier
     /// `_refresh` — voir [`DenseIdMaps`]. Les ecritures posterieures a ce
     /// snapshot vivent dans les 4 champs `*_dirty` / `deleted_since_dense`
@@ -3409,7 +3408,7 @@ impl InMemoryIndex {
     fn upsert_document(&mut self, id: &str, source: Value) {
         let existing = self.resolve_uid(id);
         let (doc_id, _) = self.upsert_document_deferred(id, source, existing);
-        if existing.is_none() && self.has_scroll_readers() {
+        if existing.is_none() {
             if let Err(error) = self.append_to_index(&[doc_id]) {
                 tracing::warn!(%error, "compaction deferred");
             }
@@ -3524,7 +3523,6 @@ impl InMemoryIndex {
         // pour P1 ; P2/P3 ajoutent une compaction segments). En pratique
         // le bulk matchID est append-only par construction, donc zero
         // orphelin.
-        self.preserve_refresh();
         Arc::make_mut(&mut self.mapping).ensure_fields(&source);
         let serialized =
             serde_json::to_vec(&source).expect("a validated _source serialises to JSON");
@@ -3569,7 +3567,6 @@ impl InMemoryIndex {
     }
 
     fn delete_document_deferred(&mut self, id: &str, doc_id: u32) {
-        self.preserve_refresh();
         // Retire tout override dirty pour ce doc_id/uid — couvre a la
         // fois un insert frais jamais densifie (retraction complete,
         // aucun tombstone requis puisqu'il n'a jamais existe dans
@@ -3600,18 +3597,8 @@ impl InMemoryIndex {
         self.resolve_uid(id).is_some()
     }
 
-    // Retain exactly one published view from the first mutation through
-    // the next successful refresh. An intermediate search or budget flush
-    // may materialize the writer but cannot publish it to new scrolls.
-    fn preserve_refresh(&mut self) {
-        if self.terms_finalized && self.last_refreshed.is_none() {
-            self.last_refreshed = Some(Box::new(self.scroll_view()));
-        }
-    }
-
     fn scroll_view(&self) -> Self {
         let mut view = InMemoryIndex {
-            last_refreshed: None,
             dense: self.dense.clone(),
             forward_dirty: Default::default(),
             reverse_dirty: Default::default(),
@@ -3652,8 +3639,7 @@ impl InMemoryIndex {
     }
 
     fn has_scroll_readers(&self) -> bool {
-        Arc::strong_count(&self.index) > 1 + usize::from(self.last_refreshed.is_some())
-            || self.index.shares_segments()
+        Arc::strong_count(&self.index) > 1 || self.index.shares_segments()
     }
 
     fn rebuild_index(&mut self) {
@@ -3729,19 +3715,11 @@ impl InMemoryIndex {
         if new_doc_ids.is_empty() {
             return Ok(());
         }
-        if self.terms_finalized && self.has_scroll_readers() {
+        if self.terms_finalized {
+            // Keep the sealed postings in place, even without readers. Only
+            // a real scroll can require detaching the Arc directory.
             Arc::make_mut(&mut self.index).resume_after_scroll();
             self.terms_finalized = false;
-        }
-        if self.terms_finalized {
-            // Lot 1.5: the `PostingsBuilder` snapshot was dropped by a
-            // previous `refresh_index`. We cannot extend a finalized
-            // term dictionary, so fall back to a one-shot full rebuild
-            // that re-populates the builder with every cumulative doc;
-            // subsequent appends within the same bulk batch run
-            // incrementally on top of the now-live builder.
-            self.rebuild_index();
-            return Ok(());
         }
         // Étape 1 du plan indexation 2× ES : parallélisation tokenization.
         // À ce point, `ensure_fields` a déjà été appelé pour CHAQUE doc du
@@ -3866,9 +3844,8 @@ impl InMemoryIndex {
 
     /// Track A `wp-a-perf-followups.md` Lot 1.5: free the in-memory
     /// `PostingsBuilder` snapshot once the index is declared
-    /// read-mostly via `POST /:index/_refresh`. The next write on the
-    /// index falls back to `rebuild_index()` via `append_to_index`'s
-    /// finalized-state guard.
+    /// read-mostly via `POST /:index/_refresh`. Fresh inserts then
+    /// use a new active segment beside the sealed generation.
     ///
     /// Lot 1.6: any writes that landed between the previous refresh
     /// and this one are still pending in `postings_builder` — they
@@ -3898,15 +3875,9 @@ impl InMemoryIndex {
         // segment merge then fails, merge_pending forces a retry even
         // though the id overlays are now empty.
         self.densify()?;
-        let retiring = self
-            .last_refreshed
-            .as_ref()
-            .filter(|old| Arc::strong_count(&old.index) == 1)
-            .map(|old| old.index.as_ref());
         Arc::get_mut(&mut self.index)
             .expect("private writer")
-            .finalize_replacing(retiring)?;
-        self.last_refreshed = None;
+            .materialize_terms_and_finalize_postings()?;
         self.scroll_generation = Arc::default();
         if let Some(dense) = Arc::get_mut(&mut self.dense) {
             dense.compact_scroll_chunks();
@@ -4408,7 +4379,6 @@ impl InMemoryIndex {
     }
 
     fn set_mapping(&mut self, mapping: IndexMapping) {
-        self.preserve_refresh();
         self.mapping = mapping.into();
         self.rebuild_index();
     }
@@ -6699,8 +6669,7 @@ impl AppState {
                 .indices
                 .get(name)
                 .ok_or_else(|| crate::OpenSearchError::index_not_found(name))?;
-            let reader = data.last_refreshed.as_deref().unwrap_or(data);
-            snapshot.indices.insert(name.clone(), reader.scroll_view());
+            snapshot.indices.insert(name.clone(), data.scroll_view());
         }
         Ok(Self {
             store: Arc::new(RwLock::new(snapshot)),
@@ -7351,10 +7320,8 @@ impl AppState {
     /// Track A `wp-a-perf-followups.md` Lot 1.5: drop the in-memory
     /// `PostingsBuilder` snapshot on the named index so the long-text
     /// bulk RAM overhead (~1 GiB observed on BEIR TREC-COVID) is
-    /// released once the caller stops writing. A subsequent
-    /// `_bulk`/single-doc write triggers a one-shot `rebuild_index()`
-    /// (via `IndexData::append_to_index`'s finalized-state guard) to
-    /// preserve the previously-indexed postings.
+    /// released once the caller stops writing. Subsequent inserts
+    /// start a new active segment.
     pub fn refresh_index(&self, index: &str) -> Result<(), RefreshError> {
         let mut store = self.catalog_write();
         if let Some(data) = store.indices.get_mut(index) {
@@ -12245,6 +12212,38 @@ mod write_store_for_tests {
     }
 
     #[test]
+    fn unpinned_refresh_writes_keep_the_private_index() {
+        let app = AppState::default();
+        app.index_document("docs", "1", json!({"name":"original"}));
+        let private_index = || {
+            let store = app.store.read().unwrap();
+            let data = &store.indices["docs"];
+            assert_eq!(Arc::strong_count(&data.index), 1);
+            assert_eq!(Arc::strong_count(&data.dense), 1);
+            assert!(!data.index.shares_segments());
+            Arc::as_ptr(&data.index)
+        };
+        app.refresh_index("docs").unwrap();
+        let original = private_index();
+        app.index_document("docs", "2", json!({"name":"insert"}));
+        assert_eq!(private_index(), original);
+        app.refresh_index("docs").unwrap();
+        app.index_document("docs", "1", json!({"name":"update"}));
+        assert_eq!(private_index(), original);
+        app.refresh_index("docs").unwrap();
+        app.delete_document("docs", "1");
+        assert_eq!(private_index(), original);
+        app.refresh_index("docs").unwrap();
+        app.merge_field_mappings(
+            "docs",
+            &[("extra".into(), FieldMapping::new(FieldType::Keyword, None))],
+        )
+        .unwrap();
+        assert_eq!(private_index(), original);
+        assert_eq!(app.documents_for_term("docs", "name", "insert"), ["2"]);
+    }
+
+    #[test]
     fn scroll_shares_prefixes_and_excludes_writer_state() {
         let app = AppState::default();
         let mut mapping = IndexMapping::new();
@@ -12468,7 +12467,7 @@ mod write_store_for_tests {
             app.refresh_index("docs").unwrap();
             let store = app.store.read().unwrap();
             let data = &store.indices["docs"];
-            assert_eq!(data.index.segment_count(), 1);
+            assert!(data.index.segment_count() <= 18);
             assert!(data.dense.frozen.is_empty());
             for id in 0..65 {
                 assert_eq!(data.dense.uid(id).unwrap(), id.to_string());
@@ -12568,8 +12567,6 @@ mod write_store_for_tests {
         data.upsert_document("old", json!({"body": "original"}));
         data.finalize_terms_for_refresh().unwrap();
         data.upsert_document("old", json!({"body": "changed"}));
-        // Detach the saved view so this fixture can corrupt the live UID buffer.
-        data.last_refreshed = None;
         let epoch = data.dense_epoch;
         Arc::get_mut(&mut Arc::get_mut(&mut data.dense).unwrap().tail)
             .unwrap()
