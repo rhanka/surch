@@ -2598,6 +2598,9 @@ fn handle_search(
         }
     }
 
+    let publication = cache_key
+        .zip(indices.first())
+        .map(|(key, index)| (key, index, state.search_cache_generation(index)));
     // #20 instrumentation: split the server-side request envelope into parse /
     // run / serialize, since the search core measured ~0.1ms p95 while the
     // bool/full round-trip is ~10ms — the time is OUTSIDE the search.
@@ -2671,15 +2674,24 @@ fn handle_search(
                     return crate::es_json::es_json_response(&response);
                 }
             };
-            if let (Some(key), Some(index)) = (
-                cache_key.filter(|_| !response.timed_out && context.checkpoint().is_ok()),
-                indices.first(),
-            ) {
+            if let Some((key, index, generation)) =
+                publication.filter(|_| !response.timed_out && context.checkpoint().is_ok())
+            {
                 // Cache a placeholder for each hit's own elapsed time.
                 let mut cached = response.clone();
                 cached.took = 0;
                 if let Ok(cache_bytes) = crate::es_json::to_es_json_vec(&cached) {
-                    state.search_cache_put(index, key, cache_bytes, response.direct_must_fused);
+                    #[cfg(test)]
+                    if let Some(hook) = &state.before_cache_put {
+                        hook();
+                    }
+                    state.search_cache_put(
+                        index,
+                        &generation,
+                        key,
+                        cache_bytes,
+                        response.direct_must_fused,
+                    );
                 }
             }
             metrics::counter!(

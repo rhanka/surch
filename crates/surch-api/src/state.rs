@@ -1700,6 +1700,8 @@ static ID_MAP_MATERIALIZATIONS: std::sync::atomic::AtomicUsize =
 /// Shared in-memory API state used by API handlers.
 #[derive(Clone)]
 pub struct AppState {
+    #[cfg(test)]
+    pub(crate) before_cache_put: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(crate) elastic_product_compat: bool,
     store: Arc<RwLock<MemoryStore>>,
     catalog: Arc<std::sync::Mutex<()>>,
@@ -1723,6 +1725,8 @@ impl Default for AppState {
             store: Arc::default(),
             catalog: Arc::default(),
             search_cache: Arc::default(),
+            #[cfg(test)]
+            before_cache_put: None,
             search_executor: Arc::default(),
             bounded_search: false,
             phase_metrics: phase_metrics_enabled(),
@@ -1744,6 +1748,7 @@ const TERMS_READY_RETRY_BOUND: usize = 3;
 
 #[derive(Default)]
 struct IndexSearchCache {
+    generation: Arc<()>,
     entries: HashMap<u64, SearchCacheEntry>,
     order: VecDeque<u64>,
 }
@@ -6512,12 +6517,36 @@ impl AppState {
             .map(|entry| (entry.bytes.clone(), entry.direct_must_fused))
     }
 
-    pub fn search_cache_put(&self, index: &str, key: u64, bytes: Vec<u8>, direct_must_fused: bool) {
+    /// Pin the identity of the cache on a miss, before reading any documents.
+    /// Invalidation drops the map entry, even on delete and recreate. A
+    /// pending publisher keeps only its token alive, never the cached bytes.
+    pub(crate) fn search_cache_generation(&self, index: &str) -> Arc<()> {
+        let mut cache = self.search_cache.write().expect("search cache lock");
+        cache
+            .entry(index.to_owned())
+            .or_default()
+            .generation
+            .clone()
+    }
+
+    pub(crate) fn search_cache_put(
+        &self,
+        index: &str,
+        generation: &Arc<()>,
+        key: u64,
+        bytes: Vec<u8>,
+        direct_must_fused: bool,
+    ) {
         let mut cache = self
             .search_cache
             .write()
             .expect("search cache lock should not be poisoned");
-        let entry = cache.entry(index.to_owned()).or_default();
+        let Some(entry) = cache.get_mut(index) else {
+            return;
+        };
+        if !Arc::ptr_eq(&entry.generation, generation) {
+            return;
+        }
         let value = SearchCacheEntry {
             bytes,
             direct_must_fused,
@@ -7014,11 +7043,11 @@ impl AppState {
         // just materialized becomes the new committed generation.
         store.persist_index(index)?;
         store.persist_aliases()?;
+        self.invalidate_search_cache(index);
         drop(store);
         // Match the post-bulk cache + gauge maintenance contract so a
         // refresh that frees the builder is observable through the
         // `surch_index_*` Prometheus gauges.
-        self.invalidate_search_cache(index);
         // Lot C Phase 1 : `finalize_terms_for_refresh` (au-dessus, sous
         // le write-lock) vient de droper le `PostingsBuilder` — c'est
         // le free-storm qui libère les millions de petites `Vec`
