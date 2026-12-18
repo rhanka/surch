@@ -127,12 +127,19 @@ pub async fn create_index_handler(
         .into_response();
     }
 
-    state.create_index(
+    if let Err(error) = state.try_create_index(
         &index,
         Some(request.mapping),
         request.settings,
         request.aliases,
-    );
+    ) {
+        return OpenSearchError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "index_creation_exception",
+            error.to_string(),
+        )
+        .into_response();
+    }
 
     (
         StatusCode::OK,
@@ -193,7 +200,14 @@ pub async fn delete_index_handler(
         return OpenSearchError::index_not_found(&index).into_response();
     }
 
-    state.delete_index(&index);
+    if let Err(error) = state.try_delete_index(&index) {
+        return OpenSearchError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "index_deletion_exception",
+            error.to_string(),
+        )
+        .into_response();
+    }
 
     (
         StatusCode::OK,

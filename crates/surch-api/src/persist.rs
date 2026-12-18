@@ -11,6 +11,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::Value;
 use surch_index::document_index::{PersistedSegment, SegmentPersistCache};
@@ -82,6 +83,9 @@ const ALIASES_KIND: [u8; 4] = *b"ALIA";
 
 pub(crate) const MANIFEST_NAME: &str = "MANIFEST";
 pub(crate) const SOURCE_NAME: &str = "source.dat";
+const CATALOG_VERSION: u32 = 2;
+const PENDING: &str = "PENDING";
+type Aliases = BTreeMap<String, BTreeMap<String, Value>>;
 const ALIASES_NAME: &str = "ALIASES";
 const LOCK_NAME: &str = "LOCK";
 const INDICES_DIR: &str = "indices";
@@ -100,6 +104,13 @@ pub const DATA_DIR_ENV: &str = "SURCH_DATA_DIR";
 pub struct DataDir {
     root: PathBuf,
     _lock: File,
+    recovery_required: AtomicBool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) enum CatalogChange {
+    Restore(String),
+    Delete(Vec<String>),
 }
 
 impl DataDir {
@@ -132,6 +143,7 @@ impl DataDir {
         Ok(Self {
             root: root.to_path_buf(),
             _lock: lock,
+            recovery_required: AtomicBool::new(false),
         })
     }
 
@@ -225,32 +237,106 @@ impl DataDir {
     /// the process dies in between).
     pub(crate) fn remove_index_dir(&self, name: &str) -> Result<()> {
         let dir = self.index_dir(name);
-        if !dir.exists() {
+        if !dir.try_exists().map_err(|e| PersistError::io(&dir, e))? {
             return Ok(());
         }
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_nanos())
-            .unwrap_or(0);
-        let graveyard = self.indices_dir().join(format!(
-            "{DELETED_PREFIX}{nanos}-{}",
-            encode_index_dir_name(name)
-        ));
+        // The encoded name can already fill NAME_MAX. Appending it to
+        // the graveyard prefix would make even restart replay fail.
+        let graveyard = self
+            .indices_dir()
+            .join(format!("{DELETED_PREFIX}{}", uuid::Uuid::new_v4()));
         fs::rename(&dir, &graveyard).map_err(|source| PersistError::io(&dir, source))?;
         fsync_dir(&self.indices_dir())?;
+        #[cfg(test)]
+        crate::state::crash_at("graveyard");
         fs::remove_dir_all(&graveyard).map_err(|source| PersistError::io(&graveyard, source))
     }
 
-    pub(crate) fn write_aliases(
-        &self,
-        aliases: &BTreeMap<String, BTreeMap<String, Value>>,
-    ) -> Result<()> {
+    // A failed directory sync after rename has an ambiguous outcome.
+    // Freeze durable mutations until reopen can resolve the journal.
+    pub(crate) fn ensure_writable(&self) -> Result<()> {
+        if self.recovery_required.load(Ordering::Acquire) {
+            return Err(PersistError::corrupt(
+                &self.root,
+                "catalog recovery requires restart",
+            ));
+        }
+        Ok(())
+    }
+
+    fn require_recovery(&self, error: &PersistError) {
+        self.recovery_required.store(true, Ordering::Release);
+        tracing::error!(%error, "catalog recovery requires restart");
+    }
+
+    // Catalog writers serialize the entire transaction. Only ALIASES
+    // commits the UUID. Undo a restore or replay deletes on restart.
+    pub(crate) fn begin_change(&self, change: &CatalogChange) -> Result<String> {
+        self.ensure_writable()?;
+        let id = uuid::Uuid::new_v4().to_string();
+        atomic_replace_framed(&self.root, PENDING, *b"PEND", FORMAT_VERSION, |out| {
+            out.put_str(&id)?;
+            out.put_str(&serde_json::to_string(change).expect("catalog names serialize"))
+        })
+        .inspect_err(|e| self.require_recovery(e))?;
+        Ok(id)
+    }
+
+    pub(crate) fn finish_change(&self, change: &CatalogChange, committed: bool) -> Result<()> {
+        self.ensure_writable()?;
+        let result = (|| {
+            match change {
+                CatalogChange::Restore(target) if !committed => self.remove_index_dir(target)?,
+                CatalogChange::Delete(names) if committed => {
+                    for name in names {
+                        self.remove_index_dir(name)?;
+                    }
+                }
+                _ => {}
+            }
+            let path = self.root.join(PENDING);
+            fs::remove_file(&path).map_err(|e| PersistError::io(path, e))?;
+            fsync_dir(&self.root)
+        })();
+        result.inspect_err(|e| self.require_recovery(e))
+    }
+
+    pub(crate) fn commit_deletes(&self, aliases: &Aliases, deleted: &[String]) -> Result<()> {
+        if deleted.is_empty() {
+            return self.write_aliases(aliases);
+        }
+        let change = CatalogChange::Delete(deleted.to_vec());
+        let id = self.begin_change(&change)?;
+        #[cfg(test)]
+        crate::state::crash_at("delete-intent");
+        let commit = self.commit_aliases(aliases, &id);
+        #[cfg(test)]
+        crate::state::crash_at("delete-committed");
+        // After commit the durable pending record owns any unfinished
+        // renames. A cleanup failure fences writes until startup replay.
+        let _ = self.finish_change(&change, commit.is_ok());
+        commit
+    }
+
+    pub(crate) fn write_aliases(&self, aliases: &Aliases) -> Result<()> {
+        self.commit_aliases(aliases, "")
+    }
+
+    pub(crate) fn commit_aliases(&self, aliases: &Aliases, transaction: &str) -> Result<()> {
+        self.ensure_writable()?;
         atomic_replace_framed(
             &self.root,
             ALIASES_NAME,
             ALIASES_KIND,
-            FORMAT_VERSION,
+            if transaction.is_empty() {
+                FORMAT_VERSION
+            } else {
+                CATALOG_VERSION
+            },
             |out| {
+                if !transaction.is_empty() {
+                    out.put_str(transaction)?;
+                }
                 out.put_u64(aliases.len() as u64)?;
                 for (alias, targets) in aliases {
                     out.put_str(alias)?;
@@ -263,15 +349,49 @@ impl DataDir {
                 Ok(())
             },
         )
+        .inspect_err(|e| {
+            // atomic_replace_framed reports the parent for a post-rename fsync error.
+            if matches!(e, PersistError::Io { path, .. } if path == &self.root) {
+                self.require_recovery(e);
+            }
+        })
         .map(|_| ())
     }
 
-    pub(crate) fn read_aliases(&self) -> Result<BTreeMap<String, BTreeMap<String, Value>>> {
-        let path = self.root.join(ALIASES_NAME);
-        if !path.exists() {
-            return Ok(BTreeMap::new());
+    pub(crate) fn recover_catalog(&self) -> Result<Aliases> {
+        let (aliases, committed) = self.read_aliases()?;
+        let path = self.root.join(PENDING);
+        if path.try_exists().map_err(|e| PersistError::io(&path, e))? {
+            let mut input = FramedReader::open(&path, *b"PEND", FORMAT_VERSION)?;
+            let id = input.get_str()?;
+            let change = serde_json::from_str(&input.get_str()?)
+                .map_err(|e| PersistError::corrupt(&path, e.to_string()))?;
+            input.finish()?;
+            self.finish_change(&change, id == committed)?;
         }
-        let mut input = FramedReader::open(&path, ALIASES_KIND, FORMAT_VERSION)?;
+        Ok(aliases)
+    }
+
+    fn read_aliases(&self) -> Result<(Aliases, String)> {
+        let path = self.root.join(ALIASES_NAME);
+        if !path.try_exists().map_err(|e| PersistError::io(&path, e))? {
+            return Ok((BTreeMap::new(), String::new()));
+        }
+        let (mut input, transaction) =
+            match FramedReader::open(&path, ALIASES_KIND, CATALOG_VERSION) {
+                Ok(mut reader) => {
+                    let id = reader.get_str()?;
+                    (reader, id)
+                }
+                Err(PersistError::VersionMismatch {
+                    found: FORMAT_VERSION,
+                    ..
+                }) => (
+                    FramedReader::open(&path, ALIASES_KIND, FORMAT_VERSION)?,
+                    String::new(),
+                ),
+                Err(error) => return Err(error),
+            };
         let count = input.get_count(8)?;
         let mut aliases = BTreeMap::new();
         for _ in 0..count {
@@ -285,7 +405,7 @@ impl DataDir {
             aliases.insert(alias, targets);
         }
         input.finish()?;
-        Ok(aliases)
+        Ok((aliases, transaction))
     }
 }
 
@@ -679,9 +799,8 @@ impl IndexManifest {
         Ok(())
     }
 
-    /// Crash recovery, step 2: delete every file of the index directory the
-    /// committed manifest does not reference (segments written by a persist
-    /// whose manifest rename never happened, transient `*.tmp.*` files).
+    /// Collect only orphaned files in this writer's naming scheme.
+    /// Unknown sidecars and directories may belong to a newer reader.
     pub(crate) fn collect_garbage(&self, dir: &Path) -> Result<()> {
         let live: std::collections::BTreeSet<&str> =
             self.live_files().map(|file| file.name.as_str()).collect();
@@ -689,6 +808,14 @@ impl IndexManifest {
         for entry in read_dir(dir)? {
             let name = entry.file_name().to_string_lossy().into_owned();
             if name == MANIFEST_NAME || name == SOURCE_NAME || live.contains(name.as_str()) {
+                continue;
+            }
+            if !owned_generation_file(&name)
+                || !entry
+                    .file_type()
+                    .map_err(|e| PersistError::io(entry.path(), e))?
+                    .is_file()
+            {
                 continue;
             }
             fs::remove_file(entry.path())
@@ -700,6 +827,14 @@ impl IndexManifest {
         }
         Ok(())
     }
+}
+
+fn owned_generation_file(name: &str) -> bool {
+    static OWNED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^(?:MANIFEST\.tmp\.[0-9]+\.[0-9]+\.[0-9]+|seg-[0-9]{8,20}\.(?:pst|seg|sub)|ids-[0-9]{8,20}\.ids|meta-[0-9]{8,20}\.meta)$")
+            .expect("generation filename pattern")
+    });
+    OWNED.is_match(name)
 }
 
 /// Per-index persistence bookkeeping, owned by `InMemoryIndex` once the

@@ -65,6 +65,8 @@ pub struct RestoreRequest {
     #[serde(default)]
     pub include_aliases: Option<Value>,
     #[serde(default)]
+    pub require_payload_digest: Option<Value>,
+    #[serde(default)]
     pub partial: Option<Value>,
     #[serde(default)]
     pub rename_pattern: Option<String>,
@@ -541,6 +543,11 @@ pub fn parse_restore_request(request: &RestoreRequest) -> Result<RestoreOptions,
             false,
         )?,
         include_aliases: parse_bool(request.include_aliases.as_ref(), "include_aliases", true)?,
+        require_payload_digest: parse_bool(
+            request.require_payload_digest.as_ref(),
+            "require_payload_digest",
+            false,
+        )?,
         partial: parse_bool(request.partial.as_ref(), "partial", false)?,
         rename_pattern: request.rename_pattern.clone(),
         rename_replacement: request.rename_replacement.clone(),
@@ -559,6 +566,26 @@ fn wait_for_completion(params: &HashMap<String, String>) -> Result<Option<bool>,
         Some(other) => Err(format!(
             "Failed to parse value [{other}] as only [true] or [false] are allowed."
         )),
+    }
+}
+
+/// Latest accepted background restore for this repository and snapshot.
+pub async fn restore_status_handler(
+    State(state): State<SnapshotAppState>,
+    Path((repository, snapshot)): Path<(String, String)>,
+) -> impl IntoResponse {
+    let history = state.registry.restores.lock().expect("restore history");
+    match history
+        .iter()
+        .rev()
+        .find(|row| row["repository"] == repository && row["snapshot"] == snapshot)
+    {
+        Some(row) => Json(row.clone()).into_response(),
+        None => err(
+            StatusCode::NOT_FOUND,
+            "snapshot_restore_exception",
+            format!("no background restore recorded for [{repository}:{snapshot}]"),
+        ),
     }
 }
 
@@ -637,11 +664,40 @@ pub async fn restore_snapshot_handler(
         Err(error) => return join_error(error),
     };
     if !wait {
-        let indices = plan.restored_indices();
-        tokio::task::spawn_blocking(move || {
-            if let Err(error) = service::execute_restore(repo.as_ref(), &plan, &app) {
+        let id = uuid::Uuid::new_v4().to_string();
+        let restores = state.registry.restores;
+        {
+            let mut history = restores.lock().expect("restore history");
+            if history.len() >= 64 {
+                history.pop_front();
+            }
+            history.push_back(json!({
+                "id": id, "repository": repo_name, "snapshot": snap_name,
+                "indices": plan.restored_indices(), "state": "IN_PROGRESS"
+            }));
+        }
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                service::execute_restore(repo.as_ref(), &plan, &app)
+            })
+            .await;
+            let failure = match result {
+                Ok(Ok(_)) => None,
+                Ok(Err(error)) => Some(error.to_string()),
+                Err(error) => Some(error.to_string()),
+            };
+            if let Some(error) = &failure {
                 tracing::error!(target: "surch_api::snapshot", repository = %repo_name,
-                    snapshot = %snap_name, ?indices, %error, "background restore failed");
+                    snapshot = %snap_name, %id, %error, "background restore failed");
+            }
+            let mut history = restores.lock().expect("restore history");
+            if let Some(row) = history.iter_mut().find(|row| row["id"] == id) {
+                if let Some(reason) = failure {
+                    row["state"] = json!("FAILED");
+                    row["reason"] = json!(reason);
+                } else {
+                    row["state"] = json!("SUCCESS");
+                }
             }
         });
         return Json(json!({ "accepted": true })).into_response();
