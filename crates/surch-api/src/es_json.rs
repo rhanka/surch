@@ -240,6 +240,40 @@ pub(crate) fn format_es_date(millis: i64, format: &str) -> String {
         }
         _ => {}
     }
+    print_date_pattern(millis, 0, format)
+}
+
+/// Sort keys are signed longs in the target resolution. Split the
+/// sub-millisecond remainder without rounding the key through a double.
+pub(crate) fn format_sort_date(value: i64, nanos: bool, format: &str) -> String {
+    let format = format.split("||").next().unwrap_or(format).trim();
+    let divisor = match (format, nanos) {
+        ("epoch_second", true) => 1_000_000_000,
+        ("epoch_second", false) => 1000,
+        ("epoch_millis", true) => 1_000_000,
+        ("epoch_millis", false) => return value.to_string(),
+        _ if nanos => {
+            return print_date_pattern(
+                value.div_euclid(1_000_000),
+                value.rem_euclid(1_000_000),
+                format,
+            )
+        }
+        _ => return print_date_pattern(value, 0, format),
+    };
+    let magnitude = value.unsigned_abs();
+    let sign = if value < 0 { "-" } else { "" };
+    let whole = magnitude / divisor;
+    let fraction = magnitude % divisor;
+    if fraction == 0 {
+        return format!("{sign}{whole}");
+    }
+    let width = divisor.ilog10() as usize;
+    let fraction = format!("{fraction:0width$}");
+    format!("{sign}{whole}.{}", fraction.trim_end_matches('0'))
+}
+
+fn print_date_pattern(millis: i64, sub_millis: i64, format: &str) -> String {
     let pattern = named_format_pattern(format).unwrap_or(format);
     let days = millis.div_euclid(86_400_000);
     let in_day = millis.rem_euclid(86_400_000);
@@ -302,8 +336,12 @@ pub(crate) fn format_es_date(millis: i64, format: &str) -> String {
             's' => out.push_str(&format!("{second:0run$}")),
             'S' => {
                 // Fraction of second, truncated / zero-padded to `run` digits.
-                let digits = format!("{milli:03}000000");
-                out.push_str(&digits[..run.min(9)]);
+                let digits = format!("{milli:03}{sub_millis:06}");
+                if format == "strict_date_optional_time_nanos" {
+                    out.push_str(&digits[..digits.trim_end_matches('0').len().max(3)]);
+                } else {
+                    out.push_str(&digits[..run.min(9)]);
+                }
             }
             // UTC offset: `X`/`XXX` print `Z`, `Z` prints `+0000`,
             // `ZZZZZ` prints `Z`, `x` prints `+00`, `xxx` `+00:00`.
