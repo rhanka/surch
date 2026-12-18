@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Only docker-build can build the runtime. Release promotes that exact index.
+# Only docker-build can build the runtime. Release promotes that exact digest.
 set -euo pipefail
 build=.github/workflows/docker-build.yml
 release=.github/workflows/release.yml
@@ -8,10 +8,16 @@ if grep -En 'type=semver|value=latest|^    tags:' "$build" ||
   echo "Conflicting release image publishers" >&2
   exit 1
 fi
+if grep -En 'docker/setup-qemu-action' "$build" ||
+   ! grep -Fxq '  IMAGE_PLATFORMS: linux/amd64' "$build" ||
+   [[ $(grep -Fxc '          platforms: ${{ env.IMAGE_PLATFORMS }}' "$build") != 2 ]]; then
+  echo "Runtime and bench driver must share the native amd64 platform without QEMU" >&2
+  exit 1
+fi
 grep -Fq 'target: runtime' "$build"
-grep -Fq 'platforms: linux/amd64,linux/arm64' "$build"
+grep -Fq 'target: bench-driver' "$build"
 grep -Fq 'sha-${{ github.sha }}' "$build"
-grep -Fq 'docker buildx imagetools create' "$release"
+grep -Fq 'docker buildx imagetools create --prefer-index=false --tag "$version" "$ref"' "$release"
 grep -Fq 'release-manifest.json' "$release"
 
 grep -Fq 'needs: [build, smoke]' "$build"

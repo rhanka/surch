@@ -33,8 +33,17 @@ cat > bin/minisign <<'SH'
 SH
 cat > bin/docker <<'SH'
 #!/usr/bin/env bash
-[[ $* == "buildx imagetools inspect "*"ghcr.io/rhanka/surch:${expected_tag:-1.2.3}" ]] || exit 1
-jq -n --arg digest "${published:-$fixture_digest}" '{digest:$digest}'
+[[ $* == "buildx imagetools inspect --format {{json .Manifest}} ghcr.io/rhanka/surch:${expected_tag:-1.2.3}" ]] || exit 1
+# BuildKit can attach provenance even with only one runnable platform.
+jq -n --arg digest "${published:-$fixture_digest}" --arg child "${amd64_child:-}" '
+  if $child == "" then
+    {mediaType:"application/vnd.oci.image.manifest.v1+json", digest:$digest}
+  else
+    {mediaType:"application/vnd.oci.image.index.v1+json", digest:$digest, manifests:[
+      {digest:$child, platform:{os:"linux",architecture:"amd64"}},
+      {digest:("sha256:" + ("e"*64)), platform:{os:"unknown",architecture:"unknown"}}
+    ]}
+  end'
 SH
 cat > bin/cosign <<'SH'
 #!/usr/bin/env bash
@@ -74,6 +83,12 @@ for mode in --candidate --commit; do
     "$root/scripts/verify-release.sh" "$mode" v1.2.3 good > transcript 2>&1; then exit 1; fi
 done
 verify good
+# Both checks must use the index digest even when its only image is amd64.
+(
+  export amd64_child="sha256:$(printf 'd%.0s' {1..64})"
+  candidate
+  verify good
+)
 "$root/scripts/verify-release.sh" v1.2.3 > transcript
 grep -q PASS transcript
 "$root/scripts/verify-release.sh" ghcr.io/rhanka/surch:1.2.3 > transcript
@@ -110,6 +125,7 @@ sed -i 's/v1.2.3/v1.2.4/' bad/release-manifest.json
 hashes bad
 fails 'wrong release'
 published="sha256:$(printf 'c%.0s' {1..64})" fails 'different published digest'
+amd64_child=$fixture_digest published="sha256:$(printf 'c%.0s' {1..64})" fails 'matching child under a different index'
 reject=verify fails 'missing cosign signature'
 reject=verify-attestation fails 'missing attestation'
 predicate='{"bomFormat":"CycloneDX"}' fails 'different attested SBOM'

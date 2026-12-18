@@ -42,7 +42,8 @@ only OpenSSL-based clients scan.
   `scripts/check-dockerfile-pins.sh` for all Dockerfiles including the
   archive. The offline check validates syntax only.
   Resolve Rust and Debian with `docker buildx imagetools inspect <image:tag>`
-  and check both Linux amd64 and arm64. Use the top-level digest.
+  and check the platforms listed in `IMAGE_PLATFORMS` in
+  [docker-build.yml](../../.github/workflows/docker-build.yml). Use the top-level digest.
 - For the owner's runtime base the digest is authoritative. `rollout.json` records
   `current.<image>` as `ref`, `track` (the moving tag: `glibc` for `cc`, `1`
   for `toolbox`, `26` for `node`), `digest`, `lockSha256`, `since` and
