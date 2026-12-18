@@ -168,16 +168,32 @@ matchID VM.
   Tie-equivalent parity was 292/292 (`equal` 179, `order_tie` 69,
   `set_diff` 44, `total_diff` 0). The [local ABBA](cpu-per-request.md#evidence)
   measured nested MSM separately.
-- [ ] Owner replay for D3. Use matchID PR #155 to capture one real
-  production hour. Replay individual searches in parallel with one real
-  CSV matching job on the frozen post-D2 digest and repeat on `6f21b85`
-  as the reference. Assess the [owner’s two paths](cpu-per-request.md#gates)
-  against ES and report accepted CSV rows separately from nonempty pages.
+
+### Owner replay
+
+- [x] Freeze the `linux/amd64` candidate at A3 (`30c85e8`) and send
+  the image reference to matchID. The digest excludes A3b (`1c965ad`).
+  Its write changes are outside the read-only replay.
+
+  `ghcr.io/rhanka/surch:sha-30c85e8fe99483f1e5d67a8ea28703b84826fecf@sha256:17a166264571d839468fa0dd78e08ee2895d79ca57049185bc3f448c411dd63f`
+
+- [ ] D3 awaits matchID PR #155 and the capture of one production hour.
+  Replay the same read-only workload on the frozen image and the
+  `6f21b85` baseline. Run one real CSV matching job (bulk `_msearch`)
+  alongside individual searches, scrolls and counts. Assess the
+  [owner’s two paths](cpu-per-request.md#gates) against ES and report
+  accepted CSV rows separately from nonempty pages.
 - [ ] Replay bulk CSV `_msearch` with 50 items per envelope and three
   envelopes in flight.
 - [ ] Set `request_cache=false`, capture `io.stat` on the cold pass and
   include the 2 CPU / 2 GiB tier. Publish per-route p95, parity and OOM
   results against Elasticsearch for the shared gates.
+
+A4 depends on per-route p95 from this replay. The PR #31 composite-page
+comparison (3.9 s vs ES 1.96 s) is historical. Later local shared-walk
+tests (`236ff45`, merged in `d67d919`) reduced warm p95 from 1,474 to
+730 ms for `agg_last` and from 976 to 512 ms for `agg_q`. These timings
+cover different aggregation workloads and leave the production gap open.
 
 ## Interface decision
 
@@ -787,8 +803,8 @@ matchID VM.
     lastName, 85 pages: p50 7.4 s -> 3.9 s, p95 10.0 s -> 4.0 s, max
     12.7 s -> 5.8 s; `match_all` + aggs + 20 hits OOM -> 65 ms; parity
     920/920 without diff.
-  - [ ] Composite page still about 2x Elasticsearch (3.9 s vs 1.96 s per
-    page): each page still scans every matching document; low priority.
+  - [ ] Reassess composite paging under A4 using the
+    [owner replay](#owner-replay) before prioritising further work.
   - [x] PR #33 (`692a7b4`, GPT review GO) extends the whole-index
     constant-score shortcut to aggregations with hits for the empty
     `function_score` shape with `min_score: 0`. At 28.9 M docs, previous
@@ -1099,3 +1115,6 @@ matchID VM.
 - [x] C2 (#60, `dec0ee3`) and the C3 recovery code (#61, `32d9ebe`)
   merged. Signing and the [VM recovery drill](../docs/ops/recovery-rollback.md)
   remain open.
+- [x] A2 (#62, `d328736`), A3 (#65, `30c85e8`) and A3b (#66, `1c965ad`)
+  merged. The [execution plan](exec-lot.md#gates) tracks full-scale
+  scroll RSS and admission separately from the frozen A3 replay.
