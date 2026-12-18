@@ -76,3 +76,26 @@ fn scroll_never_publishes_a_truncated_page() {
     assert!(!response.status().is_success());
     assert_eq!(state.scroll_table.take(&id).unwrap().cursor, 1);
 }
+
+#[test]
+fn partial_total_is_a_lower_bound_unless_disabled() {
+    let state = AppState::default();
+    for mode in [json!(true), json!(3), json!(false)] {
+        let body = json!({"timeout":"0ms","track_total_hits":mode});
+        let request = parse_search_request(&body.to_string()).unwrap();
+        let partial = run_search_checked(&state, &["products".into()], &request).unwrap();
+        assert!(partial.timed_out);
+        assert_eq!(
+            json!(partial.shards),
+            json!({"total":1,"successful":1,"skipped":0,"failed":0})
+        );
+        if mode == false {
+            assert!(partial.hits.total.is_none());
+        } else {
+            assert_eq!(
+                json!(partial.hits.total),
+                json!({"value":0,"relation":"gte"})
+            );
+        }
+    }
+}
