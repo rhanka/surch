@@ -5,13 +5,17 @@
 
 image:
   repository: ghcr.io/rhanka/surch
-  # tag defaults to .Chart.appVersion when empty
-  tag: ""
+  # Required at deployment time. Copy from the verified release manifest.
+  digest: ""
   pullPolicy: IfNotPresent
 
-# Surch is in-memory only today, so a single replica is the correct default.
-# The Deployment kind will move to StatefulSet once durable persistence ships.
+# One process owns the data directory. Updates stop the old pod first.
 replicaCount: 1
+
+persistence:
+  size: 20Gi
+  storageClass: "" # use the cluster default
+  existingClaim: "" # reuse a PVC instead of creating one
 
 service:
   type: ClusterIP
@@ -38,6 +42,12 @@ env:
 
 # Probe `GET /` — root_handler always returns 200 with the bootstrap JSON.
 probes:
+  startup:
+    httpGet:
+      path: /
+      port: http
+    periodSeconds: 5
+    failureThreshold: 120
   liveness:
     httpGet:
       path: /
@@ -46,7 +56,7 @@ probes:
     periodSeconds: 10
   readiness:
     httpGet:
-      path: /
+      path: /_cluster/health
       port: http
     initialDelaySeconds: 2
     periodSeconds: 5
