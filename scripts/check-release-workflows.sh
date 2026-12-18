@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Only docker-build can build the runtime. Release promotes that exact index.
+set -euo pipefail
+build=.github/workflows/docker-build.yml
+release=.github/workflows/release.yml
+if grep -En 'type=semver|value=latest|^    tags:' "$build" ||
+   grep -En 'docker/(build-push|metadata)-action|:latest|type=sha' "$release"; then
+  echo "Conflicting release image publishers" >&2
+  exit 1
+fi
+grep -Fq 'target: runtime' "$build"
+grep -Fq 'platforms: linux/amd64,linux/arm64' "$build"
+grep -Fq 'sha-${{ github.sha }}' "$build"
+grep -Fq 'docker buildx imagetools create' "$release"
+grep -Fq 'release-manifest.json' "$release"
