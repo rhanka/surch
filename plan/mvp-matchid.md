@@ -7,9 +7,10 @@ reload) from Surch instead of Elasticsearch 8.6, with deces-backend unchanged
 (same `@elastic` client, same request bodies), on a node half the memory of
 the current reference node.
 
-Owner order 2026-11-15 (relayed by the matchid session): "finaliser surch pour
-remplacer elasticsearch au passage dans matchid ... occuper 2x moins de
-mémoire".
+**2026-12-18 — NO-GO for cutover.** The [finalisation plan](finalisation.md)
+owns current delivery gates. The original envelope and L0–L7 history below
+retain the evidence behind them. Run K cleared the P1 throughput ratio
+on a limited sample but missed the separate CSV CPU target.
 
 ## Primary track
 
@@ -30,12 +31,12 @@ Track D — matchID. Lots L1 and L3 report on Track A / B, L4 on Track C.
 
 ## Exit criteria (agreed with matchid 2026-11-15)
 
-Target node class: 2 vCPU / 7–8 GB (b2-7 / b3-8). Budget left for Surch,
-estimated by matchid (unverified until k8s measures allocatable):
-~4.5 GiB memory including page cache, ~1 CPU core.
+The original target was a 2 vCPU / 7–8 GB node, leaving about 4.5 GiB
+including page cache and one CPU core for Surch.
 
-- [ ] 29.3 M docs served under cgroup caps memory 4.5 GiB AND CPU 1 core.
-  Run 1 (2026-12-05, Scaleway, 28.9 M): FAILS with the current code (OOM at
+- [x] Local cap proof on the available 28,917,511 documents at 4.5 GiB
+  and 1 CPU after `aff1f25`. The original 29.3 M figure was a target.
+  Run 1 (2026-12-05, Scaleway, 28.9 M) failed before the fix (OOM at
   21.99 M, 4 runs); the July image `b795b10` holds it (15 455 docs/s, peak anon
   3.51 GiB). Memory regression since 2026-07-06, see
   `docs/ops/surch-ci-campaign.md` "Results — run 1".
@@ -62,18 +63,9 @@ estimated by matchid (unverified until k8s measures allocatable):
     samples), anon end 3 255 MiB, disk 6 949 MiB; end gauges jemalloc
     allocated 3 474 MiB, active 3 675 MiB, prefix postings 228 MiB.
     Workspace tests 1 129/1 129, fmt and clippy clean.
-  - [ ] Rerun the campaign (criteria 1, 3, 4) after the fix.
-    2026-12-05: folded into ONE global ES vs Surch campaign planned by matchid
-    (owner: decision by 2026-12-11, 50 EUR excl. VAT in total; nothing paid
-    launched by Surch on its own). Frozen image
-    `ghcr.io/rhanka/surch:sha-27f8adc` (the build validated at 28.9 M under the
-    caps; later main commits not measured at that scale). Open points sent to
-    matchid: owner goal "2x less memory than ES" not met (Surch anon
-    3.3-3.6 GiB after indexing vs ES RSS 2.98 GiB, run 1; disk 6.9 vs 9.8
-    GiB), memory under query load at 28.9 M never measured, concurrent `_bulk`
-    not measured (harness sends 10 k-doc bulks in series; matchid checks what
-    production does), 29.3 M vs 28.9 M corpus. Estimate per VM: ~3.5 h (ES
-    then Surch, ~35-37 min indexing each).
+  - [x] Supersede the frozen `27f8adc` proposal with paired campaigns
+    through K. Production ingest and query load now have measurements.
+    C3 still requires a timed full-scale S3 recovery.
   - [x] Bulk request overhead (found 2026-12-05 for the global campaign):
     matchID production dataprep sends `ES_THREADS=30`, `ES_CHUNK=500`. Surch
     `27f8adc`, 1.36 M deces docs, 1 core, cap 4608M, curl called directly
@@ -84,10 +76,8 @@ estimated by matchid (unverified until k8s measures allocatable):
     (8 197), not source compression (8 565 without), not disk postings (8 023
     without); does not grow with the index. strace, 200 x 500 docs: ~830
     `madvise`, 158 `pread64`, 29 `pwrite64` per request (no perf: paranoid 4).
-    28.9 M at 500 docs per bulk: ~60 min instead of ~37. Find the per-request
-    cost (instrument `append_to_index` / `apply_document_writes`), then fix it
-    (build lane, Track A).
-    Cause (instrumented by an independent model lane): `maybe_flush_by_budget`
+    At 28.9 M the projected time was ~60 min instead of ~37. The cause
+    was that `maybe_flush_by_budget`
     called `PostingsBuilder::memory_bytes()` after every request, a full walk
     of the active segment (22.5 ms per request on average, 0 -> 38 ms as it
     fills to the 256 MiB budget). Fix `074fb0d`: the estimate is kept up to
@@ -97,18 +87,17 @@ estimated by matchid (unverified until k8s measures allocatable):
     1.06-1.2 GiB. Tests 1 140/1 140; es-oracle 47587367354 unchanged (17/17,
     16/16, 30/30, 28/30 ES NPE). Not in the campaign image (27f8adc frozen).
 - [x] `deces_v2` query corpus passes the parity gate against ES 8.6.1
-  (es-oracle 46526650529, 10 k enriched slice; to repeat at 29.3 M during
-  the surch-ci campaign).
-- [ ] Search p95 and bulk-link throughput (rows/s) measured against ES 8.6.1
-  under the same caps, real deces-backend query shapes.
-- [ ] Restore time from S3 and artefact size measured at 29.3 M.
+  (es-oracle 46526650529, 10 k enriched slice). D1 and D3 extend
+  this coverage to the release.
+- [x] Measure p95 and link rows/s under equal caps in campaign v1
+  (L3 below). The current release SLO remains open under E1.
+- [ ] Measure full-scale S3 artefact size and restore time under C3.
 - [x] VM request for criteria 1, 3 and 4 drafted (OVH GRA11 b3-8 + d2-8,
   phase `surch-ci`): `docs/ops/surch-ci-campaign.md`.
-- [x] VM request sent to matchid on 2026-12-01 (session back online);
-  awaiting VMs, corpus access, S3 bucket + keys, ES heap, link shape.
+- [x] VM request sent to matchID on 2026-12-01.
 - [x] Campaign wrapper `deploy/bench-local/vm-surch-ci.sh` over `fair-ab.sh`
   (load corpus + driver: `scripts/matchid/gen-deces-backend-load.ts`,
-  `scripts/bench/deces-backend-load.ts`). Not run: needs the VM.
+  `scripts/bench/deces-backend-load.ts`).
 
 Owner decisions relayed by matchid (2026-11-16):
 
@@ -150,9 +139,26 @@ frozen Surch reference. Elasticsearch parity is a separate comparison.
 - [x] PR #38 (`a7c9e56`) delivered bounded parallel `_msearch` with
   item-level 429, global admission 429 and queue-inclusive `took`.
   The [execution plan](exec-lot.md) records the remaining open-load work.
-- [ ] Compare 200 queries of the nested `minimum_should_match` shape
-  with Elasticsearch and include low-selectivity fuzzy queries in the
-  next paired VM replay.
+- [x] Run H (`f4451bd`) reached 2.38× P1 throughput and 1.36×
+  `_msearch` efficiency. Run I (`5e240ce`, ES7 write changes) ingested
+  15,325 vs ES 13,239 docs/s without OOMs. Tie-equivalent parity
+  was 291/292, with a boundary tie still unverified.
+- [x] Runs J and K both reached 292/292 tie-equivalent parity vs ES.
+  Strict order remains diagnostic. A page boundary requires proof of a tie.
+
+  | VM run | SHA | P1 throughput vs ES | Warm CPU Surch/ES P1 / P2 | `_msearch` rows/CPU-s vs ES |
+  |---|---|---:|---:|---:|
+  | J | `89f893a` | 3.04× | 0.38 / 0.20 | 1.89× |
+  | K | `77f8027` | 2.92× | 0.39 / 0.21 | 1.87× |
+
+  K ingested 14,183 vs ES 13,442 docs/s, peak 4.83 GB, exact count
+  28,917,511 and zero item errors. Totals and scores matched. P1 was
+  closed loop (114.4 vs 39.1 req/s). Six serial `_msearch` batches used
+  14.67 vs ES 27.50 CPU seconds. Surch needs about 6.3% less CPU for
+  the same matched rows. **FAIL against 2×**.
+- [ ] Record owner-approved run L (`6f21b85`), expected around
+  2026-12-18 07:30 UTC. Compare nested MSM and low-selectivity fuzzy
+  shapes with K. [Local ABBA](cpu-per-request.md#evidence) is separate.
 - [ ] Replay bulk CSV `_msearch` with 50 items per envelope and three
   envelopes in flight.
 - [ ] Set `request_cache=false`, capture `io.stat` on the cold pass and
@@ -161,9 +167,8 @@ frozen Surch reference. Elasticsearch parity is a separate comparison.
 
 ## Interface decision
 
-- [ ] Owner ratifies option (a): Surch exposes the ES-compatible subset used
-  by deces-backend; no adapter layer in matchID. Default (a), accepted by
-  matchid. Contract = frozen `deces_v2` query corpus generated from
+- [x] matchID accepted the ES-compatible subset used by deces-backend
+  without an adapter. The contract uses a frozen `deces_v2` corpus from
   `packages/deces-backend/src/buildRequest.ts` with synthetic inputs (no
   production queries, no user CSV).
 
@@ -172,26 +177,19 @@ frozen Surch reference. Elasticsearch parity is a separate comparison.
 - Parity: B1 oracle 30/30, 0 divergence vs ES 8.6.1 (`ci-k8s` 26192816780),
   1 000-doc corpus only.
 - Memory at 28.9 M (2026-07-13, 8 engine CPUs): anon steady state 2 751 MB
-  vs ES 3 835 MB; Surch survives a 4 GiB cgroup cap 2/2. Never measured at
-  1 core.
+  vs ES 3 835 MB. The later one-core measurement appears above.
 - Disk at 28.9 M (2026-07-13): 12 296 MiB vs ES 9 115 MiB, before D1 (block
   `_source`, -67 % `_source` at 1.36 M) and D2 (postings bit-packing).
 - Build: ~12 k doc/s at 28.9 M.
-- Known performance blocker: `fuzzy`, `match`+`fuzziness`, `range`,
-  `geo_distance` and root `function_score` have no postings-backed candidate
-  set; `match_documents_for_index` falls back to a full scan of every stored
-  document (`crates/surch-api/src/search.rs`, `match_documents_for_index`,
-  `posting_candidate_ids`). Aggregations evaluate on matched documents'
-  `_source`.
-- Reload: S3 snapshot repository, `_restore`, atomic `_aliases` exist; no
-  `rename_pattern`; never exercised at 29 M. ES Lucene snapshots are not
-  readable by Surch: the Surch index must be built in matchID dataprep from the
-  same source NDJSON.
+- Superseded by L1/L1c and L4. This baseline lacked indexed candidate
+  selection for key query families and restore renaming. Surch still
+  requires a build from the same source NDJSON as ES.
 
 ## Lots
 
 - [x] L0 — Refresh conductor plans: this file + `PLAN.md` MVP section.
-- [ ] L1 — Fuzzy and non-term clauses served from the index (blocker).
+- [x] L1 — Fuzzy and non-term clauses served from the index
+  (`e992631` and `73e5247`).
   - [x] Fuzzy term expansion over the per-field FST term dictionary with a
     custom Damerau-Levenshtein `fst::Automaton` (the `fst` levenshtein
     feature has no transpositions); wire the unused
@@ -252,8 +250,7 @@ frozen Surch reference. Elasticsearch parity is a separate comparison.
     shapes (21-31 ms both, noise), link name + full date (4.6-5.2 ms),
     `/agg` without criteria 950-990 ms (whole-index `_source`
     aggregation, lot L2 item "avoid whole-index materialisation").
-  - [ ] Proof: B1 oracle unchanged, unit/parity tests, 1.36 M smoke latency
-    per form.
+  - [x] Unit, replay and smoke evidence (see also L1c).
     - [x] Unit/parity tests (fuzzy part): `matchid_compat` and existing
       fuzzy tests green; 200 k synthetic measurement
       (`fuzzy_postings::measure_candidates_vs_full_scan_on_200k_docs`,
@@ -263,17 +260,14 @@ frozen Surch reference. Elasticsearch parity is a separate comparison.
       AUTO OR 30 802 candidates (15.4 %) median 139.8 ms (scoring cost
       O(candidates x expanded terms), follow-up); full-scan baseline
       (`wildcard`) median 151.8 ms.
-    - [ ] B1 oracle re-run on `ci-k8s` and 1.36 M smoke latency per form.
+    - [x] B1 passed 30/30 on the GitHub runner (run `47535237651`).
+      The former `ci-k8s` request is superseded.
   - ES fuzzy deviations accepted (L1): scoring over the expanded terms with
     Lucene's per-term similarity boost and blended (max) doc freq per token
     follows ES's `top_terms_blended_freqs_N`; since L7 the kernel is ES 8.6.1
-    `LegacyBM25Similarity` in f32 (absolute scores lucene-source-derived,
-    ES gate pending); the
-    `fuzzy` query still analyses its `value` and ANDs the tokens (ES takes
-    one raw term); a `_source` re-check of a fuzzy clause (only under
-    `must_not` or a should-disjunction superset) does not apply
-    `max_expansions`; `match` `minimum_should_match` with `fuzziness` is not
-    parsed.
+    `LegacyBM25Similarity` in f32, verified on the L7 corpus. PR #40
+    bounded fuzzy source verification. The separate scoring-function
+    filter path remains in D2.
   - ES range / geo deviations accepted (L1b): a non-numeric bound on a
     numeric field matches nothing (ES: HTTP 400); `float`/`double` compare
     as f64 (ES: field precision); `gt`+`gte` both given intersect (ES: the
@@ -287,9 +281,8 @@ frozen Surch reference. Elasticsearch parity is a separate comparison.
     `_source` too (analysed tokens for text, normalised bound for keyword,
     numeric order for numbers, multi-valued); geo `_source` checks accept
     arrays of points.
-- [ ] L1c — deces-backend `/agg` and high-df fuzzy at 29 M scale (Track A/D,
-  #3 SearchEngine). Branch `worktree-agent-a7571aeec3a07e136`, base `39ceb03`,
-  not merged to `main`.
+- [x] L1c — Indexed aggregations and merged fuzzy scoring landed in
+  `7336fde`. Full-scale measurements follow in L3.
   - [x] Index-time JSON value kinds per top-level scalar field (one
     non-blank term equal to the read value, or an integer `|n| <= 2^53`
     indexed as its decimal text), recomputed by a full rebuild, OR-ed by
@@ -333,21 +326,10 @@ frozen Surch reference. Elasticsearch parity is a separate comparison.
     tokenizing analysis (L1 shape, 291 k fuzzy matches of 1.36 M): fuzzy
     prenoms 216 -> 62-75 ms, `q` two names 415 -> 92-130 ms, `q` jean
     pierre 74-113 -> 85-119 ms (no gain, within the run-to-run noise).
-  - [ ] 29 M measurement under caps (estimate only, linear in documents:
-    `/agg` terms ~0.25 s, date_histogram ~1 s, composite ~0.5 s,
-    composite on two high-cardinality fields ~4.5 s, composite transient
-    4 B x 29 M per source; not measured).
-  - [ ] Remaining general-path shapes: aggregations with hits (`size > 0`),
-    field sorts with a real query on `.raw` (whole-index projection map),
-    composite over > 4 sources.
-  - [ ] Finding for #2 Indexer (not fixed, out of L1c ownership): a value
-    analysed to a blank term (`"--"` or `" "` through the deces `norm`
-    normalizer) makes `PostingsBuilder::add` return `EmptyTerm`, and
-    `DocumentIndex::add_documents_with_mapping_*` stops the batch merge
-    there (`merge_analyzed(document)?`), silently leaving that document
-    and the rest of the batch out of the index while their `_source` is
-    served. L1c guards its own path (`index_covers_live_documents`,
-    test `an_index_missing_live_documents_keeps_the_source_path`).
+  - [x] Replace linear estimates with the L3 measurements. PRs #30,
+    #31, #32 and #33 addressed keyword sorts, composite pages, matched
+    sets and the empty function-score aggregation with hits.
+  - [x] `19b4923` fixed blank terms aborting the rest of an indexed batch.
 - [ ] L2 — `deces_v2` contract.
   - [x] DSL gap map deces-backend ↔ Surch with file:line evidence
     (matchID main `6732755`, Surch `37314e6`; kept outside the repo at
@@ -362,10 +344,9 @@ frozen Surch reference. Elasticsearch parity is a separate comparison.
   - [x] `GET /_cat/indices/{index}?h=creation.date.string` + stored creation
     date (`/version` endpoint): `index.creation_date` in the persisted
     settings, `strict_date_time` UTC print, `h` / `v` / `format`, patterns
-    and aliases, text table for the restore-job forms (`72a32e6`, branch
-    `worktree-agent-a4fe86f4ac68f17e0`, not merged to `main`).
-  - [ ] L2b — ES 8.6.1 response bytes (`docs/wp-d-matchid/l2b-response-shapes.md`,
-    every expectation `es-source-derived`, no ES run).
+    and aliases, text table for the restore-job forms (`0e101c0`).
+  - [ ] L2b — Extend differential coverage of the merged response shapes
+    (`0e101c0`, `docs/wp-d-matchid/l2b-response-shapes.md`).
     - [x] Key order of search / hit / msearch / scroll / count / aggs
       (workspace serde_json `preserve_order`, ordered envelope structs),
       `_source` in document key order, `sort` values on field sorts,
@@ -383,9 +364,9 @@ frozen Surch reference. Elasticsearch parity is a separate comparison.
       `6732755`), positions left out of scope.
     - [ ] ES 8.6.1 differential run of the golden families (bytes,
       `took` / `_scroll_id` masked).
-    - [ ] Residual deviations (doc §"Deviations kept"): exact `cardinality`
-      vs HLL++ above 3000, `_score: null` on root `term`-like queries (L7),
-      error envelopes without `root_cause`, `_cat` placeholders and `s`.
+    - [ ] Verify residual `_cat` placeholders and sorting under D1.
+      Exact cardinality above 3,000 is accepted. `3a5b754` addressed
+      root term scoring and `0d85aa5` covers the error corpus.
     - [x] ES errors on the oracle corpus (es-oracle pass 2, real mapping):
       sort on a `text` field = ES 400 `search_phase_execution_exception`
       (fielddata disabled): ES envelope with `root_cause` /
@@ -454,7 +435,7 @@ frozen Surch reference. Elasticsearch parity is a separate comparison.
       tests sorting dynamic strings now sort on `<field>.keyword`;
       expectations are es-source-derived (`DynamicFieldsBuilder`,
       `KeywordFieldMapper`, tag v8.6.1).
-    - [ ] ES 8.6.1 differential run of the dynamic string mapping and
+    - [x] ES 8.6.1 differential run of the dynamic string mapping and
       `ignore_above` cases: es-oracle pass 4 (non-blocking), empty mapping,
       `tests/matchid_compat/dynamic/slice-dynamic.ndjson.gz` (slice-1000
       subset + 6 LONG_NOTE edge cases incl. UTF-16 length),
@@ -464,9 +445,8 @@ frozen Surch reference. Elasticsearch parity is a separate comparison.
       dynamic number as `long` (Surch `integer`, no query impact). Fixed
       after it: `exists` on a multi-field sub-field (was always false,
       ignore_above now respected) and root `term` BM25-scored like ES
-      (3.5867815 / 0.9808291 reproduced bit for bit). Left: `match` score on
-      the field holding 129 emojis, most likely Lucene `<EMOJI>` tokens
-      (Surch drops emojis, see next item; not verified against ES).
+      (3.5867815 / 0.9808291 reproduced bit for bit). The remaining
+      score difference involved the field holding 129 emojis.
       Confirmed by the BM25 statistics: ES counts 6 documents and 140 terms
       on LONG_NOTE, Surch 5 and 11 (1.2067741 vs 2.3938298 reproduced).
       es-oracle 47535237651 (28af553): dynamic 16/16, deces_backend 17/17,
@@ -519,8 +499,7 @@ frozen Surch reference. Elasticsearch parity is a separate comparison.
   - [ ] Analysis parity: `pattern_replace` char_filter (`alphanum`),
     configurable normalizer chain, real `deces_index.yml` mapping
     (DATE_* are `text` + `index_prefixes{4,6}`, `PRENOMS_NOM`, `PRENOM_NOM`,
-    edge_ngram `max_gram` 10). Branch `worktree-agent-a095842a58b580b53`
-    (base `292c037`), not merged to `main`.
+    edge_ngram `max_gram` 10). Analysis implementation merged in `5dafef3`.
     - [x] Found by the L1b guard: Surch's default `text` analyzer is
       `simple` (drops digits) where ES uses `standard`, so DATE_* without
       an explicit analyzer index no term; and a `match` on a keyword
@@ -553,9 +532,7 @@ frozen Surch reference. Elasticsearch parity is a separate comparison.
       closed and must be re-indexed `5e1e9b7`.
     - [ ] ES 8.6.1 oracle replay of `analyze_parity.json` (no row run
       against ES yet).
-    - [ ] Snapshot restore re-parses `settings.analysis` (today
-      `snapshot.rs` rebuilds the mapping from `properties` only, so a
-      restored index falls back to the legacy builtin `norm`; Track C).
+    - [ ] Verify declared analysis after a snapshot v2 restore in C3.
   - ES analysis deviations accepted (L2): emoji tokens keep a trailing
     U+FE0E (Lucene ends the `<EMOJI>` token before it); South-East Asian scripts split per
     UAX#29 defaults; a lone `No` character (`²`) kept as a token; empty
@@ -572,16 +549,15 @@ frozen Surch reference. Elasticsearch parity is a separate comparison.
     else field format) + empty buckets between first and last
     (`min_doc_count` 0); composite date source keys formatted or epoch ms
     (`72a32e6`).
-  - [ ] Avoid whole-index materialisation for sort/agg on `.raw` and for
-    `/version` (top-1 by date over 29 M docs).
+  - [x] Avoid whole-index materialisation for the covered keyword sort,
+    aggregation and `/version` paths.
     - [x] `/version` (`sort` SOURCE desc + `DATE_DECES.raw` desc, no query,
       size 1): term-dictionary walk with postings intersection, only the
       window hydrated; equal to the general path on 3 layouts
       (`72a32e6`). Not measured at 29 M.
-    - [ ] Field sorts with a real query and aggregations on `.raw`
-      (`size: 0` aggregations done by L1c `39bdebc`; field sorts and
-      aggregations with hits remain)
-      (whole-index projection map, `_source` hydration).
+    - [x] Bounded keyword sorts landed in #30 and the empty
+      `function_score` aggregation with hits in #33. Other shapes
+      remain subject to D1 and the A4 profile.
   - [ ] `@elastic` client 8.18.2: ship with `SURCH_ELASTIC_PRODUCT_COMPAT=1`
     in the matchID deployment (header required on every 2xx).
   - [x] Query corpus generator from `buildRequest.ts` + synthetic inputs,
@@ -643,18 +619,14 @@ frozen Surch reference. Elasticsearch parity is a separate comparison.
     first). 28.9 M reopen: RssAnon 3.20 -> 2.46 GB, jemalloc allocated
     3.29 -> 2.55 GB, no reindex. es-oracle 47718179729 unchanged. GPT-6.2
     review: GO, test gaps F3/F4 closed.
-  - [ ] Memory lots M2 + M4 for matchID (request 2026-12-08, 72 h, owner
-    decision 2026-12-11): target floor < ~1.5 GiB with p95 and parity not
-    worse; image digest to matchid only then.
+  - [x] Memory lots M2 and M4 merged at `e0dfbed` and `44e9c69`.
     - [x] M2 coded (`mem-m2` `efec59a`): no run-sized zero norms column
       for fields without norms (merge), zero-only columns reopen empty.
     - [x] M4 coded (`mem-m4` `902d840`): `SURCH_IDMAP_DISK=1` keeps the id
       maps of a reopened index in `ids-*.ids` (streamed, hashed, checked
       at open), `pread` per hit, forward FST lazy, heap again on write.
-    - [x] CI (GitHub, no local build under the disk freeze): fmt, clippy,
-      tests green on `mem-m2`, `mem-m4`, `agg-shared-walk` once main's CI
-      break (Rust 1.100 `fetch_update` deprecation) is fixed on
-      `ci-rust-1-100` (PR #25, review pending).
+    - [x] CI passed on the memory and shared-walk branches after
+      the Rust 1.100 fix in `7cda3a9`.
     - [x] Candidate `mem-candidate` `16512bb` (fix + walk + M2 + M4), image
       built by GitHub. Reopen anon (28.9 M, 4608): 4a578ce 2.40 GB, M2
       1.90 GB, M2+M4 1.16 GB. Load A/B, 3 valid pairs vs 4a578ce: p95
@@ -672,13 +644,8 @@ frozen Surch reference. Elasticsearch parity is a separate comparison.
     - [x] Write after reopen at 28.9 M: rebuild_index of the whole index,
       OOM at 4608 on 4a578ce (heap) too: pre-existing, outside the
       read-only campaign path.
-    - [ ] Floor under 1.5 GiB: M3 (`mem-m3`, `SURCH_PREFIX_DISK=1`, no
-      format change): prefix postings read from the state file, bounded
-      LRU cache `SURCH_PREFIX_CACHE_MB` (64). Reopen anon 0.86 GB, 0.94
-      GB end of load; es-oracle 48064331410 = main. Without cache link
-      35-36.5 vs 44-48.5 rows/s; with cache A/B in progress (pair 1 link
-      47.1 vs 37.6). Floor, agg burst, replay parity at 28.9 M, review.
-      Deadline 12/09 20:00 Paris (digest or abandon).
+    - [x] M3 shipped under `SURCH_PREFIX_DISK=1` with a bounded prefix
+      cache. The measured floor was 1536 MiB (see below).
     - [x] M3 fixes after the matchid review (`mem-m3` `508ff2a`): shared
       `Arc` sets, single fill per key, block reads, install identity
       (`Arc::ptr_eq`), isolated `_msearch` item faults, reopen log; CI and
@@ -689,8 +656,7 @@ frozen Surch reference. Elasticsearch parity is a separate comparison.
       1536 PASS (p95 1901 ms, link 24.5), agg burst 0 error / 0 OOM. Image
       `sha256:cfffb16dc26aa23b5cf81498108d990fff90d8d858b06ea6a3165d4563d869b1`
       (revision label 508ff2a) handed to matchid for the read-only
-      confirmation VM after its own review (READY); GPT review #12.87
-      (#12.67 failed at launch) still required for merge / default-on.
+      confirmation VM. The subsequent review led to the fixes below.
     - [x] GPT review of 508ff2a NO-GO (P0: destructive materialization on
       a failed read back, bytes changed after open served or re-encoded);
       fixed in `13ec69a` (per-list blake3 digest checked on every read
@@ -816,7 +782,8 @@ frozen Surch reference. Elasticsearch parity is a separate comparison.
     Surch reference parity was 920/920.
   - [ ] Test temp dirs fix coded (`test-tempdir-cleanup` `b158d59`), build
     pending.
-  - [ ] Bulk-link 22x below ES (1.36-2.16 rows/s vs 30.5 on vm1).
+  - [x] Historical bulk-link baseline (1.36–2.16 rows/s vs 30.5 on vm1),
+    superseded by the measurements below and the current CSV gate.
     Measured on the 28.9 M index, 1 CPU, 4608 MiB, 100 link rows, single
     stream (cold = fresh container), surch baseline `3b0f292`:
     cold 24-51 s, warm 19.9-22.1 s.
@@ -850,7 +817,7 @@ frozen Surch reference. Elasticsearch parity is a separate comparison.
     - [ ] One read snapshot for candidate resolution and scoring (lot 3
       review F1, pre-existing: separate read guards, a concurrent refresh
       in between mixes generations).
-    - [ ] Fuzzy expansion walk (diagnosis branch `link-diag3`): 2-edit
+    - [x] Fuzzy expansion walk (`9889f14`, `84d33cd`). Initially, 2-edit
       name tokens cost 17.9 ms each, 238 k transitions over 8 segment
       walks, raw hits x3.8 the unique terms; dates and 1-edit tokens are
       negligible; per-chunk cache hit rate only 10 % (40 % over 2 500
@@ -880,8 +847,8 @@ frozen Surch reference. Elasticsearch parity is a separate comparison.
         tests. Workspace 1165 tests green.
     - [ ] Open-time read amplification (31-33 GB for an 11 GB volume,
       25 s calm, 114-189 s loaded): see docs/ops/volume-breakdown-29m.md.
-    - [ ] Required clauses resolved in query order (lot 1 review F4):
-      order by an estimated cardinality for non-link shapes.
+    - [x] Cost-led resolution landed in #34. PR #55 extends it to
+      all-required `should` conjunctions.
     - [ ] ES compat gap (lot 2 review F1, pre-existing): `prefix` options
       `boost`, `rewrite`, `case_insensitive` are dropped by the parser.
     - [x] Concurrent replay (`--concurrency 4 --link-concurrency 2`, 4608
@@ -896,9 +863,9 @@ frozen Surch reference. Elasticsearch parity is a separate comparison.
     name/date query itself (not _source, function_score or _msearch),
     0.4-8 s cold; anon ~3.1 GiB leaves ~1.2 GiB page cache at 4608.
     Levers: fuzzy query CPU, resident memory (design M1/M2).
-  - [ ] Search latency: p95 4.5-12.5 s vs 2.2 s on vm1 (host loaded);
-    field-sort latency design `.remote/sort-latency-design.md` (ordered
-    postings intersection, lots 0-3).
+  - [x] Historical field-sort latency baseline (p95 4.5–12.5 s vs 2.2 s
+    on vm1 under load), superseded by the ordered term walk (`4a578ce`)
+    and later VM runs.
     - [x] Lot 0, per-phase timings of the field-sort top-K (`bd7339b`):
       on 50 `adv_last_sort_birthdate` requests (28.8 k matches each),
       96% of the time read every match's `_source` for its sort key
@@ -922,8 +889,7 @@ frozen Surch reference. Elasticsearch parity is a separate comparison.
       strict hits): crash before, 7/7 after.
     - GPT-6.2 reviews: NO-GO (4 blockers), NO-GO (3), NO-GO residual
       (certificate timing), each fixed; 1167 workspace tests green.
-    - [ ] Next: `agg_last_sex_birthdate`, `adv_name_birthcity_sex`,
-      `agg_q_departments` (p95 2.2-2.7 s each).
+    - [ ] Revisit aggregation columns only if justified by A4.
       - [x] Diagnosis (2026-12-07, image `4a578ce`, 28.9 M, 1 CPU,
         4 608 MiB, 50 load-corpus rows per form, one request at a time):
         above `DOC_VALUES_MIN_MATCHED` (2 048) the doc-values aggregation
@@ -967,7 +933,7 @@ frozen Surch reference. Elasticsearch parity is a separate comparison.
         1.6-2.7 s; link base 15.0 / 44.6 / 47.9 vs branch 41.6 / 42.1 /
         42.5 rows/s (link path untouched; base spread is host noise);
         no OOM, anon end 2.37-2.42 GB. Absolute gates met by the branch.
-      - [ ] Code review GO, merge; columns lot re-measured on top of it.
+      - [x] Shared-walk review GO and merge `d67d919`.
       - [ ] Branch `agg-columns`: write-time columns (seal, merge, spill,
         reload, META), narrowed codes, setting `index.surch.agg_columns`.
       - [ ] Sparse reader (pages touched -> sparse / merged / sequential)
@@ -981,8 +947,7 @@ frozen Surch reference. Elasticsearch parity is a separate comparison.
       `ghcr.io/rhanka/surch@sha256:e6d4355b…`; confirmation replay on the
       exact image: search p95 2.07 s, p99 2.75 s, link 50.4 rows/s, anon
       end 2.37 GB, 28 917 511 docs, 0 errors, no OOM.
-    - [ ] Same-VM replay against ES 8.6.1 (vm1 or the Scaleway campaign
-      VM), with ES memory, carried by matchid.
+    - [x] matchID ran the paired comparison in campaign v1.
     - [x] matchID campaign v1 results (2026-12-08, image `e6d4355b`, Scaleway
       1 CPU / 4608 MiB, 28.9 M; matchID `campaign-v1/analysis-{a,b}.md`):
       indexing 30x500 1.055x ES (serial 0.897x); search p95 1.121x ES
@@ -994,8 +959,8 @@ frozen Surch reference. Elasticsearch parity is a separate comparison.
       parity 53/62 HTTP identical, 0 diff attributable to Surch, birthDate
       cardinality 7 038 vs 7 067 (ES HLL++ above 3 000 distinct). Verdict:
       NO-GO on the owner bar; owner decision 2026-12-11.
-  - [ ] Broad non-top-K queries (non-fuzzy multi-term match, date prefix
-    alone) OOM at 4608: the general path hydrates every match.
+  - [ ] Retest broad non-top-K queries on the candidate after the date
+    prefix and aggregation fixes in #29 and #32.
   - [ ] Real query mix per form (search, link, aggs), no aggregate ratio.
   - [ ] Memory breakdown (anon, file cache) and reduction if over budget.
   - [ ] Infra: ephemeral VM (owner decision), destroyed after each run.
@@ -1013,7 +978,7 @@ frozen Surch reference. Elasticsearch parity is a separate comparison.
     `replaceAll` syntax), `indices` filter, `ignore_unavailable`,
     `include_aliases`, `index_settings` / `ignore_index_settings` (ES
     unmodifiable list), `wait_for_completion=false` in the background:
-    `f249b7f`. Branch `worktree-agent-a7340e25b18f229a3`, not merged.
+    `f249b7f`, integrated in `a65add8`.
   - [x] S3 repo settings parity (`path_style_access`, `protocol`,
     `readonly`, `endpoint`, `region`, `client`, `buffer_size` multipart),
     credentials from `SURCH_S3_CLIENT_<NAME>_ACCESS_KEY` /
@@ -1023,24 +988,15 @@ frozen Surch reference. Elasticsearch parity is a separate comparison.
   - [x] `_cluster/health/<idx>?wait_for_status=green&timeout=` (ES 408 red
     on timeout for a missing index), `PUT/GET /<idx>/_settings`,
     `GET /<idx>/_doc/<id>` (the Job's marker read was a 405): `f249b7f`.
-  - [ ] Marker write durability: `PUT _doc` is not committed without a
-    `_refresh` (no translog); recommended Job change `POST
-    $RESTORE_MARKER_INDEX/_refresh` after `write_marker` (decision
-    matchID, `docs/ops/snapshot-v2.md`).
+  - [ ] Verify explicit restore-marker refresh under crash in C3.
+    `ffcc216` added idle auto-commit, leaving a durability window before
+    commit (see `docs/ops/snapshot-v2.md`).
   - [ ] Offline build → S3 → restore → alias swap timed at 29.3 M (200 k
     local fs measurement only, `docs/ops/snapshot-v2.md`).
-- [ ] L5 — Double run ES/Surch with matchid (matchid owns infra). The owner
-  widened it on 2026-11-15 to a multi-engine bench (ES, Postgres, DuckDB,
-  Surch, others) on ephemeral OVH GRA b3-8 nodes created by k8s, replaying
-  real production search + bulk requests (bench servers in France, purged
-  afterwards), with byte-identical API responses (timing fields excluded) as
-  the parity bar. Design study owned by matchid.
-- [ ] L6 — Persistent index (blocker found 2026-11-15). Surch keeps no data
-  directory: `AppRouterState::default()` starts empty, postings / `_source` /
-  sub-field spills are `TMPDIR` tempfiles, and `_snapshot` stores documents
-  for re-ingest. A pod restart means re-indexing 29 M docs, hours on 1 core.
-  Design exists, never implemented:
-  `docs/paper/persistence-iceberg-architecture.md`.
+- [ ] L5 — Compare backend outputs with ES under D3. The wider multi-engine
+  study is deferred. Tie-equivalent results with verified ties are accepted.
+- [x] L6 — Persistent reopen shipped in `8504241` and segment snapshots
+  in `a65add8`. C3 owns full-scale restart and rollback qualification.
   - [x] Segment files + atomic manifest in a data directory; reopen at
     startup (FST, term entries, block directories, doc maps, live docs,
     mapping, settings, aliases). Step 1 on branch
@@ -1053,25 +1009,21 @@ frozen Surch reference. Elasticsearch parity is a separate comparison.
     crash-safety argument:
     `docs/ops/persistence.md`. 200 k local proof: restart to first query
     46 ms, responses identical, RSS after reopen 30.8 MiB.
-  - [ ] Step 2 follow-ups found by step 1: index / component templates
-    not persisted; `_bulk?refresh=true` and `PUT _doc` do not commit
-    (no `_refresh`; `_restore` commits since L6.2 `f249b7f`); id maps
-    rewritten whole per changing refresh
-    (append-only layout); no translog; writes after a reopen take the
-    existing full `rebuild_index()` path.
+  - Operational limits include no translog and expensive rebuilds on
+    writes after reopen. The release uses offline builds and explicit
+    refreshes. See `docs/ops/persistence.md` for the META 5 upgrade.
   - [x] Snapshot = copy of sealed segment files (S3 artefact built offline,
     loaded without re-indexing): L6.2 format v2, blake3-addressed blobs
     (dedup across snapshots, GC on delete), staging + atomic rename
     restore, v1 logical snapshots still readable: `f249b7f`, `0099a6f`.
     Gate `tests/snapshot_v2.rs` (exact matchID Job body, byte-identical
     searches, 0 term dictionary built) + `tests/snapshot_v2_s3_mock.rs`.
-    Branch `worktree-agent-a7340e25b18f229a3`, not merged.
+    Merged in `a65add8`.
   - [x] `_restore` commits the restored index (v2: committed before going
     live; v1: re-ingest + `_refresh`): `f249b7f`.
   - [ ] Proof: restart at 29 M under the target caps, time to first query.
-- [ ] L7 — Lucene score parity (needed for the byte-identical bar).
-  Branch `worktree-agent-a3c9adc9e9b4682ab` (base `01f2d94`), not merged to
-  `main`. Every expectation is `lucene-source-derived` until the ES gate runs.
+- [x] L7 — Lucene score arithmetic merged in `ea8cf48`. ES 8.6.1
+  verified the backend slice after the rewrite and statistics fixes.
   - [x] BM25 kernel in strict f32 as Lucene 9.4.2 `BM25Similarity` (idf,
     `avgFieldLength`, `LENGTH_TABLE` norm cache, `weight - weight / (1f +
     freq * normInverse)`): `6805d18`. Finding: ES 8.6.1's default similarity
@@ -1097,16 +1049,15 @@ frozen Surch reference. Elasticsearch parity is a separate comparison.
   - [x] `_score` / `max_score` serialized as Jackson 2.13.3 +
     JDK 19.0.1 `Float.toString` (`1.0E-4`, `0.33333334`, `1.2345678E7`):
     `07264ec`.
-  - [ ] Tie order: Surch breaks ties on ascending internal id like
-    `HitQueue`; index Surch in the `sort:_doc` order exported from the
-    reference ES index (1 shard, force-merged) so docid tie-breaks match.
+  - [x] Supersede tie-order reindexing with verified tie equivalence.
+    D1 must detect changes in tie membership.
   - [x] Differential gate specified (request list, comparator spec in Rust
     `b1_oracle`, explain-leaf localisation):
     `docs/wp-d-matchid/l7-score-parity-gate.md`.
   - [x] `b1_oracle --strict-hits`: hit order, `_score` / `max_score` bits
     and token text, `_msearch` per response (unit tests, no network).
-  - [ ] Differential gate RUN vs ES 8.6.1 (per-hit `_score` bits + token
-    text + `explain`), then flip the `lucene-source-derived` marks.
+  - [x] Strict hits and score bits passed 17/17 on ES run `46526650529`.
+    Explain localisation and the 6/6 top-hit check are recorded under L2.
   - [ ] Residuals (gate doc §6): 3+ non-power-of-two boost products,
     repeated keyword value in one doc; `match_phrase` bag-of-words (not
     emitted by deces-backend). Root `match_all` `_score` and hit key order
@@ -1120,7 +1071,10 @@ frozen Surch reference. Elasticsearch parity is a separate comparison.
 
 ## Merge status
 
-- [x] L0 committed on `main`: `cd018b9` (local, not pushed).
-- [x] L2/L4 quick compat fixes fast-forwarded on `main`: `4c1a83e`,
-  `ea2cd47` (local, not pushed). L1 WIP on worktree branch
-  `worktree-agent-af16e91d23b04f656` (`b4ebe9a`, uncompiled).
+- [x] L0, indexed search, response and analysis changes, aliases,
+  persistence, snapshots and scoring are on `main` as recorded above.
+- [x] PRs #53–55 landed through `6f21b85`.
+- [x] C1 merged in PR #56 (`61255bb`). Segment merges now fail closed.
+  Parity against pre-merge `main` stayed at 920/920 on the 28.9 M document
+  benchmark volume. [Finalisation](finalisation.md) records the review,
+  tests and open acceptance gates.

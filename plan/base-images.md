@@ -1,7 +1,7 @@
 # Base Images Plan
 
 - Primary track: C - ops / packaging / snapshots.
-- Branch: `main`. PR #42 merged at `54cfa38`; PR #45 merged at `df87a22`.
+- Branch: `main` through the runtime repin (#46) and probe update (#47).
 - Ownership: ops/packaging owns the `Dockerfile` stages and the GHCR tag
   contract. The base images themselves are owned by the base-images
   pipeline (`rhanka/base-images`): Surch pins, verifies and follows, it
@@ -58,7 +58,7 @@ plumbing is historical and lives in [main-infra.md](main-infra.md).
   - [x] DeepSeek review GO.
 
 - [ ] Lot 3b - Bench-driver stage onto `base/toolbox-bash`.
-  - [ ] Wait for the base-images pipeline to publish
+  - [ ] Verify availability and provenance of
     `ghcr.io/rhanka/base/toolbox-bash` (rhanka/base-images PR #6: toolbox
     plus `bash >= 5` and `libgcc`).
   - [ ] Pin it by digest like `cc`, replacing `debian:bookworm-slim` and
@@ -69,13 +69,14 @@ plumbing is historical and lives in [main-infra.md](main-infra.md).
   - [ ] Smoke the bench path on the new stage: one `ndcg-gate` driver run
     and one `insee-bench` driver run, with the same summary shapes.
 
-- [ ] Lot 4 - Routine digest follow-up.
+- [x] Lot 4 - Runtime digest update, PR #46 (`23ee7f7`).
   - [x] Bump `base/cc` to the next `rollout.json` `current.cc.digest` in a
     separate commit, following the documented bump procedure. Bumped
     `2026-12-14` to
     `sha256:f09262d6b8dfaa7b232b47ad2b1e32d87da25dd11eea4a72b7c55141fee66842`.
-  - [ ] Keep one digest per PR so the smoke and the rollback stay
-    unambiguous.
+  - [x] Isolate the digest change in its own PR. Smoke A/B returned
+    identical results.
+- [x] PR #47 (`9c770e5`) switched bench readiness probes to `curl`.
 
 ## Gates
 
@@ -104,5 +105,6 @@ plumbing is historical and lives in [main-infra.md](main-infra.md).
 
 - [x] PR #42 merged to `main` at `54cfa38` on DeepSeek review GO.
 - [x] PR #45 merged to `main` at `df87a22` on DeepSeek review GO.
-- [ ] Lot 3b (bench-driver on `toolbox-bash`) and Lot 4 (next `cc` digest)
-  are open; both depend on the base-images pipeline, not on Surch code.
+- [x] PR #46 merged at `23ee7f7` and PR #47 at `9c770e5`.
+- [ ] Complete Lot 3b under [C2](finalisation.md). The driver still uses
+  `debian:bookworm-slim` and the builder also lacks a digest.
