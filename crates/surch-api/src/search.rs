@@ -7865,7 +7865,10 @@ fn is_scoring_query(query: &SearchQuery) -> bool {
         | SearchQuery::Term { .. }
         | SearchQuery::Prefix { .. }
         | SearchQuery::Bool { .. } => true,
-        SearchQuery::FunctionScore { inner, .. } => is_scoring_query(inner),
+        // A filtered weight can vary even when the inner query is match_all.
+        SearchQuery::FunctionScore {
+            inner, functions, ..
+        } => !functions.is_empty() || is_scoring_query(inner),
         // `geo_distance` is a constant-score filter — never the scoring driver.
         SearchQuery::GeoDistance { .. } => false,
         _ => false,
@@ -8939,7 +8942,13 @@ fn plan_score<const PROFILE: u8>(
                 // the sub-query score.
                 return Ok(Some(sub_score));
             }
-            let factor = combine_scoring_functions(functions, *score_mode, source, ctx.mapping());
+            let factor = combine_scoring_functions(
+                functions,
+                *score_mode,
+                source,
+                ctx.mapping(),
+                &ctx.fuzzy_expansions,
+            );
             Ok(Some(combine_with_boost_mode(
                 sub_score,
                 factor,
@@ -9267,11 +9276,14 @@ fn combine_scoring_functions(
     mode: ScoreMode,
     source: Option<&Value>,
     mapping: &IndexMapping,
+    expansions: &PreparedFuzzyExpansions,
 ) -> f64 {
     let mut applied: Vec<(f64, f64)> = Vec::with_capacity(functions.len());
     for clause in functions {
         let applies = match (&clause.filter, source) {
-            (Some(filter), Some(src)) => query_matches(filter, src, mapping),
+            (Some(filter), Some(src)) => {
+                query_matches_with_expansions(filter, src, mapping, Some(expansions))
+            }
             (Some(_), None) => false,
             (None, _) => true,
         };
@@ -9498,7 +9510,7 @@ struct SearchScoringContext<'a> {
     /// MVP L1: per fuzzy clause (keyed by [`fuzzy_clause_key`]), the
     /// expansions of each analysed token, resolved once per query. Their
     /// terms have slots like any other token.
-    fuzzy_expansions: HashMap<FuzzyClauseKey, Vec<FuzzyTokenExpansion>>,
+    fuzzy_expansions: PreparedFuzzyExpansions,
     /// Link lot 2: per `prefix` clause that [`prefix_is_exact`] accepts
     /// (keyed by [`prefix_clause_key`]), its postings (`None`: no document
     /// holds the prefix). A non-required such clause scores by membership.
@@ -9621,11 +9633,11 @@ impl<'a> SearchScoringContext<'a> {
                 continue;
             }
             let expansions = match prepared.and_then(|prepared| prepared.get(&key)) {
-                Some(expansions) => expansions.as_ref().clone(),
-                None => key.expand(reader)?,
+                Some(expansions) => std::sync::Arc::clone(expansions),
+                None => std::sync::Arc::new(key.expand(reader)?),
             };
             let terms = field_tokens.entry(key.field.clone()).or_default();
-            for expansion in &expansions {
+            for expansion in expansions.iter() {
                 terms.extend(expansion.terms.iter().map(|scored| scored.term.clone()));
             }
             fuzzy_expansions.insert(key, expansions);
@@ -10076,7 +10088,19 @@ fn collect_fuzzy_clauses<'q>(query: &'q SearchQuery, out: &mut Vec<&'q SearchQue
                 collect_fuzzy_clauses(clause, out);
             }
         }
-        SearchQuery::FunctionScore { inner, .. } => collect_fuzzy_clauses(inner, out),
+        SearchQuery::FunctionScore {
+            inner, functions, ..
+        } => {
+            collect_fuzzy_clauses(inner, out);
+            // Filters do not narrow the inner hit set. They still need the same
+            // dictionary rewrite to decide which weights apply to each hit.
+            for filter in functions
+                .iter()
+                .filter_map(|function| function.filter.as_ref())
+            {
+                collect_fuzzy_clauses(filter, out);
+            }
+        }
         _ => {}
     }
 }
@@ -14548,9 +14572,8 @@ fn text_in_bounds(value: &str, bounds: &RangeBounds) -> bool {
     true
 }
 
-/// Evaluate a fuzzy clause in source-only predicates without a dictionary
-/// rewrite (such as a scoring function's filter). This uses the edit budget
-/// and has no index-wide expansion limit.
+/// Evaluate the edit budget alone when no dictionary is available.
+/// Scoring function filters always use the bounded rewrite instead.
 fn fuzzy_field_matches(
     source: &Value,
     field: &str,
