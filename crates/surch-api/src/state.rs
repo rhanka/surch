@@ -1528,17 +1528,15 @@ fn parse_source_blob_profiled(
 /// can stream this one too if a concrete corpus proves the memory
 /// transient matters.
 fn merge_forward_fst(
-    old: Option<Map<Vec<u8>>>,
+    old: Option<&Map<Vec<u8>>>,
     new_entries: &[(Arc<str>, u32)],
 ) -> Option<Map<Vec<u8>>> {
-    if new_entries.is_empty() {
-        // Nothing new to fold in — whatever `old` already is (`Some` or
-        // `None`) is still the correct answer, no rebuild needed.
-        return old;
+    if new_entries.is_empty() && old.is_none() {
+        return None;
     }
     let mut builder = MapBuilder::memory();
     let mut next_new = 0usize;
-    if let Some(old_map) = &old {
+    if let Some(old_map) = old {
         let mut stream = old_map.stream();
         while let Some((key, value)) = stream.next() {
             while next_new < new_entries.len() && new_entries[next_new].0.as_bytes() < key {
@@ -1950,22 +1948,56 @@ fn pack_source_blob(blob: &SourceBlob) -> u64 {
 #[derive(Debug, Default)]
 struct DenseIdMaps {
     forward: Option<Map<Vec<u8>>>,
-    reverse_uids: Vec<u8>,
-    reverse_offsets: Vec<u32>,
-    documents: Vec<u64>,
+    // An append while pinned freezes just the old tail. Keep a flat
+    // directory so subsequent generations never retain older forward FSTs.
+    frozen: Vec<Arc<IdChunk>>,
+    tail: Arc<IdChunk>,
     /// Memory lot M4: set on a reopened index under `SURCH_IDMAP_DISK=1`;
     /// the four heap tables above are then empty and every accessor reads
     /// the persisted file.
     disk: Option<IdMapRegions>,
 }
 
+#[derive(Debug, Default)]
+struct IdChunk {
+    start: u32,
+    reverse_uids: Vec<u8>,
+    reverse_offsets: Vec<u32>,
+    documents: Vec<u64>,
+}
+
 impl DenseIdMaps {
+    fn chunks(&self) -> impl Iterator<Item = &IdChunk> {
+        self.frozen
+            .iter()
+            .chain(std::iter::once(&self.tail))
+            .map(Arc::as_ref)
+    }
+
+    fn chunk(&self, id: u32) -> (&IdChunk, usize) {
+        let chunk = if id >= self.tail.start {
+            &self.tail
+        } else {
+            &self.frozen[self.frozen.partition_point(|chunk| chunk.start <= id) - 1]
+        };
+        (chunk, (id - chunk.start) as usize)
+    }
+
+    fn reverse_bytes(&self) -> (u64, u64) {
+        self.chunks().fold((0, 0), |(docs, ids), c| {
+            (
+                docs + c.documents.capacity() as u64 * 8,
+                ids + c.reverse_uids.capacity() as u64 + c.reverse_offsets.capacity() as u64 * 4,
+            )
+        })
+    }
+
     /// Nombre de `doc_id` couverts par ce snapshot (vivants ou trous).
     fn doc_count(&self) -> u32 {
         if let Some(disk) = &self.disk {
             return disk.doc_slots;
         }
-        self.reverse_offsets.len().saturating_sub(1) as u32
+        self.tail.start + self.tail.documents.len() as u32
     }
 
     /// UID pour `doc_id` ; `None` si hors bornes ou trou (doc supprime
@@ -1974,13 +2006,13 @@ impl DenseIdMaps {
         if let Some(disk) = &self.disk {
             return disk.uid(doc_id).map(std::borrow::Cow::Owned);
         }
-        let idx = doc_id as usize;
-        let start = *self.reverse_offsets.get(idx)?;
-        let end = *self.reverse_offsets.get(idx + 1)?;
+        let (chunk, idx) = self.chunk(doc_id);
+        let start = *chunk.reverse_offsets.get(idx)?;
+        let end = *chunk.reverse_offsets.get(idx + 1)?;
         if start == end {
             return None;
         }
-        std::str::from_utf8(&self.reverse_uids[start as usize..end as usize])
+        std::str::from_utf8(&chunk.reverse_uids[start as usize..end as usize])
             .ok()
             .map(std::borrow::Cow::Borrowed)
     }
@@ -1992,7 +2024,10 @@ impl DenseIdMaps {
     fn blob(&self, doc_id: u32) -> Option<SourceBlob> {
         let packed = match &self.disk {
             Some(disk) => disk.slot(doc_id)?,
-            None => *self.documents.get(doc_id as usize)?,
+            None => {
+                let (chunk, idx) = self.chunk(doc_id);
+                *chunk.documents.get(idx)?
+            }
         };
         let (offset, length, codec) = unpack_document_slot(packed)?;
         Some(SourceBlob::OnDisk {
@@ -2033,9 +2068,13 @@ impl DenseIdMaps {
     fn install(&mut self, (forward, reverse_uids, reverse_offsets, documents): HeapIdMaps) {
         self.disk = None;
         self.forward = forward;
-        self.reverse_uids = reverse_uids;
-        self.reverse_offsets = reverse_offsets;
-        self.documents = documents;
+        self.frozen.clear();
+        self.tail = Arc::new(IdChunk {
+            start: 0,
+            reverse_uids,
+            reverse_offsets,
+            documents,
+        });
     }
 
     /// Memory lot M4: brings disk-backed id maps back into the heap before
@@ -2371,9 +2410,13 @@ fn decode_id_maps_in_heap(
     Ok(DecodedIdMaps {
         maps: DenseIdMaps {
             forward,
-            reverse_uids,
-            reverse_offsets,
-            documents,
+            frozen: vec![],
+            tail: Arc::new(IdChunk {
+                start: 0,
+                reverse_uids,
+                reverse_offsets,
+                documents,
+            }),
             disk: None,
         },
         shape_ok,
@@ -3330,8 +3373,15 @@ impl InMemoryIndex {
     }
 
     fn upsert_document(&mut self, id: &str, source: Value) {
-        self.upsert_document_deferred(id, source, self.resolve_uid(id));
-        self.rebuild_index();
+        let existing = self.resolve_uid(id);
+        let (doc_id, _) = self.upsert_document_deferred(id, source, existing);
+        if existing.is_none() && self.has_scroll_readers() {
+            if let Err(error) = self.append_to_index(&[doc_id]) {
+                tracing::warn!(%error, "compaction deferred");
+            }
+        } else {
+            self.rebuild_index();
+        }
     }
 
     /// Lot C `C2` : resout `id` vers son `doc_id` VIVANT courant, en
@@ -3514,6 +3564,20 @@ impl InMemoryIndex {
         self.resolve_uid(id).is_some()
     }
 
+    fn has_scroll_readers(&self) -> bool {
+        Arc::strong_count(&self.index) > 1 || self.index.shares_segments()
+    }
+
+    // Replacing or deleting an old ID still requires replaying all live
+    // sources. Bound the overlap with an older generation. Fresh inserts
+    // never need this replay, even on a very large pinned index.
+    fn scroll_blocks_rebuild(&self) -> bool {
+        self.has_scroll_readers()
+            && (self.next_doc_id > 65_536
+                || self.source_store.bytes_written() > 64 << 20
+                || document_index_memory_usage(&self.index).total_bytes() > 64 << 20)
+    }
+
     fn rebuild_index(&mut self) {
         Arc::make_mut(&mut self.index).clear();
         let mut documents: Vec<(u32, Vec<(String, String)>)> = Vec::new();
@@ -3541,7 +3605,8 @@ impl InMemoryIndex {
         // several rebuild/append calls without paying the per-call
         // build cost; the next `_refresh` or first search will
         // materialize once via `ensure_terms_ready`.
-        let _ = Arc::make_mut(&mut self.index)
+        let _ = Arc::get_mut(&mut self.index)
+            .expect("private writer")
             .add_documents_with_mapping_deferred(documents, &self.mapping);
         // Lot 1.5: keep the postings builder live across rebuilds. It is
         // the source of truth for `append_to_index`, and `refresh_index`
@@ -3572,6 +3637,10 @@ impl InMemoryIndex {
     fn append_to_index(&mut self, new_doc_ids: &[u32]) -> Result<(), RefreshError> {
         if new_doc_ids.is_empty() {
             return Ok(());
+        }
+        if self.terms_finalized && self.has_scroll_readers() {
+            Arc::make_mut(&mut self.index).resume_after_scroll();
+            self.terms_finalized = false;
         }
         if self.terms_finalized {
             // Lot 1.5: the `PostingsBuilder` snapshot was dropped by a
@@ -3635,7 +3704,8 @@ impl InMemoryIndex {
         // Lot 1.6: defer the FST rebuild on the bulk hot path. Reads
         // arriving between two `_bulk` POSTs go through
         // `AppState::ensure_terms_ready`, which materializes lazily.
-        let _ = Arc::make_mut(&mut self.index)
+        let _ = Arc::get_mut(&mut self.index)
+            .expect("private writer")
             .add_documents_with_mapping_deferred(documents, &self.mapping);
         // Plan segments S2: check the flush-by-budget threshold ONCE per
         // bulk chunk — this function IS the chunk boundary (one call per
@@ -3647,7 +3717,9 @@ impl InMemoryIndex {
         // The chunk has already been indexed. A failed optional compaction
         // keeps all its sealed inputs and is logged and counted by the
         // scheduler. Subsequent seals respect the index retry delay.
-        Arc::make_mut(&mut self.index).maybe_flush_by_budget()?;
+        Arc::get_mut(&mut self.index)
+            .expect("private writer")
+            .maybe_flush_by_budget()?;
         // C1 fix: same chunk-boundary hook, for the id-maps overlay this
         // time — see `maybe_densify_by_budget`'s doc comment. No-op when
         // `SURCH_DENSIFY_BUDGET_DOCS` is unset, and (like the postings
@@ -3735,7 +3807,9 @@ impl InMemoryIndex {
         // segment merge then fails, merge_pending forces a retry even
         // though the id overlays are now empty.
         self.densify()?;
-        Arc::make_mut(&mut self.index).materialize_terms_and_finalize_postings()?;
+        Arc::get_mut(&mut self.index)
+            .expect("private writer")
+            .materialize_terms_and_finalize_postings()?;
         self.terms_finalized = true;
         // P1 mmap M1 + Option B se neutralisent : Option B compressait
         // OnDisk -> Compressed(Arc<[u8]>) en RAM, ce qui rapatriait les
@@ -3853,9 +3927,7 @@ impl InMemoryIndex {
                 .keys()
                 .any(|&doc_id| doc_id < old_boundary);
 
-        // A scroll may still be reading the old buffers. Only recycle
-        // them in the append path when we have exclusive ownership.
-        if has_old_interference || Arc::get_mut(&mut self.dense).is_none() {
+        if has_old_interference {
             self.densify_full()?;
         } else {
             // Gaps from create-then-delete are valid only when both
@@ -4010,9 +4082,13 @@ impl InMemoryIndex {
 
         self.dense = Arc::new(DenseIdMaps {
             forward,
-            reverse_uids,
-            reverse_offsets,
-            documents,
+            frozen: vec![],
+            tail: Arc::new(IdChunk {
+                start: 0,
+                reverse_uids,
+                reverse_offsets,
+                documents,
+            }),
             disk: None,
         });
         self.forward_dirty.clear();
@@ -4068,12 +4144,31 @@ impl InMemoryIndex {
         // Plan 2c : `documents` est un `Vec<u64>` packe — cette copie de
         // prefixe est desormais un simple memcpy de `u64` (8 o/slot),
         // plus rapide que l'ancien `Vec<Option<SourceBlob>>` (24 o/slot).
+        let mut previous = None;
+        if Arc::get_mut(&mut self.dense).is_none() {
+            let mut frozen = self.dense.frozen.clone();
+            if !self.dense.tail.documents.is_empty() {
+                frozen.push(self.dense.tail.clone());
+            }
+            previous = Some(std::mem::replace(
+                &mut self.dense,
+                Arc::new(DenseIdMaps {
+                    frozen,
+                    tail: Arc::new(IdChunk {
+                        start: old_boundary,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            ));
+        }
         let dense = Arc::get_mut(&mut self.dense).expect("exclusive append buffers");
-        let mut documents = std::mem::take(&mut dense.documents);
+        let tail = Arc::get_mut(&mut dense.tail).expect("exclusive append tail");
+        let mut documents = std::mem::take(&mut tail.documents);
         documents.reserve(tranche_len);
 
-        let mut reverse_uids = std::mem::take(&mut dense.reverse_uids);
-        let mut reverse_offsets = std::mem::take(&mut dense.reverse_offsets);
+        let mut reverse_uids = std::mem::take(&mut tail.reverse_uids);
+        let mut reverse_offsets = std::mem::take(&mut tail.reverse_offsets);
         if reverse_offsets.is_empty() {
             // Bootstrap: le tout premier densify (dense encore `Default`)
             // n'a pas encore le `0` sentinelle de tete — tout appel
@@ -4104,8 +4199,8 @@ impl InMemoryIndex {
             // meme convention de trou que `densify_full`.
             reverse_offsets.push(reverse_uids.len() as u32);
         }
-        debug_assert_eq!(documents.len(), new_upper as usize);
-        debug_assert_eq!(reverse_offsets.len(), new_upper as usize + 1);
+        debug_assert_eq!(documents.len(), (new_upper - tail.start) as usize);
+        debug_assert_eq!(reverse_offsets.len(), documents.len() + 1);
 
         // `merge_forward_fst` fait un merge-join : `new_entries` doit
         // etre trie par octets d'uid (l'ordre d'insertion ci-dessus est
@@ -4119,15 +4214,14 @@ impl InMemoryIndex {
             "two live doc_ids resolved to the same uid within one tranche — forward resolution invariant violated"
         );
 
-        let forward = merge_forward_fst(dense.forward.take(), &new_entries);
-
-        *dense = DenseIdMaps {
-            forward,
-            reverse_uids,
-            reverse_offsets,
-            documents,
-            disk: None,
-        };
+        let old = previous
+            .as_ref()
+            .and_then(|p| p.forward.as_ref())
+            .or(dense.forward.as_ref());
+        dense.forward = merge_forward_fst(old, &new_entries);
+        tail.reverse_uids = reverse_uids;
+        tail.reverse_offsets = reverse_offsets;
+        tail.documents = documents;
         self.forward_dirty.clear();
         self.forward_dirty.shrink_to_fit();
         self.reverse_dirty.clear();
@@ -6308,6 +6402,7 @@ pub enum DocumentWriteError {
     },
     DocumentMissing,
     IndexMissing,
+    ScrollPinned,
 }
 
 impl DocumentWriteError {
@@ -6338,6 +6433,10 @@ impl DocumentWriteError {
                         required.seq_no, required.primary_term
                     ),
                 },
+            ),
+            Self::ScrollPinned => (
+                "es_rejected_execution_exception", 429,
+                format!("index [{index}] needs a full rebuild; retry after clearing open scrolls"),
             ),
             Self::DocumentMissing => (
                 "document_missing_exception",
@@ -7144,7 +7243,11 @@ impl AppState {
             // that ran while we were upgrading the lock will have
             // flipped `terms_dirty` back to `false`, and this call
             // becomes a no-op.
-            Arc::make_mut(&mut data.index).materialize_terms();
+            if data.index.terms_dirty() {
+                Arc::get_mut(&mut data.index)
+                    .expect("private writer")
+                    .materialize_terms();
+            }
         }
     }
 
@@ -7208,6 +7311,10 @@ impl AppState {
             .indices
             .get_mut(index)
             .expect("index must exist after implicit creation");
+        if data.has_document(id) && data.scroll_blocks_rebuild() {
+            drop(store);
+            panic!("index update refused while a large scroll is pinned");
+        }
         data.upsert_document(id, source);
         drop(store);
         self.invalidate_search_cache(index);
@@ -7243,6 +7350,14 @@ impl AppState {
     pub fn set_mapping(&self, index: &str, mapping: IndexMapping) {
         self.bring_id_maps_to_heap(index);
         let mut store = self.write_store_for([index]);
+        if store
+            .indices
+            .get(index)
+            .is_some_and(InMemoryIndex::scroll_blocks_rebuild)
+        {
+            drop(store);
+            panic!("mapping rebuild refused while a large scroll is pinned");
+        }
         store
             .indices
             .entry(index.to_owned())
@@ -7276,6 +7391,9 @@ impl AppState {
             return Err(format!("index [{index}] missing"));
         };
 
+        if data.scroll_blocks_rebuild() {
+            return Err(DocumentWriteError::ScrollPinned.es_error(index, "").2);
+        }
         let mut merged = (*data.mapping).clone();
         for (field, mapping) in new_fields {
             if let Some(existing) = merged.field(field) {
@@ -7303,6 +7421,10 @@ impl AppState {
         self.bring_id_maps_to_heap(index);
         let mut store = self.write_store_for([index]);
         if let Some(data) = store.indices.get_mut(index) {
+            if data.has_document(id) && data.scroll_blocks_rebuild() {
+                drop(store);
+                panic!("delete refused while a large scroll is pinned");
+            }
             data.delete_document(id);
         }
         drop(store);
@@ -7468,6 +7590,14 @@ impl AppState {
                             continue;
                         }
                     }
+                    if existing.is_some() && data.scroll_blocks_rebuild() {
+                        results.push(DocumentWriteResult::Failed {
+                            index,
+                            id,
+                            error: DocumentWriteError::ScrollPinned,
+                        });
+                        continue;
+                    }
                     let revision = data.write_history.record_delete(id.clone(), existing);
                     let outcome = if let Some(doc_id) = existing {
                         data.delete_document_deferred(&id, doc_id);
@@ -7563,6 +7693,14 @@ impl AppState {
             } else {
                 source
             };
+            if existing.is_some() && data.scroll_blocks_rebuild() {
+                results.push(DocumentWriteResult::Failed {
+                    index,
+                    id,
+                    error: DocumentWriteError::ScrollPinned,
+                });
+                continue;
+            }
             let (doc_id, revision) = data.upsert_document_deferred(&id, source, existing);
             touched.insert(index.clone());
             let outcome = if existing.is_some() {
@@ -10309,22 +10447,18 @@ impl AppState {
         // Plan 2c : `dense.documents` est un `Vec<u64>` packe, 8 o/slot
         // (contre `source_blob_slot` ~24 o avant ce plan) — c'est le gain
         // −433 Mio anon a 28,9M docs que le plan vise.
-        let packed_document_slot = std::mem::size_of::<u64>() as u64;
+
         let u32_size = std::mem::size_of::<u32>() as u64;
 
         // `.capacity()`, not `.len()`: these three buffers are `Vec<T>`
         // (C1 fix) and can carry unused growth slack between two
         // `densify_append_only` tranches — see `DenseIdMaps`'s doc
         // comment. `.capacity()` is the honest resident-bytes measure.
-        let dense_documents_bytes =
-            (data.dense.documents.capacity() as u64).saturating_mul(packed_document_slot);
+        let (dense_documents_bytes, dense_reverse_bytes) = data.dense.reverse_bytes();
         let dirty_documents_bytes = (data.documents_dirty.len() as u64)
             .saturating_mul(HASH_ENTRY_OVERHEAD + u32_size + source_blob_slot);
         let documents_overhead = dense_documents_bytes.saturating_add(dirty_documents_bytes);
 
-        let dense_reverse_bytes = (data.dense.reverse_uids.capacity() as u64).saturating_add(
-            (data.dense.reverse_offsets.capacity() as u64).saturating_mul(u32_size),
-        );
         let dense_forward_bytes = data
             .dense
             .forward
@@ -10743,9 +10877,9 @@ impl InMemoryIndex {
             }
             None => (
                 self.dense.forward.as_ref(),
-                &self.dense.reverse_uids[..],
-                &self.dense.reverse_offsets[..],
-                &self.dense.documents[..],
+                &self.dense.tail.reverse_uids[..],
+                &self.dense.tail.reverse_offsets[..],
+                &self.dense.tail.documents[..],
             ),
         };
         match forward {
@@ -10754,6 +10888,35 @@ impl InMemoryIndex {
                 out.put_bytes(map.as_fst().as_bytes())?;
             }
             None => out.put_u8(0)?,
+        }
+        if !self.dense.frozen.is_empty() {
+            // Preserve IDMP v1 exactly, streaming chunks in doc_id order.
+            let count = u64::from(self.dense.doc_count());
+            out.put_u64(
+                self.dense
+                    .chunks()
+                    .map(|c| c.reverse_uids.len() as u64)
+                    .sum(),
+            )?;
+            for chunk in self.dense.chunks() {
+                out.put_raw(&chunk.reverse_uids)?;
+            }
+            out.put_u64(count + 1)?;
+            out.put_u32(0)?;
+            let mut base = 0u32;
+            for chunk in self.dense.chunks() {
+                for offset in chunk.reverse_offsets.iter().skip(1) {
+                    out.put_u32(base + offset)?;
+                }
+                base += chunk.reverse_uids.len() as u32;
+            }
+            out.put_u64(count)?;
+            for chunk in self.dense.chunks() {
+                for &slot in &chunk.documents {
+                    out.put_u64(slot)?;
+                }
+            }
+            return Ok(());
         }
         out.put_bytes(reverse_uids)?;
         out.put_u32s(reverse_offsets)?;
@@ -12043,13 +12206,137 @@ mod write_store_for_tests {
     }
 
     #[test]
+    fn scroll_writes_leave_sealed_data_intact() {
+        let app = AppState::default();
+        app.index_document("docs", "1", json!({"name":"old"}));
+        let view = app.scroll_snapshot(&["docs".into()]).unwrap();
+        let pinned = view.store.read().unwrap();
+        let old = &pinned.indices["docs"];
+        let old_uid = old.dense.uid(0).unwrap().as_ptr();
+        let build = old.index.terms_build_count();
+        app.apply_document_writes(vec![DocumentWriteOperation::Index {
+            index: "docs".into(),
+            id: "2".into(),
+            source: json!({"name":"bulk"}),
+        }]);
+        app.refresh_index("docs").unwrap();
+        {
+            let live = app.store.read().unwrap();
+            let new = &live.indices["docs"];
+            assert_eq!(new.dense.uid(0).unwrap().as_ptr(), old_uid);
+            assert_eq!(
+                new.dense.tail.documents.len(),
+                1,
+                "only append the new slot"
+            );
+            assert_eq!(old.index.terms_build_count(), build + 1);
+            assert!(new.index.shares_segments());
+            assert_eq!(Arc::strong_count(&new.index), 1);
+        }
+        drop(pinned);
+        app.index_document("docs", "3", json!({"name":"single"}));
+        app.delete_document("docs", "1");
+        app.refresh_index("docs").unwrap();
+        assert_eq!(view.documents_for_term("docs", "name", "old"), ["1"]);
+        assert_eq!(view.document_count("docs"), 1);
+        assert_eq!(app.document_count("docs"), 2);
+        assert!(app.get_document("docs", "1").is_none());
+        assert_eq!(app.documents_for_term("docs", "name", "bulk"), ["2"]);
+        assert_eq!(app.documents_for_term("docs", "name", "single"), ["3"]);
+    }
+
+    #[test]
+    fn scroll_pinned_large_rebuild_is_refused_before_revision_change() {
+        let app = AppState::default();
+        app.index_document("docs", "1", json!({"name":"old"}));
+        let pinned = app.scroll_snapshot(&["docs".into()]).unwrap();
+        // Model the doc ID high water mark without a large allocation.
+        let operation = DocumentWriteOperation::Delete {
+            index: "docs".into(),
+            id: "1".into(),
+        };
+        let original = {
+            let mut store = app.store.write().unwrap();
+            let data = store.indices.get_mut("docs").unwrap();
+            std::mem::replace(&mut data.next_doc_id, 100_000)
+        };
+        let result = app.apply_document_writes(vec![operation.clone()]);
+        assert!(
+            matches!(&result[0], DocumentWriteResult::Failed { error, .. } if error.es_error("docs","1").1 == 429)
+        );
+        {
+            let mut store = app.store.write().unwrap();
+            let data = store.indices.get_mut("docs").unwrap();
+            assert_eq!(data.write_history.next_seq_no, 1);
+            data.next_doc_id = original;
+        }
+        drop(pinned);
+        assert!(matches!(
+            app.apply_document_writes(vec![operation])[0],
+            DocumentWriteResult::Applied { .. }
+        ));
+    }
+
+    #[test]
+    fn scroll_append_persists_both_prefix_layers_and_dense_chunks() {
+        let dir = std::env::temp_dir().join(format!("scroll-append-{}", uuid::Uuid::new_v4()));
+        {
+            let app = AppState::open_with_data_dir(&dir).unwrap();
+            let mut mapping = IndexMapping::new();
+            mapping.set_field_mapping(
+                "name",
+                FieldMapping::new(FieldType::Text, None).with_index_prefixes(Some(
+                    surch_index::mapping::FieldPrefixes {
+                        min_chars: 2,
+                        max_chars: 10,
+                    },
+                )),
+            );
+            app.create_index("docs", Some(mapping), json!({}), BTreeMap::new());
+            app.index_document("docs", "1", json!({"name":"marie"}));
+            app.refresh_index("docs").unwrap();
+            let pinned = app.scroll_snapshot(&["docs".into()]).unwrap();
+            app.index_document("docs", "2", json!({"name":"marion"}));
+            app.refresh_index("docs").unwrap();
+            let live = app.store.read().unwrap();
+            let a = &live.indices["docs"];
+            assert!(a.index.shares_segments());
+            assert_eq!(
+                a.index
+                    .prefix_postings("name", "mar")
+                    .unwrap()
+                    .iter()
+                    .collect::<Vec<_>>(),
+                [0, 1]
+            );
+            assert_eq!(
+                pinned.store.read().unwrap().indices["docs"]
+                    .index
+                    .prefix_postings_count("name", "mar"),
+                1
+            );
+        }
+        let app = AppState::open_with_data_dir(&dir).unwrap();
+        assert_eq!(app.get_document("docs", "1").unwrap()["name"], "marie");
+        assert_eq!(app.get_document("docs", "2").unwrap()["name"], "marion");
+        let store = app.store.read().unwrap();
+        let data = &store.indices["docs"];
+        assert_eq!(data.index.prefix_postings_count("name", "mar"), 2);
+        assert_eq!(data.index.prefix_postings_count("name", "marie"), 1);
+        assert_eq!(data.index.prefix_postings_count("name", "marion"), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn id_map_merge_rejects_a_decode_failure_without_losing_the_old_map() {
         let mut data = InMemoryIndex::new(IndexMapping::new(), json!({}));
         data.upsert_document("old", json!({"body": "original"}));
         data.finalize_terms_for_refresh().unwrap();
         data.upsert_document("old", json!({"body": "changed"}));
         let epoch = data.dense_epoch;
-        Arc::get_mut(&mut data.dense).unwrap().reverse_uids[0] = 0xff;
+        Arc::get_mut(&mut Arc::get_mut(&mut data.dense).unwrap().tail)
+            .unwrap()
+            .reverse_uids[0] = 0xff;
         assert!(matches!(
             data.finalize_terms_for_refresh(),
             Err(RefreshError::IdMaps)
@@ -12058,7 +12345,9 @@ mod write_store_for_tests {
         assert_eq!(data.resolve_uid("old"), Some(0));
         assert!(data.documents_dirty.contains_key(&0));
         assert!(!data.terms_finalized);
-        Arc::get_mut(&mut data.dense).unwrap().reverse_uids[0] = b'o';
+        Arc::get_mut(&mut Arc::get_mut(&mut data.dense).unwrap().tail)
+            .unwrap()
+            .reverse_uids[0] = b'o';
         data.finalize_terms_for_refresh().unwrap();
         assert_eq!(data.term_hits("body", "changed"), ["old"]);
     }

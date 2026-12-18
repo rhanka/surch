@@ -45,6 +45,19 @@ use crate::roaring::RoaringDocSet;
 pub const SEGMENT_FORMAT_VERSION: u32 = 1;
 const SEGMENT_KIND: [u8; 4] = *b"SEGM";
 
+fn merged_keys<'a, V: 'a>(
+    maps: impl Iterator<Item = &'a BTreeMap<String, V>>,
+) -> impl Iterator<Item = &'a String> + Clone {
+    let mut keys: Vec<_> = maps.map(|m| m.keys().peekable()).collect();
+    std::iter::from_fn(move || {
+        let key = keys.iter_mut().filter_map(|it| it.peek().copied()).min()?;
+        for it in &mut keys {
+            it.next_if_eq(&key);
+        }
+        Some(key)
+    })
+}
+
 /// Files of one persisted segment, as recorded in the index manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistedSegment {
@@ -384,8 +397,30 @@ impl DocumentIndex {
         if let Some(disk) = &self.prefix_disk {
             return disk.encode(out);
         }
+        if !self.frozen_prefixes.is_empty() {
+            // META has a single sorted table. Merge keys with bounded
+            // scratch and stream disjoint ID ranges in generation order.
+            let fields = merged_keys(self.prefix_maps());
+            out.put_u64(fields.clone().count() as u64)?;
+            for field in fields {
+                out.put_str(field)?;
+                let maps = || self.prefix_maps().filter_map(|m| m.get(field));
+                let prefixes = merged_keys(maps());
+                out.put_u64(prefixes.clone().count() as u64)?;
+                for prefix in prefixes {
+                    out.put_str(prefix)?;
+                    out.put_u64(self.prefix_postings_count(field, prefix))?;
+                    for set in maps().filter_map(|m| m.get(prefix)) {
+                        for id in set.iter() {
+                            out.put_u32(id)?;
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
         out.put_u64(self.prefix_postings.len() as u64)?;
-        for (field, prefixes) in &self.prefix_postings {
+        for (field, prefixes) in self.prefix_postings.iter() {
             out.put_str(field)?;
             out.put_u64(prefixes.len() as u64)?;
             for (prefix, doc_ids) in prefixes {
@@ -514,7 +549,7 @@ impl DocumentIndex {
         }
         let index = DocumentIndex {
             segments: loaded.into(),
-            prefix_postings,
+            prefix_postings: prefix_postings.into(),
             prefix_disk,
             next_doc_id_hint,
             ..DocumentIndex::default()

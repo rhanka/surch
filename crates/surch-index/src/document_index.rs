@@ -453,6 +453,8 @@ pub struct PrefixReadBack {
     from: Arc<persist::PrefixPostingsOnDisk>,
 }
 
+type PrefixMap = BTreeMap<String, BTreeMap<String, RoaringDocSet>>;
+
 #[derive(Debug, Clone)]
 pub struct DocumentIndex {
     /// Sealed-or-active, per-generation index state — see [`Segment`] for
@@ -492,7 +494,12 @@ pub struct DocumentIndex {
     /// live-docs — prefix postings stay a plain `DocumentIndex` field,
     /// same as before this refactor (a documented, deliberately narrow
     /// scope decision — see the S1 write-up).
-    prefix_postings: BTreeMap<String, BTreeMap<String, RoaringDocSet>>,
+    prefix_postings: Arc<PrefixMap>,
+    // Each frozen layer covers a disjoint interval of global doc IDs.
+    frozen_prefixes: Vec<Arc<PrefixMap>>,
+    // Structural references also exist during merge validation and
+    // rollback. Only a writer forked from a scroll may defer compaction.
+    scroll_fork: bool,
     /// Memory lot M3: the prefix postings of an index reopened with its
     /// state file as `prefix_file` stay in that file and are read per
     /// query; `prefix_postings` is then empty. Any write reads them back
@@ -1030,7 +1037,9 @@ impl Default for DocumentIndex {
         Self {
             segments: vec![Arc::new(Segment::default())].into(),
             postings_builder: PostingsBuilder::new(),
-            prefix_postings: BTreeMap::new(),
+            prefix_postings: Arc::default(),
+            frozen_prefixes: Vec::new(),
+            scroll_fork: false,
             prefix_disk: None,
             terms_dirty: false,
             terms_build_count: Arc::new(AtomicU64::new(0)),
@@ -2292,12 +2301,8 @@ impl DocumentIndex {
     /// Plan segments S2: mutable handle on the CURRENTLY ACTIVE segment
     /// — the one eager writes (`merge_analyzed`) and the next
     /// `materialize_terms*` target — which is always `segments.last()`.
-    /// `Arc::make_mut` is used purely as the ownership container here —
-    /// nothing ever clones a live segment's `Arc` out to a second owner,
-    /// so `strong_count` is always 1 and this never actually clones the
-    /// `Segment` (no new allocation over the pre-segment direct-field
-    /// layout). With budget flush unset there is only ever one segment,
-    /// so this is exactly the S1 `segments[0]` target — bit-identical.
+    /// Scroll readers share only sealed segments. A writer either starts
+    /// a private active segment or replaces the list before a rebuild.
     fn segment_mut(&mut self) -> &mut Segment {
         Arc::make_mut(
             self.segments
@@ -2307,9 +2312,8 @@ impl DocumentIndex {
     }
 
     /// Plan segments S2: number of sealed/active segments currently held.
-    /// `1` forever when `SURCH_FLUSH_BUDGET_BYTES` is unset (or forced
-    /// off via [`Self::set_flush_budget_bytes_override`]) — the S1
-    /// reversibility flag.
+    /// Without a flush budget this stays at one unless a writer has
+    /// appended beside a pinned scroll generation.
     pub fn segment_count(&self) -> usize {
         self.segments.len()
     }
@@ -2466,6 +2470,11 @@ impl DocumentIndex {
     /// (S1/S2 reversibility) `segments.len()` never exceeds 1, so there is
     /// never more than zero sealed segments to consider either way.
     fn maybe_merge_after_seal(&mut self) -> MergeResult<()> {
+        // Merging pinned segments would recreate their postings while
+        // scroll readers still own the inputs. Defer optional compaction.
+        if self.scroll_fork && self.merge_retry.is_none() && self.shares_segments() {
+            return Ok(());
+        }
         let fanin = self.resolved_merge_fanin();
         if let Some(retry) = &self.merge_retry {
             if fanin < 2 || retry.deferred() {
@@ -2977,7 +2986,9 @@ impl DocumentIndex {
         self.merge_retry = None;
         self.postings_builder = PostingsBuilder::new();
         self.prefix_disk = None;
-        self.prefix_postings.clear();
+        self.prefix_postings = Arc::default();
+        self.frozen_prefixes.clear();
+        self.scroll_fork = false;
         // The fresh `TermDictionary::default()` is in sync with the
         // fresh `PostingsBuilder::new()` (both empty), so the index is
         // clean as far as the deferred-rebuild contract is concerned.
@@ -2985,7 +2996,7 @@ impl DocumentIndex {
         // so cumulative diagnostics across rebuilds remain coherent.
         self.terms_dirty = false;
         self.next_doc_id_hint = 0;
-        if self.segments.len() == 1 {
+        if self.segments.len() == 1 && Arc::strong_count(&self.segments[0]) == 1 {
             // S1 fast path (also the ONLY path when budget flush is
             // unset): reset the single sealed segment's contents in
             // place (through `Arc::make_mut`, same no-clone guarantee as
@@ -3620,6 +3631,35 @@ impl DocumentIndex {
         &self.prefix_postings
     }
 
+    pub(crate) fn prefix_maps(&self) -> impl Iterator<Item = &PrefixMap> {
+        self.frozen_prefixes
+            .iter()
+            .chain(std::iter::once(&self.prefix_postings))
+            .map(Arc::as_ref)
+    }
+
+    /// A scroll owns the complete sealed dictionary. Start a new local
+    /// segment for incremental writes without touching any pinned segment.
+    pub fn resume_after_scroll(&mut self) {
+        self.scroll_fork = true;
+        debug_assert!(!self.terms_dirty && self.postings_builder_bytes() == 0);
+        if !self.prefix_postings.is_empty() {
+            self.frozen_prefixes
+                .push(std::mem::take(&mut self.prefix_postings));
+        }
+        if self.active_segment().doc_base == self.next_doc_id_hint {
+            self.segments.pop();
+        }
+        self.segments.push(Arc::new(Segment {
+            doc_base: self.next_doc_id_hint,
+            ..Segment::default()
+        }));
+    }
+
+    pub fn shares_segments(&self) -> bool {
+        self.segments.iter().any(|s| Arc::strong_count(s) > 1)
+    }
+
     /// A6 phase 2: lookup the write-time prefix postings for `(field, prefix)`.
     ///
     /// Returns `Some(&RoaringDocSet)` iff `field` was indexed with
@@ -3635,10 +3675,18 @@ impl DocumentIndex {
         if let Some(disk) = &self.prefix_disk {
             return disk.get(field, prefix).map(PrefixSet::Disk);
         }
-        self.prefix_postings
-            .get(field)?
-            .get(prefix)
-            .map(PrefixSet::Heap)
+        let mut sets = self.prefix_maps().filter_map(|m| m.get(field)?.get(prefix));
+        let first = sets.next()?;
+        let Some(second) = sets.next() else {
+            return Some(PrefixSet::Heap(first));
+        };
+        let mut union = first.clone();
+        for set in std::iter::once(second).chain(sets) {
+            for id in set.iter() {
+                union.insert(id);
+            }
+        }
+        Some(PrefixSet::Terms(Arc::new(union)))
     }
 
     /// Checked form of [`Self::prefix_postings`] (round-7 P2): `Ok(None)` when
@@ -3657,11 +3705,7 @@ impl DocumentIndex {
                 None => Ok(None),
             };
         }
-        Ok(self
-            .prefix_postings
-            .get(field)
-            .and_then(|prefixes| prefixes.get(prefix))
-            .map(PrefixSet::Heap))
+        Ok(self.prefix_postings(field, prefix))
     }
 
     /// Cardinality from the prefix table without loading its document ids.
@@ -3669,8 +3713,10 @@ impl DocumentIndex {
         if let Some(disk) = &self.prefix_disk {
             return disk.postings_count(field, prefix);
         }
-        self.prefix_postings(field, prefix)
-            .map_or(0, |set| set.len() as u64)
+        self.prefix_maps()
+            .filter_map(|m| m.get(field)?.get(prefix))
+            .map(|s| s.len() as u64)
+            .sum()
     }
 
     /// Memory lot M3: whether the prefix postings are read from the state
@@ -3703,7 +3749,7 @@ impl DocumentIndex {
             .is_some_and(|disk| Arc::ptr_eq(disk, &read_back.from))
         {
             self.prefix_disk = None;
-            self.prefix_postings = read_back.sets;
+            self.prefix_postings = read_back.sets.into();
         }
     }
 
@@ -3720,7 +3766,7 @@ impl DocumentIndex {
             tracing::error!(%error, "prefix postings cannot be read back; write refused");
             DocumentIndexError::PrefixPostingsUnreadable
         })?;
-        self.prefix_postings = heap;
+        self.prefix_postings = heap.into();
         self.prefix_disk = None;
         Ok(())
     }
@@ -3729,7 +3775,7 @@ impl DocumentIndex {
     /// Used by the query path to decide between the postings-backed lookup
     /// and the source-scan fallback.
     pub fn field_has_prefix_postings(&self, field: &str) -> bool {
-        self.prefix_postings.contains_key(field)
+        self.prefix_maps().any(|m| m.contains_key(field))
             || self
                 .prefix_disk
                 .as_ref()
@@ -4199,7 +4245,7 @@ impl DocumentIndex {
             }
         }
         for (field, prefix) in document.prefixes {
-            self.prefix_postings
+            Arc::make_mut(&mut self.prefix_postings)
                 .entry(field)
                 .or_default()
                 .entry(prefix)
