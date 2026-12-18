@@ -107,6 +107,12 @@ pub struct DataDir {
     recovery_required: AtomicBool,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) enum CatalogChange {
+    Restore(String),
+    Delete(Vec<String>),
+}
+
 impl DataDir {
     /// Create the layout if needed and take the exclusive lock.
     pub(crate) fn open(root: &Path) -> Result<Self> {
@@ -244,6 +250,8 @@ impl DataDir {
         ));
         fs::rename(&dir, &graveyard).map_err(|source| PersistError::io(&dir, source))?;
         fsync_dir(&self.indices_dir())?;
+        #[cfg(test)]
+        crate::state::crash_at("graveyard");
         fs::remove_dir_all(&graveyard).map_err(|source| PersistError::io(&graveyard, source))
     }
 
@@ -264,30 +272,53 @@ impl DataDir {
         tracing::error!(%error, "catalog recovery requires restart");
     }
 
-    // Catalog writers serialize the entire transaction. A durable undo
-    // record precedes the directory rename. Only ALIASES commits its UUID.
-    pub(crate) fn begin_restore(&self, target: &str) -> Result<String> {
+    // Catalog writers serialize the entire transaction. Only ALIASES
+    // commits the UUID. Undo a restore or replay deletes on restart.
+    pub(crate) fn begin_change(&self, change: &CatalogChange) -> Result<String> {
         self.ensure_writable()?;
         let id = uuid::Uuid::new_v4().to_string();
         atomic_replace_framed(&self.root, PENDING, *b"PEND", FORMAT_VERSION, |out| {
             out.put_str(&id)?;
-            out.put_str(target)
+            out.put_str(&serde_json::to_string(change).expect("catalog names serialize"))
         })
         .inspect_err(|e| self.require_recovery(e))?;
         Ok(id)
     }
 
-    pub(crate) fn finish_restore(&self, target: &str, committed: bool) -> Result<()> {
+    pub(crate) fn finish_change(&self, change: &CatalogChange, committed: bool) -> Result<()> {
         self.ensure_writable()?;
         let result = (|| {
-            if !committed {
-                self.remove_index_dir(target)?;
+            match change {
+                CatalogChange::Restore(target) if !committed => self.remove_index_dir(target)?,
+                CatalogChange::Delete(names) if committed => {
+                    for name in names {
+                        self.remove_index_dir(name)?;
+                    }
+                }
+                _ => {}
             }
             let path = self.root.join(PENDING);
             fs::remove_file(&path).map_err(|e| PersistError::io(path, e))?;
             fsync_dir(&self.root)
         })();
         result.inspect_err(|e| self.require_recovery(e))
+    }
+
+    pub(crate) fn commit_deletes(&self, aliases: &Aliases, deleted: &[String]) -> Result<()> {
+        if deleted.is_empty() {
+            return self.write_aliases(aliases);
+        }
+        let change = CatalogChange::Delete(deleted.to_vec());
+        let id = self.begin_change(&change)?;
+        #[cfg(test)]
+        crate::state::crash_at("delete-intent");
+        let commit = self.commit_aliases(aliases, &id);
+        #[cfg(test)]
+        crate::state::crash_at("delete-committed");
+        // After commit the durable pending record owns any unfinished
+        // renames. A cleanup failure fences writes until startup replay.
+        let _ = self.finish_change(&change, commit.is_ok());
+        commit
     }
 
     pub(crate) fn write_aliases(&self, aliases: &Aliases) -> Result<()> {
@@ -336,9 +367,10 @@ impl DataDir {
         if path.try_exists().map_err(|e| PersistError::io(&path, e))? {
             let mut input = FramedReader::open(&path, *b"PEND", FORMAT_VERSION)?;
             let id = input.get_str()?;
-            let target = input.get_str()?;
+            let change = serde_json::from_str(&input.get_str()?)
+                .map_err(|e| PersistError::corrupt(&path, e.to_string()))?;
             input.finish()?;
-            self.finish_restore(&target, id == committed)?;
+            self.finish_change(&change, id == committed)?;
         }
         Ok(aliases)
     }

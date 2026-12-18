@@ -6751,29 +6751,16 @@ impl AppState {
     }
 
     pub fn delete_index(&self, index: &str) {
-        let mut store = self
-            .store
-            .write()
-            .expect("in-memory API state lock should not be poisoned");
-        store.indices.remove(index);
-        let stale_aliases: Vec<String> = store
-            .aliases
-            .iter_mut()
-            .filter_map(|(alias, indices)| {
-                indices.remove(index);
-                indices.is_empty().then(|| alias.clone())
-            })
-            .collect();
-        for alias in stale_aliases {
-            store.aliases.remove(&alias);
+        if let Err(AliasActionError::Persist(error)) = self.try_delete_index(index) {
+            tracing::error!(%error, index, "delete index failed");
         }
-        store.remove_persisted_index(index);
-        let _ = store.persist_aliases();
-        drop(store);
-        self.invalidate_search_cache(index);
-        // Index gone: zero out its gauges so dashboards do not advertise
-        // stale RAM for a vanished tenant.
-        clear_memory_gauges(index);
+    }
+
+    pub(crate) fn try_delete_index(&self, index: &str) -> Result<(), AliasActionError> {
+        self.apply_alias_actions(&[AliasActionOp::RemoveIndex {
+            index: index.into(),
+        }])
+        .map(|_| ())
     }
 
     /// Track A `wp-a-perf-followups.md` Lot 1.6: per-index instrumentation
@@ -7780,9 +7767,8 @@ impl AppState {
     /// `remove` and an `add`, or pointing at two indices). On a validation
     /// error nothing is applied. `Remove.index` may be an index pattern
     /// (`*`, `deces-*`); `RemoveIndex` deletes a concrete index and drops
-    /// its aliases. Returns the deleted indices so the caller can run the
-    /// post-delete side effects (cache invalidation, gauges) outside the
-    /// lock.
+    /// its aliases. Pending deletes survive a crash after alias commit.
+    /// Invalidate caches and gauges outside the lock.
     pub fn apply_alias_actions(
         &self,
         actions: &[AliasActionOp],
@@ -7840,14 +7826,15 @@ impl AppState {
         // MVP L6: the whole batch lands in ONE atomic alias-file rename, so
         // a restart sees either the pre- or the post-swap aliases.
         if let Some(data_dir) = &store.data_dir {
-            data_dir.write_aliases(&aliases).inspect_err(|_| {
-                metrics::counter!("surch_persist_failures_total").increment(1);
-            })?;
+            data_dir
+                .commit_deletes(&aliases, &deleted)
+                .inspect_err(|_| {
+                    metrics::counter!("surch_persist_failures_total").increment(1);
+                })?;
         }
         store.aliases = aliases;
         for index in &deleted {
             store.indices.remove(index);
-            store.remove_persisted_index(index);
         }
         drop(store);
         for index in &deleted {
@@ -10804,7 +10791,7 @@ impl MemoryStore {
         if let Err(error) = data_dir.remove_index_dir(index) {
             metrics::counter!("surch_persist_failures_total").increment(1);
             tracing::error!(target: "surch_api::persist", index, %error,
-                "removing the deleted index directory failed; it is retried at next open");
+                "failed to clean up an unacknowledged index creation");
         }
     }
 }
@@ -11234,7 +11221,8 @@ impl AppState {
             }
             #[cfg(test)]
             crash_at("staged");
-            let id = data_dir.begin_restore(target)?;
+            let change = crate::persist::CatalogChange::Restore(target.into());
+            let id = data_dir.begin_change(&change)?;
             #[cfg(test)]
             crash_at("intent");
             let opened = (|| {
@@ -11256,7 +11244,7 @@ impl AppState {
             })();
             // Preserve the publication error. A failed cleanup leaves the
             // journal for recovery and fences further persistent changes.
-            let _ = data_dir.finish_restore(target, opened.is_ok());
+            let _ = data_dir.finish_change(&change, opened.is_ok());
             opened?
         } else {
             index
@@ -12000,6 +11988,43 @@ mod publication_tests {
         verify(&app);
         drop(app);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn remove_index_crash() {
+        if let Some(root) = std::env::var_os("SURCH_TEST_DATA_DIR") {
+            let app = AppState::open_with_data_dir(std::path::Path::new(&root)).unwrap();
+            for name in ["old", "older", "next"] {
+                app.create_index(name, None, json!({}), BTreeMap::new());
+            }
+            app.apply_alias_actions(&[
+                AliasActionOp::RemoveIndex {
+                    index: "old".into(),
+                },
+                AliasActionOp::RemoveIndex {
+                    index: "older".into(),
+                },
+                AliasActionOp::Add {
+                    index: "next".into(),
+                    alias: "live".into(),
+                    definition: json!({}),
+                },
+            ])
+            .unwrap();
+            panic!("missed fault");
+        }
+        for step in ["delete-committed", "delete-intent", "graveyard"] {
+            crash_and_reopen("remove_index_crash", step, |app| {
+                let committed = step != "delete-intent";
+                assert_eq!(app.alias_exists("live"), committed, "{step}");
+                for name in ["old", "older"] {
+                    assert_eq!(app.index_exists(name), !committed, "{step}");
+                }
+                if committed {
+                    app.create_index("old", None, json!({}), BTreeMap::new());
+                }
+            });
+        }
     }
 
     #[test]
