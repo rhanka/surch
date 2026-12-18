@@ -30,6 +30,37 @@ records from object storage is a separate, timed recovery exercise.
    9200. Keep Redis available. Reserve room for both generations and
    staging. Check the previous route and backend restart procedure now.
 
+### Capacity and retention
+
+Budget disk as **old generation + new generation + temporary files**.
+Measure allocated bytes on the restore filesystem, including spill files,
+extra generations during a commit and any local repository copy. Staging
+becomes the new index by rename, so count its final files once. Until a
+rehearsal establishes the extra peak, reserve another full generation for
+scratch. For example, with 80 GiB old and 90 GiB new, plan for
+80 + 90 + 90 = **260 GiB**, or 180 GiB free alongside the old generation,
+plus separate backup storage and operating headroom. Hard links can reduce
+actual usage. Count other retained generations and concurrent restores
+separately. With one 90 GiB generation retained every month, a year adds
+1,080 GiB before backups.
+
+For a logical restore, budget **serving RSS + compressed tarball + decoded
+NDJSON + parsed document heap + private index build peak + overhead**.
+Parsing and indexing overlap only in part, so this is a conservative sum
+of measured components. Include source buffers, postings, allocator slack
+and the reopened index in the rehearsal. For example, 8 GiB serving,
+1 GiB compressed, 4 GiB NDJSON, 12 GiB parsed and 16 GiB building sum to
+41 GiB. Adding 25% gives **51.25 GiB**. This example provides a planning
+estimate. Actual matchID usage may exceed it. Measure peak RSS
+and cgroup memory including file cache on a representative clone before
+setting limits. Prefer segment restore for the full corpus.
+
+After acceptance and the agreed rollback window, verify an independent
+backup and confirm the superseded concrete name is absent from live aliases
+and routes. Retire only that generation with an explicit index delete.
+Verify absence after restart and record reclaimed bytes. Keep the protected
+rollback copy for the agreed retention period.
+
 ## 2. Back up a frozen physical index
 
 Use Bash, curl and jq. Set BUILD and DEST to distinct Surch base URLs,
@@ -92,6 +123,17 @@ resolved definitions without applying destination templates. Segment
 restores always check blob hashes and the live count. Rehearse a restore
 before relying on a copy.
 
+A new snapshot raises repository `min_version` to 2, including on an
+existing repository. Use a separate writable prefix per release. Older
+binaries that ignore the gate can strip seals when rewriting the root.
+Use storage-level versioning or immutable copies of the whole repository,
+including `index-0`. The root is the trust anchor and is not authenticated
+by its own checksums. On filesystem repositories each object syncs its
+ancestor directories through the repository root. Measure this cost on the
+target mount. Directory sync returning EINVAL emits a warning and weakens
+power-loss guarantees. Use a mount with working directory fsync for the
+durable drill. Other sync errors fail the operation.
+
 ## 3. Restore under a fresh name and verify
 
 Run on an isolated candidate with a previous `deces` alias or no alias.
@@ -126,6 +168,26 @@ A lost response after publication can leave a complete target. Verify its
 identity, count and queries before reuse. If uncertain, quarantine it and
 use a new name. On checksum errors replace the damaged repository from a
 verified independent copy. Never edit hashes or force a partial restore.
+
+Publication is atomic per index. A later failure in a multi-index request
+leaves earlier successes in place. Inventory them before retrying. With
+`wait_for_completion=false`, poll the Surch extension
+`GET /_snapshot/{repository}/{snapshot}/_restore/_status` for the latest
+accepted background attempt. Check its ID, indices and state
+(`IN_PROGRESS`, `SUCCESS`, or `FAILED` with a reason). Only the last 64
+accepted attempts across this process are retained. A restart or eviction
+can yield 404. Preserve logs and verify the concrete targets independently.
+Avoid overlapping attempts for the same name. The legacy raw import
+route rejects duplicate IDs and can return 400 even for a storage failure.
+Check space and server logs before diagnosing an invalid archive.
+
+On a persistent node, restore and index removal journal their targets in
+`PENDING`. The atomic `ALIASES` replacement commits the operation ID, even
+for restore without aliases. Reopen with the same or a compatible build
+to discard uncommitted restores and finish committed deletions. Never
+remove the journal manually. A catalog recovery error can fence durable
+writes until restart. Repair storage first and check the alias and concrete
+names after reopening. Unknown index sidecars are retained for inspection.
 
 ## 4. Publish and restart
 
@@ -190,7 +252,8 @@ verify "$LIVE" deces
   the previous Surch digest with its matching volume. Restart deces-backend
   and check Redis. Use the deployment's rehearsed service switch. Never
   point the previous binary at the upgraded volume unless it supports all
-  committed formats. META 5 requires a reader that understands version 5.
+  committed formats. Require support for META 5, ALIA 2 and pending
+  catalog recovery on any volume written by this build.
   Otherwise use the retained old volume or restore the pre-upgrade snapshot
   with its matching build onto a clean volume before routing to it.
 - **3–5 min** — From the backend network check the old count, health,
