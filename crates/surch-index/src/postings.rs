@@ -3000,9 +3000,10 @@ impl PostingsDecodeWork {
         (result, work)
     }
 
-    /// [`Self::measure`], plus the decode and validate wall time when `timed`
-    /// is set. With `timed` false this is [`Self::measure`] exactly: no clock
-    /// is read on the decode path and the timing is never armed.
+    /// [`Self::measure`], plus decode and validation time when this scope or
+    /// an enclosing one requests timing. A nested measurement starts at zero
+    /// and credits its work and time to its parent on exit. Without a timed
+    /// scope the decode path reads no clock.
     pub fn measure_profiled<T>(
         timed: bool,
         operation: impl FnOnce() -> T,
@@ -3010,27 +3011,28 @@ impl PostingsDecodeWork {
         struct Restore(Option<DecodeState>);
         impl Drop for Restore {
             fn drop(&mut self) {
-                if let Some(inner) = DECODE.replace(self.0) {
-                    record_decoded(inner.work.postings, inner.work.blocks);
+                if let (Some(outer), Some(inner)) = (self.0.as_mut(), DECODE.get()) {
+                    outer.work.postings += inner.work.postings;
+                    outer.work.blocks += inner.work.blocks;
+                    if let (Some(total), Some(share)) = (outer.timing.as_mut(), inner.timing) {
+                        total.decode_ns += share.decode_ns;
+                        total.validate_ns += share.validate_ns;
+                    }
                 }
+                DECODE.set(self.0);
             }
         }
+        let parent = DECODE.get();
+        let timed = timed || parent.is_some_and(|state| state.timing.is_some());
         let armed = DecodeState {
             work: PostingsDecodeWork::default(),
             timing: timed.then(PostingsDecodeTiming::default),
         };
-        let _restore = Restore(DECODE.replace(Some(armed)));
+        let _restore = Restore(parent);
+        DECODE.set(Some(armed));
         let result = operation();
         let collected = DECODE.get().unwrap_or(armed);
         (result, collected.work, collected.timing.unwrap_or_default())
-    }
-}
-
-fn record_decoded(postings: u64, blocks: u64) {
-    if let Some(DecodeState { mut work, timing }) = DECODE.get() {
-        work.postings += postings;
-        work.blocks += blocks;
-        DECODE.set(Some(DecodeState { work, timing }));
     }
 }
 

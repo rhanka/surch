@@ -178,6 +178,12 @@ with `SURCH_PHASE_METRICS=1` (4.0).
 | `surch_dbg_fuzzy_dedup_us` | µs | dedup of that union |
 | `surch_dbg_fuzzy_tokens_union_us` | µs | union of fuzzy tokens per position |
 | `surch_dbg_fuzzy_tokens_intersect_us` | µs | intersection of those token sets |
+| `surch_dbg_msm_conjunction_total` | count | all-required `should` conjunctions the resolver folded |
+| `surch_dbg_msm_cheap_df` | count | summed df of the cheapest pooled clause of those conjunctions |
+| `surch_dbg_msm_expensive_df` | count | summed df of the most expensive pooled clause |
+| `surch_dbg_msm_cheap_ids` | count | ids the cheapest clause left in play |
+| `surch_dbg_msm_probe_terms` | count | fuzzy expansion terms resolved with `within` = the ids so far |
+| `surch_dbg_msm_blocks` | count | postings blocks decoded by the conjunction |
 
 The four fuzzy step series keep their names and their meaning under the
 adaptive union of lot 6b, but not every regime pays every step separately:
@@ -207,6 +213,33 @@ adaptive union of lot 6b, but not every regime pays every step separately:
   one pair for every fuzzy clause of the request, allocated once and zeroed
   only over the words the previous clause set.
 
+The `surch_dbg_msm_*` series are the folded conjunction's own work. A
+request whose `should` is all-required (`minimum_should_match ==
+should.len()`) resolves its clauses cheapest-first against the ids the
+preceding clauses left, instead of materialising every clause whole. The
+series are REQUEST TOTALS summed over the conjunctions that request folded:
+`surch_dbg_msm_conjunction_total` counts those conjunctions, so dividing a
+`_sum` by it gives the mean per conjunction.
+
+- `surch_dbg_msm_cheap_df` / `surch_dbg_msm_expensive_df` are the dictionary
+  df the fold costed for the first and last clause of its order — the price
+  the order is built on, never a postings read.
+- `surch_dbg_msm_cheap_ids` is what the cheapest clause left in play; zero
+  means the intersection emptied and the later clauses were not resolved at
+  all.
+- `surch_dbg_msm_probe_terms` counts the fuzzy expansion terms the clauses
+  AFTER the first resolved under a `within` restriction: one term list each
+  where lot 6b picks the selective regime, the same terms read whole where it
+  does not. A conjunction whose cheap side is still large reports the terms
+  but no probes.
+- `surch_dbg_msm_blocks` counts the postings payload blocks the conjunction
+  decoded. A fully probed conjunction decodes no payload and reports none, and
+  an index served from RAM decodes none either — the counter measures disk
+  decode work, so absence means "no payload decoded", never "zero bytes".
+- A histogram of a conjunction that measured zero emits no sample at all
+  (4.0's rule), and every one of these series is absent with
+  `SURCH_PHASE_METRICS` off.
+
 ### 4.4 Nesting — never sum a child into its parent
 
 Some phases run inside others. They are counted in their own series, and a
@@ -214,9 +247,10 @@ parent's series already contains the child's time; summing them double-counts.
 
 - `surch_dbg_generic_recall_us` **contains** `surch_dbg_postings_decode_us`,
   `surch_dbg_postings_validate_us`, the fuzzy step series, the term and
-  postings counters, `surch_dbg_recall_candidates` and, when the resolver
-  restricts a candidate set, `surch_dbg_candidates_before` /
-  `surch_dbg_candidates_after`.
+  postings counters, `surch_dbg_recall_candidates`, the `surch_dbg_msm_*`
+  conjunction series (they measure clauses the resolver folded between its
+  own start and end) and, when the resolver restricts a candidate set,
+  `surch_dbg_candidates_before` / `surch_dbg_candidates_after`.
 - `surch_dbg_source_verify_us` **contains** its reads
   (`surch_dbg_source_verify_reads`). Source verification is *not* part of
   hydration: it reads `_source` to decide membership, hydration reads it to
