@@ -18,7 +18,7 @@ use axum::{
 use futures_util::{stream, StreamExt};
 use serde::Serialize;
 use serde_json::{json, Value};
-use surch_types::execution::ExecutionContext;
+use surch_types::execution::{ExecutionContext, Stage};
 
 use crate::{
     index::validate_index_name,
@@ -180,6 +180,7 @@ fn parse_msearch_pairs(
 ) -> Result<Vec<Result<SearchItem, OpenSearchError>>, OpenSearchError> {
     let lines: Vec<&str> = body
         .lines()
+        .take_while(Stage::Expansion.continuing())
         .filter(|line| !line.trim().is_empty())
         .collect();
     if lines.is_empty() {
@@ -200,6 +201,7 @@ fn parse_msearch_pairs(
 
     Ok(pairs
         .iter()
+        .take_while(Stage::Expansion.continuing())
         .map(|[header, query_body]| {
             resolve_header(header, default_index).map(|index| SearchItem {
                 index,

@@ -215,6 +215,7 @@ fn count_query_matches(
                 compter_avec_plafond(
                     documents
                         .into_iter()
+                        .take_while(surch_types::execution::Stage::Scoring.continuing())
                         .filter(|document| query_matches(query, &document.source, &mapping)),
                     plafond,
                 )
@@ -234,6 +235,7 @@ fn count_query_matches(
                     state
                         .documents(index)
                         .into_iter()
+                        .take_while(surch_types::execution::Stage::Scoring.continuing())
                         .filter(|document| query_matches(query, &document.source, &mapping)),
                     plafond,
                 )),
@@ -248,6 +250,7 @@ fn count_query_matches(
             state
                 .documents(index)
                 .into_iter()
+                .take_while(surch_types::execution::Stage::Scoring.continuing())
                 .filter(|document| query_matches(query, &document.source, &mapping)),
             plafond,
         )),

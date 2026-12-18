@@ -101,6 +101,7 @@ tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }
 libc = "0.2"
 
 [dev-dependencies]
+hyper-util = { workspace = true, features = ["server-auto", "service"] }
 surch-types = { path = "../surch-types", features = ["test-checkpoints"] }
 opensearch-oracle = { path = "../opensearch-oracle" }
 matchid-replay = { path = "../matchid-replay" }
