@@ -17,6 +17,21 @@ pub struct OpenSearchError {
     pub status: u16,
 }
 
+impl From<surch_types::execution::CancelCause> for OpenSearchError {
+    fn from(cause: surch_types::execution::CancelCause) -> Self {
+        use surch_types::execution::CancelCause;
+        let (code, kind) = match cause {
+            CancelCause::ClientDisconnected => {
+                (StatusCode::REQUEST_TIMEOUT, "task_cancelled_exception")
+            }
+            CancelCause::ServerDeadline | CancelCause::QueryTimeout => {
+                (StatusCode::GATEWAY_TIMEOUT, "timeout_exception")
+            }
+        };
+        Self::new(code, kind, cause.to_string())
+    }
+}
+
 impl OpenSearchError {
     pub(crate) fn search_rejected(limit: &str) -> Self {
         Self::request(

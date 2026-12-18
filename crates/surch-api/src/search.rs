@@ -22,7 +22,7 @@ use surch_search::fuzzy::{
 use surch_search::lucene_rewrite::{rewrite, BoolQuery, LuceneQuery};
 use surch_search::maxscore::{MaxScoreExecutor, MaxScoreToken};
 use surch_search::scoring::{lucene_double_sum, lucene_req_opt_sum, Bm25Config, Bm25TermScorer};
-use surch_types::execution::ExecutionContext;
+use surch_types::execution::{CancelCause, ExecutionContext, Stage};
 
 use crate::{
     index::validate_index_name,
@@ -40,6 +40,8 @@ use crate::{
 /// OpenSearch-compatible `_search` request body for the P0 bootstrap surface.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SearchRequest {
+    /// Per-search budget, independent of the server ceiling and queue wait.
+    pub timeout: Option<std::time::Duration>,
     pub query: Option<SearchQuery>,
     pub from: Option<u64>,
     pub size: Option<u64>,
@@ -949,7 +951,7 @@ impl<'a> CandidateCtx<'a> {
                         }
                     }
                 }
-                Ok(())
+                Ok::<(), OpenSearchError>(())
             })?;
         }
         drop(prepared);
@@ -1472,6 +1474,9 @@ fn posting_candidates(
         }
     }
     drop(recall);
+    if outermost {
+        Stage::Expansion.check()?;
+    }
     candidates
 }
 
@@ -2154,7 +2159,8 @@ fn bool_generic_candidates(
             };
             *exact &= candidates.exact;
             if !all_required && minimum_should_match == 1 {
-                for id in candidates.ids {
+                for (slot, id) in candidates.ids.into_iter().enumerate() {
+                    Stage::Scoring.at(slot)?;
                     union.insert(id);
                 }
             } else {
@@ -2287,7 +2293,12 @@ fn minimum_should_match_ids(sets: Vec<Vec<u32>>, minimum: usize) -> Vec<u32> {
     let mut matches = Vec::new();
     let mut previous = None;
     let mut count = 0;
+    let mut visited = 0;
     while let Some(Reverse((id, clause))) = pending.pop() {
+        if Stage::Scoring.at(visited).is_err() {
+            return Vec::new();
+        }
+        visited += 1;
         if previous != Some(id) {
             previous = Some(id);
             count = 0;
@@ -2542,8 +2553,9 @@ fn handle_search(
     // réponse mémorisée masque l'hydratation `_source` mesurée.
     let scroll_keepalive = params.get("scroll").map(String::as_str);
     let request_cache = params.get("request_cache").map(String::as_str);
-    let cache_eligible =
-        search_response_cache_eligible(indices.len(), scroll_keepalive, request_cache);
+    let cache_eligible = !params.contains_key("timeout")
+        && search_response_cache_eligible(indices.len(), scroll_keepalive, request_cache)
+        && !body_has_timeout(body);
     let cache_key = if cache_eligible {
         Some(hash_search_body(body))
     } else {
@@ -2593,7 +2605,18 @@ fn handle_search(
     let parsed = parse_search_request(body).map_err(|error| error.for_shard_index(&indices[0]));
     metrics::histogram!("surch_dbg_parse_us").record(t_parse.elapsed().as_micros() as f64);
     match parsed {
-        Ok(request) => {
+        Ok(mut request) => {
+            if let Some(value) = params.get("timeout") {
+                request.timeout = match parse_search_timeout(value) {
+                    Ok(timeout) => timeout,
+                    Err(error) => return error.into_response(),
+                };
+            }
+            // ES QueryPhase only installs a query timeout when there is
+            // no scroll context. Still validate the supplied TimeValue.
+            if scroll_keepalive.is_some() {
+                request.timeout = None;
+            }
             if let Err(error) = validate_sort_fields(state, &indices, &request) {
                 return error.into_response();
             }
@@ -2605,7 +2628,7 @@ fn handle_search(
                     Err(error) => return error.into_response(),
                 };
             metrics::histogram!("surch_dbg_run_us").record(t_run.elapsed().as_micros() as f64);
-            if let Some(keepalive) = scroll_keepalive {
+            if let Some(keepalive) = scroll_keepalive.filter(|_| !response.timed_out) {
                 // Attach a `_scroll_id` so the client can paginate via
                 // `POST /_search/scroll`. The cursor starts where the
                 // initial page ended; total is reported back by
@@ -2622,6 +2645,9 @@ fn handle_search(
                         size,
                         expires_at: Instant::now() + ttl,
                     };
+                    if let Err(cause) = context.finish() {
+                        return OpenSearchError::from(cause).into_response();
+                    }
                     let id = state.scroll_table.insert(ctx);
                     response.scroll_id = Some(id);
                 }
@@ -2645,7 +2671,10 @@ fn handle_search(
                     return crate::es_json::es_json_response(&response);
                 }
             };
-            if let (Some(key), Some(index)) = (cache_key, indices.first()) {
+            if let (Some(key), Some(index)) = (
+                cache_key.filter(|_| !response.timed_out && context.checkpoint().is_ok()),
+                indices.first(),
+            ) {
                 // Cache a placeholder for each hit's own elapsed time.
                 let mut cached = response.clone();
                 cached.took = 0;
@@ -2734,7 +2763,7 @@ fn handle_scroll(
             .into_response();
         }
     }
-    let Some(mut ctx) = state.scroll_table.take(&request.scroll_id) else {
+    let Some(page) = state.scroll_table.page(&request.scroll_id) else {
         return OpenSearchError::new(
             StatusCode::NOT_FOUND,
             "search_context_missing_exception",
@@ -2747,11 +2776,17 @@ fn handle_scroll(
     // `ctx.size`. We deliberately keep every other knob from the
     // original request (query, source, sort, …) so the scrolled
     // pages stay consistent with the initial `_search`.
+    let ctx = page.context();
     let mut paged = ctx.request.clone();
+    paged.timeout = None;
     paged.from = Some(ctx.cursor as u64);
     paged.size = Some(ctx.size as u64);
     let indices = vec![ctx.index.clone()];
     let mut response = match run_search_with_context(state, &indices, &paged, Some(context)) {
+        // A truncated candidate set cannot establish the next offset.
+        Ok(response) if response.timed_out => {
+            return OpenSearchError::from(CancelCause::QueryTimeout).into_response();
+        }
         Ok(response) => response,
         Err(error) => return error.into_response(),
     };
@@ -2760,7 +2795,6 @@ fn handle_scroll(
     // scoring path may filter via `min_score`, so `size` is an upper
     // bound, not an exact count).
     let returned = response.hits.hits.len();
-    ctx.cursor = ctx.cursor.saturating_add(returned);
     // L2b: a scroll page collects only the documents after the previous
     // page (`ScrollingTopDocsCollectorContext`), so ES's `max_score` is the
     // best score OF THIS PAGE, `null` once the page is empty
@@ -2780,8 +2814,10 @@ fn handle_scroll(
     // (SearchResponse.java:275-277). Re-install the context with a fresh
     // expiry on every page; an exhausted context answers empty pages.
     let ttl = parse_scroll_ttl(&request.scroll);
-    ctx.expires_at = Instant::now() + ttl;
-    let new_id = state.scroll_table.insert(ctx);
+    if let Err(cause) = context.finish() {
+        return OpenSearchError::from(cause).into_response();
+    }
+    let new_id = page.advance(returned, ttl);
     response.scroll_id = Some(new_id);
     response.took = received_at.elapsed().as_millis() as u64;
     crate::es_json::es_json_response(&response)
@@ -2862,6 +2898,13 @@ fn classify_search_body(body: &str) -> &'static str {
     } else {
         "other"
     }
+}
+
+fn body_has_timeout(body: &str) -> bool {
+    // Most requests need no JSON decoding before the cache lookup. Check
+    // the root only for possible matches, including escaped key names.
+    (body.contains(r#""timeout""#) || body.contains(r"\u"))
+        && serde_json::from_str::<Value>(body).is_ok_and(|root| root.get("timeout").is_some())
 }
 
 fn hash_search_body(body: &str) -> u64 {
@@ -2972,6 +3015,10 @@ mod l1b_build_request_guard_tests;
 #[cfg(test)]
 #[path = "search_l7_score_tests.rs"]
 mod l7_score_tests;
+
+#[cfg(test)]
+#[path = "search_timeout_tests.rs"]
+mod timeout_tests;
 
 #[cfg(test)]
 #[path = "search_l2b_tests.rs"]
@@ -3476,11 +3523,68 @@ pub fn run_search_checked(
     run_search_with_context(state, indices, request, None)
 }
 
-pub(crate) fn run_search_with_context(
+/// Run one search with the worker's cancellation token. Give each request
+/// its own token, including when benchmarking in-process.
+pub fn run_search_with_context(
     state: &AppState,
     indices: &[String],
     request: &SearchRequest,
     execution: Option<&ExecutionContext>,
+) -> Result<SearchResponse, OpenSearchError> {
+    if execution.is_none() && request.timeout.is_none() {
+        return measure_search(state, indices, request);
+    }
+    let started = Instant::now();
+    let deadline = request
+        .timeout
+        .and_then(|timeout| started.checked_add(timeout));
+    let query = deadline.map(|deadline| match execution {
+        Some(parent) => parent.with_query_deadline(deadline),
+        // In-process searches have no executor ceiling.
+        None => ExecutionContext::query_only(deadline),
+    });
+    let Some(context) = query.as_ref().or(execution) else {
+        return measure_search(state, indices, request);
+    };
+
+    // Every shortcut, fallback and infallible collector passes this gate.
+    // An interrupted reader may have produced no usable shard result.
+    let result = context
+        .checkpoint()
+        .map_err(OpenSearchError::from)
+        .and_then(|()| context.enter(|| measure_search(state, indices, request)));
+    match context.checkpoint() {
+        Ok(()) => result,
+        Err(CancelCause::QueryTimeout) => {
+            let mut response = result.unwrap_or_else(|_| {
+                build_search_response_with_total(
+                    Vec::new(),
+                    resolve_total_hits(0, request.track_total_hits.as_ref()),
+                    started.elapsed().as_millis() as u64,
+                )
+            });
+            response.timed_out = true;
+            // Neither a truncated collector nor an empty fallback can
+            // establish an exact total. Respect track_total_hits: false.
+            if let Some(total) = &mut response.hits.total {
+                total.relation = "gte";
+            }
+            // Preserve partial buckets. If scoring stopped before collection,
+            // finalize the requested aggregations over zero documents.
+            if response.aggregations.is_none() && !request.aggs.is_empty() {
+                response.aggregations =
+                    compute_aggregations(&request.aggs, &[], &SubfieldProjections::default(), None);
+            }
+            Ok(response)
+        }
+        Err(cause) => Err(cause.into()),
+    }
+}
+
+fn measure_search(
+    state: &AppState,
+    indices: &[String],
+    request: &SearchRequest,
 ) -> Result<SearchResponse, OpenSearchError> {
     struct RestorePhases(Option<SearchWork>);
     impl Drop for RestorePhases {
@@ -3498,7 +3602,7 @@ pub(crate) fn run_search_with_context(
     let scope = search_phases::begin(attribution);
     let (response, decoded, timing) =
         surch_index::postings::PostingsDecodeWork::measure_profiled(attribution, || {
-            run_search_paths(state, indices, request, execution)
+            run_search_paths(state, indices, request)
         });
     let legacy = SEARCH_PHASES.get().unwrap_or_default();
     drop(restore);
@@ -3576,7 +3680,6 @@ fn run_search_paths(
     state: &AppState,
     indices: &[String],
     request: &SearchRequest,
-    _execution: Option<&ExecutionContext>,
 ) -> Result<SearchResponse, OpenSearchError> {
     let started_at = Instant::now();
     // L2b: ES scores a request without `query` as `match_all` (1.0) and a
@@ -3720,6 +3823,7 @@ fn run_search_paths(
     let t_general = std::time::Instant::now();
     let mut matched_documents: Vec<ScoredDocument> = Vec::new();
     for index in indices {
+        Stage::Scoring.check()?;
         matched_documents.extend(match_documents_for_index_reusing(
             state,
             index,
@@ -3728,7 +3832,8 @@ fn run_search_paths(
         )?);
     }
     if let Some(constant) = constant_score {
-        for document in &mut matched_documents {
+        for (slot, document) in matched_documents.iter_mut().enumerate() {
+            Stage::Scoring.at(slot)?;
             document.score = constant;
         }
     }
@@ -3768,6 +3873,7 @@ fn run_search_paths(
     } else {
         collect_subfield_projections(state, indices.first().map(String::as_str), request)
     };
+    Stage::Scoring.check()?;
     sort_scored_documents(
         &mut matched_documents,
         &request.sort,
@@ -4260,7 +4366,10 @@ fn compute_terms_aggregation(
     size: usize,
 ) -> AggResult {
     let mut counts: BTreeMap<TermsKey, (Value, u64)> = BTreeMap::new();
-    for scored in matched_documents {
+    for scored in matched_documents
+        .iter()
+        .take_while(Stage::Aggregation.continuing())
+    {
         let Some(value) = view.value(scored) else {
             continue;
         };
@@ -4325,7 +4434,10 @@ fn compute_date_histogram_aggregation(
 ) -> AggResult {
     let field_format = view.date_format_or_default().to_owned();
     let mut counts: BTreeMap<i64, u64> = BTreeMap::new();
-    for scored in matched_documents {
+    for scored in matched_documents
+        .iter()
+        .take_while(Stage::Aggregation.continuing())
+    {
         let Some(value) = view.value(scored) else {
             continue;
         };
@@ -4356,6 +4468,9 @@ fn finish_date_histogram_aggregation(
     if let (Some(&first), Some(&last)) = (counts.keys().next(), counts.keys().next_back()) {
         let mut day = first;
         while day <= last {
+            if Stage::Aggregation.at(buckets.len()).is_err() {
+                break;
+            }
             let millis = day * MILLIS_PER_DAY;
             buckets.push(AggBucket {
                 key_as_string: Some(crate::es_json::format_es_date(millis, print_format)),
@@ -4441,7 +4556,10 @@ fn compute_cardinality_aggregation(
     view: &FieldValueView<'_>,
 ) -> AggResult {
     let mut distinct: BTreeSet<TermsKey> = BTreeSet::new();
-    for scored in matched_documents {
+    for scored in matched_documents
+        .iter()
+        .take_while(Stage::Aggregation.continuing())
+    {
         let Some(value) = view.value(scored) else {
             continue;
         };
@@ -4529,7 +4647,10 @@ fn compute_composite_aggregation(
     if size == 0 {
         return finish_composite_aggregation(counts, sources, &views, size, after);
     }
-    for scored in matched_documents {
+    for scored in matched_documents
+        .iter()
+        .take_while(Stage::Aggregation.continuing())
+    {
         let mut composite_key: Vec<TermsKey> = Vec::with_capacity(sources.len());
         let mut composite_values: Vec<Value> = Vec::with_capacity(sources.len());
         let mut all_present = true;
@@ -4951,6 +5072,7 @@ impl SortedTermWalk<'_> {
         let count = self.terms[level].len();
         let mut with_value: Vec<u32> = Vec::new();
         for step in 0..count {
+            Stage::Scoring.at(step).ok()?;
             let position = match clause.order {
                 SortOrder::Asc => step,
                 SortOrder::Desc => count - 1 - step,
@@ -5589,6 +5711,7 @@ fn run_topk_exact_bool(
         let kept: Vec<u32> = state
             .sources_with_internal_ids(&indices[0], &ids)
             .into_iter()
+            .take_while(Stage::Scoring.continuing())
             .filter(|(_, source)| {
                 query_matches_with_expansions(query, source, &mapping, Some(&expansions))
             })
@@ -6087,6 +6210,7 @@ fn run_topk_field_sort(
         let scores = scores.as_mut().expect("min_score reads every score");
         let mut kept = 0;
         for position in 0..ids.len() {
+            Stage::Scoring.at(position)?;
             if !below_min_score(scores[position], min) {
                 ids[kept] = ids[position];
                 scores[kept] = scores[position];
@@ -6258,6 +6382,7 @@ fn run_topk_field_sort(
         }
     }
     for (chunk_index, chunk_ids) in ids.chunks(chunk_len).enumerate() {
+        Stage::Scoring.check()?;
         // `size: 0` (empty window) still owes the total — counted over
         // the exact candidate chunk, with no key extraction, no column
         // snapshot and no `_source` hydration.
@@ -6824,6 +6949,7 @@ fn run_topk_keyword_sort(
         let scores = scores.as_mut().expect("min_score needs scores");
         let mut kept = 0;
         for position in 0..ids.len() {
+            Stage::Scoring.at(position)?;
             if !below_min_score(scores[position], min) {
                 ids[kept] = ids[position];
                 scores[kept] = scores[position];
@@ -6895,6 +7021,7 @@ fn run_topk_keyword_sort(
             .enumerate()
             .map(|(index, chunk)| (index.saturating_mul(chunk_len), chunk))
         {
+            Stage::Scoring.check()?;
             for (id, source) in state.sources_with_internal_ids(index, chunk_ids) {
                 let Ok(position) = chunk_ids.binary_search(&id) else {
                     continue;
@@ -7214,7 +7341,8 @@ fn finalize_fused_topk(
     let mut topn = TopN::new(limit, scored_pair_ordering);
     let mut total: u64 = 0;
     let mut max_score = f64::NEG_INFINITY;
-    for (score, id) in scored {
+    for (slot, (score, id)) in scored.into_iter().enumerate() {
+        Stage::Scoring.at(slot).ok()?;
         if request
             .min_score
             .is_some_and(|min| below_min_score(score, min))
@@ -7522,7 +7650,9 @@ fn topk_scored_documents_reference(
 
     let scored = candidates
         .iter()
-        .map(|internal_id| {
+        .enumerate()
+        .map(|(slot, internal_id)| {
+            Stage::Scoring.at(slot)?;
             // `topk_scored_documents` only kicks in for Match / MultiMatch
             // (candidate resolution returns `None` for FunctionScore), so
             // we never need the doc source on this path — function-score
@@ -7558,7 +7688,8 @@ fn finalize_topk(
     // current worst on the hot path. Replaces the prior
     // select_nth_unstable_by + sort_by pair (Tantivy 0.22 optim #2).
     let mut topn = TopN::new(limit, scored_pair_ordering);
-    for entry in scored {
+    for (slot, entry) in scored.into_iter().enumerate() {
+        Stage::Scoring.at(slot).ok()?;
         topn.push(entry);
     }
     hydrate_topk(reader, topn.into_sorted_vec(), total)
@@ -8074,6 +8205,7 @@ fn full_scan_documents(
         .state
         .documents(ctx.index)
         .into_iter()
+        .take_while(Stage::Scoring.continuing())
         .filter(|document| {
             query_matches_with_expansions(query, &document.source, mapping, Some(&expansions))
         })
@@ -8181,7 +8313,9 @@ fn score_documents(
                 return documents
                     .into_iter()
                     .zip(internal_ids)
-                    .map(|(doc, id)| {
+                    .enumerate()
+                    .map(|(slot, (doc, id))| {
+                        Stage::Scoring.at(slot)?;
                         let score = match id {
                             Some(id) => score_for_query(
                                 query,
@@ -8205,7 +8339,8 @@ fn score_documents(
                 .collect();
             positions.sort_unstable();
             let mut scores = vec![1.0; documents.len()];
-            for (id, position) in positions {
+            for (slot, (id, position)) in positions.into_iter().enumerate() {
+                Stage::Scoring.at(slot)?;
                 scores[position] = score_for_query(
                     query,
                     id,
@@ -9787,6 +9922,7 @@ impl<'a> SearchScoringContext<'a> {
 
     /// Announce the next candidate, filling the next disk batch on demand.
     fn set_batch_slot(&mut self, ids: &[u32], slot: usize) -> Result<(), OpenSearchError> {
+        Stage::Scoring.at(slot)?;
         #[cfg(test)]
         if let Some(reference) = &self.reference {
             reference.set_batch_slot(slot);
@@ -10309,9 +10445,66 @@ fn es_located_body_error(body: &str) -> Option<OpenSearchError> {
         })
 }
 
+fn parse_search_timeout(text: &str) -> Result<Option<std::time::Duration>, OpenSearchError> {
+    let invalid = || {
+        OpenSearchError::new(
+            StatusCode::BAD_REQUEST,
+            "illegal_argument_exception",
+            format!("failed to parse setting [timeout] with value [{text}] as a time value: unit is missing or unrecognized"),
+        )
+    };
+    // SearchSourceBuilder passes scalar text to ES 8.6.1 TimeValue.
+    // Unlike the cluster parser it requires integral values and checks
+    // the original case of the minute suffix (M would mean months).
+    let normalized = text.trim().to_ascii_lowercase();
+    let (number, unit) = normalized.split_at(
+        normalized
+            .find(|c: char| c.is_ascii_alphabetic())
+            .unwrap_or(normalized.len()),
+    );
+    if unit.is_empty() {
+        return match number.trim_start_matches('0') {
+            "" if !number.is_empty() => Ok(Some(std::time::Duration::ZERO)),
+            _ if number
+                .strip_prefix('-')
+                .is_some_and(|n| n.trim_start_matches('0') == "1") =>
+            {
+                Ok(None)
+            }
+            _ => Err(invalid()),
+        };
+    }
+    if unit == "m" && !text.ends_with('m') {
+        return Err(invalid());
+    }
+    let number = number.trim_end();
+    let magnitude = number.strip_prefix(['+', '-']).unwrap_or(number);
+    let duration =
+        crate::cluster::parse_time_value(&format!("{magnitude}{unit}")).ok_or_else(invalid)?;
+    if magnitude.contains('.') {
+        return Err(OpenSearchError::new(
+            StatusCode::BAD_REQUEST,
+            "illegal_argument_exception",
+            format!("failed to parse [{text}], fractional time values are not supported"),
+        ));
+    }
+    match number.parse::<i64>().map_err(|_| invalid())? {
+        -1 => return Ok(None),
+        n if n < 0 => return Err(OpenSearchError::new(
+            StatusCode::BAD_REQUEST,
+            "illegal_argument_exception",
+            format!("failed to parse setting [timeout] with value [{text}] as a time value: negative durations are not supported"),
+        )),
+        _ => {}
+    }
+    Instant::now().checked_add(duration).ok_or_else(invalid)?;
+    Ok(Some(duration))
+}
+
 fn parse_search_body(body: &str) -> Result<SearchRequest, OpenSearchError> {
     if body.trim().is_empty() {
         return Ok(SearchRequest {
+            timeout: None,
             query: None,
             from: None,
             size: None,
@@ -10456,7 +10649,15 @@ fn parse_search_body(body: &str) -> Result<SearchRequest, OpenSearchError> {
         ));
     }
 
+    // SearchSourceBuilder.parseXContent passes parser.text() to TimeValue
+    // for numeric tokens too. Only bare 0 and -1 need no time unit.
+    let timeout = match object.get("timeout") {
+        None => None,
+        Some(Value::String(value)) => parse_search_timeout(value)?,
+        Some(value) => parse_search_timeout(&value.to_string())?,
+    };
     Ok(SearchRequest {
+        timeout,
         query,
         from,
         size,
@@ -15102,6 +15303,7 @@ fn paginate_hits(
         .iter()
         .skip(from)
         .take(size)
+        .take_while(Stage::Hydration.continuing())
         .map(|scored| {
             let mut hit = build_hit(
                 &scored.doc,

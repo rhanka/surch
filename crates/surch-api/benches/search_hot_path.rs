@@ -1,14 +1,14 @@
 //! Criterion bench: in-process scoring hot path.
 //!
-//! Goal: isolate the cost of `surch_api::search::run_search` (query
-//! parse + match + score + top-K) from HTTP / serde overhead. The
+//! Goal: isolate the cost of `run_search_with_context` (cancellation
+//! checks + match + score + top-K) from HTTP / serde overhead. The
 //! existing end-to-end harness (`target/bench-mon/bench.sh`) reports
 //! `took=0` on most queries because the HTTP round-trip dominates the
 //! wall clock — useless to compare scoring-side optimisations.
 //!
 //! Each bench group indexes a single 5 000-doc corpus once (during
 //! Criterion's `iter_batched` setup phase) and then measures the cost
-//! of a single `run_search` call on that frozen state. Setup cost is
+//! of a single cancellable search on that frozen state. Setup cost is
 //! NOT folded into the measurement.
 //!
 //! Corpus: BEIR SciFact when available
@@ -28,8 +28,11 @@ use std::sync::OnceLock;
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use serde_json::{json, Value};
 
-use surch_api::search::{parse_search_request, run_search, SearchRequest};
+use surch_api::search::{
+    parse_search_request, run_search_with_context, SearchRequest, SearchResponse,
+};
 use surch_api::state::{AppState, DocumentWriteOperation};
+use surch_types::execution::ExecutionContext;
 
 const INDEX: &str = "bench_scifact";
 const CORPUS_TARGET_SIZE: usize = 5_000;
@@ -417,13 +420,31 @@ fn parse(body: &str) -> SearchRequest {
     parse_search_request(body).expect("bench query body should parse cleanly")
 }
 
+fn bench_search(state: &AppState, request: &SearchRequest) -> SearchResponse {
+    let context = ExecutionContext::cancellable();
+    run_search_with_context(state, &[INDEX.to_owned()], request, Some(&context))
+        .expect("benchmark search should complete")
+}
+
 fn bench_match_all(c: &mut Criterion) {
     let state = shared_state();
     let request = parse(r#"{"query":{"match_all":{}},"size":10}"#);
+    // Outside the timed loop, verify that the measured path polls an
+    // active context. A bare in-process search skips those checks.
+    let observed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let mark = observed.clone();
+    surch_types::execution::test_checkpoints::observe(
+        move |_, _| mark.set(true),
+        || bench_search(state, &request),
+    );
+    assert!(
+        observed.get(),
+        "benchmark bypassed cancellation checkpoints"
+    );
     let mut group = c.benchmark_group("match_all");
     group.throughput(Throughput::Elements(1));
     group.bench_function(BenchmarkId::from_parameter("size=10"), |b| {
-        b.iter(|| run_search(state, &[INDEX.to_owned()], &request));
+        b.iter(|| bench_search(state, &request));
     });
     group.finish();
 }
@@ -434,7 +455,7 @@ fn bench_match_simple(c: &mut Criterion) {
     let mut group = c.benchmark_group("match_simple");
     group.throughput(Throughput::Elements(1));
     group.bench_function(BenchmarkId::from_parameter("title=rust,size=10"), |b| {
-        b.iter(|| run_search(state, &[INDEX.to_owned()], &request));
+        b.iter(|| bench_search(state, &request));
     });
     group.finish();
 }
@@ -453,7 +474,7 @@ fn bench_bool_must_2(c: &mut Criterion) {
     let mut group = c.benchmark_group("bool_must_2");
     group.throughput(Throughput::Elements(1));
     group.bench_function(BenchmarkId::from_parameter("title+text,size=10"), |b| {
-        b.iter(|| run_search(state, &[INDEX.to_owned()], &request));
+        b.iter(|| bench_search(state, &request));
     });
     group.finish();
 }
@@ -472,7 +493,7 @@ fn bench_multi_match(c: &mut Criterion) {
     let mut group = c.benchmark_group("multi_match");
     group.throughput(Throughput::Elements(1));
     group.bench_function(BenchmarkId::from_parameter("2-fields,size=10"), |b| {
-        b.iter(|| run_search(state, &[INDEX.to_owned()], &request));
+        b.iter(|| bench_search(state, &request));
     });
     group.finish();
 }

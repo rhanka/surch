@@ -28,6 +28,7 @@ use std::time::Instant;
 
 use serde_json::Value;
 use surch_index::mapping::IndexMapping;
+use surch_types::execution::Stage;
 
 use super::{
     below_min_score, build_hit, build_search_response_with_total, candidate_set_is_exact,
@@ -458,6 +459,7 @@ pub(super) fn run_doc_values_aggregations(
             let mapping = reader.mapping();
             let mut results: Vec<(String, AggResult)> = Vec::with_capacity(request.aggs.len());
             for (name, spec) in &request.aggs {
+                Stage::Aggregation.check()?;
                 // Round-4 P0-1: a failed read of an aggregated field's
                 // postings propagates as the 500 out of this path —
                 // never a partial bucket with 200, and never the
@@ -885,7 +887,8 @@ fn aggregate<'s>(
                 return Ok(None);
             };
             let mut by_key: BTreeMap<TermsKey, (Value, u64)> = BTreeMap::new();
-            for (value, &count) in walk.values.iter().zip(walk.counts.iter()) {
+            for (slot, (value, &count)) in walk.values.iter().zip(walk.counts.iter()).enumerate() {
+                Stage::Aggregation.at(slot)?;
                 if count > 0 {
                     record_terms_count(&mut by_key, value, count);
                 }
@@ -906,7 +909,8 @@ fn aggregate<'s>(
                 return Ok(None);
             };
             let mut by_bucket: BTreeMap<i64, u64> = BTreeMap::new();
-            for (value, &count) in walk.values.iter().zip(walk.counts.iter()) {
+            for (slot, (value, &count)) in walk.values.iter().zip(walk.counts.iter()).enumerate() {
+                Stage::Aggregation.at(slot)?;
                 if count == 0 {
                     continue;
                 }
@@ -933,6 +937,7 @@ fn aggregate<'s>(
                 .values
                 .iter()
                 .zip(walk.counts.iter())
+                .take_while(Stage::Aggregation.continuing())
                 .filter(|(value, count)| **count > 0 && !value.is_null())
                 .map(|(value, _)| TermsKey::from_value(value))
                 .collect();
@@ -1006,6 +1011,7 @@ fn source_keys<'s>(
     let mut keys: Vec<(TermsKey, Value)> = Vec::new();
     let mut ordinal_keys: Vec<u32> = Vec::with_capacity(values.len());
     for value in values.iter() {
+        Stage::Aggregation.at(ordinal_keys.len())?;
         let key = match &source.kind {
             CompositeSourceKind::Terms { .. } => {
                 (!value.is_null()).then(|| (TermsKey::from_value(value), value.clone()))
@@ -1130,6 +1136,7 @@ fn composite<'s>(
         HashMap::with_capacity_and_hasher(size.min(4096), BuildHasherDefault::default());
     let mut heap: BinaryHeap<u128> = BinaryHeap::new();
     'docs: for (slot, doc) in matched.iter().enumerate() {
+        Stage::Aggregation.at(slot)?;
         let mut packed: u128 = 0;
         let mut greater = !has_cursor;
         for (position, source) in per_source.iter().enumerate() {

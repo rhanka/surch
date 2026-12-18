@@ -5,6 +5,7 @@ use std::{
         mpsc,
     },
     task::{Context, Waker},
+    time::Duration,
 };
 
 use axum::{
@@ -951,4 +952,383 @@ async fn queued_bytes_are_bounded_and_jobs_drain_in_fifo_order() {
     })
     .await
     .expect("search workers shut down after draining");
+}
+
+#[tokio::test]
+async fn cancellation_http_disconnect_releases_running_worker() {
+    disconnect_running_request(AppRouterState::default(), "/products/_search", "").await;
+}
+
+#[tokio::test]
+async fn cancellation_http_disconnect_stops_count_scan() {
+    disconnect_running_request(
+        AppRouterState::default(),
+        "/products/_count",
+        r#"{"query":{"exists":{"field":"name"}}}"#,
+    )
+    .await;
+}
+
+#[test]
+fn cancellation_count_cannot_publish_an_interrupted_scan() {
+    let state = AppState::default().for_bounded_search();
+    state.index_document("products", "sku", json!({"name":"desk"}));
+    let context = ExecutionContext::cancellable();
+    let response = surch_types::execution::test_checkpoints::observe(
+        |_, token| {
+            token.cancel(CancelCause::ClientDisconnected);
+        },
+        || {
+            context.enter(|| {
+                crate::count::handle_count(
+                    &state,
+                    "products",
+                    r#"{"query":{"exists":{"field":"name"}}}"#,
+                )
+            })
+        },
+    );
+    assert!(context.is_cancelled());
+    assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+}
+
+#[tokio::test]
+async fn cancellation_http_disconnect_leaves_scroll_retryable() {
+    let shared = AppRouterState::default();
+    let state = shared.app.clone();
+    state.index_document("products", "sku2", json!({"name":"chair"}));
+    let id = state.scroll_table.insert(crate::scroll::ScrollContext {
+        index: "products".into(),
+        request: parse_search_request(r#"{"size":1}"#).unwrap(),
+        cursor: 1,
+        size: 1,
+        expires_at: Instant::now() + WAIT,
+    });
+    let body = json!({"scroll_id":id,"scroll":"1m"}).to_string();
+    disconnect_running_request(shared, "/_search/scroll", &body).await;
+    let ctx = state
+        .scroll_table
+        .take(&id)
+        .expect("retry with the same id");
+    assert_eq!(ctx.cursor, 1);
+}
+
+async fn disconnect_running_request(shared: AppRouterState, path: &str, body: &str) {
+    use hyper_util::{
+        rt::{TokioExecutor, TokioIo},
+        server::conn::auto::Builder,
+        service::TowerToHyperService,
+    };
+    use surch_types::execution::test_checkpoints;
+    use tokio::io::AsyncWriteExt;
+
+    // A real HTTP/1 connection to the production router without a socket.
+    let state = shared.app.clone();
+    state.set_search_executor_for_test(executor(1, 2, DEFAULT_QUEUE_BYTES));
+    state.index_document("products", "sku", json!({"name":"desk"}));
+    let executor = state.search_executor();
+    let (release, active) = hold_worker(executor);
+    let (mut client, server) = tokio::io::duplex(1024);
+    let task = tokio::spawn(async move {
+        let service = TowerToHyperService::new(crate::app_router_with_state(shared));
+        // Hyper closes the request on EOF. A disconnect can also
+        // surface as an incomplete HTTP message on the server side.
+        let _ = Builder::new(TokioExecutor::new())
+            .serve_connection_with_upgrades(TokioIo::new(server), service)
+            .await;
+    });
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    client.write_all(request.as_bytes()).await.unwrap();
+    wait_for_queue(executor, 1, 1).await;
+    // Pause at the first real engine checkpoint. The client closes only
+    // once the search is running, so queue removal cannot satisfy the test.
+    let (started, running) = oneshot::channel();
+    {
+        let mut queue = executor.shared.queue.lock().unwrap();
+        let job = queue.waiting.front_mut().unwrap();
+        let run = std::mem::replace(&mut job.run, Box::new(|_, _, _| unreachable!()));
+        job.run = Box::new(move |shared, submitted, batch| {
+            let mut started = Some(started);
+            test_checkpoints::observe(
+                move |_, context| {
+                    if let Some(tx) = started.take() {
+                        tx.send(context.clone()).unwrap();
+                        let started = Instant::now();
+                        while context.checkpoint().is_ok() {
+                            assert!(
+                                started.elapsed() < WAIT,
+                                "worker did not observe disconnect"
+                            );
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                    }
+                },
+                || run(shared, submitted, batch),
+            );
+        });
+    }
+    release.send(()).unwrap();
+    active.await;
+    let context = tokio::time::timeout(WAIT, running).await.unwrap().unwrap();
+    drop(client);
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        wait_for_queue(state.search_executor(), 0, 0),
+    )
+    .await
+    .expect("disconnected search still running");
+    task.abort();
+    assert_eq!(
+        context.checkpoint(),
+        Err(surch_types::execution::CancelCause::ClientDisconnected)
+    );
+}
+
+#[tokio::test]
+async fn cancellation_parent_drop_stops_all_running_children() {
+    let state = AppRouterState::default().app;
+    state.set_search_executor_for_test(executor(2, 3, DEFAULT_QUEUE_BYTES));
+    let (_, reservation) = execute_msearch_envelope(&state, 40, |_| Ok(()))
+        .await
+        .unwrap();
+    let (started, mut running) = tokio::sync::mpsc::unbounded_channel();
+    let mut batch = Box::pin(run_items(
+        vec![(); 3],
+        2,
+        true,
+        reservation,
+        |(), admission| {
+            let started = started.clone();
+            execute_msearch_item(&state, admission, move |context| {
+                started.send(context.clone()).unwrap();
+                while context.checkpoint().is_ok() {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Ok(Value::Null)
+            })
+        },
+    ));
+    assert_pending(batch.as_mut());
+    let first = tokio::time::timeout(WAIT, running.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let second = tokio::time::timeout(WAIT, running.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    drop(batch);
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        wait_for_queue(state.search_executor(), 0, 0),
+    )
+    .await
+    .expect("orphaned msearch children");
+    assert!(first.is_cancelled() && second.is_cancelled());
+    assert_eq!(
+        state
+            .search_executor()
+            .shared
+            .queue
+            .lock()
+            .unwrap()
+            .reserved_bytes,
+        0
+    );
+}
+
+#[test]
+fn cancellation_server_deadline_never_returns_a_partial_success() {
+    let state = AppState::default();
+    state.index_document("products", "sku", json!({"name":"desk"}));
+    let expired = ExecutionContext::new(Instant::now(), None);
+    let result = run_search_with_context(
+        &state,
+        &["products".into()],
+        &parse_search_request("{}").unwrap(),
+        Some(&expired),
+    );
+    assert_eq!(result.unwrap_err().status, 504);
+}
+
+#[tokio::test]
+async fn cancellation_search_timeout_body_url_cache_and_items() {
+    let shared = AppRouterState::default();
+    shared
+        .app
+        .index_document("products", "sku", json!({"name":"desk"}));
+    let router = crate::app_router_with_state(shared);
+    for (url, body, timed_out) in [
+        ("", "{}", false),
+        ("?timeout=0ms", "{}", true),
+        ("", r#"{"timeout":"0ms"}"#, true),
+        ("?timeout=-1", r#"{"timeout":"0ms"}"#, false),
+        ("", r#"{"timeout":"0ms"}"#, true),
+        ("", "{}", false),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::post(format!("/products/_search{url}"))
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let result = read_json(response).await;
+        assert_eq!(result["timed_out"], timed_out, "{url} {body}");
+        assert_eq!(
+            result["hits"]["hits"].as_array().unwrap().len(),
+            usize::from(!timed_out)
+        );
+    }
+    let response = router
+        .oneshot(
+            Request::post("/products/_msearch")
+                .body(Body::from(
+                    "{}\n{\"timeout\":\"0ms\"}\n{}\n{}\n{}\n{\"timeout\":\"oops\"}\n",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let result = read_json(response).await;
+    let items = &result["responses"];
+    assert_eq!(items[0]["status"], 200);
+    assert_eq!(items[0]["timed_out"], true);
+    assert_eq!(items[1]["timed_out"], false);
+    assert_eq!(items[1]["hits"]["total"]["value"], 1);
+    assert_eq!(items[2]["status"], 400);
+}
+
+#[test]
+fn cancellation_stops_each_stage_before_another_batch_can_complete() {
+    use std::{cell::Cell, rc::Rc};
+    use surch_types::execution::{test_checkpoints, CancelCause, Stage};
+
+    let state = AppState::default().for_bounded_search();
+    state.create_index("books", None, json!({}), Default::default());
+    state.set_postings_disk_enabled("books", true);
+    let indices = ["books".to_owned()];
+    state.apply_document_writes(
+        (0..4096)
+            .map(|id| DocumentWriteOperation::Index {
+                index: indices[0].clone(),
+                id: id.to_string(),
+                source: json!({"title":format!("common word{id:04}"), "year": id % 10}),
+            })
+            .collect(),
+    );
+    state.ensure_terms_ready("books");
+    for (stage, body) in [
+        (
+            Stage::Expansion,
+            json!({"query":{"fuzzy":{"title":{"value":"word0000","fuzziness":2}}}}),
+        ),
+        (
+            Stage::Decode,
+            json!({"query":{"term":{"title":"common"}},"size":0}),
+        ),
+        (
+            Stage::Scoring,
+            json!({"query":{"bool":{"must":[{"match":{"title":"common"}}]}}}),
+        ),
+        (
+            Stage::Aggregation,
+            json!({"size":1,"aggs":{"years":{"terms":{"field":"year"}}}}),
+        ),
+        (Stage::Hydration, json!({"size":4096})),
+    ] {
+        let request = parse_search_request(&body.to_string()).unwrap();
+        for cause in [
+            CancelCause::ClientDisconnected,
+            CancelCause::ServerDeadline,
+            CancelCause::QueryTimeout,
+        ] {
+            let context = ExecutionContext::new(Instant::now() + WAIT, None);
+            let token = context.clone();
+            let cancelled = Rc::new(Cell::new(None));
+            let mark = Rc::clone(&cancelled);
+            let mut polls = 0;
+            let result = test_checkpoints::observe(
+                move |current, _| {
+                    if current == stage {
+                        polls += 1;
+                        if polls < 2 {
+                            return;
+                        }
+                        assert!(
+                            token.cancel(cause),
+                            "continued past cancellation at {stage:?}"
+                        );
+                        mark.set(Some(Instant::now()));
+                    }
+                },
+                || run_search_with_context(&state, &indices, &request, Some(&context)),
+            );
+            let latency = cancelled
+                .get()
+                .unwrap_or_else(|| panic!("no {stage:?} checkpoint"))
+                .elapsed();
+            eprintln!("{stage:?} {cause:?} stop latency {latency:?}");
+            assert!(latency < Duration::from_secs(1));
+            match cause {
+                CancelCause::QueryTimeout => {
+                    let partial = result.unwrap();
+                    assert!(partial.timed_out);
+                    assert_eq!(partial.hits.total.as_ref().unwrap().relation, "gte");
+                    if stage == Stage::Hydration {
+                        assert_eq!(partial.hits.hits.len(), 2048);
+                    }
+                }
+                _ => assert!(result.is_err(), "internal cancellation returned success"),
+            }
+        }
+        // The next search on this same worker must have fresh state.
+        let next = ExecutionContext::new(Instant::now() + WAIT, None);
+        let result = run_search_with_context(&state, &indices, &request, Some(&next)).unwrap();
+        assert!(!result.timed_out);
+        assert!(result.hits.total.unwrap().value > 0);
+    }
+}
+
+#[tokio::test]
+async fn cancellation_queue_wait_does_not_expire_a_live_request() {
+    let executor = executor(1, 1, DEFAULT_QUEUE_BYTES);
+    for endpoint in [Endpoint::Search, Endpoint::Scroll] {
+        let (release, worker) = hold_worker(&executor);
+        let pending = executor
+            .submit(
+                endpoint,
+                0,
+                Box::new(|context| {
+                    context.checkpoint().unwrap();
+                    StatusCode::OK.into_response()
+                }),
+            )
+            .unwrap();
+        executor
+            .shared
+            .queue
+            .lock()
+            .unwrap()
+            .waiting
+            .front_mut()
+            .unwrap()
+            .submitted_at -= WAIT;
+        release.send(()).unwrap();
+        worker.await;
+        assert_eq!(pending.await.unwrap().status(), StatusCode::OK);
+    }
+    wait_for_queue(&executor, 0, 0).await;
+}
+
+#[test]
+fn cancellation_finish_does_not_expire_a_computed_result() {
+    let context = ExecutionContext::new(Instant::now(), None);
+    assert_eq!(context.finish(), Ok(()));
 }

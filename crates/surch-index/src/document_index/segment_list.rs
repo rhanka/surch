@@ -161,6 +161,7 @@ enum UnionState {
 }
 
 enum BuildOutcome {
+    Cancelled,
     Built(MergedFieldTerms),
     TooLarge,
     NoBudget,
@@ -321,6 +322,7 @@ impl SegmentList {
             UnionState::NoBudget { .. } | UnionState::Unbuilt => {}
         }
         match self.build_union(field, budget) {
+            BuildOutcome::Cancelled => None,
             BuildOutcome::Built(union) => {
                 let union = Arc::new(union);
                 *state = UnionState::Ready(Arc::clone(&union));
@@ -354,7 +356,12 @@ impl SegmentList {
         let mut union = union.union();
         let mut reservation = Reservation::default();
         let mut builder = fst::SetBuilder::memory();
+        let mut keys = 0;
         while let Some((key, _)) = fst::Streamer::next(&mut union) {
+            if surch_types::execution::Stage::Expansion.at(keys).is_err() {
+                return BuildOutcome::Cancelled;
+            }
+            keys += 1;
             if builder.insert(key).is_err() {
                 return BuildOutcome::TooLarge;
             }

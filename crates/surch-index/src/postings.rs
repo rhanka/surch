@@ -6,10 +6,12 @@ use std::sync::{
 
 use fst::{IntoStreamer, Map, MapBuilder, Streamer};
 use surch_codec::postings_block::{
-    block_directory, decode_block, decode_postings_blocked, encode_postings_blocked,
-    encode_postings_blocked_with_directory, visit_postings_blocks, BlockDirEntry, BlockSkipCursor,
-    BlockSkipEntry, BlockSkipList, PostingsBlockBuffers, PostingsBlockError, FOR_BLOCK_SIZE,
+    block_directory, decode_block, decode_postings_blocked, decode_postings_blocked_while,
+    encode_postings_blocked, encode_postings_blocked_with_directory, visit_postings_blocks_while,
+    BlockDirEntry, BlockSkipCursor, BlockSkipEntry, BlockSkipList, PostingsBlockBuffers,
+    PostingsBlockError, FOR_BLOCK_SIZE,
 };
+use surch_types::execution::Stage;
 
 /// D2 : ré-exporté ici pour que les consommateurs de `surch-index`
 /// (`document_index`, puis les jauges de `surch-api`) nomment la
@@ -443,6 +445,8 @@ fn read_verified_range(
 /// transforment en `None`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PostingsReadError {
+    /// The request was cancelled. Never interpret this as an absent term.
+    Cancelled,
     /// La lecture positionnelle du segment a échoué.
     Io,
     /// Une métadonnée ou un payload présent ne respecte pas le codec.
@@ -3073,13 +3077,25 @@ fn elapsed_ns(started: std::time::Instant) -> u64 {
     started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
 }
 
+fn decode_active() -> bool {
+    Stage::Decode.check().is_ok()
+}
+
+fn decode_error(error: PostingsBlockError) -> PostingsReadError {
+    match error {
+        PostingsBlockError::Cancelled => PostingsReadError::Cancelled,
+        _ => PostingsReadError::Corrupt,
+    }
+}
+
 fn decode_term_payload(
     bytes: &[u8],
     count: usize,
 ) -> std::result::Result<(Vec<u32>, Vec<u32>), PostingsReadError> {
     let state = DECODE.get();
     let started = decode_clock(state);
-    let decoded = decode_postings_blocked(bytes, count).map_err(|_| PostingsReadError::Corrupt)?;
+    let decoded =
+        decode_postings_blocked_while(bytes, count, decode_active).map_err(decode_error)?;
     record_payload(
         state,
         count as u64,
@@ -3100,8 +3116,8 @@ fn decode_postings_payload_checked(
 ) -> core::result::Result<(Vec<u32>, Vec<u32>), PostingsReadError> {
     let state = DECODE.get();
     let decode_started = decode_clock(state);
-    let (doc_ids, freqs) =
-        decode_postings_blocked(bytes, postings_count).map_err(|_| PostingsReadError::Corrupt)?;
+    let (doc_ids, freqs) = decode_postings_blocked_while(bytes, postings_count, decode_active)
+        .map_err(decode_error)?;
     let validate_started = decode_started.map(|_| std::time::Instant::now());
     let validated = validate_postings_encoding(bytes, &doc_ids, &freqs);
     record_payload(
@@ -3151,6 +3167,7 @@ impl FieldPostings {
         let mut out = Vec::new();
         let mut stream = self.fst.stream();
         while let Some((bytes, idx)) = stream.next() {
+            Stage::Aggregation.at(out.len()).ok()?;
             let idx = idx as usize;
             let count = match &table {
                 Some(table) => {
@@ -3601,7 +3618,12 @@ impl FieldPostings {
             builder = builder.lt(upper);
         }
         let mut stream = builder.into_stream();
+        let mut visited = 0;
         while let Some((_, idx)) = stream.next() {
+            if Stage::Expansion.at(visited).is_err() {
+                return;
+            }
+            visited += 1;
             let idx = idx as usize;
             let Some((&start, &end)) = self.offsets.get(idx).zip(self.offsets.get(idx + 1)) else {
                 continue;
@@ -3610,6 +3632,10 @@ impl FieldPostings {
                 continue;
             };
             for &doc_id in term_doc_ids {
+                if Stage::Decode.at(visited).is_err() {
+                    return;
+                }
+                visited += 1;
                 f(doc_id);
             }
         }
@@ -3949,7 +3975,8 @@ impl TermDictionary {
         let state = DECODE.get();
         let started = decode_clock(state);
         let mut buffers = PostingsBlockBuffers::new();
-        let walked = visit_postings_blocks(&bytes, count, &mut buffers, &mut visitor);
+        let walked =
+            visit_postings_blocks_while(&bytes, count, &mut buffers, &mut visitor, decode_active);
         record_payload(
             state,
             count as u64,
@@ -3957,7 +3984,7 @@ impl TermDictionary {
             started,
             None,
         );
-        walked.map_err(|_| PostingsReadError::Corrupt)
+        walked.map_err(decode_error)
     }
 
     /// Lot C `C1b` sous-pas 1: build a [`DiskPostingsCursor`] over
@@ -4429,6 +4456,9 @@ impl TermDictionary {
         let mut stream = builder.into_stream();
         let mut out = Vec::new();
         while let Some((bytes, _)) = stream.next() {
+            if Stage::Expansion.at(out.len()).is_err() {
+                return Vec::new();
+            }
             // Analyzer output is always UTF-8 (see `fuzzy_terms`).
             if let Ok(term) = std::str::from_utf8(bytes) {
                 out.push(term.to_owned());
@@ -4467,6 +4497,38 @@ impl TermDictionary {
     }
 }
 
+// Poll FST transitions, including rejected prefixes. A single stream.next()
+// can traverse the entire dictionary when no term matches.
+struct CancellableFst<'a, A> {
+    inner: &'a A,
+    visited: std::cell::Cell<usize>,
+}
+
+impl<A: fst::Automaton> fst::Automaton for CancellableFst<'_, A> {
+    type State = A::State;
+    fn start(&self) -> Self::State {
+        self.inner.start()
+    }
+    fn is_match(&self, state: &Self::State) -> bool {
+        self.inner.is_match(state)
+    }
+    fn accept(&self, state: &Self::State, byte: u8) -> Self::State {
+        self.inner.accept(state, byte)
+    }
+    fn accept_eof(&self, state: &Self::State) -> Option<Self::State> {
+        self.inner.accept_eof(state)
+    }
+    fn can_match(&self, state: &Self::State) -> bool {
+        let visited = self.visited.get();
+        if Stage::Expansion.at(visited).is_err() {
+            // Stay on this poll until the stack of sibling arcs is drained.
+            return false;
+        }
+        self.visited.set(visited + 1);
+        self.inner.can_match(state)
+    }
+}
+
 /// Fuzzy expansion walk of one term dictionary FST (a segment's, or the
 /// merged union of every segment's): every key the automaton accepts, with
 /// its edit distance, in key order, bounded by the literal prefix.
@@ -4478,7 +4540,10 @@ where
 {
     {
         let prefix = automaton.literal_prefix();
-        let mut builder = fst.search_with_state(automaton);
+        let mut builder = fst.search_with_state(CancellableFst {
+            inner: automaton,
+            visited: std::cell::Cell::new(0),
+        });
         if !prefix.is_empty() {
             builder = builder.ge(prefix.as_bytes());
             if let Some(upper) = prefix_upper_bound(prefix.as_bytes()) {
@@ -5193,6 +5258,9 @@ impl<'seg> DiskPostingsCursor<'seg> {
         validate_encoding: bool,
     ) -> std::result::Result<(), PostingsReadError> {
         if self.loaded.as_ref().map(|(idx, ..)| *idx) != Some(self.block_cursor) {
+            if self.blocks_read.is_multiple_of(8) && !decode_active() {
+                return Err(PostingsReadError::Cancelled);
+            }
             let block_end = self
                 .directory
                 .get(self.block_cursor + 1)
@@ -5348,6 +5416,9 @@ pub fn for_each_common_doc(ids: &[u32], doc_ids: &[u32], mut visit: impl FnMut(u
     if ids.len() <= doc_ids.len() {
         let mut posting = 0;
         for (slot, &doc) in ids.iter().enumerate() {
+            if Stage::Scoring.at(slot).is_err() {
+                return;
+            }
             posting = gallop(doc_ids, posting, doc);
             if posting >= doc_ids.len() {
                 return;
@@ -5359,6 +5430,9 @@ pub fn for_each_common_doc(ids: &[u32], doc_ids: &[u32], mut visit: impl FnMut(u
     } else {
         let mut slot = 0;
         for (posting, &doc) in doc_ids.iter().enumerate() {
+            if Stage::Scoring.at(posting).is_err() {
+                return;
+            }
             slot = gallop(ids, slot, doc);
             if slot >= ids.len() {
                 return;
