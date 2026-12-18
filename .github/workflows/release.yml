@@ -58,14 +58,15 @@ jobs:
           path: surch-api-${{ matrix.target }}.tar.xz
           if-no-files-found: error
 
-  publish-release:
+  verify-candidate:
     needs: dist-build
     runs-on: ubuntu-24.04
     permissions:
       actions: read
-      contents: write
-      packages: write
-      id-token: write
+      contents: read
+      packages: read
+    env:
+      SURCH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v4
       - name: Require the release public key
@@ -124,7 +125,7 @@ jobs:
           jq --arg tag "$GITHUB_REF_NAME" '. + {tag: $tag}' candidate/candidate.json > dist/release-manifest.json
 
       - name: Install minisign
-        run: sudo apt-get update && sudo apt-get install -y minisign
+        run: sudo apt-get update && sudo apt-get install -y minisign docker-registry
       - name: Sign archives and bind the manifest, SBOM and inventory
         env:
           MINISIGN_PRIVATE_KEY: ${{ secrets.MINISIGN_PRIVATE_KEY }}
@@ -145,14 +146,69 @@ jobs:
           sha256sum release-manifest.json surch.pub surch-sbom-*.cdx.json *.tar.xz *.tar.xz.minisig > SHA256SUMS
           sign SHA256SUMS
 
-      - name: Sign, attest and promote the same index without rebuilding
+      - name: Rehearse signing locally and verify the complete candidate
+        env:
+          COSIGN_PASSWORD: ''
+          COSIGN_REPOSITORY: localhost:5000/surch
+        run: |
+          set -euo pipefail
+          # Redirect only signature/attestation storage. The subject is the
+          # actual GHCR index. This job has no package write or OIDC token.
+          printf 'version: 0.1\nstorage:\n  inmemory: {}\nhttp:\n  addr: 127.0.0.1:5000\n' > "$RUNNER_TEMP/registry.yml"
+          docker-registry serve "$RUNNER_TEMP/registry.yml" &
+          registry=$!
+          trap 'kill "$registry"' EXIT
+          curl -fsS --retry 10 --retry-connrefused http://127.0.0.1:5000/v2/
+          cosign generate-key-pair --output-key-prefix "$RUNNER_TEMP/candidate"
+          flags=(--yes --key "$RUNNER_TEMP/candidate.key" --tlog-upload=false)
+          ref="$IMAGE@$(jq -er .digest dist/release-manifest.json)"
+          cosign sign "${flags[@]}" "$ref"
+          cosign attest "${flags[@]}" --predicate "dist/surch-sbom-$GITHUB_REF_NAME.cdx.json" --type cyclonedx "$ref"
+          scripts/verify-release.sh --candidate "$GITHUB_REF_NAME" dist 2>&1 | tee candidate-verification.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-candidate
+          path: |
+            dist/
+            candidate/candidate.json
+            candidate-verification.txt
+          if-no-files-found: error
+
+  publish-release:
+    needs: verify-candidate
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+    env:
+      SURCH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-candidate
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: sigstore/cosign-installer@v3
+        with:
+          cosign-release: 'v2.4.1'
+      - run: sudo apt-get update && sudo apt-get install -y minisign
+      - name: Sign the verified digest and verify keyless evidence before promotion
         run: |
           set -euo pipefail
           scripts/check-release-candidate.sh candidate/candidate.json
-          ref="$IMAGE@$(jq -er .digest dist/release-manifest.json)"
+          jq -e --slurpfile build candidate/candidate.json 'del(.tag) == $build[0]' dist/release-manifest.json
+          ref="$IMAGE@$(jq -er .digest candidate/candidate.json)"
           version="$IMAGE:${GITHUB_REF_NAME#v}"
           cosign sign --yes "$ref"
           cosign attest --yes --predicate "dist/surch-sbom-$GITHUB_REF_NAME.cdx.json" --type cyclonedx "$ref"
+          scripts/verify-release.sh --commit "$GITHUB_REF_NAME" dist 2>&1 | tee commit-verification.txt
+          scripts/check-release-candidate.sh candidate/candidate.json
           # Never overwrite a different index, even on a rerun.
           if existing=$(docker buildx imagetools inspect --format '{{json .Manifest}}' "$version" 2>&1); then
             test "$ref" = "$IMAGE@$(jq -er .digest <<<"$existing")"
@@ -177,7 +233,7 @@ jobs:
           name: release-evidence-${{ github.sha }}
           path: |
             dist/release-manifest.json
-            verification.txt
+            *verification.txt
           if-no-files-found: error
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

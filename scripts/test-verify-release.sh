@@ -39,7 +39,12 @@ SH
 cat > bin/cosign <<'SH'
 #!/usr/bin/env bash
 set -eu
-[[ ${!#} == "ghcr.io/rhanka/surch@$fixture_digest" && $* == *"--certificate-identity https://github.com/rhanka/surch/.github/workflows/release.yml@refs/tags/v1.2.3 "* ]]
+[[ ${!#} == "ghcr.io/rhanka/surch@$fixture_digest" ]]
+if [[ ${COSIGN_REPOSITORY:-} == localhost:5000/surch ]]; then
+  [[ $* == *"--key $RUNNER_TEMP/candidate.pub --insecure-ignore-tlog=true"* ]]
+else
+  [[ $* == *"--certificate-identity https://github.com/rhanka/surch/.github/workflows/release.yml@refs/tags/v1.2.3 "* ]]
+fi
 [[ $1 != "${reject:-}" ]]
 if [[ $1 == verify-attestation ]]; then
   [[ $* == *"--type cyclonedx"* ]]
@@ -63,6 +68,11 @@ candidate() { expected_tag="sha-$GITHUB_SHA" "$root/scripts/check-release-candid
 candidate
 if published="sha256:$(printf 'c%.0s' {1..64})" candidate; then exit 1; fi
 if GITHUB_SHA=$(printf 'd%.0s' {1..40}) candidate; then exit 1; fi
+for mode in --candidate --commit; do
+  RUNNER_TEMP=$work expected_tag="sha-$GITHUB_SHA" "$root/scripts/verify-release.sh" "$mode" v1.2.3 good
+  if RUNNER_TEMP=$work expected_tag="sha-$GITHUB_SHA" reject=verify-attestation \
+    "$root/scripts/verify-release.sh" "$mode" v1.2.3 good > transcript 2>&1; then exit 1; fi
+done
 verify good
 "$root/scripts/verify-release.sh" v1.2.3 > transcript
 grep -q PASS transcript

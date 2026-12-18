@@ -19,3 +19,14 @@ grep -Fq 'name: release-candidate-${{ github.sha }}' "$build"
 grep -Fq 'name: release-candidate-${{ github.sha }}' "$release"
 grep -Fq 'run-id: ${{ steps.build.outputs.run }}' "$release"
 grep -Fq 'scripts/check-release-candidate.sh' "$release"
+# The full rehearsal must precede keyless signing. Then verify those
+# signatures on the commit tag before a version can be visible.
+awk '
+  /scripts\/verify-release.sh --candidate/ { verified=NR }
+  /cosign sign --yes "\$ref"/ { signed=NR }
+  /scripts\/verify-release.sh --commit/ { checked=NR }
+  /docker buildx imagetools create/ { promoted=NR }
+  /uses: softprops\/action-gh-release/ { published=NR }
+  END { exit !(verified && verified < signed && signed < checked &&
+               checked < promoted && promoted < published) }
+' "$release"
