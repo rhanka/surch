@@ -4,6 +4,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
 };
+use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 use thiserror::Error;
@@ -79,6 +80,21 @@ impl MergeError {
 }
 
 type MergeResult<T> = std::result::Result<T, MergeError>;
+
+/// Only failed indices retain a deadline. Measure from the end of the
+/// failed attempt so a slow cascade cannot consume its own retry delay.
+#[derive(Debug, Clone)]
+struct MergeRetry {
+    error: MergeError,
+    retry_at: Instant,
+    delay: Duration,
+}
+
+impl MergeRetry {
+    fn deferred(&self) -> bool {
+        Instant::now() < self.retry_at
+    }
+}
 
 /// Lot C Phase 1 lever A: dense bit-vector backing `Segment::live_docs`.
 ///
@@ -535,7 +551,7 @@ pub struct DocumentIndex {
     merge_max_docs_override: MergeMaxDocsOverride,
     // A budget seal can leave no dirty builder or id overlays. Persistence
     // must still retry an aborted merge before linking any generation.
-    merge_pending: bool,
+    merge_retry: Option<MergeRetry>,
     #[cfg(test)]
     p2_integrity_max_bytes_override: Option<u64>,
 }
@@ -1019,7 +1035,7 @@ impl Default for DocumentIndex {
             flush_budget_override: FlushBudgetOverride::UseEnv,
             merge_fanin_override: MergeFaninOverride::UseEnv,
             merge_max_docs_override: MergeMaxDocsOverride::UseEnv,
-            merge_pending: false,
+            merge_retry: None,
             #[cfg(test)]
             p2_integrity_max_bytes_override: None,
         }
@@ -2447,7 +2463,11 @@ impl DocumentIndex {
     /// never more than zero sealed segments to consider either way.
     fn maybe_merge_after_seal(&mut self) -> MergeResult<()> {
         let fanin = self.resolved_merge_fanin();
-        if fanin < 2 {
+        if let Some(retry) = &self.merge_retry {
+            if fanin < 2 || retry.deferred() {
+                return Err(retry.error.clone());
+            }
+        } else if fanin < 2 {
             return Ok(());
         }
         let max_docs = self.resolved_merge_max_docs();
@@ -2458,20 +2478,31 @@ impl DocumentIndex {
             let inputs = original.get_or_insert_with(|| self.segments.clone());
             if let Err(error) = self.merge_segments_run(start, end) {
                 self.segments = std::mem::take(inputs);
-                self.merge_pending = true;
+                let delay = self
+                    .merge_retry
+                    .as_ref()
+                    .map_or(Duration::from_secs(1), |last| {
+                        (last.delay * 2).min(Duration::from_secs(60))
+                    });
+                self.merge_retry = Some(MergeRetry {
+                    error: error.clone(),
+                    retry_at: Instant::now() + delay,
+                    delay,
+                });
                 let reason = error.reason();
                 metrics::counter!("surch_merge_aborted_total", "reason" => reason).increment(1);
-                tracing::error!(%error, reason, start, end, "segment merge aborted, retaining sealed inputs");
+                tracing::error!(%error, reason, start, end, retry_in_secs = delay.as_secs(),
+                    "segment merge aborted, retaining sealed inputs");
                 return Err(error);
             }
         }
-        self.merge_pending = false;
+        self.merge_retry = None;
         Ok(())
     }
 
     /// A failed compaction must be retried before committing a generation.
     pub fn merge_pending(&self) -> bool {
-        self.merge_pending
+        self.merge_retry.is_some()
     }
 
     /// Plan segments S3: the longest run of ADJACENT, comparably-sized
@@ -2654,6 +2685,11 @@ impl DocumentIndex {
         }
         self.materialize_active_segment_terms();
         self.start_new_active_segment_if_nonempty();
+        // Compaction is optional for a budget seal. Let the caller drain
+        // its ID overlays without logging the same fault on every chunk.
+        if self.merge_retry.as_ref().is_some_and(MergeRetry::deferred) {
+            return Ok(());
+        }
         self.maybe_merge_after_seal()
     }
 
@@ -2934,7 +2970,7 @@ impl DocumentIndex {
     /// mono-segment index (tombstone-aware merge lands in S4), regardless
     /// of how many segments a prior budget flush / `_refresh` had sealed.
     pub fn clear(&mut self) {
-        self.merge_pending = false;
+        self.merge_retry = None;
         self.postings_builder = PostingsBuilder::new();
         self.prefix_disk = None;
         self.prefix_postings.clear();
