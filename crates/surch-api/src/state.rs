@@ -29,6 +29,7 @@ use surch_index::{
 use surch_search::fuzzy::{
     fuzzy_token_plan, select_top_fuzzy_terms, FuzzyQueryConfig, FuzzyTermMatch, ScoredFuzzyTerm,
 };
+use surch_types::execution::Stage;
 use zstd::bulk::{Compressor as ZstdCompressor, Decompressor as ZstdDecompressor};
 
 /// `mmap M1` (P1 du plan persistance segments + manifest, cf.
@@ -5372,6 +5373,7 @@ impl InMemoryIndex {
             } else {
                 internal_ids
                     .iter()
+                    .take_while(Stage::Hydration.continuing())
                     .filter_map(|&doc_id| {
                         // Lot C `C2`: doc_id-keyed lookups on both sides — no more
                         // detour through the public uid to re-derive a doc_id that
@@ -5437,6 +5439,7 @@ impl InMemoryIndex {
             }
             internal_ids
                 .iter()
+                .take_while(Stage::Hydration.continuing())
                 .filter_map(|&doc_id| {
                     // Lot C `C2`: doc_id-keyed lookups on both sides — no more
                     // detour through the public uid to re-derive a doc_id that
@@ -5470,6 +5473,7 @@ impl InMemoryIndex {
     fn sources_with_internal_ids(&self, internal_ids: &[u32]) -> Vec<(u32, Arc<Value>)> {
         internal_ids
             .iter()
+            .take_while(Stage::Hydration.continuing())
             .filter_map(|&doc_id| {
                 if !self.is_live_document(doc_id) {
                     return None;
@@ -5490,6 +5494,7 @@ impl InMemoryIndex {
     ) -> Vec<(u32, StoredDocument)> {
         internal_ids
             .iter()
+            .take_while(Stage::Hydration.continuing())
             .filter_map(|&doc_id| {
                 let id = self.uid_for_doc_id(doc_id)?;
                 let blob = self.blob_for_doc_id(doc_id)?;
@@ -5887,7 +5892,11 @@ impl<'a> IndexReader<'a> {
     /// id with a stored `_source`), as a bitset over `[0, next_doc_id)`.
     pub(crate) fn live_doc_bitset(&self) -> DocBitSet {
         let mut set = DocBitSet::with_len(self.data.next_doc_id);
-        for doc in self.data.live_doc_ids() {
+        for doc in self
+            .data
+            .live_doc_ids()
+            .take_while(Stage::Aggregation.continuing())
+        {
             if self.data.is_live_document(doc) {
                 set.insert(doc);
             }
@@ -5899,7 +5908,7 @@ impl<'a> IndexReader<'a> {
     /// `documents_with_internal_ids` would hydrate, as a bitset.
     pub(crate) fn live_bitset_of(&self, ids: impl IntoIterator<Item = u32>) -> DocBitSet {
         let mut set = DocBitSet::with_len(self.data.next_doc_id);
-        for doc in ids {
+        for doc in ids.into_iter().take_while(Stage::Aggregation.continuing()) {
             if self.data.is_live_document(doc) {
                 set.insert(doc);
             }
@@ -5944,6 +5953,7 @@ impl<'a> IndexReader<'a> {
         let mut values = Vec::new();
         let mut counts = Vec::new();
         for (term, count) in self.data.index.term_doc_freqs(field)? {
+            Stage::Aggregation.at(counts.len()).ok()?;
             values.push(doc_values::value_from_term(&term, kind)?);
             counts.push(count);
         }
@@ -6030,7 +6040,7 @@ impl<'a> IndexReader<'a> {
                         .for_each_subfield_value_streaming(
                             field,
                             |start, end| matched.count_in(start, end) as usize,
-                            matched.iter(),
+                            matched.iter().take_while(Stage::Aggregation.continuing()),
                             |doc, value| {
                                 let ordinal = match ordinals.get_mut(value) {
                                     Some(ordinal) => *ordinal,
@@ -6054,6 +6064,7 @@ impl<'a> IndexReader<'a> {
                         let codes: Vec<u32> = column
                             .dict()
                             .iter()
+                            .take_while(Stage::Aggregation.continuing())
                             .map(|value| {
                                 *ordinals.entry(value.to_string()).or_insert_with(|| {
                                     values.push(Value::String(value.to_string()));
@@ -6062,6 +6073,9 @@ impl<'a> IndexReader<'a> {
                             })
                             .collect();
                         for (local, &code) in column.codes().iter().enumerate() {
+                            if Stage::Aggregation.at(local).is_err() {
+                                return;
+                            }
                             if code == surch_index::document_index::SubfieldColumn::ABSENT {
                                 continue;
                             }
@@ -6081,6 +6095,7 @@ impl<'a> IndexReader<'a> {
                     std::ops::Bound::Unbounded,
                 );
                 for term in terms {
+                    Stage::Aggregation.at(values.len())?;
                     let Some(value) = doc_values::value_from_term(&term, kind) else {
                         return Ok(None);
                     };
@@ -6103,7 +6118,10 @@ impl<'a> IndexReader<'a> {
                             .map_err(|error| {
                                 crate::search::term_read_error(self.index, field, &term, error)
                             })?;
-                    for doc in docs {
+                    for (i, doc) in docs.into_iter().enumerate() {
+                        if i > 0 {
+                            Stage::Aggregation.at(i)?;
+                        }
                         if matched.contains(doc) {
                             visit(doc, ordinal);
                         }
@@ -8040,15 +8058,17 @@ impl AppState {
             .flat_map(|data| {
                 // #15: full scan re-parses each stored `_source` (admin/agg
                 // path; the hot top-K path parses only the window).
-                data.live_doc_ids().filter_map(move |doc_id| {
-                    let id = data.uid_for_doc_id(doc_id)?;
-                    let blob = data.blob_for_doc_id(doc_id)?;
-                    Some(StoredDocument {
-                        index: index.to_owned(),
-                        id: id.to_string(),
-                        source: Arc::new(parse_source_blob(&blob, &data.source_store)),
+                data.live_doc_ids()
+                    .take_while(Stage::Hydration.continuing())
+                    .filter_map(move |doc_id| {
+                        let id = data.uid_for_doc_id(doc_id)?;
+                        let blob = data.blob_for_doc_id(doc_id)?;
+                        Some(StoredDocument {
+                            index: index.to_owned(),
+                            id: id.to_string(),
+                            source: Arc::new(parse_source_blob(&blob, &data.source_store)),
+                        })
                     })
-                })
             })
             .collect()
     }
@@ -8093,6 +8113,7 @@ impl AppState {
             return Vec::new();
         };
         data.live_doc_ids()
+            .take_while(Stage::Hydration.continuing())
             .skip(from)
             .take(size)
             .filter_map(|doc_id| {
@@ -8242,7 +8263,8 @@ impl AppState {
         }
         let mut read: u64 = 0;
         let mut with_term: Vec<u32> = Vec::new();
-        for (term, doc_freq) in &terms {
+        for (slot, (term, doc_freq)) in terms.iter().enumerate() {
+            Stage::Scoring.at(slot)?;
             read = read.saturating_add(*doc_freq);
             if read > max_postings as u64 {
                 return Ok(None);
@@ -8731,8 +8753,7 @@ impl AppState {
     /// term. The slice handed to the visitor is layout-dependent: on a
     /// disk-backed dictionary it is ONE block (`BLOCK_SIZE` identifiers at
     /// most, from the walk's reused buffers), while on the RAM layout it is
-    /// the term's whole resident slice, borrowed without a copy — that slice
-    /// is already in memory, so its width costs no allocation here.
+    /// borrowed in groups of at most 4096 ids to bound cancellation latency.
     pub fn documents_for_term_scan_internal_checked(
         &self,
         index: &str,
@@ -8760,7 +8781,15 @@ impl AppState {
         let counting = crate::search_phases::counting();
         let mut accepted = Vec::new();
         let mut visited = 0_u64;
-        for term in data.index.range_terms(field, lower, upper) {
+        for (offset, term) in data
+            .index
+            .range_terms(field, lower, upper)
+            .into_iter()
+            .enumerate()
+        {
+            Stage::Expansion
+                .at(offset)
+                .map_err(|_| PostingsReadError::Cancelled)?;
             if counting {
                 visited += 1;
             }
@@ -8781,7 +8810,10 @@ impl AppState {
         }
         let mut bits: Vec<u64> = Vec::new();
         let mut postings_visited = 0_u64;
-        for term in &accepted {
+        for (offset, term) in accepted.iter().enumerate() {
+            Stage::Decode
+                .at(offset)
+                .map_err(|_| PostingsReadError::Cancelled)?;
             data.index
                 .visit_term_doc_ids_checked(field, term, |block| {
                     if counting {
@@ -9124,7 +9156,8 @@ impl AppState {
                 r0.intersect_for_each(r1, |doc_id| result.push(doc_id));
                 let mut scored: Vec<(f64, u32)> = Vec::with_capacity(result.len());
                 let (mut c0, mut c1) = (0usize, 0usize);
-                for doc_id in result {
+                for (i, doc_id) in result.into_iter().enumerate() {
+                    Stage::Scoring.at(i).ok()?;
                     let f0 = freq_at(terms[0].doc_ids, terms[0].freqs, &mut c0, doc_id);
                     let f1 = freq_at(terms[1].doc_ids, terms[1].freqs, &mut c1, doc_id);
                     let sum =
@@ -9141,6 +9174,7 @@ impl AppState {
         let mut cursors: Vec<usize> = vec![0; terms.len()];
         let mut scored: Vec<(f64, u32)> = Vec::new();
         'docs: for (driver_idx, &doc_id) in terms[0].doc_ids.iter().enumerate() {
+            Stage::Scoring.at(driver_idx).ok()?;
             let mut sum = term_contrib(&terms[0], doc_id, terms[0].freqs[driver_idx]);
             for i in 1..terms.len() {
                 let follower = &terms[i];
@@ -9285,7 +9319,8 @@ impl AppState {
 
                 let mut next_probe = 0u32;
                 let mut frequencies = vec![0u32; scoring_terms.len()];
-                'docs: loop {
+                'docs: for probe in 0.. {
+                    Stage::Scoring.at(probe).map_err(|_| ())?;
                     let doc_id = match driver_cursor.advance_to_with_status(next_probe) {
                         SegmentPostingsAdvance::Found(doc_id) => doc_id,
                         SegmentPostingsAdvance::Exhausted => break,
@@ -9486,7 +9521,8 @@ impl AppState {
             // globalement croissants — l'ordre exact de la `BTreeMap` de la
             // référence.
             let mut next_probe = 0u32;
-            loop {
+            for probe in 0.. {
+                Stage::Scoring.at(probe).ok()?;
                 let doc_id = match cursor.advance_to_with_status(next_probe) {
                     SegmentPostingsAdvance::Found(doc_id) => doc_id,
                     SegmentPostingsAdvance::Exhausted => break,
@@ -11405,7 +11441,7 @@ pub(crate) fn sorted_intersection(left: &[u32], right: &[u32]) -> Vec<u32> {
     }
     if large.len() / small.len() >= GALLOP_RATIO {
         let mut rest = large;
-        for &id in small {
+        for &id in small.iter().take_while(Stage::Decode.continuing()) {
             let position = rest.partition_point(|&candidate| candidate < id);
             rest = &rest[position..];
             match rest.first() {
@@ -11420,7 +11456,12 @@ pub(crate) fn sorted_intersection(left: &[u32], right: &[u32]) -> Vec<u32> {
         return out;
     }
     let (mut i, mut j) = (0, 0);
+    let mut visited = 0;
     while i < small.len() && j < large.len() {
+        if Stage::Decode.at(visited).is_err() {
+            return Vec::new();
+        }
+        visited += 1;
         match small[i].cmp(&large[j]) {
             std::cmp::Ordering::Less => i += 1,
             std::cmp::Ordering::Greater => j += 1,
