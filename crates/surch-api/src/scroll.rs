@@ -87,14 +87,6 @@ struct Registry {
     reaping: bool,
 }
 
-impl Registry {
-    fn expire(&mut self) {
-        let now = Instant::now();
-        self.entries
-            .retain(|_, ctx| ctx.as_ref().is_none_or(|c| c.expires_at > now));
-    }
-}
-
 #[derive(Default)]
 struct Shared {
     registry: Mutex<Registry>,
@@ -102,11 +94,34 @@ struct Shared {
 }
 
 impl Shared {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Registry> {
+        self.registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn live(&self) -> std::sync::MutexGuard<'_, Registry> {
+        let mut registry = self.lock();
+        loop {
+            let now = Instant::now();
+            let expired: Vec<_> = registry
+                .entries
+                .extract_if(|_, ctx| ctx.as_ref().is_some_and(|c| c.expires_at <= now))
+                .collect();
+            if expired.is_empty() {
+                return registry;
+            }
+            // The last reader can free an entire retired generation.
+            drop(registry);
+            drop(expired);
+            registry = self.lock();
+        }
+    }
+
     // One sleeper per nonempty table, including when HTTP traffic stops.
     fn reap(&self) {
-        let mut registry = self.registry.lock().unwrap();
         loop {
-            registry.expire();
+            let mut registry = self.live();
             if registry.entries.is_empty() && registry.opening == 0 {
                 registry.reaping = false;
                 return;
@@ -117,15 +132,18 @@ impl Shared {
                 .flatten()
                 .map(|c| c.expires_at)
                 .min();
-            registry = match next {
+            drop(match next {
                 Some(at) => {
                     self.changed
                         .wait_timeout(registry, at.saturating_duration_since(Instant::now()))
-                        .unwrap()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .0
                 }
-                None => self.changed.wait(registry).unwrap(),
-            };
+                None => self
+                    .changed
+                    .wait(registry)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            });
         }
     }
 }
@@ -138,7 +156,8 @@ pub struct ScrollTable {
 
 impl Drop for ScrollTable {
     fn drop(&mut self) {
-        self.shared.registry.lock().unwrap().entries.clear();
+        let entries = std::mem::take(&mut self.shared.lock().entries);
+        drop(entries);
         self.shared.changed.notify_one();
     }
 }
@@ -163,7 +182,7 @@ impl ScrollPage<'_> {
     }
 
     pub(crate) fn publish(mut self, ctx: ScrollContext) -> Option<String> {
-        let mut registry = self.table.shared.registry.lock().unwrap();
+        let mut registry = self.table.shared.lock();
         // A clear wins even if it raced a successful page.
         if let Some(id) = &self.id {
             registry.entries.remove(id)?;
@@ -183,17 +202,13 @@ impl Drop for ScrollPage<'_> {
         if self.committed {
             return;
         }
-        let mut registry = self.table.shared.registry.lock().unwrap();
-        if let Some(original) = self.original.take() {
-            if let Some(slot) = self.id.as_ref().and_then(|id| registry.entries.get_mut(id)) {
-                *slot = Some(original);
+        let mut registry = self.table.shared.lock();
+        if let Some(id) = &self.id {
+            if let Some(slot) = registry.entries.get_mut(id) {
+                *slot = self.original.take();
             }
         } else {
-            if let Some(id) = &self.id {
-                registry.entries.remove(id);
-            } else {
-                registry.opening -= 1;
-            }
+            registry.opening = registry.opening.saturating_sub(1);
         }
         self.table.shared.changed.notify_one();
     }
@@ -205,7 +220,7 @@ impl ScrollTable {
     }
 
     pub(crate) fn charge(&self, index: &str, bytes: u64) -> Result<Arc<Charge>, OpenSearchError> {
-        let registry = self.shared.registry.lock().unwrap();
+        let registry = self.shared.lock();
         let limit = registry
             .transient_bytes
             .or(registry.persistent_bytes)
@@ -223,8 +238,7 @@ impl ScrollTable {
     }
 
     pub(crate) fn reserve(&self, index: &str) -> Result<ScrollPage<'_>, OpenSearchError> {
-        let mut registry = self.shared.registry.lock().unwrap();
-        registry.expire();
+        let mut registry = self.shared.live();
         let limit = registry
             .transient
             .or(registry.persistent)
@@ -255,8 +269,7 @@ impl ScrollTable {
     }
 
     pub(crate) fn page(&self, id: &str) -> Option<ScrollPage<'_>> {
-        let mut registry = self.shared.registry.lock().unwrap();
-        registry.expire();
+        let mut registry = self.shared.live();
         Some(ScrollPage {
             table: self,
             id: Some(id.to_owned()),
@@ -266,18 +279,21 @@ impl ScrollTable {
     }
 
     fn clear(&self, ids: &[&str]) -> usize {
-        let mut registry = self.shared.registry.lock().unwrap();
-        registry.expire();
-        let before = registry.entries.len();
-        if ids == ["_all"] {
-            registry.entries.clear();
+        let mut registry = self.shared.live();
+        let removed: Vec<_> = if ids == ["_all"] {
+            registry
+                .entries
+                .drain()
+                .map(|(_, context)| context)
+                .collect()
         } else {
-            for id in ids {
-                registry.entries.remove(*id);
-            }
-        }
+            ids.iter()
+                .filter_map(|id| registry.entries.remove(*id))
+                .collect()
+        };
+        drop(registry);
         self.shared.changed.notify_one();
-        before - registry.entries.len()
+        removed.len()
     }
 
     #[cfg(test)]
@@ -287,8 +303,7 @@ impl ScrollTable {
 
     #[cfg(test)]
     pub(crate) fn take(&self, id: &str) -> Option<ScrollContext> {
-        let mut registry = self.shared.registry.lock().unwrap();
-        registry.expire();
+        let mut registry = self.shared.live();
         self.shared.changed.notify_one();
         registry.entries.remove(id).flatten()
     }
@@ -404,7 +419,7 @@ pub(crate) async fn update_settings(
         };
         updates.push((group, false, limit));
     }
-    let mut registry = state.scroll_table.shared.registry.lock().unwrap();
+    let mut registry = state.scroll_table.shared.lock();
     for (group, bytes, limit) in updates {
         match (group.as_str(), bytes) {
             ("persistent", true) => registry.persistent_bytes = limit,
@@ -571,6 +586,19 @@ mod tests {
         assert_eq!(table.clear(&["_all"]), 1);
         let id = slot.publish(context(Duration::from_secs(30))).unwrap();
         assert!(table.page(&id).is_some());
+    }
+
+    #[test]
+    fn review_page_drop_recovers_poisoned_registry() {
+        let table = ScrollTable::new();
+        let page = table.reserve("docs").unwrap();
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = table.shared.registry.lock().unwrap();
+            panic!("poison");
+        });
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(page)));
+        table.shared.registry.clear_poison();
+        assert!(result.is_ok());
     }
 
     #[test]
