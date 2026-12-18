@@ -11326,6 +11326,14 @@ fn validate_sort_option(field: &str, key: &str, raw: &str) -> Result<(), OpenSea
 }
 
 fn parse_sort_field_name(field: &str) -> Result<String, OpenSearchError> {
+    if matches!(field, "_geo_distance" | "_script") {
+        return Err(OpenSearchError::request(
+            StatusCode::BAD_REQUEST,
+            "parsing_exception",
+            format!("{field} sort is not supported by Surch"),
+            None,
+        ));
+    }
     if field.is_empty() {
         return Err(OpenSearchError::new(
             StatusCode::BAD_REQUEST,
