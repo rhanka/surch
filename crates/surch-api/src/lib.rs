@@ -177,6 +177,10 @@ pub fn app_router_with_state(shared: AppRouterState) -> Router {
             post(snapshot_es::routes::restore_snapshot_handler),
         )
         .route(
+            "/_snapshot/:repository/:snapshot/_restore/_status",
+            get(snapshot_es::routes::restore_status_handler),
+        )
+        .route(
             "/_snapshot/:repository/:snapshot/_status",
             get(snapshot_es::routes::snapshot_status_one_handler),
         )

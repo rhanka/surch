@@ -1097,6 +1097,7 @@ pub fn restore_snapshot(
 #[derive(Clone, Default)]
 pub struct SnapshotRepositoryRegistry {
     pub repositories: Arc<std::sync::RwLock<BTreeMap<String, RegisteredRepository>>>,
+    pub(crate) restores: Arc<std::sync::Mutex<std::collections::VecDeque<Value>>>,
 }
 
 #[derive(Clone)]

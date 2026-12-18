@@ -1670,3 +1670,41 @@ async fn recovery_raises_existing_repository_min_version_on_sealed_write() {
         manifest
     );
 }
+
+#[tokio::test]
+async fn recovery_async_integrity_failure_is_queryable() {
+    let root = TestDir::new("async-status");
+    let (repo, meta) = small_snapshot(&root).await;
+    std::fs::write(&meta, "damaged").unwrap();
+    let (router, app) = open(&root.sub("target"));
+    must(
+        &router,
+        Method::PUT,
+        "/_snapshot/r",
+        fs_repo_body(&repo, true),
+    )
+    .await;
+    must(
+        &router,
+        Method::POST,
+        "/_snapshot/r/s/_restore?wait_for_completion=false",
+        job_restore_body(TARGET),
+    )
+    .await;
+    for _ in 0..100 {
+        let status = must(
+            &router,
+            Method::GET,
+            "/_snapshot/r/s/_restore/_status",
+            Value::Null,
+        )
+        .await;
+        if status["state"] == "FAILED" {
+            assert!(status["reason"].as_str().unwrap().contains("blake3"));
+            assert!(!app.index_exists(TARGET));
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("background failure unavailable");
+}
