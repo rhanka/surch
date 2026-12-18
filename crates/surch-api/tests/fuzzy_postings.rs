@@ -633,12 +633,18 @@ async fn measure_candidates_vs_full_scan_on_200k_docs() {
 // by the top-terms rewrite must never activate its weight.
 #[tokio::test]
 async fn function_filter_uses_the_same_bounded_fuzzy_rewrite_as_search() {
-    let docs = ["dupont", "dupond", "xupont", "dupnot"]
+    let docs = ["dupont", "dupond", "xupont", "dupnot", "dxxont"]
         .map(|name| (name.to_owned(), json!({"nom": name})));
     let index = "fuzzy-weight";
     for layout in [Layout::SingleRam, Layout::MultiSegment, Layout::DiskBacked] {
         let (router, _) = build(index, layout, &docs).await;
         for (filter, expected) in [
+            // AUTO permits two edits on a six-letter term. The prefix
+            // still excludes xupont from the weighted set.
+            (
+                json!({"match":{"nom":{"query":"dupont","fuzziness":"AUTO","prefix_length":1}}}),
+                vec!["dupont", "dupond", "dupnot", "dxxont"],
+            ),
             (
                 json!({"fuzzy":{"nom":{"value":"dupont","fuzziness":1,"max_expansions":1}}}),
                 vec!["dupont"],
