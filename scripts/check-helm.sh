@@ -15,6 +15,7 @@ helm template smoke "$chart" "${values[@]}" | DIGEST="$digest" node -e '
   assert.equal(deployment.replicas, 1);
   assert.equal(deployment.strategy.type, "Recreate");
   const pod = deployment.template.spec;
+  assert.equal(pod.terminationGracePeriodSeconds, 120);
   const server = pod.containers[0];
   assert.equal(server.image, "ghcr.io/rhanka/surch@" + process.env.DIGEST);
   const volume = pod.volumes.find(v => v.persistentVolumeClaim.claimName === claim.metadata.name);
@@ -34,11 +35,12 @@ for invalid in "" "image.digest=latest" "image.digest=sha256:bad" "image.digest=
     exit 1
   fi
 done
-helm template smoke "$chart" --set-string "image.digest=$digest" --set persistence.existingClaim=recovered |
+helm template smoke "$chart" --set-string "image.digest=$digest" --set persistence.existingClaim=recovered,terminationGracePeriodSeconds=360 |
   node -e '
     const assert = require("node:assert/strict");
     const docs = require("js-yaml").loadAll(require("node:fs").readFileSync(0, "utf8"));
     assert.ok(!docs.some(d => d.kind === "PersistentVolumeClaim"));
     const pod = docs.find(d => d.kind === "Deployment").spec.template.spec;
+    assert.equal(pod.terminationGracePeriodSeconds, 360);
     assert.equal(pod.volumes[0].persistentVolumeClaim.claimName, "recovered");
   '
