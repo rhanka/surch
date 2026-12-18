@@ -346,6 +346,31 @@ async fn unmapped_sort_type_must_resolve_to_a_sortable_field() {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
+#[tokio::test]
+async fn unsortable_anonymous_mappers_fail_only_for_absent_fields() {
+    let router = deces_router().await;
+    for (ty, kind, reason) in [
+        ("percolator", "illegal_argument_exception", "Fielddata is not supported on field [__anonymous_] of type [percolator]"),
+        ("dense_vector", "mapper_parsing_exception", "Missing required parameter [dims] for field [__anonymous_]"),
+        ("join", "illegal_argument_exception", "Fielddata is not supported on field [__anonymous_] of type [join]"),
+        ("nested", "illegal_argument_exception", "Mapper for type [nested] must be a leaf field"),
+        ("geo_shape", "illegal_argument_exception", "can't sort on geo_shape field without using specific sorting feature, like geo_distance"),
+        ("geo_point", "illegal_argument_exception", "can't sort on geo_point or point field without using specific sorting feature, like geo_distance"),
+        ("rank_feature", "illegal_argument_exception", "[rank_feature] fields do not support sorting, scripting or aggregating"),
+        ("alias", "mapper_parsing_exception", "The [path] property must be specified for field [__anonymous_]."),
+    ] {
+        let (status, body) = search(&router, json!({"absent":{"unmapped_type":ty}})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{ty}: {body}");
+        assert_eq!(body["error"]["type"], "search_phase_execution_exception");
+        let cause = json!({"type":kind,"reason":reason});
+        assert_eq!(body["error"]["root_cause"][0], cause, "{ty}");
+        assert_eq!(body["error"]["failed_shards"][0]["reason"], cause);
+        let (status, body) = search(&router, json!({"NOM.raw":{"unmapped_type":ty}})).await;
+        assert_eq!(status, StatusCode::OK, "{ty}: {body}");
+        assert_eq!(body["hits"]["hits"][0]["sort"], json!(["DURAND"]));
+    }
+}
+
 // ES 7 MultiValueMode uses all numeric doc values, including duplicates.
 // [2, 2, 8] gives avg 4, sum 12 and median 2. Until the column exposes
 // that sequence, a client must be able to diagnose every refusal.

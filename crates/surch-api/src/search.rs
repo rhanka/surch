@@ -3221,20 +3221,9 @@ pub fn validate_sort_fields(
             let mut ty = mapped;
             if ty.is_none() {
                 if let Some(name) = clause.and_then(|c| c.unmapped_type.as_deref()) {
-                    ty = Some(unmapped_sort_type(name).ok_or_else(|| {
-                        let reason = match name {
-                            "object" | "nested" => {
-                                format!("Mapper for type [{name}] must be a leaf field")
-                            }
-                            _ => format!("No mapper found for type [{name}]"),
-                        };
-                        OpenSearchError::query_shard_failure(
-                            StatusCode::BAD_REQUEST,
-                            index,
-                            "illegal_argument_exception",
-                            &reason,
-                        )
-                    })?);
+                    ty = Some(
+                        unmapped_sort_type(name).ok_or_else(|| unmapped_sort_error(index, name))?,
+                    );
                 }
             }
             if let Some(clause) = clause {
@@ -11493,46 +11482,53 @@ fn parse_sort_mode(mode: &Value) -> Result<SortMode, OpenSearchError> {
     }
 }
 
+/// SearchExecutionContext builds an empty "__anonymous_" mapper before
+/// FieldSortBuilder asks for fielddata and finally constructs the sort.
+fn unmapped_sort_error(index: &str, name: &str) -> OpenSearchError {
+    let failure = |kind, reason| {
+        OpenSearchError::query_shard_failure(StatusCode::BAD_REQUEST, index, kind, reason)
+    };
+    let mapper_error = |reason| failure("mapper_parsing_exception", reason);
+    let reason = match name {
+        "object" | "nested" => format!("Mapper for type [{name}] must be a leaf field"),
+        "dense_vector" => return mapper_error("Missing required parameter [dims] for field [__anonymous_]"),
+        "alias" => return mapper_error("The [path] property must be specified for field [__anonymous_]."),
+        "token_count" => return mapper_error("Analyzer must be set for field [__anonymous_] but wasn't."),
+        "sparse_vector" => "The [sparse_vector] field type is no longer supported.".to_owned(),
+        "geo_shape" => "can't sort on geo_shape field without using specific sorting feature, like geo_distance".to_owned(),
+        "shape" => "can't sort on shape field without using specific sorting feature, like cartesian_distance".to_owned(),
+        "geo_point" | "point" => "can't sort on geo_point or point field without using specific sorting feature, like geo_distance".to_owned(),
+        "rank_feature" | "rank_features" => format!("[{name}] fields do not support sorting, scripting or aggregating"),
+        "match_only_text" => "match_only_text fields do not support sorting and aggregations".to_owned(),
+        "binary" => "Can't load fielddata on [__anonymous_] because fielddata is unsupported on fields of type [binary]. Use doc values instead.".to_owned(),
+        "histogram" => return OpenSearchError::query_shard_failure(
+            StatusCode::INTERNAL_SERVER_ERROR, index, "unsupported_operation_exception", "can't sort on the [histogram] field",
+        ),
+        "percolator" | "completion" | "search_as_you_type" | "join" | "aggregate_metric_double" =>
+            format!("Fielddata is not supported on field [__anonymous_] of type [{name}]"),
+        _ => format!("No mapper found for type [{name}]"),
+    };
+    failure("illegal_argument_exception", &reason)
+}
+
 /// ES builds the anonymous mapper only if the concrete index has no
 /// mapping. With no values to read, only the missing-value family matters.
 /// Keep the ES 7 string alias and exclude internal aliases (int, bool, array).
 fn unmapped_sort_type(name: &str) -> Option<FieldType> {
     match name {
         "date_nanos" => Some(FieldType::Date),
-        "unsigned_long" | "token_count" | "murmur3" => Some(FieldType::Long),
+        "unsigned_long" | "murmur3" => Some(FieldType::Long),
         "half_float" | "scaled_float" => Some(FieldType::Double),
-        "string"
-        | "constant_keyword"
-        | "wildcard"
-        | "ip"
-        | "version"
-        | "binary"
-        | "keyword"
-        | "flattened"
-        | "join"
-        | "alias"
-        | "completion"
-        | "percolator"
-        | "match_only_text"
-        | "search_as_you_type"
-        | "annotated-text"
-        | "integer_range"
-        | "float_range"
-        | "long_range"
-        | "double_range"
-        | "date_range"
-        | "ip_range"
-        | "geo_shape"
-        | "point"
-        | "shape"
-        | "histogram"
-        | "aggregate_metric_double"
-        | "dense_vector"
-        | "sparse_vector"
-        | "rank_feature"
-        | "rank_features" => Some(FieldType::Keyword),
+        "annotated-text" => Some(FieldType::Text),
+        "string" | "constant_keyword" | "wildcard" | "ip" | "version" | "keyword" | "flattened"
+        | "integer_range" | "float_range" | "long_range" | "double_range" | "date_range"
+        | "ip_range" => Some(FieldType::Keyword),
         _ => FieldType::from_name(name).filter(|ty| {
-            ty.as_str() == name && !matches!(ty, FieldType::Array | FieldType::Object)
+            ty.as_str() == name
+                && !matches!(
+                    ty,
+                    FieldType::Array | FieldType::Object | FieldType::GeoPoint
+                )
         }),
     }
 }
