@@ -68,7 +68,7 @@ pub fn parse_time_value(text: &str) -> Option<Duration> {
         "d" => value * 86_400.0,
         _ => return None,
     };
-    (seconds.is_finite() && seconds >= 0.0).then(|| Duration::from_secs_f64(seconds))
+    Duration::try_from_secs_f64(seconds).ok()
 }
 
 fn parse_params(params: &HealthParams) -> Result<Duration, String> {

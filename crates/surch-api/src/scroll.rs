@@ -133,6 +133,7 @@ mod tests {
 
     fn empty_request() -> SearchRequest {
         SearchRequest {
+            timeout: None,
             query: None,
             from: None,
             size: None,
