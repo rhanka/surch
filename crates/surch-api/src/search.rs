@@ -3040,7 +3040,7 @@ mod l1_fuzzy_full_scan_guard_tests {
                 json!({"nom": nom, "prenoms": prenoms, "sexe": sexe}),
             );
         }
-        state.refresh_index(&index);
+        state.refresh_index(&index).unwrap();
         (state, index)
     }
 
@@ -3149,7 +3149,7 @@ mod p2_erreur_tardive_tests {
                 json!({"title":"anchor", "category":"shared"}),
             );
         }
-        state.refresh_index(index);
+        state.refresh_index(index).unwrap();
         let request = parse_search_request(
             r#"{"query":{"bool":{"must":[{"match":{"title":"anchor"}},{"match":{"category":"shared"}}]}}}"#,
         )
@@ -15823,7 +15823,7 @@ mod c2_lecture_streamee_tests {
                 .collect();
             state.apply_document_writes(operations);
         }
-        state.refresh_index(index);
+        state.refresh_index(index).unwrap();
     }
 
     /// Corpus « deces » : `nom` porte un mot unique partagé par presque tous
@@ -15990,7 +15990,7 @@ mod c2_lecture_streamee_tests {
         for doc_id in [0usize, 1, 250, 599] {
             state.delete_document(index, &doc_id.to_string());
         }
-        state.refresh_index(index);
+        state.refresh_index(index).unwrap();
         assert!(comparer_toutes_fenetres(
             &state,
             index,
@@ -16245,7 +16245,7 @@ mod c1_terminaison_anticipee_tests {
                 .collect();
             state.apply_document_writes(operations);
         }
-        state.refresh_index(index);
+        state.refresh_index(index).unwrap();
     }
 
     /// Corpus « deces » : `nom` porte un mot partagé par presque tous les

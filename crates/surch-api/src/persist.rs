@@ -796,7 +796,7 @@ mod tests {
             let app = AppState::open_with_data_dir(&root).expect("data dir opens");
             app.create_index("old", Some(mapping.clone()), json!({}), BTreeMap::new());
             app.index_document("old", "1", json!({"CODE": "A1", "NOM": "MARTIN"}));
-            app.refresh_index("old");
+            app.refresh_index("old").unwrap();
             META_WRITE_VERSION_FOR_TEST.with(|version| version.set(META_FORMAT_VERSION));
         }
         assert_eq!(meta_version_on_disk(&root, "old"), META_FORMAT_VERSION_V3);
@@ -823,7 +823,7 @@ mod tests {
                 "2",
                 json!({"CODE": "B2", "NOM": "DURAND", "note": "x"}),
             );
-            app.refresh_index("old");
+            app.refresh_index("old").unwrap();
         }
         assert_eq!(meta_version_on_disk(&root, "old"), META_FORMAT_VERSION);
 
@@ -861,7 +861,7 @@ mod tests {
             app.index_document("old", "2", json!({"note": "second"}));
             app.index_document("old", "2", json!({"note": "updated"}));
             app.delete_document("old", "1");
-            app.refresh_index("old");
+            app.refresh_index("old").unwrap();
             META_WRITE_VERSION_FOR_TEST.with(|version| version.set(META_FORMAT_VERSION));
         }
         assert_eq!(meta_version_on_disk(&root, "old"), META_FORMAT_VERSION_V4);
@@ -889,7 +889,7 @@ mod tests {
                     }
                 ))
             );
-            app.refresh_index("old");
+            app.refresh_index("old").unwrap();
         }
         assert_eq!(meta_version_on_disk(&root, "old"), META_FORMAT_VERSION);
         let _ = fs::remove_dir_all(&root);
@@ -912,7 +912,7 @@ mod tests {
             app.index_document("live", "recreated", json!({"note": "again"}));
             // A second write on a live id is a revision, not an insert.
             app.index_document("live", "2", json!({"note": "updated"}));
-            app.refresh_index("live");
+            app.refresh_index("live").unwrap();
         }
         {
             let app = AppState::open_with_data_dir(&root).unwrap();
@@ -960,7 +960,7 @@ mod tests {
                     }
                 ))
             );
-            app.refresh_index("live");
+            app.refresh_index("live").unwrap();
         }
         {
             let app = AppState::open_with_data_dir(&root).unwrap();

@@ -80,7 +80,7 @@ fn build_fixture(state: &AppState, layout: Layout, count: usize) {
             .iter()
             .all(|result| { matches!(result, DocumentWriteResult::Applied { .. }) }));
     }
-    state.refresh_index(INDEX);
+    state.refresh_index(INDEX).unwrap();
     assert_eq!(
         state.index_segment_count(INDEX) > 1,
         segment_budget.is_some()
@@ -200,7 +200,7 @@ fn differential_random_trees_preserve_order_totals_and_score_bits() {
                     ..
                 }
             )));
-        state.refresh_index(INDEX);
+        state.refresh_index(INDEX).unwrap();
         check_random_tree_parity(&state, layout, "after deletes");
     }
 }
@@ -319,7 +319,7 @@ fn nested_date_scan_resolves_after_the_broader_sibling() {
                 ..
             }
         )));
-    state.refresh_index(INDEX);
+    state.refresh_index(INDEX).unwrap();
 
     let indices = [INDEX.to_owned()];
     // The term narrows the nested bool to one document. Main's multi-match
@@ -761,7 +761,7 @@ fn scoring_rejects_a_corrupt_df_in_a_segment_without_candidates() {
             .iter()
             .all(|result| matches!(result, DocumentWriteResult::Applied { .. })));
     }
-    state.refresh_index(INDEX);
+    state.refresh_index(INDEX).unwrap();
     drop(state);
     let state = AppState::open_with_data_dir(&dir.0).unwrap();
 
@@ -970,7 +970,7 @@ fn term_at_a_time_scoring_preserves_hit_order_totals_and_score_bits() {
             indexed += docs_per_write;
             // Four sealed segments became one, plus the empty active segment.
             assert_eq!(state.index_segment_count(INDEX), 2, "{layout} merged");
-            state.refresh_index(INDEX);
+            state.refresh_index(INDEX).unwrap();
             check_scoring_batches(&state, &mut random, layout, "after merge");
         }
         let deletes = (7..indexed)
@@ -990,7 +990,7 @@ fn term_at_a_time_scoring_preserves_hit_order_totals_and_score_bits() {
                     ..
                 }
             )));
-        state.refresh_index(INDEX);
+        state.refresh_index(INDEX).unwrap();
         assert!(state.count(INDEX) < indexed as u64);
         check_scoring_batches(&state, &mut random, layout, "after deletes");
     }
@@ -1014,7 +1014,7 @@ fn term_at_a_time_scoring_releases_all_disk_cursors_on_fallback() {
         })
         .collect();
     assert_eq!(state.apply_document_writes(writes).len(), count);
-    state.refresh_index(INDEX);
+    state.refresh_index(INDEX).unwrap();
 
     let body = json!({"query": {"bool": {
         "must": [{"term": {"label": "cat"}}],
@@ -1073,7 +1073,7 @@ fn malformed_scoring_block_returns_a_search_shard_error() {
         })
         .collect();
     assert_eq!(state.apply_document_writes(writes).len(), count);
-    state.refresh_index(INDEX);
+    state.refresh_index(INDEX).unwrap();
     drop(state);
     let state = AppState::open_with_data_dir(&dir.0).unwrap();
 

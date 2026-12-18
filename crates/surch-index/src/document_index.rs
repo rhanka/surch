@@ -4,6 +4,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
 };
+use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 use thiserror::Error;
@@ -34,6 +35,65 @@ pub enum DocumentIndexError {
     /// back before a write (detail logged; no server path in the message).
     #[error("prefix postings cannot be read back")]
     PrefixPostingsUnreadable,
+}
+
+/// Failure of one candidate merge. The sealed inputs stay available for retry.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum MergeError {
+    #[error("postings for field {field}, participant {participant}: {error:?}")]
+    Postings {
+        field: String,
+        participant: usize,
+        error: PostingsReadError,
+    },
+    #[error("cannot build or verify the merged term dictionary")]
+    Dictionary,
+    #[error("cannot encode or write merged segment")]
+    Output,
+    #[error("inconsistent segment ranges or postings order")]
+    InvalidRun,
+    #[error(transparent)]
+    Subfield(#[from] SubfieldColumnReadError),
+}
+
+impl MergeError {
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::Postings {
+                error: PostingsReadError::Io,
+                ..
+            } => "postings_io",
+            Self::Postings {
+                error: PostingsReadError::Corrupt,
+                ..
+            } => "postings_corrupt",
+            Self::Postings {
+                error: PostingsReadError::MissingCoverage,
+                ..
+            } => "postings_missing",
+            Self::Dictionary => "dictionary",
+            Self::Output => "output",
+            Self::InvalidRun => "invalid_run",
+            Self::Subfield(_) => "subfield",
+        }
+    }
+}
+
+type MergeResult<T> = std::result::Result<T, MergeError>;
+
+/// Only failed indices retain a deadline. Measure from the end of the
+/// failed attempt so a slow cascade cannot consume its own retry delay.
+#[derive(Debug, Clone)]
+struct MergeRetry {
+    error: MergeError,
+    retry_at: Instant,
+    delay: Duration,
+}
+
+impl MergeRetry {
+    fn deferred(&self) -> bool {
+        Instant::now() < self.retry_at
+    }
 }
 
 /// Lot C Phase 1 lever A: dense bit-vector backing `Segment::live_docs`.
@@ -206,6 +266,9 @@ mod subfield_segment {
         /// linked into the data directory (sealed: never appended again,
         /// reads are bounded by the descriptors).
         pub(crate) fn trim_to_written(&self) -> std::io::Result<()> {
+            if self.file.metadata()?.len() < self.next_offset {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
             if self.persistent {
                 return Ok(());
             }
@@ -269,6 +332,9 @@ mod subfield_segment {
         /// any I/O failure instead of panicking (best-effort read, see
         /// [`SubfieldColumn::materialized`]).
         pub(crate) fn read(&self, offset: u64, length: u32) -> Option<Vec<u8>> {
+            if offset.checked_add(u64::from(length))? > self.next_offset {
+                return None;
+            }
             let mut buf = vec![0u8; length as usize];
             self.file.read_exact_at(&mut buf, offset).ok()?;
             Some(buf)
@@ -483,6 +549,9 @@ pub struct DocumentIndex {
     /// tiered-merge doc-count cap, same rationale/pattern as
     /// `merge_fanin_override` — see [`MergeMaxDocsOverride`].
     merge_max_docs_override: MergeMaxDocsOverride,
+    // A budget seal can leave no dirty builder or id overlays. Persistence
+    // must still retry an aborted merge before linking any generation.
+    merge_retry: Option<MergeRetry>,
     #[cfg(test)]
     p2_integrity_max_bytes_override: Option<u64>,
 }
@@ -966,6 +1035,7 @@ impl Default for DocumentIndex {
             flush_budget_override: FlushBudgetOverride::UseEnv,
             merge_fanin_override: MergeFaninOverride::UseEnv,
             merge_max_docs_override: MergeMaxDocsOverride::UseEnv,
+            merge_retry: None,
             #[cfg(test)]
             p2_integrity_max_bytes_override: None,
         }
@@ -1067,16 +1137,8 @@ impl Segment {
     /// sealed segment's contract) and, best-effort, disk-back every column
     /// of `self.subfield_values` into ONE shared per-segment file.
     ///
-    /// Plan segments S3b: the S3 merge path (`DocumentIndex::merge_segments_run`)
-    /// no longer calls this whole method — it streams each column's
-    /// merge+spill directly (`merge_subfield_values`/
-    /// `merge_subfield_column_streamed`) instead of building a
-    /// fully-resident merged column and spilling it here afterwards; only
-    /// the per-column `SubfieldColumn::spill` call this method also uses is
-    /// reused there, as a best-effort catch-up for any ONE path that failed
-    /// to stream (see `merge_subfield_values`'s doc comment). This method
-    /// itself is now solely the ordinary seal path's
-    /// (`DocumentIndex::materialize_active_segment_terms`) producer.
+    /// Only the ordinary seal uses this method. During merge,
+    /// `merge_subfield_column_streamed` writes directly to the output.
     ///
     /// Idempotent: calling this twice on an already-sealed segment is a
     /// strict no-op — every column's `intern_index` is already empty, and
@@ -1767,10 +1829,7 @@ impl SubfieldColumn {
     /// every source's vocabulary but not yet its per-doc codes. A resident
     /// column (never spilled) returns a cheap clone of `self.dict`
     /// (already in RAM, no I/O). `None` on any I/O/decode failure — same
-    /// best-effort contract as `materialized`, but propagated as `None`
-    /// (rather than degrading to empty) so the streamed merge can fall
-    /// back to the fully-resident path for this one column instead of
-    /// silently losing values.
+    /// failure contract as `read_spilled_dict`. The merge propagates it.
     fn dict_only(
         &self,
         store: Option<&subfield_segment::SubfieldSegment>,
@@ -1810,6 +1869,9 @@ impl SubfieldColumn {
         for chunk in offsets_bytes.as_chunks::<4>().0 {
             offsets.push(u32::from_le_bytes(*chunk));
         }
+        if offsets.first() != Some(&0) || offsets.last() != Some(&disk.dict_bytes_len) {
+            return None;
+        }
         let mut dict = Vec::with_capacity(disk.dict_len as usize);
         for window in offsets.windows(2) {
             let (start, end) = (window[0] as usize, window[1] as usize);
@@ -1826,7 +1888,7 @@ impl SubfieldColumn {
         disk: SubfieldColumnDisk,
         store: &subfield_segment::SubfieldSegment,
     ) -> Option<Vec<u32>> {
-        let codes_bytes = store.read(disk.codes_base, disk.codes_len.saturating_mul(4))?;
+        let codes_bytes = store.read(disk.codes_base, disk.codes_len.checked_mul(4)?)?;
         let mut codes = Vec::with_capacity(disk.codes_len as usize);
         for chunk in codes_bytes.as_chunks::<4>().0 {
             codes.push(u32::from_le_bytes(*chunk));
@@ -2399,15 +2461,48 @@ impl DocumentIndex {
     /// or a forced `1`, which is not a merge). With budget flush unset
     /// (S1/S2 reversibility) `segments.len()` never exceeds 1, so there is
     /// never more than zero sealed segments to consider either way.
-    fn maybe_merge_after_seal(&mut self) {
+    fn maybe_merge_after_seal(&mut self) -> MergeResult<()> {
         let fanin = self.resolved_merge_fanin();
-        if fanin < 2 {
-            return;
+        if let Some(retry) = &self.merge_retry {
+            if fanin < 2 || retry.deferred() {
+                return Err(retry.error.clone());
+            }
+        } else if fanin < 2 {
+            return Ok(());
         }
         let max_docs = self.resolved_merge_max_docs();
+        // Keep only Arc handles. A later failure in a cascade also rolls
+        // back the earlier splices, without cloning the postings builder.
+        let mut original = None;
         while let Some((start, end)) = self.find_eligible_merge_run(fanin, max_docs) {
-            self.merge_segments_run(start, end);
+            let inputs = original.get_or_insert_with(|| self.segments.clone());
+            if let Err(error) = self.merge_segments_run(start, end) {
+                self.segments = std::mem::take(inputs);
+                let delay = self
+                    .merge_retry
+                    .as_ref()
+                    .map_or(Duration::from_secs(1), |last| {
+                        (last.delay * 2).min(Duration::from_secs(60))
+                    });
+                self.merge_retry = Some(MergeRetry {
+                    error: error.clone(),
+                    retry_at: Instant::now() + delay,
+                    delay,
+                });
+                let reason = error.reason();
+                metrics::counter!("surch_merge_aborted_total", "reason" => reason).increment(1);
+                tracing::error!(%error, reason, start, end, retry_in_secs = delay.as_secs(),
+                    "segment merge aborted, retaining sealed inputs");
+                return Err(error);
+            }
         }
+        self.merge_retry = None;
+        Ok(())
+    }
+
+    /// A failed compaction must be retried before committing a generation.
+    pub fn merge_pending(&self) -> bool {
+        self.merge_retry.is_some()
     }
 
     /// Plan segments S3: the longest run of ADJACENT, comparably-sized
@@ -2512,23 +2607,25 @@ impl DocumentIndex {
     /// exactly "ancien local + offset du segment dans le run", since the
     /// run's contiguity makes that offset equal to the cumulative
     /// `doc_count` of the run's earlier segments.
-    fn merge_segments_run(&mut self, start: usize, end: usize) {
+    fn merge_segments_run(&mut self, start: usize, end: usize) -> MergeResult<()> {
         let merge_started_at = std::time::Instant::now();
         let p2_integrity_budget = self.p2_integrity_budget_excluding(start..end);
         let run = &self.segments[start..end];
         let merged_doc_base = run[0].doc_base;
-        let merged_doc_count: u32 = run.iter().map(|segment| segment.doc_count).sum();
-
+        let mut next = merged_doc_base;
+        for segment in run {
+            if segment.doc_base != next {
+                return Err(MergeError::InvalidRun);
+            }
+            next = next
+                .checked_add(segment.doc_count)
+                .ok_or(MergeError::InvalidRun)?;
+        }
+        let merged_doc_count = next - merged_doc_base;
         let disk_enabled = self.resolved_postings_disk_enabled();
-        debug_assert!(
-            run.iter()
-                .all(|segment| segment.terms.disk_backed() == disk_enabled),
-            "every segment of a DocumentIndex shares the same postings-disk mode \
-             for its whole process lifetime (see `postings_disk_enabled`'s doc comment)"
-        );
         let term_dicts: Vec<&TermDictionary> = run.iter().map(|segment| &segment.terms).collect();
-        let terms = merge_term_dictionaries(&term_dicts, disk_enabled, p2_integrity_budget);
-        let field_stats = merge_field_stats(run);
+        let terms = merge_term_dictionaries(&term_dicts, disk_enabled, p2_integrity_budget)?;
+        let field_stats = merge_field_stats(run)?;
         // Plan segments S3b (design doc §S3b, "spill incrémental des
         // colonnes fusionnées pendant le merge"): unlike the S5c
         // build-then-spill pattern this replaces, `merge_subfield_values`
@@ -2537,8 +2634,8 @@ impl DocumentIndex {
         // `codes` resident) and hands back the resulting file directly —
         // no separate `seal_subfield_columns` pass needed for the paths it
         // successfully streamed.
-        let (subfield_values, subfield_segment) = merge_subfield_values(run, disk_enabled);
-        let live_docs = merge_live_docs(run, merged_doc_base);
+        let (subfield_values, subfield_segment) = merge_subfield_values(run, disk_enabled)?;
+        let live_docs = merge_live_docs(run, merged_doc_base)?;
         let merged_segment_count = run.len();
 
         let merged = Segment {
@@ -2558,6 +2655,7 @@ impl DocumentIndex {
             merged_doc_count,
             merge_started_at.elapsed(),
         );
+        Ok(())
     }
 
     /// Plan segments S2: if `postings_builder.memory_bytes()` has reached
@@ -2578,16 +2676,21 @@ impl DocumentIndex {
     /// mono-segment index (tombstone reclamation lands in S4). No-op
     /// (and therefore free — a single `OnceLock` read) when
     /// `SURCH_FLUSH_BUDGET_BYTES` is unset/0, the S1 reversibility flag.
-    pub fn maybe_flush_by_budget(&mut self) {
+    pub fn maybe_flush_by_budget(&mut self) -> MergeResult<()> {
         let Some(budget) = self.resolved_flush_budget_bytes() else {
-            return;
+            return Ok(());
         };
         if self.postings_builder.memory_bytes() < budget {
-            return;
+            return Ok(());
         }
         self.materialize_active_segment_terms();
         self.start_new_active_segment_if_nonempty();
-        self.maybe_merge_after_seal();
+        // Compaction is optional for a budget seal. Let the caller drain
+        // its ID overlays without logging the same fault on every chunk.
+        if self.merge_retry.as_ref().is_some_and(MergeRetry::deferred) {
+            return Ok(());
+        }
+        self.maybe_merge_after_seal()
     }
 
     pub fn add_document<I, K, V>(&mut self, doc_id: u32, fields: I) -> Result<()>
@@ -2852,12 +2955,13 @@ impl DocumentIndex {
     /// ([`Self::maybe_merge_after_seal`]) — no-op quand
     /// `SURCH_MERGE_FANIN=0`/forcé off, donc ce chemin reste EXACTEMENT le
     /// comportement S2 quand le merge est désactivé.
-    pub fn materialize_terms_and_finalize_postings(&mut self) {
+    pub fn materialize_terms_and_finalize_postings(&mut self) -> MergeResult<()> {
         self.materialize_active_segment_terms();
         if self.resolved_flush_budget_bytes().is_some() {
             self.start_new_active_segment_if_nonempty();
-            self.maybe_merge_after_seal();
+            self.maybe_merge_after_seal()?;
         }
+        Ok(())
     }
 
     /// Plan segments S2: `rebuild_index()` (update/delete/`set_mapping`
@@ -2866,6 +2970,7 @@ impl DocumentIndex {
     /// mono-segment index (tombstone-aware merge lands in S4), regardless
     /// of how many segments a prior budget flush / `_refresh` had sealed.
     pub fn clear(&mut self) {
+        self.merge_retry = None;
         self.postings_builder = PostingsBuilder::new();
         self.prefix_disk = None;
         self.prefix_postings.clear();
@@ -4732,7 +4837,7 @@ impl DocumentIndex {
 /// `live_docs`/`subfield_values` below.
 /// A field with no recorded length anywhere in the run (no norms) keeps an
 /// empty column (memory lot M2): offsets only matter for non-zero bytes.
-fn merge_field_stats(run: &[Arc<Segment>]) -> BTreeMap<String, FieldLengthStats> {
+fn merge_field_stats(run: &[Arc<Segment>]) -> MergeResult<BTreeMap<String, FieldLengthStats>> {
     let mut field_names: BTreeSet<&str> = BTreeSet::new();
     for segment in run {
         field_names.extend(segment.field_stats.keys().map(String::as_str));
@@ -4762,8 +4867,12 @@ fn merge_field_stats(run: &[Arc<Segment>]) -> BTreeMap<String, FieldLengthStats>
             let segment_len = segment.doc_count as usize;
             match segment.field_stats.get(field) {
                 Some(stats) => {
-                    doc_count += stats.doc_count;
-                    total_terms += stats.total_terms;
+                    doc_count = doc_count
+                        .checked_add(stats.doc_count)
+                        .ok_or(MergeError::InvalidRun)?;
+                    total_terms = total_terms
+                        .checked_add(stats.total_terms)
+                        .ok_or(MergeError::InvalidRun)?;
                     if let Some(segment_min) = stats.min_doc_len() {
                         min_doc_len = if min_doc_len == 0 {
                             segment_min
@@ -4772,11 +4881,9 @@ fn merge_field_stats(run: &[Arc<Segment>]) -> BTreeMap<String, FieldLengthStats>
                         };
                     }
                     let bytes = stats.doc_len_dense();
-                    debug_assert!(
-                        bytes.len() <= segment_len,
-                        "a sealed segment's doc_len_dense never exceeds its doc_count \
-                         (resize-on-write is bounded by the local ids merge_analyzed wrote)"
-                    );
+                    if bytes.len() > segment_len {
+                        return Err(MergeError::InvalidRun);
+                    }
                     if !any_length {
                         continue;
                     }
@@ -4802,7 +4909,7 @@ fn merge_field_stats(run: &[Arc<Segment>]) -> BTreeMap<String, FieldLengthStats>
             },
         );
     }
-    merged
+    Ok(merged)
 }
 
 /// Plan segments S3b (`docs/paper/design-segments-pic-borne-2026-07-05.md`
@@ -4826,22 +4933,14 @@ fn merge_field_stats(run: &[Arc<Segment>]) -> BTreeMap<String, FieldLengthStats>
 /// source-by-source codes pass, `append()`ed directly — never a resident
 /// `Σ doc_count`-sized `codes` array) — a successfully streamed column's
 /// resulting [`SubfieldColumn`] is already spilled (`dict`/`codes` empty)
-/// the moment it lands in `merged`. `disk_enabled == false` (or a failed
-/// [`SubfieldSegment::try_new`], or a per-PATH streaming failure — a
-/// source unreadable, an `append` I/O error) falls back to
-/// [`merge_subfield_column_resident`] (the historical resident
-/// union-dict/remap-codes body) for that one path, then gets one more
-/// best-effort [`SubfieldColumn::spill`] attempt via the SAME output file
-/// (mirrors [`Segment::seal_subfield_columns`]'s per-column loop) — so a
-/// rare failure degrades to "this one path pays the old O(run docs)
-/// transient", never to data loss or a panic.
-fn merge_subfield_values(
-    run: &[Arc<Segment>],
-    disk_enabled: bool,
-) -> (
+/// the moment it lands in `merged`. If no spill file can be created, use
+/// the checked resident merge. An unreadable source always aborts.
+type MergedColumns = (
     BTreeMap<String, SubfieldColumn>,
     Option<Arc<SubfieldSegment>>,
-) {
+);
+
+fn merge_subfield_values(run: &[Arc<Segment>], disk_enabled: bool) -> MergeResult<MergedColumns> {
     let mut paths: BTreeSet<&str> = BTreeSet::new();
     for segment in run {
         paths.extend(segment.subfield_values.keys().map(String::as_str));
@@ -4855,37 +4954,21 @@ fn merge_subfield_values(
 
     let mut merged = BTreeMap::new();
     for path in paths {
-        let streamed = store
-            .as_mut()
-            .and_then(|store| merge_subfield_column_streamed(run, path, store));
-        let mut column = match streamed {
-            Some(column) => column,
-            None => merge_subfield_column_resident(run, path),
+        let mut column = match store.as_mut() {
+            Some(store) => merge_subfield_column_streamed(run, path, store)?,
+            None => merge_subfield_column_resident(run, path)?,
         };
         column.finalize();
         merged.insert(path.to_string(), column);
     }
+    let any_spilled = merged.values().any(|column| column.disk.is_some());
+    Ok((merged, store.filter(|_| any_spilled).map(Arc::new)))
+}
 
-    // Best-effort catch-up: any path that fell back to the resident
-    // merge above (streaming failed, or was never attempted for that
-    // path) still gets ONE spill attempt via the SAME shared file — the
-    // exact per-column loop `Segment::seal_subfield_columns` runs for a
-    // freshly-sealed (non-merge) segment.
-    let mut any_spilled = false;
-    if let Some(store) = store.as_mut() {
-        for column in merged.values_mut() {
-            if column.disk.is_some() || (!column.dict.is_empty() && column.spill(store)) {
-                any_spilled = true;
-            }
-        }
+fn column_error(path: &str) -> SubfieldColumnReadError {
+    SubfieldColumnReadError {
+        field_path: path.to_owned(),
     }
-
-    let subfield_segment = if any_spilled {
-        store.map(Arc::new)
-    } else {
-        None
-    };
-    (merged, subfield_segment)
 }
 
 /// Plan segments S3b: the historical (pre-S3b) resident merge body for
@@ -4896,31 +4979,39 @@ fn merge_subfield_values(
 /// would be wrong the moment two source segments assigned the same code
 /// to two DIFFERENT values). Kept as the fallback [`merge_subfield_values`]
 /// uses when the streamed path ([`merge_subfield_column_streamed`]) is
-/// unavailable (`disk_enabled == false`) or fails for this one path.
+/// unavailable (disk disabled or no output file).
 ///
 /// A SOURCE segment's own column may already be disk-spilled — `pread`s
-/// go through [`SubfieldColumn::materialized`], called ONCE PER SOURCE
+/// go through [`SubfieldColumn::materialized_result`], called ONCE PER SOURCE
 /// SEGMENT (a bulk read, not one per doc) before the per-doc loop below
 /// reads it, so this never pays one `pread` per value even when merging
 /// already-spilled sources.
-fn merge_subfield_column_resident(run: &[Arc<Segment>], path: &str) -> SubfieldColumn {
+fn merge_subfield_column_resident(run: &[Arc<Segment>], path: &str) -> MergeResult<SubfieldColumn> {
     let mut column = SubfieldColumn::default();
     let mut run_offset: u32 = 0;
     for segment in run {
         if let Some(source) = segment.subfield_values.get(path) {
-            let materialized = source.materialized(segment.subfield_segment.as_deref());
-            for local in 0..segment.doc_count {
-                if let Some(value) = materialized.get(local) {
-                    column.set(run_offset + local, value.to_string());
+            let materialized =
+                source.materialized_result(segment.subfield_segment.as_deref(), path)?;
+            if materialized.codes.len() > segment.doc_count as usize {
+                return Err(column_error(path).into());
+            }
+            for (local, &code) in materialized.codes.iter().enumerate() {
+                if code != SubfieldColumn::ABSENT {
+                    let value = materialized
+                        .dict
+                        .get(code as usize)
+                        .ok_or_else(|| column_error(path))?;
+                    column.set(run_offset + local as u32, value.to_string());
                 }
             }
         }
         run_offset += segment.doc_count;
     }
-    column
+    Ok(column)
 }
 
-/// Plan segments S3b: best-effort STREAMED merge+spill of ONE sub-field
+/// Plan segments S3b: STREAMED merge+spill of ONE sub-field
 /// `path`'s column across `run`, appending DIRECTLY into `store` — never
 /// materializes the merged column's `codes` (the run's `Σ doc_count`, the
 /// diagnosed transient) as one resident array.
@@ -4951,26 +5042,21 @@ fn merge_subfield_column_resident(run: &[Arc<Segment>], path: &str) -> SubfieldC
 ///    one `pread` over the whole span and cannot tell it was written in
 ///    several calls.
 ///
-/// Returns `None` on ANY failure (a source's dict/codes unreadable, or an
-/// `append` I/O error) — [`merge_subfield_values`] then falls back to
-/// [`merge_subfield_column_resident`] for this path only. Bytes may
-/// already have been appended to `store` before a failure — wasted disk
-/// space, never referenced by any descriptor, same best-effort contract
-/// as `postings::persist_or_keep_term_directory`. Also returns `None`
-/// (not a failure) when the path has no values in `run` at all — matches
-/// [`SubfieldColumn::spill`]'s "nothing to gain" no-op guard.
+/// No retry through a lossy reader after a failed read or write.
 fn merge_subfield_column_streamed(
     run: &[Arc<Segment>],
     path: &str,
     store: &mut subfield_segment::SubfieldSegment,
-) -> Option<SubfieldColumn> {
+) -> MergeResult<SubfieldColumn> {
     // Pass 1: union dict + per-source remap tables.
     let mut dict_column = SubfieldColumn::default();
     let mut remaps: Vec<Option<Vec<u32>>> = Vec::with_capacity(run.len());
     for segment in run {
         match segment.subfield_values.get(path) {
             Some(source) => {
-                let dict = source.dict_only(segment.subfield_segment.as_deref())?;
+                let dict = source
+                    .dict_only(segment.subfield_segment.as_deref())
+                    .ok_or_else(|| column_error(path))?;
                 let mut remap = Vec::with_capacity(dict.len());
                 for value in dict {
                     remap.push(dict_column.intern(String::from(value)));
@@ -4981,11 +5067,12 @@ fn merge_subfield_column_streamed(
         }
     }
     if dict_column.dict.is_empty() {
-        return None;
+        // Still validate that all source codes are ABSENT.
+        return merge_subfield_column_resident(run, path);
     }
     let dict_len = dict_column.dict.len() as u32;
     let (dict_offsets_base, dict_bytes_base, dict_bytes_len) =
-        write_subfield_dict_header(&dict_column.dict, store)?;
+        write_subfield_dict_header(&dict_column.dict, store).ok_or(MergeError::Output)?;
 
     // Pass 2: stream each source's own codes, remapped, appended directly.
     let mut codes_base: Option<u64> = None;
@@ -4997,12 +5084,15 @@ fn merge_subfield_column_streamed(
                     .subfield_values
                     .get(path)
                     .expect("a remap was only built above when this source's path is present");
-                let source_codes = source.codes_only(segment.subfield_segment.as_deref())?;
+                let source_codes = source
+                    .codes_only(segment.subfield_segment.as_deref())
+                    .ok_or_else(|| column_error(path))?;
                 translate_source_codes(&source_codes, segment.doc_count, remap)
+                    .ok_or_else(|| column_error(path))?
             }
             None => vec![SubfieldColumn::ABSENT; segment.doc_count as usize],
         };
-        let base = append_codes_chunk(&translated, store)?;
+        let base = append_codes_chunk(&translated, store).ok_or(MergeError::Output)?;
         if codes_base.is_none() {
             codes_base = Some(base);
         }
@@ -5010,9 +5100,9 @@ fn merge_subfield_column_streamed(
     }
     let codes_base =
         codes_base.unwrap_or_else(|| dict_bytes_base.saturating_add(u64::from(dict_bytes_len)));
-    let codes_len = u32::try_from(codes_len).ok()?;
+    let codes_len = u32::try_from(codes_len).map_err(|_| MergeError::Output)?;
 
-    Some(SubfieldColumn {
+    Ok(SubfieldColumn {
         dict: Vec::new(),
         codes: Vec::new(),
         intern_index: HashMap::new(),
@@ -5079,28 +5169,21 @@ fn write_subfield_dict_header(
 /// the [`SubfieldColumn::ABSENT`] sentinel itself, both translate to
 /// `ABSENT` (never looked up in `remap`), matching
 /// [`merge_subfield_column_resident`]'s "absent stays absent" semantics.
-/// An out-of-range code (would only happen if `remap` and `source_codes`
-/// disagree on the source's own dict size — never reachable given both
-/// are derived from the SAME source column) degrades to `ABSENT` rather
-/// than panicking.
-fn translate_source_codes(source_codes: &[u32], doc_count: u32, remap: &[u32]) -> Vec<u32> {
-    let mut out = Vec::with_capacity(doc_count as usize);
-    for local in 0..doc_count {
-        let code = source_codes
-            .get(local as usize)
-            .copied()
-            .unwrap_or(SubfieldColumn::ABSENT);
-        let translated = if code == SubfieldColumn::ABSENT {
-            SubfieldColumn::ABSENT
-        } else {
-            remap
-                .get(code as usize)
-                .copied()
-                .unwrap_or(SubfieldColumn::ABSENT)
-        };
-        out.push(translated);
+/// A non-sentinel code outside the dictionary is corruption.
+fn translate_source_codes(source_codes: &[u32], doc_count: u32, remap: &[u32]) -> Option<Vec<u32>> {
+    if source_codes.len() > doc_count as usize {
+        return None;
     }
-    out
+    let mut out = Vec::with_capacity(doc_count as usize);
+    for &code in source_codes {
+        out.push(if code == SubfieldColumn::ABSENT {
+            code
+        } else {
+            *remap.get(code as usize)?
+        });
+    }
+    out.resize(doc_count as usize, SubfieldColumn::ABSENT);
+    Some(out)
 }
 
 /// Plan segments S3b: append one source's already-remapped `codes` chunk
@@ -5130,15 +5213,22 @@ fn append_codes_chunk(codes: &[u32], store: &mut subfield_segment::SubfieldSegme
 /// S3 carries no tombstones yet, so this is a pure concatenation: no
 /// doc_id is ever dropped or deduplicated (a run's segments cover
 /// disjoint doc_id ranges by construction).
-fn merge_live_docs(run: &[Arc<Segment>], merged_doc_base: u32) -> LiveDocsBitset {
+fn merge_live_docs(run: &[Arc<Segment>], merged_doc_base: u32) -> MergeResult<LiveDocsBitset> {
     let mut merged = LiveDocsBitset::default();
     for segment in run {
         let offset = segment.doc_base - merged_doc_base;
+        let before = merged.count();
         for local in segment.live_docs.iter() {
+            if local >= segment.doc_count {
+                return Err(MergeError::InvalidRun);
+            }
             merged.insert(local + offset);
         }
+        if merged.count() - before != segment.live_docs.count() {
+            return Err(MergeError::InvalidRun);
+        }
     }
-    merged
+    Ok(merged)
 }
 
 /// Plan segments S3 observability: emit one `tracing::debug!` per
@@ -5761,7 +5851,7 @@ mod tests {
                 &mapping,
             )
             .expect("docs 0-1");
-        index.maybe_flush_by_budget();
+        index.maybe_flush_by_budget().unwrap();
         index
             .add_documents_with_mapping_deferred(
                 [
@@ -5771,7 +5861,7 @@ mod tests {
                 &mapping,
             )
             .expect("docs 2-3");
-        index.materialize_terms_and_finalize_postings();
+        index.materialize_terms_and_finalize_postings().unwrap();
         (index, mapping)
     }
 
@@ -5854,7 +5944,7 @@ mod tests {
                 )
                 .expect("document");
         }
-        index.materialize_terms_and_finalize_postings();
+        index.materialize_terms_and_finalize_postings().unwrap();
 
         let set = index
             .term_prefix_doc_set("tag", "ab")
@@ -5888,11 +5978,11 @@ mod tests {
         index
             .add_documents_with_mapping_deferred([(0, [("body", "commun")])], &mapping)
             .expect("premier segment");
-        index.maybe_flush_by_budget();
+        index.maybe_flush_by_budget().unwrap();
         index
             .add_documents_with_mapping_deferred([(1, [("body", "commun")])], &mapping)
             .expect("second segment");
-        index.materialize_terms_and_finalize_postings();
+        index.materialize_terms_and_finalize_postings().unwrap();
 
         let metrics = index.postings_p2_integrity_metrics();
         assert!(
@@ -5957,14 +6047,14 @@ mod tests {
         index
             .add_documents_with_mapping_deferred(first_segment, &mapping)
             .expect("premier segment large");
-        index.maybe_flush_by_budget();
+        index.maybe_flush_by_budget().unwrap();
         index
             .add_documents_with_mapping_deferred(
                 [(first_segment_postings, [("BODY", "commun")])],
                 &mapping,
             )
             .expect("second segment");
-        index.materialize_terms_and_finalize_postings();
+        index.materialize_terms_and_finalize_postings().unwrap();
         index
     }
 
@@ -5995,9 +6085,9 @@ mod tests {
             index
                 .add_documents_with_mapping_deferred(docs, &mapping)
                 .expect("batch");
-            index.maybe_flush_by_budget();
+            index.maybe_flush_by_budget().unwrap();
         }
-        index.materialize_terms_and_finalize_postings();
+        index.materialize_terms_and_finalize_postings().unwrap();
         index
     }
 
@@ -6121,17 +6211,17 @@ mod tests {
         index
             .add_documents_with_mapping_deferred([(next, [("NAME", "martyn")])], &mapping)
             .expect("add");
-        index.materialize_terms_and_finalize_postings();
+        index.materialize_terms_and_finalize_postings().unwrap();
         let after = index.fuzzy_terms("NAME", &query);
         assert!(after.iter().any(|hit| hit.term == "martyn"), "{after:?}");
         assert_eq!(after, index.fuzzy_terms_segment_walks("NAME", &query));
 
         // Budget flush (new segment), then another term.
-        index.maybe_flush_by_budget();
+        index.maybe_flush_by_budget().unwrap();
         index
             .add_documents_with_mapping_deferred([(next + 1, [("NAME", "mart")])], &mapping)
             .expect("add");
-        index.materialize_terms_and_finalize_postings();
+        index.materialize_terms_and_finalize_postings().unwrap();
         let after_flush = index.fuzzy_terms("NAME", &query);
         assert!(
             after_flush.iter().any(|hit| hit.term == "mart"),
@@ -6197,8 +6287,8 @@ mod tests {
             index
                 .add_documents_with_mapping_deferred([(doc as u32, [("NAME", *name)])], &mapping)
                 .expect("add");
-            index.maybe_flush_by_budget();
-            index.materialize_terms_and_finalize_postings();
+            index.maybe_flush_by_budget().unwrap();
+            index.materialize_terms_and_finalize_postings().unwrap();
             let hits = check(&index);
             assert!(
                 hits.iter().any(|hit| hit.term == *name),
@@ -6213,13 +6303,13 @@ mod tests {
         check(&right);
         left.add_documents_with_mapping_deferred([(100, [("NAME", "martyx")])], &mapping)
             .expect("add");
-        left.materialize_terms_and_finalize_postings();
+        left.materialize_terms_and_finalize_postings().unwrap();
         assert!(check(&left).iter().any(|hit| hit.term == "martyx"));
         assert!(!check(&right).iter().any(|hit| hit.term == "martyx"));
         right
             .add_documents_with_mapping_deferred([(100, [("NAME", "martyy")])], &mapping)
             .expect("add");
-        right.materialize_terms_and_finalize_postings();
+        right.materialize_terms_and_finalize_postings().unwrap();
         assert!(check(&right).iter().any(|hit| hit.term == "martyy"));
         assert!(!check(&left).iter().any(|hit| hit.term == "martyy"));
 
@@ -6349,7 +6439,7 @@ mod tests {
                 &IndexMapping::default(),
             )
             .unwrap();
-        index.materialize_terms_and_finalize_postings();
+        index.materialize_terms_and_finalize_postings().unwrap();
         let targets = [0, 3 * block_size];
         assert_eq!(
             index.probe_term_doc_ids("body", "dense", &targets),
@@ -6390,7 +6480,7 @@ mod tests {
                 &IndexMapping::default(),
             )
             .unwrap();
-        index.materialize_terms_and_finalize_postings();
+        index.materialize_terms_and_finalize_postings().unwrap();
 
         for batch_first in [true, false] {
             let mut term = index.term_frequency_cursor("body", "dense").unwrap();
@@ -6431,7 +6521,7 @@ mod tests {
                 &IndexMapping::default(),
             )
             .unwrap();
-        index.materialize_terms_and_finalize_postings();
+        index.materialize_terms_and_finalize_postings().unwrap();
         assert_eq!(index.postings_p2_integrity_metrics().integrity_pages, 0);
 
         let ((), work) = PostingsDecodeWork::measure(|| {
@@ -6461,7 +6551,7 @@ mod tests {
                 &IndexMapping::default(),
             )
             .unwrap();
-        index.materialize_terms_and_finalize_postings();
+        index.materialize_terms_and_finalize_postings().unwrap();
         let scattered = [0, BLOCK_SIZE as u32, (2 * BLOCK_SIZE) as u32];
         let (hits, work) =
             PostingsDecodeWork::measure(|| index.probe_term_doc_ids("body", "dense", &scattered));
@@ -6656,24 +6746,24 @@ mod tests {
         index
             .add_documents_with_mapping_deferred([(0, [("NOM", "Dupont")])], &mapping)
             .expect("doc 0");
-        index.maybe_flush_by_budget();
+        index.maybe_flush_by_budget().unwrap();
         assert_eq!(
             index.segment_count(),
             1,
             "a huge budget must not flush mid-ingestion"
         );
-        index.materialize_terms_and_finalize_postings();
+        index.materialize_terms_and_finalize_postings().unwrap();
         assert_eq!(index.segment_count(), 2, "refresh sealed generation 1");
 
         index
             .add_documents_with_mapping_deferred([(1, [("NOM", "Dupré")])], &mapping)
             .expect("doc 1");
-        index.materialize_terms_and_finalize_postings();
+        index.materialize_terms_and_finalize_postings().unwrap();
         assert_eq!(index.segment_count(), 3, "refresh sealed generation 2");
 
         // A refresh with NOTHING written in between must not push a
         // useless empty segment.
-        index.materialize_terms_and_finalize_postings();
+        index.materialize_terms_and_finalize_postings().unwrap();
         assert_eq!(index.segment_count(), 3, "empty delta seals nothing");
 
         assert_eq!(index.doc_ids(), vec![0, 1]);
@@ -6701,13 +6791,13 @@ mod tests {
                 &mapping,
             )
             .expect("docs 0-1");
-        index.maybe_flush_by_budget();
+        index.maybe_flush_by_budget().unwrap();
         assert_eq!(
             index.segment_count(),
             1,
             "budget off: maybe_flush_by_budget must be a strict no-op"
         );
-        index.materialize_terms_and_finalize_postings();
+        index.materialize_terms_and_finalize_postings().unwrap();
 
         assert_eq!(
             index.segment_count(),
@@ -6779,9 +6869,9 @@ mod tests {
                     &mapping,
                 )
                 .unwrap_or_else(|err| panic!("doc {doc_id} should index: {err:?}"));
-            index.maybe_flush_by_budget();
+            index.maybe_flush_by_budget().unwrap();
         }
-        index.materialize_terms_and_finalize_postings();
+        index.materialize_terms_and_finalize_postings().unwrap();
         (index, mapping)
     }
 
@@ -6831,9 +6921,9 @@ mod tests {
                 index
                     .add_documents_with_mapping_deferred([(doc_id, fields)], &mapping)
                     .expect("doc indexes");
-                index.maybe_flush_by_budget();
+                index.maybe_flush_by_budget().unwrap();
             }
-            index.materialize_terms_and_finalize_postings();
+            index.materialize_terms_and_finalize_postings().unwrap();
             index
         };
         let merged = build(3);
@@ -7172,7 +7262,7 @@ mod tests {
             streamed.disk.is_some(),
             "a successful streamed merge must produce an already-spilled column"
         );
-        let resident = merge_subfield_column_resident(run, "NOM.raw");
+        let resident = merge_subfield_column_resident(run, "NOM.raw").unwrap();
         assert!(
             resident.disk.is_none(),
             "the resident fallback must produce a RAM column (nothing to \
@@ -7218,7 +7308,7 @@ mod tests {
                     )
                     .unwrap_or_else(|err| panic!("doc {doc_id}: {err:?}"));
             }
-            index.materialize_terms_and_finalize_postings();
+            index.materialize_terms_and_finalize_postings().unwrap();
             index
         };
 
@@ -7405,7 +7495,7 @@ mod tests {
                     .add_documents_with_mapping_deferred([(doc_id, fields)], &mapping)
                     .expect("doc indexes");
             }
-            index.materialize_terms_and_finalize_postings();
+            index.materialize_terms_and_finalize_postings().unwrap();
             index
         };
         let layouts: Vec<(&str, DocumentIndex)> = vec![
@@ -7495,7 +7585,7 @@ mod tests {
                 )
                 .expect("doc indexes");
         }
-        index.materialize_terms_and_finalize_postings();
+        index.materialize_terms_and_finalize_postings().unwrap();
         assert!(
             index.segments[0]
                 .subfield_values
@@ -7601,7 +7691,7 @@ mod tests {
                 .add_documents_with_mapping_deferred([(doc_id, [("NOM", "Dupont")])], &mapping)
                 .expect("doc indexes");
         }
-        index.materialize_terms_and_finalize_postings();
+        index.materialize_terms_and_finalize_postings().unwrap();
         let segment = &index.segments[0];
         let column = segment
             .subfield_values
@@ -7656,7 +7746,7 @@ mod tests {
                 )
                 .expect("doc indexes");
         }
-        index.materialize_terms_and_finalize_postings();
+        index.materialize_terms_and_finalize_postings().unwrap();
         assert!(
             index.segments[0]
                 .subfield_values
@@ -7740,7 +7830,7 @@ mod tests {
                     .add_documents_with_mapping_deferred([(doc_id, fields)], &mapping)
                     .expect("doc indexes");
             }
-            index.materialize_terms_and_finalize_postings();
+            index.materialize_terms_and_finalize_postings().unwrap();
             index
         };
 

@@ -413,7 +413,7 @@ mod tests {
                     )
                     .unwrap_or_else(|err| panic!("doc {doc_id}: {err:?}"));
             }
-            index.materialize_terms_and_finalize_postings();
+            index.materialize_terms_and_finalize_postings().unwrap();
             index
         };
 
