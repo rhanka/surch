@@ -1,32 +1,30 @@
 # Surch Global Plan
 
-Updated 2026-12-16 for the CPU lot sequence merged through PR #48, PR #49
-and PR #51 (`89f893a`): Lot 0b served-path accounting, Lot 6a verified
-per-block postings visitor and Lot 4a certified lexical range column, with
-Lot 6b (PR #50) parked as a draft. Base-images packaging, Elasticsearch 7
-write-surface and bench-script portability work stand as recorded through
-PR #45 (`df87a22`), and CPU Lot 5c/5d merged on 2026-12-15 as PR #41
-(`f4451bd`). Earlier track entries retain their original evidence.
+Updated 2026-12-18. Local `main` and `origin/main` are at PR #56
+(`61255bb`). B0 is on `plans-finalisation`. **Production cutover is
+NO-GO.** Run K reached 2.92× P1 throughput but only 1.87× the ES matched
+rows per CPU-second on `_msearch`. Run L on `6f21b85` has owner approval.
+Results are expected around 2026-12-18 07:30 UTC.
 
-This is the live conductor plan for Surch. It tracks the repo by the
-official tracks A-E and points to branch-level plans under `plan/`.
+**Remaining work** is the share of executable leaf tasks still open
+across each track in this file and the [finalisation plan](plan/finalisation.md#ordered-lots).
+The totals include completed work in collapsed sections. Following
+[AGENTS.md](AGENTS.md), divide open leaves by total leaves and round to
+the nearest five percentage points. A tilde marks lots that still need
+to be broken down.
 
-Rules for maintaining this file are in `AGENTS.md`. This file is the
-global status source; branch files carry executable detail.
+| Track | PLAN.md leaves | Additional finalisation leaves | Open / total | Remaining | Open lots |
+|---|---:|---:|---:|---:|---|
+| A | 36 | 3 | 3 / 39 | ~10% | A2, A3, A4 |
+| B | 17 | 2 | 1 / 19 | ~5% | B1 |
+| C | 23 | 3 | 2 / 26 | ~10% | C2, C3 |
+| D | 20 | 3 | 3 / 23 | ~15% | D1, D2, D3 |
+| E | 38 | 1 | 1 / 39 | ~5% | E1 |
 
-## Tracking Rules
-
-- [x] Track reporting follows A-E:
-  - A: perf / optimisation
-  - B: test automation / perf reporting
-  - C: ops / packaging / snapshots
-  - D: matchID
-  - E: infra K8s / poc-k8s
-- [x] Branch-level plans live under `plan/*.md`.
-- [x] `% reste` is derived from unchecked leaf checkboxes in this file
-  plus the referenced branch plan when finer detail exists.
-- [ ] Keep this file updated whenever a branch status, merge status, or
-  delivery gate changes.
+A1 appears in both plans and counts once under Track A. The conditional
+A4 decision remains open. The counts exclude two parent checkboxes each
+in B and C, D's historical note on the obsolete oracle run and E's three
+process and workstation rules. All finalisation lots in D and E remain open.
 
 ## Conductor Iteration Contract
 
@@ -50,87 +48,49 @@ single-threaded status loops advanced too little per user turn.
 
 ## Branch Index
 
-- [x] `main`: current integration branch.
-- [x] `wp/a-optim`: Track A long branch, head `30a7b32`;
-  delivered lots tracked in `plan/wp-a-optim.md` (closed at `c5980ad`,
-  branch kept for history). Track A perf is **rouvert** for follow-ups
-  in `plan/wp-a-perf-followups.md`: TREC-COVID bulk scaling, skip
-  lists on the codec path, next Block-Max WAND step, and the
-  historical A-replay-1/2/3 line (delegated to
-  `plan/perf-replay-wp-a-algo-ledger.md`).
-- [ ] `wp/b-test-auto`: Track B long branch, head `65fc759`;
-  detailed plan: `plan/wp-b-test-auto.md`.
-- [ ] `wp/c-ops`: Track C long branch, head `2625edd`;
-  detailed plan: `plan/wp-c-ops.md`.
-- [ ] `wp/d-matchid`: Track D long branch, head `9e0e6b3`;
-  detailed plan: `plan/wp-d-matchid.md`.
-- [ ] `main` infra lane: Track E lives on `main` for now;
-  detailed plan: `plan/main-infra.md`.
-- [ ] Objective F (scientific perf write-up): lives on `main`;
-  detailed plan: `plan/wp-f-perf-paper.md`.
-- [ ] MVP matchID (owner order 2026-11-15): Surch replaces Elasticsearch
-  in matchID on a node half the memory; lives on `main`; detailed plan:
-  `plan/mvp-matchid.md`. This is the priority line.
-- [ ] Search CPU and execution: completed lots are on `main` through
-  `89f893a`, including Lots 0b, 6a and 4a; Lots 5c and 5d merged on
-  2026-12-15 as PR #41 (`f4451bd`), Lot 6b is parked as draft PR #50, and
-  PR #39 stays draft. Detailed plans:
-  [CPU per request](plan/cpu-per-request.md) and
-  [search execution](plan/exec-lot.md).
-- [ ] Packaging base images: merged on `main` through PR #42 and PR #45,
-  with the bench-driver stage and the next digest still open. Detailed
-  plan: `plan/base-images.md`.
-- [ ] Elasticsearch 7 write compatibility: PR #43 merged on `main`, PR #44
-  open on a persistence format change. Detailed plan:
-  `plan/es7-write-compat.md`.
+Integration is on `main`. The long branches provide historical evidence
+for [wp/a-optim](plan/wp-a-optim.md) (`30a7b32`),
+[wp/b-test-auto](plan/wp-b-test-auto.md) (`65fc759`),
+[wp/c-ops](plan/wp-c-ops.md) (`2625edd`) and
+[wp/d-matchid](plan/wp-d-matchid.md) (`9e0e6b3`).
+[Infrastructure](plan/main-infra.md) lives on `main`.
 
 ## MVP matchID - Priority Line (2026-11-15)
 
-Exit criteria agreed with the matchid session: 29.3 M docs under cgroup
-caps 4.5 GiB memory and 1 CPU core, `deces_v2` parity gate vs ES 8.6.1,
-search p95 and bulk-link throughput measured against ES under the same
-caps, S3 restore time and artefact size measured.
+The unchanged matchID backend must run on one reproducible release.
+The [MVP history](plan/mvp-matchid.md) records indexed search, the
+`deces_v2` oracle, persistent reopen, segment snapshots, alias swap and
+Lucene scoring on `main`. The available corpus has 28,917,511 documents.
 
-- [x] L0 — Plans refreshed (`plan/mvp-matchid.md`).
-- [ ] L1 — Fuzzy / `function_score` / `range` / `geo_distance` served from
-  the index instead of a full document scan (blocker).
-- [ ] L2 — `deces_v2` contract and ES 8.6.1 oracle gate.
-- [ ] L3 — 29.3 M campaign under the target caps, ES vs Surch.
-- [ ] L4 — Monthly reload path (build → S3 → restore rename → alias).
-- [ ] L5 — Double run / multi-engine bench with matchid (owner order
-  2026-11-15: ES, Postgres, DuckDB, Surch; byte-identical responses).
-- [ ] L6 — Persistent index: Surch restarts empty today (blocker).
-- [ ] L7 — Lucene score parity for the byte-identical bar: f32 ES 8.6.1
-  `LegacyBM25Similarity` (keeps `(k1+1)`), Lucene boolean sums, fuzzy
-  blended rewrite, `function_score`, Java-float `_score` text — on branch
-  `worktree-agent-a3c9adc9e9b4682ab` (`07264ec`, not merged); ES gate
-  (`docs/wp-d-matchid/l7-score-parity-gate.md`) and tie-order reindex open.
-- [x] Migration blockers found by the matchID replays fixed on main:
-  out-of-window date prefixes (PR #29, `55c56be`) and keyword field sort
-  (PR #30, `1fd9812`); run E done (Surch memory floor 1536 MiB vs ES
-  6144 MiB), its aggregation killer fixed (PR #32, `b3b79e2`); candidate
-  image with matchid (`plan/mvp-matchid.md`).
-- [ ] Owner target from 2026-12-13, measured on the real mix: at least
-  2x Elasticsearch throughput within SLO at equal resources, or a
-  smallest qualifying envelope priced at no more than 0.5x Elasticsearch
-  using vCPU and GiB costs. Either path requires per-route p95 at or below
-  Elasticsearch, zero parity gaps and zero OOMs. The previous 1.2x
-  thresholds remain the A/B stop thresholds.
+Release qualification requires ≥2× sustainable throughput at equal
+resources or ≤0.5× the minimum qualifying ES cost including vCPU and RAM.
+CSV independently requires ≥2× matched rows per CPU-second. Every route
+must meet ES p95 with zero OOMs, no unexplained discrepancies and stable
+SciFact quality. Recovery and owner acceptance remain open.
 
 ## Track A - Perf / Optimisation
 
-Lot 5d walks postings term-at-a-time for scored fuzzy disjunctions and is
-open as PR #41. Lot 5c reproduced the expensive fuzzy-only shape, with 73%
-of CPU spent probing postings. Lots 0b, 6a and 4a then merged through
-`89f893a`: served-path accounting, a verified per-block postings visitor,
-and a certified lexical column for restricted ranges, while Lot 6b stays a
-parked draft. The [CPU plan](plan/cpu-per-request.md)
-records the ordered follow-ups, measurements and release benchmark gate.
-Track A needs decomposition before a remaining percentage can be
-calculated: the open leaves span the Lot 5d merge gate, the E3-E10
-execution queue, P1a, P2, P3 and the historical Lot 4 replay, so no
-percentage is published here. Older P2/P3 external gates are still
-grouped together.
+[CPU lots](plan/cpu-per-request.md) merged through #55. The
+[execution plan](plan/exec-lot.md) feeds A2 cancellation and A3 request,
+scroll and cache lifecycle work. A4 depends on the remaining measured
+cost. E1 owns open-load qualification.
+
+- [x] PR #41 (`f4451bd`) merged Lots 5c/5d. Term-at-a-time fuzzy scoring
+  cut mean CPU 26% on kiri with 920/920 parity. It supersedes #39.
+- [x] PR #48 (`1de2930`) added served-path accounting, #49 (`b906f67`)
+  added the verified postings visitor and #51 (`89f893a`) added certified
+  lexical ranges (Lots 0b, 6a and 4a).
+- [x] PR #53 (`631a416`) delivered adaptive fuzzy union (Lot 6b),
+  superseding #50. PR #54 (`77f8027`) delivered score demand,
+  `track_scores` and sort options (Lot 3).
+- [x] A1, PR #55 (`6f21b85`), drives all-required `should` conjunctions
+  from the cheapest side. Local kiri ABBA against `77f8027` at 1 CPU
+  and 28.9 M documents cut CPU 33% on 292 generated `_msearch` bodies
+  and 36% on nested MSM. Median and slow-26 were neutral, frozen Surch
+  parity 920/920. VM evidence is separate.
+
+<details>
+<summary>Earlier performance evidence</summary>
 
 Surch ingested the **full 171 k TREC-COVID corpus `1.54x` faster than
 OpenSearch**
@@ -149,7 +109,7 @@ follow-ups live in `plan/wp-a-perf-followups.md`; the cumulative
 historical replay line lives in
 `plan/perf-replay-wp-a-algo-ledger.md`.
 
-### Current CPU and execution work
+### Earlier CPU and execution work
 
 - [x] PR #34 (`fb05b83`) merged CPU Lot 1 and Lot 0: cost-led conjunction
   and per-phase counters.
@@ -170,70 +130,6 @@ historical replay line lives in
   279 ms with Lot 1 and 27 ms with Lots 1 and 2. The median sample mean
   was about 26–33 ms depending on host load. See the
   [CPU evidence](plan/cpu-per-request.md#evidence) for all families.
-- [x] PR #48 (`1de2930`) merged CPU Lot 0b, served-path accounting: the
-  `surch_search_path_total{path}` counter and its fallback reasons record
-  which path served each request, while the per-phase counters stay behind
-  `SURCH_PHASE_METRICS`, default off. The first version cost 10-17% on the
-  range and `.raw`-sort families; with `SURCH_PHASE_METRICS` unset, the
-  served path is back at main level on the 26 slow requests (main
-  80.8/86.1/87.2 ms against 83.1/76.5/81.6 ms). Attribution put postings
-  decode plus canonical validation at the top, and showed that most
-  `rawsort` requests are served by the score-sorted path
-  (`topk_exact_bool`), not by the keyword-sort path.
-- [x] PR #49 (`b906f67`) merged CPU Lot 6a, a verified per-block postings
-  visitor with the canonical check fused into the block walk and streamed
-  doc-id unions. DeepSeek review GO and a Muse Wonder full review GO. The
-  26 slow requests fell from 75.9/76.6/75.4 to 55.6/55.3/56.0 ms (-27%),
-  range plus `rawsort` from 161 to 104 ms (-36%), fuzziness plus `rawsort`
-  from 122 to 93 ms (-24%), and the median sample from 19.4/19.9 to
-  16.4/16.5 ms (-16%).
-- [x] PR #51 (`89f893a`) merged CPU Lot 4a, a certified lexical
-  `RangeOrdinalMap` answering a restricted range from the `.raw` column.
-  Muse review returned NO-GO on a P0 false negative, because the
-  certificate did not validate the `.raw` column itself after a RAM merge;
-  `61fce7d` fixed it and the Muse closure returned GO. Range plus
-  `rawsort` fell from 113/107/106 to 86/78 ms (about -20%), with the
-  median sample neutral.
-- [x] Cumulative sequence since `main` `9c182b0`, release images over the
-  28.9 M-document `deces` bench volume at 1 CPU, cgroup CPU per request in
-  alternated ABBA passes with 920/920 response parity against `main` on
-  the load corpus: the 26 slow requests went from about 80 to about 52 ms
-  of CPU, and the median sample from about 19.6 to about 17 ms.
-- [ ] PR #41 merges CPU Lot 5d on `lot5c-fuzzy-profile`: term-at-a-time
-  postings walk for scored fuzzy disjunctions, round 2 sharing one block
-  directory per term and segment and releasing batch cursors on fallback.
-  GPT review returned NO-GO on round 1 for a memory P1, then closure GO
-  on round 2 together with a DeepSeek closure GO; CI green. Release
-  harness CPU 603.9 -> 38.3 ms, and the partial ABBA (2 of 4 passes, host
-  load 33-47) shows mean CPU 27.3 -> 20.7 ms. Merge is gated on the full
-  ABBA with host load and the 920-case parity, both of which need the
-  bench index copied to the kiri Docker engine (host moved to kiri, copy
-  throttled to 20 MB/s, alone under `~/.kiri/fleet.lock`, gated on at
-  least 62 GB free).
-- [ ] PR #39 (draft, Lot 5/5b) is superseded by Lot 5d; close it after
-  PR #41 merges.
-- [ ] PR #50 (Lot 6b) stays a parked draft: after two fixes (quadratic
-  merges, then a dense threshold silently lowered to `N/512`) it gains 9%
-  on the slow fuzziness plus `rawsort` shape (91 to 83 ms) but regresses
-  the traffic-weighted median family fuzziness plus prefix plus `rawsort`
-  by 3% (17.9 to 18.5 ms) against Lot 6a, so it is not merged.
-- [ ] Follow up on the unbounded fuzzy filter in `function_score` and
-  permissive segment merge with corrupt source segments.
-- [ ] Complete E3–E7, E8b, E9 and E10 in the execution plan; that queue is
-  unchanged since PR #38.
-- [ ] Lot 3: an explicit score request keeps scoring observable on a
-  field-sorted path, while a sort-only request skips it.
-- [ ] Lot 4b: ordinal top-K on the Lot 4a certified lexical column, which
-  now answers restricted ranges (`89f893a`).
-- [ ] Design CPU Lots 3 and 4b in the ChatGPT web lane (GPT-6.2 Extra
-  High) now that Lots 6a, 4a and the parked 6b carry measurements, then
-  run release A/B/B/A with host load recorded and the next matchID VM
-  benchmark.
-- [ ] Remove the flaky time bound in `search_cost_led_tests.rs`,
-  `reopened_disk_scoring_skips_dense_required_postings`.
-- [ ] latf harness: read `surch_dbg_range_regime_total` so a bench run
-  reports which range regime (`ordinal` or `source_verify`) serves a
-  restricted shape.
 
 ### Earlier performance work
 
@@ -299,8 +195,8 @@ historical replay line lives in
   `docs/ops/bench-reports/2026-05-25-lot3-bmw-skiplist-K8s/`. Kept,
   not claimed as a latency win — benefit regime (large corpora)
   needs a latency harness (Objective F F-gap-4).
-- [ ] Follow-up Lot 4 — Historical A-replay-1/2/3 promotion, owned by
-  `plan/perf-replay-wp-a-algo-ledger.md`.
+- Historical A-replay-1/2/3 promotion is deferred in
+  [the replay ledger](plan/perf-replay-wp-a-algo-ledger.md).
 - [x] Record a current perf + quality guardrail for the complete hot path:
   `docs/ops/bench-reports/track-a-performance-ledger.md` summarizes
   search latency, bulk, quality, RSS/memory, disk, and SLO axes with
@@ -328,44 +224,27 @@ historical replay line lives in
   `26202652997`, `26203320060`, and `26204062094` passed with
   artifacts `7126549971`, `7126727126`, and `7126979242`; report
   `docs/ops/bench-reports/2026-05-21-A-replay-current-main-61a13f-insee-K8s/`.
-- [ ] Keep future Track A optimisation commits tied to a promoted perf
-  report and an update to the Track A performance ledger.
-- [ ] P1a — `bool.must` direct single-pass exact : route stricte de deux
-  `match` vers le scoring fusionné `must`, sans élargir le chemin `should`.
-  Plan et gates externes : `plan/p1a-bool-must-direct.md`.
-- [ ] P2 — parcours checked des postings disque et multi-segments, avec
-  repli intégral sur erreur, `df` global et compteurs de blocs. Développement
-  livré localement, correction de revue de robustesse et harnais de mesure
-  contrebalancé intégré localement ; le protocole apparie désormais la
-  configuration CPU observée plutôt que de figer une taille d'hôte impossible
-  avec ses caps mémoire. Les quatre phases chaudes restent fail-closed ; cold
-  est diagnostique, le steal est local à chaque phase et le ratio de blocs est
-  un résultat distinct de la validité. P3 remplace localement les trois copies
-  résidentes par des digests BLAKE3-256 de pages de `TermEntry` et répertoire,
-  avec repli checked intégral ; ses gates externes mémoire/latence restent
-  ouvertes. Le harnais P3 prépare désormais le témoin match sur des `NOM`
-  disjoints, avant tout bool, et conserve les états P3/mémoire/cgroup par
-  phase ; la prochaine preuve reste la campagne externe A/B/C. Gates externes
-  détaillées dans `plan/p2-segmented-postings.md`.
-  La correction versionnée de re-revue verrouille la bijection des neuf runs,
-  la matrice du gate et le smoke v4 ; toute publication reste bloquée jusqu'à
-  la gate externe. Le smoke v4 a néanmoins révélé un arrêt avant mesure sur
-  une variable locale non liée; Fix4 sépare les déclarations, corrige aussi
-  le tableau replay vide sous Bash 4.3 et versionne la régression du vrai
-  pilote sans Docker/VM, mais ne vaut pas encore une CI ni un smoke externe
-  vert. Le job CI de Fix4 a échoué avant le smoke : son checkout
-  `fetch-depth: 1` ne contenait pas les SHA A/B/C que le vrai pilote archive.
-  Fix5 reproduit ce code 1 muet dans un clone superficiel, demande désormais
-  l'historique complet au seul job P3 et imprime les diagnostics capturés ; la
-  CI externe de ce correctif reste requise. Le pin C demeure `d0accd6`, donc aucune fraîcheur jemalloc
-  issue de HEAD n'est revendiquée par la campagne contractuelle. La réduction
-  M3 est ratifiée dans `.remote/p3-campagne-plan.md` : seules RSS/RssAnon et
-  cache fichier sont décisionnels; jemalloc reste diagnostique.
+
+The [P1a](plan/p1a-bool-must-direct.md) and
+[P2/P3](plan/p2-segmented-postings.md) plans retain the external
+measurement requirements for historical claims.
+
+</details>
 
 ## Track B - Test Automation / Perf Reporting
 
-Reste estime: 0% (Lot 4 closed; bonus paired-RSS replay closed via
-`docs/ops/bench-reports/2026-05-23-ndcg-gate-7Gi-RSS-K8s/`).
+B0 reconciles the branch plans and the release queue. B1 remains open
+because closed-loop throughput and serial CSV batches cannot establish
+production capacity or concurrent CPU efficiency. The benchmark lane owns
+the reproducible report and explicit SLO verdict.
+
+- [x] PR #52 (`b326c37`) dropped the flaky wall-clock assertion in the
+  reopened disk scoring test and corrected PR #41 status.
+- [x] Historical paired RSS replay and Lot 4 are complete. Evidence is in
+  `docs/ops/bench-reports/2026-05-23-ndcg-gate-7Gi-RSS-K8s/`.
+
+<details>
+<summary>Earlier benchmark and reporting evidence</summary>
 
 - [x] Bench plumbing exists:
   `scripts/bench/run-pair.sh`, `scripts/bench/rss-sample.sh`,
@@ -418,24 +297,33 @@ Reste estime: 0% (Lot 4 closed; bonus paired-RSS replay closed via
     TREC-COVID is now a real cross-engine baseline (Surch NDCG@10
     `0.4750` vs OpenSearch `0.4902`, Surch trails by `-3.1%`),
     SciFact stays the active acceptance gate.
-- [ ] Bonus: replay `ndcg-gate` on `b9faefe` (RSS sampler wired) to
-  drop `RSS: not captured by current harness` from the Track A
-  ledger SciFact / TREC-COVID rows.
 - [x] Quota-unblocked `ndcg-gate` was dispatched and promoted
   (`poc-k8s` live quota `1500m/1Gi`, `4500m/6Gi`; run
   `26157480132`).
 
+</details>
+
 ## Track C - Ops / Packaging / Snapshots
 
-Reste estime: ~20% (base: 22 open leaf checkboxes of 102 across this file,
-[wp-c-ops.md](plan/wp-c-ops.md), [base-images.md](plan/base-images.md) and
-[es7-write-compat.md](plan/es7-write-compat.md); this file alone reads 3 of
-23). Lots 1-4 of the snapshot and release line are closed on `main`; Lot 4
-(`75a7b35`) ships `scripts/verify-release.sh` and
-`docs/ops/release-verification.md` to replay signing + SBOM + image GHCR
-verification fail-closed from a release tag. The image base, the
-bench-driver stage and the Elasticsearch 7 write surface are the open
-leaves.
+C1 merged in PR #56 (`61255bb`). Segment merges now abort on input read
+or decode failures and preserve the previous generation (P0 integrity).
+Muse approved the fixes after an initial NO-GO. CI passed and all 920
+cases matched pre-merge `main` on the 28.9 M document benchmark volume.
+See the [C1 review and tests](plan/finalisation.md#baseline-evidence-and-merge-status).
+C2 covers immutable packaging and persistent deployment. C3 covers
+full-scale S3 restore, restart and timed rollback.
+
+- [x] [ES7 writes](plan/es7-write-compat.md) merged as #43 (`cbbee40`)
+  and #44 (`5e240ce`), including conditional writes and persisted
+  `_version` and `_seq_no` in META 5 with formats 2–4 readable.
+- [x] [Base images](plan/base-images.md) include #42 and #45, runtime
+  digest `f09262d6` in #46 (`23ee7f7`) and curl probes in #47 (`9c770e5`).
+  The builder and bench driver still need immutable pins under C2.
+- [x] Persistence (`8504241`), snapshot v2 with restore rename (`a65add8`)
+  and release verification (`75a7b35`) shipped on `main`.
+
+<details>
+<summary>Earlier packaging and snapshot evidence</summary>
 
 - [x] PR #42 (`54cfa38`) puts the `runtime` image on the owner's hardened
   base `ghcr.io/rhanka/base/cc:glibc`, pinned by digest from
@@ -449,22 +337,12 @@ leaves.
   (`$EPOCHREALTIME`, `/proc` `VmRSS`, `LC_ALL=C`, NDCG awk reduction
   without libm, constants at `1e-15`), which prepares the bench-driver
   move to `base/toolbox-bash`. DeepSeek review GO.
-- [ ] Move the bench-driver stage onto `base/toolbox-bash` once the
-  base-images pipeline publishes it (after `rhanka/base-images` PR #6:
-  toolbox plus `bash >= 5` and `libgcc`).
-- [ ] Bump `base/cc` to the next `rollout.json` digest in a separate
-  commit.
 - [x] PR #43 (`cbbee40`) gives document writes Elasticsearch 7
   auto-generated ids: `_bulk` index/create and `POST /{index}/_doc`
   without `_id` receive a 20-character time-based URL-safe base64 id,
   while update and delete without an id fail with
   `action_request_validation_exception`. DeepSeek review GO, and no impact
   on matchID `deces` indexing, which sets `_id` to the UID.
-- [ ] PR #44 unifies the Elasticsearch 7 response shape across every
-  document write and persists real `_version`/`_seq_no` (META format 5,
-  reads format 4 and older). A 1 000-item explicit-id `_bulk` response
-  grows `+211 %` in bytes for `+6.8 ms` wall. CI green; GPT review pending
-  on the persistence format change.
 - [x] Docker, Helm, release, signing, and SBOM work landed.
 - [x] Snapshot and SLM work started on `wp/c-ops`.
 - [x] SLM policy API merged on `main`.
@@ -505,29 +383,27 @@ leaves.
   cosign + SBOM CycloneDX + image GHCR runtime/bench.
 - [x] Preserve a minimal path to inspect failing snapshot runs.
 
+</details>
+
 ## Track D - matchID
 
-The current [MVP plan](plan/mvp-matchid.md#december-performance-qualification)
-records run G, two merged matchID fixes and the next Elasticsearch VM
-comparison; runs H and I carry the CPU, throughput, `_msearch` and
-tie-equivalent parity state below. Track D needs decomposition before a
-remaining percentage can be calculated across the MVP and Phase 4 queues.
+[MVP qualification](plan/mvp-matchid.md#december-performance-qualification)
+uses ES 8.6.1 for backend behaviour. D1 closes oracle exclusions, D2
+covers compatibility gaps and D3 requires unchanged-backend acceptance.
+The [older Phase 4 queue](plan/wp-d-matchid-phase4.md) is historical.
 
-The Elasticsearch 7 write surface is read here only for its matchID
-impact: PR #43 auto-generated document ids leave `deces` indexing
-untouched because matchID sets `_id` to the UID, and PR #44 must be
-re-checked against the same path before it merges. See the
-[write-compat plan](plan/es7-write-compat.md).
+- [x] ES oracle runs `47535237651` (backend 17/17, dynamic mapping
+  16/16) and `47930390204` (errors 37/37) passed those suites.
+- [x] J (`89f893a`) reached 3.04× P1 throughput, warm Surch/ES CPU
+  0.38 / 0.20 at P1 / P2 and 1.89× `_msearch` efficiency.
+- [x] K (`77f8027`) reached 2.92× P1 throughput, warm CPU 0.39 / 0.21
+  and 1.87× `_msearch` efficiency. Six batches used 14.67 s vs ES
+  27.50 s CPU. The 2× target requires about 6.3% less Surch CPU.
+  Ingest was 14,183 vs ES 13,442 docs/s with a 4.83 GB peak.
+  J and K both passed 292/292 with verified ties treated as equivalent.
 
-B1 oracle phase closed. Phase 4 widening is tracked in
-`plan/wp-d-matchid-phase4.md`. A10 write-time
-sub-field fan-out landed (`0ea5218`+`3e764d7`+`f9470a5`) and kept
-matchID parity (b1-oracle `26404122287`: 30/30, 0 divergence,
-promoted as `docs/ops/bench-reports/2026-05-25-b1-oracle-A10-ES861-K8s/`).
-Remaining Phase 4 lots: A1/A13 multi-field + edge_ngram, A7 runtime
-dates, A2 geo widening, A5 scoring widening, A6/A13 keyword-prefix,
-A12 composite (consuming A10's `.raw`/`.norm` in sort/agg), B2
-deces_v2. Tracked in that file.
+<details>
+<summary>Earlier VM and parity evidence</summary>
 
 - [x] PR #33 (`692a7b4`) merged on GPT review GO. The whole-index
   constant-score shortcut serves the empty `function_score` shape with
@@ -540,8 +416,6 @@ deces_v2. Tracked in that file.
   was down 4%, within noise. Elasticsearch parity is a separate gate.
 - [x] PR #43 (`cbbee40`) auto-generated document ids have no matchID
   impact: `deces` indexing sets `_id` to the UID.
-- [ ] Re-check PR #44 (`_version`/`_seq_no` persisted in META format 5)
-  against the `deces` indexing path before it merges.
 - [x] Run G, cold VM pass: traffic-weighted Surch/Elasticsearch CPU was
   0.60 at 2.5 CPU / 8 GiB and 0.54 at 2 CPU / 4 GiB. Surch had zero OOMs
   at 2 CPU / 2 GiB. The warm passes are invalid because the harness left
@@ -558,15 +432,7 @@ deces_v2. Tracked in that file.
   index 9, the first tie group cut by `from`, so it is probable but
   unverified. Strict parity stays indicative only, and the decision is
   that tie-equivalent parity is the reference parity.
-- [ ] Re-measure `_msearch` bulk matching on `main` `89f893a` with a
-  matchID run, against the `x2` target that run H left at `x1.36`.
-- [ ] Compare nested `minimum_should_match`, low-selectivity fuzzy and
-  bulk CSV `_msearch` shapes in the next cache-disabled matchID VM run.
-
-- [x] A10 write-time sub-field fan-out (`.raw`/`.norm` stored at
-  index time) landed; B1 parity preserved (b1-oracle 30/30). The
-  query-side consumption (sort/agg on `.raw` without source-scan)
-  is the A1/A12 follow-up.
+- [x] A10 sub-field fan-out kept B1 parity (30/30, run `26404122287`).
 
 - [x] Intake flow exists under `docs/wp-d-matchid/incoming/`,
   `decisions/`, and `gap-analysis.md`.
@@ -593,6 +459,8 @@ deces_v2. Tracked in that file.
   pre-correction oracle image; it is no longer the active matchID target
   and must not be used as final D parity proof.
 
+</details>
+
 ## Track E - Infra K8s / poc-k8s
 
 `ci-k8s` retired on 2026-11-16. The GitHub runner hosts `es-oracle`,
@@ -600,9 +468,12 @@ and the matchID session carries heavy benchmarks on the VM bench.
 Kapsule serves matchID production. The [infra plan](plan/main-infra.md)
 records the VM diagnostics and preserves historical Kubernetes evidence.
 
-- [ ] Support executor E10 qualification under open load on the matchID
-  VM bench. Capture cold-pass `io.stat` and include 2 CPU / 2 GiB as
-  specified in the [matchID plan](plan/mvp-matchid.md#december-performance-qualification).
+E1 covers executor E10 on temporary matchID VMs. The
+[qualification protocol](plan/finalisation.md#gates-and-proofs) includes
+paired open load, overload, disconnect, cold-start and teardown evidence.
+The design audit recorded green CI `49915677490` and image build
+`49915677907` at the earlier baseline and PR #55 CI `49962307511` at
+`e90f0ef`. These runs do not establish oracle coverage at `6f21b85`.
 
 ### Process and workstation rules
 
@@ -618,7 +489,8 @@ records the VM diagnostics and preserves historical Kubernetes evidence.
   `/dev/null`; cargo lanes run under a 400 % CPU quota with
   `RUST_TEST_THREADS=4`.
 
-### Historical Kubernetes evidence
+<details>
+<summary>Historical Kubernetes evidence</summary>
 
 - [x] Former infra surface included `.github/workflows/ci-k8s.yml`,
   `deploy/k8s/jobs/` and `docs/ops/k8s-ci.md`.
@@ -731,14 +603,12 @@ records the VM diagnostics and preserves historical Kubernetes evidence.
   report Job `Complete=True`.
 - [x] Turn `make bench-k8s` into a real entry point.
 
+</details>
+
 ## Objective F - Scientific perf write-up
 
-Reste estime: ~10% for the current Track A/F5 readout (F1/F2/F4/F5
-closed for the available workloads; remaining proof is the 28M `deces`
-scale run plus any future historical toggles that the paper chooses to
-claim). Goal: turn the replayed Surch optimisation evaluations into a
-publishable scientific article. Detailed plan + gap analysis:
-`plan/wp-f-perf-paper.md`.
+Paper work is deferred outside release qualification. The
+[paper plan](plan/wp-f-perf-paper.md) retains the historical scope.
 
 - [x] Feasibility assessed and current Track A/F5 readout finalized as
   an engineering performance report. Recent lots are cleanly
@@ -755,8 +625,9 @@ publishable scientific article. Detailed plan + gap analysis:
   (`2026-05-25-F2-insee-3rep-K8s/`: Surch median
   `1.5/4.1/8.4/40.6 ms` vs OS `4.0/12.2/26.3/223.1 ms`, `2.7–3.1x`
   faster).
-- [~] F3 — historical optimisation isolation switched from impossible
-  old-SHA replay to forward toggles on `perf-isolation`: WAND/MaxScore,
+- [ ] F3 — Complete isolation for any further individual claims.
+  Historical optimisation isolation switched from old-SHA replay
+  to forward toggles on `perf-isolation` for WAND/MaxScore,
   LRU cache, top-K/lazy hydration measured; remaining historical family
   only matters if the final paper claims those optimisations one-by-one.
 - [x] F4 — additional workloads delivered for the first draft:
@@ -766,41 +637,11 @@ publishable scientific article. Detailed plan + gap analysis:
   `docs/paper/draft.md` with four-axis scorecard, optimisation
   trajectory, rendered SVG figures under `docs/paper/figures/`, caveats,
   and final A+F5 performance summary.
-- [ ] F6 — next scale proof: run full `deces` 28M indexation ES/Surch
-  and report duration, throughput, RSS, final doc count, and failure
-  mode under the same no-cheat rules. **Preflight 2026-06-01**:
-  direct dispatch is blocked because matchID `surch-eval-perf.yml`
-  is still a 1.36M/dev workflow (`FILES_TO_PROCESS=deaths.txt.gz`,
-  dev bucket, no expected-count/RSS/failure-mode gate). Last safe
-  1.36M proof: matchID run `26704547454` (`surch-eval`
-  `25894cf8`) shows Surch bulk `90.33 s` vs ES `120.40 s`;
-  engine p50 `1.1 ms` vs ES `2.4 ms`; tail still behind
-  (`p95/p99` Surch `10.7/14.1 ms` vs ES `5.7/8.2 ms`). Required
-  before 28M: patch matchID workflow/script for full/prod inputs,
-  fail-closed `docs == count == expected_count`, RSS capture,
-  human `summary.md`, machine JSON artifacts, and a runner/remote
-  shape that is not the default 2-vCPU GitHub runner.
+- [ ] F6 — Assess full-scale VM results for publication with comparable
+  caps, exact counts, throughput, duration, RSS and failure modes. Run K
+  supersedes the June 1.36 M preflight as the operational ingest record.
 
-## Delivery Finalities
-
-- [ ] Track A finality: measurable search/index performance gains
-  without quality regression.
-- [ ] Track B finality: replayable, comparable benchmark reporting with
-  explicit SLO verdicts.
-- [x] Track C finality: release and snapshot paths verified end to
-  end. Release verifier `scripts/verify-release.sh` shipped in
-  `75a7b35`; snapshot REST + SLM retention + S3/MinIO restore
-  e2e all on `main`.
-- [ ] Track D finality: matchID parity proven against Elasticsearch 8.6.1,
-  not only Surch HEAD.
-- [ ] Track E finality: GitHub oracle runs and matchID VM benchmarks
-  preserve diagnostics for parity and heavy-load qualification.
-- [~] Objective F finality: current Track A/F5 readout is publishable as
-  an engineering performance report for the available workloads; the
-  remaining frontier is the 28M `deces` scale proof before claiming full
-  production-scale parity.
-
-## Hors-track maintenance
+## Maintenance outside tracks
 
 - [ ] Dependabot demo deps: 4 moderate alerts on
   `demo/package-lock.json` (Svelte / @sveltejs/kit / svelte / cookie,
