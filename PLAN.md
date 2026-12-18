@@ -1,7 +1,7 @@
 # Surch Global Plan
 
-Updated 2026-12-18. Local `main` and `origin/main` include PR #55
-(`6f21b85`). B0 is on `plans-finalisation`. **Production cutover is
+Updated 2026-12-18. Local `main` and `origin/main` are at PR #56
+(`61255bb`). B0 is on `plans-finalisation`. **Production cutover is
 NO-GO.** Run K reached 2.92× P1 throughput but only 1.87× the ES matched
 rows per CPU-second on `_msearch`. Run L on `6f21b85` has owner approval.
 Results are expected around 2026-12-18 07:30 UTC.
@@ -301,12 +301,13 @@ the reproducible report and explicit SLO verdict.
 
 ## Track C - Ops / Packaging / Snapshots
 
-C1 covers the P0 segment merge integrity issue. PR #56 on
-`storage-merge-integrity` (`926a64a`) has **review GO, CI pending**.
-Implementation is checked in [finalisation](plan/finalisation.md).
-Local `origin/main` does not yet contain the merge. C2 covers immutable
-packaging and persistent deployment. C3 covers full-scale S3 restore,
-restart and timed rollback.
+C1 merged in PR #56 (`61255bb`). Segment merges now abort on input read
+or decode failures and preserve the previous generation (P0 integrity).
+Muse approved the fixes after an initial NO-GO. CI passed and all 920
+cases matched pre-merge `main` on the 28.9 M document benchmark volume.
+See the [C1 review and tests](plan/finalisation.md#baseline-evidence-and-merge-status).
+C2 covers immutable packaging and persistent deployment. C3 covers
+full-scale S3 restore, restart and timed rollback.
 
 - [x] [ES7 writes](plan/es7-write-compat.md) merged as #43 (`cbbee40`)
   and #44 (`5e240ce`), including conditional writes and persisted

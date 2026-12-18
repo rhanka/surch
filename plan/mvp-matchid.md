@@ -1073,5 +1073,8 @@ frozen Surch reference. Elasticsearch parity is a separate comparison.
 
 - [x] L0, indexed search, response and analysis changes, aliases,
   persistence, snapshots and scoring are on `main` as recorded above.
-- [x] PRs #53–55 landed through `6f21b85`. Open acceptance work is
-  tracked in [finalisation](finalisation.md).
+- [x] PRs #53–55 landed through `6f21b85`.
+- [x] C1 merged in PR #56 (`61255bb`). Segment merges now fail closed.
+  Parity against pre-merge `main` stayed at 920/920 on the 28.9 M document
+  benchmark volume. [Finalisation](finalisation.md) records the review,
+  tests and open acceptance gates.
