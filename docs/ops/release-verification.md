@@ -22,12 +22,18 @@ A rehearsal cannot validate the real key or keyless workflow identity.
 ## What gets released
 
 Wait for `docker-build.yml` to succeed on the exact commit before tagging
-it. Main pushes and manual branch builds publish `sha-<full commit>`
-(amd64 and arm64) and `bench-sha-<full commit>` (amd64). The smoke job
-runs the driver's help command and probes the runtime by digest.
-The driver is a benchmark tool outside the signed release.
+it. Main pushes and manual branch builds publish the runtime
+`sha-<full commit>` and driver `bench-sha-<full commit>` for **linux/amd64**
+only. The smoke job runs the driver's help command and probes the runtime
+by digest. The driver is a benchmark tool outside the signed release.
 
-Only a successful main push records the smoke-tested runtime index in
+`IMAGE_PLATFORMS` in [docker-build.yml](../../.github/workflows/docker-build.yml)
+sets the platform list for both images. Kapsule and the OVH benchmark VMs
+use amd64. To restore arm64, add a native arm64 runner, extend the list
+and update `scripts/check-release-workflows.sh`. Avoid QEMU for Rust
+compilation. The five standalone binary targets are independent of this list.
+
+Only a successful main push records the smoke-tested runtime digest in
 the immutable Actions artifact `release-candidate-<sha>` (90 days or
 the repository retention limit). Tag within this window. On a version
 tag such as `v1.2.3`, `release.yml` requires a unique successful main
@@ -35,7 +41,10 @@ push run of `docker-build.yml` for that exact SHA. Missing or ambiguous
 evidence, a different repository or commit, or a moved `sha-<commit>`
 tag stops publication. Manual builds cannot supply release evidence.
 The recorded digest enters `release-manifest.json` and is promoted to
-`ghcr.io/rhanka/surch:1.2.3`. A conflicting version is rejected.
+`ghcr.io/rhanka/surch:1.2.3`. This top-level digest can identify a single
+image manifest or an index containing the amd64 image and BuildKit
+attestations. Buildx uses `--prefer-index=false` to preserve either form
+without wrapping a single manifest. A conflicting version is rejected.
 Deploy only the verified digest.
 No workflow updates `latest`, major/minor aliases or `dev`.
 
@@ -57,7 +66,7 @@ In the Linux verification job, `cargo-cyclonedx 0.5.7` runs with
 `--format json --spec-version 1.5 --all --target all`. It generates
 workspace member reports across targets. Only `crates/surch-api/bom.json`
 ships. The keyless CycloneDX attestation binds that JSON predicate to
-the SHA256 of the multi-platform runtime **index**. The verifier checks
+the SHA256 of the smoke-tested runtime image. The verifier checks
 the subject digest and compares the predicate to the signed download
 as JSON. `verification.txt` is an unsigned diagnostic outside SHA256SUMS.
 
