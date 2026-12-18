@@ -628,3 +628,53 @@ async fn measure_candidates_vs_full_scan_on_200k_docs() {
         );
     }
 }
+
+// ES 7 rewrites the function's filter as a query. A fuzzy term discarded
+// by the top-terms rewrite must never activate its weight.
+#[tokio::test]
+async fn function_filter_uses_the_same_bounded_fuzzy_rewrite_as_search() {
+    let docs = ["dupont", "dupond", "xupont", "dupnot"]
+        .map(|name| (name.to_owned(), json!({"nom": name})));
+    let index = "fuzzy-weight";
+    for layout in [Layout::SingleRam, Layout::MultiSegment, Layout::DiskBacked] {
+        let (router, _) = build(index, layout, &docs).await;
+        for (filter, expected) in [
+            (
+                json!({"fuzzy":{"nom":{"value":"dupont","fuzziness":1,"max_expansions":1}}}),
+                vec!["dupont"],
+            ),
+            (
+                json!({"bool":{"filter":[{"match":{"nom":{"query":"dupont","fuzziness":1,
+                "max_expansions":10,"prefix_length":1,"fuzzy_transpositions":false}}}]}}),
+                vec!["dupont", "dupond"],
+            ),
+            (
+                json!({"fuzzy":{"nom":{"value":"dupont","fuzziness":1,"prefix_length":1,
+                "transpositions":true}}}),
+                vec!["dupont", "dupond", "dupnot"],
+            ),
+        ] {
+            let selected = hit_ids(&search(&router, index, json!({"query":filter})).await);
+            assert_eq!(selected, expected.into_iter().map(str::to_owned).collect());
+            for inner in [
+                json!({"bool":{"must":[{"match_all":{}}]}}),
+                json!({"match_all":{}}),
+            ] {
+                let weighted = search(
+                    &router,
+                    index,
+                    json!({"query":{"function_score":{
+                        "query":inner, "boost_mode":"replace",
+                        "functions":[{"filter":filter,"weight":7}]
+                    }}}),
+                )
+                .await;
+                assert_eq!(hit_ids(&weighted).len(), docs.len());
+                for (id, bits) in scored_hits(&weighted) {
+                    let expected = if selected.contains(&id) { 7.0 } else { 1.0 };
+                    assert_eq!(f64::from_bits(bits), expected, "{layout:?} {id} {filter}");
+                }
+            }
+        }
+    }
+}
