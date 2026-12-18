@@ -229,10 +229,22 @@ fn load_or_init_manifest(
     match repo.get_object(ROOT_MANIFEST_KEY) {
         Ok(bytes) => {
             let manifest: RootManifest = serde_json::from_slice(&bytes)?;
+            if manifest.min_version > ES_SNAPSHOT_FORMAT_VERSION {
+                return Err(SnapshotServiceError::Integrity(format!(
+                    "{ROOT_MANIFEST_KEY}: repository requires format version {}, this binary reads up to {ES_SNAPSHOT_FORMAT_VERSION}",
+                    manifest.min_version
+                )));
+            }
             let etag = repo.read_etag(ROOT_MANIFEST_KEY)?;
             Ok((manifest, etag))
         }
-        Err(RepositoryError::NotFound { .. }) => Ok((RootManifest::default(), None)),
+        Err(RepositoryError::NotFound { .. }) => Ok((
+            RootManifest {
+                min_version: ES_SNAPSHOT_FORMAT_VERSION,
+                ..RootManifest::default()
+            },
+            None,
+        )),
         Err(other) => Err(other.into()),
     }
 }

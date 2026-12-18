@@ -1033,3 +1033,47 @@ async fn marker_publication_crash_and_alias_io_error_keep_last_commit() {
     let current: Value = serde_json::from_slice(&must(&router, read).await).unwrap();
     assert!(current.get("new").is_some() && current.get("old").is_none());
 }
+
+#[test]
+fn future_meta_refuses_downgrade_before_collecting_unknown_files() {
+    let root = TestDir::new("downgrade");
+    {
+        let (_, app) = open(root.path());
+        app.index_document("deces", "1", json!({"name":"old"}));
+        app.refresh_index("deces").unwrap();
+    }
+    let dir = index_dir(root.path(), "deces");
+    let meta = dir.join(
+        files(&dir)
+            .into_iter()
+            .find(|f| f.ends_with(".meta"))
+            .unwrap(),
+    );
+    let original = std::fs::read(&meta).unwrap();
+    let current = u32::from_le_bytes(original[8..12].try_into().unwrap());
+    let sidecar = dir.join("future-format.data");
+    std::fs::write(&sidecar, b"unknown to this binary").unwrap();
+    for version in [current + 1, u32::MAX] {
+        let mut future = original.clone();
+        future[8..12].copy_from_slice(&version.to_le_bytes());
+        std::fs::write(&meta, &future).unwrap();
+        let error = AppState::open_with_data_dir(root.path())
+            .err()
+            .expect("must reject a future META")
+            .to_string();
+        assert!(
+            error.contains(".meta")
+                && error.contains(&format!("format version {version}"))
+                && error.contains(&format!("version {current}")),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&meta).unwrap(), future);
+        assert!(
+            sidecar.exists(),
+            "unsupported generation was garbage collected"
+        );
+    }
+    std::fs::write(meta, original).unwrap();
+    let (_, app) = open(root.path());
+    assert_eq!(app.document_count("deces"), 1);
+}

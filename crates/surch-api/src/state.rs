@@ -10574,7 +10574,6 @@ impl InMemoryIndex {
         full_verify: bool,
     ) -> Result<(String, Self), PersistError> {
         let manifest = IndexManifest::read(dir)?;
-        manifest.collect_garbage(dir)?;
         manifest.verify_data_files(dir, full_verify)?;
 
         // MVP L1c: `META` format 3 appends the value kinds; a format-2
@@ -10687,6 +10686,9 @@ impl InMemoryIndex {
         let source_store = SourceStore::open_persisted(&source_path, manifest.source_len, blocks)
             .map_err(|error| PersistError::io(&source_path, error))?;
 
+        // A future META may own files this binary does not recognize.
+        // Sweep only once we have decoded the entire committed generation.
+        manifest.collect_garbage(dir)?;
         let state = IndexPersistState {
             dir: dir.to_path_buf(),
             generation: manifest.generation,

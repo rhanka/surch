@@ -10,6 +10,12 @@ index selection and renaming, `repository.rs` `fs` / `s3` backends),
 
 ## What changes for matchID
 
+For a release change, follow the [recovery and rollback drill](recovery-rollback.md).
+The current build writes META 5 and reads 2 through 5. A rollback binary
+must read the committed format. Otherwise use its matching retained volume
+or restore the pre-upgrade snapshot with the previous build on a clean volume.
+Renaming a snapshot index does not downgrade its format.
+
 The monthly reload builds the new `deces` index offline (a Surch node with
 `SURCH_DATA_DIR`), snapshots it to the bucket, and the production Job
 (`matchID/deploy/k8s/overlays/prod/elasticsearch-restore.job.yaml`)
