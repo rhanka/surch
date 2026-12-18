@@ -2935,14 +2935,25 @@ impl DocumentIndex {
         if !self.terms_dirty {
             return;
         }
-        let disk_enabled = self.resolved_postings_disk_enabled();
+        let terms = self.prepare_terms();
+        self.install_terms(terms);
+    }
+
+    /// Build under a shared lock. Install only if the writer generation
+    /// is unchanged when the caller acquires exclusive access.
+    pub fn prepare_terms(&self) -> TermDictionary {
         let active = self.segments.len() - 1;
-        let p2_integrity_budget = self.p2_integrity_budget_excluding(active..active + 1);
-        let new_terms = self
-            .postings_builder
+        self.postings_builder
             .clone()
-            .build_with_disk_flag_and_p2_integrity_limit(disk_enabled, p2_integrity_budget);
-        self.segment_mut().terms = new_terms;
+            .build_with_disk_flag_and_p2_integrity_limit(
+                self.resolved_postings_disk_enabled(),
+                self.p2_integrity_budget_excluding(active..active + 1),
+            )
+    }
+
+    pub fn install_terms(&mut self, terms: TermDictionary) {
+        debug_assert!(self.terms_dirty);
+        self.segment_mut().terms = terms;
         self.terms_dirty = false;
         self.terms_build_count.fetch_add(1, Ordering::Relaxed);
     }
@@ -3018,6 +3029,9 @@ impl DocumentIndex {
     /// `SURCH_MERGE_FANIN=0`/forcé off, donc ce chemin reste EXACTEMENT le
     /// comportement S2 quand le merge est désactivé.
     pub fn materialize_terms_and_finalize_postings(&mut self) -> MergeResult<()> {
+        if self.active_segment_shared() {
+            self.resume_after_scroll();
+        }
         self.materialize_active_segment_terms();
         if self.scroll_base.is_some() || self.resolved_flush_budget_bytes().is_some() {
             self.start_new_active_segment_if_nonempty();
@@ -3687,10 +3701,28 @@ impl DocumentIndex {
             .map(Arc::as_ref)
     }
 
+    /// Publish the active postings without copying the builder into a
+    /// reader. Until another write forks this segment the writer can
+    /// still reuse its builder if the last reader goes away.
+    pub fn scroll_reader(&mut self) -> Self {
+        self.materialize_terms();
+        if !self.active_segment_shared() {
+            self.segment_mut().doc_count = self.next_doc_id_hint - self.active_segment().doc_base;
+        }
+        let builder = std::mem::take(&mut self.postings_builder);
+        let reader = self.clone();
+        self.postings_builder = builder;
+        reader
+    }
+
+    pub fn active_segment_shared(&self) -> bool {
+        Arc::strong_count(self.segments.last().unwrap()) > 1
+    }
+
     /// A scroll owns the complete sealed dictionary. Start a new local
     /// segment for incremental writes without touching any pinned segment.
     pub fn resume_after_scroll(&mut self) {
-        debug_assert!(!self.terms_dirty && self.postings_builder_bytes() == 0);
+        self.finalize_postings();
         if !self.prefix_postings.is_empty() && Arc::strong_count(&self.prefix_postings) > 1 {
             self.frozen_prefixes
                 .push(std::mem::take(&mut self.prefix_postings));

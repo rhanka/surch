@@ -235,6 +235,10 @@ fn document_write(
         .into_response();
     }
 
+    let refresh = match crate::write_validation::refresh_requested(query.as_deref()) {
+        Ok(refresh) => refresh,
+        Err(error) => return error.into_response(),
+    };
     let mut parameters = match WriteParameters::from_query(query.as_deref()) {
         Ok(parameters) => parameters,
         Err(error) => return error.into_response(),
@@ -288,6 +292,9 @@ fn document_write(
             outcome,
             revision,
         } => {
+            if refresh {
+                state.ensure_terms_ready(&index);
+            }
             if matches!(
                 outcome,
                 DocumentWriteOutcome::Created
@@ -340,10 +347,6 @@ fn document_write_error(index: &str, id: &str, error: DocumentWriteError) -> Res
         .into_response()
 }
 
-/// `if_seq_no` + `if_primary_term` of a write request, parsed by
-/// [`WriteParameters::from_query`]. Every other parameter a write route may
-/// carry (`refresh`, `timeout`, ...) stays ignored, and `version` /
-/// `version_type` are refused there rather than silently dropped.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UpdateBody {

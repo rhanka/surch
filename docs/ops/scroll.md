@@ -1,11 +1,19 @@
 # Scroll readers and writes
 
-A scroll reads the last successfully refreshed generation throughout
-its lifetime. Before the first refresh a scroll sees zero documents.
-Opening a scroll takes a read lock and leaves the live postings builder
-alone. The first write after a refresh keeps a shared view of the
-previous generation until the next successful refresh. Readers of the
-same generation share the index, source file, prefix postings and ID maps.
+A scroll sees the same writes as a search at open time. All requested
+indices are captured under one lock. A clean, refreshed index needs
+only a read lock. For dirty indices Surch prepares dictionaries under
+a shared lock, rechecks the writer generation and seals source blocks
+and ID maps under exclusive access. A reader shares postings and ID
+maps, leaving the builder with the writer. Only readers keep older
+views alive.
+
+The document and bulk routes accept Elasticsearch 7 refresh policies.
+Both `true` and `wait_for` make the affected indices searchable before
+the response. Surch implements both synchronously because there is no
+periodic refresh task. Omitted or `false` lets search materialize terms
+on demand. These visibility barriers do not commit to disk. Explicit
+`_refresh` remains the persistence boundary.
 
 Fresh inserts can continue during a scroll. They start a new active
 segment and a new prefix layer. Refresh appends a chunk of IDs and
