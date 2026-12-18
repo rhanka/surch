@@ -16,6 +16,42 @@ surch-types = { path = "../surch-types" }
 # C2: dense id maps use an FST for uid -> doc_id (kills the ~1.36M per-uid
 # Arc<str>). Same fst version as surch-index (workspace-pinned 0.4).
 fst = { workspace = true }
+axum = { workspace = true }
+base64 = "0.22"
+serde = { workspace = true }
+serde_json = { workspace = true }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+tracing-opentelemetry = { workspace = true }
+opentelemetry = { workspace = true }
+opentelemetry_sdk = { workspace = true }
+opentelemetry-otlp = { workspace = true }
+tower-http = { workspace = true }
+metrics = { workspace = true }
+metrics-exporter-prometheus = { workspace = true }
+tar = { workspace = true }
+flate2 = { workspace = true }
+rayon = { workspace = true }
+uuid = { workspace = true }
+regex = { workspace = true }
+blake3 = { workspace = true }
+bytes = { workspace = true }
+chrono = { workspace = true }
+aws-sdk-s3 = { workspace = true }
+aws-config = { workspace = true }
+aws-credential-types = { workspace = true }
+# [source 2b] compression zstd PAR-DOC du `_source` (cf.
+# docs/paper/contre-expertise-2b-source-2026-07-10.md, section D) : le
+# socle deflate/flate2 existant (`SourceBlob::Compressed`,
+# `compact_after_refresh`) est dead-code depuis `mmap M1` ; zstd est une
+# dependance neuve, utilisee UNIQUEMENT dans le hot path
+# `upsert_document_deferred`/`parse_source_blob` de `state.rs`, pas
+# workspace-pinnee car aucun autre crate n'en a besoin.
+zstd = "0.13"
+
 # Track A wp-a-perf-followups.md Lot 1.7: jemalloc returns freed
 # heap pages to the OS aggressively when paired with the
 # MALLOC_CONF tuning shipped in the Dockerfile (dirty_decay_ms=0,
@@ -63,41 +99,6 @@ tikv-jemallocator = { version = "0.6", features = ["stats"] }
 tikv-jemalloc-sys = { version = "0.6" }
 tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }
 libc = "0.2"
-axum = { workspace = true }
-base64 = "0.22"
-serde = { workspace = true }
-serde_json = { workspace = true }
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
-thiserror = { workspace = true }
-tokio = { workspace = true }
-tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
-tracing-opentelemetry = { workspace = true }
-opentelemetry = { workspace = true }
-opentelemetry_sdk = { workspace = true }
-opentelemetry-otlp = { workspace = true }
-tower-http = { workspace = true }
-metrics = { workspace = true }
-metrics-exporter-prometheus = { workspace = true }
-tar = { workspace = true }
-flate2 = { workspace = true }
-rayon = { workspace = true }
-uuid = { workspace = true }
-regex = { workspace = true }
-blake3 = { workspace = true }
-bytes = { workspace = true }
-chrono = { workspace = true }
-aws-sdk-s3 = { workspace = true }
-aws-config = { workspace = true }
-aws-credential-types = { workspace = true }
-# [source 2b] compression zstd PAR-DOC du `_source` (cf.
-# docs/paper/contre-expertise-2b-source-2026-07-10.md, section D) : le
-# socle deflate/flate2 existant (`SourceBlob::Compressed`,
-# `compact_after_refresh`) est dead-code depuis `mmap M1` ; zstd est une
-# dependance neuve, utilisee UNIQUEMENT dans le hot path
-# `upsert_document_deferred`/`parse_source_blob` de `state.rs`, pas
-# workspace-pinnee car aucun autre crate n'en a besoin.
-zstd = "0.13"
 
 [dev-dependencies]
 opensearch-oracle = { path = "../opensearch-oracle" }

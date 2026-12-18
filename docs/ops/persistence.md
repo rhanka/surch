@@ -33,6 +33,21 @@ support hard links and `rename(2)`; a local volume (PVC, hostPath, NVMe)
 is the expected backend. Network filesystems without POSIX rename
 semantics are not supported.
 
+## Planned shutdown
+
+On SIGTERM or SIGINT, the server stops accepting connections, drains
+in-flight requests and refreshes each persistent index, including large
+indexes excluded from idle commits. A commit error is logged and causes
+a nonzero exit after the remaining indexes have been attempted. Allow
+enough time for the drain and **all** commits. Helm defaults to
+`terminationGracePeriodSeconds: 120`. Increase this for slow volumes
+and large workloads. The server handles the signal directly. A preStop
+refresh could miss writes accepted while that refresh was running.
+
+SIGKILL, a grace period timeout or a crash can still lose acknowledged
+writes since the last commit. Use an explicit successful `_refresh`
+where durability is required before shutdown.
+
 ## On-disk layout
 
 ```
