@@ -3318,11 +3318,13 @@ name = "surch-store"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "libc",
  "serde",
  "serde_json",
  "surch-codec",
  "surch-types",
  "thiserror 1.0.69",
+ "tracing",
 ]
 
 [[package]]
