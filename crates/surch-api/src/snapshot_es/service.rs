@@ -47,6 +47,8 @@ use crate::state::{AppState, SnapshotStateError, StoredDocument};
 /// Root manifest / cluster metadata version: unchanged by L6.2 (the v2
 /// payload is announced per index).
 pub const ES_SNAPSHOT_FORMAT_VERSION: u32 = 1;
+/// Repository writers must preserve metadata and payload seals on rewrite.
+const REPOSITORY_VERSION: u32 = 2;
 /// Per-index metadata version of a v2 (segment files) index snapshot.
 pub const ES_SNAPSHOT_SEGMENTS_FORMAT_VERSION: u32 = 2;
 
@@ -233,9 +235,9 @@ fn load_or_init_manifest(
     match repo.get_object(ROOT_MANIFEST_KEY) {
         Ok(bytes) => {
             let manifest: RootManifest = serde_json::from_slice(&bytes)?;
-            if manifest.min_version > ES_SNAPSHOT_FORMAT_VERSION {
+            if manifest.min_version > REPOSITORY_VERSION {
                 return Err(SnapshotServiceError::Integrity(format!(
-                    "{ROOT_MANIFEST_KEY}: repository requires format version {}, this binary reads up to {ES_SNAPSHOT_FORMAT_VERSION}",
+                    "{ROOT_MANIFEST_KEY}: repository requires format version {}, this binary reads up to {REPOSITORY_VERSION}",
                     manifest.min_version
                 )));
             }
@@ -459,6 +461,7 @@ pub fn create_snapshot_with_report(
         metadata_blake3: Some(metadata_blake3),
         sealed_payloads: !segments_mode,
     };
+    manifest.min_version = manifest.min_version.max(REPOSITORY_VERSION);
     manifest.snapshots.push(entry.clone());
     write_manifest(repo, &manifest, etag.as_deref())?;
     Ok((entry, report))
@@ -605,17 +608,23 @@ pub fn delete_snapshot(
             snap: snap_name.to_owned(),
         })?;
     let entry = manifest.snapshots.remove(position);
+    // Refuse a future or corrupt per-index format before dropping its root.
+    let mut had_segments = false;
+    for index in &entry.indices {
+        let idx_entry = manifest.indices.get(index).ok_or_else(|| {
+            SnapshotServiceError::Integrity(format!("missing index UUID for {index}"))
+        })?;
+        had_segments |= read_index_meta(repo, &idx_entry.uuid, &entry, index)?
+            .segments
+            .is_some();
+    }
     // Commit point first: the snapshot disappears atomically, then its
     // objects are removed.
     write_manifest(repo, &manifest, etag.as_deref())?;
 
-    let mut had_segments = false;
     for index in &entry.indices {
         if let Some(idx_entry) = manifest.indices.get(index) {
             let idx_uuid = &idx_entry.uuid;
-            if let Ok(meta) = read_index_meta(repo, idx_uuid, &entry, index) {
-                had_segments |= meta.segments.is_some();
-            }
             let _ = repo.delete_object(&index_meta_key(idx_uuid, &entry.uuid));
             let _ = repo.delete_object(&payload_key(idx_uuid, &entry.uuid));
         }
