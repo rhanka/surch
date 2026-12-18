@@ -1379,3 +1379,113 @@ async fn interrupted_segment_restore_reopens_previous_alias_and_allows_retry() {
         );
     }
 }
+
+#[tokio::test]
+async fn corrupt_segment_and_metadata_blobs_are_rejected_before_publication() {
+    let root = TestDir::new("corrupt");
+    let (repo, meta_path) = small_snapshot(&root).await;
+    let meta_bytes = std::fs::read(&meta_path).unwrap();
+    let meta: Value = serde_json::from_slice(&meta_bytes).unwrap();
+    let data = root.sub("target");
+    let (router, app) = open(&data);
+    seed_previous_month(&router).await;
+    must(
+        &router,
+        Method::PUT,
+        "/_snapshot/r",
+        fs_repo_body(&repo, true),
+    )
+    .await;
+    let path = "/_snapshot/r/s/_restore?wait_for_completion=true";
+    for suffix in [".seg", ".meta", "MANIFEST", "source.dat", "alias"] {
+        let victim = if suffix == "alias" {
+            meta_path.clone()
+        } else {
+            let desc = if suffix == "source.dat" {
+                &meta["segments"]["source"][0]
+            } else {
+                meta["segments"]["files"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|f| f["name"].as_str().unwrap().ends_with(suffix))
+                    .unwrap()
+            };
+            repo.join("blobs").join(desc["blake3"].as_str().unwrap())
+        };
+        let original = std::fs::read(&victim).unwrap();
+        let mut damaged = original.clone();
+        if suffix == "alias" {
+            // A one-bit change that still leaves a well-formed JSON object.
+            let offset = damaged.windows(7).position(|s| s == b"archive").unwrap();
+            damaged[offset] ^= 2;
+        } else if suffix == ".seg" {
+            damaged.pop();
+        } else {
+            let middle = damaged.len() / 2;
+            damaged[middle] ^= 1;
+        }
+        std::fs::write(&victim, damaged).unwrap();
+        let (status, error) = req(&router, Method::POST, path, job_restore_body(TARGET)).await;
+        std::fs::write(victim, original).unwrap();
+        assert_eq!(status, 500, "{suffix}: {error}");
+        let reason = error["error"]["reason"].as_str().unwrap();
+        assert!(reason.contains("blake3"), "{suffix}: {reason}");
+        assert!(!app.index_exists(TARGET));
+        assert!(!data.join("indices").join(format!("i-{TARGET}")).exists());
+        assert!(staging_dirs(&data).is_empty());
+        assert_eq!(
+            count(&must(&router, Method::GET, "/deces/_count", Value::Null).await),
+            1
+        );
+    }
+    must(&router, Method::POST, path, job_restore_body(TARGET)).await;
+    assert_eq!(app.document_count(TARGET), 2);
+}
+
+#[tokio::test]
+async fn corrupt_logical_gzip_footer_fails_restore() {
+    let root = TestDir::new("logical-crc");
+    let repo = root.sub("repo");
+    let (router, app) = open_in_memory();
+    app.index_document("deces", "1", json!({"name": "new"}));
+    must(
+        &router,
+        Method::PUT,
+        "/_snapshot/r",
+        fs_repo_body(&repo, false),
+    )
+    .await;
+    must(
+        &router,
+        Method::PUT,
+        "/_snapshot/r/s",
+        json!({"indices":"deces"}),
+    )
+    .await;
+    let blob = files_under(&repo.join("indices"))
+        .into_iter()
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("__snap-")
+        })
+        .unwrap();
+    let mut bytes = std::fs::read(&blob).unwrap();
+    bytes.pop();
+    std::fs::write(blob, bytes).unwrap();
+    let (status, error) = req(
+        &router,
+        Method::POST,
+        "/_snapshot/r/s/_restore?wait_for_completion=true",
+        job_restore_body(TARGET),
+    )
+    .await;
+    assert_eq!(status, 500, "{error}");
+    assert!(
+        error["error"]["reason"].as_str().unwrap().contains("gzip"),
+        "{error}"
+    );
+    assert!(!app.index_exists(TARGET));
+}
