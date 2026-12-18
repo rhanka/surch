@@ -29,7 +29,7 @@ share a failure boundary.
 
 | File | Site | Reason |
 | --- | --- | --- |
-| `surch-index/src/postings.rs` | `merge_term_dictionaries`, `MergeReader::append`, `MergeWindow::read` | Check input FST checksums, authenticate spilled descriptor and directory pages in bounded reads, and validate the entire payload, its count and its directory before accepting a term. A participant without that key and a verified zero-length descriptor contribute nothing. Missing coverage and failed reads return typed errors. |
+| `surch-index/src/postings.rs` | `merge_term_dictionaries`, `MergeReader::append`, `MergeWindow::read` | Check input FST checksums, authenticate spilled descriptor and directory pages in bounded reads, and validate the entire payload, its count and its directory before accepting a term. A participant without that key or with verified zero length and zero count contributes nothing. A positive count without payload aborts the merge with `MissingCoverage`. |
 | Same | `lookup_with_block_metas_checked`, `postings_at_checked` | Share the existing checked RAM offsets, independent counts and ordering checks with the merge, using the FST ordinal already in hand. |
 | Same | `MergeFstBuilder`, `MergeScratch`, `FieldMergeAccumulator::{push_term,encode_and_store,finish}` | Propagate scratch write, flush, read-back, FST verification, order, encoding and disk output errors. Drop scratch on all exits. |
 | `surch-index/src/document_index.rs` | `merge_subfield_values`, `merge_subfield_column_streamed`, `merge_subfield_column_resident`, `translate_source_codes` | Both column paths reject missing stores, unreadable dictionaries or codes and invalid ordinals. A missing path, a sparse tail and the ABSENT code remain valid. Output failures during streaming abort the candidate. |
@@ -56,7 +56,7 @@ now assert that sealing or refresh succeeds.
 
 | Site | Reason |
 | --- | --- |
-| `postings.rs` — `PostingsBuilder`, `dedup_merge_postings`, `persist_or_keep_term_directory` | Fresh builds and same-document deduplication consume resident data. A failed metadata spill preserves the complete resident tables and the payload file. Merge output has a separate checked writer. |
+| `postings.rs` — `PostingsBuilder`, `dedup_merge_postings`, `persist_or_keep_term_directory` | Deduplication runs in memory. Disk builds discard the resident postings. A failed encode at seal leaves a `(0, 0)` descriptor and the original count, which the merge checks even when the descriptor checksum is valid. A failed metadata spill keeps the tables in memory. Merge output has a separate checked writer. |
 | `postings.rs` — `term_entry_checked`, `block_directory_entries_checked`, `read_verified_range`, `PostingsSegment::read_checked` | Already propagate read failures. Merge uses them for resident metadata or verified page reads and exact payload reads. The historical lossy query helpers are outside the merge. |
 | `document_index.rs` — `find_eligible_merge_run`, `materialize_active_segment_terms`, `start_new_active_segment_if_nonempty`, `seal_subfield_columns` | Selection and sealing use resident state. Failed ordinary column spills retain their resident values. The new active segment keeps subsequent writes separate from sealed inputs. |
 | Same — `dict_only`, `codes_only`, `materialized_result`, `write_subfield_dict_header`, `append_codes_chunk` | Already signal failures. Their merge consumers now propagate them. The empty-column fallback in `materialized` is no longer used by merges. |

@@ -2388,9 +2388,13 @@ impl MergeReader {
         } else {
             fp.term_entry_checked(idx, Some(segment))?
         };
-        // Only an actual sentinel (after verifying its descriptor) is absent.
+        // A failed seal can leave no payload even though the df advanced.
         if entry.postings_len == 0 {
-            return Ok(());
+            return if entry.postings_count == 0 {
+                Ok(())
+            } else {
+                Err(PostingsReadError::MissingCoverage)
+            };
         }
         entry.validate()?;
         let bytes = segment
@@ -4513,6 +4517,12 @@ impl TermDictionary {
                 let base = field.term_entries_directory.unwrap().0;
                 // Damage only the directory locator. The payload still decodes.
                 assert!(segment.test_flip_byte(base + idx as u64 * TERM_ENTRY_ENCODED_LEN + 16));
+            }
+            "sentinel" => {
+                // Failed seal encoding leaves the real df in the offsets.
+                assert_eq!(entry.postings_count, 512);
+                field.segment_descriptors[idx] = (0, 0);
+                field.block_dir_offsets[idx + 1] = field.block_dir_offsets[idx];
             }
             "count" => {
                 // Lose the last whole block, leaving a decodable prefix.

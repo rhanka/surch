@@ -1187,7 +1187,7 @@ mod tests {
 
         fn abort(fault: &str) {
             let dir = scratch(fault);
-            let resident = matches!(fault, "count" | "payload");
+            let resident = matches!(fault, "count" | "payload" | "sentinel");
             let mut index = fixture(resident);
             let expected = fingerprint(&index);
             let (files, _) = persist(&index, &dir, &SegmentPersistCache::default(), &mut 1);
@@ -1232,6 +1232,13 @@ mod tests {
             use crate::document_index::MergeError;
             match fault {
                 "subfield" | "code" => assert!(matches!(error, MergeError::Subfield(_))),
+                "sentinel" => assert!(matches!(
+                    error,
+                    MergeError::Postings {
+                        error: crate::postings::PostingsReadError::MissingCoverage,
+                        ..
+                    }
+                )),
                 _ => assert!(matches!(error, MergeError::Postings { .. })),
             }
             assert!(index
@@ -1294,6 +1301,10 @@ mod tests {
         #[test]
         fn count_hides_suffix() {
             abort("count");
+        }
+        #[test]
+        fn sentinel_with_nonzero_count_aborts_merge() {
+            abort("sentinel");
         }
         #[test]
         fn spilled_column_unreadable() {
