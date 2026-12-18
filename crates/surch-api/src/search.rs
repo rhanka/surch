@@ -2767,13 +2767,24 @@ pub async fn scroll_handler(
 }
 
 fn missing_scroll(id: &str) -> axum::response::Response {
-    OpenSearchError::request(
+    // ES 8.6.1 SearchScrollAsyncAction.onShardFailure has no shard
+    // target during the first phase. Even DirectResponseChannel wraps
+    // the cause in RemoteTransportException, so ES also emits caused_by.
+    let cause = serde_json::json!({
+        "type":"search_context_missing_exception",
+        "reason":format!("No search context found for id [{id}]")
+    });
+    (
         StatusCode::NOT_FOUND,
-        "search_context_missing_exception",
-        format!("No search context found for id [{id}]"),
-        None,
+        axum::Json(serde_json::json!({
+            "error":{
+                "root_cause":[cause],"type":"search_phase_execution_exception",
+                "reason":"all shards failed","phase":"query","grouped":true,
+                "failed_shards":[{"shard":-1,"index":null,"reason":cause}],"caused_by":cause
+            },"status":404
+        })),
     )
-    .into_response()
+        .into_response()
 }
 
 fn handle_scroll(

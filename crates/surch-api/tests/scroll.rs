@@ -211,8 +211,8 @@ async fn scroll_unknown_id_returns_404() {
     let body = response_json(response).await;
     assert_eq!(
         body["error"]["type"].as_str(),
-        Some("search_context_missing_exception"),
-        "OpenSearch-shaped error envelope"
+        Some("search_phase_execution_exception"),
+        "ES scroll query phase"
     );
 }
 
@@ -525,4 +525,25 @@ async fn scroll_bytes_limit_is_separate_from_count_and_released_on_clear() {
     )
     .await;
     open(&router, "1m", 200).await;
+}
+
+#[tokio::test]
+async fn review_missing_context_matches_es_861() {
+    let router = app_router();
+    let id = "deadbeefdeadbeefdeadbeefdeadbeef";
+    let response = call(
+        &router,
+        Method::POST,
+        "/_search/scroll",
+        json!({"scroll_id":id}),
+        404,
+    )
+    .await;
+    let cause = json!({"type":"search_context_missing_exception","reason":format!("No search context found for id [{id}]")});
+    assert_eq!(
+        response,
+        json!({"error":{"root_cause":[cause],"type":"search_phase_execution_exception",
+        "reason":"all shards failed","phase":"query","grouped":true,
+        "failed_shards":[{"shard":-1,"index":null,"reason":cause}],"caused_by":cause},"status":404})
+    );
 }
