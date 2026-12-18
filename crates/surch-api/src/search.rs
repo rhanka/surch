@@ -11319,10 +11319,11 @@ fn parse_sort_mode(value: &Value) -> Result<Option<SortMode>, OpenSearchError> {
     match text {
         "min" => Ok(Some(SortMode::Min)),
         "max" => Ok(Some(SortMode::Max)),
-        "avg" | "sum" | "median" => Err(OpenSearchError::new(
+        "avg" | "sum" | "median" => Err(OpenSearchError::request(
             StatusCode::BAD_REQUEST,
             "parsing_exception",
-            format!("`sort.mode` [{text}] is not implemented (only `min` and `max` are)"),
+            format!("sort mode [{text}] is not supported by Surch"),
+            None,
         )),
         // `SortMode.fromString`: `IllegalArgumentException: Unsupported
         // sort mode: [x]`.
