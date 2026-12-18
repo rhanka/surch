@@ -2,48 +2,16 @@
 //!
 //! Replays the curated matchID manifest at
 //! `tests/matchid_compat/replays/deces_v1.json` against BOTH engines (a
-//! running Surch HTTP API and a running Elasticsearch 8.6.1 cluster),
-//! captures four diff axes per request, and emits a
-//! `surch.bench.b1_oracle.v1` envelope under
-//! `target/bench-reports/b1-oracle.json`.
+//! running Surch HTTP API and a running Elasticsearch 8.6.1 cluster).
 //!
-//! The four diff axes covered today:
-//!   * `hits.total.value` — value field of total.
-//!   * `hits.total.relation` — `eq` / `gte` (post-7.0 contract).
-//!   * `hits.hits[0]._id` — top-hit id; left `None` for filter-only
-//!     or scroll-only requests where the manifest omits the
-//!     `hits.hits[0]._id` expectation.
-//!   * `aggregations.<name>` — full sub-tree per agg name when the
-//!     request body declares `aggs` / `aggregations`.
+//! Compares HTTP and item status, error envelopes, totals, hit IDs,
+//! sources, sort tuples and aggregations on _search and every _msearch
+//! item. The response count must match the NDJSON request count.
+//! --strict-hits adds hit order and exact score bits and JSON tokens.
+//! Equal keys permit reordering, and replacement only at a cut page edge.
+//! The only named ES exception is documented at SHORT_PREFIX_AXES.
 //!
-//! `--strict-hits` (MVP L7 score gate, `docs/wp-d-matchid/l7-score-parity-gate.md`)
-//! adds, on every 2xx `_search`:
-//!   * `hits.hits[*]._id` — the whole returned id sequence (order);
-//!   * `scores._score.bits` / `scores.max_score.bits` — `f32` bits of every
-//!     `_score` / `max_score` token, read from the raw response text;
-//!   * `scores._score.text` / `scores.max_score.text` — the JSON token text
-//!     itself (Java `Float.toString` on the ES side);
-//!
-//! and compares `_msearch` responses one by one (`responses[i].…`, same
-//! axes) instead of skipping them.
-//!
-//! Pipeline:
-//!   1. Bootstrap each engine (DELETE /<index>, PUT mapping, cluster
-//!      health, bulk-load the gunzipped slice, refresh). Skippable via
-//!      `--skip-bootstrap` when both clusters already host the data.
-//!   2. Load the replay manifest via `matchid_replay::load_replay`.
-//!   3. For every non-skipped entry, POST the body to BOTH engines
-//!      (honouring the `?scroll=` query param when present).
-//!   4. Capture the four axes and append a divergence record whenever
-//!      the Surch and ES projections disagree, unless the request name
-//!      is in `KNOWN_PARTIAL_NAMES`. When either engine answers with a
-//!      non-2xx status the projection step is skipped and the driver
-//!      instead records `http.status` (+ `http.body` when only one side
-//!      failed) divergences on that entry.
-//!   5. Emit `surch.bench.b1_oracle.v1` JSON to `--out`, regardless of
-//!      the divergence count — the report path is always populated.
-//!   6. Exit 0 iff the post-`KNOWN_PARTIAL_NAMES` divergence count is
-//!      zero, else 1 with stderr summary.
+//! Emits surch.bench.b1_oracle.v1 and exits nonzero on any divergence.
 //!
 //! CLI:
 //! ```text
@@ -57,7 +25,7 @@
 //! fmt + the in-file unit tests (no network I/O).
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env,
     fs::{self, File},
     io::Read,
@@ -79,31 +47,44 @@ const SCHEMA: &str = "surch.bench.b1_oracle.v1";
 /// `_index: "deces"` into every bulk action header).
 const DEFAULT_INDEX: &str = "deces";
 
-/// Names of replay requests whose Surch implementation is intentionally
-/// partial vs Elasticsearch 8.6.1 today. Divergences on these entries are recorded
-/// in the envelope but excluded from `divergence_count_unexpected` so
-/// the exit gate stays meaningful while the underlying gaps remain open.
-///
-/// Buckets:
-///   * gap-A2  — `geo_bounding_box` (no geo type in Surch today)
-///   * gap-A5  — non-date `function_score` decay functions
-///   * gap-A10 — sort on a `text`-mapped field. Surch's phase-1 alias
-///     transparently falls back to the term dictionary; Elasticsearch 8.6.1 strictly
-///     rejects the shape with `illegal_argument_exception` ("Text fields
-///     are not optimised for operations that require per-document field
-///     data like aggregations and sorting…"). The request that exercises
-///     this in `deces_v1.json` is `sort_nom_desc` (verbatim
-///     `sort: [{"NOM":"desc"}]` against the `text`-typed NOM field).
-///   * gap-A12 — composite aggregation with date_histogram source
-///
-/// Cross-check rule: every entry listed here MUST be the `name` of a
-/// real request in `tests/matchid_compat/replays/deces_v1.json`. The
-/// `known_partial_names_subset_of_replay` unit test enforces this and
-/// fails CI if a stale entry remains.
-///
-/// TODO(b1-phase-3): track the live gap list in
-/// `docs/wp-d-matchid/B1-phase-3-plan.md` and keep this const in sync.
-const KNOWN_PARTIAL_NAMES: &[&str] = &["sort_nom_desc"];
+/// ES 8.6.1 on mapping_real.json (es-oracle 47535237651): a three-digit
+/// DATE_NAISSANCE prefix below index_prefixes.min_chars trips Lucene's
+/// MultiTermQuery.rewriteMethod. ES provides no hits for comparison. Only
+/// waive this exact HTTP error, never a successful pair or a Surch error.
+const SHORT_PREFIX_ENTRY: &str = "prefix_date_naissance_short";
+const SHORT_PREFIX_AXES: &[&str] = &["http.status", "http.body"];
+
+fn short_prefix_defect(entry: &ReplayRequest, surch: &EngineResponse, es: &EngineResponse) -> bool {
+    let error = &es.body["error"];
+    let is_rewrite_npe = |cause: &Value| {
+        cause["type"] == "null_pointer_exception"
+            && cause["reason"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("rewriteMethod"))
+    };
+    entry.name == SHORT_PREFIX_ENTRY
+        && entry.request.path == "/deces/_search"
+        && entry.request.body.as_ref()
+            == Some(&json!({"query":{"prefix":{"DATE_NAISSANCE":"194"}},"size":5}))
+        && es.status == 500
+        && es.body["status"] == 500
+        && (is_rewrite_npe(error)
+            || is_rewrite_npe(&error["root_cause"][0])
+            || is_rewrite_npe(&error["caused_by"]))
+        && surch.status == 200
+        && surch.body.get("error").is_none()
+        && surch.body["hits"]["total"] == json!({"value":2176,"relation":"eq"})
+        && surch.body["hits"]["hits"].as_array().is_some_and(|hits| {
+            hits.len() == 5
+                && HitPage::new(hits).positions.len() == 5
+                && hits.iter().all(|hit| {
+                    hit["_id"].is_string()
+                        && hit["_source"]["DATE_NAISSANCE"]
+                            .as_str()
+                            .is_some_and(|d| d.starts_with("194"))
+                })
+        })
+}
 
 /// Default paths — all relative to the workspace root. Match the
 /// canonical layout under `tests/matchid_compat/`.
@@ -247,120 +228,144 @@ fn normalize_node_ids(error: &mut Value) {
     }
 }
 
-/// One captured projection from a `_search` response (per engine).
-#[derive(Debug, Clone, PartialEq)]
-struct SearchProjection {
-    total_value: Option<Value>,
-    total_relation: Option<Value>,
-    top_id: Option<Value>,
-    /// Every returned `_id`, in response order (`--strict-hits`).
-    ids: Vec<Value>,
-    /// `aggregations` sub-tree keyed by agg name. `BTreeMap` keeps the
-    /// JSON order deterministic on disk.
-    aggregations: BTreeMap<String, Value>,
+/// Returned hits in wire order plus an index for comparing fields by identity.
+/// Missing and repeated IDs are invalid even if a tie straddles a page.
+struct HitPage<'a> {
+    hits: &'a [Value],
+    positions: BTreeMap<&'a str, usize>,
 }
 
-impl SearchProjection {
-    fn from_response(body: &Value) -> Self {
-        let hits = body.get("hits");
-        let total = hits.and_then(|h| h.get("total"));
-        let total_value = total.and_then(|t| t.get("value")).cloned();
-        let total_relation = total.and_then(|t| t.get("relation")).cloned();
-        let hit_array = hits.and_then(|h| h.get("hits")).and_then(|h| h.as_array());
-        let top_id = hit_array
-            .and_then(|arr| arr.first())
-            .and_then(|hit| hit.get("_id"))
-            .cloned();
-        let ids = hit_array
-            .map(|arr| {
-                arr.iter()
-                    .map(|hit| hit.get("_id").cloned().unwrap_or(Value::Null))
-                    .collect()
+impl<'a> HitPage<'a> {
+    fn new(hits: &'a [Value]) -> Self {
+        let positions = hits
+            .iter()
+            .enumerate()
+            .filter_map(|(i, hit)| Some((hit["_id"].as_str()?, i)))
+            .collect();
+        Self { hits, positions }
+    }
+
+    fn ids(&self) -> Value {
+        Value::Array(self.hits.iter().map(|hit| hit["_id"].clone()).collect())
+    }
+
+    fn unmatched(&self, other: &Self) -> Vec<usize> {
+        self.hits
+            .iter()
+            .enumerate()
+            .filter_map(|(i, hit)| {
+                (!other.positions.contains_key(hit["_id"].as_str()?)).then_some(i)
             })
-            .unwrap_or_default();
-
-        let mut aggregations = BTreeMap::new();
-        if let Some(aggs) = body.get("aggregations").and_then(|v| v.as_object()) {
-            for (k, v) in aggs {
-                aggregations.insert(k.clone(), v.clone());
-            }
-        }
-
-        SearchProjection {
-            total_value,
-            total_relation,
-            top_id,
-            ids,
-            aggregations,
-        }
+            .collect()
     }
 }
 
-/// JSON token texts of every `"<key>":` value in a raw response body, in
-/// text order (`--strict-hits`). Reading the raw text keeps the exact
-/// token the engine wrote (`1.0E-4`, `0.33333334`, `null`), which a parse
-/// through `serde_json::Value` would normalise away. `"_score":` does not
-/// match inside `"max_score":` because the key's opening quote is part of
-/// the pattern.
-fn raw_value_tokens(raw: &str, key: &str) -> Vec<String> {
-    let pattern = format!("\"{key}\":");
-    let mut tokens = Vec::new();
-    let mut rest = raw;
-    while let Some(at) = rest.find(&pattern) {
-        let after = rest[at + pattern.len()..].trim_start();
-        let end = after
-            .find(|c: char| c == ',' || c == '}' || c == ']' || c.is_whitespace())
-            .unwrap_or(after.len());
-        tokens.push(after[..end].to_string());
-        rest = &after[end..];
+/// No implicit tie between two missing or null scores. A field sort uses
+/// the complete tuple, including secondary keys and null field values.
+fn tied(a: &Value, b: &Value, query: &Value) -> bool {
+    let score_clause = |v: &Value| v == "_score" || v.get("_score").is_some();
+    let sort = &query["sort"];
+    let explicit_score = score_clause(sort)
+        || sort
+            .as_array()
+            .is_some_and(|keys| keys.len() == 1 && score_clause(&keys[0]));
+    let same_score = || match (a["_score"].as_f64(), b["_score"].as_f64()) {
+        (Some(x), Some(y)) => (x as f32).to_bits() == (y as f32).to_bits(),
+        _ => false,
+    };
+    match (a.get("sort"), b.get("sort")) {
+        (Some(x), Some(y)) => {
+            x.as_array().is_some_and(|keys| !keys.is_empty())
+                && x == y
+                && (!explicit_score || same_score())
+        }
+        (None, None) => (sort.is_null() || explicit_score) && same_score(),
+        _ => false,
     }
-    tokens
 }
 
-/// `f32` bits of a score token; `None` for `null` or a non-numeric token.
+/// Pair only unmatched IDs, in page order. Both must belong to the same
+/// contiguous boundary group, on an edge actually cut by from or size.
+fn same_membership(s: &HitPage, e: &HitPage, query: &Value, total: &Value) -> bool {
+    let len = s.hits.len();
+    if len != e.hits.len() || s.positions.len() != len || e.positions.len() != len {
+        return false;
+    }
+    let from = query["from"].as_u64().unwrap_or(0);
+    let size = query["size"].as_u64().unwrap_or(10);
+    let cut_end = len as u64 == size
+        && total["value"]
+            .as_u64()
+            .is_some_and(|n| n > from.saturating_add(size));
+    let unmatched = s.unmatched(e);
+    if unmatched.is_empty() {
+        return true;
+    }
+    let edges = |page: &HitPage| {
+        let start = page
+            .hits
+            .iter()
+            .take_while(|h| tied(h, &page.hits[0], query))
+            .count();
+        let end = page
+            .hits
+            .iter()
+            .rev()
+            .take_while(|h| tied(h, &page.hits[len - 1], query))
+            .count();
+        (start, len - end)
+    };
+    let (s_start, s_end) = edges(s);
+    let (e_start, e_end) = edges(e);
+    unmatched.into_iter().zip(e.unmatched(s)).all(|(i, j)| {
+        tied(&s.hits[i], &e.hits[j], query)
+            && ((from > 0 && i < s_start && j < e_start) || (cut_end && i >= s_end && j >= e_end))
+    })
+}
+
+/// Borrow score tokens directly from the wire. A global text scan cannot
+/// distinguish one item's scores from another's or exclude _source._score.
+#[derive(Default, serde::Deserialize)]
+struct ScoreResponse<'a> {
+    #[serde(default, borrow)]
+    hits: Scores<'a>,
+    #[serde(default, borrow)]
+    responses: Vec<ScoreResponse<'a>>,
+}
+
+#[derive(Default, serde::Deserialize)]
+struct Scores<'a> {
+    #[serde(default, borrow, deserialize_with = "score_token")]
+    max_score: Option<&'a str>,
+    #[serde(default, borrow)]
+    hits: Vec<ScoreHit<'a>>,
+}
+
+#[derive(serde::Deserialize)]
+struct ScoreHit<'a> {
+    #[serde(default, borrow, deserialize_with = "score_token")]
+    _score: Option<&'a str>,
+}
+
+// Deserialize explicit null as its literal token. Only an absent field
+// should take the default None.
+fn score_token<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<&'de str>, D::Error> {
+    let value: &'de serde_json::value::RawValue = serde::Deserialize::deserialize(d)?;
+    Ok(Some(value.get()))
+}
+
+impl Scores<'_> {
+    fn token(&self, index: Option<usize>) -> &str {
+        let raw = match index {
+            Some(i) => self.hits.get(i).and_then(|hit| hit._score),
+            None => self.max_score,
+        };
+        raw.unwrap_or("<missing>")
+    }
+}
+
 fn token_f32_bits(token: &str) -> Option<u32> {
     token.parse::<f32>().ok().map(f32::to_bits)
-}
-
-/// `--strict-hits` score axes over the raw texts of both engines: one
-/// divergence per key and kind at the first differing position, plus a
-/// count mismatch when the token lists differ in length.
-fn diff_score_tokens(name: &str, prefix: &str, surch_raw: &str, es_raw: &str) -> Vec<Divergence> {
-    let mut out = Vec::new();
-    for key in ["max_score", "_score"] {
-        let surch = raw_value_tokens(surch_raw, key);
-        let es = raw_value_tokens(es_raw, key);
-        if surch.len() != es.len() {
-            out.push(Divergence {
-                request_name: name.to_string(),
-                axis: format!("{prefix}scores.{key}.count"),
-                surch_value: json!(surch.len()),
-                es_value: json!(es.len()),
-            });
-        }
-        let bits = surch
-            .iter()
-            .zip(&es)
-            .position(|(s, e)| token_f32_bits(s) != token_f32_bits(e));
-        if let Some(i) = bits {
-            out.push(Divergence {
-                request_name: name.to_string(),
-                axis: format!("{prefix}scores.{key}.bits"),
-                surch_value: json!({ "index": i, "token": surch[i] }),
-                es_value: json!({ "index": i, "token": es[i] }),
-            });
-        }
-        let text = surch.iter().zip(&es).position(|(s, e)| s != e);
-        if let (Some(i), None) = (text, bits) {
-            out.push(Divergence {
-                request_name: name.to_string(),
-                axis: format!("{prefix}scores.{key}.text"),
-                surch_value: json!({ "index": i, "token": surch[i] }),
-                es_value: json!({ "index": i, "token": es[i] }),
-            });
-        }
-    }
-    out
 }
 
 /// Single divergence record — one per (request_name, axis) pair.
@@ -619,212 +624,235 @@ async fn compare_entry(
     Ok(diff_responses(entry, &surch, &es, strict))
 }
 
-/// Pure projection + diff routine. Returns the divergence records for
-/// one replay entry against the two engine responses. Behaviour:
-///   * `_msearch` paths are a no-op unless `strict` (`--strict-hits`):
-///     then every `responses[i]` is projected and compared with the
-///     same axes, prefixed `responses[i].`.
-///   * If either response is non-2xx, projection is skipped and the
-///     divergence list captures `http.status` (+ `http.body` when the
-///     status mismatch is one-sided OR the bodies differ).
-///   * Entries listed in `KNOWN_PARTIAL_NAMES` always return an empty
-///     Vec — divergences are suppressed from the gate.
-///   * `strict` adds the hit order and the `_score` / `max_score` bits
-///     and text axes.
+/// Compare the outer HTTP envelope and every successful search, including
+/// index-qualified _msearch paths. Strict mode adds order and score tokens.
 fn diff_responses(
     entry: &ReplayRequest,
     surch: &EngineResponse,
     es: &EngineResponse,
     strict: bool,
 ) -> Vec<Divergence> {
-    let msearch = entry.request.path.starts_with("/_msearch");
-    if msearch && !strict {
-        return Vec::new();
-    }
-
-    if KNOWN_PARTIAL_NAMES.contains(&entry.name.as_str()) {
-        return Vec::new();
-    }
-
-    // Non-2xx path: don't attempt the four-axis projection (the body
-    // shape is an error envelope, not a `_search` response). Surface
-    // status/body divergences instead so the report stays meaningful.
-    if !surch.is_success() || !es.is_success() {
-        let mut out = Vec::new();
-        if surch.status != es.status {
-            out.push(Divergence {
-                request_name: entry.name.clone(),
-                axis: "http.status".into(),
-                surch_value: json!(surch.status),
-                es_value: json!(es.status),
-            });
-        }
-        let surch_snap = surch.snapshot();
-        let es_snap = es.snapshot();
-        if surch_snap != es_snap {
-            out.push(Divergence {
-                request_name: entry.name.clone(),
-                axis: "http.body".into(),
-                surch_value: surch_snap,
-                es_value: es_snap,
-            });
-        }
-        return out;
-    }
-
-    let want_top_id = entry
-        .expected
-        .as_ref()
-        .map(|e| e.top_id.is_some())
-        .unwrap_or(false);
-
-    if !msearch {
-        let mut out = diff_projection(
-            &entry.name,
-            "",
-            &SearchProjection::from_response(&surch.body),
-            &SearchProjection::from_response(&es.body),
-            want_top_id,
-            strict,
-        );
-        if strict {
-            out.extend(diff_score_tokens(
-                &entry.name,
-                "",
-                &surch.raw_text,
-                &es.raw_text,
-            ));
-        }
-        return out;
-    }
-
-    // `_msearch` under `--strict-hits`: one projection per response. The
-    // raw score tokens are compared over the whole body, since responses
-    // come back in request order on both engines.
-    let empty = Vec::new();
-    let surch_responses = surch.body["responses"].as_array().unwrap_or(&empty);
-    let es_responses = es.body["responses"].as_array().unwrap_or(&empty);
     let mut out = Vec::new();
-    if surch_responses.len() != es_responses.len() {
+    let mut push = |axis: &str, surch_value: Value, es_value: Value| {
         out.push(Divergence {
             request_name: entry.name.clone(),
-            axis: "responses.len".into(),
-            surch_value: json!(surch_responses.len()),
-            es_value: json!(es_responses.len()),
+            axis: axis.into(),
+            surch_value,
+            es_value,
         });
+    };
+    if surch.status != es.status {
+        push("http.status", json!(surch.status), json!(es.status));
     }
-    for (i, (s, e)) in surch_responses.iter().zip(es_responses).enumerate() {
-        let prefix = format!("responses[{i}].");
-        if s.get("error").is_some() || e.get("error").is_some() {
-            let normalized = |side: &Value| {
-                let mut error = side.get("error").cloned().unwrap_or(Value::Null);
-                normalize_node_ids(&mut error);
-                error
-            };
-            let (s_error, e_error) = (normalized(s), normalized(e));
-            if s_error != e_error {
-                out.push(Divergence {
-                    request_name: entry.name.clone(),
-                    axis: format!("{prefix}error"),
-                    surch_value: s_error,
-                    es_value: e_error,
-                });
-            }
-            continue;
+    if !surch.is_success() || !es.is_success() {
+        let (s, e) = (surch.snapshot(), es.snapshot());
+        if s != e {
+            push("http.body", s, e);
         }
-        out.extend(diff_projection(
-            &entry.name,
-            &prefix,
-            &SearchProjection::from_response(s),
-            &SearchProjection::from_response(e),
-            true,
-            true,
-        ));
+        if short_prefix_defect(entry, surch, es) {
+            out.retain(|d| !SHORT_PREFIX_AXES.contains(&d.axis.as_str()));
+        }
+        return out;
     }
-    out.extend(diff_score_tokens(
-        &entry.name,
-        "responses.",
-        &surch.raw_text,
-        &es.raw_text,
-    ));
+
+    let scores = if strict {
+        let s = serde_json::from_str::<ScoreResponse>(&surch.raw_text);
+        let e = serde_json::from_str::<ScoreResponse>(&es.raw_text);
+        match (s, e) {
+            (Ok(s), Ok(e)) => Some((s, e)),
+            (s, e) => {
+                push("scores.parse", json!(s.is_ok()), json!(e.is_ok()));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let path = entry.request.path.split('?').next().unwrap_or_default();
+    if !path.trim_end_matches('/').ends_with("/_msearch") {
+        out.extend(diff_projection(
+            entry,
+            "",
+            entry.request.body.as_ref().unwrap_or(&Value::Null),
+            &surch.body,
+            &es.body,
+            scores.as_ref().map(|(s, e)| (&s.hits, &e.hits)),
+        ));
+        return out;
+    }
+
+    let lines = entry.request.body_ndjson.as_deref().unwrap_or_default();
+    let expected = lines.len().div_ceil(2);
+    let (Some(s), Some(e)) = (
+        surch.body["responses"].as_array(),
+        es.body["responses"].as_array(),
+    ) else {
+        push(
+            "responses",
+            json!(surch.body["responses"].is_array()),
+            json!(es.body["responses"].is_array()),
+        );
+        return out;
+    };
+    if s.len() != expected || e.len() != expected {
+        push("responses.len", json!(s.len()), json!(e.len()));
+    }
+    for (i, (s, e)) in s.iter().zip(e).enumerate() {
+        let prefix = format!("responses[{i}].");
+        let query = lines.get(2 * i + 1).unwrap_or(&Value::Null);
+        let tokens = scores
+            .as_ref()
+            .and_then(|(s, e)| Some((&s.responses.get(i)?.hits, &e.responses.get(i)?.hits)));
+        out.extend(diff_projection(entry, &prefix, query, s, e, tokens));
+    }
     out
 }
 
-/// Projection axes shared by `_search` and each `_msearch` response.
+/// Shared axes for one _search or one numbered _msearch response.
 fn diff_projection(
-    name: &str,
+    entry: &ReplayRequest,
     prefix: &str,
-    surch_proj: &SearchProjection,
-    es_proj: &SearchProjection,
-    want_top_id: bool,
-    strict: bool,
+    query: &Value,
+    s: &Value,
+    e: &Value,
+    scores: Option<(&Scores, &Scores)>,
 ) -> Vec<Divergence> {
     let mut out = Vec::new();
     let mut push = |axis: &str, surch_value: Value, es_value: Value| {
         out.push(Divergence {
-            request_name: name.to_string(),
+            request_name: entry.name.clone(),
             axis: format!("{prefix}{axis}"),
             surch_value,
             es_value,
         });
     };
+    if s.get("status") != e.get("status") {
+        push("status", s["status"].clone(), e["status"].clone());
+    }
+    if s.get("error").is_some() || e.get("error").is_some() {
+        let normalized = |side: &Value| {
+            side.get("error").cloned().map(|mut err| {
+                normalize_node_ids(&mut err);
+                err
+            })
+        };
+        let (a, b) = (normalized(s), normalized(e));
+        if a != b {
+            push("error", json!(a), json!(b));
+        }
+        return out;
+    }
+    for key in ["value", "relation"] {
+        let (a, b) = (s["hits"]["total"].get(key), e["hits"]["total"].get(key));
+        if a != b {
+            push(&format!("hits.total.{key}"), json!(a), json!(b));
+        }
+    }
+    let names = [s, e]
+        .into_iter()
+        .filter_map(|body| body["aggregations"].as_object())
+        .flat_map(|aggs| aggs.keys())
+        .collect::<BTreeSet<_>>();
+    for name in names {
+        let (a, b) = (s["aggregations"].get(name), e["aggregations"].get(name));
+        if a != b {
+            push(&format!("aggregations.{name}"), json!(a), json!(b));
+        }
+    }
 
-    if surch_proj.total_value != es_proj.total_value {
+    let (Some(a), Some(b)) = (s["hits"]["hits"].as_array(), e["hits"]["hits"].as_array()) else {
         push(
-            "hits.total.value",
-            surch_proj.total_value.clone().unwrap_or(Value::Null),
-            es_proj.total_value.clone().unwrap_or(Value::Null),
+            "hits.hits",
+            json!(s["hits"]["hits"].is_array()),
+            json!(e["hits"]["hits"].is_array()),
         );
+        return out;
+    };
+    let (left, right) = (HitPage::new(a), HitPage::new(b));
+    // A replay top ID describes the first item of a batch.
+    let check_top = (prefix.is_empty() || prefix == "responses[0].")
+        && entry
+            .expected
+            .as_ref()
+            .is_some_and(|exp| exp.top_id.is_some());
+    let strict = scores.is_some();
+    let ordered = |(x, y): (&Value, &Value)| x["_id"] == y["_id"] || tied(x, y, query);
+    if !same_membership(&left, &right, query, &e["hits"]["total"])
+        || (strict && !a.iter().zip(b).all(ordered))
+    {
+        push("hits.hits[*]._id", left.ids(), right.ids());
+    } else if !strict && check_top && !a.iter().zip(b).take(1).all(ordered) {
+        push("hits.hits[0]._id", a[0]["_id"].clone(), b[0]["_id"].clone());
     }
-    if surch_proj.total_relation != es_proj.total_relation {
-        push(
-            "hits.total.relation",
-            surch_proj.total_relation.clone().unwrap_or(Value::Null),
-            es_proj.total_relation.clone().unwrap_or(Value::Null),
-        );
+
+    for (&id, &i) in &left.positions {
+        let Some(&j) = right.positions.get(id) else {
+            continue;
+        };
+        for field in ["_source", "sort"] {
+            if a[i].get(field) != b[j].get(field) {
+                push(
+                    &format!("hits.hits[{i}].{field}"),
+                    a[i][field].clone(),
+                    b[j][field].clone(),
+                );
+            }
+        }
     }
-    if strict {
-        if surch_proj.ids != es_proj.ids {
+
+    if let Some((s, e)) = scores {
+        diff_scores(s, e, &left, &right, push);
+    }
+    out
+}
+
+/// Match score tokens by ID, including when a field tie changes the
+/// ordering of distinct scores. Pair replacements in boundary order.
+fn diff_scores(
+    s: &Scores,
+    e: &Scores,
+    left: &HitPage,
+    right: &HitPage,
+    mut push: impl FnMut(&str, Value, Value),
+) {
+    // Keep the first example per axis, even when many scores drift.
+    let mut reported = BTreeSet::new();
+    let mut compare = |key: &'static str, i: Option<usize>, j: Option<usize>| {
+        let (x, y) = (s.token(i), e.token(j));
+        if x == y {
+            return;
+        }
+        let axis = if token_f32_bits(x) != token_f32_bits(y) {
+            "bits"
+        } else {
+            "text"
+        };
+        if reported.insert((key, axis)) {
             push(
-                "hits.hits[*]._id",
-                Value::Array(surch_proj.ids.clone()),
-                Value::Array(es_proj.ids.clone()),
+                &format!("scores.{key}.{axis}"),
+                json!({"index":i,"token":x}),
+                json!({"index":j,"token":y}),
             );
         }
-    } else if want_top_id && surch_proj.top_id != es_proj.top_id {
-        push(
-            "hits.hits[0]._id",
-            surch_proj.top_id.clone().unwrap_or(Value::Null),
-            es_proj.top_id.clone().unwrap_or(Value::Null),
-        );
-    }
-
-    // aggregations — keyed comparison. Missing on one side counts as
-    // Null so the divergence is visible in the report.
-    let mut agg_names: Vec<&String> = surch_proj
-        .aggregations
-        .keys()
-        .chain(es_proj.aggregations.keys())
-        .collect();
-    agg_names.sort();
-    agg_names.dedup();
-    for agg in agg_names {
-        let s_val = surch_proj
-            .aggregations
-            .get(agg)
-            .cloned()
-            .unwrap_or(Value::Null);
-        let e_val = es_proj
-            .aggregations
-            .get(agg)
-            .cloned()
-            .unwrap_or(Value::Null);
-        if s_val != e_val {
-            push(&format!("aggregations.{agg}"), s_val, e_val);
+    };
+    compare("max_score", None, None);
+    let mut replacements = right.unmatched(left).into_iter();
+    for (i, hit) in left.hits.iter().enumerate() {
+        let j = hit["_id"]
+            .as_str()
+            .and_then(|id| right.positions.get(id).copied())
+            .or_else(|| replacements.next());
+        if let Some(j) = j {
+            compare("_score", Some(i), Some(j));
         }
     }
-
-    out
+    if s.hits.len() != e.hits.len() {
+        push(
+            "scores._score.count",
+            json!(s.hits.len()),
+            json!(e.hits.len()),
+        );
+    }
 }
 
 /// POST one replay entry to a single engine and return the captured
@@ -954,8 +982,15 @@ mod tests {
 
     #[test]
     fn only_the_short_date_prefix_rewrite_failure_is_exempt() {
-        let mut entry = synth_entry("prefix_date_naissance_short");
-        entry.request.body = Some(json!({"query":{"prefix":{"DATE_NAISSANCE":"194"}},"size":5}));
+        let replay: Replay = serde_json::from_str(include_str!(
+            "../../../../tests/matchid_compat/replays/deces_v1.json"
+        ))
+        .unwrap();
+        let entry = replay
+            .requests
+            .into_iter()
+            .find(|entry| entry.name == SHORT_PREFIX_ENTRY)
+            .unwrap();
         let surch = ok_response(&json!({"hits":{"total":{"value":2176,"relation":"eq"},
             "hits": (1..=5).map(|id| json!({"_id":id.to_string(),"_source":{"DATE_NAISSANCE":"19400101"}})).collect::<Vec<_>>()
         }}).to_string());
@@ -970,6 +1005,7 @@ mod tests {
         let mut changed = surch.clone();
         changed.body["hits"]["total"]["value"] = json!(0);
         assert!(!diff_responses(&entry, &changed, &surch, false).is_empty());
+        assert!(!diff_responses(&entry, &changed, &es, false).is_empty());
         es.body["error"]["root_cause"][0]["reason"] = json!("unrelated");
         assert!(!diff_responses(&entry, &surch, &es, false).is_empty());
     }
@@ -1116,7 +1152,7 @@ mod tests {
     #[test]
     fn score_ties_need_present_bit_identical_scores() {
         let query = json!({"size":2});
-        let mut es = json!({"hits":{"total":{"value":3,"relation":"eq"},"hits":[
+        let es = json!({"hits":{"total":{"value":3,"relation":"eq"},"hits":[
             {"_id":"a","_score":1.0},{"_id":"b","_score":1.0}
         ]}});
         for multi in [false, true] {
@@ -1126,13 +1162,13 @@ mod tests {
             s["hits"]["hits"][1]["_id"] = json!("c");
             for strict in [false, true] {
                 assert!(compare_page(&query, &s, &es, multi, strict).is_empty());
-                s["hits"]["hits"][1]["_score"] = json!(1.0000001);
-                assert!(!compare_page(&query, &s, &es, multi, strict).is_empty());
-                es["hits"]["hits"][1]["_score"] = Value::Null;
-                s["hits"]["hits"][1]["_score"] = Value::Null;
-                assert!(!compare_page(&query, &s, &es, multi, strict).is_empty());
-                es["hits"]["hits"][1]["_score"] = json!(1.0);
-                s["hits"]["hits"][1]["_score"] = json!(1.0);
+                let mut different = s.clone();
+                different["hits"]["hits"][1]["_score"] = json!(1.0000001);
+                assert!(!compare_page(&query, &different, &es, multi, strict).is_empty());
+                let mut no_score = es.clone();
+                no_score["hits"]["hits"][1]["_score"] = Value::Null;
+                different["hits"]["hits"][1]["_score"] = Value::Null;
+                assert!(!compare_page(&query, &different, &no_score, multi, strict).is_empty());
             }
         }
     }
@@ -1233,10 +1269,53 @@ mod tests {
     }
 
     #[test]
+    fn strict_scores_follow_ids_in_field_ties_and_distinguish_missing_from_null() {
+        let mut es = page();
+        let query = json!({"size":3,"sort":["NOM","rank"],"track_scores":true});
+        es["hits"]["hits"][1]["_score"] = json!(2.0);
+        es["hits"]["hits"][2]["_score"] = json!(1.0);
+        es["hits"]["hits"][0]["_score"] = Value::Null;
+        for multi in [false, true] {
+            let mut s = es.clone();
+            s["hits"]["hits"].as_array_mut().unwrap().swap(1, 2);
+            assert!(compare_page(&query, &s, &es, multi, true).is_empty());
+            s["hits"]["hits"][1]["_score"] = json!(1.0000001);
+            assert!(compare_page(&query, &s, &es, multi, false).is_empty());
+            assert!(compare_page(&query, &s, &es, multi, true)
+                .iter()
+                .any(|d| d.axis.ends_with("scores._score.bits")));
+            let mut missing = es.clone();
+            missing["hits"]["hits"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("_score");
+            assert!(!compare_page(&query, &missing, &es, multi, true).is_empty());
+        }
+    }
+
+    #[test]
+    fn transport_status_and_item_status_are_independent() {
+        let mut entry = synth_entry("bulk");
+        entry.request.path = "/_msearch".into();
+        entry.request.body = None;
+        entry.request.body_ndjson = Some(vec![json!({}), json!({})]);
+        let es = ok_response(r#"{"responses":[{"status":200,"hits":{"hits":[]}}]}"#);
+        let mut surch = es.clone();
+        surch.status = 201;
+        for strict in [false, true] {
+            let diffs = diff_responses(&entry, &surch, &es, strict);
+            assert_eq!(diffs.len(), 1);
+            assert_eq!(diffs[0].axis, "http.status");
+        }
+    }
+
+    #[test]
     fn raw_value_tokens_keep_engine_text_and_separate_keys() {
         let raw = r#"{"hits":{"max_score":1.0E-4,"hits":[{"_id":"a","_score":1.0E-4},{"_id":"b","_score": null}]}}"#;
-        assert_eq!(raw_value_tokens(raw, "max_score"), vec!["1.0E-4"]);
-        assert_eq!(raw_value_tokens(raw, "_score"), vec!["1.0E-4", "null"]);
+        let response: ScoreResponse = serde_json::from_str(raw).unwrap();
+        assert_eq!(response.hits.token(None), "1.0E-4");
+        assert_eq!(response.hits.token(Some(0)), "1.0E-4");
+        assert_eq!(response.hits.token(Some(1)), "null");
         assert_eq!(token_f32_bits("1.0E-4"), Some(1.0e-4f32.to_bits()));
         assert_eq!(token_f32_bits("null"), None);
     }
@@ -1292,8 +1371,8 @@ mod tests {
             vec![
                 "responses[1].hits.total.value",
                 "responses[1].hits.hits[*]._id",
-                "responses.scores.max_score.bits",
-                "responses.scores._score.count",
+                "responses[1].scores.max_score.bits",
+                "responses[1].scores._score.count",
             ]
         );
     }
