@@ -467,7 +467,7 @@ pub fn scroll_tail_start<T>(frozen: &[Arc<T>]) -> usize {
         .rposition(|v| Arc::strong_count(v) > 1)
         .map_or(0, |i| i + 1);
     if frozen.len() > MAX_SCROLL_LAYERS {
-        private.min(MAX_SCROLL_LAYERS / 2)
+        MAX_SCROLL_LAYERS / 2
     } else {
         private
     }
@@ -1695,15 +1695,8 @@ impl SubfieldColumn {
     /// `dict`/`codes` are left untouched (still required for reads).
     ///
     /// Called once per `_refresh` (mirrors `DocumentIndex::finalize_postings`
-    /// dropping `postings_builder`). Safe because the next `set()`/`intern()`
-    /// call — if any — is always preceded by a full `DocumentIndex::clear()`
-    /// (see `surch-api::InMemoryIndex::append_to_index`'s `terms_finalized`
-    /// guard: the first write after ANY refresh always routes through
-    /// `rebuild_index()`, which clears and fully repopulates
-    /// `subfield_values` from every currently-live doc). So clearing
-    /// `intern_index` here never causes a `dict` value to be re-interned
-    /// with a duplicate code across write batches — it only frees memory
-    /// slightly earlier than that guaranteed next `clear()` would anyway.
+    /// dropping the builder). A subsequent append uses a new active
+    /// segment, while a rebuild clears all columns before reuse.
     ///
     /// Plan segments S2: also called when a budget flush seals the active
     /// segment (`DocumentIndex::maybe_flush_by_budget`). Safe for the
@@ -2556,8 +2549,12 @@ impl DocumentIndex {
                         + u64::from(self.segments[i + 1].doc_count),
                 )
             })
-            .filter(|&(_, docs)| max_docs.is_none_or(|cap| docs <= cap))
-            .min_by_key(|&(i, docs)| (i < first, docs))
+            // A tier limit is a preference here. If no pair fits, the
+            // hard fan-out limit wins. Never merge the base.
+            .min_by_key(|&(i, docs)| {
+                let over = max_docs.is_some_and(|cap| docs > cap);
+                (over, !over && i < first, docs)
+            })
             .map(|(i, _)| (i, i + 2))
     }
 
@@ -2739,6 +2736,13 @@ impl DocumentIndex {
     /// (and therefore free — a single `OnceLock` read) when
     /// `SURCH_FLUSH_BUDGET_BYTES` is unset/0, the S1 reversibility flag.
     pub fn maybe_flush_by_budget(&mut self) -> MergeResult<()> {
+        // A dirty scroll can freeze a delta without an explicit refresh.
+        if self
+            .scroll_base
+            .is_some_and(|base| self.segments.len() > base + MAX_SCROLL_LAYERS + 1)
+        {
+            self.maybe_merge_after_seal()?;
+        }
         let Some(budget) = self.resolved_flush_budget_bytes() else {
             return Ok(());
         };
@@ -3029,9 +3033,6 @@ impl DocumentIndex {
     /// `SURCH_MERGE_FANIN=0`/forcé off, donc ce chemin reste EXACTEMENT le
     /// comportement S2 quand le merge est désactivé.
     pub fn materialize_terms_and_finalize_postings(&mut self) -> MergeResult<()> {
-        if self.active_segment_shared() {
-            self.resume_after_scroll();
-        }
         self.materialize_active_segment_terms();
         if self.scroll_base.is_some() || self.resolved_flush_budget_bytes().is_some() {
             self.start_new_active_segment_if_nonempty();
@@ -3706,7 +3707,9 @@ impl DocumentIndex {
     /// still reuse its builder if the last reader goes away.
     pub fn scroll_reader(&mut self) -> Self {
         self.materialize_terms();
-        if !self.active_segment_shared() {
+        // Only deltas can enter a merge. Keep the unstamped mono base
+        // distinguishable on reopen, as on explicit refresh.
+        if self.scroll_base.is_some() && !self.active_segment_shared() {
             self.segment_mut().doc_count = self.next_doc_id_hint - self.active_segment().doc_base;
         }
         let builder = std::mem::take(&mut self.postings_builder);
@@ -3726,6 +3729,9 @@ impl DocumentIndex {
         if !self.prefix_postings.is_empty() && Arc::strong_count(&self.prefix_postings) > 1 {
             self.frozen_prefixes
                 .push(std::mem::take(&mut self.prefix_postings));
+            if self.frozen_prefixes.len() > MAX_SCROLL_LAYERS {
+                self.compact_scroll_prefixes();
+            }
         }
         if self.active_segment().doc_base == self.next_doc_id_hint {
             self.segments.pop();
@@ -3742,6 +3748,23 @@ impl DocumentIndex {
         let start = scroll_tail_start(&self.frozen_prefixes);
         if start == self.frozen_prefixes.len() {
             return;
+        }
+        if self.frozen_prefixes.len() <= MAX_SCROLL_LAYERS {
+            // Bound release work even when one prefix covers the entire
+            // corpus. Stop counting as soon as the small-fold budget is
+            // spent. A large layer stays searchable in place.
+            let mut remaining = 4096usize;
+            for layer in self.frozen_prefixes[start..]
+                .iter()
+                .chain(std::iter::once(&self.prefix_postings))
+            {
+                for ids in layer.values().flat_map(|prefixes| prefixes.values()) {
+                    let Some(left) = remaining.checked_sub(ids.len() + 1) else {
+                        return;
+                    };
+                    remaining = left;
+                }
+            }
         }
         let mut layers = self.frozen_prefixes.drain(start..);
         let mut merged = layers.next().unwrap();
