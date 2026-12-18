@@ -85,30 +85,38 @@ Evidence is limited to query shapes, counts and timings for real traffic.
   (17.9 to 18.5 ms). Those timings describe the discarded variant.
 - [x] PR #54 (`77f8027`) delivered Lot 3. Field sorts skip unused scoring
   and preserve score consumers including `track_scores`. Parsing now
-  retains `missing`, `mode` and `unmapped_type`. D2 covers residual semantics.
+  retains `missing`, `mode` and `unmapped_type`. D2 resolved the remaining
+  sort options in PR #59.
 - [x] PR #55 (`6f21b85`) delivered Lot 7. When `minimum_should_match`
   requires every `should`, the conjunction starts with the cheapest side.
   The original hydration idea is deferred (under 1% with serialization).
 
 ### Follow-ups
 
-The [finalisation plan](finalisation.md) owns the active queue. D2 covers
-bounded fuzzy verification in `function_score.functions[].filter` and
-A2/A3 cover the [executor](exec-lot.md). C1 merged in PR #56 (`61255bb`),
-making segment merges fail closed on corrupt inputs.
+The [finalisation plan](finalisation.md) owns the active queue. D2
+(#59, `b186880`) bounded fuzzy verification in `function_score.functions[].filter`.
+A2 (#62, in review) and A3 cover the [executor](exec-lot.md).
+C1 merged in PR #56 (`61255bb`), making segment merges fail closed on
+corrupt inputs.
 A4 includes Lot 4b ordinal top-K only if field sorts dominate the profile.
 
-- [ ] Record the owner-approved run L on `6f21b85` against K. Results
-  expected around 2026-12-18 07:30 UTC.
+The [VM record](mvp-matchid.md#december-performance-qualification)
+includes the next owner replay via matchID PR #155.
+
 - [ ] latf harness: read `surch_dbg_range_regime_total` so a bench run
   reports which range regime (`ordinal` or `source_verify`) serves a
   restricted shape.
 
 ## Gates
 
-- [ ] Qualify either ≥2× maximum sustainable throughput at equal resources
-  or a minimum qualifying envelope costing ≤0.5× ES including vCPU and GiB.
-- [ ] Independently demonstrate ≥2× matched CSV rows per CPU-second.
+- [ ] Qualify the owner's “2× better than ES” criterion on the frozen
+  release. Path A requires ≥2× maximum sustainable throughput at equal
+  CPU and RAM. Path B requires a minimum qualifying envelope costing
+  ≤0.5× ES including vCPU and GiB. L’s 3.12× P1 saturation supports
+  path A. Sustainable load and minimum cost remain unverified.
+- [x] Demonstrate ≥2× matched rows per CPU-second on the VM `_msearch`
+  sample. L reached 2.22×. B1 and E1 still require confirmation with
+  concurrent CSV traffic and backend acceptance counts on the release.
 - [ ] Require each route's p95 ≤ ES, zero unexplained parity gaps, zero
   OOMs and no SciFact NDCG@10 or Recall@10 regression. The old 1.2×
   thresholds remain A/B stop thresholds.
@@ -120,7 +128,9 @@ CPU per request is container cgroup CPU measured on release images with
 since `9c182b0` ran at 1 CPU in alternated ABBA passes and kept 920/920
 response parity against `main` on the load corpus. The
 [matchID plan](mvp-matchid.md#december-performance-qualification)
-records the separate VM comparisons.
+records the separate VM comparisons. The local volume was deleted at the
+disk threshold on 2026-12-18. Use `es-oracle` and the matchID VM for
+parity gates.
 
 - [x] Replay 26 slow matchID bodies and measure CPU per request in milliseconds.
 
@@ -161,7 +171,13 @@ records the separate VM comparisons.
 - [x] Lot 7 local release ABBA on kiri against `77f8027`, 1 CPU,
   28.9 M documents. CPU fell 33% on 292 generated `_msearch` bodies
   and 36% on nested MSM. Median and slow-26 samples were neutral.
-  Frozen Surch parity was 920/920. VM confirmation remains separate.
+  Frozen Surch parity was 920/920.
+- [x] Compare Lot 7 VM run L (`6f21b85`) with K (`77f8027`).
+  Surch `_msearch` CPU fell 14.7% (14.67 to 12.51 s) while ES used
+  27.50 then 27.75 s. Matched rows per CPU-second
+  reached 21.0 vs ES 9.5 (2.22×, up from 1.87×). P1 saturation reached
+  122.9 vs ES 39.4 req/s. Warm Surch/ES CPU ratios fell to 0.34 at P1
+  and 0.17 at P2. Tie-equivalent parity held at 292/292 with zero OOMs.
 
 ## Merge status
 
