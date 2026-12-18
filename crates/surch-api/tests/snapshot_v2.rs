@@ -1623,3 +1623,50 @@ async fn logical_payload_is_sealed_and_cross_checked_before_publication() {
         app.delete_index(TARGET);
     }
 }
+
+#[tokio::test]
+async fn recovery_raises_existing_repository_min_version_on_sealed_write() {
+    let root = TestDir::new("upgrade");
+    let repo = root.sub("repo");
+    let (router, app) = open_in_memory();
+    app.index_document("deces", "1", json!({"name":"old"}));
+    must(
+        &router,
+        Method::PUT,
+        "/_snapshot/r",
+        fs_repo_body(&repo, false),
+    )
+    .await;
+    let path = repo.join("index-0");
+    std::fs::write(&path, br#"{"min_version":1,"indices":{},"snapshots":[]}"#).unwrap();
+    must(
+        &router,
+        Method::PUT,
+        "/_snapshot/r/s",
+        json!({"indices":"deces"}),
+    )
+    .await;
+    let manifest: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(manifest["min_version"], 2);
+    let meta = files_under(&repo.join("indices"))
+        .into_iter()
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("meta-")
+        })
+        .unwrap();
+    std::fs::write(&meta, b"unknown format").unwrap();
+    assert_eq!(
+        req(&router, Method::DELETE, "/_snapshot/r/s", Value::Null)
+            .await
+            .0,
+        500
+    );
+    assert!(meta.exists());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(repo.join("index-0")).unwrap()).unwrap(),
+        manifest
+    );
+}
