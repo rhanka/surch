@@ -34,7 +34,7 @@ Each checkbox is one delivery. RED names the reproducer or failing
 measurement. The gate specifies the proof to retain with the tested SHA.
 File anchors refer to the design audit at `77f8027`, relative to
 `crates/surch-api/src/` unless qualified. Shared edits in `search.rs`
-and `state.rs` are serial. C1 follows A1 because both touch postings.
+and `state.rs` are serial. C1 followed A1 because both touched postings.
 
 Independent packaging work can overlap oracle and benchmark work.
 Build lots require targeted tests, formatting, Clippy, CI and one
@@ -71,11 +71,10 @@ apply to each build.
   Surch parity 920/920. E1 owns the VM verdict.
 - [x] **C1 — Fail closed on segment merge faults (P0 integrity).**
   #1 StorageEngine, `crates/surch-index/src/postings.rs` lines 2406–2424
-  and publication callers, PR #56. RED — Corrupt a descriptor, payload or
+  and publication callers. RED — Corrupt a descriptor, payload or
   late block to reproduce silent replacement (`80bc3b3`). Gate — abort the
   cascade, publish no partial generation and reopen the prior generation
-  unchanged. Implementation and review complete on `storage-merge-integrity`
-  (`926a64a`). Integration status is recorded below.
+  unchanged. PR #56 merged into `main` at `61255bb`.
 - [ ] **D2 — Resolve observable compatibility gaps.** #4 APIServer then
   #3 SearchEngine, `document.rs`, `error.rs`, `search.rs` and `msearch.rs`.
   RED — Exercise GET `_type` (line 429), unknown sort options, invalid types,
@@ -170,7 +169,21 @@ About 6.3% less Surch CPU would meet the nominal bar. Three nested-only
 batches used 8.511 s (58% of Surch CPU) vs ES 15.282 s. Run L on
 `6f21b85` is approved, expected around 2026-12-18 07:30 UTC.
 
-B0 is local on `plans-finalisation`. A1 merged on `main` as #55.
-C1 is checked for implementation. **PR #56 — review GO, CI pending**.
-Local `origin/main` at `6f21b85` does not include #56. Release evidence
-must identify the candidate containing the fix.
+B0 is on `plans-finalisation` (PR #57). A1 merged in PR #55 (`6f21b85`).
+C1 merged in PR #56 (`61255bb`) from `storage-merge-integrity` (`926a64a`).
+Run L targets the earlier A1 build. Release evidence must identify a
+candidate containing C1.
+
+**C1 review and tests.** Muse's cross-family review moved from NO-GO
+to GO after four fixes.
+
+- P0 — The missing-payload sentinel (`len == 0` and `count > 0`) aborts the merge.
+- P1 — RAM and disk now share the same empty-term contract. A verified
+  zero length and zero count contribute no postings.
+- P1 — Each index retries after 1 second. Consecutive failures double
+  the delay up to 60 seconds.
+- P2 — `checked_sub` rejects inverted offsets.
+
+CI passed. The passing test counts were 244 for `surch-index`, 76 for
+`surch-codec` and 786 for `surch-api`. On the 28.9 M document benchmark
+volume, parity with pre-merge `main` (`6f21b85`) stayed at 920/920.

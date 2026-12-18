@@ -93,8 +93,9 @@ Evidence is limited to query shapes, counts and timings for real traffic.
 ### Follow-ups
 
 The [finalisation plan](finalisation.md) owns the active queue. D2 covers
-bounded fuzzy verification in `function_score.functions[].filter`, C1
-covers corrupt merge inputs, and A2/A3 cover the [executor](exec-lot.md).
+bounded fuzzy verification in `function_score.functions[].filter` and
+A2/A3 cover the [executor](exec-lot.md). C1 merged in PR #56 (`61255bb`),
+making segment merges fail closed on corrupt inputs.
 A4 includes Lot 4b ordinal top-K only if field sorts dominate the profile.
 
 - [ ] Record the owner-approved run L on `6f21b85` against K. Results
