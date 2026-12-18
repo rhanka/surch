@@ -3226,9 +3226,8 @@ pub fn validate_sort_fields(
                     );
                 }
             }
-            if let Some(clause) = clause {
-                validate_sort_conversion(clause, ty, mapped.is_none())?;
-            }
+            // FieldSortBuilder.build obtains fielddata before resolving
+            // numeric_type or constructing the sort value formatter.
             if ty == Some(FieldType::Text) {
                 // ES 7 builds the unmapped fallback under this synthetic name.
                 let (prefix, name) = if mapped.is_some() {
@@ -3252,6 +3251,9 @@ pub fn validate_sort_fields(
                          Note that this can use significant memory."
                     ),
                 ));
+            }
+            if let Some(clause) = clause {
+                validate_sort_conversion(clause, ty, mapped.is_none())?;
             }
         }
     }
