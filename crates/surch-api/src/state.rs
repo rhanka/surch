@@ -3581,15 +3581,12 @@ impl InMemoryIndex {
         Arc::strong_count(&self.index) > 1 || self.index.shares_segments()
     }
 
-    // Replacing or deleting an old ID still requires replaying all live
-    // sources. Bound the overlap with an older generation. Fresh inserts
-    // never need this replay, even on a very large pinned index.
-    fn scroll_blocks_rebuild(&self) -> bool {
-        self.has_scroll_readers()
-            && (self.next_doc_id > 65_536 || self.source_store.bytes_written() > 64 << 20)
-    }
-
     fn rebuild_index(&mut self) {
+        // A pinned DocumentIndex is sealed. Its empty builder and Arc
+        // directory can be detached cheaply. clear() drops shared segments
+        // instead of copying their postings. Bound the extra analysis
+        // scratch while replaying live sources beside the old reader.
+        let pinned = self.has_scroll_readers();
         Arc::make_mut(&mut self.index).clear();
         let mut documents: Vec<(u32, Vec<(String, String)>)> = Vec::new();
         // MVP L1c: a full rebuild re-records the value kinds from scratch
@@ -3609,6 +3606,14 @@ impl InMemoryIndex {
                 value_kinds.merge(&tracker, &tracker.classify(&parsed));
             }
             documents.push((doc_id, indexed_fields_for_document(&parsed, &self.mapping)));
+            if pinned && documents.len() == 4096 {
+                let _ = Arc::get_mut(&mut self.index)
+                    .expect("private writer")
+                    .add_documents_with_mapping_deferred(
+                        std::mem::take(&mut documents),
+                        &self.mapping,
+                    );
+            }
         }
         drop(tracker);
         self.value_kinds = value_kinds.into();
@@ -6414,7 +6419,6 @@ pub enum DocumentWriteError {
     },
     DocumentMissing,
     IndexMissing,
-    ScrollPinned,
 }
 
 impl DocumentWriteError {
@@ -6445,10 +6449,6 @@ impl DocumentWriteError {
                         required.seq_no, required.primary_term
                     ),
                 },
-            ),
-            Self::ScrollPinned => (
-                "es_rejected_execution_exception", 429,
-                format!("index [{index}] needs a full rebuild; retry after clearing open scrolls"),
             ),
             Self::DocumentMissing => (
                 "document_missing_exception",
@@ -7378,10 +7378,6 @@ impl AppState {
             .indices
             .get_mut(index)
             .expect("index must exist after implicit creation");
-        if data.has_document(id) && data.scroll_blocks_rebuild() {
-            drop(store);
-            panic!("index update refused while a large scroll is pinned");
-        }
         data.upsert_document(id, source);
         drop(store);
         self.invalidate_search_cache(index);
@@ -7417,14 +7413,6 @@ impl AppState {
     pub fn set_mapping(&self, index: &str, mapping: IndexMapping) {
         self.bring_id_maps_to_heap(index);
         let mut store = self.write_store_for([index]);
-        if store
-            .indices
-            .get(index)
-            .is_some_and(InMemoryIndex::scroll_blocks_rebuild)
-        {
-            drop(store);
-            panic!("mapping rebuild refused while a large scroll is pinned");
-        }
         store
             .indices
             .entry(index.to_owned())
@@ -7458,9 +7446,6 @@ impl AppState {
             return Err(format!("index [{index}] missing"));
         };
 
-        if data.scroll_blocks_rebuild() {
-            return Err(DocumentWriteError::ScrollPinned.es_error(index, "").2);
-        }
         let mut merged = (*data.mapping).clone();
         for (field, mapping) in new_fields {
             if let Some(existing) = merged.field(field) {
@@ -7488,10 +7473,6 @@ impl AppState {
         self.bring_id_maps_to_heap(index);
         let mut store = self.write_store_for([index]);
         if let Some(data) = store.indices.get_mut(index) {
-            if data.has_document(id) && data.scroll_blocks_rebuild() {
-                drop(store);
-                panic!("delete refused while a large scroll is pinned");
-            }
             data.delete_document(id);
         }
         drop(store);
@@ -7657,14 +7638,6 @@ impl AppState {
                             continue;
                         }
                     }
-                    if existing.is_some() && data.scroll_blocks_rebuild() {
-                        results.push(DocumentWriteResult::Failed {
-                            index,
-                            id,
-                            error: DocumentWriteError::ScrollPinned,
-                        });
-                        continue;
-                    }
                     let revision = data.write_history.record_delete(id.clone(), existing);
                     let outcome = if let Some(doc_id) = existing {
                         data.delete_document_deferred(&id, doc_id);
@@ -7760,14 +7733,6 @@ impl AppState {
             } else {
                 source
             };
-            if existing.is_some() && data.scroll_blocks_rebuild() {
-                results.push(DocumentWriteResult::Failed {
-                    index,
-                    id,
-                    error: DocumentWriteError::ScrollPinned,
-                });
-                continue;
-            }
             let (doc_id, revision) = data.upsert_document_deferred(&id, source, existing);
             touched.insert(index.clone());
             let outcome = if existing.is_some() {
@@ -12351,35 +12316,66 @@ mod write_store_for_tests {
     }
 
     #[test]
-    fn scroll_pinned_large_rebuild_is_refused_before_revision_change() {
+    fn scroll_large_index_accepts_updates_deletes_and_mapping_changes() {
         let app = AppState::default();
         app.index_document("docs", "1", json!({"name":"old"}));
-        let pinned = app.scroll_snapshot(&["docs".into()]).unwrap();
-        // Model the doc ID high water mark without a large allocation.
-        let operation = DocumentWriteOperation::Delete {
-            index: "docs".into(),
-            id: "1".into(),
-        };
-        let original = {
-            let mut store = app.store.write().unwrap();
-            let data = store.indices.get_mut("docs").unwrap();
-            std::mem::replace(&mut data.next_doc_id, 100_000)
-        };
-        let result = app.apply_document_writes(vec![operation.clone()]);
-        assert!(
-            matches!(&result[0], DocumentWriteResult::Failed { error, .. } if error.es_error("docs","1").1 == 429)
+        app.index_document("docs", "2", json!({"name":"removed"}));
+        app.apply_document_writes(
+            (4..65_540)
+                .map(|n| DocumentWriteOperation::Index {
+                    index: "docs".into(),
+                    id: n.to_string(),
+                    source: json!({}),
+                })
+                .collect(),
         );
-        {
-            let mut store = app.store.write().unwrap();
-            let data = store.indices.get_mut("docs").unwrap();
-            assert_eq!(data.write_history.next_seq_no, 1);
-            data.next_doc_id = original;
-        }
-        drop(pinned);
-        assert!(matches!(
-            app.apply_document_writes(vec![operation])[0],
-            DocumentWriteResult::Applied { .. }
-        ));
+        app.refresh_index("docs").unwrap();
+        let pinned = app.scroll_snapshot(&["docs".into()]).unwrap();
+        app.index_document("docs", "3", json!({"name":"late"}));
+        let update = |id: &str| DocumentWriteOperation::Update {
+            index: "docs".into(),
+            id: id.into(),
+            change: DocumentUpdate {
+                doc: json!({"name":"changed"}).as_object().unwrap().clone(),
+                upsert: None,
+                doc_as_upsert: false,
+                detect_noop: true,
+            },
+        };
+        let delete = |id: &str| DocumentWriteOperation::Delete {
+            index: "docs".into(),
+            id: id.into(),
+        };
+        let results = app.apply_document_writes(vec![update("1"), update("3"), delete("2")]);
+        assert!(
+            results
+                .iter()
+                .all(|r| matches!(r, DocumentWriteResult::Applied { .. })),
+            "{results:?}"
+        );
+        app.merge_field_mappings(
+            "docs",
+            &[("extra".into(), FieldMapping::new(FieldType::Keyword, None))],
+        )
+        .unwrap();
+        app.refresh_index("docs").unwrap();
+        assert_eq!(
+            app.documents_for_term("docs", "name", "changed"),
+            ["1", "3"]
+        );
+        assert!(app.get_document("docs", "2").is_none());
+        app.delete_document("docs", "3");
+        app.index_document("docs", "1", json!({"name":"latest"}));
+        assert_eq!(app.document_count("docs"), 65_537);
+        assert_eq!(app.get_document("docs", "1").unwrap()["name"], "latest");
+        assert_eq!(pinned.documents_for_term("docs", "name", "old"), ["1"]);
+        assert_eq!(pinned.get_document("docs", "2").unwrap()["name"], "removed");
+        assert!(pinned.get_document("docs", "3").is_none());
+        assert!(pinned
+            .index_mapping("docs")
+            .unwrap()
+            .field("extra")
+            .is_none());
     }
 
     #[test]
