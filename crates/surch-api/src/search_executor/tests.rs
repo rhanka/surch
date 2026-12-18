@@ -1426,3 +1426,26 @@ async fn abandoned_child_panicking_on_drop_releases_job_and_worker() {
     .unwrap();
     assert_eq!(next, worker);
 }
+
+#[test]
+fn review_abandoned_job_skips_completion_and_wait_metrics() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, || {
+        let exec = executor(1, 2, DEFAULT_QUEUE_BYTES);
+        let (job, pending) = prepare_job::<()>(Endpoint::Search, 0, None, |_| panic!("abandoned"));
+        drop(pending);
+        exec.shared.queue.lock().unwrap().active = 1;
+        (job.run)(&exec.shared, job.submitted_at, job.batch);
+        assert_eq!(exec.job_count(), 0);
+    });
+    let report = handle.render();
+    assert!(
+        !report.contains("surch_search_executor_completed_total"),
+        "{report}"
+    );
+    assert!(
+        !report.contains("surch_search_queue_wait_seconds_count 1"),
+        "{report}"
+    );
+}
