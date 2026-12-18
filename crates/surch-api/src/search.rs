@@ -949,7 +949,7 @@ impl<'a> CandidateCtx<'a> {
                         }
                     }
                 }
-                Ok(())
+                Ok::<(), OpenSearchError>(())
             })?;
         }
         drop(prepared);

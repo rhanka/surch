@@ -955,48 +955,68 @@ async fn queued_bytes_are_bounded_and_jobs_drain_in_fifo_order() {
 
 #[tokio::test]
 async fn cancellation_http_disconnect_releases_running_worker() {
-    // Drop the in-process HTTP service future, the signal Axum receives
-    // on disconnect. Synchronize with the worker so this cannot exercise
-    // only the queue removal path.
-    let state = AppRouterState::default().app;
+    use hyper_util::{
+        rt::{TokioExecutor, TokioIo},
+        server::conn::auto::Builder,
+        service::TowerToHyperService,
+    };
+    use surch_types::execution::test_checkpoints;
+    use tokio::io::AsyncWriteExt;
+
+    // A real HTTP/1 connection to the production router without a socket.
+    let shared = AppRouterState::default();
+    let state = shared.app.clone();
     state.set_search_executor_for_test(executor(1, 2, DEFAULT_QUEUE_BYTES));
     state.index_document("products", "sku", json!({"name":"desk"}));
-    let (started, mut running) = tokio::sync::mpsc::unbounded_channel();
-    let worker_state = state.clone();
-    let route = axum::Router::new().route(
-        "/products/_search",
-        axum::routing::get(move || {
-            execute(worker_state, Endpoint::Search, 0, move |state, context| {
-                let request = parse_search_request("{}").unwrap();
-                let indices = ["products".to_owned()];
-                started.send(context.clone()).unwrap();
-                while context.checkpoint().is_ok() {
-                    if run_search_with_context(&state, &indices, &request, Some(context)).is_err() {
-                        break;
+    let executor = state.search_executor();
+    let (release, active) = hold_worker(executor);
+    let (mut client, server) = tokio::io::duplex(1024);
+    let task = tokio::spawn(async move {
+        let service = TowerToHyperService::new(crate::app_router_with_state(shared));
+        // Hyper closes the request on EOF. A disconnect can also
+        // surface as an incomplete HTTP message on the server side.
+        let _ = Builder::new(TokioExecutor::new())
+            .serve_connection_with_upgrades(TokioIo::new(server), service)
+            .await;
+    });
+    client
+        .write_all(b"GET /products/_search HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    wait_for_queue(executor, 1, 1).await;
+    // Pause at the first real engine checkpoint. The client closes only
+    // once the search is running, so queue removal cannot satisfy the test.
+    let (started, running) = oneshot::channel();
+    {
+        let mut queue = executor.shared.queue.lock().unwrap();
+        let job = queue.waiting.front_mut().unwrap();
+        let run = std::mem::replace(&mut job.run, Box::new(|_, _, _| unreachable!()));
+        job.run = Box::new(move |shared, submitted, batch| {
+            let mut started = Some(started);
+            test_checkpoints::observe(
+                move |_, context| {
+                    if let Some(tx) = started.take() {
+                        tx.send(context.clone()).unwrap();
+                        while context.checkpoint().is_ok() {
+                            thread::sleep(Duration::from_millis(1));
+                        }
                     }
-                }
-                StatusCode::OK.into_response()
-            })
-        }),
-    );
-    let mut request = Box::pin(
-        route.oneshot(
-            Request::get("/products/_search")
-                .body(Body::empty())
-                .unwrap(),
-        ),
-    );
-    let context = tokio::select! {
-        started = running.recv() => started.unwrap(),
-        _ = &mut request => panic!("search finished before disconnect"),
-    };
-    drop(request);
+                },
+                || run(shared, submitted, batch),
+            );
+        });
+    }
+    release.send(()).unwrap();
+    active.await;
+    let context = tokio::time::timeout(WAIT, running).await.unwrap().unwrap();
+    drop(client);
     tokio::time::timeout(
         Duration::from_secs(1),
         wait_for_queue(state.search_executor(), 0, 0),
     )
     .await
     .expect("disconnected search still running");
+    task.abort();
     assert_eq!(
         context.checkpoint(),
         Err(surch_types::execution::CancelCause::ClientDisconnected)
@@ -1028,8 +1048,14 @@ async fn cancellation_parent_drop_stops_all_running_children() {
         },
     ));
     assert_pending(batch.as_mut());
-    let first = running.recv().await.unwrap();
-    let second = running.recv().await.unwrap();
+    let first = tokio::time::timeout(WAIT, running.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let second = tokio::time::timeout(WAIT, running.recv())
+        .await
+        .unwrap()
+        .unwrap();
     drop(batch);
     tokio::time::timeout(
         Duration::from_secs(1),
@@ -1163,9 +1189,14 @@ fn cancellation_stops_each_stage_before_another_batch_can_complete() {
             let token = context.clone();
             let cancelled = Rc::new(Cell::new(None));
             let mark = Rc::clone(&cancelled);
+            let mut polls = 0;
             let result = test_checkpoints::observe(
-                move |current| {
+                move |current, _| {
                     if current == stage {
+                        polls += 1;
+                        if polls < 2 {
+                            return;
+                        }
                         assert!(
                             token.cancel(cause),
                             "continued past cancellation at {stage:?}"
@@ -1182,7 +1213,13 @@ fn cancellation_stops_each_stage_before_another_batch_can_complete() {
             eprintln!("{stage:?} {cause:?} stop latency {latency:?}");
             assert!(latency < Duration::from_secs(1));
             match cause {
-                CancelCause::QueryTimeout => assert!(result.unwrap().timed_out),
+                CancelCause::QueryTimeout => {
+                    let partial = result.unwrap();
+                    assert!(partial.timed_out);
+                    if stage == Stage::Hydration {
+                        assert_eq!(partial.hits.hits.len(), 2048);
+                    }
+                }
                 _ => assert!(result.is_err(), "internal cancellation returned success"),
             }
         }
@@ -1192,4 +1229,42 @@ fn cancellation_stops_each_stage_before_another_batch_can_complete() {
         assert!(!result.timed_out);
         assert!(result.hits.total.unwrap().value > 0);
     }
+}
+
+#[tokio::test]
+async fn cancellation_expired_queue_budget_skips_work_and_rejects_late_success() {
+    let executor = executor(1, 1, DEFAULT_QUEUE_BYTES);
+    let (release, worker) = hold_worker(&executor);
+    let pending = executor
+        .submit(
+            Endpoint::Search,
+            0,
+            Box::new(|_| panic!("expired job started")),
+        )
+        .unwrap();
+    executor
+        .shared
+        .queue
+        .lock()
+        .unwrap()
+        .waiting
+        .front_mut()
+        .unwrap()
+        .submitted_at -= SERVER_CEILING;
+    release.send(()).unwrap();
+    worker.await;
+    assert_eq!(pending.await.unwrap_err().status, 504);
+
+    let late = executor
+        .submit(
+            Endpoint::Search,
+            0,
+            Box::new(|context| {
+                context.cancel(CancelCause::ServerDeadline);
+                StatusCode::OK.into_response()
+            }),
+        )
+        .unwrap();
+    assert_eq!(late.await.unwrap_err().status, 504);
+    wait_for_queue(&executor, 0, 0).await;
 }

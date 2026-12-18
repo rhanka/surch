@@ -27,17 +27,60 @@ pub enum CancelCause {
 #[derive(Clone, Debug)]
 pub struct ExecutionContext {
     status: Arc<AtomicU8>,
-    server_deadline: Instant,
-    query_deadline: Option<Instant>,
+    deadline: Instant,
+    deadline_cause: CancelCause,
 }
 
 impl ExecutionContext {
     pub fn new(server_deadline: Instant, query_deadline: Option<Instant>) -> Self {
-        Self {
+        let mut context = Self {
             status: Arc::new(AtomicU8::new(RUNNING)),
-            server_deadline,
-            query_deadline,
+            deadline: server_deadline,
+            deadline_cause: CancelCause::ServerDeadline,
+        };
+        if let Some(query) = query_deadline.filter(|d| *d < server_deadline) {
+            context.deadline = query;
+            context.deadline_cause = CancelCause::QueryTimeout;
         }
+        context
+    }
+
+    /// Use the same cancellation state with the per-item query deadline.
+    pub fn with_query_deadline(&self, deadline: Instant) -> Self {
+        let mut query = self.clone();
+        if deadline < self.deadline {
+            query.deadline = deadline;
+            query.deadline_cause = CancelCause::QueryTimeout;
+        }
+        query
+    }
+
+    /// A direct in-process search has no executor deadline.
+    pub fn query_only(deadline: Instant) -> Self {
+        Self {
+            deadline_cause: CancelCause::QueryTimeout,
+            ..Self::new(deadline, None)
+        }
+    }
+
+    /// Queue admission, not waiting for a batch slot, starts the server budget.
+    pub fn set_server_deadline(&mut self, deadline: Instant) {
+        self.deadline = deadline;
+        self.deadline_cause = CancelCause::ServerDeadline;
+    }
+
+    /// Search is synchronous on a dedicated worker. Restore the previous
+    /// context even for nested searches and unwinding. Never span an await.
+    /// The caller must check the terminal cause before publishing results.
+    pub fn enter<T>(&self, work: impl FnOnce() -> T) -> T {
+        struct Restore(Option<ExecutionContext>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                ACTIVE.set(self.0.take());
+            }
+        }
+        let _restore = Restore(ACTIVE.replace(Some(self.clone())));
+        work()
     }
 
     /// Return whether this cause won the race against cancellation or completion.
@@ -51,13 +94,16 @@ impl ExecutionContext {
 
     /// Observe the first cancellation cause, checking applicable deadlines.
     pub fn checkpoint(&self) -> Result<(), CancelCause> {
-        let (deadline, cause) = match self.query_deadline {
-            Some(query) if query < self.server_deadline => (query, CancelCause::QueryTimeout),
-            _ => (self.server_deadline, CancelCause::ServerDeadline),
-        };
-        if Instant::now() >= deadline {
-            self.cancel(cause);
+        if Instant::now() >= self.deadline {
+            self.cancel(self.deadline_cause);
         }
+        self.cancel_cause().map_or(Ok(()), Err)
+    }
+
+    /// Check the deadline and arbitrate a concurrent disconnect before send.
+    pub fn finish(&self) -> Result<(), CancelCause> {
+        self.checkpoint()?;
+        self.try_complete();
         self.cancel_cause().map_or(Ok(()), Err)
     }
 
@@ -153,19 +199,64 @@ pub enum Stage {
     Hydration,
 }
 
+thread_local! {
+    static ACTIVE: std::cell::RefCell<Option<ExecutionContext>> = const { std::cell::RefCell::new(None) };
+}
+
+impl Stage {
+    /// The common path is one mask and a branch. No clock or TLS access
+    /// between polls. Pass a dense offset, never a sparse document id.
+    #[inline]
+    pub fn at(self, offset: usize) -> Result<(), CancelCause> {
+        if offset & 1023 == 0 {
+            self.check()?;
+        }
+        Ok(())
+    }
+
+    pub fn check(self) -> Result<(), CancelCause> {
+        ACTIVE.with_borrow(|active| {
+            if let Some(context) = active {
+                context.checkpoint()?;
+                #[cfg(feature = "test-checkpoints")]
+                test_checkpoints::OBSERVER.with_borrow_mut(|observer| {
+                    if let Some(observe) = observer {
+                        observe(self, context);
+                    }
+                });
+            }
+            Ok(())
+        })
+    }
+
+    /// Stop an infallible, request-local collector. Its partial state
+    /// cannot escape the enclosing search's terminal cause check.
+    pub fn continuing<T>(self) -> impl FnMut(&T) -> bool {
+        let mut offset = 0;
+        move |_| {
+            let keep = self.at(offset).is_ok();
+            offset += 1;
+            keep
+        }
+    }
+}
+
 /// Test-only observation on the synchronous search thread. The observer
 /// runs just after a successful poll to simulate the worst point to cancel.
 #[cfg(feature = "test-checkpoints")]
 pub mod test_checkpoints {
-    use super::Stage;
+    use super::{ExecutionContext, Stage};
     use std::cell::RefCell;
 
-    type Observer = Box<dyn FnMut(Stage)>;
+    type Observer = Box<dyn FnMut(Stage, &ExecutionContext)>;
     thread_local! {
         pub(super) static OBSERVER: RefCell<Option<Observer>> = const { RefCell::new(None) };
     }
 
-    pub fn observe<T>(observer: impl FnMut(Stage) + 'static, run: impl FnOnce() -> T) -> T {
+    pub fn observe<T>(
+        observer: impl FnMut(Stage, &ExecutionContext) + 'static,
+        run: impl FnOnce() -> T,
+    ) -> T {
         struct Reset;
         impl Drop for Reset {
             fn drop(&mut self) {
