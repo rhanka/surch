@@ -1000,8 +1000,10 @@ async fn cancellation_http_disconnect_leaves_scroll_retryable() {
     let shared = AppRouterState::default();
     let state = shared.app.clone();
     state.index_document("products", "sku2", json!({"name":"chair"}));
+    state.index_document("products", "sku", json!({"name":"desk"}));
     let id = state.scroll_table.insert(crate::scroll::ScrollContext {
-        index: "products".into(),
+        indices: vec!["products".into()],
+        snapshot: state.scroll_snapshot(&["products".into()]).unwrap(),
         request: parse_search_request(r#"{"size":1}"#).unwrap(),
         cursor: 1,
         size: 1,

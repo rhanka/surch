@@ -133,6 +133,19 @@ mod source_segment {
     }
 
     impl SourceSegment {
+        // The scroll only reads the append-only prefix. The writer retains
+        // sole responsibility for unlinking its path.
+        pub(super) fn pin(&self) -> Self {
+            Self {
+                file: self.file.clone(),
+                next_offset: self.next_offset,
+                fallocated_len: self.fallocated_len,
+                peak_offset: self.peak_offset,
+                path: self.path.clone(),
+                persistent: true,
+            }
+        }
+
         /// MVP L6 (`docs/ops/persistence.md`): reopen the data directory's
         /// `source.dat`, keeping exactly the manifest-verified prefix `len`
         /// (anything past it was appended after the last committed
@@ -248,6 +261,10 @@ mod source_segment {
         /// `Compressed` — les bytes du segment sont alors orphelins
         /// (plus reference par aucun slot `documents`).
         pub(super) fn reset(&mut self) {
+            if Arc::strong_count(&self.file) > 1 {
+                *self = Self::default();
+                return;
+            }
             if let Err(err) = self.file.set_len(0) {
                 tracing::warn!(
                     target: "surch_api::source_store",
@@ -299,6 +316,12 @@ mod source_segment {
     }
 
     impl SourceSegment {
+        pub(super) fn pin(&self) -> Self {
+            Self {
+                buf: self.buf.clone(),
+            }
+        }
+
         /// MVP L6: the data directory targets Linux; this fallback only
         /// keeps the crate building elsewhere.
         pub(super) fn open_persisted(path: &std::path::Path, len: u64) -> std::io::Result<Self> {
@@ -486,7 +509,7 @@ struct SourceStore {
     /// packees par [`pack_block_dir_entry`]. Append-only : une entree
     /// n'est jamais reecrite, ce qui rend un bloc scelle IMMUABLE — la
     /// condition qui autorise le cache thread-local.
-    blocks: Vec<u64>,
+    blocks: Arc<Vec<u64>>,
     /// Bloc en cours d'accumulation, en octets BRUTS. Son `block_id`
     /// implicite est `blocks.len()` : un document ecrit dedans est donc
     /// adressable IMMEDIATEMENT, avant meme que le bloc soit compresse et
@@ -499,7 +522,7 @@ impl Default for SourceStore {
     fn default() -> Self {
         Self {
             segment: SourceSegment::default(),
-            blocks: Vec::new(),
+            blocks: Arc::default(),
             pending: Vec::new(),
             epoch: next_source_store_epoch(),
         }
@@ -531,7 +554,7 @@ impl SourceStore {
     fn open_persisted(path: &std::path::Path, len: u64, blocks: Vec<u64>) -> std::io::Result<Self> {
         Ok(Self {
             segment: SourceSegment::open_persisted(path, len)?,
-            blocks,
+            blocks: Arc::new(blocks),
             pending: Vec::new(),
             epoch: next_source_store_epoch(),
         })
@@ -550,8 +573,7 @@ impl SourceStore {
 
     fn reset(&mut self) {
         self.segment.reset();
-        self.blocks.clear();
-        self.blocks.shrink_to_fit();
+        self.blocks = Arc::default();
         self.pending.clear();
         self.pending.shrink_to_fit();
         // Nouvelle epoque : les `block_id` repartent de 0 sur un contenu
@@ -598,8 +620,7 @@ impl SourceStore {
         }
         let compressed = SourceBlob::encode_zstd(&self.pending);
         let (file_offset, compressed_len) = self.segment.append(&compressed);
-        self.blocks
-            .push(pack_block_dir_entry(file_offset, compressed_len));
+        Arc::make_mut(&mut self.blocks).push(pack_block_dir_entry(file_offset, compressed_len));
         // `clear()` et NON `= Vec::new()` : la capacite survit d'un bloc
         // au suivant, donc zero re-allocation dans la boucle de bulk.
         self.pending.clear();
@@ -1715,7 +1736,7 @@ pub struct AppState {
     /// global so a test can run both modes in parallel.
     phase_metrics: bool,
     /// Server-side state backing `_search?scroll=…` and
-    /// `POST /_search/scroll`. Shared across handlers; lazy GC.
+    /// `POST /_search/scroll`. Shared across handlers.
     pub scroll_table: Arc<ScrollTable>,
 }
 
@@ -2616,7 +2637,7 @@ mod source_block_store_tests {
         let len = store.bytes_written();
         let persisted = store.segment.path().with_extension("persisted");
         std::fs::hard_link(store.segment.path(), &persisted).expect("link");
-        let blocks = store.blocks.clone();
+        let blocks = store.blocks.as_ref().clone();
         drop(store);
 
         let mut reopened = SourceStore::open_persisted(&persisted, len, blocks).expect("reopen");
@@ -2934,7 +2955,7 @@ struct InMemoryIndex {
     /// hot path bulk : `ensure_terms_ready` materialise les postings
     /// SANS `_refresh`, donc une recherche peut voir des docs encore
     /// uniquement `*_dirty`).
-    dense: DenseIdMaps,
+    dense: Arc<DenseIdMaps>,
     /// UID -> doc_id pour les documents INSERES depuis le dernier
     /// densify (absents de `dense.forward`). Une mise a jour d'un
     /// document DEJA densifie ne touche PAS cette map (le doc_id ne
@@ -3808,7 +3829,16 @@ impl InMemoryIndex {
         // Memory lot M4: both densify paths rebuild heap tables (normally
         // already done before the write lock, see
         // `AppState::bring_id_maps_to_heap`); the epoch moves after.
-        self.dense.materialize()?;
+        if let Some(dense) = Arc::get_mut(&mut self.dense) {
+            dense.materialize()?;
+        } else if let Some(disk) = &self.dense.disk {
+            let heap = disk
+                .to_heap()
+                .map_err(|error| PersistError::io(&disk.path, error))?;
+            let mut dense = DenseIdMaps::default();
+            dense.install(heap);
+            self.dense = Arc::new(dense);
+        }
 
         let old_boundary = self.dense.doc_count();
         // Interference = un update OU un delete touchant un doc_id DEJA
@@ -3826,7 +3856,9 @@ impl InMemoryIndex {
                 .keys()
                 .any(|&doc_id| doc_id < old_boundary);
 
-        if has_old_interference {
+        // A scroll may still be reading the old buffers. Only recycle
+        // them in the append path when we have exclusive ownership.
+        if has_old_interference || Arc::get_mut(&mut self.dense).is_none() {
             self.densify_full()?;
         } else {
             // Gaps from create-then-delete are valid only when both
@@ -3923,7 +3955,9 @@ impl InMemoryIndex {
         if live_uids.len() != self.live_count as usize {
             return Err(RefreshError::IdMaps);
         }
-        self.dense.forward = None;
+        if let Some(dense) = Arc::get_mut(&mut self.dense) {
+            dense.forward = None;
+        }
         debug_assert_eq!(
             documents.len(),
             doc_count as usize,
@@ -3977,13 +4011,13 @@ impl InMemoryIndex {
             Some(Map::new(bytes).expect("fst::Map from valid MapBuilder bytes"))
         };
 
-        self.dense = DenseIdMaps {
+        self.dense = Arc::new(DenseIdMaps {
             forward,
             reverse_uids,
             reverse_offsets,
             documents,
             disk: None,
-        };
+        });
         self.forward_dirty.clear();
         self.forward_dirty.shrink_to_fit();
         self.reverse_dirty.clear();
@@ -4037,11 +4071,12 @@ impl InMemoryIndex {
         // Plan 2c : `documents` est un `Vec<u64>` packe — cette copie de
         // prefixe est desormais un simple memcpy de `u64` (8 o/slot),
         // plus rapide que l'ancien `Vec<Option<SourceBlob>>` (24 o/slot).
-        let mut documents = std::mem::take(&mut self.dense.documents);
+        let dense = Arc::get_mut(&mut self.dense).expect("exclusive append buffers");
+        let mut documents = std::mem::take(&mut dense.documents);
         documents.reserve(tranche_len);
 
-        let mut reverse_uids = std::mem::take(&mut self.dense.reverse_uids);
-        let mut reverse_offsets = std::mem::take(&mut self.dense.reverse_offsets);
+        let mut reverse_uids = std::mem::take(&mut dense.reverse_uids);
+        let mut reverse_offsets = std::mem::take(&mut dense.reverse_offsets);
         if reverse_offsets.is_empty() {
             // Bootstrap: le tout premier densify (dense encore `Default`)
             // n'a pas encore le `0` sentinelle de tete — tout appel
@@ -4087,9 +4122,9 @@ impl InMemoryIndex {
             "two live doc_ids resolved to the same uid within one tranche — forward resolution invariant violated"
         );
 
-        let forward = merge_forward_fst(self.dense.forward.take(), &new_entries);
+        let forward = merge_forward_fst(dense.forward.take(), &new_entries);
 
-        self.dense = DenseIdMaps {
+        *dense = DenseIdMaps {
             forward,
             reverse_uids,
             reverse_offsets,
@@ -6456,6 +6491,62 @@ fn scalar_values(document: &Value, mapping: &IndexMapping, field: &str) -> Vec<S
 }
 
 impl AppState {
+    /// Capture every resolved shard under one read lock, before page one.
+    /// DocumentIndex shares immutable segments. The dense maps and source
+    /// directory stay pinned, while unrefreshed writes and the pending
+    /// source block belong to this view. Never attach the live scroll
+    /// table (a reference cycle), executor, or persistence state.
+    pub(crate) fn scroll_snapshot(
+        &self,
+        indices: &[String],
+    ) -> Result<Self, crate::OpenSearchError> {
+        let store = self.store.read().expect("state lock");
+        let mut snapshot = MemoryStore::default();
+        for name in indices {
+            let data = store
+                .indices
+                .get(name)
+                .ok_or_else(|| crate::OpenSearchError::index_not_found(name))?;
+            let source = &data.source_store;
+            snapshot.indices.insert(
+                name.clone(),
+                InMemoryIndex {
+                    dense: data.dense.clone(),
+                    forward_dirty: data.forward_dirty.clone(),
+                    reverse_dirty: data.reverse_dirty.clone(),
+                    documents_dirty: data.documents_dirty.clone(),
+                    deleted_since_dense: data.deleted_since_dense.clone(),
+                    live_count: data.live_count,
+                    source_store: SourceStore {
+                        segment: source.segment.pin(),
+                        blocks: source.blocks.clone(),
+                        pending: source.pending.clone(),
+                        epoch: source.epoch,
+                    },
+                    next_doc_id: data.next_doc_id,
+                    mapping: data.mapping.clone(),
+                    settings: data.settings.clone(),
+                    index: data.index.clone(),
+                    terms_finalized: data.terms_finalized,
+                    fuzzy_union_dense_postings_override: data.fuzzy_union_dense_postings_override,
+                    value_kinds: data.value_kinds.clone(),
+                    write_history: Default::default(),
+                    committed_next_seq_no: 0,
+                    dense_epoch: data.dense_epoch,
+                    densify_budget_override: Default::default(),
+                    persist: None,
+                },
+            );
+        }
+        Ok(Self {
+            store: Arc::new(RwLock::new(snapshot)),
+            elastic_product_compat: self.elastic_product_compat,
+            bounded_search: self.bounded_search,
+            phase_metrics: self.phase_metrics,
+            ..Self::default()
+        })
+    }
+
     pub(crate) fn search_executor(&self) -> &crate::search_executor::SearchExecutor {
         self.search_executor
             .get_or_init(crate::search_executor::SearchExecutor::from_env)
@@ -6904,7 +6995,9 @@ impl AppState {
                     .as_ref()
                     .is_some_and(|disk| disk.path == read_from)
                 {
-                    data.dense.install(heap);
+                    let mut dense = DenseIdMaps::default();
+                    dense.install(heap);
+                    data.dense = Arc::new(dense);
                 }
             }
             if let Some(heap) = prefixes {
@@ -10794,7 +10887,7 @@ impl InMemoryIndex {
             source_chunks: manifest.source_chunks.clone(),
         };
         let index = InMemoryIndex {
-            dense,
+            dense: Arc::new(dense),
             live_count,
             source_store,
             next_doc_id,
@@ -11890,7 +11983,7 @@ mod write_store_for_tests {
         data.finalize_terms_for_refresh().unwrap();
         data.upsert_document("old", json!({"body": "changed"}));
         let epoch = data.dense_epoch;
-        data.dense.reverse_uids[0] = 0xff;
+        Arc::get_mut(&mut data.dense).unwrap().reverse_uids[0] = 0xff;
         assert!(matches!(
             data.finalize_terms_for_refresh(),
             Err(RefreshError::IdMaps)
@@ -11899,7 +11992,7 @@ mod write_store_for_tests {
         assert_eq!(data.resolve_uid("old"), Some(0));
         assert!(data.documents_dirty.contains_key(&0));
         assert!(!data.terms_finalized);
-        data.dense.reverse_uids[0] = b'o';
+        Arc::get_mut(&mut data.dense).unwrap().reverse_uids[0] = b'o';
         data.finalize_terms_for_refresh().unwrap();
         assert_eq!(data.term_hits("body", "changed"), ["old"]);
     }
