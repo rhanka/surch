@@ -1137,3 +1137,20 @@ fn recovery_preserves_unknown_generation_names_and_directories() {
     }
     assert!(!dir.join("seg-00000042.pst").exists());
 }
+
+#[test]
+fn graveyard_rename_fits_even_when_the_index_name_fills_the_component() {
+    let root = TestDir::new("graveyard");
+    let name = "a".repeat(250);
+    {
+        let (_, app) = open(root.path());
+        app.create_index(&name, None, json!({}), Default::default());
+        app.apply_alias_actions(&[surch_api::state::AliasActionOp::RemoveIndex {
+            index: name.clone(),
+        }])
+        .unwrap();
+    }
+    let (_, app) = open(root.path());
+    assert!(!app.index_exists(&name));
+    assert!(!root.path().join("PENDING").exists());
+}

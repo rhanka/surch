@@ -240,14 +240,11 @@ impl DataDir {
         if !dir.try_exists().map_err(|e| PersistError::io(&dir, e))? {
             return Ok(());
         }
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_nanos())
-            .unwrap_or(0);
-        let graveyard = self.indices_dir().join(format!(
-            "{DELETED_PREFIX}{nanos}-{}",
-            encode_index_dir_name(name)
-        ));
+        // The encoded name can already fill NAME_MAX. Appending it to
+        // the graveyard prefix would make even restart replay fail.
+        let graveyard = self
+            .indices_dir()
+            .join(format!("{DELETED_PREFIX}{}", uuid::Uuid::new_v4()));
         fs::rename(&dir, &graveyard).map_err(|source| PersistError::io(&dir, source))?;
         fsync_dir(&self.indices_dir())?;
         #[cfg(test)]
