@@ -1,0 +1,176 @@
+# matchID release finalisation
+
+## Finality
+
+One reproducible Surch release must serve the unchanged matchID backend
+and survive a monthly reload, restart and rollback. **Production cutover
+is NO-GO** until all gates pass on the same frozen candidate and matchID
+accepts the human report.
+
+## Primary track, branch and ownership
+
+Track B owns the qualification record. The docs lane owns B0 on
+`plans-finalisation` from `main` `6f21b85` (2026-12-18). Each lot below
+has one primary track, given by its first letter. Module owners deliver
+on separate branches targeting `main`. The matchID session owns the
+backend, ephemeral VMs and deployment. The owner controls spend and cutover.
+
+## Scope
+
+Scope includes the emitted query and write shapes, CSV, the ES 8.6.1
+behavioural oracle, ES7 wire compatibility in a separate suite, load,
+durability and packaging. Exact cardinality is an accepted exception to
+ES approximation. Boundary differences require evidence of a genuine tie.
+
+## Out of scope
+
+General ES coverage, distributed operation, a translog, general scripting,
+unused scoring functions, historical replays and the paper are deferred.
+Unsupported features that would change results require explicit refusal.
+
+## Ordered lots
+
+Each checkbox is one delivery. RED names the reproducer or failing
+measurement. The gate specifies the proof to retain with the tested SHA.
+File anchors refer to the design audit at `77f8027`, relative to
+`crates/surch-api/src/` unless qualified. Shared edits in `search.rs`
+and `state.rs` are serial. C1 follows A1 because both touch postings.
+
+Independent packaging work can overlap oracle and benchmark work.
+Build lots require targeted tests, formatting, Clippy, CI and one
+independent cross-family review. Data integrity changes require a
+correctness review. The workstation limits in [AGENTS.md](../AGENTS.md)
+apply to each build.
+
+- [x] **B0 — Reconcile tracking.** Docs lane, `PLAN.md` and `plan/*.md`.
+  RED — The previous plans listed merged changes as pending and mixed
+  old experiments with current gates. Gate — match local merge subjects
+  and SHAs to branch plans, distinguish historical runs from release
+  evidence, verify links and count the 13 owned deliveries once.
+- [ ] **B1 — Make qualification fail closed.** Benchmark lane, matchID
+  `engine-bench/campaign/{h-legs,h-report,i-parity}.mjs` and Surch bench scripts.
+  RED — Overlap batches, drop an item, enable caches and censor timed-out
+  requests. The serial loop in `h-legs.mjs` lines 150–190 misses concurrency.
+  Gate — detect every invalid run, account for all offered requests under
+  open load and measure CPU once per concurrent window. Replay backend
+  chunks of 50 at one and three envelopes in flight. Report nonempty pages
+  separately from accepted CSV rows after `processStream.ts` lines 249–291.
+- [ ] **D1 — Close oracle exclusions.** #4 APIServer, `crates/surch-demo/src/bin/b1_oracle.rs`
+  lines 636–646, `tests/matchid_compat/` and `.github/workflows/es-oracle.yml`.
+  RED — Mutate sort keys, source, item status and tie membership, including
+  non-strict `_msearch` and `sort_nom_desc`. Gate — catch every mutation,
+  account for every item and make real and dynamic mapping failures
+  blocking with documented exceptions for known ES defects.
+- [x] **A1 — Drive all-required should clauses from the cheapest side.**
+  #3 SearchEngine, search, phase counters and postings, PR #55 (`6f21b85`).
+  RED — Reproduce costly nested MSM under real wrappers, swapped and
+  compound names, dense/rare pairs and inherited restrictions.
+  Gate — exact results and lower release ABBA CPU. On kiri versus `77f8027`
+  at 1 CPU and 28.9 M documents, CPU fell 33% for 292 generated `_msearch`
+  bodies and 36% for nested MSM. Median and slow-26 were neutral, frozen
+  Surch parity 920/920. E1 owns the VM verdict.
+- [x] **C1 — Fail closed on segment merge faults (P0 integrity).**
+  #1 StorageEngine, `crates/surch-index/src/postings.rs` lines 2406–2424
+  and publication callers, PR #56. RED — Corrupt a descriptor, payload or
+  late block to reproduce silent replacement (`80bc3b3`). Gate — abort the
+  cascade, publish no partial generation and reopen the prior generation
+  unchanged. Implementation and review complete on `storage-merge-integrity`
+  (`926a64a`). Integration status is recorded below.
+- [ ] **D2 — Resolve observable compatibility gaps.** #4 APIServer then
+  #3 SearchEngine, `document.rs`, `error.rs`, `search.rs` and `msearch.rs`.
+  RED — Exercise GET `_type` (line 429), unknown sort options, invalid types,
+  missing and multivalued fields, bounded fuzzy function filters and the
+  seven unsupported features (`search.rs` lines 10874, 9024 and 4873–4933).
+  Gate — compare each case with the appropriate ES version or verify a
+  documented explicit rejection. Include `mode` and `unmapped_type`.
+- [ ] **A2 — Stop running work on cancellation.** #3 SearchEngine,
+  execution context, postings, search and aggregation loops.
+  RED — The five-second deadline in `search_executor.rs` line 421 reaches
+  an unused context in `search.rs` line 3320. Cancel during expansion,
+  decode, scoring, aggregation and hydration. Gate — measure bounded
+  stop latency at each stage and reject successful incomplete results.
+- [ ] **A3 — Complete request and cursor lifecycles.** #4 APIServer,
+  executor, HTTP, scroll and cache. RED — Disconnect active children,
+  expire cursors, trigger timeouts and race refresh against publication
+  (`search.rs` line 2412 and `state.rs` line 6444). Scroll already uses
+  admission at line 2463. Gate — verify ES timeout behaviour, zero leaked
+  jobs, consistent cursor state and no stale cache publication.
+- [ ] **A4 — Decide the next CPU change from measurements.** #3 SearchEngine,
+  `search_fuzzy_union.rs` lines 656–676, scoring or ordinal selection.
+  RED — Reproduce the largest remaining family after run L. Compare two
+  and three P1 workers on CSV and count fold eligibility, probing regime,
+  expansion cost, decoded blocks, temporary bytes, scoring and source reads.
+  Gate — document a skip if targets hold. Otherwise demonstrate a whole-mix
+  ABBA gain without memory or quality regression. Profile expansion reuse,
+  restricted postings and repeated probes before ordinal top-K. Check
+  composite pages separately (historically 3.9 s vs ES 1.96 s).
+- [ ] **C2 — Produce one immutable release.** Packaging lane, `Dockerfile`,
+  `docker-build.yml`, `release.yml`, `scripts/verify-release.sh` and Helm.
+  RED — Detect floating stages (including Debian at line 74), conflicting
+  runtime tags, incomplete archives, wrong digests and missing storage.
+  Gate — verify pinned bases, one runtime digest, persistent deployment,
+  runtime and driver smokes, checksums, minisign, CycloneDX and cosign.
+  Retain the release manifest and verifier transcript.
+- [ ] **C3 — Rehearse recovery and rollback.** #1 StorageEngine and matchID
+  ops, `persist.rs`, `snapshot_es/`, snapshot tests and runbooks.
+  RED — Interrupt restore, corrupt a blob, crash during marker publication
+  and attempt downgrade after META 5. Gate — ingest at 30×500 at least as
+  fast as ES with exact counts and zero item failures. Measure S3 size,
+  restore to first query and restart at full scale. Repeat the recovery
+  procedure below on the frozen release and time rollback within five minutes.
+- [ ] **E1 — Qualify the paired VM envelope.** matchID VM lane, campaign
+  runner and diagnostics. RED — Saturate mixed traffic, inject disconnects,
+  start cold and overload the queue. Gate — pass the protocol below with
+  queue, throttling, `cpu.stat`, `io.stat`, `memory.events` and teardown
+  evidence even on failure. Include the 2 CPU / 2 GiB tier, enforce approved
+  cost and time limits and preserve diagnostics before VM destruction.
+- [ ] **D3 — Obtain release acceptance.** matchID integration lane, unchanged
+  backend and release checklist. RED — Replay search, ID, CSV, scroll,
+  pagination, aggregates, version and readiness through restart, monthly
+  reload and rollback. Gate — verify source, totals, sort values, score
+  bits, `min_score`, `after_key`, errors, every `_msearch` item and accepted
+  CSV rows against ES 8.6.1. Deliver the signed human acceptance report
+  with exceptions and a separate owner cutover decision.
+
+## Gates and proofs
+
+B1 and E1 require frozen route weights and numerical SLOs before testing,
+at least three independent paired campaigns with alternating engine order,
+demonstrable cache bypass and phase metrics off during verdict runs.
+A SHA-indexed `summary.md` and machine report include workload hashes,
+caps, cache evidence, p50/p95/p99/max per route, throughput, CPU, peak
+and final RSS, errors and a verdict. Inconclusive intervals leave gates open.
+
+Track A requires ≥2× maximum sustainable throughput at equal CPU and RAM
+or ≤0.5× the priced minimum qualifying envelope including vCPU and GiB.
+CSV independently requires ≥2× matched rows per CPU-second. Paired
+confidence intervals must support the claimed thresholds. Every route
+must have p95 ≤ ES with zero OOMs, zero unexplained differences and no
+SciFact NDCG@10 or Recall@10 regression.
+
+C3 and D3 require a verified independent copy of the previous volume before
+any new image writes. The rehearsal covers offline build, explicit refresh,
+snapshot, restore under a new name, verification, atomic alias swap and
+explicit restore-marker refresh. It exercises the `elasticsearch:9200`
+switch, Redis and `SURCH_ELASTIC_PRODUCT_COMPAT=1`. Rollback uses the old
+image with its matching volume. ES stays hot for seven days and the old
+generation remains available until acceptance. The drill covers routing
+and the metrics endpoint discrepancy in [the swap guide](../docs/wp-d-matchid/swap-guide.md)
+lines 79–159, [persistence](../docs/ops/persistence.md) and
+[snapshot v2](../docs/ops/snapshot-v2.md).
+
+## Baseline evidence and merge status
+
+[CPU evidence](cpu-per-request.md#evidence) and the
+[VM record](mvp-matchid.md#december-performance-qualification) separate
+local replay from paired measurements. K used just 62 bodies for closed-loop
+saturation. Its six serial CSV batches returned 263/292 nonempty pages
+on both engines. Surch used 14.671 s vs ES 27.497 s, **1.87×, fail**.
+About 6.3% less Surch CPU would meet the nominal bar. Three nested-only
+batches used 8.511 s (58% of Surch CPU) vs ES 15.282 s. Run L on
+`6f21b85` is approved, expected around 2026-12-18 07:30 UTC.
+
+B0 is local on `plans-finalisation`. A1 merged on `main` as #55.
+C1 is checked for implementation. **PR #56 — review GO, CI pending**.
+Local `origin/main` at `6f21b85` does not include #56. Release evidence
+must identify the candidate containing the fix.
