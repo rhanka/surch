@@ -245,3 +245,101 @@ async fn aggregation_on_text_field_answers_es_400() {
         Some(2)
     );
 }
+
+// ES 7.17 FieldSortBuilder and ScoreSortBuilder use independent ObjectParsers.
+// The location of an unknown option is the opening quote of its name.
+#[tokio::test]
+async fn unknown_sort_options_have_request_errors() {
+    let router = deces_router().await;
+    for (field, option, parser, hint) in [
+        (
+            "NOM.raw",
+            "unmapped_typ",
+            "field_sort",
+            " did you mean [unmapped_type]?",
+        ),
+        ("NOM.raw", "bogus", "field_sort", ""),
+        ("_score", "missing", "_score", ""),
+        ("_score", "mode", "_score", ""),
+        ("_score", "unmapped_type", "_score", ""),
+    ] {
+        let request = format!(
+            r#"{{"sort":[{{"{field}":{{
+  "{option}":"min"}}}}]}}"#
+        );
+        let (status, body) = call(
+            &router,
+            Method::POST,
+            "/deces/_search",
+            "application/json",
+            request,
+        )
+        .await;
+        let reason = format!("[2:3] [{parser}] unknown field [{option}]{hint}");
+        let cause = json!({"type":"x_content_parse_exception","reason":reason});
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body,
+            json!({"error":{"root_cause":[cause],"type":cause["type"],"reason":reason},"status":400})
+        );
+    }
+    let (status, body) = call(
+        &router,
+        Method::POST,
+        "/deces/_search",
+        "application/json",
+        r#"{"sort":{"NOM.raw":{"nested":{"path":"name"}}}}"#.into(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body["error"]["reason"],
+        "nested sort is not supported by Surch"
+    );
+}
+
+// ES 7.17 SearchExecutionContext.buildAnonymousFieldType and TextFieldMapper.
+#[tokio::test]
+async fn unmapped_sort_type_must_resolve_to_a_sortable_field() {
+    let router = deces_router().await;
+    for (ty, reason) in [
+        ("oops", "No mapper found for type [oops]".to_owned()),
+        (
+            "object",
+            "Mapper for type [object] must be a leaf field".to_owned(),
+        ),
+        (
+            "text",
+            fielddata_reason("__anonymous_")
+                .split_once(". ")
+                .unwrap()
+                .1
+                .to_owned(),
+        ),
+    ] {
+        let (status, body) = call(
+            &router,
+            Method::POST,
+            "/deces/_search",
+            "application/json",
+            json!({"sort":{"absent":{"unmapped_type":ty}}}).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{ty}: {body}");
+        assert_eq!(body["status"], 400);
+        assert_eq!(body["error"]["type"], "search_phase_execution_exception");
+        assert_eq!(
+            body["error"]["root_cause"][0],
+            json!({"type":"illegal_argument_exception","reason":reason})
+        );
+    }
+    let (status, body) = call(
+        &router,
+        Method::POST,
+        "/deces/_search",
+        "application/json",
+        json!({"sort":{"NOM.raw":{"unmapped_type":"text"}}}).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}

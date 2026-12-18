@@ -3215,27 +3215,33 @@ pub fn validate_sort_fields(
     let sort_fields = request
         .sort
         .iter()
-        .map(|clause| clause.field.as_str())
-        .filter(|field| *field != "_score" && *field != "_doc");
-    for field in sort_fields.chain(agg_fields) {
+        .filter(|clause| !matches!(clause.field.as_str(), "_score" | "_doc"))
+        .map(|clause| (clause.field.as_str(), clause.unmapped_type));
+    for (field, fallback) in sort_fields.chain(agg_fields.map(|field| (field, None))) {
         for index in indices {
-            let Some(mapping) = state.index_mapping(index) else {
-                continue;
-            };
-            let is_text = mapping
-                .resolve_field(field)
-                .is_some_and(|mapped| mapped.field_type == FieldType::Text);
-            if is_text {
+            let mapped = state
+                .index_mapping(index)
+                .and_then(|mapping| mapping.resolve_field(field).map(|f| f.field_type));
+            if mapped.or(fallback) == Some(FieldType::Text) {
+                // ES 7 builds the unmapped fallback under this synthetic name.
+                let (prefix, name) = if mapped.is_some() {
+                    (
+                        format!("Fielddata is disabled on [{field}] in [{index}]. "),
+                        field,
+                    )
+                } else {
+                    (String::new(), "__anonymous_")
+                };
                 return Err(OpenSearchError::query_shard_failure(
                     StatusCode::BAD_REQUEST,
                     index,
                     "illegal_argument_exception",
                     &format!(
-                        "Fielddata is disabled on [{field}] in [{index}]. Text fields are not \
+                        "{prefix}Text fields are not \
                          optimised for operations that require per-document field data like \
                          aggregations and sorting, so these operations are disabled by default. \
                          Please use a keyword field instead. Alternatively, set fielddata=true on \
-                         [{field}] in order to load field data by uninverting the inverted index. \
+                         [{name}] in order to load field data by uninverting the inverted index. \
                          Note that this can use significant memory."
                     ),
                 ));
@@ -10362,7 +10368,7 @@ fn parse_search_body(body: &str) -> Result<SearchRequest, OpenSearchError> {
         .transpose()?;
     let sort = object
         .get("sort")
-        .map(parse_sort)
+        .map(|sort| parse_sort(sort, body))
         .transpose()?
         .unwrap_or_default();
     let highlight = object.get("highlight").map(parse_highlight).transpose()?;
@@ -11096,7 +11102,7 @@ fn parse_highlight_positive_integer(
     })
 }
 
-fn parse_sort(value: &Value) -> Result<Vec<SortClause>, OpenSearchError> {
+fn parse_sort(value: &Value, raw: &str) -> Result<Vec<SortClause>, OpenSearchError> {
     match value {
         Value::String(field) => Ok(vec![SortClause {
             field: parse_sort_field_name(field)?,
@@ -11105,8 +11111,11 @@ fn parse_sort(value: &Value) -> Result<Vec<SortClause>, OpenSearchError> {
             mode: None,
             unmapped_type: None,
         }]),
-        Value::Array(items) => items.iter().map(parse_sort_entry).collect(),
-        Value::Object(_) => parse_sort_entry(value).map(|clause| vec![clause]),
+        Value::Array(items) => items
+            .iter()
+            .map(|entry| parse_sort_entry(entry, raw))
+            .collect(),
+        Value::Object(_) => parse_sort_entry(value, raw).map(|clause| vec![clause]),
         _ => Err(OpenSearchError::new(
             StatusCode::BAD_REQUEST,
             "parsing_exception",
@@ -11115,7 +11124,7 @@ fn parse_sort(value: &Value) -> Result<Vec<SortClause>, OpenSearchError> {
     }
 }
 
-fn parse_sort_entry(value: &Value) -> Result<SortClause, OpenSearchError> {
+fn parse_sort_entry(value: &Value, raw: &str) -> Result<SortClause, OpenSearchError> {
     match value {
         Value::String(field) => Ok(SortClause {
             field: parse_sort_field_name(field)?,
@@ -11134,6 +11143,11 @@ fn parse_sort_entry(value: &Value) -> Result<SortClause, OpenSearchError> {
             }
             let (field, body) = object.iter().next().expect("object has one field");
             let field = parse_sort_field_name(field)?;
+            if let Some(options) = body.as_object() {
+                for key in options.keys() {
+                    validate_sort_option(&field, key, raw)?;
+                }
+            }
             let order = parse_sort_order(body)?;
             // CPU Lot 3a: the per-clause options ES reads next to `order`
             // (`SortBuilder.fromXContent`) are kept in the clause — a
@@ -11152,6 +11166,50 @@ fn parse_sort_entry(value: &Value) -> Result<SortClause, OpenSearchError> {
             "`sort` entries must be strings or objects",
         )),
     }
+}
+
+/// ES 7.17 FieldSortBuilder and ScoreSortBuilder register separate ObjectParsers.
+fn validate_sort_option(field: &str, key: &str, raw: &str) -> Result<(), OpenSearchError> {
+    let (parser, supported): (_, &[&str]) = if field == "_score" {
+        ("_score", &["order"])
+    } else {
+        ("field_sort", &["order", "missing", "mode", "unmapped_type"])
+    };
+    if supported.contains(&key) {
+        return Ok(());
+    }
+    if field != "_score" && matches!(key, "nested" | "nested_filter" | "nested_path") {
+        return Err(OpenSearchError::request(
+            StatusCode::BAD_REQUEST,
+            "parsing_exception",
+            "nested sort is not supported by Surch",
+            None,
+        ));
+    }
+    let location = crate::json_locate::members(raw).and_then(|members| {
+        let mut in_sort = false;
+        for member in members {
+            if member.depth == 1 {
+                in_sort = member.key == "sort";
+            }
+            if in_sort
+                && member.depth == 3
+                && member.parent_key.as_deref() == Some(field)
+                && member.key == key
+            {
+                return Some(member.key_location);
+            }
+        }
+        None
+    });
+    let prefix = location.map_or_else(String::new, |(line, col)| format!("[{line}:{col}] "));
+    let suggestion = es_did_you_mean(key, supported);
+    Err(OpenSearchError::request(
+        StatusCode::BAD_REQUEST,
+        "x_content_parse_exception",
+        format!("{prefix}[{parser}] unknown field [{key}]{suggestion}"),
+        None,
+    ))
 }
 
 fn parse_sort_field_name(field: &str) -> Result<String, OpenSearchError> {
@@ -11294,7 +11352,26 @@ fn parse_sort_unmapped_type(value: &Value) -> Result<Option<FieldType>, OpenSear
             "`sort.unmapped_type` must be a string",
         )
     })?;
-    Ok(FieldType::from_name(text))
+    // ES 7 SearchExecutionContext.buildAnonymousFieldType accepts the legacy
+    // "string" alias, but Surch's internal aliases and array kind aren't mappers.
+    if text == "string" {
+        return Ok(Some(FieldType::Keyword));
+    }
+    if let Some(ty) = FieldType::from_name(text) {
+        if ty.as_str() == text && !matches!(ty, FieldType::Array | FieldType::Object) {
+            return Ok(Some(ty));
+        }
+    }
+    let reason = match text {
+        "object" | "nested" => format!("Mapper for type [{text}] must be a leaf field"),
+        _ => format!("No mapper found for type [{text}]"),
+    };
+    Err(OpenSearchError::query_shard_failure(
+        StatusCode::BAD_REQUEST,
+        "",
+        "illegal_argument_exception",
+        &reason,
+    ))
 }
 
 fn parse_track_total_hits(value: &Value) -> Result<TrackTotalHits, OpenSearchError> {
