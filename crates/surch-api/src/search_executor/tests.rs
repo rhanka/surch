@@ -1018,21 +1018,19 @@ async fn cancellation_http_disconnect_leaves_scroll_retryable() {
     assert_eq!(ctx.cursor, 1);
 }
 
-async fn disconnect_running_request(shared: AppRouterState, path: &str, body: &str) {
+async fn start_http_request(
+    shared: AppRouterState,
+    path: &str,
+    body: &str,
+) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
     use hyper_util::{
         rt::{TokioExecutor, TokioIo},
         server::conn::auto::Builder,
         service::TowerToHyperService,
     };
-    use surch_types::execution::test_checkpoints;
     use tokio::io::AsyncWriteExt;
 
     // A real HTTP/1 connection to the production router without a socket.
-    let state = shared.app.clone();
-    state.set_search_executor_for_test(executor(1, 2, DEFAULT_QUEUE_BYTES));
-    state.index_document("products", "sku", json!({"name":"desk"}));
-    let executor = state.search_executor();
-    let (release, active) = hold_worker(executor);
     let (mut client, server) = tokio::io::duplex(1024);
     let task = tokio::spawn(async move {
         let service = TowerToHyperService::new(crate::app_router_with_state(shared));
@@ -1047,6 +1045,47 @@ async fn disconnect_running_request(shared: AppRouterState, path: &str, body: &s
         body.len()
     );
     client.write_all(request.as_bytes()).await.unwrap();
+    (client, task)
+}
+
+#[tokio::test]
+async fn http_disconnect_after_serialization_prevents_cache_publication() {
+    let mut shared = AppRouterState::default();
+    let state = shared.app.clone();
+    state.index_document("products", "sku", json!({"name":"desk"}));
+    let (release, resume) = mpsc::channel();
+    let resume = Mutex::new(resume);
+    let serialized = Arc::new(Notify::new());
+    let ready = serialized.clone();
+    shared.app.before_cache_put = Some(Arc::new(move || {
+        ready.notify_one();
+        resume.lock().unwrap().recv_timeout(WAIT).unwrap();
+    }));
+    let (client, server) = start_http_request(shared, "/products/_search", "{}").await;
+    tokio::time::timeout(WAIT, serialized.notified())
+        .await
+        .unwrap();
+    drop(client);
+    // Wait for Hyper to drop the handler and its PendingJob before
+    // allowing the worker to publish its already serialized response.
+    tokio::time::timeout(WAIT, server).await.unwrap().unwrap();
+    release.send(()).unwrap();
+    wait_for_queue(state.search_executor(), 0, 0).await;
+    assert_eq!(state.search_executor().job_count(), 0);
+    assert!(state
+        .search_cache_get("products", crate::search::hash_search_body("{}"))
+        .is_none());
+}
+
+async fn disconnect_running_request(shared: AppRouterState, path: &str, body: &str) {
+    use surch_types::execution::test_checkpoints;
+
+    let state = shared.app.clone();
+    state.set_search_executor_for_test(executor(1, 2, DEFAULT_QUEUE_BYTES));
+    state.index_document("products", "sku", json!({"name":"desk"}));
+    let executor = state.search_executor();
+    let (release, active) = hold_worker(executor);
+    let (client, task) = start_http_request(shared, path, body).await;
     wait_for_queue(executor, 1, 1).await;
     // Pause at the first real engine checkpoint. The client closes only
     // once the search is running, so queue removal cannot satisfy the test.

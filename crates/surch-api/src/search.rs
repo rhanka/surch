@@ -2700,6 +2700,7 @@ fn handle_search(
                         key,
                         cache_bytes,
                         response.direct_must_fused,
+                        context,
                     );
                 }
             }
@@ -2935,7 +2936,7 @@ fn body_has_timeout(body: &str) -> bool {
         && serde_json::from_str::<Value>(body).is_ok_and(|root| root.get("timeout").is_some())
 }
 
-fn hash_search_body(body: &str) -> u64 {
+pub(crate) fn hash_search_body(body: &str) -> u64 {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
     let mut hasher = DefaultHasher::new();

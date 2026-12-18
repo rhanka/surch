@@ -29,7 +29,7 @@ use surch_index::{
 use surch_search::fuzzy::{
     fuzzy_token_plan, select_top_fuzzy_terms, FuzzyQueryConfig, FuzzyTermMatch, ScoredFuzzyTerm,
 };
-use surch_types::execution::Stage;
+use surch_types::execution::{ExecutionContext, Stage};
 use zstd::bulk::{Compressor as ZstdCompressor, Decompressor as ZstdDecompressor};
 
 /// `mmap M1` (P1 du plan persistance segments + manifest, cf.
@@ -6627,6 +6627,7 @@ impl AppState {
         key: u64,
         bytes: Vec<u8>,
         direct_must_fused: bool,
+        context: &ExecutionContext,
     ) {
         let mut cache = self
             .search_cache
@@ -6635,7 +6636,10 @@ impl AppState {
         let Some(entry) = cache.get_mut(index) else {
             return;
         };
-        if !Arc::ptr_eq(&entry.generation, generation) {
+        // A disconnect can arrive during serialization or while waiting
+        // for the write lock. Arbitrate completion here, atomically with
+        // respect to cancellation, before making any cache entry visible.
+        if !Arc::ptr_eq(&entry.generation, generation) || context.finish().is_err() {
             return;
         }
         let value = SearchCacheEntry {
