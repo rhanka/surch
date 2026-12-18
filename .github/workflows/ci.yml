@@ -12,8 +12,12 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
+  RUSTUP_TOOLCHAIN: '1.91.1'
   CARGO_INCREMENTAL: 0
   RUSTFLAGS: -D warnings
 
@@ -25,12 +29,12 @@ jobs:
   packaging:
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - run: scripts/check-dockerfile-pins.sh
       - run: scripts/check-release-workflows.sh
       - run: scripts/check-release-docs.sh
       - run: scripts/test-verify-release.sh
-      - uses: azure/setup-helm@v4
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
         with:
           version: v3.19.0
       - run: sudo apt-get update && sudo apt-get install -y node-js-yaml
@@ -40,22 +44,18 @@ jobs:
     name: cargo fmt --check
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component "rustfmt"
       - run: cargo fmt --all -- --check
 
   clippy:
     name: cargo clippy
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component "clippy"
       - name: Cargo cache
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -69,10 +69,10 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - name: Cargo cache
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -89,7 +89,7 @@ jobs:
       # Le vrai pilote archive trois commits P3 épinglés. Le checkout par
       # défaut est superficiel et ne contient que HEAD, donc il ne peut pas
       # vérifier ni construire les variantes A/B/C.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 0
       - name: Exécuter la matrice normale du gate P3
@@ -115,8 +115,8 @@ jobs:
   #   runs-on: [self-hosted, perf-bare-metal]   # pin to a quiet host
   #   if: false                                 # opt-in only
   #   steps:
-  #     - uses: actions/checkout@v4
-  #     - uses: dtolnay/rust-toolchain@stable
+  #     - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+  #     - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
   #     - name: Restore baseline (downloaded from artifact registry)
   #       run: |
   #         mkdir -p target/criterion
