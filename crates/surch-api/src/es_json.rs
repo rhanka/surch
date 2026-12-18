@@ -192,6 +192,30 @@ fn named_format_pattern(name: &str) -> Option<&'static str> {
     })
 }
 
+/// Only accept patterns the UTC printer implements. Unknown letters in
+/// aggregation formats historically print literally, which is unsafe for sort.
+pub(crate) fn supports_sort_date_format(format: &str) -> bool {
+    format.split("||").all(|part| {
+        named_format_pattern(part).is_some()
+            || matches!(
+                part,
+                "epoch_millis"
+                    | "epoch_second"
+                    | "yyyy"
+                    | "yyyy-MM"
+                    | "yyyyMM"
+                    | "yyyyMMdd"
+                    | "yyyy-MM-dd"
+                    | "yyyy/MM/dd"
+                    | "dd/MM/yyyy"
+                    | "yyyy-MM-dd HH:mm:ss"
+                    | "yyyy-MM-dd'T'HH:mm:ssX"
+                    | "yyyy-MM-dd'T'HH:mm:ss.SSSX"
+                    | "yyyy-MM-dd'T'HH:mm:ss.SSSXXX"
+            )
+    })
+}
+
 /// L2b: print an epoch-millisecond instant (UTC) the way ES 8.6.1's
 /// `DocValueFormat.DateTime.format` does for `key_as_string` and
 /// `creation.date.string`: the first `||` alternative of `format`, a

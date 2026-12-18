@@ -47,6 +47,7 @@ async fn deces_router() -> Router {
     let router = app_router();
     let mapping = json!({"mappings": {"properties": {
         "NOM": {"type": "text", "fields": {"raw": {"type": "keyword"}}},
+        "AGE_DECES": {"type":"short"}, "when": {"type":"date"}, "ratio":{"type":"double"},
         "DATE_NAISSANCE": {"type": "text", "fields": {"raw": {"type": "keyword"}}}
     }}});
     let (status, _) = call(
@@ -60,9 +61,9 @@ async fn deces_router() -> Router {
     assert_eq!(status, StatusCode::OK);
     let bulk = concat!(
         "{\"index\":{\"_index\":\"deces\",\"_id\":\"1\"}}\n",
-        "{\"NOM\":\"MARTIN\",\"DATE_NAISSANCE\":\"19300101\"}\n",
+        "{\"AGE_DECES\":91,\"when\":\"2021-02-03\",\"ratio\":1.9,\"NOM\":\"MARTIN\",\"DATE_NAISSANCE\":\"19300101\"}\n",
         "{\"index\":{\"_index\":\"deces\",\"_id\":\"2\"}}\n",
-        "{\"NOM\":\"DURAND\",\"DATE_NAISSANCE\":\"19200101\"}\n",
+        "{\"AGE_DECES\":84,\"when\":\"2020-01-02\",\"ratio\":1.5,\"NOM\":\"DURAND\",\"DATE_NAISSANCE\":\"19200101\"}\n",
     );
     let (status, _) = call(
         &router,
@@ -383,6 +384,67 @@ async fn aggregate_sort_modes_report_the_numeric_doc_values_gap() {
         assert_eq!(
             body,
             json!({"error":{"root_cause":[cause],"type":"parsing_exception","reason":reason},"status":400})
+        );
+    }
+}
+
+async fn search(router: &Router, sort: Value) -> (StatusCode, Value) {
+    call(
+        router,
+        Method::POST,
+        "/deces/_search",
+        "application/json",
+        json!({"sort":sort}).to_string(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn numeric_type_and_date_format_render_the_selected_key() {
+    let router = deces_router().await;
+    for (sort, expected) in [
+        (
+            json!({"AGE_DECES":{"order":"desc","numeric_type":"long"}}),
+            json!(91),
+        ),
+        (json!({"ratio":{"numeric_type":"double"}}), json!(1.5)),
+        (json!({"AGE_DECES":{"numeric_type":"double"}}), json!(84.0)),
+        (json!({"ratio":{"numeric_type":"long"}}), json!(1)),
+        (
+            json!({"when":{"numeric_type":"date","format":"yyyy-MM-dd"}}),
+            json!("2020-01-02"),
+        ),
+        (
+            json!({"when":{"format":"strict_date_optional_time"}}),
+            json!("2020-01-02T00:00:00.000Z"),
+        ),
+    ] {
+        let (status, body) = search(&router, json!([sort])).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["hits"]["hits"][0]["sort"], json!([expected]));
+    }
+    let (status, body) = search(
+        &router,
+        json!([{"ratio":{"numeric_type":"long"}},{"AGE_DECES":"desc"}]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["hits"]["hits"][0]["sort"], json!([1, 91]));
+    for (sort, option) in [
+        (json!({"NOM.raw":{"numeric_type":"long"}}), "numeric_type"),
+        (json!({"AGE_DECES":{"format":"yyyy"}}), "format"),
+        (json!({"when":{"format":"unsupported"}}), "format"),
+        (
+            json!({"when":{"numeric_type":"date_nanos"}}),
+            "numeric_type",
+        ),
+    ] {
+        let (status, body) = search(&router, sort).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let reason = body["error"]["root_cause"][0]["reason"].as_str().unwrap();
+        assert!(
+            reason.contains(option) && reason.ends_with("is not supported by Surch"),
+            "{body}"
         );
     }
 }

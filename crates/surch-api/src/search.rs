@@ -190,6 +190,8 @@ pub struct SortClause {
     /// ES `unmapped_type`: the type the clause sorts as when the index
     /// does not map the field.
     pub unmapped_type: Option<FieldType>,
+    pub numeric_type: Option<String>,
+    pub format: Option<String>,
 }
 
 /// Direction component of a `sort` clause.
@@ -3210,13 +3212,17 @@ pub fn validate_sort_fields(
         .sort
         .iter()
         .filter(|clause| !matches!(clause.field.as_str(), "_score" | "_doc"))
-        .map(|clause| (clause.field.as_str(), clause.unmapped_type));
-    for (field, fallback) in sort_fields.chain(agg_fields.map(|field| (field, None))) {
+        .map(|clause| (clause.field.as_str(), Some(clause)));
+    for (field, clause) in sort_fields.chain(agg_fields.map(|field| (field, None))) {
         for index in indices {
             let mapped = state
                 .index_mapping(index)
                 .and_then(|mapping| mapping.resolve_field(field).map(|f| f.field_type));
-            if mapped.or(fallback) == Some(FieldType::Text) {
+            let ty = mapped.or_else(|| clause.and_then(|c| c.unmapped_type));
+            if let Some(clause) = clause {
+                validate_sort_conversion(clause, ty)?;
+            }
+            if ty == Some(FieldType::Text) {
                 // ES 7 builds the unmapped fallback under this synthetic name.
                 let (prefix, name) = if mapped.is_some() {
                     (
@@ -11100,6 +11106,8 @@ fn parse_sort(value: &Value, raw: &str) -> Result<Vec<SortClause>, OpenSearchErr
             missing: SortMissing::Last,
             mode: None,
             unmapped_type: None,
+            numeric_type: None,
+            format: None,
         }]),
         Value::Array(items) => items
             .iter()
@@ -11122,6 +11130,8 @@ fn parse_sort_entry(value: &Value, raw: &str) -> Result<SortClause, OpenSearchEr
             missing: SortMissing::Last,
             mode: None,
             unmapped_type: None,
+            numeric_type: None,
+            format: None,
         }),
         Value::Object(object) => {
             if object.len() != 1 {
@@ -11148,6 +11158,14 @@ fn parse_sort_entry(value: &Value, raw: &str) -> Result<SortClause, OpenSearchEr
                 missing: parse_sort_missing(body)?,
                 mode: parse_sort_mode(body)?,
                 unmapped_type: parse_sort_unmapped_type(body)?,
+                numeric_type: body
+                    .get("numeric_type")
+                    .map(parse_numeric_type)
+                    .transpose()?,
+                format: body
+                    .get("format")
+                    .map(|v| sort_string(v, "format").map(str::to_owned))
+                    .transpose()?,
             })
         }
         _ => Err(OpenSearchError::new(
@@ -11158,12 +11176,88 @@ fn parse_sort_entry(value: &Value, raw: &str) -> Result<SortClause, OpenSearchEr
     }
 }
 
+fn sort_string<'a>(value: &'a Value, option: &str) -> Result<&'a str, OpenSearchError> {
+    value.as_str().ok_or_else(|| {
+        OpenSearchError::request(
+            StatusCode::BAD_REQUEST,
+            "parsing_exception",
+            format!("[{option}] must be a string"),
+            None,
+        )
+    })
+}
+
+fn parse_numeric_type(value: &Value) -> Result<String, OpenSearchError> {
+    let kind = sort_string(value, "numeric_type")?.to_ascii_lowercase();
+    match kind.as_str() {
+        "long" | "double" | "date" | "date_nanos" => Ok(kind),
+        _ => Err(OpenSearchError::request(
+            StatusCode::BAD_REQUEST,
+            "illegal_argument_exception",
+            format!("invalid value for [numeric_type], must be [long, double, date, date_nanos], got {kind}"),
+            None,
+        )),
+    }
+}
+
+fn validate_sort_conversion(
+    clause: &SortClause,
+    ty: Option<FieldType>,
+) -> Result<(), OpenSearchError> {
+    let unsupported = |option: &str, value: &str| {
+        OpenSearchError::request(
+            StatusCode::BAD_REQUEST,
+            "parsing_exception",
+            format!(
+                "[{option}] [{value}] on [{}] is not supported by Surch",
+                clause.field
+            ),
+            None,
+        )
+    };
+    if let Some(target) = clause.numeric_type.as_deref() {
+        // date_nanos requires a checked conversion on every candidate. A
+        // conversion of just the returned page would hide out-of-range dates.
+        let supported = match ty {
+            Some(
+                FieldType::Integer
+                | FieldType::Long
+                | FieldType::Short
+                | FieldType::Byte
+                | FieldType::Float
+                | FieldType::Double,
+            ) => matches!(target, "long" | "double"),
+            Some(FieldType::Date) => matches!(target, "long" | "date"),
+            _ => false,
+        };
+        if !supported {
+            return Err(unsupported("numeric_type", target));
+        }
+    }
+    if let Some(format) = &clause.format {
+        if ty != Some(FieldType::Date) || !crate::es_json::supports_sort_date_format(format) {
+            return Err(unsupported("format", format));
+        }
+    }
+    Ok(())
+}
+
 /// ES 7.17 FieldSortBuilder and ScoreSortBuilder register separate ObjectParsers.
 fn validate_sort_option(field: &str, key: &str, raw: &str) -> Result<(), OpenSearchError> {
     let (parser, supported): (_, &[&str]) = if field == "_score" {
         ("_score", &["order"])
     } else {
-        ("field_sort", &["order", "missing", "mode", "unmapped_type"])
+        (
+            "field_sort",
+            &[
+                "order",
+                "missing",
+                "mode",
+                "unmapped_type",
+                "numeric_type",
+                "format",
+            ],
+        )
     };
     if supported.contains(&key) {
         return Ok(());
@@ -14796,8 +14890,18 @@ fn compare_sort_position(
         SortOrder::Asc => base,
         SortOrder::Desc => base.reverse(),
     };
-    let left = left.and_then(|value| reduce_sort_key(value, clause));
-    let right = right.and_then(|value| reduce_sort_key(value, clause));
+    // Cast before comparing so distinct fractional values that truncate
+    // to the same long let the next clause break the tie.
+    let key = |value: &Value| {
+        let picked = reduce_sort_key(value, clause)?;
+        Some(match clause.numeric_type.as_deref() {
+            Some("long") if picked.is_f64() => Value::from(picked.as_f64()? as i64),
+            Some("double") if picked.is_number() => Value::from(picked.as_f64()?),
+            _ => picked,
+        })
+    };
+    let left = left.and_then(key);
+    let right = right.and_then(key);
     match (&clause.missing, &left, &right) {
         // A custom `missing` value is the absent document's key.
         (SortMissing::Value(_), None, None) => Ordering::Equal,
@@ -14983,6 +15087,13 @@ impl<'a> SortValueContext<'a> {
                 // not map, so its reported sort value is that type's
                 // missing value instead of `null`
                 // (`FieldSortBuilder.build` resolves the sort on it).
+                if view.field_type == Some(FieldType::Date)
+                    && (clause.numeric_type.is_some() || clause.format.is_some())
+                {
+                    view.date_format = mapping
+                        .and_then(|m| m.resolve_field(&clause.field))
+                        .and_then(|field| field.date_format.clone());
+                }
                 view.field_type = view.field_type.or(clause.unmapped_type);
                 view
             })
@@ -15023,6 +15134,28 @@ fn keyword_sort_value(value: Option<&Value>, clause: &SortClause) -> Value {
     }
 }
 
+// Unlike histogram buckets, explicitly formatted sort values keep the
+// time of day. A mapping without a format uses the ES default here.
+fn sort_date_millis(value: &Value, field_format: &str) -> Option<i64> {
+    if let Some(ms) = value.as_i64() {
+        return Some(ms);
+    }
+    let text = value.as_str()?.trim();
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(text) {
+        return Some(dt.timestamp_millis());
+    }
+    field_format
+        .split("||")
+        .find_map(|format| match format {
+            "epoch_millis" => crate::es_json::parse_epoch_millis(text, false),
+            "epoch_second" => text.parse::<i64>().ok()?.checked_mul(1000),
+            _ => crate::es_json::parse_es_date_days(text, format)?.checked_mul(MILLIS_PER_DAY),
+        })
+        .or_else(|| {
+            crate::es_json::parse_es_date_days(text, "yyyyMMdd")?.checked_mul(MILLIS_PER_DAY)
+        })
+}
+
 /// The reported `sort` value of one clause: the type's `DocValueFormat`
 /// rendering of `value`, and its `missing` value when the document has
 /// none (CPU Lot 3a: `_first` flips the numeric sentinel, a custom
@@ -15042,18 +15175,41 @@ fn sort_value_for_type(
     let long_missing =
         || missing_sort_value(clause, order == SortOrder::Desc).unwrap_or(Value::Null);
 
-    match view.field_type {
+    let output_type = match (view.field_type, clause.numeric_type.as_deref()) {
+        (Some(FieldType::Date), _) => Some(FieldType::Date),
+        (_, Some("double")) => Some(FieldType::Double),
+        (_, Some("long")) => Some(FieldType::Long),
+        (ty, _) => ty,
+    };
+    match output_type {
         Some(FieldType::Integer | FieldType::Long | FieldType::Short | FieldType::Byte) => value
             .and_then(|v| match v {
+                Value::Number(n)
+                    if n.is_f64() && clause.numeric_type.as_deref() == Some("long") =>
+                {
+                    n.as_f64().map(|v| Value::from(v as i64))
+                }
                 Value::Number(n) => n.as_i64().map(Value::from),
                 Value::String(s) => s.trim().parse::<i64>().ok().map(Value::from),
                 _ => None,
             })
             .unwrap_or_else(long_missing),
-        Some(FieldType::Date) => value
-            .and_then(|v| date_value_epoch_days(&v, view.date_format_or_default()))
-            .map(|days| Value::from(days * MILLIS_PER_DAY))
-            .unwrap_or_else(long_missing),
+        Some(FieldType::Date) => {
+            let millis = value.as_ref().and_then(|v| {
+                if clause.format.is_none() && clause.numeric_type.is_none() {
+                    return date_value_epoch_days(v, view.date_format_or_default())?
+                        .checked_mul(MILLIS_PER_DAY);
+                }
+                sort_date_millis(v, view.date_format_or_default())
+            });
+            match (millis, &clause.format) {
+                (Some(ms), Some(format)) => {
+                    Value::String(crate::es_json::format_es_date(ms, format))
+                }
+                (Some(ms), None) => Value::from(ms),
+                (None, _) => long_missing(),
+            }
+        }
         Some(FieldType::Float | FieldType::Double) => value
             .and_then(|v| match v {
                 Value::Number(n) => n.as_f64().map(Value::from),
