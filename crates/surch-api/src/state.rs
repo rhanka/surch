@@ -1700,6 +1700,7 @@ static ID_MAP_MATERIALIZATIONS: std::sync::atomic::AtomicUsize =
 #[derive(Clone)]
 pub struct AppState {
     store: Arc<RwLock<MemoryStore>>,
+    catalog: Arc<std::sync::Mutex<()>>,
     search_cache: Arc<RwLock<BTreeMap<String, IndexSearchCache>>>,
     search_executor: Arc<std::sync::OnceLock<crate::search_executor::SearchExecutor>>,
     bounded_search: bool,
@@ -1718,6 +1719,7 @@ impl Default for AppState {
     fn default() -> Self {
         Self {
             store: Arc::default(),
+            catalog: Arc::default(),
             search_cache: Arc::default(),
             search_executor: Arc::default(),
             bounded_search: false,
@@ -6510,6 +6512,15 @@ impl AppState {
         cache.remove(index);
     }
 
+    // Acquire in catalog -> store order for changes to names or aliases,
+    // including implicit creation and refresh (which rewrites ALIASES).
+    // Once the writer owns the store, publication cannot take its initial
+    // read snapshot until this mutation is complete.
+    fn catalog_write(&self) -> std::sync::RwLockWriteGuard<'_, MemoryStore> {
+        let _gate = self.catalog.lock().expect("catalog lock");
+        self.store.write().expect("state lock")
+    }
+
     pub fn create_index(
         &self,
         index: &str,
@@ -6528,7 +6539,7 @@ impl AppState {
         settings: Value,
         aliases: BTreeMap<String, Value>,
     ) -> Result<(), PersistError> {
-        let mut store = self.store.write().expect("state lock");
+        let mut store = self.catalog_write();
         if store.indices.contains_key(index) {
             store.persist_index(index)?;
             return store.persist_aliases();
@@ -6854,10 +6865,7 @@ impl AppState {
         &self,
         indices: impl IntoIterator<Item = &'a str>,
     ) -> std::sync::RwLockWriteGuard<'_, MemoryStore> {
-        let mut store = self
-            .store
-            .write()
-            .expect("in-memory API state lock should not be poisoned");
+        let mut store = self.catalog_write();
         for index in indices {
             let refused = store
                 .indices
@@ -6968,10 +6976,7 @@ impl AppState {
     /// (via `IndexData::append_to_index`'s finalized-state guard) to
     /// preserve the previously-indexed postings.
     pub fn refresh_index(&self, index: &str) -> Result<(), RefreshError> {
-        let mut store = self
-            .store
-            .write()
-            .expect("in-memory API state lock should not be poisoned");
+        let mut store = self.catalog_write();
         if let Some(data) = store.indices.get_mut(index) {
             data.finalize_terms_for_refresh()?;
         }
@@ -7773,10 +7778,7 @@ impl AppState {
         &self,
         actions: &[AliasActionOp],
     ) -> Result<Vec<String>, AliasActionError> {
-        let mut store = self
-            .store
-            .write()
-            .expect("in-memory API state lock should not be poisoned");
+        let mut store = self.catalog_write();
         for action in actions {
             match action {
                 AliasActionOp::Add { index, .. } | AliasActionOp::RemoveIndex { index } => {
@@ -7853,7 +7855,7 @@ impl AppState {
         index: &str,
         alias: &str,
     ) -> Result<bool, AliasActionError> {
-        let mut store = self.store.write().expect("state lock");
+        let mut store = self.catalog_write();
         if !store.indices.contains_key(index) {
             return Err(AliasActionError::IndexMissing(index.into()));
         }
@@ -11182,10 +11184,8 @@ impl AppState {
         index: InMemoryIndex,
         aliases: BTreeMap<String, Value>,
     ) -> Result<u64, SnapshotStateError> {
-        let mut store = self
-            .store
-            .write()
-            .expect("in-memory API state lock should not be poisoned");
+        let gate = self.catalog.lock().expect("catalog lock");
+        let store = self.store.read().expect("state lock");
         if store.indices.contains_key(target) {
             return Err(SnapshotStateError::IndexExists(target.to_owned()));
         }
@@ -11205,7 +11205,11 @@ impl AppState {
                 .or_default()
                 .insert(target.to_owned(), definition);
         }
-        let index = if let Some(data_dir) = &store.data_dir {
+        let data_dir = store.data_dir.clone();
+        drop(store);
+        // Keep catalog mutations serialized while readers continue to
+        // use the old generation throughout all publication I/O.
+        let index = if let Some(data_dir) = data_dir {
             let staging = index.persist.as_ref().expect("staged restore").dir.clone();
             drop(index);
             let final_dir = data_dir.index_dir(target);
@@ -11221,6 +11225,8 @@ impl AppState {
             }
             #[cfg(test)]
             crash_at("staged");
+            #[cfg(test)]
+            publication_tests::probe(self);
             let change = crate::persist::CatalogChange::Restore(target.into());
             let id = data_dir.begin_change(&change)?;
             #[cfg(test)]
@@ -11230,16 +11236,24 @@ impl AppState {
                     .map_err(|error| PersistError::io(&final_dir, error))?;
                 #[cfg(test)]
                 crash_at("renamed");
+                #[cfg(test)]
+                publication_tests::probe(self);
                 fsync_dir(&data_dir.indices_dir())?;
                 fsync_dir(staging.parent().expect("staging parent"))?;
                 #[cfg(test)]
                 crash_at("synced");
+                #[cfg(test)]
+                publication_tests::probe(self);
                 let (_, opened) = InMemoryIndex::open_persisted(&final_dir, false)?;
                 #[cfg(test)]
                 crash_at("opened");
+                #[cfg(test)]
+                publication_tests::probe(self);
                 data_dir.commit_aliases(&next_aliases, &id)?;
                 #[cfg(test)]
                 crash_at("committed");
+                #[cfg(test)]
+                publication_tests::probe(self);
                 Ok::<_, PersistError>(opened)
             })();
             // Preserve the publication error. A failed cleanup leaves the
@@ -11250,11 +11264,13 @@ impl AppState {
             index
         };
         let live = u64::from(index.live_count);
+        let mut store = self.store.write().expect("state lock");
         store.indices.insert(target.to_owned(), index);
         store.aliases = next_aliases;
         #[cfg(test)]
         crash_at("published");
         drop(store);
+        drop(gate);
         self.invalidate_search_cache(target);
         refresh_memory_gauges(self, target);
         Ok(live)
@@ -11957,6 +11973,31 @@ pub(crate) fn crash_at(step: &str) {
 mod publication_tests {
     use super::*;
     use serde_json::json;
+
+    thread_local! {
+        static PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub(super) fn probe(app: &AppState) {
+        if PROBE.get() {
+            let store = app.store.try_read().expect("publication blocked searches");
+            assert!(store.indices.contains_key("old"));
+            assert!(!store.indices.contains_key("new"));
+        }
+    }
+
+    #[test]
+    fn searches_can_read_during_publication_io() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let app = AppState::open_with_data_dir(&root).unwrap();
+        app.create_index("old", None, json!({}), Default::default());
+        PROBE.set(true);
+        restore(&app);
+        PROBE.set(false);
+        assert!(app.index_exists("new"));
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     fn restore(app: &AppState) {
         app.restore_logical_index(
