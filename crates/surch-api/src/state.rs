@@ -1803,6 +1803,45 @@ struct MemoryStore {
     data_dir: Option<Arc<DataDir>>,
 }
 
+impl MemoryStore {
+    fn live_allocations(&self, name: &str) -> std::collections::HashSet<usize> {
+        self.indices
+            .get(name)
+            .into_iter()
+            .flat_map(|data| data.scroll_allocations(false))
+            .map(|(id, _)| id)
+            .collect()
+    }
+}
+
+// Compare only Arc identities on publication, including removal of a
+// whole index. Do this before releasing the writer lock so an opening
+// scroll cannot observe stale admission usage.
+struct StoreWrite<'a> {
+    store: std::sync::RwLockWriteGuard<'a, MemoryStore>,
+    table: &'a ScrollTable,
+}
+
+impl std::ops::Deref for StoreWrite<'_> {
+    type Target = MemoryStore;
+    fn deref(&self) -> &MemoryStore {
+        &self.store
+    }
+}
+
+impl std::ops::DerefMut for StoreWrite<'_> {
+    fn deref_mut(&mut self) -> &mut MemoryStore {
+        &mut self.store
+    }
+}
+
+impl Drop for StoreWrite<'_> {
+    fn drop(&mut self) {
+        self.table
+            .reconcile(|name| self.store.live_allocations(name));
+    }
+}
+
 // `mmap M1` : `InMemoryIndex` n'est plus `Clone`. Le champ
 // `source_store` detient un `Arc<File>` qui ne devrait PAS etre
 // duplique (deux indices partageant le meme segment file casseraient
@@ -3595,6 +3634,52 @@ impl InMemoryIndex {
 
     fn has_document(&self, id: &str) -> bool {
         self.resolve_uid(id).is_some()
+    }
+
+    fn scroll_allocations(&self, measure: bool) -> Vec<(usize, u64)> {
+        let mut parts = self.index.scroll_allocations(measure);
+        for chunk in self
+            .dense
+            .frozen
+            .iter()
+            .chain(std::iter::once(&self.dense.tail))
+        {
+            let bytes = chunk.documents.capacity() * 8
+                + chunk.reverse_offsets.capacity() * 4
+                + chunk.reverse_uids.capacity();
+            parts.push((Arc::as_ptr(chunk) as usize, bytes as u64));
+        }
+        let forward = self
+            .dense
+            .forward
+            .as_ref()
+            .map_or(0, |m| m.as_fst().as_bytes().len() as u64);
+        let disk = self.dense.disk.as_ref().map_or(0, |d| {
+            d.forward_at.map_or(0, |(_, len)| len)
+                + (d.uid_present.capacity() + d.slot_present.capacity()) as u64 * 8
+        });
+        parts.push((Arc::as_ptr(&self.dense) as usize, forward + disk));
+        parts.push((
+            Arc::as_ptr(&self.source_store.blocks) as usize,
+            self.source_store.blocks.capacity() as u64 * 8,
+        ));
+        parts.push((
+            Arc::as_ptr(&self.mapping) as usize,
+            if measure {
+                surch_index::memory::approximate_value_bytes(&self.mapping_value())
+            } else {
+                0
+            },
+        ));
+        parts.push((
+            Arc::as_ptr(&self.settings) as usize,
+            if measure {
+                surch_index::memory::approximate_value_bytes(&self.settings)
+            } else {
+                0
+            },
+        ));
+        parts
     }
 
     fn scroll_view(&self, index: Arc<DocumentIndex>) -> Self {
@@ -6680,7 +6765,10 @@ impl AppState {
             }
         } else {
             drop(store);
-            let mut store = self.store.write().expect("state lock");
+            let mut store = StoreWrite {
+                store: self.store.write().expect("state lock"),
+                table: &self.scroll_table,
+            };
             for (name, generation, terms) in pending {
                 if let (Some(data), Some(terms)) = (store.indices.get_mut(name), terms) {
                     if Arc::ptr_eq(&data.scroll_generation, &generation) && data.index.terms_dirty()
@@ -6725,40 +6813,30 @@ impl AppState {
     /// reader measures a sealed generation outside the live store lock.
     pub(crate) fn charge_scroll(
         &self,
-        table: &ScrollTable,
+        app: &AppState,
         index: &str,
         request_bytes: usize,
     ) -> Result<(), crate::OpenSearchError> {
         let mut snapshot = self.store.write().expect("snapshot lock");
+        let table = &app.scroll_table;
+        for data in snapshot.indices.values() {
+            data.scroll_generation
+                .allocations
+                .get_or_init(|| data.scroll_allocations(true));
+        }
+        let live = app.store.read().expect("state lock");
         let mut charges = vec![table.charge(
             index,
             4096u64.saturating_add((request_bytes as u64).saturating_mul(16)),
         )?];
         for (name, data) in &snapshot.indices {
             charges.push(table.charge(name, 4096 + name.len() as u64 * 2)?);
-            charges.push(data.scroll_generation.pin(table, name, || {
-                let (slots, reverse) = data.dense.reverse_bytes();
-                let forward = data
-                    .dense
-                    .forward
-                    .as_ref()
-                    .map_or(0, |m| m.as_fst().as_bytes().len() as u64);
-                let disk = data.dense.disk.as_ref().map_or(0, |d| {
-                    d.forward_at.map_or(0, |(_, len)| len)
-                        + (d.uid_present.capacity() + d.slot_present.capacity()) as u64 * 8
-                });
-                let index = document_index_memory_usage(&data.index);
-                index
-                    .total_bytes()
-                    .saturating_add(index.prefix_postings_bytes)
-                    .saturating_add(data.index.disk_prefix_heap_bytes())
-                    .saturating_add(slots + reverse + forward + disk)
-                    .saturating_add(data.source_store.blocks.capacity() as u64 * 8)
-                    .saturating_add(surch_index::memory::approximate_value_bytes(&data.settings))
-                    .saturating_add(surch_index::memory::approximate_value_bytes(
-                        &data.mapping_value(),
-                    ))
-            })?);
+            table.pin_allocations(
+                name,
+                data.scroll_generation.allocations.get().unwrap(),
+                &live.live_allocations(name),
+                &mut charges,
+            )?;
         }
         snapshot.scroll_charges = charges;
         Ok(())
@@ -6898,9 +6976,12 @@ impl AppState {
     // including implicit creation and refresh (which rewrites ALIASES).
     // Once the writer owns the store, publication cannot take its initial
     // read snapshot until this mutation is complete.
-    fn catalog_write(&self) -> std::sync::RwLockWriteGuard<'_, MemoryStore> {
+    fn catalog_write(&self) -> StoreWrite<'_> {
         let _gate = self.catalog.lock().expect("catalog lock");
-        self.store.write().expect("state lock")
+        StoreWrite {
+            store: self.store.write().expect("state lock"),
+            table: &self.scroll_table,
+        }
     }
 
     pub fn create_index(
@@ -7245,10 +7326,7 @@ impl AppState {
     /// mutation: the lock is released first, then the request fails (500
     /// from the router's panic layer) without poisoning the lock (memory lot
     /// M3, GPT review P0-1).
-    fn write_store_for<'a>(
-        &self,
-        indices: impl IntoIterator<Item = &'a str>,
-    ) -> std::sync::RwLockWriteGuard<'_, MemoryStore> {
+    fn write_store_for<'a>(&self, indices: impl IntoIterator<Item = &'a str>) -> StoreWrite<'_> {
         let mut store = self.catalog_write();
         for index in indices {
             let refused = store.indices.get_mut(index).is_some_and(|data| {
@@ -11705,6 +11783,8 @@ impl AppState {
         let live = u64::from(index.live_count);
         let mut store = self.store.write().expect("state lock");
         store.indices.insert(target.to_owned(), index);
+        self.scroll_table
+            .reconcile(|name| store.live_allocations(name));
         store.aliases = next_aliases;
         #[cfg(test)]
         crash_at("published");
