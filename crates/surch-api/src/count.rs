@@ -132,6 +132,11 @@ pub(crate) fn handle_count(state: &AppState, target: &str, body: &str) -> axum::
                     Ok(index_count) => count += index_count,
                     Err(error) => return error.into_response(),
                 }
+                // Infallible collectors can stop mid-scan. Never combine
+                // that count with another index or serialize it as exact.
+                if let Err(cause) = surch_types::execution::Stage::Scoring.check() {
+                    return OpenSearchError::from(cause).into_response();
+                }
             }
             let count = valeur_rapportee(count, request.track_total_hits.as_ref());
 

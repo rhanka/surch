@@ -956,6 +956,64 @@ async fn queued_bytes_are_bounded_and_jobs_drain_in_fifo_order() {
 
 #[tokio::test]
 async fn cancellation_http_disconnect_releases_running_worker() {
+    disconnect_running_request(AppRouterState::default(), "/products/_search", "").await;
+}
+
+#[tokio::test]
+async fn cancellation_http_disconnect_stops_count_scan() {
+    disconnect_running_request(
+        AppRouterState::default(),
+        "/products/_count",
+        r#"{"query":{"exists":{"field":"name"}}}"#,
+    )
+    .await;
+}
+
+#[test]
+fn cancellation_count_cannot_publish_an_interrupted_scan() {
+    let state = AppState::default().for_bounded_search();
+    state.index_document("products", "sku", json!({"name":"desk"}));
+    let context = ExecutionContext::cancellable();
+    let response = surch_types::execution::test_checkpoints::observe(
+        |_, token| {
+            token.cancel(CancelCause::ClientDisconnected);
+        },
+        || {
+            context.enter(|| {
+                crate::count::handle_count(
+                    &state,
+                    "products",
+                    r#"{"query":{"exists":{"field":"name"}}}"#,
+                )
+            })
+        },
+    );
+    assert!(context.is_cancelled());
+    assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+}
+
+#[tokio::test]
+async fn cancellation_http_disconnect_leaves_scroll_retryable() {
+    let shared = AppRouterState::default();
+    let state = shared.app.clone();
+    state.index_document("products", "sku2", json!({"name":"chair"}));
+    let id = state.scroll_table.insert(crate::scroll::ScrollContext {
+        index: "products".into(),
+        request: parse_search_request(r#"{"size":1}"#).unwrap(),
+        cursor: 1,
+        size: 1,
+        expires_at: Instant::now() + WAIT,
+    });
+    let body = json!({"scroll_id":id,"scroll":"1m"}).to_string();
+    disconnect_running_request(shared, "/_search/scroll", &body).await;
+    let ctx = state
+        .scroll_table
+        .take(&id)
+        .expect("retry with the same id");
+    assert_eq!(ctx.cursor, 1);
+}
+
+async fn disconnect_running_request(shared: AppRouterState, path: &str, body: &str) {
     use hyper_util::{
         rt::{TokioExecutor, TokioIo},
         server::conn::auto::Builder,
@@ -965,7 +1023,6 @@ async fn cancellation_http_disconnect_releases_running_worker() {
     use tokio::io::AsyncWriteExt;
 
     // A real HTTP/1 connection to the production router without a socket.
-    let shared = AppRouterState::default();
     let state = shared.app.clone();
     state.set_search_executor_for_test(executor(1, 2, DEFAULT_QUEUE_BYTES));
     state.index_document("products", "sku", json!({"name":"desk"}));
@@ -980,10 +1037,11 @@ async fn cancellation_http_disconnect_releases_running_worker() {
             .serve_connection_with_upgrades(TokioIo::new(server), service)
             .await;
     });
-    client
-        .write_all(b"GET /products/_search HTTP/1.1\r\nHost: localhost\r\n\r\n")
-        .await
-        .unwrap();
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    client.write_all(request.as_bytes()).await.unwrap();
     wait_for_queue(executor, 1, 1).await;
     // Pause at the first real engine checkpoint. The client closes only
     // once the search is running, so queue removal cannot satisfy the test.
@@ -998,7 +1056,12 @@ async fn cancellation_http_disconnect_releases_running_worker() {
                 move |_, context| {
                     if let Some(tx) = started.take() {
                         tx.send(context.clone()).unwrap();
+                        let started = Instant::now();
                         while context.checkpoint().is_ok() {
+                            assert!(
+                                started.elapsed() < WAIT,
+                                "worker did not observe disconnect"
+                            );
                             thread::sleep(Duration::from_millis(1));
                         }
                     }
