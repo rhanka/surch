@@ -29,6 +29,11 @@ jobs:
       - run: scripts/check-dockerfile-pins.sh
       - run: scripts/check-release-workflows.sh
       - run: scripts/test-verify-release.sh
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.19.0
+      - run: sudo apt-get update && sudo apt-get install -y node-js-yaml
+      - run: NODE_PATH=/usr/share/nodejs scripts/check-helm.sh
 
   fmt:
     name: cargo fmt --check
