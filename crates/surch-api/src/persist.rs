@@ -802,9 +802,8 @@ impl IndexManifest {
         Ok(())
     }
 
-    /// Crash recovery, step 2: delete every file of the index directory the
-    /// committed manifest does not reference (segments written by a persist
-    /// whose manifest rename never happened, transient `*.tmp.*` files).
+    /// Collect only orphaned files in this writer's naming scheme.
+    /// Unknown sidecars and directories may belong to a newer reader.
     pub(crate) fn collect_garbage(&self, dir: &Path) -> Result<()> {
         let live: std::collections::BTreeSet<&str> =
             self.live_files().map(|file| file.name.as_str()).collect();
@@ -812,6 +811,14 @@ impl IndexManifest {
         for entry in read_dir(dir)? {
             let name = entry.file_name().to_string_lossy().into_owned();
             if name == MANIFEST_NAME || name == SOURCE_NAME || live.contains(name.as_str()) {
+                continue;
+            }
+            if !owned_generation_file(&name)
+                || !entry
+                    .file_type()
+                    .map_err(|e| PersistError::io(entry.path(), e))?
+                    .is_file()
+            {
                 continue;
             }
             fs::remove_file(entry.path())
@@ -823,6 +830,14 @@ impl IndexManifest {
         }
         Ok(())
     }
+}
+
+fn owned_generation_file(name: &str) -> bool {
+    static OWNED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^(?:MANIFEST\.tmp\.[0-9]+\.[0-9]+\.[0-9]+|seg-[0-9]{8,20}\.(?:pst|seg|sub)|ids-[0-9]{8,20}\.ids|meta-[0-9]{8,20}\.meta)$")
+            .expect("generation filename pattern")
+    });
+    OWNED.is_match(name)
 }
 
 /// Per-index persistence bookkeeping, owned by `InMemoryIndex` once the
