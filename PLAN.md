@@ -1,10 +1,12 @@
 # Surch Global Plan
 
-Updated 2026-12-18. Local `main` and `origin/main` are at PR #56
-(`61255bb`). B0 is on `plans-finalisation`. **Production cutover is
-NO-GO.** Run K reached 2.92× P1 throughput but only 1.87× the ES matched
-rows per CPU-second on `_msearch`. Run L on `6f21b85` has owner approval.
-Results are expected around 2026-12-18 07:30 UTC.
+Updated 2026-12-18. Local `main` and `origin/main` are at PR #63
+(`8b1bacd`). B0 merged in #57 (`b7c2c8b`). **Production cutover is
+NO-GO.** Run L (`6f21b85`, Lot 7) reached 3.12× ES throughput at P1
+saturation and cleared the 2× `_msearch` target at 2.22× matched rows
+per CPU-second, up from 1.87× in K. The next owner step is a
+[one-hour production replay](plan/mvp-matchid.md#december-performance-qualification)
+on the frozen post-D2 digest and on `6f21b85` as the reference.
 
 **Remaining work** is the share of executable leaf tasks still open
 across each track in this file and the [finalisation plan](plan/finalisation.md#ordered-lots).
@@ -17,14 +19,15 @@ to be broken down.
 |---|---:|---:|---:|---:|---|
 | A | 36 | 3 | 3 / 39 | ~10% | A2, A3, A4 |
 | B | 17 | 2 | 1 / 19 | ~5% | B1 |
-| C | 23 | 3 | 2 / 26 | ~10% | C2, C3 |
-| D | 20 | 3 | 3 / 23 | ~15% | D1, D2, D3 |
+| C | 23 | 5 | 2 / 28 | ~5% | C2b, C3b |
+| D | 21 | 3 | 1 / 24 | ~5% | D3 |
 | E | 38 | 1 | 1 / 39 | ~5% | E1 |
 
 A1 appears in both plans and counts once under Track A. The conditional
 A4 decision remains open. The counts exclude two parent checkboxes each
 in B and C, D's historical note on the obsolete oracle run and E's three
-process and workstation rules. All finalisation lots in D and E remain open.
+process and workstation rules. C counts the merged packaging and recovery
+work separately from the signing blocker and the full-scale VM drill.
 
 ## Conductor Iteration Contract
 
@@ -62,8 +65,9 @@ The [MVP history](plan/mvp-matchid.md) records indexed search, the
 `deces_v2` oracle, persistent reopen, segment snapshots, alias swap and
 Lucene scoring on `main`. The available corpus has 28,917,511 documents.
 
-Release qualification requires ≥2× sustainable throughput at equal
-resources or ≤0.5× the minimum qualifying ES cost including vCPU and RAM.
+The owner's “2× better than ES” criterion requires ≥2× sustainable
+throughput at equal resources (path A) or ≤0.5× the minimum qualifying
+ES cost including vCPU and RAM (path B).
 CSV independently requires ≥2× matched rows per CPU-second. Every route
 must meet ES p95 with zero OOMs, no unexplained discrepancies and stable
 SciFact quality. Recovery and owner acceptance remain open.
@@ -71,8 +75,9 @@ SciFact quality. Recovery and owner acceptance remain open.
 ## Track A - Perf / Optimisation
 
 [CPU lots](plan/cpu-per-request.md) merged through #55. The
-[execution plan](plan/exec-lot.md) feeds A2 cancellation and A3 request,
-scroll and cache lifecycle work. A4 depends on the remaining measured
+[execution plan](plan/exec-lot.md) tracks A2 cooperative cancellation
+and ES timeout semantics (PR #62 in review) and A3 request, scroll
+and cache lifecycle work. A4 depends on the remaining measured
 cost. E1 owns open-load qualification.
 
 - [x] PR #41 (`f4451bd`) merged Lots 5c/5d. Term-at-a-time fuzzy scoring
@@ -87,7 +92,7 @@ cost. E1 owns open-load qualification.
   from the cheapest side. Local kiri ABBA against `77f8027` at 1 CPU
   and 28.9 M documents cut CPU 33% on 292 generated `_msearch` bodies
   and 36% on nested MSM. Median and slow-26 were neutral, frozen Surch
-  parity 920/920. VM evidence is separate.
+  parity 920/920. Track D records the separate VM run L.
 
 <details>
 <summary>Earlier performance evidence</summary>
@@ -237,6 +242,8 @@ B0 reconciles the branch plans and the release queue. B1 remains open
 because closed-loop throughput and serial CSV batches cannot establish
 production capacity or concurrent CPU efficiency. The benchmark lane owns
 the reproducible report and explicit SLO verdict.
+The local 28.9 M document bench volume was deleted on 2026-12-18 at
+the disk threshold. Parity gates now rely on `es-oracle` and the matchID VM.
 
 - [x] PR #52 (`b326c37`) dropped the flaky wall-clock assertion in the
   reopened disk scoring test and corrected PR #41 status.
@@ -310,15 +317,21 @@ or decode failures and preserve the previous generation (P0 integrity).
 Muse approved the fixes after an initial NO-GO. CI passed and all 920
 cases matched pre-merge `main` on the 28.9 M document benchmark volume.
 See the [C1 review and tests](plan/finalisation.md#baseline-evidence-and-merge-status).
-C2 covers immutable packaging and persistent deployment. C3 covers
-full-scale S3 restore, restart and timed rollback.
+C2 merged in #60 (`dec0ee3`) with verified packaging and persistent
+Helm deployment. PR #63 (`8b1bacd`) limited image builds to native
+`linux/amd64`.
+The owner must replace the `surch.pub` placeholder and configure the CI
+signing secret before the first signed release. C3 recovery code merged
+in #61 (`32d9ebe`). The matchID VM drill still needs full-scale S3 size,
+restore to first query, restart, 30×500 ingest vs ES and rollback within
+five minutes on the frozen release.
 
 - [x] [ES7 writes](plan/es7-write-compat.md) merged as #43 (`cbbee40`)
   and #44 (`5e240ce`), including conditional writes and persisted
   `_version` and `_seq_no` in META 5 with formats 2–4 readable.
 - [x] [Base images](plan/base-images.md) include #42 and #45, runtime
   digest `f09262d6` in #46 (`23ee7f7`) and curl probes in #47 (`9c770e5`).
-  The builder and bench driver still need immutable pins under C2.
+  C2 pinned the remaining base images.
 - [x] Persistence (`8504241`), snapshot v2 with restore rename (`a65add8`)
   and release verification (`75a7b35`) shipped on `main`.
 
@@ -388,8 +401,12 @@ full-scale S3 restore, restart and timed rollback.
 ## Track D - matchID
 
 [MVP qualification](plan/mvp-matchid.md#december-performance-qualification)
-uses ES 8.6.1 for backend behaviour. D1 closes oracle exclusions, D2
-covers compatibility gaps and D3 requires unchanged-backend acceptance.
+uses ES 8.6.1 for backend behaviour. D1 (#58, `090cabd`) checks every
+`_msearch` item and blocks both mapping legs on divergence. D2 (#59,
+`b186880`) closed the document, sort and fuzzy filter gaps with 920/920
+frozen Surch parity. D3 still requires unchanged-backend acceptance.
+The owner replay uses matchID PR #155 to capture individual searches
+running alongside one real CSV matching job.
 The [older Phase 4 queue](plan/wp-d-matchid-phase4.md) is historical.
 
 - [x] ES oracle runs `47535237651` (backend 17/17, dynamic mapping
@@ -398,9 +415,14 @@ The [older Phase 4 queue](plan/wp-d-matchid-phase4.md) is historical.
   0.38 / 0.20 at P1 / P2 and 1.89× `_msearch` efficiency.
 - [x] K (`77f8027`) reached 2.92× P1 throughput, warm CPU 0.39 / 0.21
   and 1.87× `_msearch` efficiency. Six batches used 14.67 s vs ES
-  27.50 s CPU. The 2× target requires about 6.3% less Surch CPU.
+  27.50 s CPU. K needed about 6.3% less Surch CPU to reach 2×.
   Ingest was 14,183 vs ES 13,442 docs/s with a 4.83 GB peak.
   J and K both passed 292/292 with verified ties treated as equivalent.
+- [x] L (`6f21b85`) reached 21.0 vs ES 9.5 matched rows per CPU-second
+  on `_msearch` (2.22×, pass) using 12.51 vs 27.75 s CPU. P1 saturation
+  was 122.9 vs 39.4 req/s (3.12×), warm Surch/ES CPU 0.34 / 0.17 at
+  P1 / P2. Tie-equivalent parity was 292/292, with zero OOMs and
+  Surch ingest of 14,198 docs/s.
 
 <details>
 <summary>Earlier VM and parity evidence</summary>
