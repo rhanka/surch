@@ -3559,6 +3559,12 @@ pub(crate) fn run_search_with_context(
             if let Some(total) = &mut response.hits.total {
                 total.relation = "gte";
             }
+            // Preserve partial buckets. If scoring stopped before collection,
+            // finalize the requested aggregations over zero documents.
+            if response.aggregations.is_none() && !request.aggs.is_empty() {
+                response.aggregations =
+                    compute_aggregations(&request.aggs, &[], &SubfieldProjections::default(), None);
+            }
             Ok(response)
         }
         Err(cause) => Err(cause.into()),
