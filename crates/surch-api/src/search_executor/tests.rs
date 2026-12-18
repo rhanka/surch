@@ -952,3 +952,244 @@ async fn queued_bytes_are_bounded_and_jobs_drain_in_fifo_order() {
     .await
     .expect("search workers shut down after draining");
 }
+
+#[tokio::test]
+async fn cancellation_http_disconnect_releases_running_worker() {
+    // Drop the in-process HTTP service future, the signal Axum receives
+    // on disconnect. Synchronize with the worker so this cannot exercise
+    // only the queue removal path.
+    let state = AppRouterState::default().app;
+    state.set_search_executor_for_test(executor(1, 2, DEFAULT_QUEUE_BYTES));
+    state.index_document("products", "sku", json!({"name":"desk"}));
+    let (started, mut running) = tokio::sync::mpsc::unbounded_channel();
+    let worker_state = state.clone();
+    let route = axum::Router::new().route(
+        "/products/_search",
+        axum::routing::get(move || {
+            execute(worker_state, Endpoint::Search, 0, move |state, context| {
+                let request = parse_search_request("{}").unwrap();
+                let indices = ["products".to_owned()];
+                started.send(context.clone()).unwrap();
+                while context.checkpoint().is_ok() {
+                    if run_search_with_context(&state, &indices, &request, Some(context)).is_err() {
+                        break;
+                    }
+                }
+                StatusCode::OK.into_response()
+            })
+        }),
+    );
+    let mut request = Box::pin(
+        route.oneshot(
+            Request::get("/products/_search")
+                .body(Body::empty())
+                .unwrap(),
+        ),
+    );
+    let context = tokio::select! {
+        started = running.recv() => started.unwrap(),
+        _ = &mut request => panic!("search finished before disconnect"),
+    };
+    drop(request);
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        wait_for_queue(state.search_executor(), 0, 0),
+    )
+    .await
+    .expect("disconnected search still running");
+    assert_eq!(
+        context.checkpoint(),
+        Err(surch_types::execution::CancelCause::ClientDisconnected)
+    );
+}
+
+#[tokio::test]
+async fn cancellation_parent_drop_stops_all_running_children() {
+    let state = AppRouterState::default().app;
+    state.set_search_executor_for_test(executor(2, 3, DEFAULT_QUEUE_BYTES));
+    let (_, reservation) = execute_msearch_envelope(&state, 40, |_| Ok(()))
+        .await
+        .unwrap();
+    let (started, mut running) = tokio::sync::mpsc::unbounded_channel();
+    let mut batch = Box::pin(run_items(
+        vec![(); 3],
+        2,
+        true,
+        reservation,
+        |(), admission| {
+            let started = started.clone();
+            execute_msearch_item(&state, admission, move |context| {
+                started.send(context.clone()).unwrap();
+                while context.checkpoint().is_ok() {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Ok(Value::Null)
+            })
+        },
+    ));
+    assert_pending(batch.as_mut());
+    let first = running.recv().await.unwrap();
+    let second = running.recv().await.unwrap();
+    drop(batch);
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        wait_for_queue(state.search_executor(), 0, 0),
+    )
+    .await
+    .expect("orphaned msearch children");
+    assert!(first.is_cancelled() && second.is_cancelled());
+    assert_eq!(
+        state
+            .search_executor()
+            .shared
+            .queue
+            .lock()
+            .unwrap()
+            .reserved_bytes,
+        0
+    );
+}
+
+#[test]
+fn cancellation_server_deadline_never_returns_a_partial_success() {
+    let state = AppState::default();
+    state.index_document("products", "sku", json!({"name":"desk"}));
+    let expired = ExecutionContext::new(Instant::now(), None);
+    let result = run_search_with_context(
+        &state,
+        &["products".into()],
+        &parse_search_request("{}").unwrap(),
+        Some(&expired),
+    );
+    assert_eq!(result.unwrap_err().status, 504);
+}
+
+#[tokio::test]
+async fn cancellation_search_timeout_body_url_cache_and_items() {
+    let shared = AppRouterState::default();
+    shared
+        .app
+        .index_document("products", "sku", json!({"name":"desk"}));
+    let router = crate::app_router_with_state(shared);
+    for (url, body, timed_out) in [
+        ("", "{}", false),
+        ("?timeout=0ms", "{}", true),
+        ("", r#"{"timeout":"0ms"}"#, true),
+        ("?timeout=-1", r#"{"timeout":"0ms"}"#, false),
+        ("", r#"{"timeout":"0ms"}"#, true),
+        ("", "{}", false),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::post(format!("/products/_search{url}"))
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let result = read_json(response).await;
+        assert_eq!(result["timed_out"], timed_out, "{url} {body}");
+        assert_eq!(
+            result["hits"]["hits"].as_array().unwrap().len(),
+            usize::from(!timed_out)
+        );
+    }
+    let response = router
+        .oneshot(
+            Request::post("/products/_msearch")
+                .body(Body::from(
+                    "{}\n{\"timeout\":\"0ms\"}\n{}\n{}\n{}\n{\"timeout\":\"oops\"}\n",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let result = read_json(response).await;
+    let items = &result["responses"];
+    assert_eq!(items[0]["status"], 200);
+    assert_eq!(items[0]["timed_out"], true);
+    assert_eq!(items[1]["timed_out"], false);
+    assert_eq!(items[1]["hits"]["total"]["value"], 1);
+    assert_eq!(items[2]["status"], 400);
+}
+
+#[test]
+fn cancellation_stops_each_stage_before_another_batch_can_complete() {
+    use std::{cell::Cell, rc::Rc};
+    use surch_types::execution::{test_checkpoints, CancelCause, Stage};
+
+    let state = AppState::default().for_bounded_search();
+    state.create_index("books", None, json!({}), Default::default());
+    state.set_postings_disk_enabled("books", true);
+    let indices = ["books".to_owned()];
+    state.apply_document_writes(
+        (0..4096)
+            .map(|id| DocumentWriteOperation::Index {
+                index: indices[0].clone(),
+                id: id.to_string(),
+                source: json!({"title":format!("common word{id:04}"), "year": id % 10}),
+            })
+            .collect(),
+    );
+    state.ensure_terms_ready("books");
+    for (stage, body) in [
+        (
+            Stage::Expansion,
+            json!({"query":{"fuzzy":{"title":{"value":"word0000","fuzziness":2}}}}),
+        ),
+        (
+            Stage::Decode,
+            json!({"query":{"term":{"title":"common"}},"size":0}),
+        ),
+        (
+            Stage::Scoring,
+            json!({"query":{"bool":{"must":[{"match":{"title":"common"}}]}}}),
+        ),
+        (
+            Stage::Aggregation,
+            json!({"size":1,"aggs":{"years":{"terms":{"field":"year"}}}}),
+        ),
+        (Stage::Hydration, json!({"size":4096})),
+    ] {
+        let request = parse_search_request(&body.to_string()).unwrap();
+        for cause in [
+            CancelCause::ClientDisconnected,
+            CancelCause::ServerDeadline,
+            CancelCause::QueryTimeout,
+        ] {
+            let context = ExecutionContext::new(Instant::now() + WAIT, None);
+            let token = context.clone();
+            let cancelled = Rc::new(Cell::new(None));
+            let mark = Rc::clone(&cancelled);
+            let result = test_checkpoints::observe(
+                move |current| {
+                    if current == stage {
+                        assert!(
+                            token.cancel(cause),
+                            "continued past cancellation at {stage:?}"
+                        );
+                        mark.set(Some(Instant::now()));
+                    }
+                },
+                || run_search_with_context(&state, &indices, &request, Some(&context)),
+            );
+            let latency = cancelled
+                .get()
+                .unwrap_or_else(|| panic!("no {stage:?} checkpoint"))
+                .elapsed();
+            eprintln!("{stage:?} {cause:?} stop latency {latency:?}");
+            assert!(latency < Duration::from_secs(1));
+            match cause {
+                CancelCause::QueryTimeout => assert!(result.unwrap().timed_out),
+                _ => assert!(result.is_err(), "internal cancellation returned success"),
+            }
+        }
+        // The next search on this same worker must have fresh state.
+        let next = ExecutionContext::new(Instant::now() + WAIT, None);
+        let result = run_search_with_context(&state, &indices, &request, Some(&next)).unwrap();
+        assert!(!result.timed_out);
+        assert!(result.hits.total.unwrap().value > 0);
+    }
+}
