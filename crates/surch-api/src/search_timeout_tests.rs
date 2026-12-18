@@ -5,6 +5,7 @@ fn scroll_fixture() -> (AppState, String) {
     for id in ["a", "b", "c"] {
         state.index_document("products", id, json!({"name":"desk"}));
     }
+    state.refresh_index("products").unwrap();
     let id = state.scroll_table.insert(ScrollContext {
         indices: vec!["products".into()],
         snapshot: state.scroll_snapshot(&["products".into()]).unwrap(),
@@ -40,6 +41,7 @@ async fn scroll_ignores_query_timeout_and_delivers_each_document_once() {
     for id in ["a", "b", "c"] {
         state.index_document("products", id, json!({"name":"desk"}));
     }
+    state.refresh_index("products").unwrap();
     let params = HashMap::from([("scroll".to_owned(), "1m".to_owned())]);
     let mut page = response_json(handle_search(
         &state,

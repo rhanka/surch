@@ -248,6 +248,7 @@ async fn took_includes_queue_wait_on_cached_searches_scroll_pages_and_msearch() 
     state.set_search_executor_for_test(executor(1, 2, DEFAULT_QUEUE_BYTES));
     state.index_document("products", "sku-1", json!({"name": "desk"}));
     state.index_document("products", "sku-2", json!({"name": "chair"}));
+    state.refresh_index("products").unwrap();
     let router = crate::app_router_with_state(shared);
     let cached = post(&router, "/products/_search", "{}".to_owned()).await;
     assert_eq!(cached.status(), StatusCode::OK);
@@ -538,6 +539,7 @@ async fn search_routes_share_admission_and_http_stays_responsive_under_load() {
     state.set_search_executor_for_test(executor(WORKERS, CAPACITY, DEFAULT_QUEUE_BYTES));
     state.index_document("products", "sku-1", json!({"name": "desk"}));
     state.index_document("products", "sku-2", json!({"name": "chair"}));
+    state.refresh_index("products").unwrap();
     let writes = (0..1024)
         .map(|id| DocumentWriteOperation::Index {
             index: "load".to_owned(),
@@ -852,6 +854,7 @@ async fn dropping_a_waiting_scroll_leaves_its_next_page_available() {
     state.set_search_executor_for_test(executor(1, 2, DEFAULT_QUEUE_BYTES));
     state.index_document("products", "sku-1", json!({"name": "desk"}));
     state.index_document("products", "sku-2", json!({"name": "chair"}));
+    state.refresh_index("products").unwrap();
     let first = crate::search::search_handler(
         State(state.clone()),
         axum::extract::Path("products".to_owned()),
@@ -1001,6 +1004,7 @@ async fn cancellation_http_disconnect_leaves_scroll_retryable() {
     let state = shared.app.clone();
     state.index_document("products", "sku2", json!({"name":"chair"}));
     state.index_document("products", "sku", json!({"name":"desk"}));
+    state.refresh_index("products").unwrap();
     let id = state.scroll_table.insert(crate::scroll::ScrollContext {
         indices: vec!["products".into()],
         snapshot: state.scroll_snapshot(&["products".into()]).unwrap(),

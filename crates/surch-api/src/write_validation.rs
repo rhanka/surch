@@ -100,10 +100,29 @@ pub struct WriteParameters {
     pub retry_on_conflict: i64,
 }
 
+/// Surch has no periodic refresh task. Both ES visibility barriers
+/// materialize pending terms synchronously before returning.
+pub(crate) fn refresh_requested(query: Option<&str>) -> Result<bool, OpenSearchError> {
+    let mut refresh = false;
+    for (name, value) in parse_query_parameters(query)? {
+        if name == "refresh" {
+            refresh = match value.as_str() {
+                "" | "true" | "wait_for" => true,
+                "false" => false,
+                _ => {
+                    return Err(OpenSearchError::new(
+                        StatusCode::BAD_REQUEST,
+                        "illegal_argument_exception",
+                        format!("Unknown value for refresh: [{value}]"),
+                    ))
+                }
+            };
+        }
+    }
+    Ok(refresh)
+}
+
 impl WriteParameters {
-    /// Parse the write parameters out of a raw query string. Every other
-    /// parameter a write route may carry (`refresh`, `timeout`, ...) stays
-    /// ignored.
     pub fn from_query(query: Option<&str>) -> Result<Self, OpenSearchError> {
         let mut parameters = Self::default();
         for (name, value) in parse_query_parameters(query)? {

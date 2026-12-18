@@ -455,6 +455,24 @@ pub struct PrefixReadBack {
 
 type PrefixMap = BTreeMap<String, BTreeMap<String, RoaringDocSet>>;
 
+/// Maximum additional sealed layers beside the original scroll reader.
+pub const MAX_SCROLL_LAYERS: usize = 16;
+
+/// Reuse the oldest private buffer and append its successors. When every
+/// generation has readers, consolidate the newer half into a private
+/// buffer instead. The initial (potentially very large) base stays shared.
+pub fn scroll_tail_start<T>(frozen: &[Arc<T>]) -> usize {
+    let private = frozen
+        .iter()
+        .rposition(|v| Arc::strong_count(v) > 1)
+        .map_or(0, |i| i + 1);
+    if frozen.len() > MAX_SCROLL_LAYERS {
+        MAX_SCROLL_LAYERS / 2
+    } else {
+        private
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DocumentIndex {
     /// Sealed-or-active, per-generation index state — see [`Segment`] for
@@ -497,9 +515,9 @@ pub struct DocumentIndex {
     prefix_postings: Arc<PrefixMap>,
     // Each frozen layer covers a disjoint interval of global doc IDs.
     frozen_prefixes: Vec<Arc<PrefixMap>>,
-    // Structural references also exist during merge validation and
-    // rollback. Only a writer forked from a scroll may defer compaction.
-    scroll_fork: bool,
+    // First delta after the original reader. The pre-fork mono segment
+    // may have no sealed doc_count, so never include it in a delta merge.
+    scroll_base: Option<usize>,
     /// Memory lot M3: the prefix postings of an index reopened with its
     /// state file as `prefix_file` stay in that file and are read per
     /// query; `prefix_postings` is then empty. Any write reads them back
@@ -1039,7 +1057,7 @@ impl Default for DocumentIndex {
             postings_builder: PostingsBuilder::new(),
             prefix_postings: Arc::default(),
             frozen_prefixes: Vec::new(),
-            scroll_fork: false,
+            scroll_base: None,
             prefix_disk: None,
             terms_dirty: false,
             terms_build_count: Arc::new(AtomicU64::new(0)),
@@ -1677,15 +1695,8 @@ impl SubfieldColumn {
     /// `dict`/`codes` are left untouched (still required for reads).
     ///
     /// Called once per `_refresh` (mirrors `DocumentIndex::finalize_postings`
-    /// dropping `postings_builder`). Safe because the next `set()`/`intern()`
-    /// call — if any — is always preceded by a full `DocumentIndex::clear()`
-    /// (see `surch-api::InMemoryIndex::append_to_index`'s `terms_finalized`
-    /// guard: the first write after ANY refresh always routes through
-    /// `rebuild_index()`, which clears and fully repopulates
-    /// `subfield_values` from every currently-live doc). So clearing
-    /// `intern_index` here never causes a `dict` value to be re-interned
-    /// with a duplicate code across write batches — it only frees memory
-    /// slightly earlier than that guaranteed next `clear()` would anyway.
+    /// dropping the builder). A subsequent append uses a new active
+    /// segment, while a rebuild clears all columns before reuse.
     ///
     /// Plan segments S2: also called when a budget flush seals the active
     /// segment (`DocumentIndex::maybe_flush_by_budget`). Safe for the
@@ -2470,12 +2481,17 @@ impl DocumentIndex {
     /// (S1/S2 reversibility) `segments.len()` never exceeds 1, so there is
     /// never more than zero sealed segments to consider either way.
     fn maybe_merge_after_seal(&mut self) -> MergeResult<()> {
-        // Merging pinned segments would recreate their postings while
-        // scroll readers still own the inputs. Defer optional compaction.
-        if self.scroll_fork && self.merge_retry.is_none() && self.shares_segments() {
-            return Ok(());
-        }
-        let fanin = self.resolved_merge_fanin();
+        // Take the boundary before acquiring rollback references.
+        let first = self.scroll_base.map_or(0, |base| {
+            base + self.segments[base..]
+                .iter()
+                .rposition(|s| Arc::strong_count(s) > 1)
+                .map_or(0, |i| i + 1)
+        });
+        let fanin = match self.resolved_merge_fanin() {
+            0 | 1 if self.scroll_base.is_some() => usize::MAX,
+            n => n,
+        };
         if let Some(retry) = &self.merge_retry {
             if fanin < 2 || retry.deferred() {
                 return Err(retry.error.clone());
@@ -2487,7 +2503,10 @@ impl DocumentIndex {
         // Keep only Arc handles. A later failure in a cascade also rolls
         // back the earlier splices, without cloning the postings builder.
         let mut original = None;
-        while let Some((start, end)) = self.find_eligible_merge_run(fanin, max_docs) {
+        while let Some((start, end)) = self
+            .find_eligible_merge_run(first, fanin, max_docs)
+            .or_else(|| self.scroll_overflow_run(first, max_docs))
+        {
             let inputs = original.get_or_insert_with(|| self.segments.clone());
             if let Err(error) = self.merge_segments_run(start, end) {
                 self.segments = std::mem::take(inputs);
@@ -2511,6 +2530,32 @@ impl DocumentIndex {
         }
         self.merge_retry = None;
         Ok(())
+    }
+
+    // Tier ratios or overlapping readers can leave no eligible run.
+    // Prefer the cheapest private pair. If every delta is pinned, stream
+    // a new live segment from immutable inputs, preserving old readers.
+    fn scroll_overflow_run(&self, first: usize, max_docs: Option<u64>) -> Option<(usize, usize)> {
+        let base = self.scroll_base?;
+        let end = self.segments.len() - 1;
+        if end <= base + MAX_SCROLL_LAYERS {
+            return None;
+        }
+        (base..end - 1)
+            .map(|i| {
+                (
+                    i,
+                    u64::from(self.segments[i].doc_count)
+                        + u64::from(self.segments[i + 1].doc_count),
+                )
+            })
+            // A tier limit is a preference here. If no pair fits, the
+            // hard fan-out limit wins. Never merge the base.
+            .min_by_key(|&(i, docs)| {
+                let over = max_docs.is_some_and(|cap| docs > cap);
+                (over, !over && i < first, docs)
+            })
+            .map(|(i, _)| (i, i + 2))
     }
 
     /// A failed compaction must be retried before committing a generation.
@@ -2546,6 +2591,7 @@ impl DocumentIndex {
     /// bound).
     fn find_eligible_merge_run(
         &self,
+        first: usize,
         fanin: usize,
         max_docs: Option<u64>,
     ) -> Option<(usize, usize)> {
@@ -2554,7 +2600,7 @@ impl DocumentIndex {
         const SIZE_RATIO: u64 = 10;
 
         let sealed_end = self.segments.len().saturating_sub(1);
-        if sealed_end < fanin {
+        if sealed_end.saturating_sub(first) < fanin {
             return None;
         }
         let sizes: Vec<u64> = self.segments[..sealed_end]
@@ -2563,7 +2609,7 @@ impl DocumentIndex {
             .collect();
 
         let mut best: Option<(usize, usize)> = None;
-        for start in 0..sizes.len() {
+        for start in first..sizes.len() {
             let mut end = start + 1;
             let mut run_min = sizes[start];
             let mut run_max = sizes[start];
@@ -2690,6 +2736,13 @@ impl DocumentIndex {
     /// (and therefore free — a single `OnceLock` read) when
     /// `SURCH_FLUSH_BUDGET_BYTES` is unset/0, the S1 reversibility flag.
     pub fn maybe_flush_by_budget(&mut self) -> MergeResult<()> {
+        // A dirty scroll can freeze a delta without an explicit refresh.
+        if self
+            .scroll_base
+            .is_some_and(|base| self.segments.len() > base + MAX_SCROLL_LAYERS + 1)
+        {
+            self.maybe_merge_after_seal()?;
+        }
         let Some(budget) = self.resolved_flush_budget_bytes() else {
             return Ok(());
         };
@@ -2886,14 +2939,25 @@ impl DocumentIndex {
         if !self.terms_dirty {
             return;
         }
-        let disk_enabled = self.resolved_postings_disk_enabled();
+        let terms = self.prepare_terms();
+        self.install_terms(terms);
+    }
+
+    /// Build under a shared lock. Install only if the writer generation
+    /// is unchanged when the caller acquires exclusive access.
+    pub fn prepare_terms(&self) -> TermDictionary {
         let active = self.segments.len() - 1;
-        let p2_integrity_budget = self.p2_integrity_budget_excluding(active..active + 1);
-        let new_terms = self
-            .postings_builder
+        self.postings_builder
             .clone()
-            .build_with_disk_flag_and_p2_integrity_limit(disk_enabled, p2_integrity_budget);
-        self.segment_mut().terms = new_terms;
+            .build_with_disk_flag_and_p2_integrity_limit(
+                self.resolved_postings_disk_enabled(),
+                self.p2_integrity_budget_excluding(active..active + 1),
+            )
+    }
+
+    pub fn install_terms(&mut self, terms: TermDictionary) {
+        debug_assert!(self.terms_dirty);
+        self.segment_mut().terms = terms;
         self.terms_dirty = false;
         self.terms_build_count.fetch_add(1, Ordering::Relaxed);
     }
@@ -2970,7 +3034,7 @@ impl DocumentIndex {
     /// comportement S2 quand le merge est désactivé.
     pub fn materialize_terms_and_finalize_postings(&mut self) -> MergeResult<()> {
         self.materialize_active_segment_terms();
-        if self.resolved_flush_budget_bytes().is_some() {
+        if self.scroll_base.is_some() || self.resolved_flush_budget_bytes().is_some() {
             self.start_new_active_segment_if_nonempty();
             self.maybe_merge_after_seal()?;
         }
@@ -2988,7 +3052,7 @@ impl DocumentIndex {
         self.prefix_disk = None;
         self.prefix_postings = Arc::default();
         self.frozen_prefixes.clear();
-        self.scroll_fork = false;
+        self.scroll_base = None;
         // The fresh `TermDictionary::default()` is in sync with the
         // fresh `PostingsBuilder::new()` (both empty), so the index is
         // clean as far as the deferred-rebuild contract is concerned.
@@ -3638,22 +3702,129 @@ impl DocumentIndex {
             .map(Arc::as_ref)
     }
 
+    /// Publish the active postings without copying the builder into a
+    /// reader. Until another write forks this segment the writer can
+    /// still reuse its builder if the last reader goes away.
+    pub fn scroll_reader(&mut self) -> Self {
+        self.materialize_terms();
+        // Only deltas can enter a merge. Keep the unstamped mono base
+        // distinguishable on reopen, as on explicit refresh.
+        if self.scroll_base.is_some() && !self.active_segment_shared() {
+            self.segment_mut().doc_count = self.next_doc_id_hint - self.active_segment().doc_base;
+        }
+        let builder = std::mem::take(&mut self.postings_builder);
+        let reader = self.clone();
+        self.postings_builder = builder;
+        reader
+    }
+
+    pub fn active_segment_shared(&self) -> bool {
+        Arc::strong_count(self.segments.last().unwrap()) > 1
+    }
+
     /// A scroll owns the complete sealed dictionary. Start a new local
     /// segment for incremental writes without touching any pinned segment.
     pub fn resume_after_scroll(&mut self) {
-        self.scroll_fork = true;
-        debug_assert!(!self.terms_dirty && self.postings_builder_bytes() == 0);
-        if !self.prefix_postings.is_empty() {
+        self.finalize_postings();
+        if !self.prefix_postings.is_empty() && Arc::strong_count(&self.prefix_postings) > 1 {
             self.frozen_prefixes
                 .push(std::mem::take(&mut self.prefix_postings));
+            if self.frozen_prefixes.len() > MAX_SCROLL_LAYERS {
+                self.compact_scroll_prefixes();
+            }
         }
         if self.active_segment().doc_base == self.next_doc_id_hint {
             self.segments.pop();
         }
+        self.scroll_base.get_or_insert(self.segments.len());
         self.segments.push(Arc::new(Segment {
             doc_base: self.next_doc_id_hint,
             ..Segment::default()
         }));
+    }
+
+    /// Fold released prefix layers in ascending global doc ID order.
+    pub fn compact_scroll_prefixes(&mut self) {
+        let start = scroll_tail_start(&self.frozen_prefixes);
+        if start == self.frozen_prefixes.len() {
+            return;
+        }
+        if self.frozen_prefixes.len() <= MAX_SCROLL_LAYERS {
+            // Bound release work even when one prefix covers the entire
+            // corpus. Stop counting as soon as the small-fold budget is
+            // spent. A large layer stays searchable in place.
+            let mut remaining = 4096usize;
+            for layer in self.frozen_prefixes[start..]
+                .iter()
+                .chain(std::iter::once(&self.prefix_postings))
+            {
+                for ids in layer.values().flat_map(|prefixes| prefixes.values()) {
+                    let Some(left) = remaining.checked_sub(ids.len() + 1) else {
+                        return;
+                    };
+                    remaining = left;
+                }
+            }
+        }
+        let mut layers = self.frozen_prefixes.drain(start..);
+        let mut merged = layers.next().unwrap();
+        let target = Arc::make_mut(&mut merged);
+        for layer in layers.chain(std::iter::once(std::mem::take(&mut self.prefix_postings))) {
+            for (field, prefixes) in layer.iter() {
+                let field = target.entry(field.clone()).or_default();
+                for (prefix, ids) in prefixes {
+                    let set = field.entry(prefix.clone()).or_default();
+                    for id in ids.iter() {
+                        set.insert(id);
+                    }
+                }
+            }
+        }
+        self.prefix_postings = merged;
+    }
+
+    pub fn prefix_layer_count(&self) -> usize {
+        self.frozen_prefixes.len() + usize::from(!self.prefix_postings.is_empty())
+    }
+
+    /// Snapshot accounting by Arc identity. The writer only enumerates
+    /// identities. Size estimation runs on an immutable scroll view.
+    pub fn scroll_allocations(&self, measure: bool) -> Vec<(usize, u64)> {
+        let mut out = Vec::new();
+        let mut part = Self::default();
+        for segment in &self.segments {
+            let bytes = if measure {
+                part.segments = vec![segment.clone()].into();
+                crate::memory::document_index_memory_usage(&part).total_bytes()
+            } else {
+                0
+            };
+            out.push((Arc::as_ptr(segment) as usize, bytes));
+        }
+        for layer in self
+            .frozen_prefixes
+            .iter()
+            .chain(std::iter::once(&self.prefix_postings))
+        {
+            let bytes = if measure {
+                part.prefix_postings = layer.clone();
+                crate::memory::prefix_postings_bytes(&part)
+            } else {
+                0
+            };
+            out.push((Arc::as_ptr(layer) as usize, bytes));
+        }
+        if let Some(disk) = &self.prefix_disk {
+            out.push((
+                Arc::as_ptr(disk) as usize,
+                if measure {
+                    self.disk_prefix_heap_bytes()
+                } else {
+                    0
+                },
+            ));
+        }
+        out
     }
 
     pub fn shares_segments(&self) -> bool {

@@ -2629,9 +2629,7 @@ fn handle_search(
                     Ok(snapshot) => snapshot,
                     Err(error) => return error.into_response(),
                 };
-                if let Err(error) =
-                    snapshot.charge_scroll(&state.scroll_table, &indices[0], body.len())
-                {
+                if let Err(error) = snapshot.charge_scroll(state, &indices[0], body.len()) {
                     return error.into_response();
                 }
                 Some((slot, snapshot, parse_scroll_ttl(keepalive)))
