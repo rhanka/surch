@@ -113,7 +113,8 @@ review verdicts, passing `es-oracle` checks and local measurements.
 - [ ] **A4 — Decide the next CPU change from measurements.** #3 SearchEngine,
   `search_fuzzy_union.rs` lines 656–676, scoring or ordinal selection.
   Wait for per-route p95 from the D3 production-hour replay before
-  choosing a change. Compare nested MSM and low-selectivity fuzzy shapes in K and L.
+  choosing a change. Compare nested MSM and low-selectivity fuzzy
+  shapes in K and L.
   Reproduce the largest remaining family. Compare two and three P1
   workers on CSV and count fold eligibility, probing regime,
   expansion cost, decoded blocks, temporary bytes, scoring and source reads.
@@ -121,7 +122,7 @@ review verdicts, passing `es-oracle` checks and local measurements.
   ABBA gain without memory or quality regression. Profile expansion reuse,
   restricted postings and repeated probes before ordinal top-K. Check
   composite pages separately. The 3.9 s vs ES 1.96 s gap is historical.
-  See the [later local measurements](mvp-matchid.md#lots).
+  See the [later local measurements](mvp-matchid.md#owner-replay).
 - [x] **C2 — Bind release packaging to the tested build.** Packaging lane, `Dockerfile`,
   `docker-build.yml`, `release.yml`, `scripts/verify-release.sh` and Helm.
   PR #60 (`dec0ee3`) merged pinned base images, actions pinned by SHA,
@@ -166,10 +167,10 @@ review verdicts, passing `es-oracle` checks and local measurements.
   `deces` with A3b included. Include the 2 CPU / 2 GiB tier, enforce approved
   cost and time limits and preserve diagnostics before VM destruction.
 - [ ] **D3 — Obtain release acceptance.** matchID integration lane, unchanged
-  backend and release checklist. The next owner step uses matchID PR #155
-  to capture one production hour. Replay individual searches alongside one
-  real CSV matching job on the frozen post-D2 digest and on `6f21b85`
-  as the reference. RED — Replay search, ID, CSV, scroll,
+  backend and release checklist. The read-only [owner replay](mvp-matchid.md#owner-replay)
+  awaits matchID PR #155 and the production capture. Compare the frozen
+  A3 image (`30c85e8`) with `6f21b85`. The replay excludes A3b writes.
+  The wider acceptance gate covers search, ID, CSV, scroll,
   pagination, aggregates, version and readiness through restart, monthly
   reload and rollback. Gate — verify source, totals, sort values, score
   bits, `min_score`, `after_key`, errors, every `_msearch` item and accepted

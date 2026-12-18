@@ -4,9 +4,9 @@ Updated 2026-12-18. Local `main` and `origin/main` are at PR #66
 (`1c965ad`). B0 merged in #57 (`b7c2c8b`). **Production cutover is
 NO-GO.** Run L (`6f21b85`, Lot 7) reached 3.12× ES throughput at P1
 saturation and cleared the 2× `_msearch` target at 2.22× matched rows
-per CPU-second, up from 1.87× in K. The next owner step is a
-[one-hour production replay](plan/mvp-matchid.md#december-performance-qualification)
-on the frozen post-D2 digest and on `6f21b85` as the reference.
+per CPU-second, up from 1.87× in K. The owner’s read-only
+[one-hour production replay](plan/mvp-matchid.md#owner-replay)
+will compare the frozen A3 image (`30c85e8`) with `6f21b85`.
 
 **Remaining work** is the share of executable leaf tasks still open
 across each track in this file and the [finalisation plan](plan/finalisation.md#ordered-lots).
@@ -407,8 +407,9 @@ uses ES 8.6.1 for backend behaviour. D1 (#58, `090cabd`) checks every
 `_msearch` item and blocks both mapping legs on divergence. D2 (#59,
 `b186880`) closed the document, sort and fuzzy filter gaps with 920/920
 frozen Surch parity. D3 still requires unchanged-backend acceptance.
-The owner replay uses matchID PR #155 to capture individual searches
-running alongside one real CSV matching job.
+matchID received the [frozen digest](plan/mvp-matchid.md#owner-replay).
+The replay awaits matchID PR #155 and the production capture. The image
+predates A3b, which covers writes outside the replay.
 The [older Phase 4 queue](plan/wp-d-matchid-phase4.md) is historical.
 
 - [x] ES oracle runs `47535237651` (backend 17/17, dynamic mapping
