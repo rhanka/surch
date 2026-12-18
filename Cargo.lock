@@ -3277,6 +3277,7 @@ dependencies = [
  "hyper-util",
  "matchid-replay",
  "reqwest",
+ "serde",
  "serde_json",
  "surch-api",
  "tokio",
