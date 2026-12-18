@@ -35,3 +35,13 @@ grep -Fq 'minisign -G -W' "$release"
 grep -Fq 'cosign generate-key-pair' "$release"
 grep -Fq 'COSIGN_REPOSITORY: localhost:5500/surch' "$release"
 grep -A3 '^  publish-release:' "$release" | grep -Fq "if: github.event_name == 'push' && github.ref_type == 'tag'"
+rust=$(sed -nE 's/^FROM rust:([0-9.]+)-.*/\1/p' Dockerfile)
+for workflow in "$build" "$release" .github/workflows/ci.yml; do
+  if grep -E '^[[:space:]-]+uses:' "$workflow" | grep -Ev '@[0-9a-f]{40} # v[0-9]'; then
+    echo "Unpinned action in $workflow" >&2
+    exit 1
+  fi
+  if [[ $workflow != "$build" ]]; then
+    grep -Fxq "  RUSTUP_TOOLCHAIN: '$rust'" "$workflow"
+  fi
+done

@@ -15,6 +15,7 @@ permissions:
 env:
   RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && 'v0.0.0-rehearsal' || github.ref_name }}
   IMAGE: ghcr.io/${{ github.repository_owner }}/surch
+  RUSTUP_TOOLCHAIN: '1.91.1'
   CARGO_INCREMENTAL: 0
 
 jobs:
@@ -35,10 +36,8 @@ jobs:
             os: macos-15
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "${{ matrix.target }}"
       - if: contains(matrix.target, 'musl')
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
@@ -54,7 +53,7 @@ jobs:
           mkdir "$dir"
           cp "target/$TARGET/release/surch-api" LICENSE README.md "$dir/"
           tar -cJf "$dir.tar.xz" "$dir"/{surch-api,LICENSE,README.md}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-${{ matrix.target }}
           path: surch-api-${{ matrix.target }}.tar.xz
@@ -70,7 +69,7 @@ jobs:
     env:
       SURCH_REPO: ${{ github.repository }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Require the release public key
         if: github.event_name == 'push'
         run: |
@@ -79,26 +78,26 @@ jobs:
             echo "::error::Replace the placeholder minisign public key before release"
             exit 1
           fi
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           pattern: dist-*
           merge-multiple: true
-      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - name: Generate the server CycloneDX SBOM
         run: |
           set -euo pipefail
-          cargo install --locked cargo-cyclonedx
+          cargo install --locked --version 0.5.7 cargo-cyclonedx
           cargo cyclonedx --format json --spec-version 1.5 --all --target all
           cp crates/surch-api/bom.json "dist/surch-sbom-$RELEASE_TAG.cdx.json"
 
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: sigstore/cosign-installer@v3
+      - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
         with:
           cosign-release: 'v2.4.1'
 
@@ -116,7 +115,7 @@ jobs:
               select(.head_sha == $sha and .head_branch == "main" and
                 .event == "push" and .conclusion == "success") | .id | numbers')
           echo "run=$run" >> "$GITHUB_OUTPUT"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-candidate-${{ github.sha }}
           run-id: ${{ steps.build.outputs.run }}
@@ -178,7 +177,7 @@ jobs:
           cosign sign "${flags[@]}" "$ref"
           cosign attest "${flags[@]}" --predicate "dist/surch-sbom-$RELEASE_TAG.cdx.json" --type cyclonedx "$ref"
           scripts/verify-release.sh --candidate "$RELEASE_TAG" dist 2>&1 | tee candidate-verification.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ github.event_name == 'push' && 'verified-candidate' || 'dry-run-evidence' }}
           path: |
@@ -198,17 +197,17 @@ jobs:
     env:
       SURCH_REPO: ${{ github.repository }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: verified-candidate
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: sigstore/cosign-installer@v3
+      - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
         with:
           cosign-release: 'v2.4.1'
       - run: sudo apt-get update && sudo apt-get install -y minisign
@@ -241,7 +240,7 @@ jobs:
         run: |
           set -euo pipefail
           scripts/verify-release.sh "$RELEASE_TAG" dist 2>&1 | tee verification.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: release-evidence-${{ github.sha }}
@@ -250,7 +249,7 @@ jobs:
             *verification.txt
           if-no-files-found: error
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@718ea10b132b3b2eba29c1007bb80653f286566b # v3.0.1
         with:
           fail_on_unmatched_files: true
           generate_release_notes: true
