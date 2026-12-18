@@ -10440,19 +10440,53 @@ fn parse_search_timeout(text: &str) -> Result<Option<std::time::Duration>, OpenS
         OpenSearchError::new(
             StatusCode::BAD_REQUEST,
             "illegal_argument_exception",
-            format!("failed to parse [timeout] with value [{text}] as a time value"),
+            format!("failed to parse setting [timeout] with value [{text}] as a time value: unit is missing or unrecognized"),
         )
     };
-    let text = text.trim();
-    if text == "-1" {
-        return Ok(None);
+    // SearchSourceBuilder passes scalar text to ES 8.6.1 TimeValue.
+    // Unlike the cluster parser it requires integral values and checks
+    // the original case of the minute suffix (M would mean months).
+    let normalized = text.trim().to_ascii_lowercase();
+    let (number, unit) = normalized.split_at(
+        normalized
+            .find(|c: char| c.is_ascii_alphabetic())
+            .unwrap_or(normalized.len()),
+    );
+    if unit.is_empty() {
+        return match number.trim_start_matches('0') {
+            "" if !number.is_empty() => Ok(Some(std::time::Duration::ZERO)),
+            _ if number
+                .strip_prefix('-')
+                .is_some_and(|n| n.trim_start_matches('0') == "1") =>
+            {
+                Ok(None)
+            }
+            _ => Err(invalid()),
+        };
     }
-    // ES TimeValue accepts integral durations, with bare 0 as a special case.
-    if text.contains('.') || text.ends_with('M') {
+    if unit == "m" && !text.ends_with('m') {
         return Err(invalid());
     }
+    let number = number.trim_end();
+    let magnitude = number.strip_prefix(['+', '-']).unwrap_or(number);
     let duration =
-        crate::cluster::parse_time_value(&text.to_ascii_lowercase()).ok_or_else(invalid)?;
+        crate::cluster::parse_time_value(&format!("{magnitude}{unit}")).ok_or_else(invalid)?;
+    if magnitude.contains('.') {
+        return Err(OpenSearchError::new(
+            StatusCode::BAD_REQUEST,
+            "illegal_argument_exception",
+            format!("failed to parse [{text}], fractional time values are not supported"),
+        ));
+    }
+    match number.parse::<i64>().map_err(|_| invalid())? {
+        -1 => return Ok(None),
+        n if n < 0 => return Err(OpenSearchError::new(
+            StatusCode::BAD_REQUEST,
+            "illegal_argument_exception",
+            format!("failed to parse setting [timeout] with value [{text}] as a time value: negative durations are not supported"),
+        )),
+        _ => {}
+    }
     Instant::now().checked_add(duration).ok_or_else(invalid)?;
     Ok(Some(duration))
 }
@@ -10605,6 +10639,8 @@ fn parse_search_body(body: &str) -> Result<SearchRequest, OpenSearchError> {
         ));
     }
 
+    // SearchSourceBuilder.parseXContent passes parser.text() to TimeValue
+    // for numeric tokens too. Only bare 0 and -1 need no time unit.
     let timeout = match object.get("timeout") {
         None => None,
         Some(Value::String(value)) => parse_search_timeout(value)?,

@@ -119,3 +119,57 @@ fn partial_fallback_includes_each_requested_empty_aggregation() {
         })
     );
 }
+
+#[test]
+fn timeout_uses_shared_time_values_and_requires_units_for_nonzero_numbers() {
+    for text in ["1s", "25ms", "5micros", "1nanos", "0", "2d"] {
+        let body = json!({"timeout":text});
+        let request = parse_search_request(&body.to_string()).unwrap();
+        assert_eq!(request.timeout, crate::cluster::parse_time_value(text));
+    }
+    for value in [json!(5000), json!("5000"), json!("1M"), json!(false)] {
+        let body = json!({"timeout":value});
+        assert_eq!(
+            parse_search_request(&body.to_string()).unwrap_err().status,
+            400
+        );
+    }
+    assert_eq!(
+        parse_search_request(r#"{"timeout":0}"#).unwrap().timeout,
+        Some(std::time::Duration::ZERO)
+    );
+    assert_eq!(
+        parse_search_request(r#"{"timeout":-1}"#).unwrap().timeout,
+        None
+    );
+}
+
+// Replayed offline through ES 8.6.1 SearchSourceBuilder.parseXContent.
+#[test]
+fn timeout_es_861_scalar_forms() {
+    for (token, reason) in [
+        ("5000", "unit is missing or unrecognized"),
+        ("0.0", "unit is missing or unrecognized"),
+        (r#""1.5s""#, "fractional time values are not supported"),
+        (r#""-2ms""#, "negative durations are not supported"),
+    ] {
+        let body = format!(r#"{{"timeout":{token}}}"#);
+        let error = parse_search_request(&body).unwrap_err();
+        assert_eq!(error.status, 400);
+        assert_eq!(error.error.error_type, "illegal_argument_exception");
+        assert!(error.error.reason.ends_with(reason), "{error:?}");
+    }
+    for (text, expected) in [
+        ("5 MS", Some(std::time::Duration::from_millis(5))),
+        ("+1m", Some(std::time::Duration::from_secs(60))),
+        ("00", Some(std::time::Duration::ZERO)),
+        ("-1ms", None),
+        ("-01", None),
+    ] {
+        let body = json!({"timeout":text});
+        assert_eq!(
+            parse_search_request(&body.to_string()).unwrap().timeout,
+            expected
+        );
+    }
+}
