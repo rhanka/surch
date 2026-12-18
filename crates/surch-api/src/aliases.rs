@@ -10,7 +10,7 @@ use serde_json::{json, Map, Value};
 
 use crate::{
     index::validate_index_name,
-    state::{AliasActionOp as AliasAction, AppState},
+    state::{AliasActionError, AliasActionOp as AliasAction, AppState},
     OpenSearchError,
 };
 
@@ -28,7 +28,15 @@ pub async fn aliases_state_handler(
 
     match state.apply_alias_actions(&actions) {
         Ok(_) => (StatusCode::OK, Json(json!({ "acknowledged": true }))).into_response(),
-        Err(index) => OpenSearchError::index_not_found(&index).into_response(),
+        Err(AliasActionError::IndexMissing(index)) => {
+            OpenSearchError::index_not_found(&index).into_response()
+        }
+        Err(AliasActionError::Persist(error)) => OpenSearchError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "indices_aliases_exception",
+            format!("failed to persist alias changes: {error}"),
+        )
+        .into_response(),
     }
 }
 
