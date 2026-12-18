@@ -40,7 +40,7 @@ cat > bin/cosign <<'SH'
 #!/usr/bin/env bash
 set -eu
 [[ ${!#} == "ghcr.io/rhanka/surch@$fixture_digest" ]]
-if [[ ${COSIGN_REPOSITORY:-} == localhost:5000/surch ]]; then
+if [[ ${COSIGN_REPOSITORY:-} == localhost:5500/surch ]]; then
   [[ $* == *"--key $RUNNER_TEMP/candidate.pub --insecure-ignore-tlog=true"* ]]
 else
   [[ $* == *"--certificate-identity https://github.com/rhanka/surch/.github/workflows/release.yml@refs/tags/v1.2.3 "* ]]

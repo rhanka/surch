@@ -7,6 +7,18 @@ the maintainer must replace it with the public key corresponding to the
 existing CI secrets `MINISIGN_PRIVATE_KEY` (base64) and `MINISIGN_PASSWORD`.
 Keep private key material outside the repository.
 
+## Rehearse before the first tag
+
+After the main build passes, select **Actions → release → Run workflow**
+on that main commit. Manual runs always use `v0.0.0-rehearsal` and
+temporary minisign and cosign keys, even when dispatched on a tag. They
+package the five targets, generate the SBOM, sign the inventory, read
+the tested GHCR digest and run the full verifier using a loopback
+registry for signatures. Inspect `candidate-verification.txt` in the
+`dry-run-evidence` Actions artifact for PASS. No production signing,
+registry writes outside the runner or GitHub Release creation occurs.
+A rehearsal cannot validate the real key or keyless workflow identity.
+
 ## What gets released
 
 Wait for `docker-build.yml` to succeed on the exact commit before tagging

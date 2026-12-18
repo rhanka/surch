@@ -1,6 +1,7 @@
 name: release
 
 on:
+  workflow_dispatch:
   push:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
@@ -12,6 +13,7 @@ permissions:
   contents: read
 
 env:
+  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && 'v0.0.0-rehearsal' || github.ref_name }}
   IMAGE: ghcr.io/${{ github.repository_owner }}/surch
   CARGO_INCREMENTAL: 0
 
@@ -70,6 +72,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Require the release public key
+        if: github.event_name == 'push'
         run: |
           test -s surch.pub
           if grep -q PLACEHOLDER surch.pub; then
@@ -87,7 +90,7 @@ jobs:
           set -euo pipefail
           cargo install --locked cargo-cyclonedx
           cargo cyclonedx --format json --spec-version 1.5 --all --target all
-          cp crates/surch-api/bom.json "dist/surch-sbom-$GITHUB_REF_NAME.cdx.json"
+          cp crates/surch-api/bom.json "dist/surch-sbom-$RELEASE_TAG.cdx.json"
 
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
@@ -122,21 +125,31 @@ jobs:
       - name: Reject a moved commit tag before signing
         run: |
           scripts/check-release-candidate.sh candidate/candidate.json
-          jq --arg tag "$GITHUB_REF_NAME" '. + {tag: $tag}' candidate/candidate.json > dist/release-manifest.json
+          jq --arg tag "$RELEASE_TAG" '. + {tag: $tag}' candidate/candidate.json > dist/release-manifest.json
 
       - name: Install minisign
         run: sudo apt-get update && sudo apt-get install -y minisign docker-registry
+      - name: Generate throwaway minisign keys for manual runs
+        if: github.event_name == 'workflow_dispatch'
+        run: minisign -G -W -s "$RUNNER_TEMP/test.key" -p "$RUNNER_TEMP/test.pub"
       - name: Sign archives and bind the manifest, SBOM and inventory
         env:
-          MINISIGN_PRIVATE_KEY: ${{ secrets.MINISIGN_PRIVATE_KEY }}
-          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+          MINISIGN_PRIVATE_KEY: ${{ github.event_name == 'push' && secrets.MINISIGN_PRIVATE_KEY || '' }}
+          MINISIGN_PASSWORD: ${{ github.event_name == 'push' && secrets.MINISIGN_PASSWORD || '' }}
         run: |
           set -euo pipefail
           umask 077
-          key=$(mktemp "$RUNNER_TEMP/minisign.XXXXXXXX")
           trap 'shred -u "$key"' EXIT
-          printf '%s' "$MINISIGN_PRIVATE_KEY" | base64 -d > "$key"
-          cp surch.pub dist/
+          if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
+            key="$RUNNER_TEMP/test.key"
+            pub="$RUNNER_TEMP/test.pub"
+          else
+            key="$RUNNER_TEMP/release.key"
+            printf '%s' "$MINISIGN_PRIVATE_KEY" | base64 -d > "$key"
+            pub="$PWD/surch.pub"
+          fi
+          echo "SURCH_PUBKEY=$pub" >> "$GITHUB_ENV"
+          cp "$pub" dist/surch.pub
           cd dist
           sign() {
             printf '%s\n' "$MINISIGN_PASSWORD" | minisign -Sm "$1" -s "$key"
@@ -149,25 +162,25 @@ jobs:
       - name: Rehearse signing locally and verify the complete candidate
         env:
           COSIGN_PASSWORD: ''
-          COSIGN_REPOSITORY: localhost:5000/surch
+          COSIGN_REPOSITORY: localhost:5500/surch
         run: |
           set -euo pipefail
           # Redirect only signature/attestation storage. The subject is the
           # actual GHCR index. This job has no package write or OIDC token.
-          printf 'version: 0.1\nstorage:\n  inmemory: {}\nhttp:\n  addr: 127.0.0.1:5000\n' > "$RUNNER_TEMP/registry.yml"
+          printf 'version: 0.1\nstorage:\n  inmemory: {}\nhttp:\n  addr: 127.0.0.1:5500\n' > "$RUNNER_TEMP/registry.yml"
           docker-registry serve "$RUNNER_TEMP/registry.yml" &
           registry=$!
           trap 'kill "$registry"' EXIT
-          curl -fsS --retry 10 --retry-connrefused http://127.0.0.1:5000/v2/
+          curl -fsS --retry 10 --retry-connrefused http://127.0.0.1:5500/v2/
           cosign generate-key-pair --output-key-prefix "$RUNNER_TEMP/candidate"
           flags=(--yes --key "$RUNNER_TEMP/candidate.key" --tlog-upload=false)
           ref="$IMAGE@$(jq -er .digest dist/release-manifest.json)"
           cosign sign "${flags[@]}" "$ref"
-          cosign attest "${flags[@]}" --predicate "dist/surch-sbom-$GITHUB_REF_NAME.cdx.json" --type cyclonedx "$ref"
-          scripts/verify-release.sh --candidate "$GITHUB_REF_NAME" dist 2>&1 | tee candidate-verification.txt
+          cosign attest "${flags[@]}" --predicate "dist/surch-sbom-$RELEASE_TAG.cdx.json" --type cyclonedx "$ref"
+          scripts/verify-release.sh --candidate "$RELEASE_TAG" dist 2>&1 | tee candidate-verification.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: verified-candidate
+          name: ${{ github.event_name == 'push' && 'verified-candidate' || 'dry-run-evidence' }}
           path: |
             dist/
             candidate/candidate.json
@@ -175,6 +188,7 @@ jobs:
           if-no-files-found: error
 
   publish-release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: verify-candidate
     runs-on: ubuntu-24.04
     permissions:
@@ -204,10 +218,10 @@ jobs:
           scripts/check-release-candidate.sh candidate/candidate.json
           jq -e --slurpfile build candidate/candidate.json 'del(.tag) == $build[0]' dist/release-manifest.json
           ref="$IMAGE@$(jq -er .digest candidate/candidate.json)"
-          version="$IMAGE:${GITHUB_REF_NAME#v}"
+          version="$IMAGE:${RELEASE_TAG#v}"
           cosign sign --yes "$ref"
-          cosign attest --yes --predicate "dist/surch-sbom-$GITHUB_REF_NAME.cdx.json" --type cyclonedx "$ref"
-          scripts/verify-release.sh --commit "$GITHUB_REF_NAME" dist 2>&1 | tee commit-verification.txt
+          cosign attest --yes --predicate "dist/surch-sbom-$RELEASE_TAG.cdx.json" --type cyclonedx "$ref"
+          scripts/verify-release.sh --commit "$RELEASE_TAG" dist 2>&1 | tee commit-verification.txt
           scripts/check-release-candidate.sh candidate/candidate.json
           # Never overwrite a different index, even on a rerun.
           if existing=$(docker buildx imagetools inspect --format '{{json .Manifest}}' "$version" 2>&1); then
@@ -226,7 +240,7 @@ jobs:
           SURCH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          scripts/verify-release.sh "$GITHUB_REF_NAME" dist 2>&1 | tee verification.txt
+          scripts/verify-release.sh "$RELEASE_TAG" dist 2>&1 | tee verification.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
