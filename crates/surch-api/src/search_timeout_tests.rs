@@ -173,3 +173,39 @@ fn timeout_es_861_scalar_forms() {
         );
     }
 }
+
+#[tokio::test]
+async fn body_timeout_bypasses_existing_cache_entries_and_never_inserts() {
+    let state = AppState::default();
+    state.index_document("products", "sku", json!({"name":"desk"}));
+    let search = |body| {
+        handle_search(
+            &state,
+            "products",
+            &HashMap::new(),
+            body,
+            &ExecutionContext::cancellable(),
+            Instant::now(),
+        )
+    };
+    for body in [r#"{"timeout":"0ms"}"#, r#"{"time\u006fut":"0ms"}"#] {
+        state.search_cache_put(
+            "products",
+            hash_search_body(body),
+            br#"{"took":0,"timed_out":false}"#.to_vec(),
+            false,
+        );
+        assert_eq!(response_json(search(body)).await["timed_out"], true);
+    }
+    for body in [r#"{"timeout":"1h"}"#, r#"{"timeout":"-1"}"#] {
+        assert_eq!(response_json(search(body)).await["timed_out"], false);
+        assert!(state
+            .search_cache_get("products", hash_search_body(body))
+            .is_none());
+    }
+    let normal = r#"{"query":{"term":{"timeout":"value"}}}"#;
+    assert_eq!(response_json(search(normal)).await["timed_out"], false);
+    assert!(state
+        .search_cache_get("products", hash_search_body(normal))
+        .is_some());
+}
