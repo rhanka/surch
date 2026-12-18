@@ -573,3 +573,27 @@ async fn review_clear_validates_entire_list_before_freeing() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn review_cluster_settings_merge_and_report_known_limits() {
+    let router = app_router();
+    for body in [
+        json!({"persistent":{},"transient":{}}),
+        json!({"persistent":{"cluster.routing.allocation.enable":"all"}}),
+        json!({"persistent":{"search.max_open_scroll_bytes":200000,"search.max_open_scroll_context":8,"other":123},
+               "transient":{"search":{"max_open_scroll_context":"2","other":1}}}),
+    ] {
+        call(&router, Method::PUT, "/_cluster/settings", body, 200).await;
+    }
+    let expected = json!({"persistent":{"search":{"max_open_scroll_bytes":"200000","max_open_scroll_context":"8"}},
+        "transient":{"search":{"max_open_scroll_context":"2"}}});
+    assert_eq!(
+        call(&router, Method::GET, "/_cluster/settings", json!({}), 200).await,
+        expected
+    );
+    call(&router, Method::PUT,"/_cluster/settings",json!({"persistent":{"search.max_open_scroll_context":3},"transient":{"search.max_open_scroll_bytes":-1}}),400).await;
+    assert_eq!(
+        call(&router, Method::GET, "/_cluster/settings", json!({}), 200).await,
+        expected
+    );
+}

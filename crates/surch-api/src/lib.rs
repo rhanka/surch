@@ -311,7 +311,10 @@ pub fn app_router_with_state(shared: AppRouterState) -> Router {
             post(analyze::index_analyze_state_handler).get(analyze::index_analyze_state_handler),
         )
         .route("/_cluster/health", get(cluster::cluster_health_handler))
-        .route("/_cluster/settings", put(scroll::update_settings))
+        .route(
+            "/_cluster/settings",
+            put(scroll::update_settings).get(scroll::get_settings),
+        )
         .route(
             "/_cluster/health/:index",
             get(cluster::cluster_health_index_handler),
