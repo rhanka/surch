@@ -5,13 +5,19 @@
 
 image:
   repository: ghcr.io/rhanka/surch
-  # tag defaults to .Chart.appVersion when empty
-  tag: ""
+  # Required at deployment time. Copy from the verified release manifest.
+  digest: ""
   pullPolicy: IfNotPresent
 
-# Surch is in-memory only today, so a single replica is the correct default.
-# The Deployment kind will move to StatefulSet once durable persistence ships.
+# One process owns the data directory. Updates stop the old pod first.
 replicaCount: 1
+# Include both HTTP drain time and the slowest full commit of all indexes.
+terminationGracePeriodSeconds: 120
+
+persistence:
+  size: 20Gi
+  storageClass: "" # use the cluster default
+  existingClaim: "" # reuse a PVC instead of creating one
 
 service:
   type: ClusterIP
@@ -36,8 +42,16 @@ env:
   - name: RUST_LOG
     value: "warn"
 
-# Probe `GET /` — root_handler always returns 200 with the bootstrap JSON.
+# HTTP starts only after all persisted indexes reopen. The catalog may
+# legitimately be empty. Increase failureThreshold for slow volumes.
 probes:
+  startup:
+    httpGet:
+      path: /_cat/indices?h=index
+      port: http
+    timeoutSeconds: 3
+    periodSeconds: 5
+    failureThreshold: 120
   liveness:
     httpGet:
       path: /
@@ -46,8 +60,9 @@ probes:
     periodSeconds: 10
   readiness:
     httpGet:
-      path: /
+      path: /_cat/indices?h=index
       port: http
+    timeoutSeconds: 3
     initialDelaySeconds: 2
     periodSeconds: 5
 

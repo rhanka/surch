@@ -1,8 +1,6 @@
 # syntax=docker/dockerfile:1
 
-ARG RUST_VERSION=1.85.0
-
-FROM rust:${RUST_VERSION}-bookworm AS builder
+FROM rust:1.85.0-bookworm@sha256:0ff31c9ffa641a62e48d543fb00b4960955ea375f40776f40f585b89e654cc5e AS builder
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -31,7 +29,7 @@ RUN cargo build -p surch-api --release --locked
 FROM builder AS test
 RUN cargo test --locked
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
