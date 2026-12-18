@@ -192,6 +192,12 @@ impl SearchExecutor {
         self.config.workers.get().min(10)
     }
 
+    #[cfg(test)]
+    pub(crate) fn job_count(&self) -> usize {
+        let queue = self.shared.queue.lock().unwrap();
+        queue.active + queue.ready.len() + queue.waiting.len()
+    }
+
     fn try_submit(
         &self,
         endpoint: Endpoint,
@@ -413,14 +419,17 @@ fn prepare_job<T: Send + 'static>(
         .unzip();
     let run: Work = Box::new(move |shared, submitted_at, batch| {
         let started = Instant::now();
-        if result.is_closed() || abandoned.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-            drop(work);
-            drop(batch);
-            shared.finish_job();
-            return;
-        }
+        let mut skipped = false;
         let run = || {
+            // Dropping the closure also runs user destructors. Keep this
+            // inside the same unwind boundary as running the job.
+            if result.is_closed() || abandoned.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                skipped = true;
+                drop(work);
+                return (Err(CancelCause::ClientDisconnected.into()), false);
+            }
             if let Err(cause) = context.checkpoint() {
+                skipped = cause == CancelCause::ClientDisconnected;
                 return (Err(cause.into()), false);
             }
             let result = if matches!(endpoint, Endpoint::Count | Endpoint::MultiSearch) {
@@ -441,6 +450,11 @@ fn prepare_job<T: Send + 'static>(
             Err(panic) => (Err(crate::panic_error(panic)), "panic"),
         };
         drop(batch);
+        if skipped && outcome != "panic" {
+            shared.finish_job();
+            let _ = result.send(value);
+            return;
+        }
         let elapsed = started.elapsed();
         shared
             .metrics

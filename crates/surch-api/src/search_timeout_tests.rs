@@ -6,7 +6,8 @@ fn scroll_fixture() -> (AppState, String) {
         state.index_document("products", id, json!({"name":"desk"}));
     }
     let id = state.scroll_table.insert(ScrollContext {
-        index: "products".into(),
+        indices: vec!["products".into()],
+        snapshot: state.scroll_snapshot(&["products".into()]).unwrap(),
         request: parse_search_request(r#"{"size":1}"#).unwrap(),
         cursor: 1,
         size: 1,
@@ -191,9 +192,11 @@ async fn body_timeout_bypasses_existing_cache_entries_and_never_inserts() {
     for body in [r#"{"timeout":"0ms"}"#, r#"{"time\u006fut":"0ms"}"#] {
         state.search_cache_put(
             "products",
+            &state.search_cache_generation("products"),
             hash_search_body(body),
             br#"{"took":0,"timed_out":false}"#.to_vec(),
             false,
+            &ExecutionContext::cancellable(),
         );
         assert_eq!(response_json(search(body)).await["timed_out"], true);
     }
@@ -207,5 +210,33 @@ async fn body_timeout_bypasses_existing_cache_entries_and_never_inserts() {
     assert_eq!(response_json(search(normal)).await["timed_out"], false);
     assert!(state
         .search_cache_get("products", hash_search_body(normal))
+        .is_some());
+}
+
+#[tokio::test]
+async fn refresh_between_search_and_cache_publication_discards_old_result() {
+    let state = AppState::default();
+    state.index_document("products", "a", json!({"name":"desk"}));
+    let mut racing = state.clone();
+    let writer = state.clone();
+    racing.before_cache_put = Some(std::sync::Arc::new(move || {
+        writer.index_document("products", "b", json!({"name":"chair"}));
+        writer.refresh_index("products").unwrap();
+    }));
+    let search = |state| {
+        handle_search(
+            state,
+            "products",
+            &HashMap::new(),
+            "{}",
+            &ExecutionContext::cancellable(),
+            Instant::now(),
+        )
+    };
+    let total = |page: Value| page["hits"]["total"]["value"].as_u64().unwrap();
+    assert_eq!(total(response_json(search(&racing)).await), 1);
+    assert_eq!(total(response_json(search(&state)).await), 2);
+    assert!(state
+        .search_cache_get("products", hash_search_body("{}"))
         .is_some());
 }

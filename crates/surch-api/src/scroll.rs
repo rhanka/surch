@@ -1,66 +1,172 @@
-//! Stateful `_search?scroll=…` / `POST /_search/scroll` lifecycle.
-//!
-//! deces-backend bulk-match drives ES via:
-//!
-//! ```text
-//! POST /<index>/_search?scroll=1m  body={ size:1000, query:{…} }   → _scroll_id
-//! POST /_search/scroll             body={ scroll:"1m", scroll_id:"…" } → next page
-//! ```
-//!
-//! The Surch implementation is deliberately minimal: a process-local
-//! `Mutex<HashMap>` keyed by an opaque random id, lazy TTL eviction on
-//! every `insert`/`take` (no background thread), and a cursor of "next
-//! document offset" so each scroll fetch reuses the existing
-//! `from`/`size` pagination of `run_search`. Survives ≥ 5 minutes when
-//! the client re-issues `?scroll=1m` every ~50 s (cf. matchID intake
-//! batch §2.9, acceptance criterion §4.5).
+//! Process-local ES scroll contexts. A checked-out page holds its slot
+//! until it advances, rolls back, or a concurrent clear removes it.
 
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    Json,
+};
+use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Condvar, Mutex, OnceLock, Weak,
+    },
     time::{Duration, Instant},
 };
-
 use uuid::Uuid;
 
-use crate::search::SearchRequest;
+use crate::{search::SearchRequest, state::AppState, OpenSearchError};
 
-/// Default TTL applied when the client-supplied `scroll` keepalive
-/// fails to parse. Matches the matchID default (`"1m"`).
 const DEFAULT_SCROLL_TTL: Duration = Duration::from_secs(60);
+const MAX_OPEN: &str = "search.max_open_scroll_context";
+const DEFAULT_MAX_OPEN: usize = 500;
+const MAX_BYTES: &str = "search.max_open_scroll_bytes";
+const DEFAULT_MAX_BYTES: u64 = 8 << 30;
 
-/// State held between successive `_search/scroll` calls for one
-/// logical scan. The cursor tracks the offset of the *next* document
-/// the client expects to receive.
 #[derive(Debug)]
-pub struct ScrollContext {
-    pub index: String,
+pub(crate) struct Charge {
+    used: Arc<AtomicU64>,
+    bytes: u64,
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.used.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+// Readers of one sealed generation pay once. Only the readers hold
+// strong permits, including a checked-out page racing DELETE.
+#[derive(Default, Debug)]
+pub(crate) struct Generation {
+    bytes: OnceLock<u64>,
+    permit: Mutex<Weak<Charge>>,
+}
+
+impl Generation {
+    pub(crate) fn pin(
+        &self,
+        table: &ScrollTable,
+        name: &str,
+        measure: impl FnOnce() -> u64,
+    ) -> Result<Arc<Charge>, OpenSearchError> {
+        let bytes = *self.bytes.get_or_init(measure);
+        let mut permit = self
+            .permit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(charge) = permit.upgrade() {
+            return Ok(charge);
+        }
+        let charge = table.charge(name, bytes)?;
+        *permit = Arc::downgrade(&charge);
+        Ok(charge)
+    }
+}
+
+pub(crate) struct ScrollContext {
+    pub indices: Vec<String>,
+    pub snapshot: AppState,
     pub request: SearchRequest,
-    /// Offset of the next document to return. Starts at `from + size`
-    /// once the initial `_search` page has been served.
     pub cursor: usize,
-    /// Page size carried forward across `_search/scroll` calls.
     pub size: usize,
     pub expires_at: Instant,
 }
 
-/// Process-local registry of open scroll contexts.
-///
-/// `take` removes the entry; callers reinstall the context with a
-/// fresh expiry once they have advanced the cursor. `gc_expired` is
-/// invoked from both `insert` and `take` to keep the table bounded
-/// without a background thread.
-#[derive(Debug, Default)]
-pub struct ScrollTable {
-    entries: Mutex<HashMap<String, ScrollContext>>,
+#[derive(Default)]
+struct Registry {
+    // Only published IDs are clearable. None marks a checked-out page.
+    opening: usize,
+    entries: HashMap<String, Option<ScrollContext>>,
+    persistent: Option<usize>,
+    transient: Option<usize>,
+    persistent_bytes: Option<u64>,
+    transient_bytes: Option<u64>,
+    reaping: bool,
 }
 
-/// Exclusive access to one page. Keep the original cursor available for a
-/// retry if execution aborts or unwinds before the page is committed.
+#[derive(Default)]
+struct Shared {
+    registry: Mutex<Registry>,
+    changed: Condvar,
+}
+
+impl Shared {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Registry> {
+        self.registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn live(&self) -> std::sync::MutexGuard<'_, Registry> {
+        let mut registry = self.lock();
+        loop {
+            let now = Instant::now();
+            let expired: Vec<_> = registry
+                .entries
+                .extract_if(|_, ctx| ctx.as_ref().is_some_and(|c| c.expires_at <= now))
+                .collect();
+            if expired.is_empty() {
+                return registry;
+            }
+            // The last reader can free an entire retired generation.
+            drop(registry);
+            drop(expired);
+            registry = self.lock();
+        }
+    }
+
+    // One sleeper per nonempty table, including when HTTP traffic stops.
+    fn reap(&self) {
+        loop {
+            let mut registry = self.live();
+            if registry.entries.is_empty() && registry.opening == 0 {
+                registry.reaping = false;
+                return;
+            }
+            let next = registry
+                .entries
+                .values()
+                .flatten()
+                .map(|c| c.expires_at)
+                .min();
+            drop(match next {
+                Some(at) => {
+                    self.changed
+                        .wait_timeout(registry, at.saturating_duration_since(Instant::now()))
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .0
+                }
+                None => self
+                    .changed
+                    .wait(registry)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            });
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct ScrollTable {
+    shared: Arc<Shared>,
+    used: Arc<AtomicU64>,
+}
+
+impl Drop for ScrollTable {
+    fn drop(&mut self) {
+        let entries = std::mem::take(&mut self.shared.lock().entries);
+        drop(entries);
+        self.shared.changed.notify_one();
+    }
+}
+
 pub(crate) struct ScrollPage<'a> {
     table: &'a ScrollTable,
-    id: &'a str,
+    id: Option<String>,
     original: Option<ScrollContext>,
+    committed: bool,
 }
 
 impl ScrollPage<'_> {
@@ -68,73 +174,261 @@ impl ScrollPage<'_> {
         self.original.as_ref().unwrap()
     }
 
-    pub(crate) fn advance(mut self, returned: usize, ttl: Duration) -> String {
+    pub(crate) fn advance(mut self, returned: usize, ttl: Duration) -> Option<String> {
         let mut ctx = self.original.take().unwrap();
         ctx.cursor = ctx.cursor.saturating_add(returned);
         ctx.expires_at = Instant::now() + ttl;
-        self.table.insert(ctx)
+        self.publish(ctx)
+    }
+
+    pub(crate) fn publish(mut self, ctx: ScrollContext) -> Option<String> {
+        let mut registry = self.table.shared.lock();
+        // A clear wins even if it raced a successful page.
+        if let Some(id) = &self.id {
+            registry.entries.remove(id)?;
+        } else {
+            registry.opening -= 1;
+        }
+        let id = generate_scroll_id();
+        registry.entries.insert(id.clone(), Some(ctx));
+        self.committed = true;
+        self.table.shared.changed.notify_one();
+        Some(id)
     }
 }
 
 impl Drop for ScrollPage<'_> {
     fn drop(&mut self) {
-        if let Some(ctx) = self.original.take() {
-            self.table
-                .entries
-                .lock()
-                .expect("scroll table poisoned")
-                .insert(self.id.to_owned(), ctx);
+        if self.committed {
+            return;
         }
+        let mut registry = self.table.shared.lock();
+        if let Some(id) = &self.id {
+            if let Some(slot) = registry.entries.get_mut(id) {
+                *slot = self.original.take();
+            }
+        } else {
+            registry.opening = registry.opening.saturating_sub(1);
+        }
+        self.table.shared.changed.notify_one();
     }
 }
 
 impl ScrollTable {
-    pub(crate) fn page<'a>(&'a self, id: &'a str) -> Option<ScrollPage<'a>> {
-        Some(ScrollPage {
-            table: self,
-            id,
-            original: Some(self.take(id)?),
-        })
-    }
-
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Register a new scroll context and return its opaque scroll id.
-    pub fn insert(&self, ctx: ScrollContext) -> String {
-        let mut guard = self.entries.lock().expect("scroll table poisoned");
-        Self::gc_locked(&mut guard);
-        let id = generate_scroll_id();
-        guard.insert(id.clone(), ctx);
-        id
+    pub(crate) fn charge(&self, index: &str, bytes: u64) -> Result<Arc<Charge>, OpenSearchError> {
+        let registry = self.shared.lock();
+        let limit = registry
+            .transient_bytes
+            .or(registry.persistent_bytes)
+            .unwrap_or(DEFAULT_MAX_BYTES);
+        self.used.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            used.checked_add(bytes).filter(|sum| *sum <= limit)
+        }).map_err(|used| OpenSearchError::query_shard_failure(
+            StatusCode::TOO_MANY_REQUESTS, index, "circuit_breaking_exception",
+            &format!("Scroll needs [{bytes}] bytes with [{used}] pinned, exceeding [{MAX_BYTES}] of [{limit}]"),
+        ))?;
+        Ok(Arc::new(Charge {
+            used: self.used.clone(),
+            bytes,
+        }))
     }
 
-    /// Remove and return a scroll context by id, if it exists and has
-    /// not expired. Expired entries are dropped as a side effect.
-    pub fn take(&self, id: &str) -> Option<ScrollContext> {
-        let mut guard = self.entries.lock().expect("scroll table poisoned");
-        Self::gc_locked(&mut guard);
-        guard.remove(id)
+    pub(crate) fn reserve(&self, index: &str) -> Result<ScrollPage<'_>, OpenSearchError> {
+        let mut registry = self.shared.live();
+        let limit = registry
+            .transient
+            .or(registry.persistent)
+            .unwrap_or(DEFAULT_MAX_OPEN);
+        if registry.entries.len() + registry.opening >= limit {
+            return Err(OpenSearchError::query_shard_failure(
+                StatusCode::TOO_MANY_REQUESTS,
+                index,
+                "too_many_scroll_contexts_exception",
+                &format!("Trying to create too many scroll contexts. Must be less than or equal to: [{limit}]. This limit can be set by changing the [{MAX_OPEN}] setting."),
+            ));
+        }
+        if !registry.reaping {
+            let shared = self.shared.clone();
+            std::thread::Builder::new()
+                .name("surch-scroll-expiry".into())
+                .spawn(move || shared.reap())
+                .map_err(|_| OpenSearchError::internal_server_error())?;
+            registry.reaping = true;
+        }
+        registry.opening += 1;
+        Ok(ScrollPage {
+            table: self,
+            id: None,
+            original: None,
+            committed: false,
+        })
     }
 
-    /// Drop every expired entry. Lazy; called from `insert` and `take`.
-    pub fn gc_expired(&self) {
-        let mut guard = self.entries.lock().expect("scroll table poisoned");
-        Self::gc_locked(&mut guard);
+    pub(crate) fn page(&self, id: &str) -> Option<ScrollPage<'_>> {
+        let mut registry = self.shared.live();
+        Some(ScrollPage {
+            table: self,
+            id: Some(id.to_owned()),
+            original: Some(registry.entries.get_mut(id)?.take()?),
+            committed: false,
+        })
     }
 
-    fn gc_locked(map: &mut HashMap<String, ScrollContext>) {
-        let now = Instant::now();
-        map.retain(|_, ctx| ctx.expires_at > now);
+    fn clear(&self, ids: &[&str]) -> usize {
+        let mut registry = self.shared.live();
+        let removed: Vec<_> = if ids == ["_all"] {
+            registry
+                .entries
+                .drain()
+                .map(|(_, context)| context)
+                .collect()
+        } else {
+            ids.iter()
+                .filter_map(|id| registry.entries.remove(*id))
+                .collect()
+        };
+        drop(registry);
+        self.shared.changed.notify_one();
+        removed.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert(&self, ctx: ScrollContext) -> String {
+        self.reserve(&ctx.indices[0]).unwrap().publish(ctx).unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take(&self, id: &str) -> Option<ScrollContext> {
+        let mut registry = self.shared.live();
+        self.shared.changed.notify_one();
+        registry.entries.remove(id).flatten()
     }
 }
 
-/// Parse a matchID-style keepalive string into a `Duration`.
-///
-/// Accepted suffixes: `ms`, `s`, `m`, `h`. Anything else falls back to
-/// the default 1-minute TTL — matches ES behaviour, which never 400s
-/// on an unparseable `scroll` keepalive.
+fn invalid(reason: &str) -> OpenSearchError {
+    OpenSearchError::request(
+        StatusCode::BAD_REQUEST,
+        "illegal_argument_exception",
+        reason,
+        None,
+    )
+}
+
+pub(crate) async fn clear_scroll(
+    State(state): State<AppState>,
+    path: Option<Path<String>>,
+    body: String,
+) -> Result<(StatusCode, Json<Value>), OpenSearchError> {
+    let value;
+    let ids: Vec<&str> = if let Some(Path(ref ids)) = path {
+        ids.split(',').collect()
+    } else {
+        value = serde_json::from_str::<Value>(&body).map_err(|_| invalid("Malformed content"))?;
+        match &value["scroll_id"] {
+            Value::String(id) => vec![id],
+            Value::Array(list) => list
+                .iter()
+                .map(|id| id.as_str().ok_or_else(|| invalid("Invalid scroll_id")))
+                .collect::<Result<_, _>>()?,
+            _ => return Err(invalid("no scroll ids specified")),
+        }
+    };
+    if ids.is_empty() || ids.contains(&"") {
+        return Err(invalid("no scroll ids specified"));
+    }
+    // Validate the whole request first: a bad ID must not partially
+    // clear earlier entries. A well-formed expired ID still returns 404.
+    if ids != ["_all"] {
+        if let Some(id) = ids.iter().find(|id| !crate::search::is_surch_scroll_id(id)) {
+            return Err(OpenSearchError::request(
+                StatusCode::BAD_REQUEST,
+                "illegal_argument_exception",
+                "Cannot parse scroll id",
+                crate::search::scroll_id_parse_cause(id),
+            ));
+        }
+    }
+    let freed = state.scroll_table.clear(&ids);
+    let status = if freed == 0 {
+        StatusCode::NOT_FOUND
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(json!({"succeeded":true, "num_freed":freed}))))
+}
+
+pub(crate) async fn get_settings(State(state): State<AppState>) -> Json<Value> {
+    let registry = state.scroll_table.shared.lock();
+    let mut output = json!({"persistent":{},"transient":{}});
+    for (group, count, bytes) in [
+        ("persistent", registry.persistent, registry.persistent_bytes),
+        ("transient", registry.transient, registry.transient_bytes),
+    ] {
+        if let Some(n) = count {
+            output[group]["search"]["max_open_scroll_context"] = json!(n.to_string());
+        }
+        if let Some(n) = bytes {
+            output[group]["search"]["max_open_scroll_bytes"] = json!(n.to_string());
+        }
+    }
+    Json(output)
+}
+
+// Dynamic settings on this single node. Validate both groups before
+// applying either. Null restores the lower-priority setting.
+pub(crate) async fn update_settings(
+    State(state): State<AppState>,
+    body: String,
+) -> Result<Json<Value>, OpenSearchError> {
+    let value: Value = serde_json::from_str(&body).map_err(|_| invalid("Malformed content"))?;
+    let groups = value
+        .as_object()
+        .ok_or_else(|| invalid("Expected settings"))?;
+    let mut updates = Vec::new();
+    let mut output = json!({"acknowledged":true,"persistent":{},"transient":{}});
+    for (group, values) in groups {
+        if !matches!(group.as_str(), "persistent" | "transient") || !values.is_object() {
+            return Err(invalid("Expected persistent or transient settings"));
+        }
+        // Unrelated cluster settings are accepted as single-node no-ops.
+        for (key, field) in [
+            (MAX_OPEN, "max_open_scroll_context"),
+            (MAX_BYTES, "max_open_scroll_bytes"),
+        ] {
+            let Some(value) = values.get(key).or_else(|| values.get("search")?.get(field)) else {
+                continue;
+            };
+            let limit = if value.is_null() {
+                None
+            } else {
+                let n = value
+                    .as_u64()
+                    .or_else(|| value.as_str()?.parse().ok())
+                    .filter(|n| key != MAX_OPEN || *n <= i32::MAX as u64)
+                    .ok_or_else(|| invalid(&format!("Invalid {key}")))?;
+                output[group]["search"][field] = json!(n.to_string());
+                Some(n)
+            };
+            updates.push((group, key == MAX_BYTES, limit));
+        }
+    }
+    let mut registry = state.scroll_table.shared.lock();
+    for (group, bytes, limit) in updates {
+        match (group.as_str(), bytes) {
+            ("persistent", true) => registry.persistent_bytes = limit,
+            (_, true) => registry.transient_bytes = limit,
+            ("persistent", false) => registry.persistent = limit.map(|n| n as usize),
+            (_, false) => registry.transient = limit.map(|n| n as usize),
+        }
+    }
+    Ok(Json(output))
+}
+
+/// Preserve the legacy matchID fallback for invalid keepalives.
 pub fn parse_scroll_ttl(keepalive: &str) -> Duration {
     let trimmed = keepalive.trim();
     if trimmed.is_empty() {
@@ -153,9 +447,8 @@ pub fn parse_scroll_ttl(keepalive: &str) -> Duration {
             }
         }
     }
-    // Bare integer → seconds, matches ES.
-    if let Ok(n) = trimmed.parse::<u64>() {
-        return Duration::from_secs(n);
+    if let Ok(n) = trimmed.parse::<u32>() {
+        return Duration::from_secs(u64::from(n));
     }
     DEFAULT_SCROLL_TTL
 }
@@ -205,10 +498,25 @@ mod tests {
     }
 
     #[test]
+    fn generation_charge_is_shared_and_released_by_the_last_reader() {
+        let table = ScrollTable::new();
+        let generation = Generation::default();
+        let a = generation.pin(&table, "docs", || 1024).unwrap();
+        let b = generation.pin(&table, "docs", || panic!()).unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        drop(a);
+        assert_eq!(table.used.load(Ordering::Relaxed), 1024);
+        drop(b);
+        assert_eq!(table.used.load(Ordering::Relaxed), 0);
+        assert!(table.charge("docs", u64::MAX).is_err());
+    }
+
+    #[test]
     fn scroll_table_insert_take_roundtrip() {
         let table = ScrollTable::new();
         let ctx = ScrollContext {
-            index: "deces".into(),
+            indices: vec!["deces".into()],
+            snapshot: AppState::default(),
             request: empty_request(),
             cursor: 0,
             size: 1000,
@@ -216,7 +524,7 @@ mod tests {
         };
         let id = table.insert(ctx);
         let taken = table.take(&id).expect("scroll id should be present");
-        assert_eq!(taken.index, "deces");
+        assert_eq!(taken.indices, ["deces"]);
         assert_eq!(taken.cursor, 0);
         assert_eq!(taken.size, 1000);
         assert!(table.take(&id).is_none(), "second take should miss");
@@ -232,14 +540,81 @@ mod tests {
     fn scroll_table_drops_expired_entries() {
         let table = ScrollTable::new();
         let expired = ScrollContext {
-            index: "deces".into(),
+            indices: vec!["deces".into()],
+            snapshot: AppState::default(),
             request: empty_request(),
             cursor: 0,
             size: 1000,
             expires_at: Instant::now() - Duration::from_secs(1),
         };
         let id = table.insert(expired);
-        // The next op runs gc_expired and evicts the stale entry.
         assert!(table.take(&id).is_none());
+    }
+
+    fn context(ttl: Duration) -> ScrollContext {
+        ScrollContext {
+            indices: vec!["docs".into()],
+            snapshot: AppState::default(),
+            request: empty_request(),
+            cursor: 1,
+            size: 1,
+            expires_at: Instant::now() + ttl,
+        }
+    }
+
+    #[test]
+    fn scroll_releases_snapshot_and_sleeper_without_another_request() {
+        let table = ScrollTable::new();
+        let ctx = context(Duration::from_millis(20));
+        let snapshot = Arc::downgrade(&ctx.snapshot.scroll_table);
+        table.insert(ctx);
+        let start = Instant::now();
+        while snapshot.upgrade().is_some() || Arc::strong_count(&table.shared) != 1 {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn review_clear_all_ignores_initial_reservations() {
+        let table = ScrollTable::new();
+        let slot = table.reserve("docs").unwrap();
+        table.insert(context(Duration::from_secs(30)));
+        assert_eq!(table.clear(&["_all"]), 1);
+        let id = slot.publish(context(Duration::from_secs(30))).unwrap();
+        assert!(table.page(&id).is_some());
+    }
+
+    #[test]
+    fn review_page_drop_recovers_poisoned_registry() {
+        let table = ScrollTable::new();
+        let page = table.reserve("docs").unwrap();
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = table.shared.registry.lock().unwrap();
+            panic!("poison");
+        });
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(page)));
+        table.shared.registry.clear_poison();
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn scroll_clear_wins_against_both_commit_and_rollback() {
+        let table = ScrollTable::new();
+        table.shared.registry.lock().unwrap().transient = Some(1);
+        for commit in [true, false] {
+            let ttl = Duration::from_secs(60);
+            let id = table.insert(context(ttl));
+            let page = table.page(&id).unwrap();
+            assert!(table.reserve("docs").is_err());
+            assert_eq!(table.clear(&[&id]), 1);
+            if commit {
+                assert!(page.advance(1, ttl).is_none());
+            } else {
+                drop(page);
+            }
+            assert!(table.page(&id).is_none());
+            assert!(table.reserve("docs").is_ok());
+        }
     }
 }
