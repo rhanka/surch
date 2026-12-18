@@ -11313,7 +11313,7 @@ fn validate_sort_conversion(
     let unsupported = |option: &str, value: &str| {
         OpenSearchError::request(
             StatusCode::BAD_REQUEST,
-            "parsing_exception",
+            "illegal_argument_exception",
             format!(
                 "[{option}] [{value}] on [{}] is not supported by Surch",
                 clause.field
@@ -11322,8 +11322,9 @@ fn validate_sort_conversion(
         )
     };
     if let Some(target) = clause.numeric_type.as_deref() {
-        // date_nanos requires a checked conversion on every candidate. A
-        // conversion of just the returned page would hide out-of-range dates.
+        // SortedNumericIndexFieldData uses numeric values in the target
+        // units directly. Only a mapped date needs a checked millis-to-nanos
+        // conversion on every candidate, including those outside the page.
         let supported = match ty {
             Some(
                 FieldType::Integer
@@ -11332,7 +11333,7 @@ fn validate_sort_conversion(
                 | FieldType::Byte
                 | FieldType::Float
                 | FieldType::Double,
-            ) => matches!(target, "long" | "double"),
+            ) => true,
             Some(FieldType::Date) => {
                 matches!(target, "long" | "date")
                     || (unmapped
@@ -11346,7 +11347,9 @@ fn validate_sort_conversion(
         }
     }
     if let Some(format) = &clause.format {
-        if ty != Some(FieldType::Date) || !crate::es_json::supports_sort_date_format(format) {
+        if !(ty == Some(FieldType::Date) || is_date_target(clause))
+            || !crate::es_json::supports_sort_date_format(format)
+        {
             return Err(unsupported("format", format));
         }
     }
@@ -14937,7 +14940,7 @@ fn reduce_sort_key(value: &Value, clause: &SortClause) -> Option<Value> {
         .iter()
         .filter(|item| !item.is_null())
         .reduce(|best, item| {
-            let ordering = compare_values(item, best);
+            let ordering = compare_clause_values(item, best, clause);
             let better = match mode {
                 SortMode::Min => ordering.is_lt(),
                 SortMode::Max => ordering.is_gt(),
@@ -14949,6 +14952,29 @@ fn reduce_sort_key(value: &Value, clause: &SortClause) -> Option<Value> {
             }
         })
         .cloned()
+}
+
+fn is_date_target(clause: &SortClause) -> bool {
+    matches!(clause.numeric_type.as_deref(), Some("date" | "date_nanos"))
+}
+
+fn numeric_date_key(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(n) if n.is_f64() => n.as_f64().map(|v| v as i64),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => value.as_i64(),
+    }
+}
+
+fn compare_clause_values(left: &Value, right: &Value, clause: &SortClause) -> std::cmp::Ordering {
+    // Adjacent epoch nanoseconds collapse to the same f64. Compare the
+    // actual long keys both during min/max selection and across documents.
+    if is_date_target(clause) {
+        if let (Some(a), Some(b)) = (numeric_date_key(left), numeric_date_key(right)) {
+            return a.cmp(&b);
+        }
+    }
+    compare_values(left, right)
 }
 
 /// Order two documents for a field clause, honouring the clause's
@@ -14980,14 +15006,18 @@ fn compare_sort_position(
     match (&clause.missing, &left, &right) {
         // A custom `missing` value is the absent document's key.
         (SortMissing::Value(_), None, None) => Ordering::Equal,
-        (SortMissing::Value(missing), None, Some(right)) => order(compare_values(missing, right)),
-        (SortMissing::Value(missing), Some(left), None) => order(compare_values(left, missing)),
+        (SortMissing::Value(missing), None, Some(right)) => {
+            order(compare_clause_values(missing, right, clause))
+        }
+        (SortMissing::Value(missing), Some(left), None) => {
+            order(compare_clause_values(left, missing, clause))
+        }
         (SortMissing::First, None, Some(_)) => Ordering::Less,
         (SortMissing::First, Some(_), None) => Ordering::Greater,
         (SortMissing::Last, None, Some(_)) => Ordering::Greater,
         (SortMissing::Last, Some(_), None) => Ordering::Less,
         (_, None, None) => Ordering::Equal,
-        (_, Some(left), Some(right)) => order(compare_values(left, right)),
+        (_, Some(left), Some(right)) => order(compare_clause_values(left, right, clause)),
     }
 }
 
@@ -15263,7 +15293,7 @@ fn sort_value_for_type(
         return Value::from(if high { u64::MAX } else { 0 });
     }
     let output_type = match (view.field_type, clause.numeric_type.as_deref()) {
-        (Some(FieldType::Date), _) => Some(FieldType::Date),
+        (Some(FieldType::Date), _) | (_, Some("date" | "date_nanos")) => Some(FieldType::Date),
         (_, Some("double")) => Some(FieldType::Double),
         (_, Some("long")) => Some(FieldType::Long),
         (ty, _) => ty,
@@ -15282,23 +15312,25 @@ fn sort_value_for_type(
             })
             .unwrap_or_else(long_missing),
         Some(FieldType::Date) => {
-            let millis = value.as_ref().and_then(|v| {
+            let key = value.as_ref().and_then(|v| {
+                if view.field_type != Some(FieldType::Date) {
+                    return numeric_date_key(v);
+                }
                 if clause.format.is_none() && clause.numeric_type.is_none() {
                     return date_value_epoch_days(v, view.date_format_or_default())?
                         .checked_mul(MILLIS_PER_DAY);
                 }
                 sort_date_millis(v, view.date_format_or_default())
             });
-            match (millis, &clause.format) {
-                (Some(ms), Some(format)) => {
-                    Value::String(crate::es_json::format_es_date(ms, format))
-                }
-                (Some(ms), None) => Value::from(ms),
-                (None, Some(format)) => match long_missing().as_i64() {
-                    Some(ms) => Value::String(crate::es_json::format_es_date(ms, format)),
-                    None => Value::Null,
-                },
-                (None, None) => long_missing(),
+            let key = key.map(Value::from).unwrap_or_else(long_missing);
+            match (&clause.format, key.as_i64()) {
+                (Some(format), Some(value)) => Value::String(crate::es_json::format_sort_date(
+                    value,
+                    clause.numeric_type.as_deref() == Some("date_nanos"),
+                    format,
+                )),
+                (Some(_), None) => Value::Null,
+                (None, _) => key,
             }
         }
         Some(FieldType::Float | FieldType::Double) => value

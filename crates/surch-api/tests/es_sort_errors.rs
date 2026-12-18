@@ -48,6 +48,7 @@ async fn deces_router() -> Router {
     let mapping = json!({"mappings": {"properties": {
         "NOM": {"type": "text", "fields": {"raw": {"type": "keyword"}}},
         "AGE_DECES": {"type":"short"}, "when": {"type":"date"}, "ratio":{"type":"double"},
+        "ts_long":{"type":"long"}, "ts_ns":{"type":"long"},
         "DATE_NAISSANCE": {"type": "text", "fields": {"raw": {"type": "keyword"}}}
     }}});
     let (status, _) = call(
@@ -61,9 +62,9 @@ async fn deces_router() -> Router {
     assert_eq!(status, StatusCode::OK);
     let bulk = concat!(
         "{\"index\":{\"_index\":\"deces\",\"_id\":\"1\"}}\n",
-        "{\"AGE_DECES\":91,\"when\":\"2021-02-03\",\"ratio\":1.9,\"NOM\":\"MARTIN\",\"DATE_NAISSANCE\":\"19300101\"}\n",
+        "{\"AGE_DECES\":91,\"ts_long\":1609459200123,\"ts_ns\":1609459200123456790,\"when\":\"2021-02-03\",\"ratio\":1.9,\"NOM\":\"MARTIN\",\"DATE_NAISSANCE\":\"19300101\"}\n",
         "{\"index\":{\"_index\":\"deces\",\"_id\":\"2\"}}\n",
-        "{\"AGE_DECES\":84,\"when\":\"2020-01-02\",\"ratio\":1.5,\"NOM\":\"DURAND\",\"DATE_NAISSANCE\":\"19200101\"}\n",
+        "{\"AGE_DECES\":84,\"ts_long\":1577923200123,\"ts_ns\":1609459200123456789,\"when\":\"2020-01-02\",\"ratio\":1.5,\"NOM\":\"DURAND\",\"DATE_NAISSANCE\":\"19200101\"}\n",
     );
     let (status, _) = call(
         &router,
@@ -397,6 +398,44 @@ async fn search(router: &Router, sort: Value) -> (StatusCode, Value) {
         json!({"sort":sort}).to_string(),
     )
     .await
+}
+
+#[tokio::test]
+async fn numeric_date_sorts_use_target_units_and_preserve_nanosecond_order() {
+    let router = deces_router().await;
+    for (sort, expected) in [
+        (
+            json!({"ts_long":{"numeric_type":"date","format":"yyyy-MM-dd"}}),
+            json!("2020-01-02"),
+        ),
+        (
+            json!({"ts_long":{"numeric_type":"date"}}),
+            json!(1577923200123_i64),
+        ),
+        (
+            json!({"ts_ns":{"numeric_type":"date_nanos"}}),
+            json!(1609459200123456789_i64),
+        ),
+        (
+            json!({"ts_ns":{"numeric_type":"date_nanos","format":"strict_date_optional_time_nanos"}}),
+            json!("2021-01-01T00:00:00.123456789Z"),
+        ),
+        (
+            json!({"ts_ns":{"numeric_type":"date_nanos","format":"epoch_millis"}}),
+            json!("1609459200123.456789"),
+        ),
+        (
+            json!({"ratio":{"numeric_type":"date","format":"epoch_millis"}}),
+            json!("1"),
+        ),
+    ] {
+        let (status, body) = search(&router, json!([sort,{"AGE_DECES":"desc"}])).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["hits"]["hits"][0]["sort"][0], expected, "{sort}");
+        if sort.get("ts_ns").is_some() {
+            assert_eq!(body["hits"]["hits"][0]["_id"], "2");
+        }
+    }
 }
 
 #[tokio::test]
