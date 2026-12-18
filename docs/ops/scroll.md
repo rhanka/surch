@@ -15,15 +15,22 @@ periodic refresh task. Omitted or `false` lets search materialize terms
 on demand. These visibility barriers do not commit to disk. Explicit
 `_refresh` remains the persistence boundary.
 
-Fresh inserts can continue during a scroll. They start a new active
-segment and a new prefix layer. Refresh appends a chunk of IDs and
-merges the forward FST. Refresh folds released ID and prefix layers
-into a writable tail and applies tiered merging to private segments.
-There are at most 16 frozen ID chunks and 16 frozen prefix layers.
-Beyond 16 additional sealed segments the writer merges adjacent
-deltas, preferring private inputs. The configured per-merge document
-limit still applies. Older readers retain their own inputs. After the
-last reader leaves, the next write and refresh can reclaim the base.
+A fresh insert after refresh starts an active segment beside the
+sealed postings. Only an actual reader requires the writer to detach
+its directory. When a reader shares the ID maps, the writer freezes
+the old tail, appends a new chunk and merges the forward FST. On
+release, refresh folds at most 64 KiB of private ID buffers into the
+tail. Large bases remain directly addressable without relocation.
+
+The directory holds at most 16 frozen ID chunks and 16 frozen prefix
+layers. A full directory consolidates newer layers independently of
+reader release. The segment limit is the initial base plus 16 sealed
+deltas and one active segment. Ordinary merges respect
+`SURCH_MERGE_MAX_DOCS`. At overflow Surch prefers an eligible private
+pair, then an eligible shared pair. When none fit, the smallest
+adjacent delta pair is merged even if it exceeds the tier limit.
+Allow for that transient allocation. The original base is excluded.
+Readers keep their original inputs.
 
 Replacing or deleting a document and changing the mapping replay live
 sources on the writer. Existing scrolls keep their original segments,
@@ -35,9 +42,9 @@ Analysis during that replay runs in batches of 4,096 documents.
 
 Set `search.max_open_scroll_bytes` to an integer byte count in the
 `persistent` or `transient` group of `PUT /_cluster/settings`. The default
-is the larger of 8 GiB and one quarter of the smaller of `SURCH_MEMORY_LIMIT_BYTES` (a positive
-integer) and the finite Linux cgroup v2 `memory.max` limits visible to
-the process. Surch reads these once on first use. With neither limit
+is the larger of 8 GiB and one quarter of the smaller of
+`SURCH_MEMORY_LIMIT_BYTES` (a positive integer) and the finite Linux
+cgroup v2 `memory.max` limits visible to the process. Surch reads these once on first use. With neither limit
 available it keeps the 8 GiB fallback. The environment variable sizes
 scroll admission only. Enforce the actual process limit separately.
 
@@ -73,3 +80,47 @@ and after clearing the last reader. Measure peak RSS separately during
 a simultaneous rebuild and search. The 8 GiB compatibility floor can
 equal or exceed the whole pod limit. It does not reserve physical RAM
 or prevent OOM. Set an explicit lower budget based on measured overlap.
+
+## Local measurements
+
+The ignored tests in `crates/surch-api/tests/scroll_memory.rs` run
+with `--include-ignored --nocapture --test-threads=1`. Both runs used
+the unoptimized Linux test profile in an 8 GiB scope. Run 1 was the
+initial check and run 2 used the final build. These are small in-process
+checks. Production deces RSS and latency still need
+a representative replay.
+
+The previous bulk comparison included different refresh paths.
+Without a scroll, the first append rebuilt all 4,096 existing
+documents. With a scroll it forked the sealed postings. That
+asymmetry explained the earlier apparent speedup. Both paths now
+fork. Seven timed samples appended 4,096 documents in batches of 512
+after one warm-up. They excluded scroll admission and final refresh.
+
+| Run | Open scrolls | Median | Documents/s |
+| ---: | ---: | ---: | ---: |
+| 1 | 0 | 57.25 ms | 71,548 |
+| 1 | 1 | 65.87 ms | 62,181 |
+| 2 | 0 | 47.83 ms | 85,637 |
+| 2 | 1 | 47.61 ms | 86,031 |
+
+The variation across runs exceeds the final difference between arms.
+These samples do not establish a throughput improvement.
+
+The search check alternated 100 requests per layout after 10 warm-ups
+with response caching disabled. Each term query returned the same
+512 matches and top ten hits on 8,192 documents. The fork kept one
+reader open and disabled tier merging to exercise the ceiling.
+
+| Run | Segments | p50 | p95 | p99 | Max |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 2.144 ms | 3.265 ms | 3.641 ms | 4.130 ms |
+| 1 | 18 | 2.235 ms | 3.434 ms | 3.877 ms | 4.279 ms |
+| 2 | 1 | 1.819 ms | 2.682 ms | 3.115 ms | 3.144 ms |
+| 2 | 18 | 1.965 ms | 2.639 ms | 3.011 ms | 3.065 ms |
+
+The final 500-reader check sampled process RSS at 64,688 KiB before
+opening, 65,000 KiB after one reader, 70,388 KiB after 500, 70,416 KiB
+after bulk plus refresh and 71,160 KiB after clear (the high-water
+mark).
+Process RSS includes allocator retention and earlier test activity.

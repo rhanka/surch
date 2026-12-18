@@ -564,7 +564,12 @@ impl DocumentIndex {
                 .push((Arc::downgrade(&segment), persisted.clone()));
             loaded.push(segment);
         }
+        // A pre-fork single segment has no stamped doc_count. Preserve
+        // that boundary across reopen so each restart cannot add another
+        // full set of deltas, or merge the unstamped base.
+        let scroll_base = (loaded.len() > 1 && loaded[0].doc_count == 0).then_some(1);
         let index = DocumentIndex {
+            scroll_base,
             segments: loaded.into(),
             prefix_postings: prefix_postings.into(),
             prefix_disk,
@@ -1280,7 +1285,7 @@ mod tests {
             std::mem::swap(&mut index.segments[1], &mut copy.segments[1]);
             let sources = index.segments.to_vec();
             index.set_merge_fanin_override(2);
-            let error = index.maybe_merge_after_seal(None).unwrap_err();
+            let error = index.maybe_merge_after_seal().unwrap_err();
             use crate::document_index::MergeError;
             match fault {
                 "subfield" | "code" => assert!(matches!(error, MergeError::Subfield(_))),
@@ -1310,7 +1315,7 @@ mod tests {
             assert_eq!(snapshot(), original);
             assert_eq!(fingerprint(&reopen(&dir, &files).unwrap().0), expected);
             index.merge_retry.as_mut().unwrap().retry_at = std::time::Instant::now();
-            index.maybe_merge_after_seal(None).unwrap();
+            index.maybe_merge_after_seal().unwrap();
             assert_eq!(index.segment_count(), 2);
             assert_eq!(
                 index
@@ -1376,7 +1381,7 @@ mod tests {
                 .terms
                 .test_remove_postings_segment();
             index.set_merge_fanin_override(2);
-            let fault = index.maybe_merge_after_seal(None).unwrap_err();
+            let fault = index.maybe_merge_after_seal().unwrap_err();
             // Keep the test independent of scheduling and disk speed.
             let retry = index.merge_retry.as_mut().unwrap();
             assert_eq!(retry.delay.as_secs(), 1);
@@ -1401,7 +1406,7 @@ mod tests {
             assert_eq!(index.segment_count(), 7);
             for seconds in [2, 4, 8, 16, 32, 60, 60] {
                 index.merge_retry.as_mut().unwrap().retry_at = std::time::Instant::now();
-                assert_eq!(index.maybe_merge_after_seal(None), Err(fault.clone()));
+                assert_eq!(index.maybe_merge_after_seal(), Err(fault.clone()));
                 assert_eq!(index.merge_retry.as_ref().unwrap().delay.as_secs(), seconds);
             }
             index.segments[1] = good;
@@ -1478,7 +1483,7 @@ mod tests {
         fn absent_term_keeps_every_document() {
             let mut index = fixture(false);
             index.set_merge_fanin_override(2);
-            index.maybe_merge_after_seal(None).unwrap();
+            index.maybe_merge_after_seal().unwrap();
             assert_eq!(index.segment_count(), 2);
             for (term, count) in [("commun", 1024), ("unique", 512)] {
                 assert_eq!(

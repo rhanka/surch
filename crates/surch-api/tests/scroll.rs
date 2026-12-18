@@ -630,3 +630,70 @@ async fn bulk_refresh_is_visible_before_search_and_scroll_agrees() {
         assert_eq!(scroll["hits"], search["hits"]);
     }
 }
+
+#[tokio::test]
+async fn scroll_document_refresh_barriers_preserve_write_revisions() {
+    let router = app_router();
+    let operations = [
+        (
+            Method::PUT,
+            "/docs/_doc/1?refresh=true",
+            json!({"name":"old"}),
+            201,
+            1,
+            1,
+        ),
+        (
+            Method::PUT,
+            "/docs/_create/2?refresh=wait_for",
+            json!({"name":"other"}),
+            201,
+            1,
+            2,
+        ),
+        (
+            Method::POST,
+            "/docs/_update/1?refresh=true",
+            json!({"doc":{"name":"new"}}),
+            200,
+            2,
+            2,
+        ),
+        (
+            Method::DELETE,
+            "/docs/_doc/2?refresh=wait_for",
+            json!({}),
+            200,
+            2,
+            1,
+        ),
+    ];
+    for (seq, (method, url, body, status, version, count)) in operations.into_iter().enumerate() {
+        let write = call(&router, method, url, body, status).await;
+        assert_eq!(write["_seq_no"], seq);
+        assert_eq!(write["_version"], version);
+        let page = open(&router, "1m", 200).await;
+        assert_eq!(page["hits"]["total"]["value"], count);
+        let search = call(
+            &router,
+            Method::POST,
+            "/docs/_search",
+            json!({"size":2}),
+            200,
+        )
+        .await;
+        assert_eq!(page["hits"], search["hits"]);
+        if seq == 3 {
+            assert_eq!(page["hits"]["hits"][0]["_source"]["name"], "new");
+        }
+    }
+    call(
+        &router,
+        Method::PUT,
+        "/docs/_doc/3?refresh=invalid",
+        json!({}),
+        400,
+    )
+    .await;
+    assert_eq!(open(&router, "1m", 200).await["hits"]["total"]["value"], 1);
+}
