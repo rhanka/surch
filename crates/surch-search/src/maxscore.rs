@@ -98,12 +98,14 @@ pub struct MaxScoreToken<'a> {
     pub max_contrib: f64,
 }
 
-/// Errors raised while running the MaxScore loop. Only fires on a
+/// MaxScore can stop on cancellation or a
 /// programmer-bug-level invariant violation (block metadata misaligned
 /// with postings, or non-monotonic blocks), surfaced as a typed error so
 /// the skip path never panics.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MaxScoreError {
+    #[error(transparent)]
+    Cancelled(#[from] surch_types::execution::CancelCause),
     /// `block_max_contribs.len()` did not equal
     /// `postings.len().div_ceil(BLOCK_SIZE)` for some token.
     #[error("token {token}: block_max_contribs len {got} != expected {expected}")]
@@ -375,7 +377,10 @@ impl MaxScoreExecutor {
         let mut early_terminated = false;
         let mut block_idx = 0usize;
 
+        let mut visited = 0;
         while block_idx < num_blocks {
+            surch_types::execution::Stage::Scoring.at(visited)?;
+            visited += BLOCK_SIZE;
             // Chantier C1 — mode mono-token : la porte est rouverte à
             // CHAQUE bloc contre le seuil vivant, au lieu d'être figée pour
             // tout le token. La comparaison est STRICTE
