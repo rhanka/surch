@@ -3285,24 +3285,27 @@ impl FieldPostings {
                     .segment_descriptors
                     .get(idx)
                     .ok_or(PostingsReadError::Corrupt)?;
-                let start = *self.offsets.get(idx).ok_or(PostingsReadError::Corrupt)? as usize;
+                let start = *self.offsets.get(idx).ok_or(PostingsReadError::Corrupt)?;
                 let end = *self
                     .offsets
                     .get(idx + 1)
-                    .ok_or(PostingsReadError::Corrupt)? as usize;
+                    .ok_or(PostingsReadError::Corrupt)?;
                 let (block_dir_offset, block_dir_count) = match (
                     self.block_dir_offsets.get(idx),
                     self.block_dir_offsets.get(idx + 1),
                 ) {
-                    (Some(&dir_start), Some(&dir_end)) => {
-                        (u64::from(dir_start), dir_end.saturating_sub(dir_start))
-                    }
+                    (Some(&dir_start), Some(&dir_end)) => (
+                        u64::from(dir_start),
+                        dir_end
+                            .checked_sub(dir_start)
+                            .ok_or(PostingsReadError::Corrupt)?,
+                    ),
                     _ => (0, 0),
                 };
                 Ok(TermEntry {
                     postings_offset,
                     postings_len,
-                    postings_count: end.saturating_sub(start) as u32,
+                    postings_count: end.checked_sub(start).ok_or(PostingsReadError::Corrupt)?,
                     block_dir_offset,
                     block_dir_count,
                 })
@@ -5411,6 +5414,30 @@ mod tests {
             second.fields.get_mut("body").unwrap().postings_counts[0] = 1;
             assert!(matches!(
                 merge_term_dictionaries(&[&first, &second], false, P2_INTEGRITY_MAX_BYTES),
+                Err(MergeError::Postings {
+                    error: PostingsReadError::Corrupt,
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn merge_rejects_inverted_resident_offsets() {
+        for directory in [true, false] {
+            let mut builder = PostingsBuilder::new();
+            builder.add("body", "alpha", 0, vec![0]).unwrap();
+            let mut dict = builder.build_with_disk_flag_and_p2_integrity_limit(true, 0);
+            let field = dict.fields.get_mut("body").unwrap();
+            if directory {
+                field.block_dir_offsets.swap(0, 1);
+            } else {
+                // An inversion must not turn missing coverage into an empty term.
+                field.segment_descriptors[0] = (0, 0);
+                field.offsets.swap(0, 1);
+            }
+            assert!(matches!(
+                merge_term_dictionaries(&[&dict], true, 0),
                 Err(MergeError::Postings {
                     error: PostingsReadError::Corrupt,
                     ..
