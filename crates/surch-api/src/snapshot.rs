@@ -453,6 +453,10 @@ fn parse_tarball(body: &[u8]) -> Result<ParsedSnapshot, String> {
         }
     }
 
+    // tar stops at the end-of-archive blocks, before gzip has checked its
+    // CRC and uncompressed length. Read through the trailer before publishing.
+    std::io::copy(&mut archive.into_inner(), &mut std::io::sink())
+        .map_err(|error| format!("gzip integrity check failed: {error}"))?;
     let manifest = manifest.ok_or_else(|| "missing manifest.json".to_owned())?;
     let mapping_value = mapping_raw.ok_or_else(|| "missing mapping.json".to_owned())?;
     let settings = settings_raw.ok_or_else(|| "missing settings.json".to_owned())?;
@@ -472,6 +476,13 @@ fn parse_tarball(body: &[u8]) -> Result<ParsedSnapshot, String> {
 
     let aliases = parse_aliases_value(&aliases_value)?;
     let documents = parse_documents_ndjson(&documents_bytes)?;
+    if documents.len() as u64 != manifest.doc_count {
+        return Err(format!(
+            "snapshot declares {} documents but contains {}",
+            manifest.doc_count,
+            documents.len()
+        ));
+    }
 
     Ok(ParsedSnapshot {
         manifest,
