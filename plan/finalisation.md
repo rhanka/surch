@@ -117,6 +117,13 @@ apply to each build.
   fast as ES with exact counts and zero item failures. Measure S3 size,
   restore to first query and restart at full scale. Repeat the recovery
   procedure below on the frozen release and time rollback within five minutes.
+  Local integration on `recovery-c3` (PR #61) merged `b186880` in `ff2550f`.
+  Both Linux SIGTERM tests in `crates/surch-api/tests/persistence.rs` passed.
+  Reopen preserved the restored alias and both unrefreshed writes. When a
+  second restore could not publish `PENDING`, shutdown reported both failed
+  commits and exited with status 1. Formatting and workspace Clippy passed.
+  The API, index and codec suites passed 820, 244 and 76 tests respectively,
+  with four ignored API benchmarks. Full-scale qualification remains open.
 - [ ] **E1 — Qualify the paired VM envelope.** matchID VM lane, campaign
   runner and diagnostics. RED — Saturate mixed traffic, inject disconnects,
   start cold and overload the queue. Gate — pass the protocol below with
