@@ -142,3 +142,38 @@ mod tests {
         );
     }
 }
+
+/// Places where a long-running search can hand control back to its caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Expansion,
+    Decode,
+    Scoring,
+    Aggregation,
+    Hydration,
+}
+
+/// Test-only observation on the synchronous search thread. The observer
+/// runs just after a successful poll to simulate the worst point to cancel.
+#[cfg(feature = "test-checkpoints")]
+pub mod test_checkpoints {
+    use super::Stage;
+    use std::cell::RefCell;
+
+    type Observer = Box<dyn FnMut(Stage)>;
+    thread_local! {
+        pub(super) static OBSERVER: RefCell<Option<Observer>> = const { RefCell::new(None) };
+    }
+
+    pub fn observe<T>(observer: impl FnMut(Stage) + 'static, run: impl FnOnce() -> T) -> T {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                OBSERVER.take();
+            }
+        }
+        let _reset = Reset;
+        OBSERVER.set(Some(Box::new(observer)));
+        run()
+    }
+}
