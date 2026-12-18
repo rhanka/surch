@@ -15,7 +15,33 @@ Surch and Elasticsearch 8.6.1, on the **same** INSEE 10k slice, and
 asserting structural parity on the response shapes Surch's tests
 already pin against Surch HEAD.
 
-## Scope
+## Current gate (D1)
+
+All six passes in `.github/workflows/es-oracle.yml` block on divergence,
+including the real and dynamic mappings. The Rust driver compares HTTP
+status, error envelopes (masking volatile shard node IDs), both total
+fields, hit count and IDs, each shared ID's `_source` and full `sort`
+tuple, and named aggregations. This includes `sort_nom_desc`, whose text
+sort normally returns HTTP 400. Each NDJSON header/body pair requires one
+`_msearch` item in sequence, with its own status and the same checks.
+
+The manifest can require the top ID. `--strict-hits` also checks full
+order and the f32 bits and JSON spelling of scores and max scores.
+Equal sort tuples or bit-identical numeric scores on score sorts permit
+reordering. Different IDs are allowed only in matching tied groups at
+the leading edge when `from > 0`, or the trailing edge when the page is
+full and the total proves more hits exist. A missing score proves no tie.
+
+The only named exception is `SHORT_PREFIX_AXES` in
+`crates/surch-demo/src/bin/b1_oracle.rs`. For `prefix_date_naissance_short`
+on the real mapping, ES 8.6.1 can return a 500 `null_pointer_exception`
+in `rewriteMethod` for `194` (below the four-character minimum, run
+47535237651). Only `http.status` and `http.body` are waived for that
+failure. ES supplies no hits, so Surch must return 200, an exact total
+of 2,176 on the 10k slice and five hits with matching date prefixes.
+Two successful responses receive the full comparison.
+
+## Historical phase 3 scope
 
 - Same 30-request fixture, same `tests/matchid_compat/deces/mapping.json`,
   same `tests/matchid_compat/deces/slice-10000.ndjson.gz` bulk-load on
