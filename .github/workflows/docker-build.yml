@@ -71,3 +71,24 @@ jobs:
           set -eu
           b1_oracle --help
           curl --retry 10 --retry-connrefused -fsS http://runtime:7700/_cluster/health | jq -e '.status'
+
+  candidate:
+    needs: [build, smoke]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Record the exact index used by smoke
+        env:
+          DIGEST: ${{ needs.build.outputs.runtime }}
+        run: |
+          [[ $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]]
+          jq -n --arg image "$IMAGE" --arg commit "$GITHUB_SHA" --arg digest "$DIGEST" \
+            '{image: $image, commit: $commit, digest: $digest}' > candidate.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-candidate-${{ github.sha }}
+          path: candidate.json
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 90

@@ -15,11 +15,16 @@ it. Main pushes and manual branch builds publish `sha-<full commit>`
 runs the driver's help command and probes the runtime by digest.
 The driver is a benchmark tool outside the signed release.
 
-On a version tag such as `v1.2.3`, `release.yml` resolves the commit index,
-records one digest in `release-manifest.json`, signs and attests that
-digest, then promotes the index to `ghcr.io/rhanka/surch:1.2.3`. It
-refuses a conflicting version. A missing commit index stops publication.
-A branch rerun can move a SHA tag. Deploy only the verified digest.
+Only a successful main push records the smoke-tested runtime index in
+the immutable Actions artifact `release-candidate-<sha>` (90 days or
+the repository retention limit). Tag within this window. On a version
+tag such as `v1.2.3`, `release.yml` requires a unique successful main
+push run of `docker-build.yml` for that exact SHA. Missing or ambiguous
+evidence, a different repository or commit, or a moved `sha-<commit>`
+tag stops publication. Manual builds cannot supply release evidence.
+The recorded digest enters `release-manifest.json` and is promoted to
+`ghcr.io/rhanka/surch:1.2.3`. A conflicting version is rejected.
+Deploy only the verified digest.
 No workflow updates `latest`, major/minor aliases or `dev`.
 
 The release job checks staged files against the published image before
