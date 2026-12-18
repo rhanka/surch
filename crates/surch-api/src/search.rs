@@ -10360,21 +10360,62 @@ fn parse_search_body(body: &str) -> Result<SearchRequest, OpenSearchError> {
         ));
     }
 
-    // These consumers used to force reference scoring while their results
-    // were discarded. Reject them before ScoreDemand or pagination can run.
-    for (key, value) in object {
-        match key.as_str() {
+    // Fixed precedence, independent of the JSON map implementation. ES
+    // SearchSourceBuilder accepts empty collections of scripts, suggestions
+    // and rescorers. SearchAfterBuilder requires at least one value.
+    for key in [
+        "search_after",
+        "collapse",
+        "rescore",
+        "explain",
+        "profile",
+        "suggest",
+        "script_fields",
+    ] {
+        let Some(value) = object.get(key) else {
+            continue;
+        };
+        match key {
             "explain" | "profile" if value == false => continue,
-            "search_after" | "collapse" | "rescore" | "explain" | "profile" | "suggest"
-            | "script_fields" => {
+            "script_fields" | "suggest" if value.as_object().is_some_and(|v| v.is_empty()) => {
+                continue
+            }
+            "rescore" if value.as_array().is_some_and(Vec::is_empty) => continue,
+            "search_after" if value.as_array().is_some_and(Vec::is_empty) => {
+                return Err(OpenSearchError::request(
+                    StatusCode::BAD_REQUEST,
+                    "illegal_argument_exception",
+                    "Values must contains at least one value.",
+                    None,
+                ));
+            }
+            "collapse" if value.is_null() => {
+                let reason = "Unknown key for a VALUE_NULL in [collapse].";
+                if let Some(member) = crate::json_locate::members(body)
+                    .and_then(|members| members.into_iter().find(|m| m.depth == 1 && m.key == key))
+                {
+                    return Err(OpenSearchError::located(
+                        "parsing_exception",
+                        reason,
+                        member.line,
+                        member.col,
+                    ));
+                }
+                return Err(OpenSearchError::request(
+                    StatusCode::BAD_REQUEST,
+                    "parsing_exception",
+                    reason,
+                    None,
+                ));
+            }
+            _ => {
                 return Err(OpenSearchError::request(
                     StatusCode::BAD_REQUEST,
                     "parsing_exception",
                     format!("{key} is not supported by Surch"),
                     None,
-                ));
+                ))
             }
-            _ => {}
         }
     }
     let query = object.get("query").map(parse_search_query).transpose()?;

@@ -505,3 +505,69 @@ async fn special_sort_keys_report_the_unsupported_sort() {
         );
     }
 }
+
+#[tokio::test]
+async fn inert_search_sections_and_explain_false_are_accepted() {
+    let router = deces_router().await;
+    for request in [
+        json!({"explain":false}),
+        json!({"script_fields":{},"suggest":{},"rescore":[],"profile":false,"explain":false}),
+    ] {
+        let (status, body) = call(
+            &router,
+            Method::POST,
+            "/deces/_search",
+            "application/json",
+            request.to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["hits"]["total"]["value"], 2);
+        assert!(body["hits"]["hits"][0].get("_explanation").is_none());
+        let (status, multi) = call(
+            &router,
+            Method::POST,
+            "/_msearch",
+            "application/x-ndjson",
+            format!("{{\"index\":\"deces\"}}\n{request}\n"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(multi["responses"][0]["status"], 200, "{multi}");
+        assert_eq!(multi["responses"][0]["hits"], body["hits"]);
+    }
+}
+
+#[tokio::test]
+async fn rejected_sections_have_stable_es_errors() {
+    let router = deces_router().await;
+    for (request, reason) in [
+        (
+            json!({"search_after":[]}),
+            "Values must contains at least one value.",
+        ),
+        (
+            json!({"collapse":null}),
+            "Unknown key for a VALUE_NULL in [collapse].",
+        ),
+        (
+            json!({"profile":true,"collapse":{"field":"NOM.raw"}}),
+            "collapse is not supported by Surch",
+        ),
+        (
+            json!({"collapse":{"field":"NOM.raw"},"profile":true}),
+            "collapse is not supported by Surch",
+        ),
+    ] {
+        let (status, body) = call(
+            &router,
+            Method::POST,
+            "/deces/_search",
+            "application/json",
+            request.to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["root_cause"][0]["reason"], reason, "{body}");
+    }
+}
