@@ -9,8 +9,9 @@ the current reference node.
 
 **2026-12-18 — NO-GO for cutover.** The [finalisation plan](finalisation.md)
 owns current delivery gates. The original envelope and L0–L7 history below
-retain the evidence behind them. Run K cleared the P1 throughput ratio
-on a limited sample but missed the separate CSV CPU target.
+retain the evidence behind them. Run L cleared the measured P1 saturation
+and `_msearch` CPU thresholds. The owner replay, full-scale recovery and
+release qualification remain open.
 
 ## Primary track
 
@@ -64,7 +65,7 @@ including page cache and one CPU core for Surch.
     allocated 3 474 MiB, active 3 675 MiB, prefix postings 228 MiB.
     Workspace tests 1 129/1 129, fmt and clippy clean.
   - [x] Supersede the frozen `27f8adc` proposal with paired campaigns
-    through K. Production ingest and query load now have measurements.
+    through L. Production ingest and query load now have measurements.
     C3 still requires a timed full-scale S3 recovery.
   - [x] Bulk request overhead (found 2026-12-05 for the global campaign):
     matchID production dataprep sends `ES_THREADS=30`, `ES_CHUNK=500`. Surch
@@ -87,8 +88,8 @@ including page cache and one CPU core for Surch.
     1.06-1.2 GiB. Tests 1 140/1 140; es-oracle 47587367354 unchanged (17/17,
     16/16, 30/30, 28/30 ES NPE). Not in the campaign image (27f8adc frozen).
 - [x] `deces_v2` query corpus passes the parity gate against ES 8.6.1
-  (es-oracle 46526650529, 10 k enriched slice). D1 and D3 extend
-  this coverage to the release.
+  (es-oracle 46526650529, 10 k enriched slice). D1 strengthened the
+  oracle. D3 covers acceptance on the frozen release.
 - [x] Measure p95 and link rows/s under equal caps in campaign v1
   (L3 below). The current release SLO remains open under E1.
 - [ ] Measure full-scale S3 artefact size and restore time under C3.
@@ -121,7 +122,9 @@ The 2026-12-13 owner target and A/B stop thresholds are recorded in the
 [CPU plan](cpu-per-request.md#gates). The comparison uses the real mix
 and requires p95 per route at or below Elasticsearch, zero parity gaps
 and zero OOMs. The 920/920 guardrail measures non-regression against a
-frozen Surch reference. Elasticsearch parity is a separate comparison.
+frozen Surch reference. The local bench volume was deleted on 2026-12-18
+at the disk threshold. Parity gates now rely on `es-oracle` and the
+matchID VM.
 
 - [x] Run G on the matchID VM used a cold pass at 28.9 M docs with equal
   envelopes for both engines. Traffic-weighted Surch/Elasticsearch CPU
@@ -150,15 +153,26 @@ frozen Surch reference. Elasticsearch parity is a separate comparison.
   |---|---|---:|---:|---:|
   | J | `89f893a` | 3.04× | 0.38 / 0.20 | 1.89× |
   | K | `77f8027` | 2.92× | 0.39 / 0.21 | 1.87× |
+  | L | `6f21b85` | 3.12× | 0.34 / 0.17 | **2.22×** |
 
   K ingested 14,183 vs ES 13,442 docs/s, peak 4.83 GB, exact count
   28,917,511 and zero item errors. Totals and scores matched. P1 was
   closed loop (114.4 vs 39.1 req/s). Six serial `_msearch` batches used
-  14.67 vs ES 27.50 CPU seconds. Surch needs about 6.3% less CPU for
+  14.67 vs ES 27.50 CPU seconds. K needed about 6.3% less Surch CPU for
   the same matched rows. **FAIL against 2×**.
-- [ ] Record owner-approved run L (`6f21b85`), expected around
-  2026-12-18 07:30 UTC. Compare nested MSM and low-selectivity fuzzy
-  shapes with K. [Local ABBA](cpu-per-request.md#evidence) is separate.
+- [x] Run L (`6f21b85`, Lot 7) reached 21.0 matched rows per CPU-second
+  on `_msearch` vs ES 9.5, **2.22×, PASS against 2×**. From K to L,
+  Surch CPU fell from 14.67 to 12.51 s while ES stayed close to its
+  baseline (27.50 to 27.75 s). P1 saturation reached 122.9 vs ES 39.4
+  req/s. Surch ingested 14,198 docs/s with zero OOMs across the run.
+  Tie-equivalent parity was 292/292 (`equal` 179, `order_tie` 69,
+  `set_diff` 44, `total_diff` 0). The [local ABBA](cpu-per-request.md#evidence)
+  measured nested MSM separately.
+- [ ] Owner replay for D3. Use matchID PR #155 to capture one real
+  production hour. Replay individual searches in parallel with one real
+  CSV matching job on the frozen post-D2 digest and repeat on `6f21b85`
+  as the reference. Assess the [owner’s two paths](cpu-per-request.md#gates)
+  against ES and report accepted CSV rows separately from nonempty pages.
 - [ ] Replay bulk CSV `_msearch` with 50 items per envelope and three
   envelopes in flight.
 - [ ] Set `request_cache=false`, capture `io.stat` on the cold pass and
@@ -266,8 +280,8 @@ frozen Surch reference. Elasticsearch parity is a separate comparison.
     Lucene's per-term similarity boost and blended (max) doc freq per token
     follows ES's `top_terms_blended_freqs_N`; since L7 the kernel is ES 8.6.1
     `LegacyBM25Similarity` in f32, verified on the L7 corpus. PR #40
-    bounded fuzzy source verification. The separate scoring-function
-    filter path remains in D2.
+    bounded fuzzy source verification. D2 (#59, `b186880`) also bounded
+    fuzzy matching in `function_score` filters.
   - ES range / geo deviations accepted (L1b): a non-numeric bound on a
     numeric field matches nothing (ES: HTTP 400); `float`/`double` compare
     as f64 (ES: field precision); `gt`+`gte` both given intersect (ES: the
@@ -364,7 +378,7 @@ frozen Surch reference. Elasticsearch parity is a separate comparison.
       `6732755`), positions left out of scope.
     - [ ] ES 8.6.1 differential run of the golden families (bytes,
       `took` / `_scroll_id` masked).
-    - [ ] Verify residual `_cat` placeholders and sorting under D1.
+    - [ ] Verify residual `_cat` placeholders and sorting against ES.
       Exact cardinality above 3,000 is accepted. `3a5b754` addressed
       root term scoring and `0d85aa5` covers the error corpus.
     - [x] ES errors on the oracle corpus (es-oracle pass 2, real mapping):
@@ -1050,7 +1064,7 @@ frozen Surch reference. Elasticsearch parity is a separate comparison.
     JDK 19.0.1 `Float.toString` (`1.0E-4`, `0.33333334`, `1.2345678E7`):
     `07264ec`.
   - [x] Supersede tie-order reindexing with verified tie equivalence.
-    D1 must detect changes in tie membership.
+    D1 mutation tests cover changes in tie membership.
   - [x] Differential gate specified (request list, comparator spec in Rust
     `b1_oracle`, explain-leaf localisation):
     `docs/wp-d-matchid/l7-score-parity-gate.md`.
@@ -1078,3 +1092,10 @@ frozen Surch reference. Elasticsearch parity is a separate comparison.
   Parity against pre-merge `main` stayed at 920/920 on the 28.9 M document
   benchmark volume. [Finalisation](finalisation.md) records the review,
   tests and open acceptance gates.
+- [x] D1 (#58, `090cabd`) and D2 (#59, `b186880`) merged. The oracle checks
+  each `_msearch` item and both mapping legs block on divergence. The
+  features explicitly refused by D2 had no overlap with the keys in
+  292 matchID `_msearch` bodies and 17,782 production request shapes.
+- [x] C2 (#60, `dec0ee3`) and the C3 recovery code (#61, `32d9ebe`)
+  merged. Signing and the [VM recovery drill](../docs/ops/recovery-rollback.md)
+  remain open.

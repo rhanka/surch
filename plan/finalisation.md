@@ -10,7 +10,7 @@ accepts the human report.
 ## Primary track, branch and ownership
 
 Track B owns the qualification record. The docs lane tracks run L and
-merges through `32d9ebe` on `plans-run-l` (2026-12-18). Each lot below
+merges through `8b1bacd` on `plans-run-l` (2026-12-18). Each lot below
 has one primary track, given by its first letter. Module owners deliver
 on separate branches targeting `main`. The matchID session owns the
 backend, ephemeral VMs and deployment. The owner controls spend and cutover.
@@ -108,8 +108,9 @@ apply to each build.
   jobs, consistent cursor state and no stale cache publication.
 - [ ] **A4 — Decide the next CPU change from measurements.** #3 SearchEngine,
   `search_fuzzy_union.rs` lines 656–676, scoring or ordinal selection.
-  RED — Reproduce the largest remaining family after run L. Compare two
-  and three P1 workers on CSV and count fold eligibility, probing regime,
+  RED — Compare nested MSM and low-selectivity fuzzy shapes in K and L.
+  Reproduce the largest remaining family. Compare two and three P1
+  workers on CSV and count fold eligibility, probing regime,
   expansion cost, decoded blocks, temporary bytes, scoring and source reads.
   Gate — document a skip if targets hold. Otherwise demonstrate a whole-mix
   ABBA gain without memory or quality regression. Profile expansion reuse,
@@ -121,8 +122,8 @@ apply to each build.
   Rust 1.91.1 and one runtime digest bound to the tested build. The
   workflow verifies before publication and provides a dry run. SIGTERM
   drains requests and commits every index. Helm deploys persistent storage.
-  Follow-up PR #63 targets native `linux/amd64` image builds only because
-  emulating arm64 under QEMU pushed builds past one hour.
+  Follow-up PR #63 (`8b1bacd`) limited image builds to native `linux/amd64`
+  because emulating arm64 under QEMU pushed builds past one hour.
 - [ ] **C2b — Unblock the first signed release.** The owner must replace
   the `surch.pub` placeholder with the minisign public key and configure
   the matching CI signing secret before the first tag. A dry run uses
@@ -158,7 +159,10 @@ apply to each build.
   evidence even on failure. Include the 2 CPU / 2 GiB tier, enforce approved
   cost and time limits and preserve diagnostics before VM destruction.
 - [ ] **D3 — Obtain release acceptance.** matchID integration lane, unchanged
-  backend and release checklist. RED — Replay search, ID, CSV, scroll,
+  backend and release checklist. The next owner step uses matchID PR #155
+  to capture one production hour. Replay individual searches alongside one
+  real CSV matching job on the frozen post-D2 digest and on `6f21b85`
+  as the reference. RED — Replay search, ID, CSV, scroll,
   pagination, aggregates, version and readiness through restart, monthly
   reload and rollback. Gate — verify source, totals, sort values, score
   bits, `min_score`, `after_key`, errors, every `_msearch` item and accepted
@@ -174,8 +178,9 @@ A SHA-indexed `summary.md` and machine report include workload hashes,
 caps, cache evidence, p50/p95/p99/max per route, throughput, CPU, peak
 and final RSS, errors and a verdict. Inconclusive intervals leave gates open.
 
-Track A requires ≥2× maximum sustainable throughput at equal CPU and RAM
-or ≤0.5× the priced minimum qualifying envelope including vCPU and GiB.
+The owner's “2× better than ES” criterion requires ≥2× maximum sustainable
+throughput at equal CPU and RAM (path A) or ≤0.5× the priced minimum
+qualifying ES envelope including vCPU and GiB (path B).
 CSV independently requires ≥2× matched rows per CPU-second. Paired
 confidence intervals must support the claimed thresholds. Every route
 must have p95 ≤ ES with zero OOMs, zero unexplained differences and no
@@ -199,14 +204,19 @@ lines 79–159, [persistence](../docs/ops/persistence.md) and
 local replay from paired measurements. K used just 62 bodies for closed-loop
 saturation. Its six serial CSV batches returned 263/292 nonempty pages
 on both engines. Surch used 14.671 s vs ES 27.497 s, **1.87×, fail**.
-About 6.3% less Surch CPU would meet the nominal bar. Three nested-only
-batches used 8.511 s (58% of Surch CPU) vs ES 15.282 s. Run L on
-`6f21b85` is approved, expected around 2026-12-18 07:30 UTC.
+Three nested-only batches used 8.511 s (58% of Surch CPU) vs ES 15.282 s.
+
+Run L (`6f21b85`) met the `_msearch` target at 21.0 vs ES 9.5 matched
+rows per CPU-second (**2.22×, pass**), using 12.51 vs 27.75 s CPU.
+P1 saturation reached 3.12× ES. This supports path A. Sustainable
+throughput, path B costs and concurrent CSV acceptance remain unverified.
+The local benchmark volume was deleted on 2026-12-18 at the disk
+threshold. Parity checks now rely on `es-oracle` and the matchID VM.
 
 B0 merged in PR #57 (`b7c2c8b`). A1 merged in PR #55 (`6f21b85`).
 C1 merged in PR #56 (`61255bb`) from `storage-merge-integrity` (`926a64a`).
-Run L targets the earlier A1 build. Release evidence must identify a
-candidate containing C1.
+Run L predates C1, D1, D2, C2 and C3. The release report must identify
+the frozen candidate used for qualification.
 
 **C1 review and tests.** Muse's cross-family review moved from NO-GO
 to GO after four fixes.
