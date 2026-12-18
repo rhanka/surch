@@ -3218,6 +3218,7 @@ dependencies = [
  "flate2",
  "fst",
  "futures-util",
+ "hyper-util",
  "libc",
  "matchid-replay",
  "metrics",

@@ -378,6 +378,9 @@ impl DamerauLevenshteinAutomaton {
         };
         let mut next_to_expand = 1usize;
         while next_to_expand < states.len() {
+            if next_to_expand.is_multiple_of(128) {
+                surch_types::execution::Stage::Expansion.check().ok()?;
+            }
             let state = states[next_to_expand];
             for class in 0..classes {
                 let c = alphabet.get(class).copied().unwrap_or(other);

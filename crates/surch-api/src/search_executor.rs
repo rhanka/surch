@@ -13,18 +13,15 @@ use std::{
     },
     task::{Context, Poll},
     thread,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use axum::response::{IntoResponse, Response};
-use surch_types::execution::ExecutionContext;
+use surch_types::execution::{CancelCause, ExecutionContext};
 use tokio::sync::{oneshot, Notify};
 
 use crate::{metrics::SearchExecutorMetrics, state::AppState, OpenSearchError};
 
-// The context carries the ceiling now. Enforcement belongs to the follow-up
-// cancellation checkpoints and HTTP timeout handling.
-const SERVER_CEILING: Duration = Duration::from_secs(5);
 const DEFAULT_QUEUE_BYTES: usize = 16 * 1024 * 1024;
 
 struct Config {
@@ -114,6 +111,7 @@ struct Submission {
 }
 
 struct PendingJob<T> {
+    context: ExecutionContext,
     receiver: oneshot::Receiver<Result<T, OpenSearchError>>,
     reservation: Option<(Arc<Shared>, u64)>,
 }
@@ -136,6 +134,7 @@ impl<T> Drop for PendingJob<T> {
         // Close first so a worker taking the job concurrently sees the disconnect.
         self.receiver.close();
         if let Some((shared, id)) = self.reservation.take() {
+            self.context.cancel(CancelCause::ClientDisconnected);
             shared.cancel_pending(id);
         }
     }
@@ -407,6 +406,8 @@ fn prepare_job<T: Send + 'static>(
     work: impl FnOnce(&ExecutionContext) -> (Result<T, OpenSearchError>, bool) + Send + 'static,
 ) -> (Job, PendingJob<T>) {
     let (result, receiver) = oneshot::channel();
+    let pending_context = ExecutionContext::cancellable();
+    let context = pending_context.clone();
     let (abandoned, batch) = batch_item
         .map(|item| (item.abandoned, item.reservation))
         .unzip();
@@ -418,14 +419,28 @@ fn prepare_job<T: Send + 'static>(
             shared.finish_job();
             return;
         }
-        let context = ExecutionContext::new(submitted_at + SERVER_CEILING, None);
-        let (value, outcome) = match catch_unwind(AssertUnwindSafe(|| work(&context))) {
+        let run = || {
+            if let Err(cause) = context.checkpoint() {
+                return (Err(cause.into()), false);
+            }
+            let result = if matches!(endpoint, Endpoint::Count | Endpoint::MultiSearch) {
+                context.enter(|| work(&context))
+            } else {
+                work(&context)
+            };
+            // The search boundary alone translates a query timeout to
+            // a flagged partial response. Queue time contributes only to took.
+            match context.finish() {
+                Ok(()) | Err(CancelCause::QueryTimeout) => result,
+                Err(cause) => (Err(cause.into()), false),
+            }
+        };
+        let (value, outcome) = match catch_unwind(AssertUnwindSafe(run)) {
             Ok((value, true)) => (value, "success"),
             Ok((value, false)) => (value, "error"),
             Err(panic) => (Err(crate::panic_error(panic)), "panic"),
         };
         drop(batch);
-        context.try_complete();
         let elapsed = started.elapsed();
         shared
             .metrics
@@ -447,6 +462,7 @@ fn prepare_job<T: Send + 'static>(
             batch,
         },
         PendingJob {
+            context: pending_context,
             receiver,
             reservation: None,
         },

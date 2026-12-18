@@ -71,6 +71,10 @@ impl MergeError {
                 error: PostingsReadError::MissingCoverage,
                 ..
             } => "postings_missing",
+            Self::Postings {
+                error: PostingsReadError::Cancelled,
+                ..
+            } => "cancelled",
             Self::Dictionary => "dictionary",
             Self::Output => "output",
             Self::InvalidRun => "invalid_run",
@@ -3941,7 +3945,7 @@ impl DocumentIndex {
     /// — le même argument que [`Self::decode_from_segment`]. Chaque segment
     /// est lu selon sa PROPRE disposition : disque →
     /// [`TermDictionary::visit_term_doc_ids_checked`], RAM → sa tranche
-    /// résidente (une seule visite, aucune erreur de lecture possible).
+    /// résidente, empruntée par tranches de 4 096 identifiants au plus.
     ///
     /// Un terme absent de tous les segments ne visite rien (`Ok(())`) ; un
     /// terme résolu mais illisible, y compris dans le DERNIER segment ou le
@@ -3962,7 +3966,14 @@ impl DocumentIndex {
                 .terms
                 .postings_with_block_metas_checked(field, term)?
             {
-                visitor(list.doc_ids());
+                for (i, chunk) in list.doc_ids().chunks(4096).enumerate() {
+                    if i > 0 {
+                        surch_types::execution::Stage::Decode
+                            .check()
+                            .map_err(|_| PostingsReadError::Cancelled)?;
+                    }
+                    visitor(chunk);
+                }
             }
         }
         Ok(())
@@ -4687,7 +4698,10 @@ impl DocumentIndex {
                 }
             }
             let mut values: Vec<Option<&str>> = vec![None; field_paths.len()];
-            for &id in &ids[next..slice_end] {
+            for (offset, &id) in ids[next..slice_end].iter().enumerate() {
+                if surch_types::execution::Stage::Scoring.at(offset).is_err() {
+                    return Ok(found);
+                }
                 for (slot, column) in columns.iter().enumerate() {
                     values[slot] = column
                         .as_deref()
@@ -4777,7 +4791,10 @@ impl DocumentIndex {
             // re-borrow the providers for the next id. The buffer is
             // O(paths), never O(slice).
             let mut owned: Vec<Option<String>> = vec![None; field_paths.len()];
-            for &id in &ids[next..slice_end] {
+            for (offset, &id) in ids[next..slice_end].iter().enumerate() {
+                if surch_types::execution::Stage::Scoring.at(offset).is_err() {
+                    return Ok(found);
+                }
                 for (slot, provider) in providers.iter_mut().enumerate() {
                     owned[slot] = match provider {
                         Some(provider) => provider
