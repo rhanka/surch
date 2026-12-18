@@ -9,7 +9,10 @@ use axum::{
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Condvar, Mutex, OnceLock, Weak,
+    },
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -19,6 +22,49 @@ use crate::{search::SearchRequest, state::AppState, OpenSearchError};
 const DEFAULT_SCROLL_TTL: Duration = Duration::from_secs(60);
 const MAX_OPEN: &str = "search.max_open_scroll_context";
 const DEFAULT_MAX_OPEN: usize = 500;
+const MAX_BYTES: &str = "search.max_open_scroll_bytes";
+const DEFAULT_MAX_BYTES: u64 = 8 << 30;
+
+#[derive(Debug)]
+pub(crate) struct Charge {
+    used: Arc<AtomicU64>,
+    bytes: u64,
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.used.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+// Readers of one sealed generation pay once. Only the readers hold
+// strong permits, including a checked-out page racing DELETE.
+#[derive(Default, Debug)]
+pub(crate) struct Generation {
+    bytes: OnceLock<u64>,
+    permit: Mutex<Weak<Charge>>,
+}
+
+impl Generation {
+    pub(crate) fn pin(
+        &self,
+        table: &ScrollTable,
+        name: &str,
+        measure: impl FnOnce() -> u64,
+    ) -> Result<Arc<Charge>, OpenSearchError> {
+        let bytes = *self.bytes.get_or_init(measure);
+        let mut permit = self
+            .permit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(charge) = permit.upgrade() {
+            return Ok(charge);
+        }
+        let charge = table.charge(name, bytes)?;
+        *permit = Arc::downgrade(&charge);
+        Ok(charge)
+    }
+}
 
 pub(crate) struct ScrollContext {
     pub indices: Vec<String>,
@@ -35,6 +81,8 @@ struct Registry {
     entries: HashMap<String, Option<ScrollContext>>,
     persistent: Option<usize>,
     transient: Option<usize>,
+    persistent_bytes: Option<u64>,
+    transient_bytes: Option<u64>,
     reaping: bool,
 }
 
@@ -84,6 +132,7 @@ impl Shared {
 #[derive(Default)]
 pub struct ScrollTable {
     shared: Arc<Shared>,
+    used: Arc<AtomicU64>,
 }
 
 impl Drop for ScrollTable {
@@ -144,6 +193,24 @@ impl Drop for ScrollPage<'_> {
 impl ScrollTable {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn charge(&self, index: &str, bytes: u64) -> Result<Arc<Charge>, OpenSearchError> {
+        let registry = self.shared.registry.lock().unwrap();
+        let limit = registry
+            .transient_bytes
+            .or(registry.persistent_bytes)
+            .unwrap_or(DEFAULT_MAX_BYTES);
+        self.used.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            used.checked_add(bytes).filter(|sum| *sum <= limit)
+        }).map_err(|used| OpenSearchError::query_shard_failure(
+            StatusCode::TOO_MANY_REQUESTS, index, "circuit_breaking_exception",
+            &format!("Scroll needs [{bytes}] bytes with [{used}] pinned, exceeding [{MAX_BYTES}] of [{limit}]"),
+        ))?;
+        Ok(Arc::new(Charge {
+            used: self.used.clone(),
+            bytes,
+        }))
     }
 
     pub(crate) fn reserve(&self, index: &str) -> Result<ScrollPage<'_>, OpenSearchError> {
@@ -277,6 +344,23 @@ pub(crate) async fn update_settings(
         {
             return Err(invalid("Expected persistent or transient scroll settings"));
         }
+        let bytes = values
+            .get(MAX_BYTES)
+            .or_else(|| values.get("search")?.get("max_open_scroll_bytes"));
+        if let Some(value) = bytes {
+            let limit = if value.is_null() {
+                None
+            } else {
+                let n = value
+                    .as_u64()
+                    .or_else(|| value.as_str()?.parse().ok())
+                    .ok_or_else(|| invalid("Invalid search.max_open_scroll_bytes"))?;
+                output[group]["search"]["max_open_scroll_bytes"] = json!(n.to_string());
+                Some(n)
+            };
+            updates.push((group, true, limit));
+            continue;
+        }
         let value = values
             .get(MAX_OPEN)
             .or_else(|| {
@@ -296,16 +380,17 @@ pub(crate) async fn update_settings(
                 .filter(|n| *n >= 0)
                 .ok_or_else(|| invalid("Invalid search.max_open_scroll_context"))?;
             output[group]["search"]["max_open_scroll_context"] = json!(n.to_string());
-            Some(n as usize)
+            Some(n as u64)
         };
-        updates.push((group, limit));
+        updates.push((group, false, limit));
     }
     let mut registry = state.scroll_table.shared.registry.lock().unwrap();
-    for (group, limit) in updates {
-        if group == "persistent" {
-            registry.persistent = limit;
-        } else {
-            registry.transient = limit;
+    for (group, bytes, limit) in updates {
+        match (group.as_str(), bytes) {
+            ("persistent", true) => registry.persistent_bytes = limit,
+            (_, true) => registry.transient_bytes = limit,
+            ("persistent", false) => registry.persistent = limit.map(|n| n as usize),
+            (_, false) => registry.transient = limit.map(|n| n as usize),
         }
     }
     Ok(Json(output))
@@ -378,6 +463,20 @@ mod tests {
         assert_eq!(parse_scroll_ttl(""), DEFAULT_SCROLL_TTL);
         assert_eq!(parse_scroll_ttl("nope"), DEFAULT_SCROLL_TTL);
         assert_eq!(parse_scroll_ttl("1d"), DEFAULT_SCROLL_TTL);
+    }
+
+    #[test]
+    fn generation_charge_is_shared_and_released_by_the_last_reader() {
+        let table = ScrollTable::new();
+        let generation = Generation::default();
+        let a = generation.pin(&table, "docs", || 1024).unwrap();
+        let b = generation.pin(&table, "docs", || panic!()).unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        drop(a);
+        assert_eq!(table.used.load(Ordering::Relaxed), 1024);
+        drop(b);
+        assert_eq!(table.used.load(Ordering::Relaxed), 0);
+        assert!(table.charge("docs", u64::MAX).is_err());
     }
 
     #[test]

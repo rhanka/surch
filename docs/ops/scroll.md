@@ -20,3 +20,22 @@ Clear the affected scrolls or let them expire, then retry the failed
 items. The infallible in-process write helpers signal refusal by
 panicking after releasing the store lock. Use the batch API for
 per-item errors.
+
+## Admission
+
+Set `search.max_open_scroll_bytes` to an integer byte count in the
+`persistent` or `transient` group of `PUT /_cluster/settings`. The default
+is 8 GiB per process. The independent `search.max_open_scroll_context`
+limit defaults to 500. Null resets either setting. A lower limit affects
+new contexts. Existing pages keep their reservation until released.
+
+The byte budget counts estimated pinned heap, including the first
+reader of each sealed generation, even when the live index still uses
+it. A generation is charged once across readers. Distinct generations
+are charged independently, including any common segments. The charge
+uses the index memory gauges with additional prefix overhead, dense
+maps, source block directory and mapping/settings. Each context also
+reserves 4 KiB plus 16 times the request length and 4 KiB per index
+plus twice the name length. This estimate excludes file-backed payloads,
+OS page cache, allocator overhead and temporary search workspace.
+Over-budget opens fail with 429 and `circuit_breaking_exception`.

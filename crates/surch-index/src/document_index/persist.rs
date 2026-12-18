@@ -304,6 +304,23 @@ fn decode_segment(dir: &Path, persisted: &PersistedSegment) -> Result<Segment> {
 }
 
 impl DocumentIndex {
+    /// Resident prefix directory and maximum read cache on a disk reader.
+    pub fn disk_prefix_heap_bytes(&self) -> u64 {
+        self.prefix_disk.as_ref().map_or(0, |disk| {
+            disk.regions
+                .iter()
+                .map(|(field, prefixes)| {
+                    field.capacity() as u64
+                        + prefixes
+                            .keys()
+                            .map(|key| key.capacity() as u64 + 128)
+                            .sum::<u64>()
+                })
+                .sum::<u64>()
+                + prefix_cache_budget() as u64
+        })
+    }
+
     /// MVP L6: write every segment not yet on disk into `dir` (immutable
     /// files named from `next_file_id`, incremented per new segment) and
     /// return the full ordered segment list plus the cache describing it.
