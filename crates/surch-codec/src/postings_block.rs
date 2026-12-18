@@ -48,6 +48,8 @@ pub const SKIP_INTERVAL: usize = 8;
 /// two consistently.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum PostingsBlockError {
+    #[error("postings traversal cancelled")]
+    Cancelled,
     /// Encountered end of input before a varint or the announced number of
     /// deltas could be fully read.
     #[error("postings block: unexpected end of input")]
@@ -1078,7 +1080,18 @@ pub fn visit_postings_blocks(
     bytes: &[u8],
     total_count: usize,
     buffers: &mut PostingsBlockBuffers,
+    visitor: impl FnMut(&[u32]),
+) -> Result<(), PostingsBlockError> {
+    visit_postings_blocks_while(bytes, total_count, buffers, visitor, || true)
+}
+
+/// Interruptible variant for readers. Check between groups of eight blocks.
+pub fn visit_postings_blocks_while(
+    bytes: &[u8],
+    total_count: usize,
+    buffers: &mut PostingsBlockBuffers,
     mut visitor: impl FnMut(&[u32]),
+    mut keep_going: impl FnMut() -> bool,
 ) -> Result<(), PostingsBlockError> {
     if total_count == 0 {
         // `encode_postings_blocked(&[], &[])` est le payload VIDE : tout
@@ -1094,6 +1107,9 @@ pub fn visit_postings_blocks(
     let mut previous: Option<u32> = None;
     while remaining > 0 {
         let block_count = remaining.min(FOR_BLOCK_SIZE);
+        if (total_count - remaining).is_multiple_of(8 * FOR_BLOCK_SIZE) && !keep_going() {
+            return Err(PostingsBlockError::Cancelled);
+        }
         decode_block_core(bytes, &mut position, block_count, buffers, true)?;
         let block = buffers.doc_ids();
         if previous.is_some_and(|previous| block[0] <= previous) {
@@ -1155,12 +1171,24 @@ pub fn decode_postings_blocked(
     bytes: &[u8],
     total_count: usize,
 ) -> Result<(Vec<u32>, Vec<u32>), PostingsBlockError> {
+    decode_postings_blocked_while(bytes, total_count, || true)
+}
+
+/// Interruptible full decode. A cancelled caller receives no partial list.
+pub fn decode_postings_blocked_while(
+    bytes: &[u8],
+    total_count: usize,
+    mut keep_going: impl FnMut() -> bool,
+) -> Result<(Vec<u32>, Vec<u32>), PostingsBlockError> {
     let mut position = 0;
     let mut doc_ids = Vec::with_capacity(total_count);
     let mut freqs = Vec::with_capacity(total_count);
     let mut remaining = total_count;
     while remaining > 0 {
         let block_count = remaining.min(FOR_BLOCK_SIZE);
+        if (total_count - remaining).is_multiple_of(8 * FOR_BLOCK_SIZE) && !keep_going() {
+            return Err(PostingsBlockError::Cancelled);
+        }
         let (block_doc_ids, block_freqs) = decode_block_at(bytes, &mut position, block_count)?;
         doc_ids.extend(block_doc_ids);
         freqs.extend(block_freqs);
@@ -2637,6 +2665,37 @@ mod tests {
             return Err(PostingsBlockError::MalformedBlock);
         }
         Ok(doc_ids)
+    }
+
+    #[test]
+    fn cancellation_stops_before_the_ninth_block() {
+        let count = 20 * FOR_BLOCK_SIZE;
+        let (ids, freqs) = generated_payload(count, 42);
+        let bytes = encode_postings_blocked(&ids, &freqs).unwrap();
+        let mut seen = 0;
+        let mut polls = 0;
+        let mut one_batch = || {
+            polls += 1;
+            polls == 1
+        };
+        let result = visit_postings_blocks_while(
+            &bytes,
+            count,
+            &mut PostingsBlockBuffers::new(),
+            |block| seen += block.len(),
+            &mut one_batch,
+        );
+        assert_eq!(result, Err(PostingsBlockError::Cancelled));
+        assert_eq!(seen, 8 * FOR_BLOCK_SIZE);
+        polls = 0;
+        assert_eq!(
+            decode_postings_blocked_while(&bytes, count, || {
+                polls += 1;
+                polls == 1
+            }),
+            Err(PostingsBlockError::Cancelled)
+        );
+        assert_eq!(polls, 2);
     }
 
     /// The candidate replacement: one pass, block by block, into reused
