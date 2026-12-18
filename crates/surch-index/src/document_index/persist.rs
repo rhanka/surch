@@ -307,7 +307,7 @@ impl DocumentIndex {
         cache: &SegmentPersistCache,
         next_file_id: &mut u64,
     ) -> Result<(Vec<PersistedSegment>, SegmentPersistCache)> {
-        if self.merge_pending || self.terms_dirty {
+        if self.merge_pending() || self.terms_dirty {
             return Err(PersistError::corrupt(
                 dir,
                 "cannot publish an unsealed index or an aborted merge",
@@ -1257,6 +1257,7 @@ mod tests {
             assert_eq!(fingerprint(&index), expected);
             assert_eq!(snapshot(), original);
             assert_eq!(fingerprint(&reopen(&dir, &files).unwrap().0), expected);
+            index.merge_retry.as_mut().unwrap().retry_at = std::time::Instant::now();
             index.maybe_merge_after_seal().unwrap();
             assert_eq!(index.segment_count(), 2);
             assert_eq!(
@@ -1316,6 +1317,50 @@ mod tests {
         }
 
         #[test]
+        fn permanent_fault_defers_cascade_across_budget_seals() {
+            let mut index = fixture(false);
+            let good = index.segments[1].clone();
+            Arc::make_mut(&mut index.segments[1])
+                .terms
+                .test_remove_postings_segment();
+            index.set_merge_fanin_override(2);
+            let fault = index.maybe_merge_after_seal().unwrap_err();
+            // Keep the test independent of scheduling and disk speed.
+            let retry = index.merge_retry.as_mut().unwrap();
+            assert_eq!(retry.delay.as_secs(), 1);
+            retry.retry_at += std::time::Duration::from_secs(600);
+            let deadline = retry.retry_at;
+            for id in 1024..1028 {
+                index
+                    .add_documents_with_mapping_deferred(
+                        vec![(id, vec![("BODY".to_owned(), "commun".to_owned())])],
+                        &mapping(),
+                    )
+                    .unwrap();
+                // The seal succeeds without re-running the failed compaction.
+                index.maybe_flush_by_budget().unwrap();
+                assert!(index.merge_pending());
+                assert_eq!(
+                    index.materialize_terms_and_finalize_postings(),
+                    Err(fault.clone())
+                );
+                assert_eq!(index.merge_retry.as_ref().unwrap().retry_at, deadline);
+            }
+            assert_eq!(index.segment_count(), 7);
+            for seconds in [2, 4, 8, 16, 32, 60, 60] {
+                index.merge_retry.as_mut().unwrap().retry_at = std::time::Instant::now();
+                assert_eq!(index.maybe_merge_after_seal(), Err(fault.clone()));
+                assert_eq!(index.merge_retry.as_ref().unwrap().delay.as_secs(), seconds);
+            }
+            index.segments[1] = good;
+            assert!(index.materialize_terms_and_finalize_postings().is_err());
+            index.merge_retry.as_mut().unwrap().retry_at = std::time::Instant::now();
+            index.materialize_terms_and_finalize_postings().unwrap();
+            assert!(!index.merge_pending());
+            assert_eq!(index.live_doc_count(), 1028);
+        }
+
+        #[test]
         fn later_failure_rolls_back_an_entire_cascade() {
             let mut index = fixture(false);
             // A size cap selects two independent runs, leftmost first.
@@ -1342,6 +1387,7 @@ mod tests {
                 .zip(index.segments.iter())
                 .all(|(a, b)| Arc::ptr_eq(a, b)));
             index.segments[3] = good;
+            index.merge_retry.as_mut().unwrap().retry_at = std::time::Instant::now();
             index.materialize_terms_and_finalize_postings().unwrap();
             assert_eq!(index.segment_count(), 3);
             assert!(!index.merge_pending());

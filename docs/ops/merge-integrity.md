@@ -2,8 +2,13 @@
 
 An inline merge runs under the writer's exclusive access. It builds a
 candidate from sealed segments. If any tier fails, Surch keeps the input
-segments for the entire cascade. The next budget seal or explicit refresh
-can retry. A failed refresh returns HTTP 500. The existing bulk write
+segments for the entire cascade. After a failure, the index waits one
+second before another attempt. Consecutive failures double the delay up
+to 60 seconds. The next budget seal, refresh or idle commit after the
+deadline can retry. A successful cascade or a full rebuild resets the delay.
+During the wait, budget seals still accept new segments, so a permanent
+fault can increase segment count. Refresh returns HTTP 500 with the
+merge still pending and publication stays blocked. The existing bulk write
 contract still applies. Inserts already present in sealed inputs stay
 live, and the last successful commit determines what survives a restart.
 
@@ -11,10 +16,12 @@ Check `surch_merge_aborted_total{reason}` and the error log. Each failed
 cascade increments one counter. The bounded reasons are `postings_io`,
 `postings_corrupt`, `postings_missing`, `dictionary`, `output`,
 `invalid_run` and `subfield`. A failed ID map merge uses `id_maps`.
-The segment log includes the input range and error. Field names stay
-out of metric labels.
+The segment error log includes the input range, error and `retry_in_secs`.
+Deferred attempts neither increment the counter nor repeat this log.
+Field names stay out of metric labels.
 
-On a transient failure, restore storage access or free space, then retry
+On a transient failure, restore storage access or free space, then wait
+for the logged delay to expire and retry
 `POST /<index>/_refresh`. If a committed file itself has been damaged,
 follow [persistent index recovery](persistence.md). A merge cannot repair
 the original inode. The format and existing checksum coverage are unchanged.

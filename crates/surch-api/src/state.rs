@@ -3618,7 +3618,7 @@ impl InMemoryIndex {
         // index (see `DocumentIndex::clear`'s doc).
         // The chunk has already been indexed. A failed optional compaction
         // keeps all its sealed inputs and is logged and counted by the
-        // scheduler. Leave the overlays live and retry at the next seal.
+        // scheduler. Subsequent seals respect the index retry delay.
         self.index.maybe_flush_by_budget()?;
         // C1 fix: same chunk-boundary hook, for the id-maps overlay this
         // time — see `maybe_densify_by_budget`'s doc comment. No-op when
@@ -7390,7 +7390,7 @@ impl AppState {
                     if let Err(error) = data.append_to_index(new_ids) {
                         // The inserts are live in their original segments.
                         // Report the failed compaction separately from writes.
-                        tracing::warn!(%index, %error, "bulk compaction deferred until the next seal");
+                        tracing::warn!(%index, %error, "bulk compaction deferred");
                     }
                 }
             }
