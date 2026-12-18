@@ -343,3 +343,46 @@ async fn unmapped_sort_type_must_resolve_to_a_sortable_field() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
+
+// ES 7 MultiValueMode uses all numeric doc values, including duplicates.
+// [2, 2, 8] gives avg 4, sum 12 and median 2. Until the column exposes
+// that sequence, a client must be able to diagnose every refusal.
+#[tokio::test]
+async fn aggregate_sort_modes_report_the_numeric_doc_values_gap() {
+    let router = app_router();
+    let (status, _) = call(
+        &router,
+        Method::PUT,
+        "/numbers",
+        "application/json",
+        json!({"mappings":{"properties":{"n":{"type":"long"}}}}).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(
+        &router,
+        Method::PUT,
+        "/numbers/_doc/1",
+        "application/json",
+        json!({"n":[2,2,8]}).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    for mode in ["avg", "sum", "median"] {
+        let (status, body) = call(
+            &router,
+            Method::POST,
+            "/numbers/_search",
+            "application/json",
+            json!({"sort":[{"n":{"mode":mode}}]}).to_string(),
+        )
+        .await;
+        let reason = format!("sort mode [{mode}] is not supported by Surch");
+        let cause = json!({"type":"parsing_exception","reason":reason});
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body,
+            json!({"error":{"root_cause":[cause],"type":"parsing_exception","reason":reason},"status":400})
+        );
+    }
+}
