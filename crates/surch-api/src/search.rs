@@ -11160,84 +11160,125 @@ fn parse_highlight_positive_integer(
 }
 
 fn parse_sort(value: &Value, raw: &str) -> Result<Vec<SortClause>, OpenSearchError> {
-    match value {
-        Value::String(field) => Ok(vec![SortClause {
-            field: parse_sort_field_name(field)?,
-            order: SortOrder::Asc,
-            missing: SortMissing::Last,
-            mode: None,
-            unmapped_type: None,
-            numeric_type: None,
-            format: None,
-        }]),
-        Value::Array(items) => items
-            .iter()
-            .map(|entry| parse_sort_entry(entry, raw))
-            .collect(),
-        Value::Object(_) => parse_sort_entry(value, raw).map(|clause| vec![clause]),
-        _ => Err(OpenSearchError::new(
-            StatusCode::BAD_REQUEST,
-            "parsing_exception",
-            "`sort` must be a string, object, or array",
-        )),
-    }
-}
-
-fn parse_sort_entry(value: &Value, raw: &str) -> Result<SortClause, OpenSearchError> {
-    match value {
-        Value::String(field) => Ok(SortClause {
-            field: parse_sort_field_name(field)?,
-            order: SortOrder::Asc,
-            missing: SortMissing::Last,
-            mode: None,
-            unmapped_type: None,
-            numeric_type: None,
-            format: None,
-        }),
-        Value::Object(object) => {
-            if object.len() != 1 {
+    let entries = match value {
+        Value::Array(items) => items.as_slice(),
+        Value::String(_) | Value::Object(_) => std::slice::from_ref(value),
+        _ => {
+            return Err(OpenSearchError::new(
+                StatusCode::BAD_REQUEST,
+                "parsing_exception",
+                "`sort` must be a string, object, or array",
+            ))
+        }
+    };
+    // json_locate counts object members, so scalar sort entries do not
+    // advance this ordinal. Scan the raw body only on an error.
+    let mut object_number = 0;
+    let mut clauses = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let (field, body) = match entry {
+            Value::String(field) => (field, None),
+            Value::Object(object) if object.len() == 1 => {
+                object_number += 1;
+                let (field, body) = object.iter().next().expect("one field");
+                (field, Some(body))
+            }
+            Value::Object(_) => {
                 return Err(OpenSearchError::new(
                     StatusCode::BAD_REQUEST,
                     "parsing_exception",
                     "`sort` object must contain exactly one field",
-                ));
+                ))
             }
-            let (field, body) = object.iter().next().expect("object has one field");
-            let field = parse_sort_field_name(field)?;
-            if let Some(options) = body.as_object() {
-                for key in options.keys() {
-                    validate_sort_option(&field, key, raw)?;
+            _ => {
+                return Err(OpenSearchError::new(
+                    StatusCode::BAD_REQUEST,
+                    "parsing_exception",
+                    "`sort` entries must be strings or objects",
+                ))
+            }
+        };
+        let mut clause = SortClause {
+            field: parse_sort_field_name(field)?,
+            order: SortOrder::Asc,
+            missing: SortMissing::Last,
+            mode: None,
+            unmapped_type: None,
+            numeric_type: None,
+            format: None,
+        };
+        match body {
+            Some(Value::Object(options)) => {
+                // serde_json/preserve_order is enabled workspace-wide. Parse
+                // each value before looking at the next option name.
+                for (key, value) in options {
+                    validate_sort_option(field, key, raw, object_number)?;
+                    // Valid reductions unsupported by Surch have a capability
+                    // error, not a malformed token with a source location.
+                    if key == "mode" {
+                        if let Some(mode @ ("avg" | "sum" | "median")) = value.as_str() {
+                            return Err(OpenSearchError::request(
+                                StatusCode::BAD_REQUEST,
+                                "parsing_exception",
+                                format!("sort mode [{mode}] is not supported by Surch"),
+                                None,
+                            ));
+                        }
+                    }
+                    apply_sort_option(&mut clause, key, value).map_err(|error| {
+                        match sort_option_member(raw, object_number, key) {
+                            Some(m) => OpenSearchError::located(
+                                &error.error.error_type,
+                                error.error.reason,
+                                m.line,
+                                m.col,
+                            ),
+                            None => error,
+                        }
+                    })?;
                 }
             }
-            let order = parse_sort_order(body)?;
-            // CPU Lot 3a: the per-clause options ES reads next to `order`
-            // (`SortBuilder.fromXContent`) are kept in the clause — a
-            // parsed-away option cannot be proven unobservable.
-            Ok(SortClause {
-                field,
-                order,
-                missing: parse_sort_missing(body)?,
-                mode: parse_sort_mode(body)?,
-                unmapped_type: body
-                    .get("unmapped_type")
-                    .map(|v| sort_string(v, "unmapped_type").map(str::to_owned))
-                    .transpose()?,
-                numeric_type: body
-                    .get("numeric_type")
-                    .map(parse_numeric_type)
-                    .transpose()?,
-                format: body
-                    .get("format")
-                    .map(|v| sort_string(v, "format").map(str::to_owned))
-                    .transpose()?,
-            })
+            Some(value) => clause.order = parse_sort_order(value)?,
+            None => {}
         }
-        _ => Err(OpenSearchError::new(
-            StatusCode::BAD_REQUEST,
-            "parsing_exception",
-            "`sort` entries must be strings or objects",
-        )),
+        clauses.push(clause);
     }
+    Ok(clauses)
+}
+
+fn apply_sort_option(
+    clause: &mut SortClause,
+    key: &str,
+    value: &Value,
+) -> Result<(), OpenSearchError> {
+    match key {
+        "order" => clause.order = parse_sort_order(value)?,
+        "mode" => clause.mode = Some(parse_sort_mode(value)?),
+        "missing" => clause.missing = parse_sort_missing(value)?,
+        "unmapped_type" => clause.unmapped_type = Some(sort_string(value, key)?.to_owned()),
+        "numeric_type" => clause.numeric_type = Some(parse_numeric_type(value)?),
+        "format" => clause.format = Some(sort_string(value, key)?.to_owned()),
+        _ => unreachable!("validated sort option"),
+    }
+    Ok(())
+}
+
+fn sort_option_member(
+    raw: &str,
+    object_number: usize,
+    key: &str,
+) -> Option<crate::json_locate::Member> {
+    let mut in_sort = false;
+    let mut current = 0;
+    for member in crate::json_locate::members(raw)? {
+        match member.depth {
+            1 => in_sort = member.key == "sort",
+            2 if in_sort => current += 1,
+            3 if in_sort && current == object_number && member.key == key => return Some(member),
+            _ => {}
+        }
+    }
+    None
 }
 
 fn sort_string<'a>(value: &'a Value, option: &str) -> Result<&'a str, OpenSearchError> {
@@ -11313,7 +11354,12 @@ fn validate_sort_conversion(
 }
 
 /// ES 7.17 FieldSortBuilder and ScoreSortBuilder register separate ObjectParsers.
-fn validate_sort_option(field: &str, key: &str, raw: &str) -> Result<(), OpenSearchError> {
+fn validate_sort_option(
+    field: &str,
+    key: &str,
+    raw: &str,
+    object_number: usize,
+) -> Result<(), OpenSearchError> {
     let (parser, supported): (_, &[&str]) = if field == "_score" {
         ("_score", &["order"])
     } else {
@@ -11340,22 +11386,7 @@ fn validate_sort_option(field: &str, key: &str, raw: &str) -> Result<(), OpenSea
             None,
         ));
     }
-    let location = crate::json_locate::members(raw).and_then(|members| {
-        let mut in_sort = false;
-        for member in members {
-            if member.depth == 1 {
-                in_sort = member.key == "sort";
-            }
-            if in_sort
-                && member.depth == 3
-                && member.parent_key.as_deref() == Some(field)
-                && member.key == key
-            {
-                return Some(member.key_location);
-            }
-        }
-        None
-    });
+    let location = sort_option_member(raw, object_number, key).map(|member| member.key_location);
     let prefix = location.map_or_else(String::new, |(line, col)| format!("[{line}:{col}] "));
     let suggestion = es_did_you_mean(key, supported);
     Err(OpenSearchError::request(
@@ -11386,28 +11417,7 @@ fn parse_sort_field_name(field: &str) -> Result<String, OpenSearchError> {
 }
 
 fn parse_sort_order(value: &Value) -> Result<SortOrder, OpenSearchError> {
-    let order_string = match value {
-        Value::String(text) => text.clone(),
-        Value::Object(object) => match object.get("order") {
-            Some(Value::String(text)) => text.clone(),
-            Some(_) => {
-                return Err(OpenSearchError::new(
-                    StatusCode::BAD_REQUEST,
-                    "parsing_exception",
-                    "`sort.order` must be a string",
-                ));
-            }
-            None => "asc".to_owned(),
-        },
-        _ => {
-            return Err(OpenSearchError::new(
-                StatusCode::BAD_REQUEST,
-                "parsing_exception",
-                "`sort` order must be a string or object",
-            ));
-        }
-    };
-    match order_string.as_str() {
+    match sort_string(value, "order")? {
         "asc" => Ok(SortOrder::Asc),
         "desc" => Ok(SortOrder::Desc),
         // ES `SortOrder.fromString`: `valueOf(op.toUpperCase(Locale.ROOT))`.
@@ -11440,13 +11450,7 @@ fn parse_track_scores(value: &Value) -> Result<bool, OpenSearchError> {
 /// ES `sort.missing`: the `_first` / `_last` sentinels, or a custom value
 /// the absent document is ordered as (ES reads it with the field's doc
 /// value format, i.e. a JSON scalar).
-fn parse_sort_missing(value: &Value) -> Result<SortMissing, OpenSearchError> {
-    let Some(object) = value.as_object() else {
-        return Ok(SortMissing::Last);
-    };
-    let Some(missing) = object.get("missing") else {
-        return Ok(SortMissing::Last);
-    };
+fn parse_sort_missing(missing: &Value) -> Result<SortMissing, OpenSearchError> {
     match missing {
         Value::String(text) if text == "_first" => Ok(SortMissing::First),
         Value::String(text) if text == "_last" => Ok(SortMissing::Last),
@@ -11464,13 +11468,7 @@ fn parse_sort_missing(value: &Value) -> Result<SortMissing, OpenSearchError> {
 /// ES `sort.mode` (`SortMode.fromString`): `min` and `max` are the two
 /// Surch reduces a multi-valued key with; the aggregate modes are refused
 /// instead of silently answered with the default order.
-fn parse_sort_mode(value: &Value) -> Result<Option<SortMode>, OpenSearchError> {
-    let Some(object) = value.as_object() else {
-        return Ok(None);
-    };
-    let Some(mode) = object.get("mode") else {
-        return Ok(None);
-    };
+fn parse_sort_mode(mode: &Value) -> Result<SortMode, OpenSearchError> {
     let text = mode.as_str().ok_or_else(|| {
         OpenSearchError::new(
             StatusCode::BAD_REQUEST,
@@ -11479,14 +11477,8 @@ fn parse_sort_mode(value: &Value) -> Result<Option<SortMode>, OpenSearchError> {
         )
     })?;
     match text {
-        "min" => Ok(Some(SortMode::Min)),
-        "max" => Ok(Some(SortMode::Max)),
-        "avg" | "sum" | "median" => Err(OpenSearchError::request(
-            StatusCode::BAD_REQUEST,
-            "parsing_exception",
-            format!("sort mode [{text}] is not supported by Surch"),
-            None,
-        )),
+        "min" => Ok(SortMode::Min),
+        "max" => Ok(SortMode::Max),
         // `SortMode.fromString`: `IllegalArgumentException: Unsupported
         // sort mode: [x]`.
         unknown => Err(OpenSearchError::request(

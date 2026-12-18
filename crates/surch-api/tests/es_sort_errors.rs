@@ -571,3 +571,38 @@ async fn rejected_sections_have_stable_es_errors() {
         assert_eq!(body["error"]["root_cause"][0]["reason"], reason, "{body}");
     }
 }
+
+#[tokio::test]
+async fn sort_errors_follow_option_and_clause_order() {
+    let router = deces_router().await;
+    for (request, expected) in [
+        (
+            r#"{"sort":[{"NOM":{"order":"bogus","bogus":1}}]}"#,
+            "No enum constant org.elasticsearch.search.sort.SortOrder.BOGUS",
+        ),
+        (
+            r#"{"sort":[{"NOM":{"bogus":1,"order":"bogus"}}]}"#,
+            "[1:18] [field_sort] unknown field [bogus]",
+        ),
+        (
+            r#"{"sort":["_score",{"NOM":{"order":"asc"}},{"NOM":{
+  "order":"bogus"}}]}"#,
+            "No enum constant org.elasticsearch.search.sort.SortOrder.BOGUS",
+        ),
+    ] {
+        let (status, body) = call(
+            &router,
+            Method::POST,
+            "/deces/_search",
+            "application/json",
+            request.into(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["reason"], expected, "{body}");
+        if request.contains('\n') {
+            assert_eq!(body["error"]["line"], 2);
+            assert_eq!(body["error"]["col"], 11);
+        }
+    }
+}
