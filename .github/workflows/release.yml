@@ -1,27 +1,3 @@
-# Surch release pipeline.
-#
-# Triggers on `v*.*.*` tag pushes. cargo-dist plans + builds the five
-# release targets (linux gnu/musl x86_64 + aarch64, darwin x86_64 +
-# aarch64); each archive is then signed with minisign, attached to a
-# GitHub release alongside a CycloneDX SBOM, and the multi-arch OCI
-# image is built, pushed to ghcr.io, cosign-signed (keyless OIDC) and
-# SBOM-attested.
-#
-# Layering:
-#   dist-plan       → emits the build matrix from cargo-dist metadata
-#   dist-build      → builds + archives per-target (matrix fanned out)
-#   publish-release → minisign each archive, build CycloneDX SBOM,
-#                     softprops/action-gh-release uploads everything
-#   publish-image   → multi-arch image + cosign sign by digest +
-#                     CycloneDX SBOM attestation against that digest
-#
-# Static binary signing uses minisign (passphrase-protected Ed25519
-# key, secret `MINISIGN_PRIVATE_KEY` base64-encoded + passphrase in
-# `MINISIGN_PASSWORD`); the public verification key `surch.pub` is
-# committed at the repo root and documented in README.md so downstream
-# consumers can run `minisign -Vm <artifact> -p surch.pub`. Cosign is
-# reserved for the OCI image (keyless OIDC via Sigstore).
-
 name: release
 
 on:
@@ -30,12 +6,15 @@ on:
       - 'v[0-9]+.[0-9]+.[0-9]+'
       - 'v[0-9]+.[0-9]+.[0-9]+-*'
 
+concurrency: release-${{ github.ref }}
+
 permissions:
   contents: write       # create release + upload assets
   packages: write       # push image to ghcr.io
   id-token: write       # OIDC token for cosign keyless signing
 
 env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/surch
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   RUSTFLAGS: -D warnings
@@ -207,12 +186,43 @@ jobs:
           fi
           ls -la "dist/surch-sbom-${GITHUB_REF_NAME}.cdx.json"
 
-      - name: Upload SBOM artifact for downstream jobs
-        uses: actions/upload-artifact@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
         with:
-          name: sbom-cyclonedx
-          path: dist/surch-sbom-*.cdx.json
-          retention-days: 7
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: sigstore/cosign-installer@v3
+        with:
+          cosign-release: 'v2.4.1'
+
+      - name: Resolve the commit index and record the release manifest
+        run: |
+          set -euo pipefail
+          digest=$(docker buildx imagetools inspect --format '{{json .Manifest}}' "$IMAGE:sha-$GITHUB_SHA" |
+            jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))')
+          jq -n --arg tag "$GITHUB_REF_NAME" --arg commit "$GITHUB_SHA" \
+            --arg image "$IMAGE" --arg digest "$digest" \
+            '{tag: $tag, commit: $commit, image: $image, digest: $digest}' > dist/release-manifest.json
+
+      - name: Sign, attest and promote the same index without rebuilding
+        run: |
+          set -euo pipefail
+          ref="$IMAGE@$(jq -er .digest dist/release-manifest.json)"
+          version="$IMAGE:${GITHUB_REF_NAME#v}"
+          cosign sign --yes "$ref"
+          cosign attest --yes --predicate "dist/surch-sbom-$GITHUB_REF_NAME.cdx.json" --type cyclonedx "$ref"
+          # Never overwrite a different index, even on a rerun.
+          if existing=$(docker buildx imagetools inspect --format '{{json .Manifest}}' "$version" 2>&1); then
+            test "$ref" = "$IMAGE@$(jq -er .digest <<<"$existing")"
+          elif grep -Eqi 'manifest unknown|not found' <<<"$existing"; then
+            docker buildx imagetools create --tag "$version" "$ref"
+          else
+            echo "$existing" >&2
+            exit 1
+          fi
+          published=$(docker buildx imagetools inspect --format '{{json .Manifest}}' "$version" | jq -er .digest)
+          test "$ref" = "$IMAGE@$published"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -221,89 +231,9 @@ jobs:
           generate_release_notes: true
           files: |
             dist/*.tar.xz
-            dist/*.zip
             dist/*.minisig
             dist/*.sha256
             dist/SHA256SUMS
             dist/surch-sbom-*.cdx.json
+            dist/release-manifest.json
             surch.pub
-
-  publish-image:
-    name: publish-docker-image
-    runs-on: ubuntu-22.04
-    needs: [dist-build, publish-release]
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Download SBOM artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: sbom-cyclonedx
-          path: dist
-
-      - name: Set up Docker buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Authenticate to ghcr.io
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Derive image metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/${{ github.repository_owner }}/surch
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
-            type=sha,prefix=sha-,format=long
-
-      - name: Build + push multi-arch image
-        id: build
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: ./Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      - name: Install cosign
-        uses: sigstore/cosign-installer@v3
-        with:
-          cosign-release: 'v2.4.1'
-
-      - name: Sign image by digest (keyless OIDC)
-        env:
-          COSIGN_EXPERIMENTAL: '1'
-          IMAGE: ghcr.io/${{ github.repository_owner }}/surch
-          DIGEST: ${{ steps.build.outputs.digest }}
-        run: |
-          set -euo pipefail
-          # Signing the immutable digest covers every tag pushed by
-          # docker/metadata-action: they all resolve to the same manifest.
-          cosign sign --yes "${IMAGE}@${DIGEST}"
-
-      - name: Attest CycloneDX SBOM against image digest
-        env:
-          COSIGN_EXPERIMENTAL: '1'
-          IMAGE: ghcr.io/${{ github.repository_owner }}/surch
-          DIGEST: ${{ steps.build.outputs.digest }}
-        run: |
-          set -euo pipefail
-          SBOM="dist/surch-sbom-${GITHUB_REF_NAME}.cdx.json"
-          if [ ! -f "${SBOM}" ]; then
-            echo "SBOM ${SBOM} missing — publish-release must have produced it" >&2
-            exit 1
-          fi
-          cosign attest --yes \
-            --predicate "${SBOM}" \
-            --type cyclonedx \
-            "${IMAGE}@${DIGEST}"

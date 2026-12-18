@@ -1,93 +1,73 @@
 name: docker-build
 
-# Builds the Surch container images and pushes them to ghcr.io.
-# - pushes to `main` (hardcoded in the trigger below while the tag rules use
-#   `{{is_default_branch}}`, so both name the same branch) publish the moving
-#   `dev` (runtime) and `bench-dev` (bench driver) tags next to the
-#   `sha-<full sha>` / `bench-sha-<full sha>` tags that consumers pin; manual
-#   `workflow_dispatch` runs publish `sha-*`, plus `dev` / `bench-dev` when
-#   dispatched on `main`;
-# - version tags `v*.*.*` publish the prod tags: `latest` + semver for the
-#   runtime, `bench-latest` + `bench-<semver>` for the bench driver.
-# `sha-<full sha>` has more than one writer: this workflow on `main` pushes and
-# manual runs, and release.yml on version tags, where it republishes the same
-# tag on the multi-arch, cosign-signed runtime image. Those tags are immutable
-# by convention only, not by any registry policy, so a consumer that needs
-# strict immutability pins the manifest digest instead.
-# Independent from release.yml (which uses cargo-dist for
-# multi-target binary distribution) so the image ships even when the
-# cargo-dist workflow needs migration.
-
+# Sole builder. Version tags promote an existing index in release.yml.
 on:
   push:
-    branches:
-      - main
-    tags:
-      - "v*.*.*"
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
   packages: write
 
+concurrency: docker-build-${{ github.sha }}
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/surch
+
 jobs:
   build:
-    runs-on: ubuntu-22.04
+    if: github.ref_type == 'branch'
+    runs-on: ubuntu-24.04
+    outputs:
+      runtime: ${{ steps.runtime.outputs.digest }}
+      driver: ${{ steps.driver.outputs.digest }}
     steps:
       - uses: actions/checkout@v4
-
-      - name: Set up Docker buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Authenticate to ghcr.io
-        uses: docker/login-action@v3
+      - run: scripts/check-dockerfile-pins.sh
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Derive image tags
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/${{ github.repository_owner }}/surch
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=sha,prefix=sha-,format=long
-            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
-            type=raw,value=dev,enable={{is_default_branch}}
-
-      - name: Derive bench driver image tags
-        id: bench-meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/${{ github.repository_owner }}/surch
-          tags: |
-            type=semver,pattern=bench-{{version}}
-            type=semver,pattern=bench-{{major}}.{{minor}}
-            type=sha,prefix=bench-sha-,format=long
-            type=raw,value=bench-latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
-            type=raw,value=bench-dev,enable={{is_default_branch}}
-
       - name: Build and push runtime
+        id: runtime
         uses: docker/build-push-action@v6
         with:
           context: .
           target: runtime
+          platforms: linux/amd64,linux/arm64
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          tags: ${{ env.IMAGE }}:sha-${{ github.sha }}
+          labels: org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=runtime
+          cache-to: type=gha,scope=runtime,mode=max
 
       - name: Build and push bench driver
+        id: driver
         uses: docker/build-push-action@v6
         with:
           context: .
           target: bench-driver
           push: true
-          tags: ${{ steps.bench-meta.outputs.tags }}
-          labels: ${{ steps.bench-meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          tags: ${{ env.IMAGE }}:bench-sha-${{ github.sha }}
+          cache-from: type=gha,scope=driver
+          cache-to: type=gha,scope=driver,mode=max
+
+  smoke:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    container:
+      image: ghcr.io/${{ github.repository_owner }}/surch@${{ needs.build.outputs.driver }}
+    services:
+      runtime:
+        image: ghcr.io/${{ github.repository_owner }}/surch@${{ needs.build.outputs.runtime }}
+    steps:
+      - name: Check driver tools and probe the runtime by digest
+        run: |
+          set -eu
+          b1_oracle --help
+          curl --retry 10 --retry-connrefused -fsS http://runtime:7700/_cluster/health | jq -e '.status'
