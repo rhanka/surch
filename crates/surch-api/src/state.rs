@@ -6533,6 +6533,9 @@ impl AppState {
             store.persist_index(index)?;
             return store.persist_aliases();
         }
+        if let Some(data_dir) = &store.data_dir {
+            data_dir.ensure_writable()?;
+        }
         let previous = store.aliases.clone();
         create_index_if_missing(
             &mut store,
@@ -10409,6 +10412,7 @@ impl InMemoryIndex {
     /// [`Self::finalize_terms_for_refresh`] (or the index is brand new), so
     /// the overlays are drained and the term dictionaries materialized.
     fn persist(&mut self, data_dir: &DataDir, name: &str) -> Result<(), PersistError> {
+        data_dir.ensure_writable()?;
         // Writes not yet sealed (e.g. `create_index` replayed on an index
         // with un-refreshed documents): seal them exactly as `_refresh`
         // would, so postings, id maps and `_source` describe the same
@@ -10819,6 +10823,7 @@ impl AppState {
     pub fn open_with_data_dir(root: &std::path::Path) -> Result<Self, PersistError> {
         let data_dir = Arc::new(DataDir::open(root)?);
         data_dir.sweep_orphans()?;
+        let mut aliases = data_dir.recover_catalog()?;
         let mut store = MemoryStore {
             data_dir: Some(Arc::clone(&data_dir)),
             ..MemoryStore::default()
@@ -10833,7 +10838,6 @@ impl AppState {
             let (name, index) = InMemoryIndex::open_persisted(&dir, full_verification_enabled())?;
             store.indices.insert(name, index);
         }
-        let mut aliases = data_dir.read_aliases()?;
         aliases.retain(|_, targets| {
             targets.retain(|index, _| store.indices.contains_key(index));
             !targets.is_empty()
@@ -11144,9 +11148,7 @@ impl AppState {
     ///    hash-checked, structure validated), `patch_settings` is applied
     ///    to its settings (ES `index_settings`) and the result committed
     ///    there as a new generation;
-    /// 3. under the store write lock: conflicts re-checked, one `rename`
-    ///    into `indices/` (the commit point, a crash before it leaves only
-    ///    `tmp/` garbage), reopen, aliases added and committed.
+    /// 3. journal the target and commit its transaction ID with the aliases.
     ///
     /// Returns the live document count.
     pub fn install_restored_index(
@@ -11217,7 +11219,8 @@ impl AppState {
                 .insert(target.to_owned(), definition);
         }
         let index = if let Some(data_dir) = &store.data_dir {
-            let staging = &index.persist.as_ref().expect("staged restore").dir;
+            let staging = index.persist.as_ref().expect("staged restore").dir.clone();
+            drop(index);
             let final_dir = data_dir.index_dir(target);
             if final_dir
                 .try_exists()
@@ -11229,32 +11232,40 @@ impl AppState {
                 )
                 .into());
             }
-            std::fs::rename(staging, &final_dir)
-                .map_err(|error| PersistError::io(&final_dir, error))?;
-            drop(index);
-            // After rename, roll back on any I/O failure so a retry can
-            // use the same name. Do not expose either change in memory yet.
+            #[cfg(test)]
+            crash_at("staged");
+            let id = data_dir.begin_restore(target)?;
+            #[cfg(test)]
+            crash_at("intent");
             let opened = (|| {
+                std::fs::rename(&staging, &final_dir)
+                    .map_err(|error| PersistError::io(&final_dir, error))?;
+                #[cfg(test)]
+                crash_at("renamed");
                 fsync_dir(&data_dir.indices_dir())?;
-                let (_, index) = InMemoryIndex::open_persisted(&final_dir, false)?;
-                if next_aliases != store.aliases {
-                    data_dir.write_aliases(&next_aliases)?;
-                }
-                Ok::<_, PersistError>(index)
+                fsync_dir(staging.parent().expect("staging parent"))?;
+                #[cfg(test)]
+                crash_at("synced");
+                let (_, opened) = InMemoryIndex::open_persisted(&final_dir, false)?;
+                #[cfg(test)]
+                crash_at("opened");
+                data_dir.commit_aliases(&next_aliases, &id)?;
+                #[cfg(test)]
+                crash_at("committed");
+                Ok::<_, PersistError>(opened)
             })();
-            match opened {
-                Ok(index) => index,
-                Err(error) => {
-                    data_dir.remove_index_dir(target)?;
-                    return Err(error.into());
-                }
-            }
+            // Preserve the publication error. A failed cleanup leaves the
+            // journal for recovery and fences further persistent changes.
+            let _ = data_dir.finish_restore(target, opened.is_ok());
+            opened?
         } else {
             index
         };
         let live = u64::from(index.live_count);
         store.indices.insert(target.to_owned(), index);
         store.aliases = next_aliases;
+        #[cfg(test)]
+        crash_at("published");
         drop(store);
         self.invalidate_search_cache(target);
         refresh_memory_gauges(self, target);
@@ -11944,5 +11955,86 @@ mod write_store_for_tests {
             "read back once readable"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn crash_at(step: &str) {
+    if std::env::var("SURCH_TEST_CRASH_AT").as_deref() == Ok(step) {
+        std::process::exit(86);
+    }
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn restore(app: &AppState) {
+        app.restore_logical_index(
+            "new",
+            IndexMapping::default(),
+            json!({}),
+            BTreeMap::from([("archive".into(), json!({}))]),
+            vec![("1".into(), json!({"v":1}))],
+        )
+        .unwrap();
+    }
+
+    fn crash_and_reopen(test: &str, step: &str, verify: impl FnOnce(&AppState)) {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("state::publication_tests::{test}")])
+            .env("SURCH_TEST_CRASH_AT", step)
+            .env("SURCH_TEST_DATA_DIR", &root)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(86), "{step}");
+        let app = AppState::open_with_data_dir(&root).unwrap();
+        assert!(!root.join("PENDING").exists());
+        assert!(!std::fs::read_dir(root.join("tmp")).unwrap().any(|e| e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("restore-")));
+        verify(&app);
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restore_crash() {
+        if let Some(root) = std::env::var_os("SURCH_TEST_DATA_DIR") {
+            let app = AppState::open_with_data_dir(std::path::Path::new(&root)).unwrap();
+            app.create_index(
+                "old",
+                None,
+                json!({}),
+                BTreeMap::from([("live".into(), json!({}))]),
+            );
+            restore(&app);
+            panic!("missed fault");
+        }
+        for step in [
+            "staged",
+            "intent",
+            "renamed",
+            "synced",
+            "opened",
+            "committed",
+            "published",
+        ] {
+            crash_and_reopen("restore_crash", step, |app| {
+                assert_eq!(app.indices_for_alias("live"), ["old"]);
+                let committed = matches!(step, "committed" | "published");
+                assert_eq!(app.index_exists("new"), committed, "{step}");
+                assert_eq!(app.alias_exists("archive"), committed, "{step}");
+                if !committed {
+                    restore(app);
+                }
+                assert_eq!(app.indices_for_alias("archive"), ["new"]);
+                assert_eq!(app.document_count("new"), 1);
+            });
+        }
     }
 }

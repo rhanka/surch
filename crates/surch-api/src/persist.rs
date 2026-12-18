@@ -11,6 +11,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::Value;
 use surch_index::document_index::{PersistedSegment, SegmentPersistCache};
@@ -82,6 +83,9 @@ const ALIASES_KIND: [u8; 4] = *b"ALIA";
 
 pub(crate) const MANIFEST_NAME: &str = "MANIFEST";
 pub(crate) const SOURCE_NAME: &str = "source.dat";
+const CATALOG_VERSION: u32 = 2;
+const PENDING: &str = "PENDING";
+type Aliases = BTreeMap<String, BTreeMap<String, Value>>;
 const ALIASES_NAME: &str = "ALIASES";
 const LOCK_NAME: &str = "LOCK";
 const INDICES_DIR: &str = "indices";
@@ -100,6 +104,7 @@ pub const DATA_DIR_ENV: &str = "SURCH_DATA_DIR";
 pub struct DataDir {
     root: PathBuf,
     _lock: File,
+    recovery_required: AtomicBool,
 }
 
 impl DataDir {
@@ -132,6 +137,7 @@ impl DataDir {
         Ok(Self {
             root: root.to_path_buf(),
             _lock: lock,
+            recovery_required: AtomicBool::new(false),
         })
     }
 
@@ -225,7 +231,7 @@ impl DataDir {
     /// the process dies in between).
     pub(crate) fn remove_index_dir(&self, name: &str) -> Result<()> {
         let dir = self.index_dir(name);
-        if !dir.exists() {
+        if !dir.try_exists().map_err(|e| PersistError::io(&dir, e))? {
             return Ok(());
         }
         let nanos = std::time::SystemTime::now()
@@ -241,16 +247,68 @@ impl DataDir {
         fs::remove_dir_all(&graveyard).map_err(|source| PersistError::io(&graveyard, source))
     }
 
-    pub(crate) fn write_aliases(
-        &self,
-        aliases: &BTreeMap<String, BTreeMap<String, Value>>,
-    ) -> Result<()> {
+    // A failed directory sync after rename has an ambiguous outcome.
+    // Freeze durable mutations until reopen can resolve the journal.
+    pub(crate) fn ensure_writable(&self) -> Result<()> {
+        if self.recovery_required.load(Ordering::Acquire) {
+            return Err(PersistError::corrupt(
+                &self.root,
+                "catalog recovery requires restart",
+            ));
+        }
+        Ok(())
+    }
+
+    fn require_recovery(&self, error: &PersistError) {
+        self.recovery_required.store(true, Ordering::Release);
+        tracing::error!(%error, "catalog recovery requires restart");
+    }
+
+    // Catalog writers serialize the entire transaction. A durable undo
+    // record precedes the directory rename. Only ALIASES commits its UUID.
+    pub(crate) fn begin_restore(&self, target: &str) -> Result<String> {
+        self.ensure_writable()?;
+        let id = uuid::Uuid::new_v4().to_string();
+        atomic_replace_framed(&self.root, PENDING, *b"PEND", FORMAT_VERSION, |out| {
+            out.put_str(&id)?;
+            out.put_str(target)
+        })
+        .inspect_err(|e| self.require_recovery(e))?;
+        Ok(id)
+    }
+
+    pub(crate) fn finish_restore(&self, target: &str, committed: bool) -> Result<()> {
+        self.ensure_writable()?;
+        let result = (|| {
+            if !committed {
+                self.remove_index_dir(target)?;
+            }
+            let path = self.root.join(PENDING);
+            fs::remove_file(&path).map_err(|e| PersistError::io(path, e))?;
+            fsync_dir(&self.root)
+        })();
+        result.inspect_err(|e| self.require_recovery(e))
+    }
+
+    pub(crate) fn write_aliases(&self, aliases: &Aliases) -> Result<()> {
+        self.commit_aliases(aliases, "")
+    }
+
+    pub(crate) fn commit_aliases(&self, aliases: &Aliases, transaction: &str) -> Result<()> {
+        self.ensure_writable()?;
         atomic_replace_framed(
             &self.root,
             ALIASES_NAME,
             ALIASES_KIND,
-            FORMAT_VERSION,
+            if transaction.is_empty() {
+                FORMAT_VERSION
+            } else {
+                CATALOG_VERSION
+            },
             |out| {
+                if !transaction.is_empty() {
+                    out.put_str(transaction)?;
+                }
                 out.put_u64(aliases.len() as u64)?;
                 for (alias, targets) in aliases {
                     out.put_str(alias)?;
@@ -263,15 +321,48 @@ impl DataDir {
                 Ok(())
             },
         )
+        .inspect_err(|e| {
+            // atomic_replace_framed reports the parent for a post-rename fsync error.
+            if matches!(e, PersistError::Io { path, .. } if path == &self.root) {
+                self.require_recovery(e);
+            }
+        })
         .map(|_| ())
     }
 
-    pub(crate) fn read_aliases(&self) -> Result<BTreeMap<String, BTreeMap<String, Value>>> {
-        let path = self.root.join(ALIASES_NAME);
-        if !path.exists() {
-            return Ok(BTreeMap::new());
+    pub(crate) fn recover_catalog(&self) -> Result<Aliases> {
+        let (aliases, committed) = self.read_aliases()?;
+        let path = self.root.join(PENDING);
+        if path.try_exists().map_err(|e| PersistError::io(&path, e))? {
+            let mut input = FramedReader::open(&path, *b"PEND", FORMAT_VERSION)?;
+            let id = input.get_str()?;
+            let target = input.get_str()?;
+            input.finish()?;
+            self.finish_restore(&target, id == committed)?;
         }
-        let mut input = FramedReader::open(&path, ALIASES_KIND, FORMAT_VERSION)?;
+        Ok(aliases)
+    }
+
+    fn read_aliases(&self) -> Result<(Aliases, String)> {
+        let path = self.root.join(ALIASES_NAME);
+        if !path.try_exists().map_err(|e| PersistError::io(&path, e))? {
+            return Ok((BTreeMap::new(), String::new()));
+        }
+        let (mut input, transaction) =
+            match FramedReader::open(&path, ALIASES_KIND, CATALOG_VERSION) {
+                Ok(mut reader) => {
+                    let id = reader.get_str()?;
+                    (reader, id)
+                }
+                Err(PersistError::VersionMismatch {
+                    found: FORMAT_VERSION,
+                    ..
+                }) => (
+                    FramedReader::open(&path, ALIASES_KIND, FORMAT_VERSION)?,
+                    String::new(),
+                ),
+                Err(error) => return Err(error),
+            };
         let count = input.get_count(8)?;
         let mut aliases = BTreeMap::new();
         for _ in 0..count {
@@ -285,7 +376,7 @@ impl DataDir {
             aliases.insert(alias, targets);
         }
         input.finish()?;
-        Ok(aliases)
+        Ok((aliases, transaction))
     }
 }
 
