@@ -547,3 +547,29 @@ async fn review_missing_context_matches_es_861() {
         "failed_shards":[{"shard":-1,"index":null,"reason":cause}],"caused_by":cause},"status":404})
     );
 }
+
+#[tokio::test]
+async fn review_clear_validates_entire_list_before_freeing() {
+    let router = app_router();
+    seed_five_docs(&router).await;
+    let id = open(&router, "1m", 200).await;
+    for bad in ["abc", "AA==", "invalid!", "invalid"] {
+        let response = call(
+            &router,
+            Method::DELETE,
+            "/_search/scroll",
+            json!({"scroll_id":[id["_scroll_id"],bad]}),
+            400,
+        )
+        .await;
+        assert_eq!(response["error"]["reason"], "Cannot parse scroll id");
+    }
+    call(
+        &router,
+        Method::POST,
+        "/_search/scroll",
+        json!({"scroll_id":id["_scroll_id"]}),
+        200,
+    )
+    .await;
+}
