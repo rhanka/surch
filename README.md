@@ -92,42 +92,19 @@ Every feature starts from an upstream reference and a golden parity test:
 
 ## Verifying releases
 
-The Surch OCI image published to `ghcr.io/rhanka/surch` is signed via
-[cosign](https://github.com/sigstore/cosign) keyless OIDC from the
-`release.yml` GitHub Actions workflow. No static keys are involved; the
-signature is anchored to the image digest in the Sigstore transparency log.
-
-Verify a published tag with cosign 2.x:
+Use the [release runbook](docs/ops/release-verification.md) to verify
+the exact version and deploy the verified image digest. Obtain the
+maintainer's minisign public key independently first. The checked-in
+placeholder blocks production releases.
 
 ```bash
-cosign verify ghcr.io/rhanka/surch:<tag> \
-  --certificate-identity-regexp 'https://github.com/rhanka/surch/.github/workflows/release\.yml@.*' \
-  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+scripts/verify-release.sh v1.2.3
 ```
 
-`<tag>` can be any tag produced by the release workflow (semver
-`X.Y.Z`, short `X.Y`, major `X`, or `sha-<full sha>`). All tags resolve to
-the same signed manifest digest.
-
-### Static binaries (minisign)
-
-The static binaries produced by `cargo-dist` (linux gnu/musl x86_64 +
-aarch64, darwin x86_64 + aarch64) are signed with
-[minisign](https://jedisct1.github.io/minisign/). Each archive is
-published next to its `.minisig` signature on the GitHub release page.
-The public verification key lives at the repo root in `surch.pub` and
-is also attached to every release as an asset.
-
-Verify a downloaded archive:
-
-```bash
-# Extract the archive you want to verify, then:
-minisign -Vm surch-api-<ver>-<triple>.tar.xz -p surch.pub
-```
-
-`minisign -Vm` exits 0 only if the signature is valid for the file
-content and was produced by the holder of the matching private key
-(stored as a GitHub Actions secret, never present in this repository).
+The full check covers the five server archives, signed checksums,
+manifest, keyless cosign signature and CycloneDX attestation. The SBOM
+describes Cargo dependencies for `surch-api` across targets. Base image
+packages have separate attestations.
 
 ## License
 

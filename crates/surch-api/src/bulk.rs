@@ -77,8 +77,8 @@ pub enum BulkItemStatus {
     Error {
         #[serde(rename = "_index", skip_serializing_if = "Option::is_none")]
         index: Option<String>,
-        #[serde(rename = "_type")]
-        doc_type: &'static str,
+        #[serde(rename = "_type", skip_serializing_if = "Option::is_none")]
+        doc_type: Option<&'static str>,
         #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
         id: Option<Option<String>>,
         status: u16,
@@ -240,7 +240,11 @@ fn apply_bulk_operations(
 
     let write_results = state.apply_conditional_document_writes(writes);
     for ((position, kind), result) in positions.into_iter().zip(write_results) {
-        items[position] = Some(bulk_item_from_write_result(kind, result));
+        items[position] = Some(bulk_item_from_write_result(
+            kind,
+            result,
+            state.document_type(),
+        ));
     }
 
     let items = items
@@ -321,7 +325,7 @@ fn prepare_bulk_items(
     let mut errors = Vec::new();
     for item in operations {
         match item {
-            Ok(operation) => match resolve_bulk_request(operation) {
+            Ok(operation) => match resolve_bulk_request(operation, state.document_type()) {
                 Ok(request) => {
                     errors.extend(validation_errors(
                         request.validation_kind(),
@@ -334,7 +338,10 @@ fn prepare_bulk_items(
                 Err(item) => requests.push(Err(item)),
             },
             Err(parse_error) => {
-                requests.push(Err(bulk_response_item_for_parse_error(parse_error)));
+                requests.push(Err(bulk_response_item_for_parse_error(
+                    parse_error,
+                    state.document_type(),
+                )));
             }
         }
     }
@@ -354,9 +361,10 @@ fn prepare_bulk_items(
 /// Resolve one parsed operation into the request it describes: its write
 /// parameters, and for an `_update` the parsed body (the only action whose
 /// body can still make the request shape invalid).
-fn resolve_bulk_request(
-    operation: &BulkOperation,
-) -> Result<BulkItemRequest<'_>, BulkResponseItem> {
+fn resolve_bulk_request<'a>(
+    operation: &'a BulkOperation,
+    doc_type: Option<&'static str>,
+) -> Result<BulkItemRequest<'a>, BulkResponseItem> {
     let (kind, index, id, parameters, source) = match operation {
         BulkOperation::Index {
             index,
@@ -418,6 +426,7 @@ fn resolve_bulk_request(
             }
             Err(reason) => {
                 return Err(kind.wrap(item_status_with_error(
+                    doc_type,
                     index,
                     id,
                     400,
@@ -501,6 +510,7 @@ fn resolve_bulk_target(
 ) -> Result<String, BulkItemStatus> {
     let Some(index) = index else {
         return Err(item_status_with_error(
+            state.document_type(),
             None,
             id,
             400,
@@ -509,13 +519,21 @@ fn resolve_bulk_target(
         ));
     };
     state.resolve_write_target(index).map_err(|reason| {
-        item_status_with_error(Some(index), id, 400, "illegal_argument_exception", &reason)
+        item_status_with_error(
+            state.document_type(),
+            Some(index),
+            id,
+            400,
+            "illegal_argument_exception",
+            &reason,
+        )
     })
 }
 
 fn bulk_item_from_write_result(
     kind: BulkActionKind,
     result: DocumentWriteResult,
+    doc_type: Option<&'static str>,
 ) -> BulkResponseItem {
     let status = match result {
         DocumentWriteResult::Applied {
@@ -524,12 +542,19 @@ fn bulk_item_from_write_result(
             outcome,
             revision,
         } => BulkItemStatus::Write {
-            document: DocumentResponse::new(index, id, outcome, revision),
+            document: DocumentResponse::new(index, id, outcome, revision, doc_type),
             status: outcome.status(),
         },
         DocumentWriteResult::Failed { index, id, error } => {
             let (error_type, status, reason) = error.es_error(&index, &id);
-            item_status_with_error(Some(&index), Some(&id), status, error_type, &reason)
+            item_status_with_error(
+                doc_type,
+                Some(&index),
+                Some(&id),
+                status,
+                error_type,
+                &reason,
+            )
         }
     };
 
@@ -551,8 +576,12 @@ fn item_has_error(item: &BulkResponseItem) -> bool {
 /// source line still knows whether the caller meant `index`/`create`/
 /// `update`); anything else (malformed JSON, an unknown action name) has no
 /// action to key off of and defaults to `index`, the most common shape.
-fn bulk_response_item_for_parse_error(item_error: &BulkParseItemError) -> BulkResponseItem {
+fn bulk_response_item_for_parse_error(
+    item_error: &BulkParseItemError,
+    doc_type: Option<&'static str>,
+) -> BulkResponseItem {
     let status = item_status_with_error(
+        doc_type,
         item_error.index.as_deref(),
         item_error.id.as_deref(),
         400,
@@ -659,6 +688,7 @@ fn bulk_parse_error_response(error: BulkParseError) -> Response {
 }
 
 fn item_status_with_error(
+    doc_type: Option<&'static str>,
     index: Option<&str>,
     id: Option<&str>,
     status: u16,
@@ -669,7 +699,7 @@ fn item_status_with_error(
         index: index.map(ToString::to_string),
         // Elasticsearch 7 serialises `_type: "_doc"` on every bulk item,
         // errors included, whatever the item's index/id metadata was.
-        doc_type: "_doc",
+        doc_type,
         id: id.map(|id| Some(id.to_owned())),
         status,
         error: BulkItemError {

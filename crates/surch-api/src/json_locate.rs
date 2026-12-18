@@ -44,6 +44,8 @@ pub(crate) struct Member {
     /// for the root object.
     pub parent_key: Option<String>,
     pub key: String,
+    /// ObjectParser reports unknown fields at the name, before reading the value.
+    pub key_location: (usize, usize),
     pub kind: TokenKind,
     pub line: usize,
     pub col: usize,
@@ -159,6 +161,7 @@ impl Scanner {
             return Some(());
         }
         loop {
+            let key_location = (self.line, self.col);
             let key = self.string()?;
             self.skip_ws();
             (self.bump()? == ':').then_some(())?;
@@ -167,6 +170,7 @@ impl Scanner {
                 depth,
                 parent_key: parent_key.map(str::to_owned),
                 key: key.clone(),
+                key_location,
                 kind: self.kind()?,
                 line: self.line,
                 col: self.col,
