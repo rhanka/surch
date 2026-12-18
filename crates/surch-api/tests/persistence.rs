@@ -967,14 +967,203 @@ async fn idle_auto_commit_skips_busy_and_large_indices() {
     }
 }
 
+#[tokio::test]
+async fn marker_publication_crash_and_alias_io_error_keep_last_commit() {
+    let root = TestDir::new("marker");
+    let marker = ".matchid-restore-state";
+    let dir = index_dir(root.path(), marker);
+    let aliases = root.path().join("ALIASES");
+    let swap = Call::new(
+        Method::POST,
+        "/_aliases",
+        json!({"actions":[
+            {"remove":{"index":"old","alias":"deces"}},
+            {"add":{"index":"new","alias":"deces"}}
+        ]}),
+    );
+    {
+        let (router, app) = open(root.path());
+        for index in ["old", "new"] {
+            app.index_document(index, "1", json!({"name":index}));
+            app.refresh_index(index).unwrap();
+        }
+        assert!(app.add_alias("old", "deces"));
+        app.index_document(marker, "deces", json!({"snapshot_name":"old"}));
+        app.refresh_index(marker).unwrap();
+        let saved = root.path().join("saved");
+        copy_dir(&dir, &saved);
+        app.index_document(marker, "deces", json!({"snapshot_name":"new"}));
+        app.refresh_index(marker).unwrap();
+        // Reconstruct both possible directory states around rename. Even
+        // a complete, synced transient manifest cannot commit a generation.
+        std::fs::copy(dir.join("MANIFEST"), dir.join("MANIFEST.tmp.99.1.0")).unwrap();
+        for name in files(&saved) {
+            if name != "source.dat" {
+                std::fs::copy(saved.join(&name), dir.join(name)).unwrap();
+            }
+        }
+        std::fs::copy(&aliases, root.path().join("ALIASES.tmp.99.1.1")).unwrap();
+        drop(router);
+    }
+    {
+        let (router, _) = open(root.path());
+        assert!(!dir.join("MANIFEST.tmp.99.1.0").exists());
+        assert!(!root.path().join("ALIASES.tmp.99.1.1").exists());
+        let marker_read = Call::new(
+            Method::GET,
+            "/.matchid-restore-state/_doc/deces",
+            Value::Null,
+        );
+        let doc: Value = serde_json::from_slice(&must(&router, marker_read).await).unwrap();
+        assert_eq!(doc["_source"]["snapshot_name"], "old");
+        let saved = root.path().join("previous-aliases");
+        std::fs::rename(&aliases, &saved).unwrap();
+        std::fs::create_dir(&aliases).unwrap();
+        let (status, _) = call(&router, &swap).await;
+        std::fs::remove_dir(&aliases).unwrap();
+        std::fs::rename(saved, &aliases).unwrap();
+        assert_eq!(status, 500, "failed alias publication was acknowledged");
+        let read = Call::new(Method::GET, "/_alias/deces", Value::Null);
+        let current: Value = serde_json::from_slice(&must(&router, read).await).unwrap();
+        assert!(current.get("old").is_some() && current.get("new").is_none());
+        must(&router, swap).await;
+    }
+    let (router, _) = open(root.path());
+    let read = Call::new(Method::GET, "/_alias/deces", Value::Null);
+    let current: Value = serde_json::from_slice(&must(&router, read).await).unwrap();
+    assert!(current.get("new").is_some() && current.get("old").is_none());
+}
+
+#[test]
+fn future_meta_refuses_downgrade_before_collecting_unknown_files() {
+    let root = TestDir::new("downgrade");
+    {
+        let (_, app) = open(root.path());
+        app.index_document("deces", "1", json!({"name":"old"}));
+        app.refresh_index("deces").unwrap();
+    }
+    let dir = index_dir(root.path(), "deces");
+    let meta = dir.join(
+        files(&dir)
+            .into_iter()
+            .find(|f| f.ends_with(".meta"))
+            .unwrap(),
+    );
+    let original = std::fs::read(&meta).unwrap();
+    let current = u32::from_le_bytes(original[8..12].try_into().unwrap());
+    let sidecar = dir.join("future-format.data");
+    std::fs::write(&sidecar, b"unknown to this binary").unwrap();
+    for version in [current + 1, u32::MAX] {
+        let mut future = original.clone();
+        future[8..12].copy_from_slice(&version.to_le_bytes());
+        std::fs::write(&meta, &future).unwrap();
+        let error = AppState::open_with_data_dir(root.path())
+            .err()
+            .expect("must reject a future META")
+            .to_string();
+        assert!(
+            error.contains(".meta")
+                && error.contains(&format!("format version {version}"))
+                && error.contains(&format!("version {current}")),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&meta).unwrap(), future);
+        assert!(
+            sidecar.exists(),
+            "unsupported generation was garbage collected"
+        );
+    }
+    std::fs::write(meta, original).unwrap();
+    let (_, app) = open(root.path());
+    assert_eq!(app.document_count("deces"), 1);
+}
+
+#[tokio::test]
+async fn single_alias_write_failures_leave_memory_and_disk_unchanged() {
+    let root = TestDir::new("single-alias");
+    let (router, app) = open(root.path());
+    app.create_index("old", None, json!({}), Default::default());
+    assert!(app.add_alias("old", "live"));
+    let aliases = root.path().join("ALIASES");
+    let saved = root.path().join("saved");
+    std::fs::rename(&aliases, &saved).unwrap();
+    std::fs::create_dir(&aliases).unwrap();
+    for request in [
+        Call::new(Method::PUT, "/old/_alias/new", Value::Null),
+        Call::new(Method::DELETE, "/old/_alias/live", Value::Null),
+        Call::new(Method::PUT, "/created", json!({"aliases":{"new":{}}})),
+    ] {
+        let (status, body) = call(&router, &request).await;
+        assert_eq!(status, 500, "{}", String::from_utf8_lossy(&body));
+        let error: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["status"], 500);
+        assert!(error["error"]["type"].is_string());
+        assert_eq!(app.aliases_for_index("old"), ["live"]);
+        assert!(!app.index_or_alias_exists("new"));
+        assert!(!app.index_exists("created"));
+    }
+    std::fs::remove_dir(&aliases).unwrap();
+    std::fs::rename(saved, &aliases).unwrap();
+    drop((router, app));
+    let (_, app) = open(root.path());
+    assert_eq!(app.aliases_for_index("old"), ["live"]);
+    assert!(!app.index_exists("created"));
+}
+
+#[test]
+fn recovery_preserves_unknown_generation_names_and_directories() {
+    let root = TestDir::new("owned");
+    {
+        let (_, app) = open(root.path());
+        app.create_index("items", None, json!({}), Default::default());
+    }
+    let dir = index_dir(root.path(), "items");
+    let unknown = [
+        "notes.tmp.1.2.3",
+        "seg-00000042.future",
+        "meta-invalid.meta",
+        "other.pst",
+    ];
+    for name in unknown {
+        std::fs::write(dir.join(name), "sidecar").unwrap();
+    }
+    std::fs::create_dir(dir.join("seg-00000345.seg")).unwrap();
+    std::fs::write(dir.join("seg-00000042.pst"), "orphan").unwrap();
+    let (_, app) = open(root.path());
+    assert!(app.index_exists("items"));
+    assert!(dir.join("seg-00000345.seg").is_dir());
+    for name in unknown {
+        assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"sidecar");
+    }
+    assert!(!dir.join("seg-00000042.pst").exists());
+}
+
+#[test]
+fn graveyard_rename_fits_even_when_the_index_name_fills_the_component() {
+    let root = TestDir::new("graveyard");
+    let name = "a".repeat(250);
+    {
+        let (_, app) = open(root.path());
+        app.create_index(&name, None, json!({}), Default::default());
+        app.apply_alias_actions(&[surch_api::state::AliasActionOp::RemoveIndex {
+            index: name.clone(),
+        }])
+        .unwrap();
+    }
+    let (_, app) = open(root.path());
+    assert!(!app.index_exists(&name));
+    assert!(!root.path().join("PENDING").exists());
+}
+
 // Exercise real signal delivery with auto-commit disabled and no _refresh.
 #[cfg(target_os = "linux")]
-#[tokio::test]
-async fn sigterm_commits_pending_writes_to_every_index() {
+async fn sigterm_after_restore(
+    dir: &TestDir,
+    fail_journal: bool,
+) -> (std::process::ExitStatus, String) {
     use std::{process::Stdio, time::Duration};
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let dir = TestDir::new("sigterm");
     let mut server = tokio::process::Command::new(env!("CARGO_BIN_EXE_surch-api"))
         .env("SURCH_DATA_DIR", dir.path())
         .env("SURCH_AUTO_COMMIT_INTERVAL_MS", "0")
@@ -1001,6 +1190,25 @@ async fn sigterm_commits_pending_writes_to_every_index() {
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap();
+    let archive = surch_api::snapshot::build_index_tarball_for_es_snapshot(
+        "source",
+        &surch_api::state::IndexMetadata {
+            aliases: [("live".into(), json!({}))].into(),
+            mapping: json!({}),
+            settings: json!({}),
+        },
+        &[],
+    )
+    .unwrap();
+    let restore = |target: &str| {
+        client
+            .post(format!("{url}/_surch/snapshot/import?index={target}"))
+            .body(archive.clone())
+            .send()
+    };
+    assert_eq!(restore("beta").await.unwrap().status(), 200);
+    let pending = dir.path().join("PENDING");
+    assert!(!pending.exists());
     for index in ["alpha", "beta"] {
         let response = client
             .put(format!("{url}/{index}/_doc/1?refresh=false"))
@@ -1010,22 +1218,61 @@ async fn sigterm_commits_pending_writes_to_every_index() {
             .unwrap();
         assert_eq!(response.status(), 201);
     }
+    if fail_journal {
+        // Block the next intent rename. Removing the obstruction must
+        // not lift the catalog's recovery fence before restart.
+        std::fs::create_dir(&pending).unwrap();
+        let failed = restore("gamma").await.unwrap();
+        assert_eq!(failed.status(), 400);
+        assert!(failed.text().await.unwrap().contains("PENDING"));
+        std::fs::remove_dir(&pending).unwrap();
+    }
     assert!(std::process::Command::new("kill")
         .arg("-TERM")
         .arg(server.id().unwrap().to_string())
         .status()
         .unwrap()
         .success());
-    let status = tokio::time::timeout(Duration::from_secs(15), server.wait())
-        .await
-        .expect("server drained")
-        .unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let mut stderr = String::new();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            stderr.push_str(&line);
+            stderr.push('\n');
+        }
+        (server.wait().await.unwrap(), stderr)
+    })
+    .await
+    .expect("server drained")
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sigterm_commits_pending_writes_to_every_index() {
+    let dir = TestDir::new("sigterm");
+    let (status, stderr) = sigterm_after_restore(&dir, false).await;
+    assert!(status.success(), "{status}: {stderr}");
     let reopened = AppState::open_with_data_dir(dir.path()).unwrap();
+    assert_eq!(reopened.indices_for_alias("live"), ["beta"]);
     for index in ["alpha", "beta"] {
         assert_eq!(
             reopened.get_document(index, "1"),
             Some(json!({"marker": index}))
         );
     }
-    assert!(status.success(), "{status}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sigterm_reports_every_commit_blocked_by_restore_journal_failure() {
+    let dir = TestDir::new("sigterm-fenced");
+    let (status, stderr) = sigterm_after_restore(&dir, true).await;
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    for index in ["alpha", "beta"] {
+        let failure = format!("shutdown commit failed for {index}: index persistence failed");
+        assert!(stderr.contains(&failure), "{stderr}");
+    }
+    let reopened = AppState::open_with_data_dir(dir.path()).unwrap();
+    assert_eq!(reopened.indices_for_alias("live"), ["beta"]);
+    assert!(!reopened.index_exists("gamma"));
+    assert_eq!(reopened.get_document("beta", "1"), None);
 }

@@ -144,6 +144,7 @@ pub fn restore_index_tarball_for_es_snapshot(
     state: &AppState,
     target: &str,
     body: &[u8],
+    expected: &crate::snapshot_es::service::IndexSnapshotMetadata,
     patch_settings: impl FnOnce(&mut Value) -> Result<(), String>,
     include_aliases: bool,
 ) -> Result<u64, String> {
@@ -157,6 +158,16 @@ pub fn restore_index_tarball_for_es_snapshot(
             parsed.manifest.format_version, SNAPSHOT_FORMAT_VERSION
         ));
     }
+    // Compare the unfiltered archive, even if aliases will be suppressed.
+    if parsed.manifest.index != expected.index
+        || parsed.manifest.doc_count != expected.doc_count
+        || parsed.aliases != expected.aliases
+    {
+        return Err(
+            "logical payload index, document count or aliases disagree with snapshot metadata"
+                .into(),
+        );
+    }
     let mut settings = parsed.settings;
     patch_settings(&mut settings)?;
     let mut mapping = parsed.mapping;
@@ -168,14 +179,7 @@ pub fn restore_index_tarball_for_es_snapshot(
     } else {
         BTreeMap::new()
     };
-    state.create_index(target, Some(mapping), settings, aliases);
-    for (id, source) in parsed.documents {
-        state.index_document(target, &id, source);
-    }
-    state
-        .refresh_index(target)
-        .map_err(|error| error.to_string())?;
-    Ok(state.document_count(target))
+    state.restore_logical_index(target, mapping, settings, aliases, parsed.documents)
 }
 
 /// `POST /_surch/snapshot/export?index=<name>` → tar.gz body.
@@ -298,14 +302,15 @@ pub async fn import_handler(
         .into_response();
     }
 
-    state.create_index(
+    if let Err(reason) = state.restore_logical_index(
         &index,
-        Some(parsed.mapping),
+        parsed.mapping,
         parsed.settings,
         parsed.aliases,
-    );
-    for (id, source) in parsed.documents {
-        state.index_document(&index, &id, source);
+        parsed.documents,
+    ) {
+        return OpenSearchError::new(StatusCode::BAD_REQUEST, "snapshot_import_exception", reason)
+            .into_response();
     }
 
     let response_body = json!({
@@ -459,6 +464,10 @@ fn parse_tarball(body: &[u8]) -> Result<ParsedSnapshot, String> {
         }
     }
 
+    // tar stops at the end-of-archive blocks, before gzip has checked its
+    // CRC and uncompressed length. Read through the trailer before publishing.
+    std::io::copy(&mut archive.into_inner(), &mut std::io::sink())
+        .map_err(|error| format!("gzip integrity check failed: {error}"))?;
     let manifest = manifest.ok_or_else(|| "missing manifest.json".to_owned())?;
     let mapping_value = mapping_raw.ok_or_else(|| "missing mapping.json".to_owned())?;
     let settings = settings_raw.ok_or_else(|| "missing settings.json".to_owned())?;
@@ -478,6 +487,13 @@ fn parse_tarball(body: &[u8]) -> Result<ParsedSnapshot, String> {
 
     let aliases = parse_aliases_value(&aliases_value)?;
     let documents = parse_documents_ndjson(&documents_bytes)?;
+    if documents.len() as u64 != manifest.doc_count {
+        return Err(format!(
+            "snapshot declares {} documents but contains {}",
+            manifest.doc_count,
+            documents.len()
+        ));
+    }
 
     Ok(ParsedSnapshot {
         manifest,

@@ -47,6 +47,8 @@ use crate::state::{AppState, SnapshotStateError, StoredDocument};
 /// Root manifest / cluster metadata version: unchanged by L6.2 (the v2
 /// payload is announced per index).
 pub const ES_SNAPSHOT_FORMAT_VERSION: u32 = 1;
+/// Repository writers must preserve metadata and payload seals on rewrite.
+const REPOSITORY_VERSION: u32 = 2;
 /// Per-index metadata version of a v2 (segment files) index snapshot.
 pub const ES_SNAPSHOT_SEGMENTS_FORMAT_VERSION: u32 = 2;
 
@@ -90,11 +92,32 @@ pub struct SnapshotEntry {
     /// (= logical v1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
+    /// Exact JSON bytes published before index-0. Older snapshots have no
+    /// metadata digests, but still verify their segment blobs or gzip CRC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_blake3: Option<BTreeMap<String, String>>,
+    /// A missing payload digest on a sealed entry is corruption, even
+    /// when the caller accepts unsealed legacy snapshots.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sealed_payloads: bool,
 }
 
 impl SnapshotEntry {
     pub fn format(&self) -> &str {
         self.format.as_deref().unwrap_or(FORMAT_LOGICAL_V1)
+    }
+
+    fn read_metadata(&self, repo: &dyn SnapshotRepository, key: &str) -> ServiceResult<Bytes> {
+        let bytes = repo.get_object(key)?;
+        if let Some(checksums) = &self.metadata_blake3 {
+            let digest = blake3::hash(&bytes).to_hex();
+            if checksums.get(key).map(String::as_str) != Some(digest.as_str()) {
+                return Err(SnapshotServiceError::Integrity(format!(
+                    "{key}: missing or mismatched metadata blake3 checksum"
+                )));
+            }
+        }
+        Ok(bytes)
     }
 }
 
@@ -212,10 +235,22 @@ fn load_or_init_manifest(
     match repo.get_object(ROOT_MANIFEST_KEY) {
         Ok(bytes) => {
             let manifest: RootManifest = serde_json::from_slice(&bytes)?;
+            if manifest.min_version > REPOSITORY_VERSION {
+                return Err(SnapshotServiceError::Integrity(format!(
+                    "{ROOT_MANIFEST_KEY}: repository requires format version {}, this binary reads up to {REPOSITORY_VERSION}",
+                    manifest.min_version
+                )));
+            }
             let etag = repo.read_etag(ROOT_MANIFEST_KEY)?;
             Ok((manifest, etag))
         }
-        Err(RepositoryError::NotFound { .. }) => Ok((RootManifest::default(), None)),
+        Err(RepositoryError::NotFound { .. }) => Ok((
+            RootManifest {
+                min_version: ES_SNAPSHOT_FORMAT_VERSION,
+                ..RootManifest::default()
+            },
+            None,
+        )),
         Err(other) => Err(other.into()),
     }
 }
@@ -334,6 +369,13 @@ pub fn create_snapshot_with_report(
     let snap_uuid = Uuid::new_v4().to_string();
     let start = chrono::Utc::now().timestamp_millis();
 
+    let mut metadata_blake3 = BTreeMap::new();
+    let mut put_metadata = |key: String, bytes: Vec<u8>| -> ServiceResult<()> {
+        let hash = blake3::hash(&bytes).to_hex().to_string();
+        repo.put_object(&key, Bytes::from(bytes))?;
+        metadata_blake3.insert(key, hash);
+        Ok(())
+    };
     // Ensure every index has a stable repo-side uuid.
     for index in &resolved {
         manifest
@@ -354,11 +396,11 @@ pub fn create_snapshot_with_report(
         let index_meta = if segments_mode {
             snapshot_index_segments(repo, state, index, &snap_uuid, &mut report.upload)?
         } else {
-            snapshot_index_logical(repo, state, index, &idx_uuid, &snap_uuid)?
+            snapshot_index_logical(&mut put_metadata, state, index, &idx_uuid, &snap_uuid)?
         };
-        repo.put_object(
-            &index_meta_key(&idx_uuid, &snap_uuid),
-            Bytes::from(serde_json::to_vec_pretty(&index_meta)?),
+        put_metadata(
+            index_meta_key(&idx_uuid, &snap_uuid),
+            serde_json::to_vec_pretty(&index_meta)?,
         )?;
     }
 
@@ -375,9 +417,9 @@ pub fn create_snapshot_with_report(
         end_time_millis: end,
         include_global_state,
     };
-    repo.put_object(
-        &format!("meta-{snap_uuid}.dat"),
-        Bytes::from(serde_json::to_vec_pretty(&cluster_meta)?),
+    put_metadata(
+        format!("meta-{snap_uuid}.dat"),
+        serde_json::to_vec_pretty(&cluster_meta)?,
     )?;
 
     // Top-level `snap-{snap_uuid}.dat` summary — a small JSON blob
@@ -403,9 +445,9 @@ pub fn create_snapshot_with_report(
         "start_time_millis": start,
         "end_time_millis": end,
     });
-    repo.put_object(
-        &format!("snap-{snap_uuid}.dat"),
-        Bytes::from(serde_json::to_vec_pretty(&snap_summary)?),
+    put_metadata(
+        format!("snap-{snap_uuid}.dat"),
+        serde_json::to_vec_pretty(&snap_summary)?,
     )?;
 
     let entry = SnapshotEntry {
@@ -416,7 +458,10 @@ pub fn create_snapshot_with_report(
         start_time_millis: start,
         end_time_millis: end,
         format: Some(report.format.clone()),
+        metadata_blake3: Some(metadata_blake3),
+        sealed_payloads: !segments_mode,
     };
+    manifest.min_version = manifest.min_version.max(REPOSITORY_VERSION);
     manifest.snapshots.push(entry.clone());
     write_manifest(repo, &manifest, etag.as_deref())?;
     Ok((entry, report))
@@ -424,7 +469,7 @@ pub fn create_snapshot_with_report(
 
 /// v1: the logical tarball (`crate::snapshot` shape) + metadata.
 fn snapshot_index_logical(
-    repo: &dyn SnapshotRepository,
+    put: &mut impl FnMut(String, Vec<u8>) -> ServiceResult<()>,
     state: &AppState,
     index: &str,
     idx_uuid: &str,
@@ -440,7 +485,7 @@ fn snapshot_index_logical(
     let payload =
         crate::snapshot::build_index_tarball_for_es_snapshot(index, &metadata, &documents)
             .map_err(SnapshotServiceError::BadRequest)?;
-    repo.put_object(&payload_key(idx_uuid, snap_uuid), Bytes::from(payload))?;
+    put(payload_key(idx_uuid, snap_uuid), payload)?;
     Ok(IndexSnapshotMetadata {
         format_version: ES_SNAPSHOT_FORMAT_VERSION,
         index: index.to_owned(),
@@ -510,10 +555,32 @@ pub fn list_snapshots(repo: &dyn SnapshotRepository) -> ServiceResult<Vec<Snapsh
 fn read_index_meta(
     repo: &dyn SnapshotRepository,
     idx_uuid: &str,
-    snap_uuid: &str,
+    snapshot: &SnapshotEntry,
+    index: &str,
 ) -> ServiceResult<IndexSnapshotMetadata> {
-    let bytes = repo.get_object(&index_meta_key(idx_uuid, snap_uuid))?;
-    Ok(serde_json::from_slice(&bytes)?)
+    let key = index_meta_key(idx_uuid, &snapshot.uuid);
+    let bytes = snapshot.read_metadata(repo, &key)?;
+    let meta: IndexSnapshotMetadata = serde_json::from_slice(&bytes)?;
+    let (version, format) = if meta.segments.is_some() {
+        (ES_SNAPSHOT_SEGMENTS_FORMAT_VERSION, FORMAT_SEGMENTS_V2)
+    } else {
+        (ES_SNAPSHOT_FORMAT_VERSION, FORMAT_LOGICAL_V1)
+    };
+    if meta.index != index
+        || meta.snapshot_uuid != snapshot.uuid
+        || meta.format_version != version
+        || format != snapshot.format()
+        || meta
+            .segments
+            .as_ref()
+            .is_some_and(|s| s.doc_count != meta.doc_count)
+    {
+        return Err(SnapshotServiceError::Integrity(format!(
+            "{key}: inconsistent index, snapshot, format version {} or document count",
+            meta.format_version
+        )));
+    }
+    Ok(meta)
 }
 
 /// `DELETE /_snapshot/{repository}/{snapshot}`. v2 blobs are shared between
@@ -541,17 +608,23 @@ pub fn delete_snapshot(
             snap: snap_name.to_owned(),
         })?;
     let entry = manifest.snapshots.remove(position);
+    // Refuse a future or corrupt per-index format before dropping its root.
+    let mut had_segments = false;
+    for index in &entry.indices {
+        let idx_entry = manifest.indices.get(index).ok_or_else(|| {
+            SnapshotServiceError::Integrity(format!("missing index UUID for {index}"))
+        })?;
+        had_segments |= read_index_meta(repo, &idx_entry.uuid, &entry, index)?
+            .segments
+            .is_some();
+    }
     // Commit point first: the snapshot disappears atomically, then its
     // objects are removed.
     write_manifest(repo, &manifest, etag.as_deref())?;
 
-    let mut had_segments = false;
     for index in &entry.indices {
         if let Some(idx_entry) = manifest.indices.get(index) {
             let idx_uuid = &idx_entry.uuid;
-            if let Ok(meta) = read_index_meta(repo, idx_uuid, &entry.uuid) {
-                had_segments |= meta.segments.is_some();
-            }
             let _ = repo.delete_object(&index_meta_key(idx_uuid, &entry.uuid));
             let _ = repo.delete_object(&payload_key(idx_uuid, &entry.uuid));
         }
@@ -581,7 +654,7 @@ pub fn collect_unreferenced_blobs(
             let Some(idx_entry) = manifest.indices.get(index) else {
                 continue;
             };
-            let meta = read_index_meta(repo, &idx_entry.uuid, &snapshot.uuid)?;
+            let meta = read_index_meta(repo, &idx_entry.uuid, snapshot, index)?;
             if let Some(segments) = meta.segments {
                 referenced.extend(segments.blob_keys());
             }
@@ -603,6 +676,7 @@ pub struct RestoreOptions {
     pub ignore_unavailable: bool,
     pub include_global_state: bool,
     pub include_aliases: bool,
+    pub require_payload_digest: bool,
     pub partial: bool,
     pub rename_pattern: Option<String>,
     pub rename_replacement: Option<String>,
@@ -619,6 +693,7 @@ impl Default for RestoreOptions {
             ignore_unavailable: false,
             include_global_state: false,
             include_aliases: true,
+            require_payload_digest: false,
             partial: false,
             rename_pattern: None,
             rename_replacement: None,
@@ -803,6 +878,11 @@ pub fn plan_restore(
         })?
         .clone();
 
+    if entry.metadata_blake3.is_some() {
+        for prefix in ["meta", "snap"] {
+            entry.read_metadata(repo, &format!("{prefix}-{}.dat", entry.uuid))?;
+        }
+    }
     for key in options.index_settings.keys() {
         if UNMODIFIABLE_SETTINGS.contains(&key.as_str()) {
             return Err(restore_error(
@@ -901,7 +981,7 @@ pub fn execute_restore(
     let mut indices = Vec::with_capacity(plan.targets.len());
     let mut doc_counts = Vec::with_capacity(plan.targets.len());
     for (source, target, idx_uuid) in &plan.targets {
-        let meta = read_index_meta(repo, idx_uuid, &plan.entry.uuid)?;
+        let meta = read_index_meta(repo, idx_uuid, &plan.entry, source)?;
         let aliases = if plan.options.include_aliases {
             meta.aliases.clone()
         } else {
@@ -918,11 +998,29 @@ pub fn execute_restore(
                 restore_index_segments(repo, plan, state, segments, target, patch, aliases)?
             }
             None => {
-                let payload = repo.get_object(&payload_key(idx_uuid, &plan.entry.uuid))?;
+                let key = payload_key(idx_uuid, &plan.entry.uuid);
+                let payload = if plan
+                    .entry
+                    .metadata_blake3
+                    .as_ref()
+                    .is_some_and(|m| m.contains_key(&key))
+                {
+                    plan.entry.read_metadata(repo, &key)?
+                } else {
+                    if plan.entry.sealed_payloads || plan.options.require_payload_digest {
+                        return Err(SnapshotServiceError::Integrity(format!(
+                            "{key}: missing payload blake3 checksum"
+                        )));
+                    }
+                    tracing::warn!(snapshot = %plan.entry.name, %key,
+                        "restoring a legacy logical snapshot without a payload checksum");
+                    repo.get_object(&key)?
+                };
                 crate::snapshot::restore_index_tarball_for_es_snapshot(
                     state,
                     target,
                     &payload,
+                    &meta,
                     patch,
                     plan.options.include_aliases,
                 )
@@ -966,7 +1064,7 @@ fn restore_index_segments(
         })?;
     let result = segments::download_into(repo, segments, &dir).and_then(|()| {
         state
-            .install_restored_index(&dir, target, patch, aliases)
+            .install_restored_index_checked(&dir, target, patch, aliases, Some(segments.doc_count))
             .map_err(|error| match error {
                 SnapshotStateError::IndexExists(_) | SnapshotStateError::AliasConflict(_) => {
                     restore_error(&plan.repo_name, &plan.entry, error.to_string())
@@ -999,6 +1097,7 @@ pub fn restore_snapshot(
 #[derive(Clone, Default)]
 pub struct SnapshotRepositoryRegistry {
     pub repositories: Arc<std::sync::RwLock<BTreeMap<String, RegisteredRepository>>>,
+    pub(crate) restores: Arc<std::sync::Mutex<std::collections::VecDeque<Value>>>,
 }
 
 #[derive(Clone)]
