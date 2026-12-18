@@ -1157,12 +1157,13 @@ fn graveyard_rename_fits_even_when_the_index_name_fills_the_component() {
 
 // Exercise real signal delivery with auto-commit disabled and no _refresh.
 #[cfg(target_os = "linux")]
-#[tokio::test]
-async fn sigterm_commits_pending_writes_to_every_index() {
+async fn sigterm_after_restore(
+    dir: &TestDir,
+    fail_journal: bool,
+) -> (std::process::ExitStatus, String) {
     use std::{process::Stdio, time::Duration};
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let dir = TestDir::new("sigterm");
     let mut server = tokio::process::Command::new(env!("CARGO_BIN_EXE_surch-api"))
         .env("SURCH_DATA_DIR", dir.path())
         .env("SURCH_AUTO_COMMIT_INTERVAL_MS", "0")
@@ -1189,6 +1190,25 @@ async fn sigterm_commits_pending_writes_to_every_index() {
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap();
+    let archive = surch_api::snapshot::build_index_tarball_for_es_snapshot(
+        "source",
+        &surch_api::state::IndexMetadata {
+            aliases: [("live".into(), json!({}))].into(),
+            mapping: json!({}),
+            settings: json!({}),
+        },
+        &[],
+    )
+    .unwrap();
+    let restore = |target: &str| {
+        client
+            .post(format!("{url}/_surch/snapshot/import?index={target}"))
+            .body(archive.clone())
+            .send()
+    };
+    assert_eq!(restore("beta").await.unwrap().status(), 200);
+    let pending = dir.path().join("PENDING");
+    assert!(!pending.exists());
     for index in ["alpha", "beta"] {
         let response = client
             .put(format!("{url}/{index}/_doc/1?refresh=false"))
@@ -1198,22 +1218,61 @@ async fn sigterm_commits_pending_writes_to_every_index() {
             .unwrap();
         assert_eq!(response.status(), 201);
     }
+    if fail_journal {
+        // Block the next intent rename. Removing the obstruction must
+        // not lift the catalog's recovery fence before restart.
+        std::fs::create_dir(&pending).unwrap();
+        let failed = restore("gamma").await.unwrap();
+        assert_eq!(failed.status(), 400);
+        assert!(failed.text().await.unwrap().contains("PENDING"));
+        std::fs::remove_dir(&pending).unwrap();
+    }
     assert!(std::process::Command::new("kill")
         .arg("-TERM")
         .arg(server.id().unwrap().to_string())
         .status()
         .unwrap()
         .success());
-    let status = tokio::time::timeout(Duration::from_secs(15), server.wait())
-        .await
-        .expect("server drained")
-        .unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let mut stderr = String::new();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            stderr.push_str(&line);
+            stderr.push('\n');
+        }
+        (server.wait().await.unwrap(), stderr)
+    })
+    .await
+    .expect("server drained")
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sigterm_commits_pending_writes_to_every_index() {
+    let dir = TestDir::new("sigterm");
+    let (status, stderr) = sigterm_after_restore(&dir, false).await;
+    assert!(status.success(), "{status}: {stderr}");
     let reopened = AppState::open_with_data_dir(dir.path()).unwrap();
+    assert_eq!(reopened.indices_for_alias("live"), ["beta"]);
     for index in ["alpha", "beta"] {
         assert_eq!(
             reopened.get_document(index, "1"),
             Some(json!({"marker": index}))
         );
     }
-    assert!(status.success(), "{status}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sigterm_reports_every_commit_blocked_by_restore_journal_failure() {
+    let dir = TestDir::new("sigterm-fenced");
+    let (status, stderr) = sigterm_after_restore(&dir, true).await;
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    for index in ["alpha", "beta"] {
+        let failure = format!("shutdown commit failed for {index}: index persistence failed");
+        assert!(stderr.contains(&failure), "{stderr}");
+    }
+    let reopened = AppState::open_with_data_dir(dir.path()).unwrap();
+    assert_eq!(reopened.indices_for_alias("live"), ["beta"]);
+    assert!(!reopened.index_exists("gamma"));
+    assert_eq!(reopened.get_document("beta", "1"), None);
 }
