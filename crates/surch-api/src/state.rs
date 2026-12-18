@@ -1699,6 +1699,7 @@ static ID_MAP_MATERIALIZATIONS: std::sync::atomic::AtomicUsize =
 /// Shared in-memory API state used by API handlers.
 #[derive(Clone)]
 pub struct AppState {
+    pub(crate) elastic_product_compat: bool,
     store: Arc<RwLock<MemoryStore>>,
     search_cache: Arc<RwLock<BTreeMap<String, IndexSearchCache>>>,
     search_executor: Arc<std::sync::OnceLock<crate::search_executor::SearchExecutor>>,
@@ -1722,6 +1723,7 @@ impl Default for AppState {
             search_executor: Arc::default(),
             bounded_search: false,
             phase_metrics: phase_metrics_enabled(),
+            elastic_product_compat: crate::elastic_product_compat_enabled(),
             scroll_table: Arc::default(),
         }
     }
@@ -6432,6 +6434,16 @@ impl AppState {
         executor: crate::search_executor::SearchExecutor,
     ) {
         assert!(self.search_executor.set(executor).is_ok());
+    }
+
+    /// Select ES8 product headers and typeless document envelopes together.
+    pub fn with_elastic_product_compat(mut self, enabled: bool) -> Self {
+        self.elastic_product_compat = enabled;
+        self
+    }
+
+    pub(crate) fn document_type(&self) -> Option<&'static str> {
+        (!self.elastic_product_compat).then_some("_doc")
     }
 
     /// The admitted search already has its own worker. Keep top-K hydration
