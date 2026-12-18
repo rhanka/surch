@@ -106,6 +106,36 @@ fn es_text_sort_error(field: &str) -> Value {
 }
 
 #[tokio::test]
+async fn fielddata_failure_precedes_sort_conversions_but_follows_option_parsing() {
+    let router = deces_router().await;
+    for options in [
+        json!({"numeric_type":"date"}),
+        json!({"format":"yyyy-MM-dd"}),
+        json!({"format":"EEEE", "numeric_type":"double", "unmapped_type":"dense_vector"}),
+    ] {
+        let (status, body) = search(&router, json!({"NOM":options})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body, es_text_sort_error("NOM"));
+    }
+    let (_, plain) = search(&router, json!({"absent":{"unmapped_type":"text"}})).await;
+    let (status, converted) = search(
+        &router,
+        json!({"absent":{"unmapped_type":"text","numeric_type":"long"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(converted, plain);
+
+    let (status, body) = search(&router, json!({"NOM":{"numeric_type":"invalid"}})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["type"], "illegal_argument_exception");
+    assert!(body["error"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("invalid value for [numeric_type]"));
+}
+
+#[tokio::test]
 async fn sort_on_text_field_answers_es_400() {
     let router = deces_router().await;
     let (status, body) = call(
