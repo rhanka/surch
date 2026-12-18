@@ -24,3 +24,55 @@ fn cancellation_scroll_abort_preserves_original_id_and_offset() {
     assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
     assert_eq!(state.scroll_table.take(&id).unwrap().cursor, 1);
 }
+
+async fn response_json(response: axum::response::Response) -> Value {
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[tokio::test]
+async fn scroll_ignores_query_timeout_and_delivers_each_document_once() {
+    let state = AppState::default().for_bounded_search();
+    for id in ["a", "b", "c"] {
+        state.index_document("products", id, json!({"name":"desk"}));
+    }
+    let params = HashMap::from([("scroll".to_owned(), "1m".to_owned())]);
+    let mut page = response_json(handle_search(
+        &state,
+        "products",
+        &params,
+        r#"{"size":1,"timeout":"0ms"}"#,
+        &ExecutionContext::cancellable(),
+        Instant::now(),
+    ))
+    .await;
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        assert_eq!(page["timed_out"], false);
+        ids.push(page["hits"]["hits"][0]["_id"].as_str().unwrap().to_owned());
+        let body = json!({"scroll_id":page["_scroll_id"],"scroll":"1m"}).to_string();
+        page = response_json(handle_scroll(
+            &state,
+            &body,
+            &ExecutionContext::cancellable(),
+            Instant::now(),
+        ))
+        .await;
+    }
+    assert_eq!(page["hits"]["hits"], json!([]));
+    ids.sort();
+    assert_eq!(ids, ["a", "b", "c"]);
+}
+
+#[test]
+fn scroll_never_publishes_a_truncated_page() {
+    let (state, id) = scroll_fixture();
+    let body = json!({"scroll_id":id,"scroll":"1m"}).to_string();
+    let timeout = ExecutionContext::query_only(Instant::now());
+    let response = handle_scroll(&state, &body, &timeout, Instant::now());
+    assert!(!response.status().is_success());
+    assert_eq!(state.scroll_table.take(&id).unwrap().cursor, 1);
+}

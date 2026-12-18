@@ -2611,6 +2611,11 @@ fn handle_search(
                     Err(error) => return error.into_response(),
                 };
             }
+            // ES QueryPhase only installs a query timeout when there is
+            // no scroll context. Still validate the supplied TimeValue.
+            if scroll_keepalive.is_some() {
+                request.timeout = None;
+            }
             if let Err(error) = validate_sort_fields(state, &indices, &request) {
                 return error.into_response();
             }
@@ -2772,10 +2777,15 @@ fn handle_scroll(
     // pages stay consistent with the initial `_search`.
     let ctx = page.context();
     let mut paged = ctx.request.clone();
+    paged.timeout = None;
     paged.from = Some(ctx.cursor as u64);
     paged.size = Some(ctx.size as u64);
     let indices = vec![ctx.index.clone()];
     let mut response = match run_search_with_context(state, &indices, &paged, Some(context)) {
+        // A truncated candidate set cannot establish the next offset.
+        Ok(response) if response.timed_out => {
+            return OpenSearchError::from(CancelCause::QueryTimeout).into_response();
+        }
         Ok(response) => response,
         Err(error) => return error.into_response(),
     };
