@@ -189,7 +189,7 @@ pub struct SortClause {
     pub mode: Option<SortMode>,
     /// ES `unmapped_type`: the type the clause sorts as when the index
     /// does not map the field.
-    pub unmapped_type: Option<FieldType>,
+    pub unmapped_type: Option<String>,
     pub numeric_type: Option<String>,
     pub format: Option<String>,
 }
@@ -3218,9 +3218,27 @@ pub fn validate_sort_fields(
             let mapped = state
                 .index_mapping(index)
                 .and_then(|mapping| mapping.resolve_field(field).map(|f| f.field_type));
-            let ty = mapped.or_else(|| clause.and_then(|c| c.unmapped_type));
+            let mut ty = mapped;
+            if ty.is_none() {
+                if let Some(name) = clause.and_then(|c| c.unmapped_type.as_deref()) {
+                    ty = Some(unmapped_sort_type(name).ok_or_else(|| {
+                        let reason = match name {
+                            "object" | "nested" => {
+                                format!("Mapper for type [{name}] must be a leaf field")
+                            }
+                            _ => format!("No mapper found for type [{name}]"),
+                        };
+                        OpenSearchError::query_shard_failure(
+                            StatusCode::BAD_REQUEST,
+                            index,
+                            "illegal_argument_exception",
+                            &reason,
+                        )
+                    })?);
+                }
+            }
             if let Some(clause) = clause {
-                validate_sort_conversion(clause, ty)?;
+                validate_sort_conversion(clause, ty, mapped.is_none())?;
             }
             if ty == Some(FieldType::Text) {
                 // ES 7 builds the unmapped fallback under this synthetic name.
@@ -4118,6 +4136,7 @@ struct FieldValueView<'a> {
     /// no doc value in ES, so it is not read from `_source` either.
     ignore_above: Option<i32>,
     field_type: Option<FieldType>,
+    unmapped: bool,
     /// Declared `format` of a `date` field (ES default
     /// `strict_date_optional_time||epoch_millis` when absent).
     date_format: Option<String>,
@@ -4137,6 +4156,7 @@ impl<'a> FieldValueView<'a> {
             normalizer,
             ignore_above: mapping.and_then(|m| keyword_ignore_above(m, field)),
             field_type: resolved.map(|f| f.field_type),
+            unmapped: resolved.is_none(),
             date_format: resolved.and_then(|f| f.date_format().map(str::to_owned)),
         }
     }
@@ -11157,7 +11177,10 @@ fn parse_sort_entry(value: &Value, raw: &str) -> Result<SortClause, OpenSearchEr
                 order,
                 missing: parse_sort_missing(body)?,
                 mode: parse_sort_mode(body)?,
-                unmapped_type: parse_sort_unmapped_type(body)?,
+                unmapped_type: body
+                    .get("unmapped_type")
+                    .map(|v| sort_string(v, "unmapped_type").map(str::to_owned))
+                    .transpose()?,
                 numeric_type: body
                     .get("numeric_type")
                     .map(parse_numeric_type)
@@ -11203,6 +11226,7 @@ fn parse_numeric_type(value: &Value) -> Result<String, OpenSearchError> {
 fn validate_sort_conversion(
     clause: &SortClause,
     ty: Option<FieldType>,
+    unmapped: bool,
 ) -> Result<(), OpenSearchError> {
     let unsupported = |option: &str, value: &str| {
         OpenSearchError::request(
@@ -11227,7 +11251,12 @@ fn validate_sort_conversion(
                 | FieldType::Float
                 | FieldType::Double,
             ) => matches!(target, "long" | "double"),
-            Some(FieldType::Date) => matches!(target, "long" | "date"),
+            Some(FieldType::Date) => {
+                matches!(target, "long" | "date")
+                    || (unmapped
+                        && target == "date_nanos"
+                        && clause.unmapped_type.as_deref() == Some("date_nanos"))
+            }
             _ => false,
         };
         if !supported {
@@ -11420,43 +11449,48 @@ fn parse_sort_mode(value: &Value) -> Result<Option<SortMode>, OpenSearchError> {
     }
 }
 
-/// ES `sort.unmapped_type`: the field type the clause sorts as when the
-/// index does not map the field (`FieldSortBuilder.build` resolves the
-/// sort on it instead of failing).
-fn parse_sort_unmapped_type(value: &Value) -> Result<Option<FieldType>, OpenSearchError> {
-    let Some(object) = value.as_object() else {
-        return Ok(None);
-    };
-    let Some(unmapped_type) = object.get("unmapped_type") else {
-        return Ok(None);
-    };
-    let text = unmapped_type.as_str().ok_or_else(|| {
-        OpenSearchError::new(
-            StatusCode::BAD_REQUEST,
-            "parsing_exception",
-            "`sort.unmapped_type` must be a string",
-        )
-    })?;
-    // ES 7 SearchExecutionContext.buildAnonymousFieldType accepts the legacy
-    // "string" alias, but Surch's internal aliases and array kind aren't mappers.
-    if text == "string" {
-        return Ok(Some(FieldType::Keyword));
+/// ES builds the anonymous mapper only if the concrete index has no
+/// mapping. With no values to read, only the missing-value family matters.
+/// Keep the ES 7 string alias and exclude internal aliases (int, bool, array).
+fn unmapped_sort_type(name: &str) -> Option<FieldType> {
+    match name {
+        "date_nanos" => Some(FieldType::Date),
+        "unsigned_long" | "token_count" | "murmur3" => Some(FieldType::Long),
+        "half_float" | "scaled_float" => Some(FieldType::Double),
+        "string"
+        | "constant_keyword"
+        | "wildcard"
+        | "ip"
+        | "version"
+        | "binary"
+        | "keyword"
+        | "flattened"
+        | "join"
+        | "alias"
+        | "completion"
+        | "percolator"
+        | "match_only_text"
+        | "search_as_you_type"
+        | "annotated-text"
+        | "integer_range"
+        | "float_range"
+        | "long_range"
+        | "double_range"
+        | "date_range"
+        | "ip_range"
+        | "geo_shape"
+        | "point"
+        | "shape"
+        | "histogram"
+        | "aggregate_metric_double"
+        | "dense_vector"
+        | "sparse_vector"
+        | "rank_feature"
+        | "rank_features" => Some(FieldType::Keyword),
+        _ => FieldType::from_name(name).filter(|ty| {
+            ty.as_str() == name && !matches!(ty, FieldType::Array | FieldType::Object)
+        }),
     }
-    if let Some(ty) = FieldType::from_name(text) {
-        if ty.as_str() == text && !matches!(ty, FieldType::Array | FieldType::Object) {
-            return Ok(Some(ty));
-        }
-    }
-    let reason = match text {
-        "object" | "nested" => format!("Mapper for type [{text}] must be a leaf field"),
-        _ => format!("No mapper found for type [{text}]"),
-    };
-    Err(OpenSearchError::query_shard_failure(
-        StatusCode::BAD_REQUEST,
-        "",
-        "illegal_argument_exception",
-        &reason,
-    ))
 }
 
 fn parse_track_total_hits(value: &Value) -> Result<TrackTotalHits, OpenSearchError> {
@@ -15094,7 +15128,9 @@ impl<'a> SortValueContext<'a> {
                         .and_then(|m| m.resolve_field(&clause.field))
                         .and_then(|field| field.date_format.clone());
                 }
-                view.field_type = view.field_type.or(clause.unmapped_type);
+                view.field_type = view
+                    .field_type
+                    .or_else(|| clause.unmapped_type.as_deref().and_then(unmapped_sort_type));
                 view
             })
             .collect();
@@ -15175,6 +15211,16 @@ fn sort_value_for_type(
     let long_missing =
         || missing_sort_value(clause, order == SortOrder::Desc).unwrap_or(Value::Null);
 
+    // ES stores unsigned longs shifted by 2^63. The two missing
+    // sentinels are unshifted when rendered (DocValueFormat).
+    if view.unmapped
+        && value.is_none()
+        && clause.unmapped_type.as_deref() == Some("unsigned_long")
+        && clause.numeric_type.is_none()
+    {
+        let high = matches!(clause.missing, SortMissing::Last) == (order == SortOrder::Asc);
+        return Value::from(if high { u64::MAX } else { 0 });
+    }
     let output_type = match (view.field_type, clause.numeric_type.as_deref()) {
         (Some(FieldType::Date), _) => Some(FieldType::Date),
         (_, Some("double")) => Some(FieldType::Double),
@@ -15207,7 +15253,11 @@ fn sort_value_for_type(
                     Value::String(crate::es_json::format_es_date(ms, format))
                 }
                 (Some(ms), None) => Value::from(ms),
-                (None, _) => long_missing(),
+                (None, Some(format)) => match long_missing().as_i64() {
+                    Some(ms) => Value::String(crate::es_json::format_es_date(ms, format)),
+                    None => Value::Null,
+                },
+                (None, None) => long_missing(),
             }
         }
         Some(FieldType::Float | FieldType::Double) => value

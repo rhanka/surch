@@ -35,7 +35,6 @@ use super::{
 };
 use crate::state::AppState;
 use crate::{app_router_with_state, AppRouterState};
-use surch_index::mapping::FieldType;
 
 /// Deces-shaped corpus: `AGE_DECES` missing on `a3`, `NOM` missing on
 /// `a5`, `SEXE` present everywhere but on `a2` (M), so a `match` on
@@ -289,7 +288,7 @@ fn sort_options_and_track_scores_survive_parsing() {
     assert_eq!(request.track_scores, Some(true), "track_scores was dropped");
     assert_eq!(request.sort[0].order, SortOrder::Desc);
     assert_eq!(request.sort[0].missing, SortMissing::First);
-    assert_eq!(request.sort[0].unmapped_type, Some(FieldType::Keyword));
+    assert_eq!(request.sort[0].unmapped_type.as_deref(), Some("keyword"));
     assert_eq!(request.sort[1].missing, SortMissing::Value(json!(0)));
     assert_eq!(request.sort[1].unmapped_type, None);
     // ES's defaults: `order: asc`, `missing: _last`, no type override.

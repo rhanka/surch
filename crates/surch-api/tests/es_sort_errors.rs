@@ -448,3 +448,46 @@ async fn numeric_type_and_date_format_render_the_selected_key() {
         );
     }
 }
+
+#[tokio::test]
+async fn unmapped_type_is_only_resolved_for_an_absent_field() {
+    let router = deces_router().await;
+    let (status, body) = search(&router, json!([{"NOM.raw":{"unmapped_type":"oops"}}])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["hits"]["hits"][0]["sort"], json!(["DURAND"]));
+    let (status, body) = search(
+        &router,
+        json!({"absent":{"unmapped_type":"date_nanos","numeric_type":"date_nanos"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["hits"]["hits"][0]["sort"], json!([i64::MAX]));
+    for (ty, missing) in [
+        ("date_nanos", json!(i64::MAX)),
+        ("unsigned_long", json!(u64::MAX)),
+        ("half_float", json!("Infinity")),
+        ("scaled_float", json!("Infinity")),
+        ("ip", Value::Null),
+        ("wildcard", Value::Null),
+        ("version", Value::Null),
+        ("constant_keyword", Value::Null),
+        ("integer_range", Value::Null),
+    ] {
+        let (status, body) = search(
+            &router,
+            json!([{"absent":{"unmapped_type":ty}}, {"AGE_DECES":"desc"}]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{ty} {body}");
+        assert_eq!(
+            body["hits"]["hits"][0]["sort"],
+            json!([missing, 91]),
+            "{ty}"
+        );
+        assert_eq!(
+            body["hits"]["hits"][1]["sort"],
+            json!([missing, 84]),
+            "{ty}"
+        );
+    }
+}
