@@ -101,9 +101,23 @@ pub type Result<T> = std::result::Result<T, PersistError>;
 
 /// `fsync` a directory so a `rename`/`create`/`unlink` inside it is durable.
 pub fn fsync_dir(dir: &Path) -> Result<()> {
-    File::open(dir)
-        .and_then(|handle| handle.sync_all())
-        .map_err(|source| PersistError::io(dir, source))
+    sync_directory(dir).map_err(|source| PersistError::io(dir, source))
+}
+
+/// Sync the directory entry changes, preserving raw I/O errors for repository callers.
+pub fn sync_directory(dir: &Path) -> io::Result<()> {
+    let handle = File::open(dir)?;
+    directory_sync_result(dir, handle.sync_all())
+}
+
+fn directory_sync_result(dir: &Path, result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(error) if error.raw_os_error() == Some(libc::EINVAL) => {
+            tracing::warn!(path = %dir.display(), %error, "directory fsync unsupported, crash durability is reduced");
+            Ok(())
+        }
+        other => other,
+    }
 }
 
 /// `true` for the transient name of a not-yet-renamed file
@@ -702,6 +716,16 @@ pub fn open_framed_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_sync_only_tolerates_einval() {
+        let check =
+            |errno| directory_sync_result(Path::new("."), Err(io::Error::from_raw_os_error(errno)));
+        assert!(check(libc::EINVAL).is_ok());
+        for errno in [libc::EIO, libc::ENOSPC, libc::EACCES] {
+            assert_eq!(check(errno).unwrap_err().raw_os_error(), Some(errno));
+        }
+    }
 
     fn scratch(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
