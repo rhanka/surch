@@ -2639,6 +2639,9 @@ fn handle_search(
                         size,
                         expires_at: Instant::now() + ttl,
                     };
+                    if let Err(cause) = context.finish() {
+                        return OpenSearchError::from(cause).into_response();
+                    }
                     let id = state.scroll_table.insert(ctx);
                     response.scroll_id = Some(id);
                 }
@@ -2754,7 +2757,7 @@ fn handle_scroll(
             .into_response();
         }
     }
-    let Some(mut ctx) = state.scroll_table.take(&request.scroll_id) else {
+    let Some(page) = state.scroll_table.page(&request.scroll_id) else {
         return OpenSearchError::new(
             StatusCode::NOT_FOUND,
             "search_context_missing_exception",
@@ -2767,6 +2770,7 @@ fn handle_scroll(
     // `ctx.size`. We deliberately keep every other knob from the
     // original request (query, source, sort, …) so the scrolled
     // pages stay consistent with the initial `_search`.
+    let ctx = page.context();
     let mut paged = ctx.request.clone();
     paged.from = Some(ctx.cursor as u64);
     paged.size = Some(ctx.size as u64);
@@ -2780,7 +2784,6 @@ fn handle_scroll(
     // scoring path may filter via `min_score`, so `size` is an upper
     // bound, not an exact count).
     let returned = response.hits.hits.len();
-    ctx.cursor = ctx.cursor.saturating_add(returned);
     // L2b: a scroll page collects only the documents after the previous
     // page (`ScrollingTopDocsCollectorContext`), so ES's `max_score` is the
     // best score OF THIS PAGE, `null` once the page is empty
@@ -2800,8 +2803,10 @@ fn handle_scroll(
     // (SearchResponse.java:275-277). Re-install the context with a fresh
     // expiry on every page; an exhausted context answers empty pages.
     let ttl = parse_scroll_ttl(&request.scroll);
-    ctx.expires_at = Instant::now() + ttl;
-    let new_id = state.scroll_table.insert(ctx);
+    if let Err(cause) = context.finish() {
+        return OpenSearchError::from(cause).into_response();
+    }
+    let new_id = page.advance(returned, ttl);
     response.scroll_id = Some(new_id);
     response.took = received_at.elapsed().as_millis() as u64;
     crate::es_json::es_json_response(&response)
@@ -2992,6 +2997,10 @@ mod l1b_build_request_guard_tests;
 #[cfg(test)]
 #[path = "search_l7_score_tests.rs"]
 mod l7_score_tests;
+
+#[cfg(test)]
+#[path = "search_timeout_tests.rs"]
+mod timeout_tests;
 
 #[cfg(test)]
 #[path = "search_l2b_tests.rs"]

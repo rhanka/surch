@@ -55,7 +55,48 @@ pub struct ScrollTable {
     entries: Mutex<HashMap<String, ScrollContext>>,
 }
 
+/// Exclusive access to one page. Keep the original cursor available for a
+/// retry if execution aborts or unwinds before the page is committed.
+pub(crate) struct ScrollPage<'a> {
+    table: &'a ScrollTable,
+    id: &'a str,
+    original: Option<ScrollContext>,
+}
+
+impl ScrollPage<'_> {
+    pub(crate) fn context(&self) -> &ScrollContext {
+        self.original.as_ref().unwrap()
+    }
+
+    pub(crate) fn advance(mut self, returned: usize, ttl: Duration) -> String {
+        let mut ctx = self.original.take().unwrap();
+        ctx.cursor = ctx.cursor.saturating_add(returned);
+        ctx.expires_at = Instant::now() + ttl;
+        self.table.insert(ctx)
+    }
+}
+
+impl Drop for ScrollPage<'_> {
+    fn drop(&mut self) {
+        if let Some(ctx) = self.original.take() {
+            self.table
+                .entries
+                .lock()
+                .expect("scroll table poisoned")
+                .insert(self.id.to_owned(), ctx);
+        }
+    }
+}
+
 impl ScrollTable {
+    pub(crate) fn page<'a>(&'a self, id: &'a str) -> Option<ScrollPage<'a>> {
+        Some(ScrollPage {
+            table: self,
+            id,
+            original: Some(self.take(id)?),
+        })
+    }
+
     pub fn new() -> Self {
         Self::default()
     }

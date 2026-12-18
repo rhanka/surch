@@ -13,7 +13,7 @@ use std::{
     },
     task::{Context, Poll},
     thread,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use axum::response::{IntoResponse, Response};
@@ -22,8 +22,6 @@ use tokio::sync::{oneshot, Notify};
 
 use crate::{metrics::SearchExecutorMetrics, state::AppState, OpenSearchError};
 
-// Includes time spent waiting in the admission queue.
-const SERVER_CEILING: Duration = Duration::from_secs(5);
 const DEFAULT_QUEUE_BYTES: usize = 16 * 1024 * 1024;
 
 struct Config {
@@ -408,8 +406,8 @@ fn prepare_job<T: Send + 'static>(
     work: impl FnOnce(&ExecutionContext) -> (Result<T, OpenSearchError>, bool) + Send + 'static,
 ) -> (Job, PendingJob<T>) {
     let (result, receiver) = oneshot::channel();
-    let pending_context = ExecutionContext::new(Instant::now() + SERVER_CEILING, None);
-    let mut context = pending_context.clone();
+    let pending_context = ExecutionContext::cancellable();
+    let context = pending_context.clone();
     let (abandoned, batch) = batch_item
         .map(|item| (item.abandoned, item.reservation))
         .unzip();
@@ -421,7 +419,6 @@ fn prepare_job<T: Send + 'static>(
             shared.finish_job();
             return;
         }
-        context.set_server_deadline(submitted_at + SERVER_CEILING);
         let run = || {
             if let Err(cause) = context.checkpoint() {
                 return (Err(cause.into()), false);
@@ -432,8 +429,7 @@ fn prepare_job<T: Send + 'static>(
                 work(&context)
             };
             // The search boundary alone translates a query timeout to
-            // a flagged partial response. Never let a server timeout race
-            // a successful response through serialization or a cache hit.
+            // a flagged partial response. Queue time contributes only to took.
             match context.finish() {
                 Ok(()) | Err(CancelCause::QueryTimeout) => result,
                 Err(cause) => (Err(cause.into()), false),
