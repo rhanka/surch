@@ -1,9 +1,11 @@
 # Scroll readers and writes
 
-Each open scroll keeps a point-in-time view. The first reader after
-ingestion seals pending writes in memory. Only an explicit refresh or
-the usual commit paths make them durable. Readers of the same generation
-share the index, source file, prefix postings and ID maps.
+A scroll reads the last successfully refreshed generation throughout
+its lifetime. Before the first refresh a scroll sees zero documents.
+Opening a scroll takes a read lock and leaves the live postings builder
+alone. The first write after a refresh keeps a shared view of the
+previous generation until the next successful refresh. Readers of the
+same generation share the index, source file, prefix postings and ID maps.
 
 Fresh inserts can continue during a scroll. They start a new active
 segment and a new prefix layer. Refresh appends a chunk of IDs and
