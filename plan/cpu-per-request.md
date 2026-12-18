@@ -95,10 +95,12 @@ Evidence is limited to query shapes, counts and timings for real traffic.
 
 The [finalisation plan](finalisation.md) owns the active queue. D2
 (#59, `b186880`) bounded fuzzy verification in `function_score.functions[].filter`.
-A2 (#62, in review) and A3 cover the [executor](exec-lot.md).
+The [execution plan](exec-lot.md) records the merges of A2 (#62,
+`d328736`), A3 (#65, `30c85e8`) and A3b (#66, `1c965ad`).
 C1 merged in PR #56 (`61255bb`), making segment merges fail closed on
 corrupt inputs.
-A4 includes Lot 4b ordinal top-K only if field sorts dominate the profile.
+A4 remains open until the production-hour replay yields per-route p95.
+Lot 4b ordinal top-K is a candidate only if field sorts dominate the profile.
 
 The [VM record](mvp-matchid.md#december-performance-qualification)
 includes the next owner replay via matchID PR #155.
