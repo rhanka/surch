@@ -2554,7 +2554,8 @@ fn handle_search(
     let scroll_keepalive = params.get("scroll").map(String::as_str);
     let request_cache = params.get("request_cache").map(String::as_str);
     let cache_eligible = !params.contains_key("timeout")
-        && search_response_cache_eligible(indices.len(), scroll_keepalive, request_cache);
+        && search_response_cache_eligible(indices.len(), scroll_keepalive, request_cache)
+        && !body_has_timeout(body);
     let cache_key = if cache_eligible {
         Some(hash_search_body(body))
     } else {
@@ -2897,6 +2898,13 @@ fn classify_search_body(body: &str) -> &'static str {
     } else {
         "other"
     }
+}
+
+fn body_has_timeout(body: &str) -> bool {
+    // Most requests need no JSON decoding before the cache lookup. Check
+    // the root only for possible matches, including escaped key names.
+    (body.contains(r#""timeout""#) || body.contains(r"\u"))
+        && serde_json::from_str::<Value>(body).is_ok_and(|root| root.get("timeout").is_some())
 }
 
 fn hash_search_body(body: &str) -> u64 {
