@@ -3,7 +3,9 @@
 > Historical design record from May 2026. For current image tags, signed
 > archives, verification and persistent Helm deployment, follow the
 > [release runbook](release-verification.md) and [base image policy](base-images.md).
-> The commands and key status below describe the earlier design.
+> The multi-arch image design below is historical. Both published images
+> now target linux/amd64 only. The commands and key status below describe
+> the earlier design.
 
 Date: 2026-05-15. Last checked against the repo: 2026-05-18.
 Surch is still `0.1.0` alpha and in-memory only, but the packaging
@@ -161,7 +163,7 @@ minisign -Vm surch-api-<ver>-<triple>.tar.xz -p surch.pub
 ### 3. Docker image
 
 - **Base**: `gcr.io/distroless/cc-debian12:nonroot`. Provides `/etc/ssl/certs` for S3 TLS and `/etc/passwd` for the `nonroot` user. Pure `scratch` is rejected for those reasons.
-- **Build pipeline**: current repo state is a plain multi-stage Docker build locally plus multi-arch publication from `release.yml` / `docker-build.yml`. The earlier `cargo-chef` / `docker-bake.hcl` sketch has not landed.
+- **Build pipeline**: the May design used a plain multi-stage Docker build locally plus multi-arch publication from `release.yml` / `docker-build.yml`. The earlier `cargo-chef` / `docker-bake.hcl` sketch had not landed.
 - **Publication**: primary `ghcr.io/rhanka/surch`; Docker Hub mirror remains future work.
 - **Tags**: `latest`, `0.2`, `0.2.3`, `sha-<full commit SHA>`.
   `ci-k8s` consumes the full-SHA tag so `docker-build.yml`,
