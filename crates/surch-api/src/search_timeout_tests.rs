@@ -99,3 +99,23 @@ fn partial_total_is_a_lower_bound_unless_disabled() {
         }
     }
 }
+
+#[test]
+fn partial_fallback_includes_each_requested_empty_aggregation() {
+    let body = json!({"timeout":"0ms","aggs":{
+        "tags":{"terms":{"field":"tag"}},
+        "days":{"date_histogram":{"field":"date","calendar_interval":"day"}},
+        "unique":{"cardinality":{"field":"id"}},
+        "page":{"composite":{"sources":[{"key":{"terms":{"field":"tag"}}}]}}
+    }});
+    let request = parse_search_request(&body.to_string()).unwrap();
+    let partial = run_search_checked(&AppState::default(), &["products".into()], &request).unwrap();
+    assert!(partial.timed_out);
+    assert_eq!(
+        json!(partial)["aggregations"],
+        json!({
+            "tags":{"doc_count_error_upper_bound":0,"sum_other_doc_count":0,"buckets":[]},
+            "days":{"buckets":[]},"unique":{"value":0},"page":{"buckets":[]}
+        })
+    );
+}
