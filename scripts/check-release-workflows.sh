@@ -30,3 +30,8 @@ awk '
   END { exit !(verified && verified < signed && signed < checked &&
                checked < promoted && promoted < published) }
 ' "$release"
+grep -Fq 'workflow_dispatch:' "$release"
+grep -Fq 'minisign -G -W' "$release"
+grep -Fq 'cosign generate-key-pair' "$release"
+grep -Fq 'COSIGN_REPOSITORY: localhost:5500/surch' "$release"
+grep -A3 '^  publish-release:' "$release" | grep -Fq "if: github.event_name == 'push' && github.ref_type == 'tag'"

@@ -121,7 +121,7 @@ ref="$image@$published"
 identity=(--certificate-identity "https://github.com/$repo/.github/workflows/release.yml@refs/tags/$tag"
           --certificate-oidc-issuer https://token.actions.githubusercontent.com)
 if [[ $mode == candidate ]]; then
-  export COSIGN_REPOSITORY=localhost:5000/surch
+  export COSIGN_REPOSITORY=localhost:5500/surch
   identity=(--key "$RUNNER_TEMP/candidate.pub" --insecure-ignore-tlog=true)
 else
   unset COSIGN_REPOSITORY
