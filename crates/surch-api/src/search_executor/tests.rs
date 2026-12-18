@@ -764,10 +764,13 @@ async fn errors_and_panics_reuse_the_execution_slot() {
     let panicked = executor
         .submit(Endpoint::Search, 0, Box::new(|_| panic!("search failure")))
         .unwrap();
-    assert_eq!(
-        panicked.await.unwrap_err().status,
-        StatusCode::INTERNAL_SERVER_ERROR.as_u16()
-    );
+    let error = panicked.await.unwrap_err().into_response();
+    assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = read_json(error).await;
+    assert_eq!(body["status"], 500);
+    assert_eq!(body["error"]["type"], "exception");
+    assert_eq!(body["error"]["reason"], "internal server error");
+    assert_eq!(executor.job_count(), 0);
 
     let recovered = executor
         .submit(
@@ -1080,6 +1083,7 @@ async fn disconnect_running_request(shared: AppRouterState, path: &str, body: &s
     )
     .await
     .expect("disconnected search still running");
+    assert_eq!(executor.job_count(), 0);
     task.abort();
     assert_eq!(
         context.checkpoint(),
@@ -1120,6 +1124,7 @@ async fn cancellation_parent_drop_stops_all_running_children() {
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(state.search_executor().job_count(), 2);
     drop(batch);
     tokio::time::timeout(
         Duration::from_secs(1),
@@ -1127,6 +1132,11 @@ async fn cancellation_parent_drop_stops_all_running_children() {
     )
     .await
     .expect("orphaned msearch children");
+    assert_eq!(state.search_executor().job_count(), 0);
+    assert_eq!(
+        state.search_executor().shared.queue.lock().unwrap().batches,
+        0
+    );
     assert!(first.is_cancelled() && second.is_cancelled());
     assert_eq!(
         state
@@ -1157,6 +1167,7 @@ fn cancellation_server_deadline_never_returns_a_partial_success() {
 #[tokio::test]
 async fn cancellation_search_timeout_body_url_cache_and_items() {
     let shared = AppRouterState::default();
+    let state = shared.app.clone();
     shared
         .app
         .index_document("products", "sku", json!({"name":"desk"}));
@@ -1181,6 +1192,7 @@ async fn cancellation_search_timeout_body_url_cache_and_items() {
         assert_eq!(response.status(), StatusCode::OK);
         let result = read_json(response).await;
         assert_eq!(result["timed_out"], timed_out, "{url} {body}");
+        assert_eq!(state.search_executor().job_count(), 0);
         assert_eq!(
             result["hits"]["hits"].as_array().unwrap().len(),
             usize::from(!timed_out)
@@ -1203,6 +1215,7 @@ async fn cancellation_search_timeout_body_url_cache_and_items() {
     assert_eq!(items[1]["timed_out"], false);
     assert_eq!(items[1]["hits"]["total"]["value"], 1);
     assert_eq!(items[2]["status"], 400);
+    assert_eq!(state.search_executor().job_count(), 0);
 }
 
 #[test]
@@ -1331,4 +1344,44 @@ async fn cancellation_queue_wait_does_not_expire_a_live_request() {
 fn cancellation_finish_does_not_expire_a_computed_result() {
     let context = ExecutionContext::new(Instant::now(), None);
     assert_eq!(context.finish(), Ok(()));
+}
+
+#[tokio::test]
+async fn abandoned_child_panicking_on_drop_releases_job_and_worker() {
+    struct PanicOnDrop;
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("abandoned child cleanup");
+        }
+    }
+    let state = AppState::default();
+    state.set_search_executor_for_test(executor(1, 2, DEFAULT_QUEUE_BYTES));
+    let (worker, reservation) = execute_msearch_envelope(&state, 4, |_| Ok(thread::current().id()))
+        .await
+        .unwrap();
+    let guard = PanicOnDrop;
+    let result = execute_msearch_item(
+        &state,
+        BatchItemAdmission {
+            use_default_concurrency: false,
+            abandoned: Arc::new(AtomicBool::new(true)),
+            reservation,
+        },
+        move |_| {
+            drop(guard);
+            Ok(())
+        },
+    )
+    .await;
+    assert_eq!(result.unwrap_err().status, 500);
+    let executor = state.search_executor();
+    assert_eq!(executor.job_count(), 0);
+    let (next, _) = tokio::time::timeout(
+        WAIT,
+        execute_msearch_envelope(&state, 4, |_| Ok(thread::current().id())),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(next, worker);
 }
