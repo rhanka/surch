@@ -6113,6 +6113,14 @@ impl<'a> IndexReader<'a> {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum AliasActionError {
+    #[error("index [{0}] missing")]
+    IndexMissing(String),
+    #[error(transparent)]
+    Persist(#[from] PersistError),
+}
+
 /// One action of a `POST /_aliases` batch, applied atomically by
 /// [`AppState::apply_alias_actions`].
 #[derive(Debug, Clone)]
@@ -7762,7 +7770,10 @@ impl AppState {
     /// its aliases. Returns the deleted indices so the caller can run the
     /// post-delete side effects (cache invalidation, gauges) outside the
     /// lock.
-    pub fn apply_alias_actions(&self, actions: &[AliasActionOp]) -> Result<Vec<String>, String> {
+    pub fn apply_alias_actions(
+        &self,
+        actions: &[AliasActionOp],
+    ) -> Result<Vec<String>, AliasActionError> {
         let mut store = self
             .store
             .write()
@@ -7771,13 +7782,14 @@ impl AppState {
             match action {
                 AliasActionOp::Add { index, .. } | AliasActionOp::RemoveIndex { index } => {
                     if !store.indices.contains_key(index) {
-                        return Err(index.clone());
+                        return Err(AliasActionError::IndexMissing(index.clone()));
                     }
                 }
                 AliasActionOp::Remove { .. } => {}
             }
         }
 
+        let mut aliases = store.aliases.clone();
         let mut deleted = Vec::new();
         for action in actions {
             match action {
@@ -7786,25 +7798,24 @@ impl AppState {
                     alias,
                     definition,
                 } => {
-                    if store.indices.contains_key(index) {
-                        store
-                            .aliases
+                    if !deleted.contains(index) {
+                        aliases
                             .entry(alias.clone())
                             .or_default()
                             .insert(index.clone(), definition.clone());
                     }
                 }
                 AliasActionOp::Remove { index, alias } => {
-                    if let Some(entry) = store.aliases.get_mut(alias) {
+                    if let Some(entry) = aliases.get_mut(alias) {
                         entry.retain(|target, _| !index_pattern_matches(index, target));
                         if entry.is_empty() {
-                            store.aliases.remove(alias);
+                            aliases.remove(alias);
                         }
                     }
                 }
                 AliasActionOp::RemoveIndex { index } => {
-                    if store.indices.remove(index).is_some() {
-                        store.aliases.retain(|_, targets| {
+                    if !deleted.contains(index) {
+                        aliases.retain(|_, targets| {
                             targets.remove(index);
                             !targets.is_empty()
                         });
@@ -7815,8 +7826,14 @@ impl AppState {
         }
         // MVP L6: the whole batch lands in ONE atomic alias-file rename, so
         // a restart sees either the pre- or the post-swap aliases.
-        store.persist_aliases();
+        if let Some(data_dir) = &store.data_dir {
+            data_dir.write_aliases(&aliases).inspect_err(|_| {
+                metrics::counter!("surch_persist_failures_total").increment(1);
+            })?;
+        }
+        store.aliases = aliases;
         for index in &deleted {
+            store.indices.remove(index);
             store.remove_persisted_index(index);
         }
         drop(store);

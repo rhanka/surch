@@ -330,6 +330,19 @@ impl FsRepository {
             key: target.display().to_string(),
             source,
         })?;
+        // Persist the rename and any newly created object directories
+        // before the root manifest can point at this object.
+        for dir in target.ancestors().skip(1) {
+            fs::File::open(dir)
+                .and_then(|file| file.sync_all())
+                .map_err(|source| RepositoryError::Io {
+                    key: dir.display().to_string(),
+                    source,
+                })?;
+            if dir == self.root {
+                break;
+            }
+        }
         Ok(())
     }
 

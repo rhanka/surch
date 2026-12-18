@@ -966,3 +966,70 @@ async fn idle_auto_commit_skips_busy_and_large_indices() {
             .is_success());
     }
 }
+
+#[tokio::test]
+async fn marker_publication_crash_and_alias_io_error_keep_last_commit() {
+    let root = TestDir::new("marker");
+    let marker = ".matchid-restore-state";
+    let dir = index_dir(root.path(), marker);
+    let aliases = root.path().join("ALIASES");
+    let swap = Call::new(
+        Method::POST,
+        "/_aliases",
+        json!({"actions":[
+            {"remove":{"index":"old","alias":"deces"}},
+            {"add":{"index":"new","alias":"deces"}}
+        ]}),
+    );
+    {
+        let (router, app) = open(root.path());
+        for index in ["old", "new"] {
+            app.index_document(index, "1", json!({"name":index}));
+            app.refresh_index(index).unwrap();
+        }
+        assert!(app.add_alias("old", "deces"));
+        app.index_document(marker, "deces", json!({"snapshot_name":"old"}));
+        app.refresh_index(marker).unwrap();
+        let saved = root.path().join("saved");
+        copy_dir(&dir, &saved);
+        app.index_document(marker, "deces", json!({"snapshot_name":"new"}));
+        app.refresh_index(marker).unwrap();
+        // Reconstruct both possible directory states around rename. Even
+        // a complete, synced transient manifest cannot commit a generation.
+        std::fs::copy(dir.join("MANIFEST"), dir.join("MANIFEST.tmp.99.1.0")).unwrap();
+        for name in files(&saved) {
+            if name != "source.dat" {
+                std::fs::copy(saved.join(&name), dir.join(name)).unwrap();
+            }
+        }
+        std::fs::copy(&aliases, root.path().join("ALIASES.tmp.99.1.1")).unwrap();
+        drop(router);
+    }
+    {
+        let (router, _) = open(root.path());
+        assert!(!dir.join("MANIFEST.tmp.99.1.0").exists());
+        assert!(!root.path().join("ALIASES.tmp.99.1.1").exists());
+        let marker_read = Call::new(
+            Method::GET,
+            "/.matchid-restore-state/_doc/deces",
+            Value::Null,
+        );
+        let doc: Value = serde_json::from_slice(&must(&router, marker_read).await).unwrap();
+        assert_eq!(doc["_source"]["snapshot_name"], "old");
+        let saved = root.path().join("previous-aliases");
+        std::fs::rename(&aliases, &saved).unwrap();
+        std::fs::create_dir(&aliases).unwrap();
+        let (status, _) = call(&router, &swap).await;
+        std::fs::remove_dir(&aliases).unwrap();
+        std::fs::rename(saved, &aliases).unwrap();
+        assert_eq!(status, 500, "failed alias publication was acknowledged");
+        let read = Call::new(Method::GET, "/_alias/deces", Value::Null);
+        let current: Value = serde_json::from_slice(&must(&router, read).await).unwrap();
+        assert!(current.get("old").is_some() && current.get("new").is_none());
+        must(&router, swap).await;
+    }
+    let (router, _) = open(root.path());
+    let read = Call::new(Method::GET, "/_alias/deces", Value::Null);
+    let current: Value = serde_json::from_slice(&must(&router, read).await).unwrap();
+    assert!(current.get("new").is_some() && current.get("old").is_none());
+}
