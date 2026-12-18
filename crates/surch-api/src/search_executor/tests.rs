@@ -1217,6 +1217,7 @@ fn cancellation_stops_each_stage_before_another_batch_can_complete() {
                 CancelCause::QueryTimeout => {
                     let partial = result.unwrap();
                     assert!(partial.timed_out);
+                    assert_eq!(partial.hits.total.as_ref().unwrap().relation, "gte");
                     if stage == Stage::Hydration {
                         assert_eq!(partial.hits.hits.len(), 2048);
                     }

@@ -3554,6 +3554,11 @@ pub(crate) fn run_search_with_context(
                 )
             });
             response.timed_out = true;
+            // Neither a truncated collector nor an empty fallback can
+            // establish an exact total. Respect track_total_hits: false.
+            if let Some(total) = &mut response.hits.total {
+                total.relation = "gte";
+            }
             Ok(response)
         }
         Err(cause) => Err(cause.into()),
