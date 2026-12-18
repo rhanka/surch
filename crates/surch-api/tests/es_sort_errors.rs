@@ -491,3 +491,17 @@ async fn unmapped_type_is_only_resolved_for_an_absent_field() {
         );
     }
 }
+
+#[tokio::test]
+async fn special_sort_keys_report_the_unsupported_sort() {
+    let router = deces_router().await;
+    for key in ["_geo_distance", "_script"] {
+        let (status, body) = search(&router, json!([{(key):{"field":"value"}}])).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let reason = format!("{key} sort is not supported by Surch");
+        assert_eq!(
+            body["error"]["root_cause"][0],
+            json!({"type":"parsing_exception","reason":reason})
+        );
+    }
+}
