@@ -7,7 +7,13 @@ share the index, source file, prefix postings and ID maps.
 
 Fresh inserts can continue during a scroll. They start a new active
 segment and a new prefix layer. Refresh appends a chunk of IDs and
-merges the forward FST. Optional compaction waits for readers to leave.
+merges the forward FST. Refresh folds released ID and prefix layers
+into a writable tail and applies tiered merging to private segments.
+There are at most 16 frozen ID chunks and 16 frozen prefix layers.
+Beyond 16 additional sealed segments the writer merges adjacent
+deltas, preferring private inputs. The configured per-merge document
+limit still applies. Older readers retain their own inputs. After the
+last reader leaves, the next write and refresh can reclaim the base.
 
 Replacing or deleting a document and changing the mapping replay live
 sources on the writer. Existing scrolls keep their original segments,

@@ -1970,7 +1970,7 @@ struct DenseIdMaps {
     disk: Option<IdMapRegions>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct IdChunk {
     start: u32,
     reverse_uids: Vec<u8>,
@@ -1979,6 +1979,26 @@ struct IdChunk {
 }
 
 impl DenseIdMaps {
+    fn compact_scroll_chunks(&mut self) {
+        let start = surch_index::document_index::scroll_tail_start(&self.frozen);
+        if start == self.frozen.len() {
+            return;
+        }
+        let mut chunks = self.frozen.drain(start..);
+        let mut merged = chunks.next().unwrap();
+        let target = Arc::make_mut(&mut merged);
+        for chunk in chunks.chain(std::iter::once(std::mem::take(&mut self.tail))) {
+            debug_assert_eq!(target.start + target.documents.len() as u32, chunk.start);
+            let offset = target.reverse_uids.len() as u32;
+            target
+                .reverse_offsets
+                .extend(chunk.reverse_offsets.iter().skip(1).map(|n| offset + n));
+            target.reverse_uids.extend_from_slice(&chunk.reverse_uids);
+            target.documents.extend_from_slice(&chunk.documents);
+        }
+        self.tail = merged;
+    }
+
     fn chunks(&self) -> impl Iterator<Item = &IdChunk> {
         self.frozen
             .iter()
@@ -3827,6 +3847,12 @@ impl InMemoryIndex {
             .expect("private writer")
             .materialize_terms_and_finalize_postings()?;
         self.scroll_generation = Arc::default();
+        if let Some(dense) = Arc::get_mut(&mut self.dense) {
+            dense.compact_scroll_chunks();
+        }
+        Arc::get_mut(&mut self.index)
+            .expect("private writer")
+            .compact_scroll_prefixes();
         self.terms_finalized = true;
         // P1 mmap M1 + Option B se neutralisent : Option B compressait
         // OnDisk -> Compressed(Arc<[u8]>) en RAM, ce qui rapatriait les
@@ -12376,6 +12402,68 @@ mod write_store_for_tests {
             .unwrap()
             .field("extra")
             .is_none());
+    }
+
+    #[test]
+    fn scroll_refresh_fanout_stays_bounded_and_reclaims_released_layers() {
+        for pin_every_generation in [false, true] {
+            let app = AppState::default();
+            let mut mapping = IndexMapping::new();
+            mapping.set_field_mapping(
+                "name",
+                FieldMapping::new(FieldType::Text, None).with_index_prefixes(Some(
+                    surch_index::mapping::FieldPrefixes {
+                        min_chars: 2,
+                        max_chars: 10,
+                    },
+                )),
+            );
+            app.set_mapping("docs", mapping);
+            let mut pins = Vec::new();
+            for n in 0..64 {
+                let id = n.to_string();
+                app.apply_document_writes(vec![DocumentWriteOperation::Index {
+                    index: "docs".into(),
+                    id: id.clone(),
+                    source: json!({"name":"marie"}),
+                }]);
+                app.refresh_index("docs").unwrap();
+                if n == 0 || pin_every_generation {
+                    pins.push(app.scroll_snapshot(&["docs".into()]).unwrap());
+                }
+                let store = app.store.read().unwrap();
+                let data = &store.indices["docs"];
+                assert!(data.index.segment_count() <= 18, "cycle {n}");
+                assert!(data.index.prefix_layer_count() <= 17, "cycle {n}");
+                assert!(data.dense.frozen.len() <= 16, "cycle {n}");
+                assert_eq!(data.index.prefix_postings_count("name", "mar"), n + 1);
+                assert_eq!(data.dense.uid(n as u32).as_deref(), Some(id.as_str()));
+            }
+            assert_eq!(app.documents_for_term("docs", "name", "marie").len(), 64);
+            for (n, pin) in pins.iter().enumerate() {
+                assert_eq!(pin.document_count("docs"), (n + 1) as u64);
+                assert_eq!(
+                    pin.get_document("docs", &n.to_string()).unwrap()["name"],
+                    "marie"
+                );
+                assert_eq!(
+                    pin.store.read().unwrap().indices["docs"]
+                        .index
+                        .prefix_postings_count("name", "mar"),
+                    (n + 1) as u64
+                );
+            }
+            drop(pins);
+            app.index_document("docs", "64", json!({"name":"marie"}));
+            app.refresh_index("docs").unwrap();
+            let store = app.store.read().unwrap();
+            let data = &store.indices["docs"];
+            assert_eq!(data.index.segment_count(), 1);
+            assert!(data.dense.frozen.is_empty());
+            for id in 0..65 {
+                assert_eq!(data.dense.uid(id).unwrap(), id.to_string());
+            }
+        }
     }
 
     #[test]
