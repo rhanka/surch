@@ -1,12 +1,12 @@
 # Surch Global Plan
 
-Updated 2026-12-18. Local `main` and `origin/main` are at PR #63
-(`8b1bacd`). B0 merged in #57 (`b7c2c8b`). **Production cutover is
+Updated 2026-12-18. Local `main` and `origin/main` are at PR #66
+(`1c965ad`). B0 merged in #57 (`b7c2c8b`). **Production cutover is
 NO-GO.** Run L (`6f21b85`, Lot 7) reached 3.12× ES throughput at P1
 saturation and cleared the 2× `_msearch` target at 2.22× matched rows
-per CPU-second, up from 1.87× in K. The next owner step is a
-[one-hour production replay](plan/mvp-matchid.md#december-performance-qualification)
-on the frozen post-D2 digest and on `6f21b85` as the reference.
+per CPU-second, up from 1.87× in K. The owner’s read-only
+[one-hour production replay](plan/mvp-matchid.md#owner-replay)
+will compare the frozen A3 image (`30c85e8`) with `6f21b85`.
 
 **Remaining work** is the share of executable leaf tasks still open
 across each track in this file and the [finalisation plan](plan/finalisation.md#ordered-lots).
@@ -17,14 +17,15 @@ to be broken down.
 
 | Track | PLAN.md leaves | Additional finalisation leaves | Open / total | Remaining | Open lots |
 |---|---:|---:|---:|---:|---|
-| A | 36 | 3 | 3 / 39 | ~10% | A2, A3, A4 |
+| A | 36 | 4 | 1 / 40 | ~5% | A4 |
 | B | 17 | 2 | 1 / 19 | ~5% | B1 |
 | C | 23 | 5 | 2 / 28 | ~5% | C2b, C3b |
 | D | 21 | 3 | 1 / 24 | ~5% | D3 |
 | E | 38 | 1 | 1 / 39 | ~5% | E1 |
 
-A1 appears in both plans and counts once under Track A. The conditional
-A4 decision remains open. The counts exclude two parent checkboxes each
+A1 appears in both plans and counts once under Track A. A4 is open,
+so A has 2.5% remaining, rounded up to ~5%. The full-scale A3b check
+belongs to E1. The counts exclude two parent checkboxes each
 in B and C, D's historical note on the obsolete oracle run and E's three
 process and workstation rules. C counts the merged packaging and recovery
 work separately from the signing blocker and the full-scale VM drill.
@@ -75,10 +76,11 @@ SciFact quality. Recovery and owner acceptance remain open.
 ## Track A - Perf / Optimisation
 
 [CPU lots](plan/cpu-per-request.md) merged through #55. The
-[execution plan](plan/exec-lot.md) tracks A2 cooperative cancellation
-and ES timeout semantics (PR #62 in review) and A3 request, scroll
-and cache lifecycle work. A4 depends on the remaining measured
-cost. E1 owns open-load qualification.
+[execution plan](plan/exec-lot.md) records A2 cancellation and ES timeouts
+(#62, `d328736`), A3 cache and scroll lifecycles (#65, `30c85e8`) and
+A3b writes during open scrolls (#66, `1c965ad`). All three merged with
+green `es-oracle` checks. A4 awaits per-route p95 from the production-hour
+replay. E1 owns open-load qualification.
 
 - [x] PR #41 (`f4451bd`) merged Lots 5c/5d. Term-at-a-time fuzzy scoring
   cut mean CPU 26% on kiri with 920/920 parity. It supersedes #39.
@@ -405,8 +407,9 @@ uses ES 8.6.1 for backend behaviour. D1 (#58, `090cabd`) checks every
 `_msearch` item and blocks both mapping legs on divergence. D2 (#59,
 `b186880`) closed the document, sort and fuzzy filter gaps with 920/920
 frozen Surch parity. D3 still requires unchanged-backend acceptance.
-The owner replay uses matchID PR #155 to capture individual searches
-running alongside one real CSV matching job.
+matchID received the [frozen digest](plan/mvp-matchid.md#owner-replay).
+The replay awaits matchID PR #155 and the production capture. The image
+predates A3b, which covers writes outside the replay.
 The [older Phase 4 queue](plan/wp-d-matchid-phase4.md) is historical.
 
 - [x] ES oracle runs `47535237651` (backend 17/17, dynamic mapping
@@ -493,6 +496,8 @@ records the VM diagnostics and preserves historical Kubernetes evidence.
 E1 covers executor E10 on temporary matchID VMs. The
 [qualification protocol](plan/finalisation.md#gates-and-proofs) includes
 paired open load, overload, disconnect, cold-start and teardown evidence.
+It also covers RSS and scroll admission on full-scale `deces` with A3b.
+Local RSS rose from 64.7 to 70.4 MiB with 500 open scrolls.
 The design audit recorded green CI `49915677490` and image build
 `49915677907` at the earlier baseline and PR #55 CI `49962307511` at
 `e90f0ef`. These runs do not establish oracle coverage at `6f21b85`.
