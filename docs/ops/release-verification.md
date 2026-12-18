@@ -27,7 +27,11 @@ The recorded digest enters `release-manifest.json` and is promoted to
 Deploy only the verified digest.
 No workflow updates `latest`, major/minor aliases or `dev`.
 
-The release job checks staged files against the published image before
+Before any keyless signing, a read-only job checks every signed asset
+against the commit tag and verifies ephemeral cosign signatures and
+attestations stored only on loopback. On PASS the publisher signs the
+same digest with its workflow identity, repeats full verification against
+the commit tag, then creates the version and verifies it again before
 creating the GitHub Release. The Actions artifact `release-evidence-<sha>`
 retains the manifest and the human-readable `verification.txt` when
 available, including on verifier failure. Both files ship with a successful

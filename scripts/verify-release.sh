@@ -15,6 +15,16 @@ require() {
   done
 }
 
+# CI-only modes still check the complete signed inventory and the live
+# commit tag. Only --candidate reads signatures from a loopback registry.
+mode=published
+case ${1:-} in
+  --candidate|--commit)
+    mode=${1#--}
+    shift
+    [[ $# == 2 && $1 == v* && ${GITHUB_SHA:-} =~ ^[0-9a-f]{40}$ ]] || exit 2
+    ;;
+esac
 tag=${1:-}
 full=true
 if [[ $tag == */*:* ]]; then
@@ -97,15 +107,25 @@ else
   echo "Image-only mode. Archive and release manifest checks omitted."
 fi
 
-step "Published index for $version"
+if [[ $mode != published ]]; then
+  [[ $(jq -er .commit "$manifest") == "$GITHUB_SHA" ]]
+  version="$image:sha-$GITHUB_SHA"
+fi
+step "Registry index for $version"
 published=$(docker buildx imagetools inspect --format '{{json .Manifest}}' "$version" |
   jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))')
-echo "Published digest $published"
+echo "Registry digest $published"
 [[ $published =~ ^sha256:[0-9a-f]{64}$ ]]
 if $full; then [[ $digest == "$published" ]]; fi
 ref="$image@$published"
 identity=(--certificate-identity "https://github.com/$repo/.github/workflows/release.yml@refs/tags/$tag"
           --certificate-oidc-issuer https://token.actions.githubusercontent.com)
+if [[ $mode == candidate ]]; then
+  export COSIGN_REPOSITORY=localhost:5000/surch
+  identity=(--key "$RUNNER_TEMP/candidate.pub" --insecure-ignore-tlog=true)
+else
+  unset COSIGN_REPOSITORY
+fi
 step "Cosign signature on $ref"
 cosign verify "${identity[@]}" "$ref" >/dev/null
 step "Cosign CycloneDX attestation on $ref"
@@ -117,4 +137,4 @@ cosign verify-attestation --type cyclonedx "${identity[@]}" "$ref" |
       any(.subject[]; .digest.sha256 == $hash) and
       .predicate.bomFormat == "CycloneDX" and
       ($ARGS.named.release == null or .predicate == $ARGS.named.release[0]))' >/dev/null
-echo "PASS — $tag $ref"
+echo "PASS — $mode $tag $ref"
