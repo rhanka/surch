@@ -22,6 +22,12 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  packaging:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: scripts/check-dockerfile-pins.sh
+
   fmt:
     name: cargo fmt --check
     runs-on: ubuntu-22.04

@@ -20,9 +20,7 @@
 
 # Keep this at or above the Cargo.lock MSRV floor. The AWS SDK family
 # currently requires rustc 1.91.1.
-ARG RUST_VERSION=1.91.1
-
-FROM rust:${RUST_VERSION}-slim-bookworm AS builder
+FROM rust:1.91.1-slim-bookworm@sha256:8514999d4786ef12efe89239e86b3d0a021b94b9d35108c8efe6c79ca7dc1a65 AS builder
 WORKDIR /usr/src/surch
 
 # Install minimal build deps. `pkg-config` and `libssl-dev` are needed by
@@ -71,7 +69,7 @@ RUN cargo build --release --locked -p surch-api -p surch-demo --bins
 # ghcr.io/rhanka/base/toolbox-bash:1@sha256:<digest> once that variant is
 # published (pin the digest from base-images rollout.json, as for `cc`), and
 # drop the apt list below with the old base. See docs/ops/base-images.md.
-FROM debian:bookworm-slim AS bench-driver
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS bench-driver
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
