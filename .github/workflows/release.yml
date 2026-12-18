@@ -165,7 +165,7 @@ jobs:
         run: |
           set -euo pipefail
           # Redirect only signature/attestation storage. The subject is the
-          # actual GHCR index. This job has no package write or OIDC token.
+          # actual GHCR image. This job has no package write or OIDC token.
           printf 'version: 0.1\nstorage:\n  inmemory: {}\nhttp:\n  addr: 127.0.0.1:5500\n' > "$RUNNER_TEMP/registry.yml"
           docker-registry serve "$RUNNER_TEMP/registry.yml" &
           registry=$!
@@ -222,11 +222,12 @@ jobs:
           cosign attest --yes --predicate "dist/surch-sbom-$RELEASE_TAG.cdx.json" --type cyclonedx "$ref"
           scripts/verify-release.sh --commit "$RELEASE_TAG" dist 2>&1 | tee commit-verification.txt
           scripts/check-release-candidate.sh candidate/candidate.json
-          # Never overwrite a different index, even on a rerun.
+          # Never overwrite a different digest, even on a rerun.
           if existing=$(docker buildx imagetools inspect --format '{{json .Manifest}}' "$version" 2>&1); then
             test "$ref" = "$IMAGE@$(jq -er .digest <<<"$existing")"
           elif grep -Eqi 'manifest unknown|not found' <<<"$existing"; then
-            docker buildx imagetools create --tag "$version" "$ref"
+            # Wrapping a single manifest in a new index would change its signed digest.
+            docker buildx imagetools create --prefer-index=false --tag "$version" "$ref"
           else
             echo "$existing" >&2
             exit 1

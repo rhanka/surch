@@ -51,7 +51,7 @@ Branch: **`wp/c-ops`**
 Scope:
 
 - Binary distribution (cargo-dist, multi-target builds, signatures)
-- Docker image (Dockerfile, distroless, multi-arch, ghcr.io, cosign)
+- Docker images ([build platforms and digest promotion](release-verification.md#what-gets-released), GHCR, cosign)
 - Helm chart (`charts/surch/`)
 - CI workflows (fmt, clippy, test, release)
 - Snapshots S3 compatible with the Elasticsearch SLM surface

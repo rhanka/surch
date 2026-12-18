@@ -111,7 +111,7 @@ if [[ $mode != published ]]; then
   [[ $(jq -er .commit "$manifest") == "$GITHUB_SHA" ]]
   version="$image:sha-$GITHUB_SHA"
 fi
-step "Registry index for $version"
+step "Registry image digest for $version"
 published=$(docker buildx imagetools inspect --format '{{json .Manifest}}' "$version" |
   jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))')
 echo "Registry digest $published"
