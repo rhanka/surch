@@ -2,9 +2,8 @@
 
 - Primary track: A - perf / optimisation. Track D owns matchID parity
   and the paired VM campaign.
-- Branch: `main` for merged lots, through the CPU Lot 4a merge `89f893a`;
-  `lot5c-fuzzy-profile` carries the Lot 5d work in PR #41, `lot5-fuzzy`
-  carries draft PR #39, and PR #50 carries draft Lot 6b.
+- Branch: `main` through CPU Lot 7, PR #55 (`6f21b85`).
+  PRs #39 and #50 are superseded experiments.
 - Ownership: SearchEngine owns conjunction and scoring, StorageEngine
   owns postings and segment merge, and APIServer owns request-level
   instrumentation. The matchID session owns the VM campaign.
@@ -70,70 +69,48 @@ Evidence is limited to query shapes, counts and timings for real traffic.
   `rawsort` fell from 113/107/106 to 86/78 ms (about -20%), with the
   median sample neutral.
 
-### Remaining work in priority order
-
-- [ ] Lot 5d, PR #41 on `lot5c-fuzzy-profile`: walk postings
-  term-at-a-time for scored fuzzy disjunctions, following the Lot 5c
-  profile below.
+- [x] PR #41 (`f4451bd`) delivered Lots 5c/5d. The profile below led to
+  term-at-a-time postings walks for scored fuzzy disjunctions.
   - [x] Round 1 walked postings term-at-a-time and was rejected: GPT
     review returned NO-GO on a P1 memory finding.
   - [x] Round 2 shares one block directory per term and segment, and
     releases batch cursors on fallback. GPT closure GO and DeepSeek
     closure GO; CI green.
-  - [x] Release harness CPU fell from 603.9 to 38.3 ms, with round 2
-    inside noise.
-  - [x] Partial real ABBA, 2 of 4 passes at host load 33-47: mean CPU on
-    the median sample 27.3 to 20.7 ms (-24%), fuzzy-only body 424 to
-    66 ms, dominant family 21.5 to 21.0 ms.
-  - [ ] Merge gate: the full ABBA with host load recorded plus the
-    920-case parity. Both need the bench index copied to the kiri Docker
-    engine because the host moved to kiri; the copy is throttled to
-    20 MB/s, runs alone under `~/.kiri/fleet.lock`, and waits for at
-    least 62 GB free.
-- [ ] Resolve draft PR #39: superseded by Lot 5d, close after PR #41
-  merges. Lot 5 bounded top-k fuzzy walk and Lot 5b document-at-a-time
-  scoring showed no gain or a regression on the real median sample; Lots
-  5c and 5d replace that approach.
-- [ ] Bound fuzzy matching in `function_score.functions[].filter` by
-  `max_expansions`. This pre-existing path is unused by deces-backend.
-- [ ] Address permissive segment merge with corrupt source segments in
-  `postings.rs`. This pre-existing behavior was noted in PR #35 review.
-- [ ] Lot 6b, PR #50: parked as a draft and not merged. After two fixes
-  (quadratic merges, then a dense threshold silently lowered to `N/512`)
-  it gains 9% on the slow fuzziness plus `rawsort` shape (91 to 83 ms)
-  but regresses the traffic-weighted median family fuzziness plus prefix
-  plus `rawsort` by 3% (17.9 to 18.5 ms) against Lot 6a.
-- [ ] Complete the executor follow-ups in [exec-lot.md](exec-lot.md).
-- [ ] Lot 6: add a block decode fast path. Lot 6a landed the verified
-  per-block visitor, and draft PR #50 keeps the Lot 6b variants.
-- [ ] Lot 3: skip unobservable scoring on field-sorted paths, so an
-  explicit score request still scores while a sort-only request does not.
-- [ ] Lot 4: add ordinal columns for `/agg` and range queries.
-  - [x] Lot 4a answers restricted ranges from the certified lexical
-    column, PR #51.
-  - [ ] Lot 4b: ordinal top-K on the same certified column.
-- [ ] Design CPU Lots 3 and 4b in the ChatGPT web lane (GPT-6.2 Extra
-  High) now that Lots 6a, 4a and the parked 6b carry measurements.
-- [ ] Remove the flaky time bound in `search_cost_led_tests.rs`,
-  `reopened_disk_scoring_skips_dense_required_postings`.
+- [x] PR #52 (`b326c37`) dropped the wall-clock bound from
+  `reopened_disk_scoring_skips_dense_required_postings` and recorded #41.
+- [x] PR #53 (`631a416`) delivered Lot 6b. The adaptive fuzzy union
+  chooses a strategy per expansion set and keeps clauses below the dense
+  threshold (`max_doc / 32`) off the bitmap. This replaces PR #50, whose
+  slow-case gain (91 to 83 ms) came with a median-family regression
+  (17.9 to 18.5 ms). Those timings describe the discarded variant.
+- [x] PR #54 (`77f8027`) delivered Lot 3. Field sorts skip unused scoring
+  and preserve score consumers including `track_scores`. Parsing now
+  retains `missing`, `mode` and `unmapped_type`. D2 covers residual semantics.
+- [x] PR #55 (`6f21b85`) delivered Lot 7. When `minimum_should_match`
+  requires every `should`, the conjunction starts with the cheapest side.
+  The original hydration idea is deferred (under 1% with serialization).
+
+### Follow-ups
+
+The [finalisation plan](finalisation.md) owns the active queue. D2 covers
+bounded fuzzy verification in `function_score.functions[].filter`, C1
+covers corrupt merge inputs, and A2/A3 cover the [executor](exec-lot.md).
+A4 includes Lot 4b ordinal top-K only if field sorts dominate the profile.
+
+- [ ] Record the owner-approved run L on `6f21b85` against K. Results
+  expected around 2026-12-18 07:30 UTC.
 - [ ] latf harness: read `surch_dbg_range_regime_total` so a bench run
   reports which range regime (`ordinal` or `source_verify`) serves a
   restricted shape.
-- [ ] Lot 7: revisit hydration and serialization after higher-cost work.
-  Together they consume less than 1% on median requests.
-- [ ] Run interleaved release A/B/B/A measurements and record host load.
-- [ ] Run the next paired matchID VM campaign in
-  [mvp-matchid.md](mvp-matchid.md#december-performance-qualification).
 
 ## Gates
 
-- [ ] A, same resources: achieve maximum throughput within the SLO of at
-  least 2x Elasticsearch on the real workload mix.
-- [ ] B, smallest qualifying envelope: achieve at most 0.5x the cost of
-  Elasticsearch, using prices for both vCPU and GiB.
-- [ ] Apply the shared gates to either route: p95 for each route at most
-  Elasticsearch's p95, zero Elasticsearch parity gaps and zero OOMs.
-  The previous 1.2x thresholds remain the A/B stop thresholds.
+- [ ] Qualify either ≥2× maximum sustainable throughput at equal resources
+  or a minimum qualifying envelope costing ≤0.5× ES including vCPU and GiB.
+- [ ] Independently demonstrate ≥2× matched CSV rows per CPU-second.
+- [ ] Require each route's p95 ≤ ES, zero unexplained parity gaps, zero
+  OOMs and no SciFact NDCG@10 or Recall@10 regression. The old 1.2×
+  thresholds remain A/B stop thresholds.
 
 ## Evidence
 
@@ -142,7 +119,7 @@ CPU per request is container cgroup CPU measured on release images with
 since `9c182b0` ran at 1 CPU in alternated ABBA passes and kept 920/920
 response parity against `main` on the load corpus. The
 [matchID plan](mvp-matchid.md#december-performance-qualification)
-records the separate cold VM comparison from run G.
+records the separate VM comparisons.
 
 - [x] Replay 26 slow matchID bodies and measure CPU per request in milliseconds.
 
@@ -166,17 +143,24 @@ records the separate cold VM comparison from run G.
   reference. The Elasticsearch parity gate requires a paired oracle run.
 - [x] Lot 5d release harness, same fuzzy disjunction shape: 603.9 to
   38.3 ms CPU, round 2 inside noise.
-- [x] Lot 5d partial real ABBA, 2 of 4 passes at host load 33-47: mean CPU
-  on the median sample 27.3 to 20.7 ms (-24%), fuzzy-only body 424 to
-  66 ms, dominant family 21.5 to 21.0 ms. This is not a merge proof on its
-  own: two passes and the host load record are missing.
-- [ ] Full ABBA and the 920-case parity, both waiting on the bench index
-  copy to the kiri Docker engine.
-- [x] Cumulative sequence since `main` `9c182b0`, release images over the
+- [x] Lot 5d full kiri ABBA superseded the two-pass estimate of −24%.
+  Mean CPU fell 26% with 920/920 parity (`f4451bd`).
+- [x] Cumulative sequence from `9c182b0` through `89f893a`, release images over the
   28.9 M-document `deces` bench volume at 1 CPU, cgroup CPU per request in
   alternated ABBA passes, response parity against `main` on the load
   corpus 920/920: the 26 slow requests moved from about 80 to about 52 ms
   of CPU, and the median sample from about 19.6 to about 17 ms.
+- [x] VM runs J (`89f893a`) and K (`77f8027`) bracket Lots 6b and 3
+  together. P1 throughput relative to ES moved from 3.04× to 2.92×,
+  warm CPU ratios from 0.38 to 0.39 at P1 and 0.20 to 0.21 at P2,
+  and `_msearch` rows per CPU-second from 1.89× to 1.87×. Both had
+  292/292 tie-equivalent parity. Neither run isolates a single lot.
+  K used 14.67 s vs ES 27.50 s across six batches. At equal matched
+  rows the 2× bar requires ≤13.75 s, about 6.3% less Surch CPU.
+- [x] Lot 7 local release ABBA on kiri against `77f8027`, 1 CPU,
+  28.9 M documents. CPU fell 33% on 292 generated `_msearch` bodies
+  and 36% on nested MSM. Median and slow-26 samples were neutral.
+  Frozen Surch parity was 920/920. VM confirmation remains separate.
 
 ## Merge status
 
@@ -187,9 +171,5 @@ records the separate cold VM comparison from run G.
   `89f893a`. Lot 6a carried DeepSeek GO and a Muse Wonder full review GO;
   Lot 4a carried a Muse NO-GO on a P0 false negative until `61fce7d`
   fixed the certificate and the Muse closure returned GO.
-- [ ] PR #50 (Lot 6b) stays a parked draft and is not merged.
-- [ ] PR #41 (Lot 5d) open on `lot5c-fuzzy-profile`: GPT NO-GO on round 1
-  for a memory P1, GPT closure GO and DeepSeek closure GO on round 2, CI
-  green. Merge waits for the full ABBA with host load and the 920-case
-  parity, so it waits on the bench index copy to the kiri Docker engine.
-- [ ] PR #39 remains draft and unmerged; close it once PR #41 lands.
+- [x] PR #41 merged at `f4451bd`. PR #52 recorded it at `b326c37`.
+- [x] PRs #53, #54 and #55 merged at `631a416`, `77f8027` and `6f21b85`.
