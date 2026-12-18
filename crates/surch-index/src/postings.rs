@@ -3539,8 +3539,8 @@ impl FieldPostings {
             .block_metas_flat
             .get(block_start..block_end)
             .ok_or(PostingsReadError::Corrupt)?;
-        if doc_ids.is_empty()
-            || doc_ids.len() != expected_count
+        // An empty slice is valid only with zero independent df and no blocks.
+        if doc_ids.len() != expected_count
             || freqs.len() != expected_count
             || !doc_ids.windows(2).all(|pair| pair[0] < pair[1])
             || block_metas.len() != doc_ids.len().div_ceil(BLOCK_SIZE)
@@ -5371,6 +5371,15 @@ mod tests {
 
     #[test]
     fn merge_accepts_verified_zero_length_entries() {
+        check_empty_term_merge(true);
+    }
+
+    #[test]
+    fn merge_accepts_empty_ram_term_only_with_zero_count() {
+        check_empty_term_merge(false);
+    }
+
+    fn check_empty_term_merge(disk: bool) {
         let mut first = PostingsBuilder::new();
         first.add("body", "alpha", 0, vec![0]).unwrap();
         let mut second = PostingsBuilder::new();
@@ -5380,8 +5389,8 @@ mod tests {
             .get_mut("body")
             .unwrap()
             .insert("alpha".into(), Vec::new());
-        let first = first.build_with_disk_flag(true);
-        let second = second.build_with_disk_flag(true);
+        let first = first.build_with_disk_flag(disk);
+        let mut second = second.build_with_disk_flag(disk);
         let field = &second.fields["body"];
         assert_eq!(
             field
@@ -5391,12 +5400,22 @@ mod tests {
             0
         );
         let merged =
-            merge_term_dictionaries(&[&first, &second], true, P2_INTEGRITY_MAX_BYTES).unwrap();
+            merge_term_dictionaries(&[&first, &second], disk, P2_INTEGRITY_MAX_BYTES).unwrap();
         for (term, id) in [("alpha", 0), ("beta", 1)] {
             assert_eq!(
                 merged.decode_from_segment_checked("body", term),
                 Ok(Some((vec![id], vec![1])))
             );
+        }
+        if !disk {
+            second.fields.get_mut("body").unwrap().postings_counts[0] = 1;
+            assert!(matches!(
+                merge_term_dictionaries(&[&first, &second], false, P2_INTEGRITY_MAX_BYTES),
+                Err(MergeError::Postings {
+                    error: PostingsReadError::Corrupt,
+                    ..
+                })
+            ));
         }
     }
 
