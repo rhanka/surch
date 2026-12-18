@@ -1077,3 +1077,35 @@ fn future_meta_refuses_downgrade_before_collecting_unknown_files() {
     let (_, app) = open(root.path());
     assert_eq!(app.document_count("deces"), 1);
 }
+
+#[tokio::test]
+async fn single_alias_write_failures_leave_memory_and_disk_unchanged() {
+    let root = TestDir::new("single-alias");
+    let (router, app) = open(root.path());
+    app.create_index("old", None, json!({}), Default::default());
+    assert!(app.add_alias("old", "live"));
+    let aliases = root.path().join("ALIASES");
+    let saved = root.path().join("saved");
+    std::fs::rename(&aliases, &saved).unwrap();
+    std::fs::create_dir(&aliases).unwrap();
+    for request in [
+        Call::new(Method::PUT, "/old/_alias/new", Value::Null),
+        Call::new(Method::DELETE, "/old/_alias/live", Value::Null),
+        Call::new(Method::PUT, "/created", json!({"aliases":{"new":{}}})),
+    ] {
+        let (status, body) = call(&router, &request).await;
+        assert_eq!(status, 500, "{}", String::from_utf8_lossy(&body));
+        let error: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["status"], 500);
+        assert!(error["error"]["type"].is_string());
+        assert_eq!(app.aliases_for_index("old"), ["live"]);
+        assert!(!app.index_or_alias_exists("new"));
+        assert!(!app.index_exists("created"));
+    }
+    std::fs::remove_dir(&aliases).unwrap();
+    std::fs::rename(saved, &aliases).unwrap();
+    drop((router, app));
+    let (_, app) = open(root.path());
+    assert_eq!(app.aliases_for_index("old"), ["live"]);
+    assert!(!app.index_exists("created"));
+}

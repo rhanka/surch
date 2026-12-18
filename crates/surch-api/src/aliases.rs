@@ -26,7 +26,11 @@ pub async fn aliases_state_handler(
         Err(error) => return error.into_response(),
     };
 
-    match state.apply_alias_actions(&actions) {
+    alias_response(state.apply_alias_actions(&actions))
+}
+
+fn alias_response<T>(result: Result<T, AliasActionError>) -> axum::response::Response {
+    match result {
         Ok(_) => (StatusCode::OK, Json(json!({ "acknowledged": true }))).into_response(),
         Err(AliasActionError::IndexMissing(index)) => {
             OpenSearchError::index_not_found(&index).into_response()
@@ -120,11 +124,11 @@ pub async fn put_index_alias_handler(
         )
         .into_response();
     }
-    if !state.index_exists(&index) {
-        return OpenSearchError::index_not_found(&index).into_response();
-    }
-    state.add_alias(&index, &alias);
-    (StatusCode::OK, Json(json!({ "acknowledged": true }))).into_response()
+    alias_response(state.apply_alias_actions(&[AliasAction::Add {
+        index,
+        alias,
+        definition: json!({}),
+    }]))
 }
 
 /// Axum handler for `DELETE /{index}/_alias/{name}`.
@@ -135,18 +139,15 @@ pub async fn delete_index_alias_handler(
     if let Err(error) = validate_index_name(&index) {
         return error.into_response();
     }
-    if !state.index_exists(&index) {
-        return OpenSearchError::index_not_found(&index).into_response();
-    }
-    if !state.remove_alias(&index, &alias) {
-        return OpenSearchError::new(
+    match state.try_remove_alias(&index, &alias) {
+        Ok(false) => OpenSearchError::new(
             StatusCode::NOT_FOUND,
             "aliases_not_found_exception",
             format!("alias [{alias}] missing on index [{index}]"),
         )
-        .into_response();
+        .into_response(),
+        result => alias_response(result),
     }
-    (StatusCode::OK, Json(json!({ "acknowledged": true }))).into_response()
 }
 
 fn build_indices_alias_map(

@@ -6517,11 +6517,23 @@ impl AppState {
         settings: Value,
         aliases: BTreeMap<String, Value>,
     ) {
-        let mut store = self
-            .store
-            .write()
-            .expect("in-memory API state lock should not be poisoned");
+        self.try_create_index(index, mapping, settings, aliases)
+            .expect("index creation failed");
+    }
 
+    pub(crate) fn try_create_index(
+        &self,
+        index: &str,
+        mapping: Option<IndexMapping>,
+        settings: Value,
+        aliases: BTreeMap<String, Value>,
+    ) -> Result<(), PersistError> {
+        let mut store = self.store.write().expect("state lock");
+        if store.indices.contains_key(index) {
+            store.persist_index(index)?;
+            return store.persist_aliases();
+        }
+        let previous = store.aliases.clone();
         create_index_if_missing(
             &mut store,
             index,
@@ -6531,15 +6543,21 @@ impl AppState {
         );
         // MVP L6: an explicitly created index (and its aliases) is durable
         // from the moment the call returns, even before any document.
-        if store.persist_index(index).is_err() {
-            return;
+        if let Err(error) = store
+            .persist_index(index)
+            .and_then(|()| store.persist_aliases())
+        {
+            store.aliases = previous;
+            store.indices.remove(index);
+            store.remove_persisted_index(index);
+            return Err(error);
         }
-        store.persist_aliases();
         drop(store);
         // Empty index, but seed the gauges at zero so the scrape advertises
         // the index from the moment it exists rather than only after the
         // first write.
         refresh_memory_gauges(self, index);
+        Ok(())
     }
 
     /// Lot C `C1b` sous-pas 2 test/ops hook: pin `index`'s disk-backed
@@ -6747,7 +6765,7 @@ impl AppState {
             store.aliases.remove(&alias);
         }
         store.remove_persisted_index(index);
-        store.persist_aliases();
+        let _ = store.persist_aliases();
         drop(store);
         self.invalidate_search_cache(index);
         // Index gone: zero out its gauges so dashboards do not advertise
@@ -6970,7 +6988,7 @@ impl AppState {
         // MVP L6: `_refresh` is the durability point — the sealed state
         // just materialized becomes the new committed generation.
         store.persist_index(index)?;
-        store.persist_aliases();
+        store.persist_aliases()?;
         drop(store);
         // Match the post-bulk cache + gauge maintenance contract so a
         // refresh that frees the builder is observable through the
@@ -7745,20 +7763,12 @@ impl AppState {
     }
 
     pub fn add_alias_with_definition(&self, index: &str, alias: &str, definition: Value) -> bool {
-        let mut store = self
-            .store
-            .write()
-            .expect("in-memory API state lock should not be poisoned");
-        if !store.indices.contains_key(index) {
-            return false;
-        }
-        store
-            .aliases
-            .entry(alias.to_owned())
-            .or_default()
-            .insert(index.to_owned(), definition);
-        store.persist_aliases();
-        true
+        self.apply_alias_actions(&[AliasActionOp::Add {
+            index: index.to_owned(),
+            alias: alias.to_owned(),
+            definition,
+        }])
+        .is_ok()
     }
 
     /// Applies a `POST /_aliases` batch atomically: every action is
@@ -7845,21 +7855,36 @@ impl AppState {
     }
 
     pub fn remove_alias(&self, index: &str, alias: &str) -> bool {
-        let mut store = self
-            .store
-            .write()
-            .expect("in-memory API state lock should not be poisoned");
-        let mut removed = false;
-        if let Some(entry) = store.aliases.get_mut(alias) {
-            removed = entry.remove(index).is_some();
-            if entry.is_empty() {
-                store.aliases.remove(alias);
-            }
+        self.try_remove_alias(index, alias).unwrap_or(false)
+    }
+
+    pub(crate) fn try_remove_alias(
+        &self,
+        index: &str,
+        alias: &str,
+    ) -> Result<bool, AliasActionError> {
+        let mut store = self.store.write().expect("state lock");
+        if !store.indices.contains_key(index) {
+            return Err(AliasActionError::IndexMissing(index.into()));
         }
-        if removed {
-            store.persist_aliases();
+        let Some(entry) = store.aliases.get_mut(alias) else {
+            return Ok(false);
+        };
+        let Some(definition) = entry.remove(index) else {
+            return Ok(false);
+        };
+        if entry.is_empty() {
+            store.aliases.remove(alias);
         }
-        removed
+        if let Err(error) = store.persist_aliases() {
+            store
+                .aliases
+                .entry(alias.into())
+                .or_default()
+                .insert(index.into(), definition);
+            return Err(error.into());
+        }
+        Ok(true)
     }
 
     pub fn alias_exists(&self, alias: &str) -> bool {
@@ -10758,15 +10783,14 @@ impl MemoryStore {
         Ok(())
     }
 
-    fn persist_aliases(&self) {
+    fn persist_aliases(&self) -> Result<(), PersistError> {
         let Some(data_dir) = self.data_dir.as_ref() else {
-            return;
+            return Ok(());
         };
-        if let Err(error) = data_dir.write_aliases(&self.aliases) {
+        data_dir.write_aliases(&self.aliases).inspect_err(|error| {
             metrics::counter!("surch_persist_failures_total").increment(1);
-            tracing::error!(target: "surch_api::persist", %error,
-                "persisting aliases failed; the previous alias file stays committed");
-        }
+            tracing::error!(target: "surch_api::persist", %error, "persisting aliases failed");
+        })
     }
 
     fn remove_persisted_index(&self, index: &str) {
