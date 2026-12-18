@@ -231,7 +231,7 @@ fn accounting_from_postings(doc_index: &DocumentIndex) -> DocumentIndexAccountin
 fn prefix_postings_bytes(doc_index: &DocumentIndex) -> u64 {
     let entry_overhead = (size_of::<String>() + size_of::<u32>()) as u64;
     let mut total: u64 = 0;
-    for (field, by_prefix) in doc_index.prefix_postings_map().iter() {
+    for (field, by_prefix) in doc_index.prefix_maps().flatten() {
         total += field.len() as u64;
         total += size_of::<String>() as u64;
         for (prefix, doc_ids) in by_prefix.iter() {

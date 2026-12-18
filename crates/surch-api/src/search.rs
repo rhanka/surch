@@ -2419,7 +2419,7 @@ fn geo_candidates(
 
 /// Whether `id` has the shape of the scroll ids Surch issues (32 lowercase
 /// hex digits, `Uuid::simple`): only those can name an expired context.
-fn is_surch_scroll_id(id: &str) -> bool {
+pub(crate) fn is_surch_scroll_id(id: &str) -> bool {
     id.len() == 32
         && id
             .bytes()
@@ -2431,7 +2431,7 @@ fn is_surch_scroll_id(id: &str) -> bool {
 /// `illegal_argument_exception` "Cannot parse scroll id", caused by what
 /// the URL-safe base64 decoder or the first `readString` length check
 /// raised; `None` for the failures not reproduced (padding, later reads).
-fn scroll_id_parse_cause(id: &str) -> Option<(&'static str, String)> {
+pub(crate) fn scroll_id_parse_cause(id: &str) -> Option<(&'static str, String)> {
     // Java `Base64.getUrlDecoder().decode(String)` (ISO-8859-1 bytes):
     // `decodedOutLength` first refuses a single byte.
     if id.chars().count() == 1 {
@@ -2598,6 +2598,9 @@ fn handle_search(
         }
     }
 
+    let publication = cache_key
+        .zip(indices.first())
+        .map(|(key, index)| (key, index, state.search_cache_generation(index)));
     // #20 instrumentation: split the server-side request envelope into parse /
     // run / serialize, since the search core measured ~0.1ms p95 while the
     // bool/full round-trip is ~10ms — the time is OUTSIDE the search.
@@ -2617,39 +2620,53 @@ fn handle_search(
             if scroll_keepalive.is_some() {
                 request.timeout = None;
             }
-            if let Err(error) = validate_sort_fields(state, &indices, &request) {
+            let scroll = if let Some(keepalive) = scroll_keepalive {
+                let slot = match state.scroll_table.reserve(&indices[0]) {
+                    Ok(slot) => slot,
+                    Err(error) => return error.into_response(),
+                };
+                let snapshot = match state.scroll_snapshot(&indices) {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => return error.into_response(),
+                };
+                if let Err(error) =
+                    snapshot.charge_scroll(&state.scroll_table, &indices[0], body.len())
+                {
+                    return error.into_response();
+                }
+                Some((slot, snapshot, parse_scroll_ttl(keepalive)))
+            } else {
+                None
+            };
+            let reader = scroll.as_ref().map_or(state, |(_, snapshot, _)| snapshot);
+            if let Err(error) = validate_sort_fields(reader, &indices, &request) {
                 return error.into_response();
             }
             let query_type = classify_query(request.query.as_ref());
             let t_run = std::time::Instant::now();
             let mut response =
-                match run_search_with_context(state, &indices, &request, Some(context)) {
+                match run_search_with_context(reader, &indices, &request, Some(context)) {
                     Ok(response) => response,
                     Err(error) => return error.into_response(),
                 };
             metrics::histogram!("surch_dbg_run_us").record(t_run.elapsed().as_micros() as f64);
-            if let Some(keepalive) = scroll_keepalive.filter(|_| !response.timed_out) {
-                // Attach a `_scroll_id` so the client can paginate via
-                // `POST /_search/scroll`. The cursor starts where the
-                // initial page ended; total is reported back by
-                // `hits.total.value` so we can stop when the cursor
-                // catches up. Single-index only — matches ES behaviour.
-                if let Some(index) = indices.first() {
-                    let from = usize::try_from(request.from.unwrap_or(0)).unwrap_or(usize::MAX);
-                    let size = usize::try_from(request.size.unwrap_or(10)).unwrap_or(usize::MAX);
-                    let ttl = parse_scroll_ttl(keepalive);
-                    let ctx = ScrollContext {
-                        index: index.clone(),
-                        request: request.clone(),
-                        cursor: from.saturating_add(size),
-                        size,
-                        expires_at: Instant::now() + ttl,
-                    };
-                    if let Err(cause) = context.finish() {
-                        return OpenSearchError::from(cause).into_response();
-                    }
-                    let id = state.scroll_table.insert(ctx);
-                    response.scroll_id = Some(id);
+            if let Some((slot, snapshot, ttl)) = scroll.filter(|_| !response.timed_out) {
+                let from = usize::try_from(request.from.unwrap_or(0)).unwrap_or(usize::MAX);
+                let size = usize::try_from(request.size.unwrap_or(10)).unwrap_or(usize::MAX);
+                let ctx = ScrollContext {
+                    indices: indices.clone(),
+                    snapshot,
+                    request,
+                    cursor: from.saturating_add(size),
+                    size,
+                    expires_at: Instant::now() + ttl,
+                };
+                if let Err(cause) = context.finish() {
+                    return OpenSearchError::from(cause).into_response();
+                }
+                response.scroll_id = slot.publish(ctx);
+                if response.scroll_id.is_none() {
+                    return missing_scroll("cleared");
                 }
             }
             response.took = received_at.elapsed().as_millis() as u64;
@@ -2671,15 +2688,25 @@ fn handle_search(
                     return crate::es_json::es_json_response(&response);
                 }
             };
-            if let (Some(key), Some(index)) = (
-                cache_key.filter(|_| !response.timed_out && context.checkpoint().is_ok()),
-                indices.first(),
-            ) {
+            if let Some((key, index, generation)) =
+                publication.filter(|_| !response.timed_out && context.checkpoint().is_ok())
+            {
                 // Cache a placeholder for each hit's own elapsed time.
                 let mut cached = response.clone();
                 cached.took = 0;
                 if let Ok(cache_bytes) = crate::es_json::to_es_json_vec(&cached) {
-                    state.search_cache_put(index, key, cache_bytes, response.direct_must_fused);
+                    #[cfg(test)]
+                    if let Some(hook) = &state.before_cache_put {
+                        hook();
+                    }
+                    state.search_cache_put(
+                        index,
+                        &generation,
+                        key,
+                        cache_bytes,
+                        response.direct_must_fused,
+                        context,
+                    );
                 }
             }
             metrics::counter!(
@@ -2739,6 +2766,27 @@ pub async fn scroll_handler(
     .await
 }
 
+fn missing_scroll(id: &str) -> axum::response::Response {
+    // ES 8.6.1 SearchScrollAsyncAction.onShardFailure has no shard
+    // target during the first phase. Even DirectResponseChannel wraps
+    // the cause in RemoteTransportException, so ES also emits caused_by.
+    let cause = serde_json::json!({
+        "type":"search_context_missing_exception",
+        "reason":format!("No search context found for id [{id}]")
+    });
+    (
+        StatusCode::NOT_FOUND,
+        axum::Json(serde_json::json!({
+            "error":{
+                "root_cause":[cause],"type":"search_phase_execution_exception",
+                "reason":"all shards failed","phase":"query","grouped":true,
+                "failed_shards":[{"shard":-1,"index":null,"reason":cause}],"caused_by":cause
+            },"status":404
+        })),
+    )
+        .into_response()
+}
+
 fn handle_scroll(
     state: &AppState,
     body: &str,
@@ -2764,12 +2812,7 @@ fn handle_scroll(
         }
     }
     let Some(page) = state.scroll_table.page(&request.scroll_id) else {
-        return OpenSearchError::new(
-            StatusCode::NOT_FOUND,
-            "search_context_missing_exception",
-            format!("No search context found for id [{}]", request.scroll_id),
-        )
-        .into_response();
+        return missing_scroll(&request.scroll_id);
     };
 
     // Build a one-shot SearchRequest at offset `cursor` and size
@@ -2781,15 +2824,15 @@ fn handle_scroll(
     paged.timeout = None;
     paged.from = Some(ctx.cursor as u64);
     paged.size = Some(ctx.size as u64);
-    let indices = vec![ctx.index.clone()];
-    let mut response = match run_search_with_context(state, &indices, &paged, Some(context)) {
-        // A truncated candidate set cannot establish the next offset.
-        Ok(response) if response.timed_out => {
-            return OpenSearchError::from(CancelCause::QueryTimeout).into_response();
-        }
-        Ok(response) => response,
-        Err(error) => return error.into_response(),
-    };
+    let mut response =
+        match run_search_with_context(&ctx.snapshot, &ctx.indices, &paged, Some(context)) {
+            // A truncated candidate set cannot establish the next offset.
+            Ok(response) if response.timed_out => {
+                return OpenSearchError::from(CancelCause::QueryTimeout).into_response();
+            }
+            Ok(response) => response,
+            Err(error) => return error.into_response(),
+        };
 
     // Advance the cursor by the number of hits actually returned (the
     // scoring path may filter via `min_score`, so `size` is an upper
@@ -2817,8 +2860,10 @@ fn handle_scroll(
     if let Err(cause) = context.finish() {
         return OpenSearchError::from(cause).into_response();
     }
-    let new_id = page.advance(returned, ttl);
-    response.scroll_id = Some(new_id);
+    response.scroll_id = page.advance(returned, ttl);
+    if response.scroll_id.is_none() {
+        return missing_scroll(&request.scroll_id);
+    }
     response.took = received_at.elapsed().as_millis() as u64;
     crate::es_json::es_json_response(&response)
 }
@@ -2907,7 +2952,7 @@ fn body_has_timeout(body: &str) -> bool {
         && serde_json::from_str::<Value>(body).is_ok_and(|root| root.get("timeout").is_some())
 }
 
-fn hash_search_body(body: &str) -> u64 {
+pub(crate) fn hash_search_body(body: &str) -> u64 {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
     let mut hasher = DefaultHasher::new();

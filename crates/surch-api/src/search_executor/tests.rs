@@ -764,10 +764,13 @@ async fn errors_and_panics_reuse_the_execution_slot() {
     let panicked = executor
         .submit(Endpoint::Search, 0, Box::new(|_| panic!("search failure")))
         .unwrap();
-    assert_eq!(
-        panicked.await.unwrap_err().status,
-        StatusCode::INTERNAL_SERVER_ERROR.as_u16()
-    );
+    let error = panicked.await.unwrap_err().into_response();
+    assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = read_json(error).await;
+    assert_eq!(body["status"], 500);
+    assert_eq!(body["error"]["type"], "exception");
+    assert_eq!(body["error"]["reason"], "internal server error");
+    assert_eq!(executor.job_count(), 0);
 
     let recovered = executor
         .submit(
@@ -997,8 +1000,10 @@ async fn cancellation_http_disconnect_leaves_scroll_retryable() {
     let shared = AppRouterState::default();
     let state = shared.app.clone();
     state.index_document("products", "sku2", json!({"name":"chair"}));
+    state.index_document("products", "sku", json!({"name":"desk"}));
     let id = state.scroll_table.insert(crate::scroll::ScrollContext {
-        index: "products".into(),
+        indices: vec!["products".into()],
+        snapshot: state.scroll_snapshot(&["products".into()]).unwrap(),
         request: parse_search_request(r#"{"size":1}"#).unwrap(),
         cursor: 1,
         size: 1,
@@ -1013,21 +1018,19 @@ async fn cancellation_http_disconnect_leaves_scroll_retryable() {
     assert_eq!(ctx.cursor, 1);
 }
 
-async fn disconnect_running_request(shared: AppRouterState, path: &str, body: &str) {
+async fn start_http_request(
+    shared: AppRouterState,
+    path: &str,
+    body: &str,
+) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
     use hyper_util::{
         rt::{TokioExecutor, TokioIo},
         server::conn::auto::Builder,
         service::TowerToHyperService,
     };
-    use surch_types::execution::test_checkpoints;
     use tokio::io::AsyncWriteExt;
 
     // A real HTTP/1 connection to the production router without a socket.
-    let state = shared.app.clone();
-    state.set_search_executor_for_test(executor(1, 2, DEFAULT_QUEUE_BYTES));
-    state.index_document("products", "sku", json!({"name":"desk"}));
-    let executor = state.search_executor();
-    let (release, active) = hold_worker(executor);
     let (mut client, server) = tokio::io::duplex(1024);
     let task = tokio::spawn(async move {
         let service = TowerToHyperService::new(crate::app_router_with_state(shared));
@@ -1042,6 +1045,47 @@ async fn disconnect_running_request(shared: AppRouterState, path: &str, body: &s
         body.len()
     );
     client.write_all(request.as_bytes()).await.unwrap();
+    (client, task)
+}
+
+#[tokio::test]
+async fn http_disconnect_after_serialization_prevents_cache_publication() {
+    let mut shared = AppRouterState::default();
+    let state = shared.app.clone();
+    state.index_document("products", "sku", json!({"name":"desk"}));
+    let (release, resume) = mpsc::channel();
+    let resume = Mutex::new(resume);
+    let serialized = Arc::new(Notify::new());
+    let ready = serialized.clone();
+    shared.app.before_cache_put = Some(Arc::new(move || {
+        ready.notify_one();
+        resume.lock().unwrap().recv_timeout(WAIT).unwrap();
+    }));
+    let (client, server) = start_http_request(shared, "/products/_search", "{}").await;
+    tokio::time::timeout(WAIT, serialized.notified())
+        .await
+        .unwrap();
+    drop(client);
+    // Wait for Hyper to drop the handler and its PendingJob before
+    // allowing the worker to publish its already serialized response.
+    tokio::time::timeout(WAIT, server).await.unwrap().unwrap();
+    release.send(()).unwrap();
+    wait_for_queue(state.search_executor(), 0, 0).await;
+    assert_eq!(state.search_executor().job_count(), 0);
+    assert!(state
+        .search_cache_get("products", crate::search::hash_search_body("{}"))
+        .is_none());
+}
+
+async fn disconnect_running_request(shared: AppRouterState, path: &str, body: &str) {
+    use surch_types::execution::test_checkpoints;
+
+    let state = shared.app.clone();
+    state.set_search_executor_for_test(executor(1, 2, DEFAULT_QUEUE_BYTES));
+    state.index_document("products", "sku", json!({"name":"desk"}));
+    let executor = state.search_executor();
+    let (release, active) = hold_worker(executor);
+    let (client, task) = start_http_request(shared, path, body).await;
     wait_for_queue(executor, 1, 1).await;
     // Pause at the first real engine checkpoint. The client closes only
     // once the search is running, so queue removal cannot satisfy the test.
@@ -1080,6 +1124,7 @@ async fn disconnect_running_request(shared: AppRouterState, path: &str, body: &s
     )
     .await
     .expect("disconnected search still running");
+    assert_eq!(executor.job_count(), 0);
     task.abort();
     assert_eq!(
         context.checkpoint(),
@@ -1120,6 +1165,7 @@ async fn cancellation_parent_drop_stops_all_running_children() {
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(state.search_executor().job_count(), 2);
     drop(batch);
     tokio::time::timeout(
         Duration::from_secs(1),
@@ -1127,6 +1173,11 @@ async fn cancellation_parent_drop_stops_all_running_children() {
     )
     .await
     .expect("orphaned msearch children");
+    assert_eq!(state.search_executor().job_count(), 0);
+    assert_eq!(
+        state.search_executor().shared.queue.lock().unwrap().batches,
+        0
+    );
     assert!(first.is_cancelled() && second.is_cancelled());
     assert_eq!(
         state
@@ -1157,6 +1208,7 @@ fn cancellation_server_deadline_never_returns_a_partial_success() {
 #[tokio::test]
 async fn cancellation_search_timeout_body_url_cache_and_items() {
     let shared = AppRouterState::default();
+    let state = shared.app.clone();
     shared
         .app
         .index_document("products", "sku", json!({"name":"desk"}));
@@ -1181,6 +1233,7 @@ async fn cancellation_search_timeout_body_url_cache_and_items() {
         assert_eq!(response.status(), StatusCode::OK);
         let result = read_json(response).await;
         assert_eq!(result["timed_out"], timed_out, "{url} {body}");
+        assert_eq!(state.search_executor().job_count(), 0);
         assert_eq!(
             result["hits"]["hits"].as_array().unwrap().len(),
             usize::from(!timed_out)
@@ -1203,6 +1256,7 @@ async fn cancellation_search_timeout_body_url_cache_and_items() {
     assert_eq!(items[1]["timed_out"], false);
     assert_eq!(items[1]["hits"]["total"]["value"], 1);
     assert_eq!(items[2]["status"], 400);
+    assert_eq!(state.search_executor().job_count(), 0);
 }
 
 #[test]
@@ -1331,4 +1385,67 @@ async fn cancellation_queue_wait_does_not_expire_a_live_request() {
 fn cancellation_finish_does_not_expire_a_computed_result() {
     let context = ExecutionContext::new(Instant::now(), None);
     assert_eq!(context.finish(), Ok(()));
+}
+
+#[tokio::test]
+async fn abandoned_child_panicking_on_drop_releases_job_and_worker() {
+    struct PanicOnDrop;
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("abandoned child cleanup");
+        }
+    }
+    let state = AppState::default();
+    state.set_search_executor_for_test(executor(1, 2, DEFAULT_QUEUE_BYTES));
+    let (worker, reservation) = execute_msearch_envelope(&state, 4, |_| Ok(thread::current().id()))
+        .await
+        .unwrap();
+    let guard = PanicOnDrop;
+    let result = execute_msearch_item(
+        &state,
+        BatchItemAdmission {
+            use_default_concurrency: false,
+            abandoned: Arc::new(AtomicBool::new(true)),
+            reservation,
+        },
+        move |_| {
+            drop(guard);
+            Ok(())
+        },
+    )
+    .await;
+    assert_eq!(result.unwrap_err().status, 500);
+    let executor = state.search_executor();
+    assert_eq!(executor.job_count(), 0);
+    let (next, _) = tokio::time::timeout(
+        WAIT,
+        execute_msearch_envelope(&state, 4, |_| Ok(thread::current().id())),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(next, worker);
+}
+
+#[test]
+fn review_abandoned_job_skips_completion_and_wait_metrics() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, || {
+        let exec = executor(1, 2, DEFAULT_QUEUE_BYTES);
+        let (job, pending) = prepare_job::<()>(Endpoint::Search, 0, None, |_| panic!("abandoned"));
+        drop(pending);
+        exec.shared.queue.lock().unwrap().active = 1;
+        (job.run)(&exec.shared, job.submitted_at, job.batch);
+        assert_eq!(exec.job_count(), 0);
+    });
+    let report = handle.render();
+    assert!(
+        !report.contains("surch_search_executor_completed_total"),
+        "{report}"
+    );
+    assert!(
+        !report.contains("surch_search_queue_wait_seconds_count 1"),
+        "{report}"
+    );
 }

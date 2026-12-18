@@ -1,0 +1,123 @@
+//! Keep this test in its own process so --nocapture reports comparable
+//! RSS samples. Allocator retention is platform-dependent. Pointer identity
+//! is checked separately in state.rs.
+use axum::{
+    body::{to_bytes, Body},
+    http::{Method, Request},
+};
+use serde_json::{json, Value};
+use surch_api::{app_router_with_state, state::DocumentWriteOperation, AppRouterState};
+use surch_index::mapping::{FieldMapping, FieldPrefixes, FieldType, IndexMapping};
+use tower::ServiceExt;
+
+fn report(stage: &str) {
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return;
+    };
+    println!(
+        "{stage}: {:?}",
+        status
+            .lines()
+            .filter(|l| l.starts_with("VmRSS:") || l.starts_with("VmHWM:"))
+            .collect::<Vec<_>>()
+    );
+}
+
+async fn call(r: &axum::Router, m: Method, url: &str, body: &Value, status: u16) -> Value {
+    let res = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(m)
+                .uri(url)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let code = res.status().as_u16();
+    let v: Value =
+        serde_json::from_slice(&to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(code, status, "{v}");
+    v
+}
+
+#[tokio::test]
+async fn full_scroll_table_allows_bulk_and_matches_unpinned_search() {
+    let shared = AppRouterState::default();
+    let state = shared.app.clone();
+    let router = app_router_with_state(shared);
+    let mut mapping = IndexMapping::new();
+    mapping.set_field_mapping(
+        "PRENOMS",
+        FieldMapping::new(FieldType::Text, None).with_index_prefixes(Some(FieldPrefixes {
+            min_chars: 2,
+            max_chars: 10,
+        })),
+    );
+    let index = |name: &str, n: usize| DocumentWriteOperation::Index {
+        index: name.into(),
+        id: n.to_string(),
+        source: json!({"PRENOMS":format!("name{n:06}")}),
+    };
+    for name in ["live", "reference"] {
+        state.create_index(name, Some(mapping.clone()), json!({}), Default::default());
+        state.apply_document_writes((0..8192).map(|n| index(name, n)).collect());
+        state.refresh_index(name).unwrap();
+    }
+    println!("heap: {:?}", state.index_memory_usage("live").unwrap());
+    let open = json!({"size":1,"query":{"prefix":{"PRENOMS":"name0081"}}});
+    report("before");
+    let first = call(&router, Method::POST, "/live/_search?scroll=5m", &open, 200).await;
+    assert_eq!(first["hits"]["total"]["value"], 92);
+    report("1");
+    for _ in 1..500 {
+        call(&router, Method::POST, "/live/_search?scroll=5m", &open, 200).await;
+    }
+    report("500");
+    call(&router, Method::POST, "/live/_search?scroll=5m", &open, 429).await;
+    state.apply_document_writes((8192..8200).map(|n| index("live", n)).collect());
+    state.refresh_index("live").unwrap();
+    report("after bulk + refresh");
+    let second = call(
+        &router,
+        Method::POST,
+        "/_search/scroll",
+        &json!({"scroll_id":first["_scroll_id"]}),
+        200,
+    )
+    .await;
+    assert_eq!(second["hits"]["total"]["value"], 92);
+    assert_ne!(
+        first["hits"]["hits"][0]["_id"],
+        second["hits"]["hits"][0]["_id"]
+    );
+    state.apply_document_writes((8192..8200).map(|n| index("reference", n)).collect());
+    state.refresh_index("reference").unwrap();
+    for query in [
+        open,
+        json!({"query":{"match_all":{}}}),
+        json!({"query":{"term":{"PRENOMS":"name008193"}}}),
+        json!({"query":{"prefix":{"PRENOMS":"name0081"}},"size":100}),
+    ] {
+        let live = call(&router, Method::POST, "/live/_search", &query, 200).await;
+        let mut expected = call(&router, Method::POST, "/reference/_search", &query, 200).await;
+        for hit in expected["hits"]["hits"].as_array_mut().unwrap() {
+            hit["_index"] = json!("live");
+        }
+        assert_eq!(live["hits"], expected["hits"]);
+    }
+    assert_eq!(
+        call(
+            &router,
+            Method::DELETE,
+            "/_search/scroll/_all",
+            &json!({}),
+            200
+        )
+        .await["num_freed"],
+        500
+    );
+    report("cleared");
+}
