@@ -127,12 +127,19 @@ pub async fn create_index_handler(
         .into_response();
     }
 
-    state.create_index(
+    if let Err(error) = state.try_create_index(
         &index,
         Some(request.mapping),
         request.settings,
         request.aliases,
-    );
+    ) {
+        return OpenSearchError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "index_creation_exception",
+            error.to_string(),
+        )
+        .into_response();
+    }
 
     (
         StatusCode::OK,
