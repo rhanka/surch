@@ -918,7 +918,6 @@ fn write_report(path: &Path, report: &Value) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
 
     /// `surch.bench.b1_oracle.v1` envelope must round-trip through
     /// `serde_json::Value` without loss — this guards the schema
@@ -953,41 +952,188 @@ mod tests {
         );
     }
 
-    /// Every entry in `KNOWN_PARTIAL_NAMES` must reference a real
-    /// request in `deces_v1.json`. See the const doc-comment for the
-    /// rationale and the gap mapping.
     #[test]
-    fn known_partial_names_subset_of_replay() {
-        // Tests run with CWD = crate root (`crates/surch-demo`); the
-        // replay manifest lives at the workspace root, so we walk up
-        // two ancestors from `CARGO_MANIFEST_DIR` rather than relying
-        // on a relative path that breaks under `cargo test -p`.
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let workspace_root = manifest_dir
-            .ancestors()
-            .nth(2)
-            .expect("CARGO_MANIFEST_DIR must have a workspace root ancestor");
-        let replay_path = workspace_root.join(DEFAULT_REPLAY);
-        let raw = fs::read_to_string(&replay_path).unwrap_or_else(|e| {
-            panic!("replay at {} must be readable: {e}", replay_path.display())
-        });
-        let parsed: Value = serde_json::from_str(&raw).expect("replay must be valid JSON");
-        let names: HashSet<String> = parsed["requests"]
-            .as_array()
-            .expect("requests must be an array")
-            .iter()
-            .filter_map(|req| req["name"].as_str().map(str::to_string))
-            .collect();
-
-        assert!(
-            !names.is_empty(),
-            "deces_v1.json must declare at least one request"
+    fn only_the_short_date_prefix_rewrite_failure_is_exempt() {
+        let mut entry = synth_entry("prefix_date_naissance_short");
+        entry.request.body = Some(json!({"query":{"prefix":{"DATE_NAISSANCE":"194"}},"size":5}));
+        let surch = ok_response(&json!({"hits":{"total":{"value":2176,"relation":"eq"},
+            "hits": (1..=5).map(|id| json!({"_id":id.to_string(),"_source":{"DATE_NAISSANCE":"19400101"}})).collect::<Vec<_>>()
+        }}).to_string());
+        let mut es = ok_response(
+            r#"{"status":500,"error":{"root_cause":[{"type":"null_pointer_exception","reason":"MultiTermQuery.rewriteMethod is null"}]}}"#,
         );
-        for partial in KNOWN_PARTIAL_NAMES {
-            assert!(
-                names.contains(*partial),
-                "KNOWN_PARTIAL_NAMES entry {partial:?} must match a request name in {DEFAULT_REPLAY}"
-            );
+        es.status = 500;
+        assert!(diff_responses(&entry, &surch, &es, false).is_empty());
+        assert!(!diff_responses(&entry, &ok_response("{}"), &es, false).is_empty());
+        assert!(!diff_responses(&entry, &es, &surch, false).is_empty());
+        assert!(!diff_responses(&synth_entry("sort_nom_desc"), &surch, &es, false).is_empty());
+        let mut changed = surch.clone();
+        changed.body["hits"]["total"]["value"] = json!(0);
+        assert!(!diff_responses(&entry, &changed, &surch, false).is_empty());
+        es.body["error"]["root_cause"][0]["reason"] = json!("unrelated");
+        assert!(!diff_responses(&entry, &surch, &es, false).is_empty());
+    }
+
+    fn page() -> Value {
+        json!({"hits":{"total":{"value":3,"relation":"eq"},"hits":[
+            {"_id":"a","sort":["Z",1],"_source":{"nom":"Z"}},
+            {"_id":"b","sort":["A",2],"_source":{"nom":"A"}},
+            {"_id":"c","sort":["A",2],"_source":{"nom":"A"}}
+        ]}})
+    }
+
+    // Exercise a non-first item, with different pagination in the first body.
+    fn compare_page(
+        query: &Value,
+        s: &Value,
+        e: &Value,
+        multi: bool,
+        strict: bool,
+    ) -> Vec<Divergence> {
+        let mut entry = synth_entry("sort_nom_desc");
+        if multi {
+            entry.request.path = "/_msearch".into();
+            entry.request.body = None;
+            entry.request.body_ndjson = Some(vec![json!({}), json!({}), json!({}), query.clone()]);
+        } else {
+            entry.request.body = Some(query.clone());
+        }
+        let wrap = |body: &Value| {
+            let mut response = ok_response(&body.to_string());
+            if multi {
+                let mut item = body.clone();
+                if item.get("status").is_none() {
+                    item["status"] = json!(200);
+                }
+                ok_response(
+                    &json!({"responses":[{"status":200,"hits":{"hits":[]}}, item]}).to_string(),
+                )
+            } else {
+                response.status = body["status"].as_u64().unwrap_or(200) as u16;
+                response
+            }
+        };
+        diff_responses(&entry, &wrap(s), &wrap(e), strict)
+    }
+
+    #[test]
+    fn search_and_msearch_catch_single_axis_mutations_in_both_modes() {
+        let es = page();
+        let query = json!({"size":3,"sort":["NOM","rank"]});
+        let mut missed = Vec::new();
+        for multi in [false, true] {
+            for strict in [false, true] {
+                assert!(compare_page(&query, &es, &es, multi, strict).is_empty());
+                for (axis, path, value) in [
+                    ("sort", "/hits/hits/2/sort/1", json!(3)),
+                    ("source", "/hits/hits/1/_source/nom", json!("wrong")),
+                    ("membership in uncut tie", "/hits/hits/2/_id", json!("d")),
+                    ("duplicate", "/hits/hits/2/_id", json!("b")),
+                    ("value", "/hits/total/value", json!(4)),
+                    ("relation", "/hits/total/relation", json!("gte")),
+                    ("status", "/status", json!(201)),
+                    ("hit count", "/hits/hits", json!([])),
+                ] {
+                    let mut s = es.clone();
+                    if path == "/status" {
+                        s["status"] = value;
+                    } else {
+                        *s.pointer_mut(path).unwrap() = value;
+                    }
+                    let diffs = compare_page(&query, &s, &es, multi, strict);
+                    if diffs.is_empty()
+                        || (multi && !diffs.iter().any(|d| d.axis.starts_with("responses[1].")))
+                    {
+                        missed.push((axis, multi, strict));
+                    }
+                }
+            }
+        }
+        assert!(missed.is_empty(), "missed (axis, multi, strict) {missed:?}");
+    }
+
+    #[test]
+    fn msearch_checks_cardinality_and_error_items_even_on_index_paths() {
+        let mut entry = synth_entry("bulk");
+        entry.request.path = "/deces/_msearch?typed_keys=true".into();
+        entry.request.body = None;
+        entry.request.body_ndjson = Some(vec![json!({}), json!({})]);
+        let array = |items: Value| ok_response(&json!({"responses":items}).to_string());
+        let es = array(json!([{"status":400,"error":{"type":"bad"}}]));
+        for strict in [false, true] {
+            for items in [
+                json!([]),
+                json!([es.body["responses"][0], {}]),
+                json!([{"status":400}]),
+                json!([{"status":500,"error":{"type":"bad"}}]),
+                json!([{"status":400,"error":{"type":"other"}}]),
+            ] {
+                assert!(!diff_responses(&entry, &array(items), &es, strict).is_empty());
+            }
+            let empty = array(json!([]));
+            assert!(!diff_responses(&entry, &empty, &empty, strict).is_empty());
+            assert!(!diff_responses(&entry, &ok_response("{}"), &empty, strict).is_empty());
+            assert!(diff_responses(&entry, &es, &es, strict).is_empty());
+        }
+    }
+
+    #[test]
+    fn strict_order_only_allows_permutations_within_a_tie() {
+        let es = page();
+        let query = json!({"size":3,"sort":["NOM","rank"]});
+        for multi in [false, true] {
+            let mut s = es.clone();
+            s["hits"]["hits"].as_array_mut().unwrap().swap(1, 2);
+            assert!(compare_page(&query, &s, &es, multi, true).is_empty());
+            s["hits"]["hits"].as_array_mut().unwrap().swap(0, 1);
+            assert!(!compare_page(&query, &s, &es, multi, true).is_empty());
+            assert!(compare_page(&query, &s, &es, multi, false).is_empty());
+        }
+    }
+
+    #[test]
+    fn membership_requires_a_cut_at_the_matching_edge_with_the_same_full_key() {
+        for multi in [false, true] {
+            for strict in [false, true] {
+                let mut es = page();
+                es["hits"]["total"]["value"] = json!(4);
+                let end = json!({"size":3,"sort":["NOM","rank"]});
+                let start = json!({"from":1,"size":3,"sort":["NOM","rank"]});
+                let mut s = es.clone();
+                s["hits"]["hits"][1]["_id"] = json!("d");
+                assert!(compare_page(&end, &s, &es, multi, strict).is_empty());
+                assert!(!compare_page(&start, &s, &es, multi, strict).is_empty());
+                s["hits"]["hits"][1]["sort"][1] = json!(3);
+                assert!(!compare_page(&end, &s, &es, multi, strict).is_empty());
+                let mut s = es.clone();
+                s["hits"]["hits"][0]["_id"] = json!("d");
+                assert!(compare_page(&start, &s, &es, multi, strict).is_empty());
+                assert!(!compare_page(&end, &s, &es, multi, strict).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn score_ties_need_present_bit_identical_scores() {
+        let query = json!({"size":2});
+        let mut es = json!({"hits":{"total":{"value":3,"relation":"eq"},"hits":[
+            {"_id":"a","_score":1.0},{"_id":"b","_score":1.0}
+        ]}});
+        for multi in [false, true] {
+            let mut s = es.clone();
+            s["hits"]["hits"].as_array_mut().unwrap().swap(0, 1);
+            assert!(compare_page(&query, &s, &es, multi, true).is_empty());
+            s["hits"]["hits"][1]["_id"] = json!("c");
+            for strict in [false, true] {
+                assert!(compare_page(&query, &s, &es, multi, strict).is_empty());
+                s["hits"]["hits"][1]["_score"] = json!(1.0000001);
+                assert!(!compare_page(&query, &s, &es, multi, strict).is_empty());
+                es["hits"]["hits"][1]["_score"] = Value::Null;
+                s["hits"]["hits"][1]["_score"] = Value::Null;
+                assert!(!compare_page(&query, &s, &es, multi, strict).is_empty());
+                es["hits"]["hits"][1]["_score"] = json!(1.0);
+                s["hits"]["hits"][1]["_score"] = json!(1.0);
+            }
         }
     }
 
@@ -1010,7 +1156,7 @@ mod tests {
     /// A non-2xx response from ES (with a 2xx from Surch) must be
     /// surfaced as `http.status` + `http.body` divergences rather than
     /// panicking. The report must still be emittable, and the gate
-    /// remains green only when the entry is in `KNOWN_PARTIAL_NAMES`.
+    /// must also catch regressions on sort_nom_desc.
     #[test]
     fn non_2xx_response_emits_divergence_and_report() {
         let entry = synth_entry("sort_nom_desc_test_only");
@@ -1034,8 +1180,6 @@ mod tests {
             raw_text: es_400_body.to_string(),
         };
 
-        // Path 1: entry NOT in KNOWN_PARTIAL_NAMES — expect two
-        // divergences (`http.status` + `http.body`).
         let divs = diff_responses(&entry, &surch_ok, &es_err, false);
         assert_eq!(divs.len(), 2, "expected status + body divergences");
         let axes: Vec<&str> = divs.iter().map(|d| d.axis.as_str()).collect();
@@ -1045,18 +1189,9 @@ mod tests {
         assert_eq!(status_div.surch_value, json!(200));
         assert_eq!(status_div.es_value, json!(400));
 
-        // Path 2: same shape but listed in KNOWN_PARTIAL_NAMES — the
-        // existing `sort_nom_desc` matches today's const, so the
-        // routine must suppress all divergences.
-        let known_entry = synth_entry("sort_nom_desc");
-        assert!(
-            KNOWN_PARTIAL_NAMES.contains(&"sort_nom_desc"),
-            "fixture relies on sort_nom_desc being in KNOWN_PARTIAL_NAMES"
-        );
-        let suppressed = diff_responses(&known_entry, &surch_ok, &es_err, false);
-        assert!(
-            suppressed.is_empty(),
-            "KNOWN_PARTIAL_NAMES entry must suppress divergences, got {suppressed:?}"
+        assert_eq!(
+            diff_responses(&synth_entry("sort_nom_desc"), &surch_ok, &es_err, false).len(),
+            2
         );
 
         // The report-emission contract: build + write must succeed
@@ -1138,7 +1273,7 @@ mod tests {
     #[test]
     fn strict_hits_compares_msearch_responses_one_by_one() {
         let entry: ReplayRequest = serde_json::from_str(
-            r#"{"name":"msearch_probe","request":{"method":"POST","path":"/_msearch","body_ndjson":[]}}"#,
+            r#"{"name":"msearch_probe","request":{"method":"POST","path":"/_msearch","body_ndjson":[{},{},{},{}]}}"#,
         )
         .expect("synthetic msearch entry must parse");
         let es = ok_response(
@@ -1147,7 +1282,7 @@ mod tests {
         let surch = ok_response(
             r#"{"responses":[{"hits":{"total":{"value":1,"relation":"eq"},"max_score":2.0,"hits":[{"_id":"a","_score":2.0}]}},{"hits":{"total":{"value":1,"relation":"eq"},"max_score":1.5,"hits":[{"_id":"c","_score":1.5}]}}]}"#,
         );
-        assert!(diff_responses(&entry, &surch, &es, false).is_empty());
+        assert!(!diff_responses(&entry, &surch, &es, false).is_empty());
         let axes: Vec<String> = diff_responses(&entry, &surch, &es, true)
             .into_iter()
             .map(|d| d.axis)
