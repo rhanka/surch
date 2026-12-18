@@ -80,10 +80,17 @@ api -X PUT "$BUILD/_snapshot/$REPO/$SNAP?wait_for_completion=true" \
 Only one writer may use a repository. Consult [snapshot settings](snapshot-v2.md)
 for custom endpoints and clients. Registration is in memory. Repeat it after
 restart. Preserve the entire prefix including shared blobs and `index-0`.
-New snapshots store BLAKE3 checksums of the JSON metadata in `index-0`.
-Protect this root manifest against changes. Earlier snapshots can still be
-read, but lack those metadata checksums. Their segment hashes or logical
-gzip checks are still enforced. Rehearse a restore before relying on a copy.
+New snapshots store BLAKE3 checksums of the JSON metadata and logical
+tarballs in `index-0`. Protect this root manifest against changes. For
+logical restores, set `"require_payload_digest":true` in the restore body
+to reject archives without a payload digest. By default a legacy entry
+without that digest emits a warning and still checks gzip integrity,
+source index, document count and alias definitions before publication.
+A sealed entry with a missing or incorrect digest always fails. Alias
+checks also run when `include_aliases` is false. Restores use the snapshot's
+resolved definitions without applying destination templates. Segment
+restores always check blob hashes and the live count. Rehearse a restore
+before relying on a copy.
 
 ## 3. Restore under a fresh name and verify
 

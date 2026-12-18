@@ -1472,6 +1472,13 @@ async fn corrupt_logical_gzip_footer_fails_restore() {
                 .starts_with("__snap-")
         })
         .unwrap();
+    // Exercise the legacy CRC path without an outer payload seal.
+    let path = repo.join("index-0");
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let entry = manifest["snapshots"][0].as_object_mut().unwrap();
+    entry.remove("metadata_blake3");
+    entry.remove("sealed_payloads");
+    std::fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
     let mut bytes = std::fs::read(&blob).unwrap();
     bytes.pop();
     std::fs::write(blob, bytes).unwrap();
@@ -1526,5 +1533,93 @@ async fn future_repository_version_refuses_restore_and_manifest_overwrite() {
         );
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         assert!(!app.index_exists(TARGET));
+    }
+}
+
+#[tokio::test]
+async fn logical_payload_is_sealed_and_cross_checked_before_publication() {
+    let root = TestDir::new("seal");
+    let repo = root.sub("repo");
+    let (router, app) = open_in_memory();
+    app.index_document("deces", "1", json!({"name":"original"}));
+    assert!(app.add_alias("deces", "archive"));
+    must(
+        &router,
+        Method::PUT,
+        "/_snapshot/r",
+        fs_repo_body(&repo, false),
+    )
+    .await;
+    must(
+        &router,
+        Method::PUT,
+        "/_snapshot/r/s",
+        json!({"indices":"deces"}),
+    )
+    .await;
+    let path = "/_snapshot/r/s/_restore?wait_for_completion=true";
+    let root_file = repo.join("index-0");
+    let manifest: Value = serde_json::from_slice(&std::fs::read(&root_file).unwrap()).unwrap();
+    let blob = files_under(&repo.join("indices"))
+        .into_iter()
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("__snap-")
+        })
+        .unwrap();
+    let key = blob.strip_prefix(&repo).unwrap().to_str().unwrap();
+    let original = std::fs::read(&blob).unwrap();
+    let metadata = app.index_metadata("deces").unwrap();
+    app.index_document("deces", "1", json!({"name":"substituted"}));
+    let mut request = job_restore_body(TARGET);
+    request["include_aliases"] = json!(false);
+    for case in ["substitution", "aliases", "count", "missing"] {
+        let mut modified = manifest.clone();
+        let mut meta = metadata.clone();
+        let mut docs = app.documents("deces");
+        match case {
+            "aliases" => meta.aliases.clear(),
+            "count" => docs.clear(),
+            _ => {}
+        }
+        let bytes = surch_api::snapshot::build_index_tarball_for_es_snapshot("deces", &meta, &docs)
+            .unwrap();
+        std::fs::write(&blob, &bytes).unwrap();
+        let digests = &mut modified["snapshots"][0]["metadata_blake3"];
+        if case == "missing" {
+            digests.as_object_mut().unwrap().remove(key);
+        } else if case != "substitution" {
+            digests[key] = json!(blake3::hash(&bytes).to_hex().to_string());
+        }
+        std::fs::write(&root_file, serde_json::to_vec(&modified).unwrap()).unwrap();
+        let (status, error) = req(&router, Method::POST, path, request.clone()).await;
+        assert_eq!(status, 500, "{case} {error}");
+        assert!(!app.index_exists(TARGET));
+    }
+    std::fs::write(&blob, original).unwrap();
+    for pre_c3 in [true, false] {
+        let mut legacy = manifest.clone();
+        legacy["min_version"] = json!(1);
+        let entry = legacy["snapshots"][0].as_object_mut().unwrap();
+        entry.remove("sealed_payloads");
+        if pre_c3 {
+            entry.remove("metadata_blake3");
+        } else {
+            entry["metadata_blake3"]
+                .as_object_mut()
+                .unwrap()
+                .remove(key);
+        }
+        std::fs::write(&root_file, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let mut strict = request.clone();
+        strict["require_payload_digest"] = json!(true);
+        assert_eq!(req(&router, Method::POST, path, strict).await.0, 500);
+        assert!(!app.index_exists(TARGET));
+        must(&router, Method::POST, path, request.clone()).await;
+        assert_eq!(app.document_count(TARGET), 1);
+        assert!(app.aliases_for_index(TARGET).is_empty());
+        app.delete_index(TARGET);
     }
 }

@@ -11085,23 +11085,11 @@ impl AppState {
         aliases: BTreeMap<String, Value>,
         documents: Vec<(String, Value)>,
     ) -> Result<u64, String> {
-        let mut private = {
-            let store = self.store.read().expect("state lock");
-            MemoryStore {
-                index_templates: store.index_templates.clone(),
-                data_dir: store.data_dir.clone(),
-                ..MemoryStore::default()
-            }
-        };
-        create_index_if_missing(&mut private, target, mapping, settings, aliases);
-        let mut index = private.indices.remove(target).expect("just created");
-        let aliases = private
-            .aliases
-            .into_iter()
-            .filter_map(|(alias, mut targets)| {
-                targets.remove(target).map(|definition| (alias, definition))
-            })
-            .collect();
+        // The snapshot already resolved templates. Applying local templates
+        // here could introduce aliases absent from the verified archive.
+        let data_dir = self.store.read().expect("state lock").data_dir.clone();
+        let mut index = InMemoryIndex::new(mapping, settings);
+        let expected = documents.len() as u64;
         for (id, source) in documents {
             if index.has_document(&id) {
                 return Err(format!("duplicate document id [{id}] in snapshot"));
@@ -11111,7 +11099,10 @@ impl AppState {
         index
             .finalize_terms_for_refresh()
             .map_err(|e| e.to_string())?;
-        let Some(data_dir) = private.data_dir else {
+        if u64::from(index.live_count) != expected {
+            return Err("restored live count disagrees with logical snapshot".into());
+        }
+        let Some(data_dir) = data_dir else {
             return self
                 .publish_restored_index(target, index, aliases)
                 .map_err(|e| e.to_string());
@@ -11147,10 +11138,21 @@ impl AppState {
         patch_settings: impl FnOnce(&mut Value) -> Result<(), String>,
         aliases: BTreeMap<String, Value>,
     ) -> Result<u64, SnapshotStateError> {
+        self.install_restored_index_checked(staging, target, patch_settings, aliases, None)
+    }
+
+    pub(crate) fn install_restored_index_checked(
+        &self,
+        staging: &std::path::Path,
+        target: &str,
+        patch_settings: impl FnOnce(&mut Value) -> Result<(), String>,
+        aliases: BTreeMap<String, Value>,
+        expected_count: Option<u64>,
+    ) -> Result<u64, SnapshotStateError> {
         let data_dir = self
             .store
             .read()
-            .expect("in-memory API state lock should not be poisoned")
+            .expect("state lock")
             .data_dir
             .clone()
             .ok_or(SnapshotStateError::NoDataDir)?;
@@ -11173,6 +11175,13 @@ impl AppState {
         // 2. Open in staging (data files were blake3-verified on download),
         //    apply `index_settings`, commit the new generation in place.
         let (_, mut index) = InMemoryIndex::open_persisted(staging, false)?;
+        if expected_count.is_some_and(|count| u64::from(index.live_count) != count) {
+            return Err(PersistError::corrupt(
+                staging,
+                "restored live count disagrees with segment metadata",
+            )
+            .into());
+        }
         patch_settings(&mut index.settings).map_err(SnapshotStateError::Settings)?;
         index.persist(&data_dir, target)?;
         self.publish_restored_index(target, index, aliases)
