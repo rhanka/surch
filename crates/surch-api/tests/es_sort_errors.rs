@@ -439,6 +439,53 @@ async fn numeric_date_sorts_use_target_units_and_preserve_nanosecond_order() {
 }
 
 #[tokio::test]
+async fn date_sort_patterns_follow_the_utc_formatter() {
+    let router = deces_router().await;
+    for (format, expected) in [
+        (
+            "dd-MM-uuuu 'at' H:m:s.SSS xxx",
+            "02-01-2020 at 0:0:0.123 +00:00",
+        ),
+        ("yy/M/d 'o''clock' '' X", "20/1/2 o'clock ' Z"),
+        (
+            "HHmmss.SSSSSSSSSxxxx||epoch_millis",
+            "000000.123000000+0000",
+        ),
+        ("yyyy MM dd ZZZZ", "2020 01 02 GMT"),
+        ("strict_year_month", "2020-01"),
+    ] {
+        let (status, body) = search(
+            &router,
+            json!({"ts_long":{"numeric_type":"date","format":format}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{format}: {body}");
+        assert_eq!(
+            body["hits"]["hits"][0]["sort"],
+            json!([expected]),
+            "{format}"
+        );
+    }
+    for format in [
+        "EEEE, MMMM d",
+        "YYYY-'W'ww",
+        "yyyy-MM-dd[ HH:mm]",
+        "yyyy-MM-dd 'open",
+        "SSSSSSSSSS",
+    ] {
+        let (status, body) = search(&router, json!({"when":{"format":format}})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{format}: {body}");
+        assert_eq!(
+            body["error"]["root_cause"][0],
+            json!({
+                "type":"illegal_argument_exception",
+                "reason":format!("[format] [{format}] on [when] is not supported by Surch")
+            })
+        );
+    }
+}
+
+#[tokio::test]
 async fn numeric_type_and_date_format_render_the_selected_key() {
     let router = deces_router().await;
     for (sort, expected) in [
