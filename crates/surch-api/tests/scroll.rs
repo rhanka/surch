@@ -41,6 +41,7 @@ async fn seed_five_docs(router: &axum::Router) {
             .expect("router should respond");
         assert_eq!(response.status(), StatusCode::CREATED, "doc {id} indexed");
     }
+    call(router, Method::POST, "/docs/_refresh", json!({}), 200).await;
 }
 
 #[tokio::test]
@@ -339,7 +340,6 @@ async fn open(router: &axum::Router, ttl: &str, status: u16) -> Value {
 async fn scroll_pins_the_original_hits_sources_and_total_across_refresh() {
     let router = app_router();
     seed_five_docs(&router).await;
-    call(&router, Method::POST, "/docs/_refresh", json!({}), 200).await;
     let first = open(&router, "1m", 200).await;
     let before = call(
         &router,
