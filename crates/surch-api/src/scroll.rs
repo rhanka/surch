@@ -51,49 +51,45 @@ fn default_max_bytes() -> u64 {
             .into_iter()
             .chain(cgroup)
             .min()
-            .map_or(8 << 30, |cap| cap / 4)
+            .map_or(8 << 30, |cap| (cap / 4).max(8 << 30))
     })
 }
 
 #[derive(Debug)]
 pub(crate) struct Charge {
     used: Arc<AtomicU64>,
-    bytes: u64,
+    bytes: AtomicU64,
 }
 
 impl Drop for Charge {
     fn drop(&mut self) {
-        self.used.fetch_sub(self.bytes, Ordering::Relaxed);
-        metrics::gauge!(PINNED_BYTES).decrement(self.bytes as f64);
+        let bytes = *self.bytes.get_mut();
+        self.used.fetch_sub(bytes, Ordering::Relaxed);
+        metrics::gauge!(PINNED_BYTES).decrement(bytes as f64);
     }
 }
 
-// Readers of one sealed generation pay once. Only the readers hold
-// strong permits, including a checked-out page racing DELETE.
+// Allocation identities are valid for the lifetime of the snapshot.
+// Never keep an Arc to the allocation in the accounting registry.
 #[derive(Default, Debug)]
 pub(crate) struct Generation {
-    bytes: OnceLock<u64>,
-    permit: Mutex<Weak<Charge>>,
+    pub(crate) allocations: OnceLock<Vec<(usize, u64)>>,
 }
 
-impl Generation {
-    pub(crate) fn pin(
-        &self,
-        table: &ScrollTable,
-        name: &str,
-        measure: impl FnOnce() -> u64,
-    ) -> Result<Arc<Charge>, OpenSearchError> {
-        let bytes = *self.bytes.get_or_init(measure);
-        let mut permit = self
-            .permit
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(charge) = permit.upgrade() {
-            return Ok(charge);
+#[derive(Default)]
+struct Pinned {
+    bytes: u64,
+    permit: Weak<Charge>,
+}
+
+impl Pinned {
+    // Writes are always admitted. When the writer drops a shared
+    // allocation its cost applies to subsequent scroll admissions.
+    fn retire(&self, charge: &Charge) {
+        if charge.bytes.swap(self.bytes, Ordering::Relaxed) == 0 {
+            charge.used.fetch_add(self.bytes, Ordering::Relaxed);
+            metrics::gauge!(PINNED_BYTES).increment(self.bytes as f64);
         }
-        let charge = table.charge(name, bytes)?;
-        *permit = Arc::downgrade(&charge);
-        Ok(charge)
     }
 }
 
@@ -181,6 +177,7 @@ impl Shared {
 
 #[derive(Default)]
 pub struct ScrollTable {
+    pinned: Mutex<HashMap<String, HashMap<usize, Pinned>>>,
     shared: Arc<Shared>,
     used: Arc<AtomicU64>,
 }
@@ -250,6 +247,53 @@ impl ScrollTable {
         Self::default()
     }
 
+    pub(crate) fn pin_allocations(
+        &self,
+        index: &str,
+        allocations: &[(usize, u64)],
+        live: &std::collections::HashSet<usize>,
+        charges: &mut Vec<Arc<Charge>>,
+    ) -> Result<(), OpenSearchError> {
+        let mut registry = self.pinned.lock().unwrap();
+        let pins = registry.entry(index.into()).or_default();
+        pins.retain(|_, pin| pin.permit.strong_count() > 0);
+        for &(id, bytes) in allocations {
+            if bytes == 0 {
+                continue;
+            }
+            let pin = pins.entry(id).or_default();
+            let charge = if let Some(charge) = pin.permit.upgrade() {
+                charge
+            } else {
+                let charge = self.charge(index, if live.contains(&id) { 0 } else { bytes })?;
+                pin.bytes = bytes;
+                pin.permit = Arc::downgrade(&charge);
+                charge
+            };
+            charges.push(charge);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reconcile(&self, live_ids: impl Fn(&str) -> std::collections::HashSet<usize>) {
+        if self.used.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        self.pinned.lock().unwrap().retain(|index, pins| {
+            let live = live_ids(index);
+            pins.retain(|id, pin| {
+                let Some(charge) = pin.permit.upgrade() else {
+                    return false;
+                };
+                if !live.contains(id) {
+                    pin.retire(&charge);
+                }
+                true
+            });
+            !pins.is_empty()
+        });
+    }
+
     pub(crate) fn charge(&self, index: &str, bytes: u64) -> Result<Arc<Charge>, OpenSearchError> {
         let registry = self.shared.lock();
         let limit = registry
@@ -265,7 +309,7 @@ impl ScrollTable {
         metrics::gauge!(PINNED_BYTES).increment(bytes as f64);
         Ok(Arc::new(Charge {
             used: self.used.clone(),
-            bytes,
+            bytes: bytes.into(),
         }))
     }
 
@@ -544,7 +588,8 @@ mod tests {
             return;
         }
         let table = ScrollTable::new();
-        let full = table.charge("docs", 1024).unwrap();
+        assert_eq!(default_max_bytes(), 8 << 30);
+        let full = table.charge("docs", 8 << 30).unwrap();
         assert!(table.charge("docs", 1).is_err());
         drop(full);
         assert_eq!(table.used.load(Ordering::Relaxed), 0);
@@ -553,14 +598,56 @@ mod tests {
     }
 
     #[test]
+    fn scroll_charges_only_retired_allocations() {
+        let app = AppState::default();
+        let table = &app.scroll_table;
+        app.index_document(
+            "docs",
+            "1",
+            json!({"name": (0..1024).map(|n| format!("term{n}")).collect::<Vec<_>>() }),
+        );
+        app.refresh_index("docs").unwrap();
+        let pin = || {
+            let view = app.scroll_snapshot(&["docs".into()]).unwrap();
+            view.charge_scroll(&app, "docs", 0).unwrap();
+            view
+        };
+        let context = 8192 + 2 * 4;
+        let a = pin();
+        assert_eq!(table.used.load(Ordering::Relaxed), context);
+        table.shared.lock().persistent_bytes = Some(2 * context);
+        let b = pin();
+        assert_eq!(table.used.load(Ordering::Relaxed), 2 * context);
+        drop(b);
+        app.index_document("docs", "2", json!({"name":"fresh"}));
+        app.refresh_index("docs").unwrap();
+        let after_append = table.used.load(Ordering::Relaxed);
+        assert!(after_append > context && after_append < 2 * context);
+        app.delete_document("docs", "1");
+        assert!(table.used.load(Ordering::Relaxed) > after_append);
+        assert!(table.charge("docs", context).is_err());
+        drop(a);
+        assert_eq!(table.used.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
     fn generation_charge_is_shared_and_released_by_the_last_reader() {
         let table = ScrollTable::new();
-        let generation = Generation::default();
-        let a = generation.pin(&table, "docs", || 1024).unwrap();
-        let b = generation.pin(&table, "docs", || panic!()).unwrap();
-        assert!(Arc::ptr_eq(&a, &b));
+        let mut a = vec![];
+        let mut b = vec![];
+        let live = [1].into_iter().collect();
+        for charges in [&mut a, &mut b] {
+            table
+                .pin_allocations("docs", &[(1, 16 << 30)], &live, charges)
+                .unwrap();
+        }
+        assert_eq!(table.used.load(Ordering::Relaxed), 0);
+        assert!(Arc::ptr_eq(&a[0], &b[0]));
+        let context = table.charge("docs", 8192).unwrap();
+        table.reconcile(|_| Default::default());
+        drop(context);
         drop(a);
-        assert_eq!(table.used.load(Ordering::Relaxed), 1024);
+        assert_eq!(table.used.load(Ordering::Relaxed), 16 << 30);
         drop(b);
         assert_eq!(table.used.load(Ordering::Relaxed), 0);
         assert!(table.charge("docs", u64::MAX).is_err());

@@ -3764,6 +3764,46 @@ impl DocumentIndex {
         self.frozen_prefixes.len() + usize::from(!self.prefix_postings.is_empty())
     }
 
+    /// Snapshot accounting by Arc identity. The writer only enumerates
+    /// identities. Size estimation runs on an immutable scroll view.
+    pub fn scroll_allocations(&self, measure: bool) -> Vec<(usize, u64)> {
+        let mut out = Vec::new();
+        let mut part = Self::default();
+        for segment in &self.segments {
+            let bytes = if measure {
+                part.segments = vec![segment.clone()].into();
+                crate::memory::document_index_memory_usage(&part).total_bytes()
+            } else {
+                0
+            };
+            out.push((Arc::as_ptr(segment) as usize, bytes));
+        }
+        for layer in self
+            .frozen_prefixes
+            .iter()
+            .chain(std::iter::once(&self.prefix_postings))
+        {
+            let bytes = if measure {
+                part.prefix_postings = layer.clone();
+                crate::memory::prefix_postings_bytes(&part)
+            } else {
+                0
+            };
+            out.push((Arc::as_ptr(layer) as usize, bytes));
+        }
+        if let Some(disk) = &self.prefix_disk {
+            out.push((
+                Arc::as_ptr(disk) as usize,
+                if measure {
+                    self.disk_prefix_heap_bytes()
+                } else {
+                    0
+                },
+            ));
+        }
+        out
+    }
+
     pub fn shares_segments(&self) -> bool {
         self.segments.iter().any(|s| Arc::strong_count(s) > 1)
     }
