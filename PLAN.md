@@ -6,21 +6,25 @@ NO-GO.** Run K reached 2.92× P1 throughput but only 1.87× the ES matched
 rows per CPU-second on `_msearch`. Run L on `6f21b85` has owner approval.
 Results are expected around 2026-12-18 07:30 UTC.
 
-The [finalisation plan](plan/finalisation.md#ordered-lots) holds the active
-A–E checkboxes, owners and release gates. Remaining work counts unchecked
-deliveries divided by all deliveries per track, rounded to five percentage
-points. Each lot counts once, including the conditional A4 decision.
-Track summaries, supporting evidence, historical plans and standing
-process rules add no duplicate leaves. [AGENTS.md](AGENTS.md) defines
-the reporting rules.
+**Remaining work** is the share of executable leaf tasks still open
+across each track in this file and the [finalisation plan](plan/finalisation.md#ordered-lots).
+The totals include completed work in collapsed sections. Following
+[AGENTS.md](AGENTS.md), divide open leaves by total leaves and round to
+the nearest five percentage points. A tilde marks lots that still need
+to be broken down.
 
-| Track | Open / total | Remaining | Open finalisation lots |
-|---|---:|---:|---|
-| A | 3 / 4 | ~75% | A2, A3, A4 |
-| B | 1 / 2 | ~50% | B1 |
-| C | 2 / 3 | ~65% | C2, C3 |
-| D | 3 / 3 | 100% | D1, D2, D3 |
-| E | 1 / 1 | 100% | E1 |
+| Track | PLAN.md leaves | Additional finalisation leaves | Open / total | Remaining | Open lots |
+|---|---:|---:|---:|---:|---|
+| A | 36 | 3 | 3 / 39 | ~10% | A2, A3, A4 |
+| B | 17 | 2 | 1 / 19 | ~5% | B1 |
+| C | 23 | 3 | 2 / 26 | ~10% | C2, C3 |
+| D | 20 | 3 | 3 / 23 | ~15% | D1, D2, D3 |
+| E | 38 | 1 | 1 / 39 | ~5% | E1 |
+
+A1 appears in both plans and counts once under Track A. The conditional
+A4 decision remains open. The counts exclude two parent checkboxes each
+in B and C, D's historical note on the obsolete oracle run and E's three
+process and workstation rules. All finalisation lots in D and E remain open.
 
 ## Conductor Iteration Contract
 
