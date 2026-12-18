@@ -426,26 +426,21 @@ pub async fn get_document_handler(
             .into_response()
         }
     };
-    match state.get_document_with_revision(&index, &id) {
-        Some((source, revision)) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "_index": index,
-                "_id": id,
-                "_version": revision.version,
-                "_seq_no": revision.seq_no,
-                "_primary_term": 1,
-                "found": true,
-                "_source": source,
-            })),
-        )
-            .into_response(),
-        None => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "_index": index, "_id": id, "found": false })),
-        )
-            .into_response(),
+    let mut doc = json!({ "_index": index });
+    if !crate::elastic_product_compat_enabled() {
+        doc["_type"] = json!("_doc");
     }
+    doc["_id"] = json!(id);
+    let Some((source, revision)) = state.get_document_with_revision(&index, &id) else {
+        doc["found"] = Value::Bool(false);
+        return (StatusCode::NOT_FOUND, Json(doc)).into_response();
+    };
+    doc["_version"] = revision.version.into();
+    doc["_seq_no"] = revision.seq_no.into();
+    doc["_primary_term"] = PRIMARY_TERM.into();
+    doc["found"] = Value::Bool(true);
+    doc["_source"] = source;
+    Json(doc).into_response()
 }
 
 const HEX_DIGITS: [u8; 16] = *b"0123456789ABCDEF";

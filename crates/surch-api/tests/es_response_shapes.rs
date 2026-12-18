@@ -720,3 +720,18 @@ async fn creation_date_survives_a_restart() {
     assert_eq!(first, second);
     assert!(first.contains("\"creation.date\":\""), "{first}");
 }
+
+// ES 7 GetResult includes _type even for a missing document. ES 8 removed it.
+#[tokio::test]
+async fn get_document_type_tracks_product_compatibility() {
+    let router = deces_router().await;
+    let compat = std::env::var("SURCH_ELASTIC_PRODUCT_COMPAT")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    for (id, status) in [("d1", StatusCode::OK), ("absent", StatusCode::NOT_FOUND)] {
+        let reply = send(&router, Method::GET, &format!("/deces/_doc/{id}"), "", None).await;
+        assert_eq!(reply.status, status);
+        let doc: Value = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(doc["found"], status == StatusCode::OK);
+        assert_eq!(doc.get("_type"), (!compat).then_some(&Value::from("_doc")));
+    }
+}
