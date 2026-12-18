@@ -2,7 +2,7 @@
 # Real archives, hashes and JSON. Only remote trust and registry calls are doubles.
 set -euo pipefail
 root=$PWD
-work=$(mktemp -d "$root/.verify-test.XXXXXXXX")
+work=$(mktemp -d "${TMPDIR:-$root}/.verify-test.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 cd "$work"
 mkdir bin good
@@ -33,7 +33,7 @@ cat > bin/minisign <<'SH'
 SH
 cat > bin/docker <<'SH'
 #!/usr/bin/env bash
-[[ $* == "buildx imagetools inspect "*"ghcr.io/rhanka/surch:1.2.3" ]] || exit 1
+[[ $* == "buildx imagetools inspect "*"ghcr.io/rhanka/surch:${expected_tag:-1.2.3}" ]] || exit 1
 jq -n --arg digest "${published:-$fixture_digest}" '{digest:$digest}'
 SH
 cat > bin/cosign <<'SH'
@@ -57,6 +57,12 @@ cp "good/${4##*/}" "$6"
 SH
 chmod +x bin/*
 verify() { "$root/scripts/verify-release.sh" v1.2.3 "$1"; }
+export GITHUB_SHA=$(printf 'b%.0s' {1..40}) IMAGE=ghcr.io/rhanka/surch
+jq 'del(.tag)' good/release-manifest.json > candidate.json
+candidate() { expected_tag="sha-$GITHUB_SHA" "$root/scripts/check-release-candidate.sh" candidate.json; }
+candidate
+if published="sha256:$(printf 'c%.0s' {1..64})" candidate; then exit 1; fi
+if GITHUB_SHA=$(printf 'd%.0s' {1..40}) candidate; then exit 1; fi
 verify good
 "$root/scripts/verify-release.sh" v1.2.3 > transcript
 grep -q PASS transcript

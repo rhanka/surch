@@ -62,6 +62,7 @@ jobs:
     needs: dist-build
     runs-on: ubuntu-24.04
     permissions:
+      actions: read
       contents: write
       packages: write
       id-token: write
@@ -97,14 +98,30 @@ jobs:
         with:
           cosign-release: 'v2.4.1'
 
-      - name: Resolve the commit index and record the release manifest
+      - name: Find the unique successful main build for this commit
+        id: build
+        env:
+          TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          digest=$(docker buildx imagetools inspect --format '{{json .Manifest}}' "$IMAGE:sha-$GITHUB_SHA" |
-            jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))')
-          jq -n --arg tag "$GITHUB_REF_NAME" --arg commit "$GITHUB_SHA" \
-            --arg image "$IMAGE" --arg digest "$digest" \
-            '{tag: $tag, commit: $commit, image: $image, digest: $digest}' > dist/release-manifest.json
+          endpoint="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/docker-build.yml/runs"
+          run=$(curl -fsS -H "Authorization: Bearer $TOKEN" \
+            "$endpoint?branch=main&event=push&status=success&head_sha=$GITHUB_SHA" |
+            jq -er --arg sha "$GITHUB_SHA" '
+              select(.total_count == 1) | .workflow_runs[0] |
+              select(.head_sha == $sha and .head_branch == "main" and
+                .event == "push" and .conclusion == "success") | .id | numbers')
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-candidate-${{ github.sha }}
+          run-id: ${{ steps.build.outputs.run }}
+          github-token: ${{ github.token }}
+          path: candidate
+      - name: Reject a moved commit tag before signing
+        run: |
+          scripts/check-release-candidate.sh candidate/candidate.json
+          jq --arg tag "$GITHUB_REF_NAME" '. + {tag: $tag}' candidate/candidate.json > dist/release-manifest.json
 
       - name: Install minisign
         run: sudo apt-get update && sudo apt-get install -y minisign
@@ -131,6 +148,7 @@ jobs:
       - name: Sign, attest and promote the same index without rebuilding
         run: |
           set -euo pipefail
+          scripts/check-release-candidate.sh candidate/candidate.json
           ref="$IMAGE@$(jq -er .digest dist/release-manifest.json)"
           version="$IMAGE:${GITHUB_REF_NAME#v}"
           cosign sign --yes "$ref"
