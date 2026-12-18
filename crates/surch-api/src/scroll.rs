@@ -361,6 +361,23 @@ pub(crate) async fn clear_scroll(
     Ok((status, Json(json!({"succeeded":true, "num_freed":freed}))))
 }
 
+pub(crate) async fn get_settings(State(state): State<AppState>) -> Json<Value> {
+    let registry = state.scroll_table.shared.lock();
+    let mut output = json!({"persistent":{},"transient":{}});
+    for (group, count, bytes) in [
+        ("persistent", registry.persistent, registry.persistent_bytes),
+        ("transient", registry.transient, registry.transient_bytes),
+    ] {
+        if let Some(n) = count {
+            output[group]["search"]["max_open_scroll_context"] = json!(n.to_string());
+        }
+        if let Some(n) = bytes {
+            output[group]["search"]["max_open_scroll_bytes"] = json!(n.to_string());
+        }
+    }
+    Json(output)
+}
+
 // Dynamic settings on this single node. Validate both groups before
 // applying either. Null restores the lower-priority setting.
 pub(crate) async fn update_settings(
@@ -374,50 +391,30 @@ pub(crate) async fn update_settings(
     let mut updates = Vec::new();
     let mut output = json!({"acknowledged":true,"persistent":{},"transient":{}});
     for (group, values) in groups {
-        if !matches!(group.as_str(), "persistent" | "transient")
-            || values.as_object().is_none_or(|map| map.len() != 1)
-        {
-            return Err(invalid("Expected persistent or transient scroll settings"));
+        if !matches!(group.as_str(), "persistent" | "transient") || !values.is_object() {
+            return Err(invalid("Expected persistent or transient settings"));
         }
-        let bytes = values
-            .get(MAX_BYTES)
-            .or_else(|| values.get("search")?.get("max_open_scroll_bytes"));
-        if let Some(value) = bytes {
+        // Unrelated cluster settings are accepted as single-node no-ops.
+        for (key, field) in [
+            (MAX_OPEN, "max_open_scroll_context"),
+            (MAX_BYTES, "max_open_scroll_bytes"),
+        ] {
+            let Some(value) = values.get(key).or_else(|| values.get("search")?.get(field)) else {
+                continue;
+            };
             let limit = if value.is_null() {
                 None
             } else {
                 let n = value
                     .as_u64()
                     .or_else(|| value.as_str()?.parse().ok())
-                    .ok_or_else(|| invalid("Invalid search.max_open_scroll_bytes"))?;
-                output[group]["search"]["max_open_scroll_bytes"] = json!(n.to_string());
+                    .filter(|n| key != MAX_OPEN || *n <= i32::MAX as u64)
+                    .ok_or_else(|| invalid(&format!("Invalid {key}")))?;
+                output[group]["search"][field] = json!(n.to_string());
                 Some(n)
             };
-            updates.push((group, true, limit));
-            continue;
+            updates.push((group, key == MAX_BYTES, limit));
         }
-        let value = values
-            .get(MAX_OPEN)
-            .or_else(|| {
-                values
-                    .get("search")
-                    .filter(|search| search.as_object().is_some_and(|obj| obj.len() == 1))?
-                    .get("max_open_scroll_context")
-            })
-            .ok_or_else(|| invalid("Unsupported cluster setting"))?;
-        let limit = if value.is_null() {
-            None
-        } else {
-            let n = value
-                .as_str()
-                .and_then(|s| s.parse::<i32>().ok())
-                .or_else(|| value.as_i64().and_then(|n| i32::try_from(n).ok()))
-                .filter(|n| *n >= 0)
-                .ok_or_else(|| invalid("Invalid search.max_open_scroll_context"))?;
-            output[group]["search"]["max_open_scroll_context"] = json!(n.to_string());
-            Some(n as u64)
-        };
-        updates.push((group, false, limit));
     }
     let mut registry = state.scroll_table.shared.lock();
     for (group, bytes, limit) in updates {

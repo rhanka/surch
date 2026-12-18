@@ -39,3 +39,8 @@ reserves 4 KiB plus 16 times the request length and 4 KiB per index
 plus twice the name length. This estimate excludes file-backed payloads,
 OS page cache, allocator overhead and temporary search workspace.
 Over-budget opens fail with 429 and `circuit_breaking_exception`.
+
+`GET /_cluster/settings` reports the configured scroll limits in both
+groups. Transient overrides persistent. Both groups are process-local
+and reset on restart. Other keys in the two groups are accepted as
+no-ops and omitted from the response.
