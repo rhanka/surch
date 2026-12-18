@@ -5,7 +5,7 @@ use axum::{
     body::{to_bytes, Body},
     http::{Method, Request, StatusCode},
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 use surch_api::app_router;
 use tower::ServiceExt;
 
@@ -299,4 +299,177 @@ async fn scroll_id_with_padding_keeps_the_missing_context_404() {
         .await
         .expect("router should respond");
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+async fn call(
+    router: &axum::Router,
+    method: Method,
+    path: &str,
+    body: Value,
+    status: u16,
+) -> Value {
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), status, "{path}");
+    response_json(response).await
+}
+
+async fn open(router: &axum::Router, ttl: &str, status: u16) -> Value {
+    call(
+        router,
+        Method::POST,
+        &format!("/docs/_search?scroll={ttl}"),
+        json!({"size":2}),
+        status,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn scroll_pins_the_original_hits_sources_and_total_across_refresh() {
+    let router = app_router();
+    seed_five_docs(&router).await;
+    call(&router, Method::POST, "/docs/_refresh", json!({}), 200).await;
+    let first = open(&router, "1m", 200).await;
+    let before = call(
+        &router,
+        Method::POST,
+        "/docs/_search",
+        json!({"from":2,"size":2}),
+        200,
+    )
+    .await;
+    call(
+        &router,
+        Method::PUT,
+        "/docs/_doc/d3",
+        json!({"name":"changed"}),
+        200,
+    )
+    .await;
+    call(&router, Method::DELETE, "/docs/_doc/d4", json!({}), 200).await;
+    call(&router, Method::POST, "/docs/_refresh", json!({}), 200).await;
+    let next = call(
+        &router,
+        Method::POST,
+        "/_search/scroll",
+        json!({"scroll_id":first["_scroll_id"],"scroll":"1m"}),
+        200,
+    )
+    .await;
+    assert_eq!(next["hits"], before["hits"]);
+    assert_eq!(open(&router, "1m", 200).await["hits"]["total"]["value"], 4);
+}
+
+#[tokio::test]
+async fn scroll_limit_clear_and_all_release_capacity() {
+    let router = app_router();
+    seed_five_docs(&router).await;
+    call(
+        &router,
+        Method::PUT,
+        "/_cluster/settings",
+        json!({"persistent":{"search.max_open_scroll_context":1}}),
+        200,
+    )
+    .await;
+    let first = open(&router, "1m", 200).await;
+    let rejected = open(&router, "1m", 429).await;
+    assert_eq!(
+        rejected["error"]["root_cause"][0]["type"],
+        "too_many_scroll_contexts_exception"
+    );
+    let next = call(
+        &router,
+        Method::POST,
+        "/_search/scroll",
+        json!({"scroll_id":first["_scroll_id"],"scroll":"1m"}),
+        200,
+    )
+    .await;
+    let ids = json!({"scroll_id":[next["_scroll_id"],next["_scroll_id"]]});
+    assert_eq!(
+        call(&router, Method::DELETE, "/_search/scroll", ids.clone(), 200).await,
+        json!({"succeeded":true,"num_freed":1})
+    );
+    assert_eq!(
+        call(&router, Method::DELETE, "/_search/scroll", ids, 404).await,
+        json!({"succeeded":true,"num_freed":0})
+    );
+    call(
+        &router,
+        Method::PUT,
+        "/_cluster/settings",
+        json!({"persistent":{"search.max_open_scroll_context":null}}),
+        200,
+    )
+    .await;
+    let one = open(&router, "1m", 200).await;
+    open(&router, "1m", 200).await;
+    assert_eq!(
+        call(
+            &router,
+            Method::DELETE,
+            "/_search/scroll/_all",
+            json!({}),
+            200
+        )
+        .await,
+        json!({"succeeded":true,"num_freed":2})
+    );
+    call(
+        &router,
+        Method::POST,
+        "/_search/scroll",
+        json!({"scroll_id":one["_scroll_id"]}),
+        404,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn scroll_expiry_and_renewal() {
+    let router = app_router();
+    seed_five_docs(&router).await;
+    let expired = open(&router, "1ms", 200).await;
+    let first = open(&router, "250ms", 200).await;
+    let next = call(
+        &router,
+        Method::POST,
+        "/_search/scroll",
+        json!({"scroll_id":first["_scroll_id"],"scroll":"1m"}),
+        200,
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let missing = call(
+        &router,
+        Method::POST,
+        "/_search/scroll",
+        json!({"scroll_id":expired["_scroll_id"]}),
+        404,
+    )
+    .await;
+    assert_eq!(
+        missing["error"]["root_cause"][0]["type"],
+        "search_context_missing_exception"
+    );
+    call(
+        &router,
+        Method::POST,
+        "/_search/scroll",
+        json!({"scroll_id":next["_scroll_id"],"scroll":"1m"}),
+        200,
+    )
+    .await;
 }

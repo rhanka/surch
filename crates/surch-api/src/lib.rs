@@ -265,7 +265,13 @@ pub fn app_router_with_state(shared: AppRouterState) -> Router {
         )
         .route(
             "/_search/scroll",
-            post(search::scroll_handler).get(search::scroll_handler),
+            post(search::scroll_handler)
+                .get(search::scroll_handler)
+                .delete(scroll::clear_scroll),
+        )
+        .route(
+            "/_search/scroll/:id",
+            axum::routing::delete(scroll::clear_scroll),
         )
         .route(
             "/_mget",
@@ -305,6 +311,7 @@ pub fn app_router_with_state(shared: AppRouterState) -> Router {
             post(analyze::index_analyze_state_handler).get(analyze::index_analyze_state_handler),
         )
         .route("/_cluster/health", get(cluster::cluster_health_handler))
+        .route("/_cluster/settings", put(scroll::update_settings))
         .route(
             "/_cluster/health/:index",
             get(cluster::cluster_health_index_handler),

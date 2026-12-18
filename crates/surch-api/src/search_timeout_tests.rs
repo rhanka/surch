@@ -6,7 +6,8 @@ fn scroll_fixture() -> (AppState, String) {
         state.index_document("products", id, json!({"name":"desk"}));
     }
     let id = state.scroll_table.insert(ScrollContext {
-        index: "products".into(),
+        indices: vec!["products".into()],
+        snapshot: state.scroll_snapshot(&["products".into()]).unwrap(),
         request: parse_search_request(r#"{"size":1}"#).unwrap(),
         cursor: 1,
         size: 1,
