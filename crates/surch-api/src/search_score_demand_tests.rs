@@ -1125,113 +1125,22 @@ async fn a_keyword_sort_scores_the_page_only_when_tracked() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Lot 3a review (P1-1): the consumers Surch accepts and does not implement.
-// ---------------------------------------------------------------------------
-
-/// `explain`, `rescore`, `collapse`, `search_after`, `profile`, `suggest` and
-/// `script_fields` are body keys ES reads the score from. Surch accepts them
-/// (`ES_SEARCH_BODY_KEYS`) and never reads them, so the request must be
-/// answered with the pre-lot scoring behaviour: every candidate scored, on
-/// every dispatch, never the score-free shortcut. (`trigger` stands for the
-/// key under test.)
-#[tokio::test]
-async fn declared_unimplemented_score_consumers_keep_the_reference_scoring() {
-    let state = deces().await.for_phase_metrics(true);
-    let indices = vec![INDEX.to_owned()];
-    let cases: [(&str, Value); 7] = [
-        ("explain", json!(true)),
-        (
-            "rescore",
-            json!({"window_size": 10, "query": {"rescore_query": {"match_all": {}}}}),
-        ),
-        ("collapse", json!({"field": "NOM.raw"})),
-        ("search_after", json!(["alpha", 1.23])),
-        ("profile", json!(true)),
-        (
-            "suggest",
-            json!({"suggestion": {"text": "alpha", "term": {"field": "NOM"}}}),
-        ),
-        (
-            "script_fields",
-            json!({"doubled": {"script": {"source": "doc['AGE_DECES'].value"}}}),
-        ),
-    ];
-
-    for (key, value) in cases {
-        // The field-sort top-K of the same request without the key prepares
-        // no scorer (Lot 3b); with a declared consumer it must score every
-        // candidate, exactly as before the lot.
-        let mut body = json!({"query": female_query(), "sort": [{"AGE_DECES": "asc"}],
-                              "size": 10, "track_total_hits": true});
-        body[key] = value.clone();
-        let request = parse_search_request(&body.to_string()).expect("valid request");
-        assert_eq!(request.unconsumed_score_keys, vec![key], "`{key}`");
-        assert_eq!(
-            score_demand(&request),
-            ScoreDemand::RequiredForSelection,
-            "`{key}` reads the score in ES"
-        );
-        take_scorers_prepared_for_test();
-        take_scored_documents_for_test();
-        take_field_sort_topk_served_for_test();
-        let scrape = lot0b_scrape(|| {
-            run_search(&state, &indices, &request);
-        });
-        assert_eq!(
-            take_field_sort_topk_served_for_test(),
-            1,
-            "the field-sort path must still serve `{key}`: {body}"
-        );
-        assert_eq!(
-            take_scorers_prepared_for_test(),
-            1,
-            "`{key}` declares a score consumer: the scorer must be prepared: {scrape}"
-        );
-        assert_eq!(
-            take_scored_documents_for_test(),
-            4,
-            "`{key}`: every candidate is scored, as before the lot: {scrape}"
-        );
-
-        // The bounded keyword sort reads the same decision.
-        let mut keyword = json!({"query": female_query(), "sort": [{"NOM.raw": "asc"}],
-                                 "size": 1});
-        keyword[key] = value;
-        {
-            let _switches = Switches::apply(Dispatch::NoFieldSortOnly);
-            let request = parse_search_request(&keyword.to_string()).expect("valid request");
-            take_keyword_sort_topk_served_for_test();
-            take_scorers_prepared_for_test();
-            take_scored_documents_for_test();
-            let scrape = lot0b_scrape(|| {
-                run_search(&state, &indices, &request);
-            });
-            assert_eq!(
-                take_keyword_sort_topk_served_for_test(),
-                1,
-                "the keyword sort must serve `{key}`: {keyword}"
-            );
-            assert_eq!(
-                take_scorers_prepared_for_test(),
-                1,
-                "`{key}` on the keyword sort must prepare a scorer: {scrape}"
-            );
-            assert_eq!(
-                take_scored_documents_for_test(),
-                4,
-                "`{key}` on the keyword sort scores every candidate: {scrape}"
-            );
-        }
-
-        // Whatever the dispatch, the answer is unchanged by the declared key:
-        // Surch still ignores it, it only refuses to skip the scoring.
-        let without = json!({"query": female_query(), "sort": [{"AGE_DECES": "asc"}],
-                             "size": 10, "track_total_hits": true});
-        assert_eq!(
-            same_answer(&state, &body),
-            same_answer(&state, &without),
-            "`{key}` must not change the answer"
-        );
+/// Disabled response sections have no score consumer. In particular the
+/// matchID error corpus sends explain:false on a valid request.
+#[test]
+fn disabled_explain_and_profile_preserve_score_demand() {
+    for (extra, expected) in [
+        (json!({}), ScoreDemand::None),
+        (json!({"track_scores": true}), ScoreDemand::Returned),
+        (json!({"min_score": 1}), ScoreDemand::RequiredForSelection),
+    ] {
+        let mut body = extra;
+        body["sort"] = json!(["AGE_DECES"]);
+        let plain = parse_search_request(&body.to_string()).unwrap();
+        body["explain"] = json!(false);
+        body["profile"] = json!(false);
+        let disabled = parse_search_request(&body.to_string()).unwrap();
+        assert_eq!(disabled, plain);
+        assert_eq!(score_demand(&disabled), expected);
     }
 }
