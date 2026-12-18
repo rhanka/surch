@@ -721,17 +721,63 @@ async fn creation_date_survives_a_restart() {
     assert!(first.contains("\"creation.date\":\""), "{first}");
 }
 
-// ES 7 GetResult includes _type even for a missing document. ES 8 removed it.
+// ES 7.17 GetResult.toXContent includes _type on GET and _mget, even on a miss.
 #[tokio::test]
-async fn get_document_type_tracks_product_compatibility() {
-    let router = deces_router().await;
-    let compat = std::env::var("SURCH_ELASTIC_PRODUCT_COMPAT")
-        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    for (id, status) in [("d1", StatusCode::OK), ("absent", StatusCode::NOT_FOUND)] {
-        let reply = send(&router, Method::GET, &format!("/deces/_doc/{id}"), "", None).await;
-        assert_eq!(reply.status, status);
-        let doc: Value = serde_json::from_str(&reply.body).unwrap();
-        assert_eq!(doc["found"], status == StatusCode::OK);
-        assert_eq!(doc.get("_type"), (!compat).then_some(&Value::from("_doc")));
+async fn document_family_uses_one_type_policy_per_router() {
+    use serde_json::json;
+    for es8 in [false, true] {
+        let router = app_router_with_state(AppRouterState {
+            app: AppState::default().with_elastic_product_compat(es8),
+            ..Default::default()
+        });
+        let check = |item: &Value| {
+            assert!(item.get("_id").is_some(), "{item}");
+            assert_eq!(
+                item.get("_type"),
+                (!es8).then_some(&json!("_doc")),
+                "es8={es8} {item}"
+            );
+        };
+        for (method, path, body, code) in [
+            (Method::PUT, "/items/_doc/1", r#"{"n":1}"#, 201),
+            (Method::PUT, "/items/_create/2", r#"{"n":2}"#, 201),
+            (Method::POST, "/items/_update/2", r#"{"doc":{"n":3}}"#, 200),
+            (Method::GET, "/items/_doc/1", "", 200),
+            (Method::DELETE, "/items/_doc/2", "", 200),
+            (Method::GET, "/items/_doc/2", "", 404),
+        ] {
+            let reply = send(&router, method, path, body, None).await;
+            let status = reply.status;
+            let response: Value = serde_json::from_str(&reply.body).unwrap();
+            assert_eq!(status.as_u16(), code, "{response}");
+            check(&response);
+        }
+        let reply = send(
+            &router,
+            Method::POST,
+            "/items/_mget",
+            r#"{"ids":["1","2"]}"#,
+            None,
+        )
+        .await;
+        let status = reply.status;
+        let response: Value = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(status, StatusCode::OK);
+        check(&response["docs"][0]);
+        check(&response["docs"][1]);
+        let reply = send(
+            &router,
+            Method::POST,
+            "/items/_bulk",
+            "{\"index\":{\"_id\":\"3\"}}\n{}\n{\"create\":{\"_id\":\"1\"}}\n{}\n",
+            None,
+        )
+        .await;
+        let status = reply.status;
+        let response: Value = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response["items"][1]["create"]["status"], 409);
+        check(&response["items"][0]["index"]);
+        check(&response["items"][1]["create"]);
     }
 }

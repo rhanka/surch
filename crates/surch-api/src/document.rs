@@ -25,8 +25,8 @@ use crate::{
 pub struct DocumentResponse {
     #[serde(rename = "_index")]
     pub index: String,
-    #[serde(rename = "_type")]
-    doc_type: &'static str,
+    #[serde(rename = "_type", skip_serializing_if = "Option::is_none")]
+    doc_type: Option<&'static str>,
     #[serde(rename = "_id")]
     pub id: String,
     #[serde(rename = "_version")]
@@ -53,11 +53,12 @@ impl DocumentResponse {
         id: String,
         result: DocumentWriteOutcome,
         revision: DocumentRevision,
+        doc_type: Option<&'static str>,
     ) -> Self {
         let written = u8::from(result != DocumentWriteOutcome::Noop);
         Self {
             index,
-            doc_type: "_doc",
+            doc_type,
             id,
             version: revision.version,
             result,
@@ -297,7 +298,8 @@ fn document_write(
             }
             let status =
                 StatusCode::from_u16(outcome.status()).expect("valid document write status");
-            let document = DocumentResponse::new(index, id, outcome, revision);
+            let document =
+                DocumentResponse::new(index, id, outcome, revision, state.document_type());
             if status == StatusCode::CREATED {
                 // Elasticsearch answers a created document with the URI a
                 // client reads it back from.
@@ -391,6 +393,16 @@ pub(crate) fn parse_document_update(
     ))
 }
 
+/// ES 7 GetResult writes _type on found and missing documents alike.
+pub(crate) fn get_metadata(state: &AppState, index: &str, id: &str) -> Value {
+    let mut doc = json!({ "_index": index });
+    if let Some(ty) = state.document_type() {
+        doc["_type"] = json!(ty);
+    }
+    doc["_id"] = json!(id);
+    doc
+}
+
 /// `GET /{index}/_doc/{id}` (ES get API). L6.2: the matchID restore Job
 /// reads its marker document this way before deciding whether to restore;
 /// without the route the marker always read as absent and every later
@@ -426,11 +438,7 @@ pub async fn get_document_handler(
             .into_response()
         }
     };
-    let mut doc = json!({ "_index": index });
-    if !crate::elastic_product_compat_enabled() {
-        doc["_type"] = json!("_doc");
-    }
-    doc["_id"] = json!(id);
+    let mut doc = get_metadata(&state, &index, &id);
     let Some((source, revision)) = state.get_document_with_revision(&index, &id) else {
         doc["found"] = Value::Bool(false);
         return (StatusCode::NOT_FOUND, Json(doc)).into_response();
