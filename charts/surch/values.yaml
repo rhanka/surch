@@ -11,6 +11,8 @@ image:
 
 # One process owns the data directory. Updates stop the old pod first.
 replicaCount: 1
+# Include both HTTP drain time and the slowest full commit of all indexes.
+terminationGracePeriodSeconds: 120
 
 persistence:
   size: 20Gi

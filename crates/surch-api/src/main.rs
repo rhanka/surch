@@ -107,23 +107,21 @@ const AUTO_COMMIT_MAX_DOCS_DEFAULT: u32 = 100_000;
 /// acknowledged write (matchID's restore marker) survives a restart.
 /// `SURCH_AUTO_COMMIT_INTERVAL_MS=0` disables it;
 /// `SURCH_AUTO_COMMIT_MAX_DOCS` bounds the index size it applies to.
-fn spawn_idle_auto_commit(app: &surch_api::state::AppState) {
-    if app.data_dir().is_none() {
-        return;
-    }
+fn spawn_idle_auto_commit(app: &surch_api::state::AppState) -> Option<tokio::task::JoinHandle<()>> {
+    app.data_dir()?;
     let interval_ms = env::var("SURCH_AUTO_COMMIT_INTERVAL_MS")
         .ok()
         .and_then(|raw| raw.parse::<u64>().ok())
         .unwrap_or(AUTO_COMMIT_INTERVAL_MS_DEFAULT);
     if interval_ms == 0 {
-        return;
+        return None;
     }
     let max_docs = env::var("SURCH_AUTO_COMMIT_MAX_DOCS")
         .ok()
         .and_then(|raw| raw.parse::<u32>().ok())
         .unwrap_or(AUTO_COMMIT_MAX_DOCS_DEFAULT);
     let app = app.clone();
-    tokio::spawn(async move {
+    Some(tokio::spawn(async move {
         let mut previous = std::collections::BTreeMap::new();
         let mut ticker = tokio::time::interval(std::time::Duration::from_millis(interval_ms));
         loop {
@@ -141,7 +139,44 @@ fn spawn_idle_auto_commit(app: &surch_api::state::AppState) {
                 Err(error) => eprintln!("surch-api: idle auto-commit tick failed: {error}"),
             }
         }
-    });
+    }))
+}
+
+// Install both handlers before serving any writes.
+#[cfg(unix)]
+fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
+    use tokio::signal::unix::{signal, SignalKind};
+
+    let mut term = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    Ok(async move {
+        tokio::select! {
+            _ = term.recv() => (),
+            _ = interrupt.recv() => (),
+        }
+    })
+}
+
+#[cfg(not(unix))]
+fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
+    Ok(async { tokio::signal::ctrl_c().await.expect("Ctrl-C handler") })
+}
+
+fn commit_on_shutdown(app: &surch_api::state::AppState) -> std::io::Result<()> {
+    if app.data_dir().is_none() {
+        return Ok(());
+    }
+    let mut failed = false;
+    for index in app.index_names() {
+        if let Err(error) = app.refresh_index(&index) {
+            eprintln!("surch-api: shutdown commit failed for {index}: {error}");
+            failed = true;
+        }
+    }
+    if failed {
+        return Err(std::io::Error::other("shutdown commit failed"));
+    }
+    Ok(())
 }
 
 #[tokio::main]
@@ -186,16 +221,28 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
         None => surch_api::AppRouterState::default(),
     };
-    spawn_idle_auto_commit(&shared.app);
-    let _slm_scheduler = surch_api::slm::scheduler::spawn(
+    let signal = shutdown_signal()?;
+    let app = shared.app.clone();
+    let auto_commit = spawn_idle_auto_commit(&app);
+    let slm_scheduler = surch_api::slm::scheduler::spawn(
         surch_api::slm::SchedulerConfig::default(),
         shared.slm_policies.clone(),
         shared.snapshot_repositories.clone(),
         shared.app.clone(),
     );
 
-    eprintln!("surch-api listening on http://{bind_addr}");
-    axum::serve(listener, surch_api::app_router_with_state(shared)).await?;
+    eprintln!("surch-api listening on http://{}", listener.local_addr()?);
+    axum::serve(listener, surch_api::app_router_with_state(shared))
+        .with_graceful_shutdown(signal)
+        .await?;
+
+    // All accepted HTTP requests have drained. Stop scheduling new work.
+    // An already running idle commit serializes on the same store lock.
+    drop(slm_scheduler);
+    if let Some(task) = auto_commit {
+        task.abort();
+    }
+    commit_on_shutdown(&app)?;
 
     Ok(())
 }
