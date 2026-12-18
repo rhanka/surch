@@ -565,7 +565,13 @@ fn plan_score(
                 // the sub-query score.
                 return Some(sub_score);
             }
-            let factor = combine_scoring_functions(functions, *score_mode, source, ctx.mapping());
+            let factor = combine_scoring_functions(
+                functions,
+                *score_mode,
+                source,
+                ctx.mapping(),
+                &ctx.fuzzy_expansions,
+            );
             Some(combine_with_boost_mode(sub_score, factor, *boost_mode))
         }
         ScoreNode::Constant { query, boost } => {
@@ -888,7 +894,7 @@ pub(super) struct SearchScoringContext<'a> {
     /// MVP L1: per fuzzy clause (keyed by [`fuzzy_clause_key`]), the
     /// expansions of each analysed token, resolved once per query. Their
     /// terms' stats live in `term_stats_by_field` like any other token.
-    fuzzy_expansions: HashMap<FuzzyClauseKey, Vec<FuzzyTokenExpansion>>,
+    fuzzy_expansions: PreparedFuzzyExpansions,
     /// Link lot 2: per `prefix` clause that [`prefix_is_exact`] accepts
     /// (keyed by [`prefix_clause_key`]), its postings (`None`: no document
     /// holds the prefix). A non-required such clause scores by membership.
@@ -1020,7 +1026,7 @@ impl<'a> SearchScoringContext<'a> {
             for expansion in &expansions {
                 terms.extend(expansion.terms.iter().map(|scored| scored.term.clone()));
             }
-            fuzzy_expansions.insert(key, expansions);
+            fuzzy_expansions.insert(key, std::sync::Arc::new(expansions));
         }
         field_tokens.retain(|_, tokens| !tokens.is_empty());
         if field_tokens.is_empty() {

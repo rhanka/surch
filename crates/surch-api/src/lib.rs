@@ -8,7 +8,6 @@ use axum::{
     routing::{get, post, put},
     Router,
 };
-use std::sync::OnceLock;
 use tower_http::trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer};
 use tracing::Level;
 
@@ -76,16 +75,12 @@ pub struct AppRouterState {
 /// (e.g. matchID's `deces-backend`) to talk to Surch. Default off keeps the
 /// OpenSearch identity untouched. Read once at startup.
 fn elastic_product_compat_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("SURCH_ELASTIC_PRODUCT_COMPAT")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false)
-    })
+    std::env::var("SURCH_ELASTIC_PRODUCT_COMPAT")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
-async fn stamp_elastic_product_header(mut response: Response) -> Response {
-    if elastic_product_compat_enabled() {
+async fn stamp_elastic_product_header(mut response: Response, es8: bool) -> Response {
+    if es8 {
         response.headers_mut().insert(
             "x-elastic-product",
             HeaderValue::from_static("Elasticsearch"),
@@ -110,6 +105,7 @@ pub fn app_router_with_state(shared: AppRouterState) -> Router {
     let _ = metrics::install_global();
 
     let app_state = shared.app;
+    let es8 = app_state.elastic_product_compat;
     app_state.search_executor();
     let snapshot_registry = shared.snapshot_repositories;
     let slm_policies = shared.slm_policies;
@@ -360,7 +356,9 @@ pub fn app_router_with_state(shared: AppRouterState) -> Router {
                 .on_response(DefaultOnResponse::new().level(Level::INFO)),
         )
         // Opt-in ES product-compat header (see `elastic_product_compat_enabled`).
-        .layer(axum::middleware::map_response(stamp_elastic_product_header))
+        .layer(axum::middleware::map_response(move |response| {
+            stamp_elastic_product_header(response, es8)
+        }))
 }
 
 /// The 500 of a request that panicked (see the `CatchPanicLayer` above).

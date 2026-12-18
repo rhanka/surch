@@ -330,10 +330,11 @@ async fn document_routes_report_missing_and_conflicting_writes_as_errors() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    assert_eq!(
-        response_json(response).await,
-        json!({"_index": "absent", "_id": "missing", "found": false})
-    );
+    let mut expected = json!({"_index": "absent", "_id": "missing", "found": false});
+    if !response.headers().contains_key("x-elastic-product") {
+        expected["_type"] = json!("_doc");
+    }
+    assert_eq!(response_json(response).await, expected);
 }
 
 #[tokio::test]
