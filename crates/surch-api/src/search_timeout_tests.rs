@@ -196,6 +196,7 @@ async fn body_timeout_bypasses_existing_cache_entries_and_never_inserts() {
             hash_search_body(body),
             br#"{"took":0,"timed_out":false}"#.to_vec(),
             false,
+            &ExecutionContext::cancellable(),
         );
         assert_eq!(response_json(search(body)).await["timed_out"], true);
     }
