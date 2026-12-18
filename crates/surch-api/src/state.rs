@@ -20,7 +20,7 @@ use surch_index::{
     mapping::{
         AnalysisSettings, AnalyzerName, FieldMapping, FieldType, IndexMapping, ResolvedAnalyzer,
     },
-    memory::{document_index_memory_usage, MemoryUsage},
+    memory::MemoryUsage,
     postings::{
         BlockMeta, BlockedEncodeStats, PostingsBlockSkipIter, PostingsList, PostingsReadError,
     },
@@ -31,6 +31,17 @@ use surch_search::fuzzy::{
 };
 use surch_types::execution::{ExecutionContext, Stage};
 use zstd::bulk::{Compressor as ZstdCompressor, Decompressor as ZstdDecompressor};
+
+#[cfg(test)]
+thread_local! {
+    static MEMORY_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn document_index_memory_usage(index: &DocumentIndex) -> MemoryUsage {
+    #[cfg(test)]
+    MEMORY_WALKS.set(MEMORY_WALKS.get() + 1);
+    surch_index::memory::document_index_memory_usage(index)
+}
 
 /// `mmap M1` (P1 du plan persistance segments + manifest, cf.
 /// `docs/paper/persistence-iceberg-architecture.md` §10) — cherry-pick
@@ -1792,6 +1803,45 @@ struct MemoryStore {
     data_dir: Option<Arc<DataDir>>,
 }
 
+impl MemoryStore {
+    fn live_allocations(&self, name: &str) -> std::collections::HashSet<usize> {
+        self.indices
+            .get(name)
+            .into_iter()
+            .flat_map(|data| data.scroll_allocations(false))
+            .map(|(id, _)| id)
+            .collect()
+    }
+}
+
+// Compare only Arc identities on publication, including removal of a
+// whole index. Do this before releasing the writer lock so an opening
+// scroll cannot observe stale admission usage.
+struct StoreWrite<'a> {
+    store: std::sync::RwLockWriteGuard<'a, MemoryStore>,
+    table: &'a ScrollTable,
+}
+
+impl std::ops::Deref for StoreWrite<'_> {
+    type Target = MemoryStore;
+    fn deref(&self) -> &MemoryStore {
+        &self.store
+    }
+}
+
+impl std::ops::DerefMut for StoreWrite<'_> {
+    fn deref_mut(&mut self) -> &mut MemoryStore {
+        &mut self.store
+    }
+}
+
+impl Drop for StoreWrite<'_> {
+    fn drop(&mut self) {
+        self.table
+            .reconcile(|name| self.store.live_allocations(name));
+    }
+}
+
 // `mmap M1` : `InMemoryIndex` n'est plus `Clone`. Le champ
 // `source_store` detient un `Arc<File>` qui ne devrait PAS etre
 // duplique (deux indices partageant le meme segment file casseraient
@@ -1959,7 +2009,7 @@ struct DenseIdMaps {
     disk: Option<IdMapRegions>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct IdChunk {
     start: u32,
     reverse_uids: Vec<u8>,
@@ -1968,6 +2018,44 @@ struct IdChunk {
 }
 
 impl DenseIdMaps {
+    fn compact_scroll_chunks(&mut self) {
+        // A released base can contain hundreds of MiB. Keep it as a
+        // read-only chunk. Only coalesce a small contiguous private suffix
+        // per refresh, including bytes a Vec growth could relocate.
+        let mut start = surch_index::document_index::scroll_tail_start(&self.frozen);
+        if self.frozen.len() <= surch_index::document_index::MAX_SCROLL_LAYERS {
+            let bytes = |c: &IdChunk| {
+                c.documents.capacity() * 8
+                    + c.reverse_offsets.capacity() * 4
+                    + c.reverse_uids.capacity()
+            };
+            let mut total = bytes(&self.tail);
+            for i in (start..self.frozen.len()).rev() {
+                total += bytes(&self.frozen[i]);
+                if total > 64 * 1024 {
+                    start = i + 1;
+                    break;
+                }
+            }
+        }
+        if start == self.frozen.len() {
+            return;
+        }
+        let mut chunks = self.frozen.drain(start..);
+        let mut merged = chunks.next().unwrap();
+        let target = Arc::make_mut(&mut merged);
+        for chunk in chunks.chain(std::iter::once(std::mem::take(&mut self.tail))) {
+            debug_assert_eq!(target.start + target.documents.len() as u32, chunk.start);
+            let offset = target.reverse_uids.len() as u32;
+            target
+                .reverse_offsets
+                .extend(chunk.reverse_offsets.iter().skip(1).map(|n| offset + n));
+            target.reverse_uids.extend_from_slice(&chunk.reverse_uids);
+            target.documents.extend_from_slice(&chunk.documents);
+        }
+        self.tail = merged;
+    }
+
     fn chunks(&self) -> impl Iterator<Item = &IdChunk> {
         self.frozen
             .iter()
@@ -3049,10 +3137,8 @@ struct InMemoryIndex {
     /// handler drops the in-memory `PostingsBuilder` snapshot via
     /// `DocumentIndex::finalize_postings()` to recover the ~1 GiB
     /// it carries on long-text corpora (BEIR TREC-COVID 171 k
-    /// observed). Subsequent `append_to_index` calls cannot extend
-    /// a finalized term dictionary, so they fall back to a one-shot
-    /// `rebuild_index()` to preserve the previously-indexed
-    /// postings. The flag is reset by any rebuild or append.
+    /// observed). The next insert starts a private active segment.
+    /// Any rebuild or append resets this flag.
     terms_finalized: bool,
     /// C1 fix (design doc `docs/paper/design-segments-pic-borne-2026-07-05.md`
     /// §C1) test/ops hook: per-index override of
@@ -3377,7 +3463,7 @@ impl InMemoryIndex {
     fn upsert_document(&mut self, id: &str, source: Value) {
         let existing = self.resolve_uid(id);
         let (doc_id, _) = self.upsert_document_deferred(id, source, existing);
-        if existing.is_none() && self.has_scroll_readers() {
+        if existing.is_none() {
             if let Err(error) = self.append_to_index(&[doc_id]) {
                 tracing::warn!(%error, "compaction deferred");
             }
@@ -3566,21 +3652,93 @@ impl InMemoryIndex {
         self.resolve_uid(id).is_some()
     }
 
+    fn scroll_allocations(&self, measure: bool) -> Vec<(usize, u64)> {
+        let mut parts = self.index.scroll_allocations(measure);
+        for chunk in self
+            .dense
+            .frozen
+            .iter()
+            .chain(std::iter::once(&self.dense.tail))
+        {
+            let bytes = chunk.documents.capacity() * 8
+                + chunk.reverse_offsets.capacity() * 4
+                + chunk.reverse_uids.capacity();
+            parts.push((Arc::as_ptr(chunk) as usize, bytes as u64));
+        }
+        let forward = self
+            .dense
+            .forward
+            .as_ref()
+            .map_or(0, |m| m.as_fst().as_bytes().len() as u64);
+        let disk = self.dense.disk.as_ref().map_or(0, |d| {
+            d.forward_at.map_or(0, |(_, len)| len)
+                + (d.uid_present.capacity() + d.slot_present.capacity()) as u64 * 8
+        });
+        parts.push((Arc::as_ptr(&self.dense) as usize, forward + disk));
+        parts.push((
+            Arc::as_ptr(&self.source_store.blocks) as usize,
+            self.source_store.blocks.capacity() as u64 * 8,
+        ));
+        parts.push((
+            Arc::as_ptr(&self.mapping) as usize,
+            if measure {
+                surch_index::memory::approximate_value_bytes(&self.mapping_value())
+            } else {
+                0
+            },
+        ));
+        parts.push((
+            Arc::as_ptr(&self.settings) as usize,
+            if measure {
+                surch_index::memory::approximate_value_bytes(&self.settings)
+            } else {
+                0
+            },
+        ));
+        parts
+    }
+
+    fn scroll_view(&self, index: Arc<DocumentIndex>) -> Self {
+        InMemoryIndex {
+            dense: self.dense.clone(),
+            forward_dirty: Default::default(),
+            reverse_dirty: Default::default(),
+            documents_dirty: Default::default(),
+            deleted_since_dense: Default::default(),
+            live_count: self.live_count,
+            source_store: SourceStore {
+                segment: self.source_store.segment.pin(),
+                blocks: self.source_store.blocks.clone(),
+                pending: Vec::new(),
+                epoch: self.source_store.epoch,
+            },
+            next_doc_id: self.next_doc_id,
+            mapping: self.mapping.clone(),
+            settings: self.settings.clone(),
+            index,
+            scroll_generation: self.scroll_generation.clone(),
+            terms_finalized: true,
+            fuzzy_union_dense_postings_override: self.fuzzy_union_dense_postings_override,
+            value_kinds: self.value_kinds.clone(),
+            write_history: Default::default(),
+            committed_next_seq_no: 0,
+            dense_epoch: self.dense_epoch,
+            densify_budget_override: Default::default(),
+            persist: None,
+        }
+    }
+
     fn has_scroll_readers(&self) -> bool {
         Arc::strong_count(&self.index) > 1 || self.index.shares_segments()
     }
 
-    // Replacing or deleting an old ID still requires replaying all live
-    // sources. Bound the overlap with an older generation. Fresh inserts
-    // never need this replay, even on a very large pinned index.
-    fn scroll_blocks_rebuild(&self) -> bool {
-        self.has_scroll_readers()
-            && (self.next_doc_id > 65_536
-                || self.source_store.bytes_written() > 64 << 20
-                || document_index_memory_usage(&self.index).total_bytes() > 64 << 20)
-    }
-
     fn rebuild_index(&mut self) {
+        self.scroll_generation = Arc::default();
+        // A pinned DocumentIndex is sealed. Its empty builder and Arc
+        // directory can be detached cheaply. clear() drops shared segments
+        // instead of copying their postings. Bound the extra analysis
+        // scratch while replaying live sources beside the old reader.
+        let pinned = self.has_scroll_readers();
         Arc::make_mut(&mut self.index).clear();
         let mut documents: Vec<(u32, Vec<(String, String)>)> = Vec::new();
         // MVP L1c: a full rebuild re-records the value kinds from scratch
@@ -3600,6 +3758,14 @@ impl InMemoryIndex {
                 value_kinds.merge(&tracker, &tracker.classify(&parsed));
             }
             documents.push((doc_id, indexed_fields_for_document(&parsed, &self.mapping)));
+            if pinned && documents.len() == 4096 {
+                let _ = Arc::get_mut(&mut self.index)
+                    .expect("private writer")
+                    .add_documents_with_mapping_deferred(
+                        std::mem::take(&mut documents),
+                        &self.mapping,
+                    );
+            }
         }
         drop(tracker);
         self.value_kinds = value_kinds.into();
@@ -3640,19 +3806,12 @@ impl InMemoryIndex {
         if new_doc_ids.is_empty() {
             return Ok(());
         }
-        if self.terms_finalized && self.has_scroll_readers() {
+        self.scroll_generation = Arc::default();
+        if self.terms_finalized || self.index.active_segment_shared() {
+            // Keep the sealed postings in place, even without readers. Only
+            // a real scroll can require detaching the Arc directory.
             Arc::make_mut(&mut self.index).resume_after_scroll();
             self.terms_finalized = false;
-        }
-        if self.terms_finalized {
-            // Lot 1.5: the `PostingsBuilder` snapshot was dropped by a
-            // previous `refresh_index`. We cannot extend a finalized
-            // term dictionary, so fall back to a one-shot full rebuild
-            // that re-populates the builder with every cumulative doc;
-            // subsequent appends within the same bulk batch run
-            // incrementally on top of the now-live builder.
-            self.rebuild_index();
-            return Ok(());
         }
         // Étape 1 du plan indexation 2× ES : parallélisation tokenization.
         // À ce point, `ensure_fields` a déjà été appelé pour CHAQUE doc du
@@ -3777,9 +3936,8 @@ impl InMemoryIndex {
 
     /// Track A `wp-a-perf-followups.md` Lot 1.5: free the in-memory
     /// `PostingsBuilder` snapshot once the index is declared
-    /// read-mostly via `POST /:index/_refresh`. The next write on the
-    /// index falls back to `rebuild_index()` via `append_to_index`'s
-    /// finalized-state guard.
+    /// read-mostly via `POST /:index/_refresh`. Fresh inserts then
+    /// use a new active segment beside the sealed generation.
     ///
     /// Lot 1.6: any writes that landed between the previous refresh
     /// and this one are still pending in `postings_builder` — they
@@ -3809,10 +3967,21 @@ impl InMemoryIndex {
         // segment merge then fails, merge_pending forces a retry even
         // though the id overlays are now empty.
         self.densify()?;
+        let writer = Arc::get_mut(&mut self.index).expect("private writer");
+        // A scroll may have published the mutable tail. Only the API
+        // writer knows this ownership contract. Other index users can
+        // keep Arc handles for rollback without creating a scroll.
+        if writer.active_segment_shared() {
+            writer.resume_after_scroll();
+        }
+        writer.materialize_terms_and_finalize_postings()?;
+        self.scroll_generation = Arc::default();
+        if let Some(dense) = Arc::get_mut(&mut self.dense) {
+            dense.compact_scroll_chunks();
+        }
         Arc::get_mut(&mut self.index)
             .expect("private writer")
-            .materialize_terms_and_finalize_postings()?;
-        self.scroll_generation = Arc::default();
+            .compact_scroll_prefixes();
         self.terms_finalized = true;
         // P1 mmap M1 + Option B se neutralisent : Option B compressait
         // OnDisk -> Compressed(Arc<[u8]>) en RAM, ce qui rapatriait les
@@ -4225,6 +4394,9 @@ impl InMemoryIndex {
         tail.reverse_uids = reverse_uids;
         tail.reverse_offsets = reverse_offsets;
         tail.documents = documents;
+        if dense.frozen.len() > surch_index::document_index::MAX_SCROLL_LAYERS {
+            dense.compact_scroll_chunks();
+        }
         self.forward_dirty.clear();
         self.forward_dirty.shrink_to_fit();
         self.reverse_dirty.clear();
@@ -6405,7 +6577,6 @@ pub enum DocumentWriteError {
     },
     DocumentMissing,
     IndexMissing,
-    ScrollPinned,
 }
 
 impl DocumentWriteError {
@@ -6436,10 +6607,6 @@ impl DocumentWriteError {
                         required.seq_no, required.primary_term
                     ),
                 },
-            ),
-            Self::ScrollPinned => (
-                "es_rejected_execution_exception", 429,
-                format!("index [{index}] needs a full rebuild; retry after clearing open scrolls"),
             ),
             Self::DocumentMissing => (
                 "document_missing_exception",
@@ -6590,78 +6757,72 @@ fn scalar_values(document: &Value, mapping: &IndexMapping, field: &str) -> Vec<S
 }
 
 impl AppState {
-    /// Pin one sealed generation per resolved shard. A dirty index needs
-    /// one in-memory seal (no commit or source replay) before it can be
-    /// shared. Consume the builder on the live side, never on a reader.
-    /// Already sealed indices only need a read lock and Arc increments.
+    /// Build dirty dictionaries under a shared lock. A racing mutation
+    /// replaces the generation token, in which case we seal the current
+    /// writer under the same exclusive lock used for all requested indices.
     pub(crate) fn scroll_snapshot(
         &self,
         indices: &[String],
     ) -> Result<Self, crate::OpenSearchError> {
         let store = self.store.read().expect("state lock");
-        if indices.iter().all(|name| {
-            store
-                .indices
-                .get(name)
-                .is_some_and(|data| data.terms_finalized)
-        }) {
-            return self.pin_scroll(&store, indices);
-        }
-        drop(store);
-        let mut store = self.store.write().expect("state lock");
-        for name in indices {
-            store
-                .indices
-                .get_mut(name)
-                .ok_or_else(|| crate::OpenSearchError::index_not_found(name))?
-                .finalize_terms_for_refresh()
-                .map_err(|_| crate::OpenSearchError::internal_server_error())?;
-        }
-        self.pin_scroll(&store, indices)
-    }
-
-    fn pin_scroll(
-        &self,
-        store: &MemoryStore,
-        indices: &[String],
-    ) -> Result<Self, crate::OpenSearchError> {
         let mut snapshot = MemoryStore::default();
+        let mut pending = Vec::new();
         for name in indices {
             let data = store
                 .indices
                 .get(name)
                 .ok_or_else(|| crate::OpenSearchError::index_not_found(name))?;
-            let source = &data.source_store;
-            snapshot.indices.insert(
-                name.clone(),
-                InMemoryIndex {
-                    dense: data.dense.clone(),
-                    forward_dirty: Default::default(),
-                    reverse_dirty: Default::default(),
-                    documents_dirty: Default::default(),
-                    deleted_since_dense: Default::default(),
-                    live_count: data.live_count,
-                    source_store: SourceStore {
-                        segment: source.segment.pin(),
-                        blocks: source.blocks.clone(),
-                        pending: Vec::new(),
-                        epoch: source.epoch,
-                    },
-                    next_doc_id: data.next_doc_id,
-                    mapping: data.mapping.clone(),
-                    settings: data.settings.clone(),
-                    index: data.index.clone(),
-                    scroll_generation: data.scroll_generation.clone(),
-                    terms_finalized: true,
-                    fuzzy_union_dense_postings_override: data.fuzzy_union_dense_postings_override,
-                    value_kinds: data.value_kinds.clone(),
-                    write_history: Default::default(),
-                    committed_next_seq_no: 0,
-                    dense_epoch: data.dense_epoch,
-                    densify_budget_override: Default::default(),
-                    persist: None,
-                },
-            );
+            if !data.terms_finalized {
+                pending.push((
+                    name,
+                    data.scroll_generation.clone(),
+                    data.index.terms_dirty().then(|| data.index.prepare_terms()),
+                ));
+            }
+        }
+        if pending.is_empty() {
+            for name in indices {
+                let data = &store.indices[name];
+                snapshot
+                    .indices
+                    .insert(name.clone(), data.scroll_view(data.index.clone()));
+            }
+        } else {
+            drop(store);
+            let mut store = StoreWrite {
+                store: self.store.write().expect("state lock"),
+                table: &self.scroll_table,
+            };
+            for (name, generation, terms) in pending {
+                if let (Some(data), Some(terms)) = (store.indices.get_mut(name), terms) {
+                    if Arc::ptr_eq(&data.scroll_generation, &generation) && data.index.terms_dirty()
+                    {
+                        Arc::get_mut(&mut data.index)
+                            .expect("private writer")
+                            .install_terms(terms);
+                    }
+                }
+            }
+            for name in indices {
+                let data = store
+                    .indices
+                    .get_mut(name)
+                    .ok_or_else(|| crate::OpenSearchError::index_not_found(name))?;
+                let reader = if data.terms_finalized {
+                    data.index.clone()
+                } else {
+                    data.densify()
+                        .map_err(|_| crate::OpenSearchError::internal_server_error())?;
+                    Arc::new(
+                        Arc::get_mut(&mut data.index)
+                            .expect("private writer")
+                            .scroll_reader(),
+                    )
+                };
+                snapshot
+                    .indices
+                    .insert(name.clone(), data.scroll_view(reader));
+            }
         }
         Ok(Self {
             store: Arc::new(RwLock::new(snapshot)),
@@ -6676,40 +6837,30 @@ impl AppState {
     /// reader measures a sealed generation outside the live store lock.
     pub(crate) fn charge_scroll(
         &self,
-        table: &ScrollTable,
+        app: &AppState,
         index: &str,
         request_bytes: usize,
     ) -> Result<(), crate::OpenSearchError> {
         let mut snapshot = self.store.write().expect("snapshot lock");
+        let table = &app.scroll_table;
+        for data in snapshot.indices.values() {
+            data.scroll_generation
+                .allocations
+                .get_or_init(|| data.scroll_allocations(true));
+        }
+        let live = app.store.read().expect("state lock");
         let mut charges = vec![table.charge(
             index,
             4096u64.saturating_add((request_bytes as u64).saturating_mul(16)),
         )?];
         for (name, data) in &snapshot.indices {
             charges.push(table.charge(name, 4096 + name.len() as u64 * 2)?);
-            charges.push(data.scroll_generation.pin(table, name, || {
-                let (slots, reverse) = data.dense.reverse_bytes();
-                let forward = data
-                    .dense
-                    .forward
-                    .as_ref()
-                    .map_or(0, |m| m.as_fst().as_bytes().len() as u64);
-                let disk = data.dense.disk.as_ref().map_or(0, |d| {
-                    d.forward_at.map_or(0, |(_, len)| len)
-                        + (d.uid_present.capacity() + d.slot_present.capacity()) as u64 * 8
-                });
-                let index = document_index_memory_usage(&data.index);
-                index
-                    .total_bytes()
-                    .saturating_add(index.prefix_postings_bytes)
-                    .saturating_add(data.index.disk_prefix_heap_bytes())
-                    .saturating_add(slots + reverse + forward + disk)
-                    .saturating_add(data.source_store.blocks.capacity() as u64 * 8)
-                    .saturating_add(surch_index::memory::approximate_value_bytes(&data.settings))
-                    .saturating_add(surch_index::memory::approximate_value_bytes(
-                        &data.mapping_value(),
-                    ))
-            })?);
+            table.pin_allocations(
+                name,
+                data.scroll_generation.allocations.get().unwrap(),
+                &live.live_allocations(name),
+                &mut charges,
+            )?;
         }
         snapshot.scroll_charges = charges;
         Ok(())
@@ -6849,9 +7000,12 @@ impl AppState {
     // including implicit creation and refresh (which rewrites ALIASES).
     // Once the writer owns the store, publication cannot take its initial
     // read snapshot until this mutation is complete.
-    fn catalog_write(&self) -> std::sync::RwLockWriteGuard<'_, MemoryStore> {
+    fn catalog_write(&self) -> StoreWrite<'_> {
         let _gate = self.catalog.lock().expect("catalog lock");
-        self.store.write().expect("state lock")
+        StoreWrite {
+            store: self.store.write().expect("state lock"),
+            table: &self.scroll_table,
+        }
     }
 
     pub fn create_index(
@@ -7196,10 +7350,7 @@ impl AppState {
     /// mutation: the lock is released first, then the request fails (500
     /// from the router's panic layer) without poisoning the lock (memory lot
     /// M3, GPT review P0-1).
-    fn write_store_for<'a>(
-        &self,
-        indices: impl IntoIterator<Item = &'a str>,
-    ) -> std::sync::RwLockWriteGuard<'_, MemoryStore> {
+    fn write_store_for<'a>(&self, indices: impl IntoIterator<Item = &'a str>) -> StoreWrite<'_> {
         let mut store = self.catalog_write();
         for index in indices {
             let refused = store.indices.get_mut(index).is_some_and(|data| {
@@ -7312,10 +7463,8 @@ impl AppState {
     /// Track A `wp-a-perf-followups.md` Lot 1.5: drop the in-memory
     /// `PostingsBuilder` snapshot on the named index so the long-text
     /// bulk RAM overhead (~1 GiB observed on BEIR TREC-COVID) is
-    /// released once the caller stops writing. A subsequent
-    /// `_bulk`/single-doc write triggers a one-shot `rebuild_index()`
-    /// (via `IndexData::append_to_index`'s finalized-state guard) to
-    /// preserve the previously-indexed postings.
+    /// released once the caller stops writing. Subsequent inserts
+    /// start a new active segment.
     pub fn refresh_index(&self, index: &str) -> Result<(), RefreshError> {
         let mut store = self.catalog_write();
         if let Some(data) = store.indices.get_mut(index) {
@@ -7369,10 +7518,6 @@ impl AppState {
             .indices
             .get_mut(index)
             .expect("index must exist after implicit creation");
-        if data.has_document(id) && data.scroll_blocks_rebuild() {
-            drop(store);
-            panic!("index update refused while a large scroll is pinned");
-        }
         data.upsert_document(id, source);
         drop(store);
         self.invalidate_search_cache(index);
@@ -7408,14 +7553,6 @@ impl AppState {
     pub fn set_mapping(&self, index: &str, mapping: IndexMapping) {
         self.bring_id_maps_to_heap(index);
         let mut store = self.write_store_for([index]);
-        if store
-            .indices
-            .get(index)
-            .is_some_and(InMemoryIndex::scroll_blocks_rebuild)
-        {
-            drop(store);
-            panic!("mapping rebuild refused while a large scroll is pinned");
-        }
         store
             .indices
             .entry(index.to_owned())
@@ -7449,9 +7586,6 @@ impl AppState {
             return Err(format!("index [{index}] missing"));
         };
 
-        if data.scroll_blocks_rebuild() {
-            return Err(DocumentWriteError::ScrollPinned.es_error(index, "").2);
-        }
         let mut merged = (*data.mapping).clone();
         for (field, mapping) in new_fields {
             if let Some(existing) = merged.field(field) {
@@ -7479,10 +7613,6 @@ impl AppState {
         self.bring_id_maps_to_heap(index);
         let mut store = self.write_store_for([index]);
         if let Some(data) = store.indices.get_mut(index) {
-            if data.has_document(id) && data.scroll_blocks_rebuild() {
-                drop(store);
-                panic!("delete refused while a large scroll is pinned");
-            }
             data.delete_document(id);
         }
         drop(store);
@@ -7648,14 +7778,6 @@ impl AppState {
                             continue;
                         }
                     }
-                    if existing.is_some() && data.scroll_blocks_rebuild() {
-                        results.push(DocumentWriteResult::Failed {
-                            index,
-                            id,
-                            error: DocumentWriteError::ScrollPinned,
-                        });
-                        continue;
-                    }
                     let revision = data.write_history.record_delete(id.clone(), existing);
                     let outcome = if let Some(doc_id) = existing {
                         data.delete_document_deferred(&id, doc_id);
@@ -7751,14 +7873,6 @@ impl AppState {
             } else {
                 source
             };
-            if existing.is_some() && data.scroll_blocks_rebuild() {
-                results.push(DocumentWriteResult::Failed {
-                    index,
-                    id,
-                    error: DocumentWriteError::ScrollPinned,
-                });
-                continue;
-            }
             let (doc_id, revision) = data.upsert_document_deferred(&id, source, existing);
             touched.insert(index.clone());
             let outcome = if existing.is_some() {
@@ -11270,9 +11384,8 @@ impl AppState {
     /// live documents whose write fingerprint `(next_doc_id, live_count)` did
     /// not move since the previous tick (no write for a whole interval) is
     /// refreshed, i.e. sealed and committed. Large indices are left to an
-    /// explicit `_refresh`: a write after a refresh rebuilds the whole index
-    /// (`append_to_index`), which must not be triggered under a bulk load
-    /// that pauses for one interval. Returns the committed index names.
+    /// explicit refresh to avoid sealing and persisting a large bulk load
+    /// just because it pauses for one interval. Returns the committed index names.
     pub fn auto_commit_idle_small_indices(
         &self,
         previous: &mut BTreeMap<String, (u64, u32)>,
@@ -11693,6 +11806,8 @@ impl AppState {
         let live = u64::from(index.live_count);
         let mut store = self.store.write().expect("state lock");
         store.indices.insert(target.to_owned(), index);
+        self.scroll_table
+            .reconcile(|name| store.live_allocations(name));
         store.aliases = next_aliases;
         #[cfg(test)]
         crash_at("published");
@@ -12241,6 +12356,38 @@ mod write_store_for_tests {
     }
 
     #[test]
+    fn unpinned_refresh_writes_keep_the_private_index() {
+        let app = AppState::default();
+        app.index_document("docs", "1", json!({"name":"original"}));
+        let private_index = || {
+            let store = app.store.read().unwrap();
+            let data = &store.indices["docs"];
+            assert_eq!(Arc::strong_count(&data.index), 1);
+            assert_eq!(Arc::strong_count(&data.dense), 1);
+            assert!(!data.index.shares_segments());
+            Arc::as_ptr(&data.index)
+        };
+        app.refresh_index("docs").unwrap();
+        let original = private_index();
+        app.index_document("docs", "2", json!({"name":"insert"}));
+        assert_eq!(private_index(), original);
+        app.refresh_index("docs").unwrap();
+        app.index_document("docs", "1", json!({"name":"update"}));
+        assert_eq!(private_index(), original);
+        app.refresh_index("docs").unwrap();
+        app.delete_document("docs", "1");
+        assert_eq!(private_index(), original);
+        app.refresh_index("docs").unwrap();
+        app.merge_field_mappings(
+            "docs",
+            &[("extra".into(), FieldMapping::new(FieldType::Keyword, None))],
+        )
+        .unwrap();
+        assert_eq!(private_index(), original);
+        assert_eq!(app.documents_for_term("docs", "name", "insert"), ["2"]);
+    }
+
+    #[test]
     fn scroll_shares_prefixes_and_excludes_writer_state() {
         let app = AppState::default();
         let mut mapping = IndexMapping::new();
@@ -12259,6 +12406,7 @@ mod write_store_for_tests {
             id: "1".into(),
             source: json!({"PRENOMS":"Marie"}),
         }]);
+        app.refresh_index("docs").unwrap();
         let view = app.scroll_snapshot(&["docs".into()]).unwrap();
         let live = app.store.read().unwrap();
         let pinned = view.store.read().unwrap();
@@ -12283,6 +12431,7 @@ mod write_store_for_tests {
     fn scroll_writes_leave_sealed_data_intact() {
         let app = AppState::default();
         app.index_document("docs", "1", json!({"name":"old"}));
+        app.refresh_index("docs").unwrap();
         let view = app.scroll_snapshot(&["docs".into()]).unwrap();
         let pinned = view.store.read().unwrap();
         let old = &pinned.indices["docs"];
@@ -12320,35 +12469,236 @@ mod write_store_for_tests {
     }
 
     #[test]
-    fn scroll_pinned_large_rebuild_is_refused_before_revision_change() {
+    fn scroll_bulk_updates_do_not_walk_the_dictionary_for_admission() {
         let app = AppState::default();
         app.index_document("docs", "1", json!({"name":"old"}));
-        let pinned = app.scroll_snapshot(&["docs".into()]).unwrap();
-        // Model the doc ID high water mark without a large allocation.
-        let operation = DocumentWriteOperation::Delete {
-            index: "docs".into(),
-            id: "1".into(),
-        };
-        let original = {
-            let mut store = app.store.write().unwrap();
-            let data = store.indices.get_mut("docs").unwrap();
-            std::mem::replace(&mut data.next_doc_id, 100_000)
-        };
-        let result = app.apply_document_writes(vec![operation.clone()]);
-        assert!(
-            matches!(&result[0], DocumentWriteResult::Failed { error, .. } if error.es_error("docs","1").1 == 429)
+        app.refresh_index("docs").unwrap();
+        let _pin = app.scroll_snapshot(&["docs".into()]).unwrap();
+        MEMORY_WALKS.set(0);
+        let results = app.apply_document_writes(
+            (0..8)
+                .map(|n| DocumentWriteOperation::Index {
+                    index: "docs".into(),
+                    id: "1".into(),
+                    source: json!({"name":n.to_string()}),
+                })
+                .collect(),
         );
-        {
-            let mut store = app.store.write().unwrap();
-            let data = store.indices.get_mut("docs").unwrap();
-            assert_eq!(data.write_history.next_seq_no, 1);
-            data.next_doc_id = original;
+        assert!(results
+            .iter()
+            .all(|r| matches!(r, DocumentWriteResult::Applied { .. })));
+        assert_eq!(MEMORY_WALKS.get(), 0);
+    }
+
+    #[test]
+    fn scroll_large_index_accepts_updates_deletes_and_mapping_changes() {
+        let app = AppState::default();
+        app.index_document("docs", "1", json!({"name":"old"}));
+        app.index_document("docs", "2", json!({"name":"removed"}));
+        app.apply_document_writes(
+            (4..65_540)
+                .map(|n| DocumentWriteOperation::Index {
+                    index: "docs".into(),
+                    id: n.to_string(),
+                    source: json!({}),
+                })
+                .collect(),
+        );
+        app.refresh_index("docs").unwrap();
+        let pinned = app.scroll_snapshot(&["docs".into()]).unwrap();
+        app.index_document("docs", "3", json!({"name":"late"}));
+        let update = |id: &str| DocumentWriteOperation::Update {
+            index: "docs".into(),
+            id: id.into(),
+            change: DocumentUpdate {
+                doc: json!({"name":"changed"}).as_object().unwrap().clone(),
+                upsert: None,
+                doc_as_upsert: false,
+                detect_noop: true,
+            },
+        };
+        let delete = |id: &str| DocumentWriteOperation::Delete {
+            index: "docs".into(),
+            id: id.into(),
+        };
+        let results = app.apply_document_writes(vec![update("1"), update("3"), delete("2")]);
+        assert!(
+            results
+                .iter()
+                .all(|r| matches!(r, DocumentWriteResult::Applied { .. })),
+            "{results:?}"
+        );
+        app.merge_field_mappings(
+            "docs",
+            &[("extra".into(), FieldMapping::new(FieldType::Keyword, None))],
+        )
+        .unwrap();
+        app.refresh_index("docs").unwrap();
+        assert_eq!(
+            app.documents_for_term("docs", "name", "changed"),
+            ["1", "3"]
+        );
+        assert!(app.get_document("docs", "2").is_none());
+        app.delete_document("docs", "3");
+        app.index_document("docs", "1", json!({"name":"latest"}));
+        assert_eq!(app.document_count("docs"), 65_537);
+        assert_eq!(app.get_document("docs", "1").unwrap()["name"], "latest");
+        assert_eq!(pinned.documents_for_term("docs", "name", "old"), ["1"]);
+        assert_eq!(pinned.get_document("docs", "2").unwrap()["name"], "removed");
+        assert!(pinned.get_document("docs", "3").is_none());
+        assert!(pinned
+            .index_mapping("docs")
+            .unwrap()
+            .field("extra")
+            .is_none());
+    }
+
+    #[test]
+    fn scroll_cap_survives_tiny_merge_limit_with_and_without_refresh() {
+        for refresh in [true, false] {
+            let app = AppState::default();
+            app.create_index("docs", None, json!({}), Default::default());
+            app.set_merge_max_docs_override("docs", Some(1));
+            let mut pins = vec![];
+            for n in 0..50 {
+                app.index_document("docs", &n.to_string(), json!({"name":"marie"}));
+                if refresh {
+                    app.refresh_index("docs").unwrap();
+                }
+                pins.push(app.scroll_snapshot(&["docs".into()]).unwrap());
+                let store = app.store.read().unwrap();
+                let data = &store.indices["docs"];
+                assert!(
+                    data.index.segment_count() <= 18,
+                    "cycle {n}, refresh={refresh}"
+                );
+                assert!(data.dense.frozen.len() <= 16);
+            }
+            for (n, pin) in pins.iter().enumerate() {
+                assert_eq!(pin.documents_for_term("docs", "name", "marie").len(), n + 1);
+            }
         }
-        drop(pinned);
-        assert!(matches!(
-            app.apply_document_writes(vec![operation])[0],
-            DocumentWriteResult::Applied { .. }
-        ));
+    }
+
+    #[test]
+    fn scroll_release_does_not_copy_large_base_ids() {
+        let app = AppState::default();
+        let uid = "z".repeat(128 * 1024);
+        app.index_document("docs", &uid, json!({"name":"base"}));
+        app.refresh_index("docs").unwrap();
+        let pin = app.scroll_snapshot(&["docs".into()]).unwrap();
+        let base = Arc::as_ptr(&app.store.read().unwrap().indices["docs"].dense.tail);
+        app.index_document("docs", "next", json!({"name":"next"}));
+        app.refresh_index("docs").unwrap();
+        drop(pin);
+        app.index_document("docs", "last", json!({"name":"last"}));
+        app.refresh_index("docs").unwrap();
+        let store = app.store.read().unwrap();
+        let dense = &store.indices["docs"].dense;
+        assert!(dense.frozen.iter().any(|chunk| Arc::as_ptr(chunk) == base));
+        assert_eq!(dense.uid(0).unwrap(), uid);
+    }
+
+    #[test]
+    fn scroll_refresh_fanout_stays_bounded_and_reclaims_released_layers() {
+        for pin_every_generation in [false, true] {
+            let app = AppState::default();
+            let mut mapping = IndexMapping::new();
+            mapping.set_field_mapping(
+                "name",
+                FieldMapping::new(FieldType::Text, None).with_index_prefixes(Some(
+                    surch_index::mapping::FieldPrefixes {
+                        min_chars: 2,
+                        max_chars: 10,
+                    },
+                )),
+            );
+            app.set_mapping("docs", mapping);
+            app.set_merge_fanin_override("docs", 8);
+            let mut pins = Vec::new();
+            for n in 0..64 {
+                let id = n.to_string();
+                app.apply_document_writes(vec![DocumentWriteOperation::Index {
+                    index: "docs".into(),
+                    id: id.clone(),
+                    source: json!({"name":"marie"}),
+                }]);
+                app.refresh_index("docs").unwrap();
+                if n == 0 || pin_every_generation {
+                    pins.push(app.scroll_snapshot(&["docs".into()]).unwrap());
+                }
+                let store = app.store.read().unwrap();
+                let data = &store.indices["docs"];
+                assert!(data.index.segment_count() <= 18, "cycle {n}");
+                if n == 8 && !pin_every_generation {
+                    assert_eq!(data.index.segment_count(), 3, "merge the private tail");
+                }
+                assert!(data.index.prefix_layer_count() <= 17, "cycle {n}");
+                assert!(data.dense.frozen.len() <= 16, "cycle {n}");
+                assert_eq!(data.index.prefix_postings_count("name", "mar"), n + 1);
+                assert_eq!(data.dense.uid(n as u32).as_deref(), Some(id.as_str()));
+            }
+            assert_eq!(app.documents_for_term("docs", "name", "marie").len(), 64);
+            for (n, pin) in pins.iter().enumerate() {
+                assert_eq!(pin.document_count("docs"), (n + 1) as u64);
+                assert_eq!(
+                    pin.get_document("docs", &n.to_string()).unwrap()["name"],
+                    "marie"
+                );
+                assert_eq!(
+                    pin.store.read().unwrap().indices["docs"]
+                        .index
+                        .prefix_postings_count("name", "mar"),
+                    (n + 1) as u64
+                );
+            }
+            drop(pins);
+            app.index_document("docs", "64", json!({"name":"marie"}));
+            app.refresh_index("docs").unwrap();
+            let store = app.store.read().unwrap();
+            let data = &store.indices["docs"];
+            assert!(data.index.segment_count() <= 18);
+            assert!(data.dense.frozen.is_empty());
+            for id in 0..65 {
+                assert_eq!(data.dense.uid(id).unwrap(), id.to_string());
+            }
+        }
+    }
+
+    #[test]
+    fn scroll_sees_current_writes_and_keeps_the_builder() {
+        let app = AppState::default();
+        let put = |id: &str, name: &str| DocumentWriteOperation::Index {
+            index: "docs".into(),
+            id: id.into(),
+            source: json!({"name":name}),
+        };
+        app.apply_document_writes(vec![put("1", "old")]);
+        let first = app.scroll_snapshot(&["docs".into()]).unwrap();
+        assert_eq!(first.document_count("docs"), 1);
+        assert_eq!(first.documents_for_term("docs", "name", "old"), ["1"]);
+        {
+            let store = app.store.read().unwrap();
+            let data = &store.indices["docs"];
+            assert!(!data.index.terms_dirty());
+            assert!(data.index.postings_builder_bytes() > 0);
+            assert_eq!(data.index.terms_build_count(), 1);
+        }
+        app.apply_document_writes(vec![put("2", "second")]);
+        app.refresh_index("docs").unwrap();
+        app.apply_document_writes(vec![put("1", "new"), put("3", "third")]);
+        assert_eq!(app.documents_for_term("docs", "name", "new"), ["1"]);
+        let old = app.scroll_snapshot(&["docs".into()]).unwrap();
+        assert_eq!(old.document_count("docs"), 3);
+        assert_eq!(old.documents_for_term("docs", "name", "new"), ["1"]);
+        app.refresh_index("docs").unwrap();
+        assert_eq!(first.get_document("docs", "1").unwrap()["name"], "old");
+        assert_eq!(
+            app.scroll_snapshot(&["docs".into()])
+                .unwrap()
+                .document_count("docs"),
+            3
+        );
     }
 
     #[test]
@@ -12449,8 +12799,8 @@ mod write_store_for_tests {
         };
         assert_eq!(hits(&app), [0]);
 
-        // First append after refresh rebuilds the builder, then two budget
-        // seals. Densification drains the overlays before the merge retry.
+        // The base survives three append-only seals beside an empty active
+        // segment. Densification drains the overlays before the merge retry.
         for id in ["a", "b", "c"] {
             app.apply_document_writes(vec![DocumentWriteOperation::Index {
                 index: index.into(),
@@ -12466,7 +12816,7 @@ mod write_store_for_tests {
                 .index
                 .persist_segments(&scratch, &Default::default(), &mut 1)
                 .unwrap();
-            assert_eq!(segments.len(), 3);
+            assert_eq!(segments.len(), 5);
             // Only the new, uncommitted spill file is faulted.
             scratch.join(&segments[1].postings.as_ref().unwrap().name)
         };
@@ -12491,7 +12841,7 @@ mod write_store_for_tests {
                 .auto_commit_idle_small_indices(&mut previous, 100)
                 .is_empty());
         }
-        assert_eq!(app.index_segment_count(index), 3);
+        assert_eq!(app.index_segment_count(index), 5);
         assert_eq!(hits(&app), [0]);
         assert_eq!(std::fs::read(&manifest).unwrap(), before);
         drop(app);
@@ -12642,6 +12992,68 @@ mod publication_tests {
         verify(&app);
         drop(app);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn scroll_delete_crash() {
+        if let Some(root) = std::env::var_os("SURCH_TEST_DATA_DIR") {
+            let app = AppState::open_with_data_dir(std::path::Path::new(&root)).unwrap();
+            app.index_document("docs", "gone", json!({"name":"gone"}));
+            app.index_document("docs", "kept", json!({"name":"old"}));
+            app.refresh_index("docs").unwrap();
+            let pin = app.scroll_snapshot(&["docs".into()]).unwrap();
+            let results = app.apply_document_writes(vec![
+                DocumentWriteOperation::Index {
+                    index: "docs".into(),
+                    id: "kept".into(),
+                    source: json!({"name":"changed"}),
+                },
+                DocumentWriteOperation::Delete {
+                    index: "docs".into(),
+                    id: "gone".into(),
+                },
+            ]);
+            for (result, seq_no) in results.iter().zip([2, 3]) {
+                let DocumentWriteResult::Applied { revision, .. } = result else {
+                    panic!("{result:?}")
+                };
+                assert_eq!(*revision, DocumentRevision { seq_no, version: 2 });
+            }
+            app.refresh_index("docs").unwrap();
+            assert_eq!(pin.documents_for_term("docs", "name", "gone"), ["gone"]);
+            let next = app.scroll_snapshot(&["docs".into()]).unwrap();
+            app.index_document("docs", "fresh", json!({"name":"fresh"}));
+            app.refresh_index("docs").unwrap();
+            assert!(!app.store.read().unwrap().indices["docs"]
+                .dense
+                .frozen
+                .is_empty());
+            drop((pin, next));
+            app.index_document("docs", "tail", json!({"name":"tail"}));
+            app.refresh_index("docs").unwrap();
+            assert!(app.store.read().unwrap().indices["docs"]
+                .dense
+                .frozen
+                .is_empty());
+            let _pin = app.scroll_snapshot(&["docs".into()]).unwrap();
+            app.index_document("docs", "uncommitted", json!({"name":"lost"}));
+            crash_at("scroll-pending");
+            unreachable!();
+        }
+        crash_and_reopen("scroll_delete_crash", "scroll-pending", |app| {
+            assert_eq!(app.count("docs"), 3);
+            assert!(app.get_document("docs", "gone").is_none());
+            assert!(app.documents_for_term("docs", "name", "gone").is_empty());
+            assert!(app.get_document("docs", "uncommitted").is_none());
+            assert_eq!(
+                app.get_document_with_revision("docs", "kept").unwrap().1,
+                DocumentRevision {
+                    seq_no: 2,
+                    version: 2
+                }
+            );
+            assert_eq!(app.documents_for_term("docs", "name", "fresh"), ["fresh"]);
+        });
     }
 
     #[test]

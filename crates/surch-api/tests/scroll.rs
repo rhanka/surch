@@ -339,7 +339,6 @@ async fn open(router: &axum::Router, ttl: &str, status: u16) -> Value {
 async fn scroll_pins_the_original_hits_sources_and_total_across_refresh() {
     let router = app_router();
     seed_five_docs(&router).await;
-    call(&router, Method::POST, "/docs/_refresh", json!({}), 200).await;
     let first = open(&router, "1m", 200).await;
     let before = call(
         &router,
@@ -596,4 +595,105 @@ async fn review_cluster_settings_merge_and_report_known_limits() {
         call(&router, Method::GET, "/_cluster/settings", json!({}), 200).await,
         expected
     );
+}
+
+#[tokio::test]
+async fn bulk_refresh_is_visible_before_search_and_scroll_agrees() {
+    for (url, builds) in [
+        ("/docs/_bulk?refresh=wait_for", 1),
+        ("/_bulk?refresh=true", 1),
+        ("/docs/_bulk", 0),
+    ] {
+        let shared = surch_api::AppRouterState::default();
+        let state = shared.app.clone();
+        let router = surch_api::app_router_with_state(shared);
+        let body = (0..8)
+            .map(|n| format!("{{\"index\":{{\"_index\":\"docs\",\"_id\":\"{n}\"}}}}\n{{\"name\":\"marie\"}}\n"))
+            .collect::<String>();
+        let res = router
+            .clone()
+            .oneshot(
+                Request::post(url)
+                    .header("content-type", "application/x-ndjson")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        assert_eq!(response_json(res).await["errors"], false);
+        assert_eq!(state.index_terms_build_count("docs"), builds, "{url}");
+        let query = json!({"query":{"term":{"name":"marie"}}});
+        let search = call(&router, Method::POST, "/docs/_search", query.clone(), 200).await;
+        let scroll = call(&router, Method::POST, "/docs/_search?scroll=1m", query, 200).await;
+        assert_eq!(search["hits"]["total"]["value"], 8);
+        assert_eq!(scroll["hits"], search["hits"]);
+    }
+}
+
+#[tokio::test]
+async fn scroll_document_refresh_barriers_preserve_write_revisions() {
+    let router = app_router();
+    let operations = [
+        (
+            Method::PUT,
+            "/docs/_doc/1?refresh=true",
+            json!({"name":"old"}),
+            201,
+            1,
+            1,
+        ),
+        (
+            Method::PUT,
+            "/docs/_create/2?refresh=wait_for",
+            json!({"name":"other"}),
+            201,
+            1,
+            2,
+        ),
+        (
+            Method::POST,
+            "/docs/_update/1?refresh=true",
+            json!({"doc":{"name":"new"}}),
+            200,
+            2,
+            2,
+        ),
+        (
+            Method::DELETE,
+            "/docs/_doc/2?refresh=wait_for",
+            json!({}),
+            200,
+            2,
+            1,
+        ),
+    ];
+    for (seq, (method, url, body, status, version, count)) in operations.into_iter().enumerate() {
+        let write = call(&router, method, url, body, status).await;
+        assert_eq!(write["_seq_no"], seq);
+        assert_eq!(write["_version"], version);
+        let page = open(&router, "1m", 200).await;
+        assert_eq!(page["hits"]["total"]["value"], count);
+        let search = call(
+            &router,
+            Method::POST,
+            "/docs/_search",
+            json!({"size":2}),
+            200,
+        )
+        .await;
+        assert_eq!(page["hits"], search["hits"]);
+        if seq == 3 {
+            assert_eq!(page["hits"]["hits"][0]["_source"]["name"], "new");
+        }
+    }
+    call(
+        &router,
+        Method::PUT,
+        "/docs/_doc/3?refresh=invalid",
+        json!({}),
+        400,
+    )
+    .await;
+    assert_eq!(open(&router, "1m", 200).await["hits"]["total"]["value"], 1);
 }

@@ -564,7 +564,12 @@ impl DocumentIndex {
                 .push((Arc::downgrade(&segment), persisted.clone()));
             loaded.push(segment);
         }
+        // A pre-fork single segment has no stamped doc_count. Preserve
+        // that boundary across reopen so each restart cannot add another
+        // full set of deltas, or merge the unstamped base.
+        let scroll_base = (loaded.len() > 1 && loaded[0].doc_count == 0).then_some(1);
         let index = DocumentIndex {
+            scroll_base,
             segments: loaded.into(),
             prefix_postings: prefix_postings.into(),
             prefix_disk,

@@ -121,3 +121,131 @@ async fn full_scroll_table_allows_bulk_and_matches_unpinned_search() {
     );
     report("cleared");
 }
+
+/// Compare the same append workload on a refreshed index. Keep request
+/// construction, scroll admission and final refresh outside the timed region.
+/// Alternate order to reduce warm-cache and CPU-frequency bias.
+#[tokio::test]
+#[ignore = "manual bulk timing, run with --ignored --nocapture"]
+async fn bulk_timing_with_and_without_scroll() {
+    println!("Append-only after refresh. Earlier results included an unpinned rebuild versus a pinned fork. Both now fork.");
+    const DOCS: usize = 4096;
+    const BATCH: usize = 512;
+    let mut samples = [Vec::new(), Vec::new()];
+    for round in 0..8 {
+        for mode in [round % 2, 1 - round % 2] {
+            let shared = AppRouterState::default();
+            let state = shared.app.clone();
+            let router = app_router_with_state(shared);
+            let op = |n: usize| DocumentWriteOperation::Index {
+                index: "docs".into(),
+                id: n.to_string(),
+                source: json!({"name":format!("marie martin {n}")}),
+            };
+            state.apply_document_writes((0..DOCS).map(op).collect());
+            state.refresh_index("docs").unwrap();
+            if mode == 1 {
+                let page = call(
+                    &router,
+                    Method::POST,
+                    "/docs/_search?scroll=5m",
+                    &json!({"size":1}),
+                    200,
+                )
+                .await;
+                assert_eq!(page["hits"]["total"]["value"], DOCS);
+            }
+            let batches: Vec<_> = (DOCS..2 * DOCS)
+                .step_by(BATCH)
+                .map(|start| (start..start + BATCH).map(op).collect())
+                .collect();
+            let start = std::time::Instant::now();
+            for batch in batches {
+                state.apply_document_writes(batch);
+            }
+            let elapsed = start.elapsed();
+            assert_eq!(state.document_count("docs") as usize, 2 * DOCS);
+            if round > 0 {
+                samples[mode].push(elapsed);
+            }
+        }
+    }
+    for (mode, mut times) in samples.into_iter().enumerate() {
+        times.sort();
+        let median = times[times.len() / 2];
+        println!(
+            "open_scroll={mode} docs={DOCS} batch={BATCH} times={times:?} median={median:?} docs/s={:.0}",
+            DOCS as f64 / median.as_secs_f64()
+        );
+    }
+    report("end");
+}
+
+/// Compare the same documents on one segment and at the delta ceiling.
+/// Alternate requests and bypass the response cache in both arms.
+#[tokio::test]
+#[ignore = "manual search timing, run with --ignored --nocapture"]
+async fn search_timing_at_scroll_segment_limit() {
+    let shared = AppRouterState::default();
+    let state = shared.app.clone();
+    let router = app_router_with_state(shared);
+    let names = ["mono", "fork"];
+    for name in names {
+        let op = |n: usize| DocumentWriteOperation::Index {
+            index: name.into(),
+            id: n.to_string(),
+            source: json!({"name":format!("marie group{}", n % 16)}),
+        };
+        let initial = if name == "mono" { 8192 } else { 4096 };
+        state.apply_document_writes((0..initial).map(op).collect());
+        state.refresh_index(name).unwrap();
+        if name == "fork" {
+            call(
+                &router,
+                Method::POST,
+                "/fork/_search?scroll=5m",
+                &json!({"size":1}),
+                200,
+            )
+            .await;
+            state.set_merge_fanin_override(name, 0);
+            for start in (initial..8192).step_by(256) {
+                state.apply_document_writes((start..start + 256).map(op).collect());
+                state.refresh_index(name).unwrap();
+            }
+        }
+    }
+    assert_eq!(state.index_segment_count("mono"), 1);
+    assert_eq!(state.index_segment_count("fork"), 18);
+    let query = json!({"query":{"term":{"name":"group7"}},"size":10});
+    let mut times = [vec![], vec![]];
+    for round in 0..110 {
+        let mut reference = None;
+        for i in [round % 2, 1 - round % 2] {
+            let name = names[i];
+            let url = format!("/{name}/_search?request_cache=false");
+            let start = std::time::Instant::now();
+            let mut result = call(&router, Method::POST, &url, &query, 200).await;
+            if round >= 10 {
+                times[i].push(start.elapsed());
+            }
+            assert_eq!(result["hits"]["total"]["value"], 512);
+            for hit in result["hits"]["hits"].as_array_mut().unwrap() {
+                hit["_index"] = json!("docs");
+            }
+            if let Some(expected) = &reference {
+                assert_eq!(&result["hits"], expected);
+            } else {
+                reference = Some(result["hits"].take());
+            }
+        }
+    }
+    for (name, mut samples) in names.into_iter().zip(times) {
+        samples.sort();
+        println!(
+            "{name} p50={:?} p95={:?} p99={:?} max={:?}",
+            samples[49], samples[94], samples[98], samples[99]
+        );
+    }
+    report("end");
+}
