@@ -2419,7 +2419,7 @@ fn geo_candidates(
 
 /// Whether `id` has the shape of the scroll ids Surch issues (32 lowercase
 /// hex digits, `Uuid::simple`): only those can name an expired context.
-fn is_surch_scroll_id(id: &str) -> bool {
+pub(crate) fn is_surch_scroll_id(id: &str) -> bool {
     id.len() == 32
         && id
             .bytes()
@@ -2431,7 +2431,7 @@ fn is_surch_scroll_id(id: &str) -> bool {
 /// `illegal_argument_exception` "Cannot parse scroll id", caused by what
 /// the URL-safe base64 decoder or the first `readString` length check
 /// raised; `None` for the failures not reproduced (padding, later reads).
-fn scroll_id_parse_cause(id: &str) -> Option<(&'static str, String)> {
+pub(crate) fn scroll_id_parse_cause(id: &str) -> Option<(&'static str, String)> {
     // Java `Base64.getUrlDecoder().decode(String)` (ISO-8859-1 bytes):
     // `decodedOutLength` first refuses a single byte.
     if id.chars().count() == 1 {

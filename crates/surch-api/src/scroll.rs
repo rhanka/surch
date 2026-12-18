@@ -325,6 +325,18 @@ pub(crate) async fn clear_scroll(
     if ids.is_empty() || ids.contains(&"") {
         return Err(invalid("no scroll ids specified"));
     }
+    // Validate the whole request first: a bad ID must not partially
+    // clear earlier entries. A well-formed expired ID still returns 404.
+    if ids != ["_all"] {
+        if let Some(id) = ids.iter().find(|id| !crate::search::is_surch_scroll_id(id)) {
+            return Err(OpenSearchError::request(
+                StatusCode::BAD_REQUEST,
+                "illegal_argument_exception",
+                "Cannot parse scroll id",
+                crate::search::scroll_id_parse_cause(id),
+            ));
+        }
+    }
     let freed = state.scroll_table.clear(&ids);
     let status = if freed == 0 {
         StatusCode::NOT_FOUND
