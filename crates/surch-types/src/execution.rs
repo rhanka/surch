@@ -27,30 +27,35 @@ pub enum CancelCause {
 #[derive(Clone, Debug)]
 pub struct ExecutionContext {
     status: Arc<AtomicU8>,
-    deadline: Instant,
-    deadline_cause: CancelCause,
+    deadline: Option<(Instant, CancelCause)>,
 }
 
 impl ExecutionContext {
-    pub fn new(server_deadline: Instant, query_deadline: Option<Instant>) -> Self {
-        let mut context = Self {
+    /// A live HTTP request has no implicit wall-clock limit. Dropping the
+    /// pending response still cancels its work, including while queued.
+    pub fn cancellable() -> Self {
+        Self {
             status: Arc::new(AtomicU8::new(RUNNING)),
-            deadline: server_deadline,
-            deadline_cause: CancelCause::ServerDeadline,
-        };
-        if let Some(query) = query_deadline.filter(|d| *d < server_deadline) {
-            context.deadline = query;
-            context.deadline_cause = CancelCause::QueryTimeout;
+            deadline: None,
         }
-        context
+    }
+
+    pub fn new(server_deadline: Instant, query_deadline: Option<Instant>) -> Self {
+        let deadline = match query_deadline {
+            Some(query) if query < server_deadline => (query, CancelCause::QueryTimeout),
+            _ => (server_deadline, CancelCause::ServerDeadline),
+        };
+        Self {
+            deadline: Some(deadline),
+            ..Self::cancellable()
+        }
     }
 
     /// Use the same cancellation state with the per-item query deadline.
     pub fn with_query_deadline(&self, deadline: Instant) -> Self {
         let mut query = self.clone();
-        if deadline < self.deadline {
-            query.deadline = deadline;
-            query.deadline_cause = CancelCause::QueryTimeout;
+        if self.deadline.is_none_or(|(end, _)| deadline < end) {
+            query.deadline = Some((deadline, CancelCause::QueryTimeout));
         }
         query
     }
@@ -58,15 +63,9 @@ impl ExecutionContext {
     /// A direct in-process search has no executor deadline.
     pub fn query_only(deadline: Instant) -> Self {
         Self {
-            deadline_cause: CancelCause::QueryTimeout,
-            ..Self::new(deadline, None)
+            deadline: Some((deadline, CancelCause::QueryTimeout)),
+            ..Self::cancellable()
         }
-    }
-
-    /// Queue admission, not waiting for a batch slot, starts the server budget.
-    pub fn set_server_deadline(&mut self, deadline: Instant) {
-        self.deadline = deadline;
-        self.deadline_cause = CancelCause::ServerDeadline;
     }
 
     /// Search is synchronous on a dedicated worker. Restore the previous
@@ -94,15 +93,17 @@ impl ExecutionContext {
 
     /// Observe the first cancellation cause, checking applicable deadlines.
     pub fn checkpoint(&self) -> Result<(), CancelCause> {
-        if Instant::now() >= self.deadline {
-            self.cancel(self.deadline_cause);
+        if let Some((deadline, cause)) = self.deadline {
+            if Instant::now() >= deadline {
+                self.cancel(cause);
+            }
         }
         self.cancel_cause().map_or(Ok(()), Err)
     }
 
-    /// Check the deadline and arbitrate a concurrent disconnect before send.
+    /// Arbitrate a concurrent disconnect without starting a new deadline
+    /// check after the last unit of work has completed.
     pub fn finish(&self) -> Result<(), CancelCause> {
-        self.checkpoint()?;
         self.try_complete();
         self.cancel_cause().map_or(Ok(()), Err)
     }

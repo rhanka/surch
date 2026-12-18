@@ -5,6 +5,7 @@ use std::{
         mpsc,
     },
     task::{Context, Waker},
+    time::Duration,
 };
 
 use axum::{
@@ -1232,39 +1233,38 @@ fn cancellation_stops_each_stage_before_another_batch_can_complete() {
 }
 
 #[tokio::test]
-async fn cancellation_expired_queue_budget_skips_work_and_rejects_late_success() {
+async fn cancellation_queue_wait_does_not_expire_a_live_request() {
     let executor = executor(1, 1, DEFAULT_QUEUE_BYTES);
-    let (release, worker) = hold_worker(&executor);
-    let pending = executor
-        .submit(
-            Endpoint::Search,
-            0,
-            Box::new(|_| panic!("expired job started")),
-        )
-        .unwrap();
-    executor
-        .shared
-        .queue
-        .lock()
-        .unwrap()
-        .waiting
-        .front_mut()
-        .unwrap()
-        .submitted_at -= SERVER_CEILING;
-    release.send(()).unwrap();
-    worker.await;
-    assert_eq!(pending.await.unwrap_err().status, 504);
-
-    let late = executor
-        .submit(
-            Endpoint::Search,
-            0,
-            Box::new(|context| {
-                context.cancel(CancelCause::ServerDeadline);
-                StatusCode::OK.into_response()
-            }),
-        )
-        .unwrap();
-    assert_eq!(late.await.unwrap_err().status, 504);
+    for endpoint in [Endpoint::Search, Endpoint::Scroll] {
+        let (release, worker) = hold_worker(&executor);
+        let pending = executor
+            .submit(
+                endpoint,
+                0,
+                Box::new(|context| {
+                    context.checkpoint().unwrap();
+                    StatusCode::OK.into_response()
+                }),
+            )
+            .unwrap();
+        executor
+            .shared
+            .queue
+            .lock()
+            .unwrap()
+            .waiting
+            .front_mut()
+            .unwrap()
+            .submitted_at -= WAIT;
+        release.send(()).unwrap();
+        worker.await;
+        assert_eq!(pending.await.unwrap().status(), StatusCode::OK);
+    }
     wait_for_queue(&executor, 0, 0).await;
+}
+
+#[test]
+fn cancellation_finish_does_not_expire_a_computed_result() {
+    let context = ExecutionContext::new(Instant::now(), None);
+    assert_eq!(context.finish(), Ok(()));
 }
