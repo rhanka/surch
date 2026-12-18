@@ -77,7 +77,8 @@ pub(crate) struct ScrollContext {
 
 #[derive(Default)]
 struct Registry {
-    // None reserves a position during the initial search or a page fetch.
+    // Only published IDs are clearable. None marks a checked-out page.
+    opening: usize,
     entries: HashMap<String, Option<ScrollContext>>,
     persistent: Option<usize>,
     transient: Option<usize>,
@@ -106,7 +107,7 @@ impl Shared {
         let mut registry = self.registry.lock().unwrap();
         loop {
             registry.expire();
-            if registry.entries.is_empty() {
+            if registry.entries.is_empty() && registry.opening == 0 {
                 registry.reaping = false;
                 return;
             }
@@ -144,7 +145,7 @@ impl Drop for ScrollTable {
 
 pub(crate) struct ScrollPage<'a> {
     table: &'a ScrollTable,
-    id: String,
+    id: Option<String>,
     original: Option<ScrollContext>,
     committed: bool,
 }
@@ -164,7 +165,11 @@ impl ScrollPage<'_> {
     pub(crate) fn publish(mut self, ctx: ScrollContext) -> Option<String> {
         let mut registry = self.table.shared.registry.lock().unwrap();
         // A clear wins even if it raced a successful page.
-        registry.entries.remove(&self.id)?;
+        if let Some(id) = &self.id {
+            registry.entries.remove(id)?;
+        } else {
+            registry.opening -= 1;
+        }
         let id = generate_scroll_id();
         registry.entries.insert(id.clone(), Some(ctx));
         self.committed = true;
@@ -180,11 +185,15 @@ impl Drop for ScrollPage<'_> {
         }
         let mut registry = self.table.shared.registry.lock().unwrap();
         if let Some(original) = self.original.take() {
-            if let Some(slot) = registry.entries.get_mut(&self.id) {
+            if let Some(slot) = self.id.as_ref().and_then(|id| registry.entries.get_mut(id)) {
                 *slot = Some(original);
             }
         } else {
-            registry.entries.remove(&self.id);
+            if let Some(id) = &self.id {
+                registry.entries.remove(id);
+            } else {
+                registry.opening -= 1;
+            }
         }
         self.table.shared.changed.notify_one();
     }
@@ -220,7 +229,7 @@ impl ScrollTable {
             .transient
             .or(registry.persistent)
             .unwrap_or(DEFAULT_MAX_OPEN);
-        if registry.entries.len() >= limit {
+        if registry.entries.len() + registry.opening >= limit {
             return Err(OpenSearchError::query_shard_failure(
                 StatusCode::TOO_MANY_REQUESTS,
                 index,
@@ -236,11 +245,10 @@ impl ScrollTable {
                 .map_err(|_| OpenSearchError::internal_server_error())?;
             registry.reaping = true;
         }
-        let id = generate_scroll_id();
-        registry.entries.insert(id.clone(), None);
+        registry.opening += 1;
         Ok(ScrollPage {
             table: self,
-            id,
+            id: None,
             original: None,
             committed: false,
         })
@@ -251,7 +259,7 @@ impl ScrollTable {
         registry.expire();
         Some(ScrollPage {
             table: self,
-            id: id.to_owned(),
+            id: Some(id.to_owned()),
             original: Some(registry.entries.get_mut(id)?.take()?),
             committed: false,
         })
@@ -541,6 +549,16 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(5));
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn review_clear_all_ignores_initial_reservations() {
+        let table = ScrollTable::new();
+        let slot = table.reserve("docs").unwrap();
+        table.insert(context(Duration::from_secs(30)));
+        assert_eq!(table.clear(&["_all"]), 1);
+        let id = slot.publish(context(Duration::from_secs(30))).unwrap();
+        assert!(table.page(&id).is_some());
     }
 
     #[test]
