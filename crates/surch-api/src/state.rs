@@ -11039,6 +11039,59 @@ impl AppState {
         store.indices.contains_key(name) || store.aliases.contains_key(name)
     }
 
+    /// Rebuild a logical archive privately. Neither readers nor the idle
+    /// committer may observe an empty index or a prefix of its documents.
+    pub(crate) fn restore_logical_index(
+        &self,
+        target: &str,
+        mapping: IndexMapping,
+        settings: Value,
+        aliases: BTreeMap<String, Value>,
+        documents: Vec<(String, Value)>,
+    ) -> Result<u64, String> {
+        let mut private = {
+            let store = self.store.read().expect("state lock");
+            MemoryStore {
+                index_templates: store.index_templates.clone(),
+                data_dir: store.data_dir.clone(),
+                ..MemoryStore::default()
+            }
+        };
+        create_index_if_missing(&mut private, target, mapping, settings, aliases);
+        let mut index = private.indices.remove(target).expect("just created");
+        let aliases = private
+            .aliases
+            .into_iter()
+            .filter_map(|(alias, mut targets)| {
+                targets.remove(target).map(|definition| (alias, definition))
+            })
+            .collect();
+        for (id, source) in documents {
+            if index.has_document(&id) {
+                return Err(format!("duplicate document id [{id}] in snapshot"));
+            }
+            index.upsert_document(&id, source);
+        }
+        index
+            .finalize_terms_for_refresh()
+            .map_err(|e| e.to_string())?;
+        let Some(data_dir) = private.data_dir else {
+            return self
+                .publish_restored_index(target, index, aliases)
+                .map_err(|e| e.to_string());
+        };
+        let (root, dir) = self
+            .restore_staging_dir(target)
+            .map_err(|e| e.to_string())?;
+        index.persist = Some(IndexPersistState::fresh(dir));
+        let result = index
+            .persist(&data_dir, target)
+            .map_err(SnapshotStateError::from)
+            .and_then(|()| self.publish_restored_index(target, index, aliases));
+        let _ = std::fs::remove_dir_all(root);
+        result.map_err(|e| e.to_string())
+    }
+
     /// L6.2 restore: make the downloaded index directory `staging` (files
     /// of a snapshot, verified by the caller) the live index `target`,
     /// without re-analysing a document.
@@ -11085,14 +11138,18 @@ impl AppState {
 
         // 2. Open in staging (data files were blake3-verified on download),
         //    apply `index_settings`, commit the new generation in place.
-        {
-            let (_, mut index) = InMemoryIndex::open_persisted(staging, false)?;
-            patch_settings(&mut index.settings).map_err(SnapshotStateError::Settings)?;
-            index.persist(&data_dir, target)?;
-        }
+        let (_, mut index) = InMemoryIndex::open_persisted(staging, false)?;
+        patch_settings(&mut index.settings).map_err(SnapshotStateError::Settings)?;
+        index.persist(&data_dir, target)?;
+        self.publish_restored_index(target, index, aliases)
+    }
 
-        // 3. Go live.
-        let final_dir = data_dir.index_dir(target);
+    fn publish_restored_index(
+        &self,
+        target: &str,
+        index: InMemoryIndex,
+        aliases: BTreeMap<String, Value>,
+    ) -> Result<u64, SnapshotStateError> {
         let mut store = self
             .store
             .write()
@@ -11105,37 +11162,56 @@ impl AppState {
         }
         if let Some(alias) = aliases
             .keys()
-            .find(|alias| store.indices.contains_key(*alias))
+            .find(|alias| *alias == target || store.indices.contains_key(*alias))
         {
             return Err(SnapshotStateError::AliasIsIndex(alias.clone()));
         }
-        if final_dir.exists() {
-            return Err(SnapshotStateError::Persist(PersistError::corrupt(
-                &final_dir,
-                "an index directory already exists for the restored name",
-            )));
-        }
-        std::fs::rename(staging, &final_dir)
-            .map_err(|error| PersistError::io(&final_dir, error))?;
-        fsync_dir(&data_dir.indices_dir())?;
-        let (name, index) = match InMemoryIndex::open_persisted(&final_dir, false) {
-            Ok(opened) => opened,
-            Err(error) => {
-                let _ = data_dir.remove_index_dir(target);
-                return Err(error.into());
-            }
-        };
-        debug_assert_eq!(name, target);
-        let live = u64::from(index.live_count);
-        store.indices.insert(name, index);
+        let mut next_aliases = store.aliases.clone();
         for (alias, definition) in aliases {
-            store
-                .aliases
+            next_aliases
                 .entry(alias)
                 .or_default()
                 .insert(target.to_owned(), definition);
         }
-        store.persist_aliases();
+        let index = if let Some(data_dir) = &store.data_dir {
+            let staging = &index.persist.as_ref().expect("staged restore").dir;
+            let final_dir = data_dir.index_dir(target);
+            if final_dir
+                .try_exists()
+                .map_err(|e| PersistError::io(&final_dir, e))?
+            {
+                return Err(PersistError::corrupt(
+                    &final_dir,
+                    "an index directory already exists for the restored name",
+                )
+                .into());
+            }
+            std::fs::rename(staging, &final_dir)
+                .map_err(|error| PersistError::io(&final_dir, error))?;
+            drop(index);
+            // After rename, roll back on any I/O failure so a retry can
+            // use the same name. Do not expose either change in memory yet.
+            let opened = (|| {
+                fsync_dir(&data_dir.indices_dir())?;
+                let (_, index) = InMemoryIndex::open_persisted(&final_dir, false)?;
+                if next_aliases != store.aliases {
+                    data_dir.write_aliases(&next_aliases)?;
+                }
+                Ok::<_, PersistError>(index)
+            })();
+            match opened {
+                Ok(index) => index,
+                Err(error) => {
+                    data_dir.remove_index_dir(target)?;
+                    return Err(error.into());
+                }
+            }
+        } else {
+            index
+        };
+        let live = u64::from(index.live_count);
+        store.indices.insert(target.to_owned(), index);
+        store.aliases = next_aliases;
         drop(store);
         self.invalidate_search_cache(target);
         refresh_memory_gauges(self, target);

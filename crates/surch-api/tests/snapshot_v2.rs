@@ -1178,3 +1178,204 @@ async fn segment_snapshot_restore_without_data_dir_fails_closed() {
         .contains("requires SURCH_DATA_DIR"));
     assert!(!app.index_exists("deces"));
 }
+
+#[tokio::test]
+async fn interrupted_logical_restore_is_invisible_and_retryable() {
+    let root = TestDir::new("logical-interrupt");
+    let repo = root.sub("repo");
+    let (source, app) = open_in_memory();
+    app.index_document("deces", "1", json!({"name": "new"}));
+    app.refresh_index("deces").unwrap();
+    must(
+        &source,
+        Method::PUT,
+        "/_snapshot/r",
+        fs_repo_body(&repo, false),
+    )
+    .await;
+    must(
+        &source,
+        Method::PUT,
+        "/_snapshot/r/s",
+        json!({"indices":"deces"}),
+    )
+    .await;
+    let data = root.sub("target");
+    let blocked = data.join("indices").join(format!("i-{TARGET}"));
+    let path = "/_snapshot/r/s/_restore?wait_for_completion=true";
+    {
+        let (router, app) = open(&data);
+        seed_previous_month(&router).await;
+        must(
+            &router,
+            Method::PUT,
+            "/_snapshot/r",
+            fs_repo_body(&repo, true),
+        )
+        .await;
+        std::fs::write(&blocked, b"block publication").unwrap();
+        let (status, error) = req(&router, Method::POST, path, job_restore_body(TARGET)).await;
+        assert!(status >= 400, "{error}");
+        assert!(!app.index_exists(TARGET));
+        std::fs::remove_file(blocked).unwrap();
+    }
+    let (router, app) = open(&data);
+    assert!(!app.index_exists(TARGET));
+    assert_eq!(
+        count(&must(&router, Method::GET, "/deces/_count", Value::Null).await),
+        1
+    );
+    must(
+        &router,
+        Method::PUT,
+        "/_snapshot/r",
+        fs_repo_body(&repo, true),
+    )
+    .await;
+    must(&router, Method::POST, path, job_restore_body(TARGET)).await;
+    assert_eq!(app.document_count(TARGET), 1);
+}
+
+async fn small_snapshot(root: &TestDir) -> (PathBuf, PathBuf) {
+    let repo = root.sub("repo");
+    let (router, app) = open(&root.sub("source"));
+    must(
+        &router,
+        Method::PUT,
+        "/deces",
+        json!({"aliases":{"archive":{}}}),
+    )
+    .await;
+    for id in ["1", "2"] {
+        app.index_document("deces", id, json!({"name": "new"}));
+    }
+    app.refresh_index("deces").unwrap();
+    must(
+        &router,
+        Method::PUT,
+        "/_snapshot/r",
+        fs_repo_body(&repo, false),
+    )
+    .await;
+    must(
+        &router,
+        Method::PUT,
+        "/_snapshot/r/s",
+        json!({"indices":"deces"}),
+    )
+    .await;
+    let meta = files_under(&repo.join("indices")).pop().unwrap();
+    (repo, meta)
+}
+
+#[tokio::test]
+async fn interrupted_segment_restore_reopens_previous_alias_and_allows_retry() {
+    use surch_api::snapshot_es::{
+        segments::download_into, service::IndexSnapshotMetadata, FsRepository,
+    };
+    let root = TestDir::new("interrupt");
+    let (repo, meta) = small_snapshot(&root).await;
+    let meta: IndexSnapshotMetadata =
+        serde_json::from_slice(&std::fs::read(meta).unwrap()).unwrap();
+    let segments = meta.segments.unwrap();
+    let segment = segments
+        .files
+        .iter()
+        .find(|file| file.name.ends_with(".seg"))
+        .unwrap();
+    let fs = FsRepository::new(repo.clone()).unwrap();
+    let path = "/_snapshot/r/s/_restore?wait_for_completion=true";
+    for stage in ["download", "write", "manifest", "aliases"] {
+        let data = root.sub(stage);
+        {
+            let (router, app) = open(&data);
+            seed_previous_month(&router).await;
+            must(
+                &router,
+                Method::PUT,
+                "/_snapshot/r",
+                fs_repo_body(&repo, true),
+            )
+            .await;
+            match stage {
+                "download" => {
+                    let blob = repo.join("blobs").join(&segment.blake3);
+                    let missing = repo.join("unavailable");
+                    std::fs::rename(&blob, &missing).unwrap();
+                    let (status, error) =
+                        req(&router, Method::POST, path, job_restore_body(TARGET)).await;
+                    std::fs::rename(missing, blob).unwrap();
+                    assert_eq!(status, 500, "{error}");
+                    assert!(staging_dirs(&data).is_empty());
+                }
+                "write" => {
+                    let (_, dir) = app.restore_staging_dir(TARGET).unwrap();
+                    std::fs::create_dir(dir.join(&segment.name)).unwrap();
+                    let error = download_into(&fs, &segments, &dir).unwrap_err();
+                    assert!(error.to_string().contains(&segment.name));
+                    assert!(dir.join("MANIFEST").is_file());
+                }
+                "manifest" => {
+                    let (_, dir) = app.restore_staging_dir(TARGET).unwrap();
+                    download_into(&fs, &segments, &dir).unwrap();
+                    let error = app
+                        .install_restored_index(
+                            &dir,
+                            TARGET,
+                            |_| {
+                                // Force the commit rename to fail after opening the downloaded generation.
+                                let marker = dir.join("MANIFEST");
+                                std::fs::remove_file(&marker).unwrap();
+                                std::fs::create_dir(marker).unwrap();
+                                Ok(())
+                            },
+                            meta.aliases.clone(),
+                        )
+                        .unwrap_err();
+                    assert!(error.to_string().contains("MANIFEST"), "{error}");
+                }
+                "aliases" => {
+                    let aliases = data.join("ALIASES");
+                    let saved = data.join("saved");
+                    std::fs::rename(&aliases, &saved).unwrap();
+                    std::fs::create_dir(&aliases).unwrap();
+                    let (status, error) =
+                        req(&router, Method::POST, path, job_restore_body(TARGET)).await;
+                    std::fs::remove_dir(&aliases).unwrap();
+                    std::fs::rename(saved, aliases).unwrap();
+                    assert_eq!(status, 500, "{error}");
+                }
+                _ => unreachable!(),
+            }
+            assert!(!app.index_or_alias_exists(TARGET), "{stage}");
+            assert!(!app.index_or_alias_exists("archive"));
+            assert_eq!(
+                count(&must(&router, Method::GET, "/deces/_count", Value::Null).await),
+                1
+            );
+        }
+        {
+            let (router, app) = open(&data);
+            assert!(!app.index_exists(TARGET), "{stage}");
+            assert!(staging_dirs(&data).is_empty());
+            assert_eq!(
+                count(&must(&router, Method::GET, "/deces/_count", Value::Null).await),
+                1
+            );
+            must(
+                &router,
+                Method::PUT,
+                "/_snapshot/r",
+                fs_repo_body(&repo, true),
+            )
+            .await;
+            must(&router, Method::POST, path, job_restore_body(TARGET)).await;
+        }
+        let (router, app) = open(&data);
+        assert_eq!(app.document_count(TARGET), 2);
+        assert_eq!(
+            count(&must(&router, Method::GET, "/archive/_count", Value::Null).await),
+            2
+        );
+    }
+}
