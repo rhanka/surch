@@ -590,7 +590,7 @@ mod c1_comptage_tests {
             })
             .collect();
         state.apply_document_writes(operations);
-        state.refresh_index(index);
+        state.refresh_index(index).unwrap();
         state
     }
 
@@ -743,7 +743,7 @@ mod root_prefix_count_tests {
             })
             .collect();
         state.apply_document_writes(operations);
-        state.refresh_index(index);
+        state.refresh_index(index).unwrap();
         state
     }
 

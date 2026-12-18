@@ -129,9 +129,16 @@ pub async fn put_settings_handler(
         .into_response();
     }
     for index in &indices {
-        state.update_index_settings(index, |settings| {
+        if !state.update_index_settings(index, |settings| {
             apply_index_settings(settings, &changes, &[]);
-        });
+        }) {
+            return OpenSearchError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "index_shard_exception",
+                format!("could not commit settings for index [{index}]"),
+            )
+            .into_response();
+        }
     }
     (StatusCode::OK, Json(json!({ "acknowledged": true }))).into_response()
 }

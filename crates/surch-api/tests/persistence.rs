@@ -137,7 +137,7 @@ async fn committed_write_revisions_survive_reopen_and_metadata_only_deletes() {
     ] {
         assert_eq!(call(&router, &request).await.0, expected);
     }
-    app.refresh_index("products");
+    app.refresh_index("products").unwrap();
     assert_eq!(
         call(&router, &write(Method::DELETE, "3", Value::Null))
             .await

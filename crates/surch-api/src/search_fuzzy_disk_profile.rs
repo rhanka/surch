@@ -434,7 +434,7 @@ fn reopened_fixture() -> (AppState, RemoveDir) {
             .all(|result| { matches!(result, DocumentWriteResult::Applied { .. }) }));
     }
     assert_eq!(matches_left, 0);
-    state.refresh_index(INDEX);
+    state.refresh_index(INDEX).unwrap();
     drop(state);
 
     let state = AppState::open_with_data_dir(&dir.0).unwrap();

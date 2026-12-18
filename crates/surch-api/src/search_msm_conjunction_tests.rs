@@ -154,7 +154,7 @@ fn fixture(layout: Layout) -> AppState {
             "{layout:?}"
         );
     }
-    state.refresh_index(INDEX);
+    state.refresh_index(INDEX).expect("refresh");
     state
 }
 

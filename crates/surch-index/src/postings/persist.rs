@@ -221,6 +221,12 @@ pub(crate) fn postings_file_for_persist(
     dict: &TermDictionary,
 ) -> std::io::Result<Option<(PathBuf, u64)>> {
     let Some(segment) = dict.postings_segment.as_ref() else {
+        if dict.disk_enabled && !dict.fields.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "disk-backed postings have no segment",
+            ));
+        }
         return Ok(None);
     };
     let Some(path) = segment.backing_path() else {

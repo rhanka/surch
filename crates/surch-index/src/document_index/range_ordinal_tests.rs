@@ -86,7 +86,7 @@ fn an_unreadable_spilled_dictionary_is_a_read_error_not_a_refusal() {
     index
         .add_documents_with_mapping(vec![(0_u32, vec![(PARENT, "19900101")])], &mapping)
         .expect("document");
-    index.materialize_terms_and_finalize_postings();
+    index.materialize_terms_and_finalize_postings().unwrap();
     let segment = index.segment_mut();
     let column = segment
         .subfield_values
