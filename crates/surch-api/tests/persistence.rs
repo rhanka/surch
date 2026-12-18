@@ -1154,3 +1154,66 @@ fn graveyard_rename_fits_even_when_the_index_name_fills_the_component() {
     assert!(!app.index_exists(&name));
     assert!(!root.path().join("PENDING").exists());
 }
+
+// Exercise real signal delivery with auto-commit disabled and no _refresh.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sigterm_commits_pending_writes_to_every_index() {
+    use std::{process::Stdio, time::Duration};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let dir = TestDir::new("sigterm");
+    let mut server = tokio::process::Command::new(env!("CARGO_BIN_EXE_surch-api"))
+        .env("SURCH_DATA_DIR", dir.path())
+        .env("SURCH_AUTO_COMMIT_INTERVAL_MS", "0")
+        .env("SURCH_HOST", "127.0.0.1")
+        .env("SURCH_PORT", "0")
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(server.stderr.take().unwrap()).lines();
+    let url = tokio::time::timeout(Duration::from_secs(15), async {
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if let Some(url) = line.strip_prefix("surch-api listening on ") {
+                return url.to_owned();
+            }
+        }
+        panic!("server exited during startup");
+    })
+    .await
+    .expect("server started");
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    for index in ["alpha", "beta"] {
+        let response = client
+            .put(format!("{url}/{index}/_doc/1?refresh=false"))
+            .json(&json!({"marker": index}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 201);
+    }
+    assert!(std::process::Command::new("kill")
+        .arg("-TERM")
+        .arg(server.id().unwrap().to_string())
+        .status()
+        .unwrap()
+        .success());
+    let status = tokio::time::timeout(Duration::from_secs(15), server.wait())
+        .await
+        .expect("server drained")
+        .unwrap();
+    let reopened = AppState::open_with_data_dir(dir.path()).unwrap();
+    for index in ["alpha", "beta"] {
+        assert_eq!(
+            reopened.get_document(index, "1"),
+            Some(json!({"marker": index}))
+        );
+    }
+    assert!(status.success(), "{status}");
+}

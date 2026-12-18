@@ -1,309 +1,263 @@
-# Surch release pipeline.
-#
-# Triggers on `v*.*.*` tag pushes. cargo-dist plans + builds the five
-# release targets (linux gnu/musl x86_64 + aarch64, darwin x86_64 +
-# aarch64); each archive is then signed with minisign, attached to a
-# GitHub release alongside a CycloneDX SBOM, and the multi-arch OCI
-# image is built, pushed to ghcr.io, cosign-signed (keyless OIDC) and
-# SBOM-attested.
-#
-# Layering:
-#   dist-plan       → emits the build matrix from cargo-dist metadata
-#   dist-build      → builds + archives per-target (matrix fanned out)
-#   publish-release → minisign each archive, build CycloneDX SBOM,
-#                     softprops/action-gh-release uploads everything
-#   publish-image   → multi-arch image + cosign sign by digest +
-#                     CycloneDX SBOM attestation against that digest
-#
-# Static binary signing uses minisign (passphrase-protected Ed25519
-# key, secret `MINISIGN_PRIVATE_KEY` base64-encoded + passphrase in
-# `MINISIGN_PASSWORD`); the public verification key `surch.pub` is
-# committed at the repo root and documented in README.md so downstream
-# consumers can run `minisign -Vm <artifact> -p surch.pub`. Cosign is
-# reserved for the OCI image (keyless OIDC via Sigstore).
-
 name: release
 
 on:
+  workflow_dispatch:
   push:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
       - 'v[0-9]+.[0-9]+.[0-9]+-*'
 
+concurrency: release-${{ github.ref }}
+
 permissions:
-  contents: write       # create release + upload assets
-  packages: write       # push image to ghcr.io
-  id-token: write       # OIDC token for cosign keyless signing
+  contents: read
 
 env:
-  CARGO_TERM_COLOR: always
+  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && 'v0.0.0-rehearsal' || github.ref_name }}
+  IMAGE: ghcr.io/${{ github.repository_owner }}/surch
+  RUSTUP_TOOLCHAIN: '1.91.1'
   CARGO_INCREMENTAL: 0
-  RUSTFLAGS: -D warnings
-  CARGO_DIST_VERSION: "0.25.1"
 
 jobs:
-  # Read [workspace.metadata.dist] from Cargo.toml and emit the per-target
-  # build matrix. Doing this in one place keeps the matrix in sync with
-  # what `cargo dist plan` would generate locally.
-  dist-plan:
-    name: dist-plan
-    runs-on: ubuntu-22.04
-    outputs:
-      targets: ${{ steps.plan.outputs.targets }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Install cargo-dist
-        run: cargo install --locked cargo-dist@${CARGO_DIST_VERSION}
-
-      - name: Plan release
-        id: plan
-        run: |
-          set -euo pipefail
-          dist plan --output-format=json > dist-plan.json
-          # Extract the list of target triples for the build matrix; the
-          # exact JSON path is stable across cargo-dist 0.25.x.
-          TARGETS=$(jq -c '[.releases[].artifacts[] | select(.kind=="executable-zip") | .target_triples[0]] | unique' dist-plan.json)
-          echo "targets=${TARGETS}" >> "${GITHUB_OUTPUT}"
-
-      - name: Upload plan
-        uses: actions/upload-artifact@v4
-        with:
-          name: dist-plan
-          path: dist-plan.json
-          retention-days: 7
-
-  # Build + archive each target with cargo-dist. cargo-dist handles
-  # cross-compilation toolchain selection (linker, sysroot, etc.) and
-  # produces .tar.xz archives + sha256 checksums under target/distrib/.
   dist-build:
-    name: dist-build-${{ matrix.target }}
-    needs: dist-plan
-    runs-on: ${{ contains(matrix.target, 'apple') && 'macos-13' || 'ubuntu-22.04' }}
     strategy:
       fail-fast: false
       matrix:
-        target: ${{ fromJson(needs.dist-plan.outputs.targets) }}
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+          - target: x86_64-apple-darwin
+            os: macos-15
+          - target: aarch64-apple-darwin
+            os: macos-15
+    runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: Install musl tools (linux musl only)
-        if: contains(matrix.target, 'musl')
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "${{ matrix.target }}"
+      - if: contains(matrix.target, 'musl')
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
-      - name: Install aarch64 cross toolchain (linux gnu only)
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
-        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
-
-      - name: Install cargo-dist
-        run: cargo install --locked cargo-dist@${CARGO_DIST_VERSION}
-
-      - name: Cargo cache
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
-
-      - name: Build release artefacts
+      # Explicit inventory for surch-api only, independent of other workspace binaries.
+      - name: Package server, license and README
+        env:
+          TARGET: ${{ matrix.target }}
+          COPYFILE_DISABLE: '1'
         run: |
           set -euo pipefail
-          dist build --target ${{ matrix.target }} --artifacts=local
-          ls -la target/distrib/
-
-      - name: Upload archives
-        uses: actions/upload-artifact@v4
+          cargo build --locked --release --bin surch-api --target "$TARGET"
+          dir="surch-api-$TARGET"
+          mkdir "$dir"
+          cp "target/$TARGET/release/surch-api" LICENSE README.md "$dir/"
+          tar -cJf "$dir.tar.xz" "$dir"/{surch-api,LICENSE,README.md}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-${{ matrix.target }}
-          path: |
-            target/distrib/*.tar.xz
-            target/distrib/*.zip
-            target/distrib/*.sha256
-          retention-days: 7
+          path: surch-api-${{ matrix.target }}.tar.xz
           if-no-files-found: error
 
-  publish-release:
-    name: publish-github-release
-    runs-on: ubuntu-22.04
+  verify-candidate:
     needs: dist-build
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+    env:
+      SURCH_REPO: ${{ github.repository }}
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Download all archive artefacts
-        uses: actions/download-artifact@v4
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Require the release public key
+        if: github.event_name == 'push'
+        run: |
+          test -s surch.pub
+          if grep -q PLACEHOLDER surch.pub; then
+            echo "::error::Replace the placeholder minisign public key before release"
+            exit 1
+          fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           pattern: dist-*
           merge-multiple: true
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - name: Generate the server CycloneDX SBOM
+        run: |
+          set -euo pipefail
+          cargo install --locked --version 0.5.7 cargo-cyclonedx
+          cargo cyclonedx --format json --spec-version 1.5 --all --target all
+          cp crates/surch-api/bom.json "dist/surch-sbom-$RELEASE_TAG.cdx.json"
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        with:
+          cosign-release: 'v2.4.1'
+
+      - name: Find the unique successful main build for this commit
+        id: build
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          endpoint="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/docker-build.yml/runs"
+          run=$(curl -fsS -H "Authorization: Bearer $TOKEN" \
+            "$endpoint?branch=main&event=push&status=success&head_sha=$GITHUB_SHA" |
+            jq -er --arg sha "$GITHUB_SHA" '
+              select(.total_count == 1) | .workflow_runs[0] |
+              select(.head_sha == $sha and .head_branch == "main" and
+                .event == "push" and .conclusion == "success") | .id | numbers')
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-candidate-${{ github.sha }}
+          run-id: ${{ steps.build.outputs.run }}
+          github-token: ${{ github.token }}
+          path: candidate
+      - name: Reject a moved commit tag before signing
+        run: |
+          scripts/check-release-candidate.sh candidate/candidate.json
+          jq --arg tag "$RELEASE_TAG" '. + {tag: $tag}' candidate/candidate.json > dist/release-manifest.json
 
       - name: Install minisign
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y minisign
-
-      - name: Decode minisign secret key
+        run: sudo apt-get update && sudo apt-get install -y minisign docker-registry
+      - name: Generate throwaway minisign keys for manual runs
+        if: github.event_name == 'workflow_dispatch'
+        run: minisign -G -W -s "$RUNNER_TEMP/test.key" -p "$RUNNER_TEMP/test.pub"
+      - name: Sign archives and bind the manifest, SBOM and inventory
         env:
-          MINISIGN_PRIVATE_KEY: ${{ secrets.MINISIGN_PRIVATE_KEY }}
+          MINISIGN_PRIVATE_KEY: ${{ github.event_name == 'push' && secrets.MINISIGN_PRIVATE_KEY || '' }}
+          MINISIGN_PASSWORD: ${{ github.event_name == 'push' && secrets.MINISIGN_PASSWORD || '' }}
         run: |
           set -euo pipefail
-          # Secret stored base64-encoded; never echo the decoded bytes.
           umask 077
-          printf '%s' "${MINISIGN_PRIVATE_KEY}" | base64 -d > /tmp/minisign.key
-
-      - name: Sign each archive with minisign
-        env:
-          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          for f in dist/*.tar.xz dist/*.zip; do
-            echo "Signing ${f}"
-            # -W trusts the passphrase from MINISIGN_PASSWORD env var;
-            # minisign 0.11+ honours it via the prompt fallback path.
-            printf '%s\n' "${MINISIGN_PASSWORD}" | minisign -Sm "${f}" -s /tmp/minisign.key
-          done
-          # Re-issue checksums covering the signatures too.
-          (cd dist && sha256sum *.tar.xz *.zip *.minisig 2>/dev/null > SHA256SUMS || true)
-          ls -la dist/
-
-      - name: Wipe minisign key
-        if: always()
-        run: shred -u /tmp/minisign.key 2>/dev/null || rm -f /tmp/minisign.key
-
-      - name: Install cargo-cyclonedx
-        run: cargo install --locked cargo-cyclonedx
-
-      - name: Generate CycloneDX SBOM
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-          # cargo-cyclonedx writes one bom.json per crate at the workspace
-          # root; we merge by taking the workspace-level bom and renaming
-          # it to surch-sbom-<tag>.cdx.json for the release asset.
-          cargo cyclonedx --format json --all --target-in-filename
-          if [ -f bom.json ]; then
-            cp bom.json "dist/surch-sbom-${GITHUB_REF_NAME}.cdx.json"
+          trap 'shred -u "$key"' EXIT
+          if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
+            key="$RUNNER_TEMP/test.key"
+            pub="$RUNNER_TEMP/test.pub"
           else
-            SBOM_SRC="$(find crates -maxdepth 3 -name 'bom.json' | head -n 1)"
-            if [ -z "${SBOM_SRC}" ]; then
-              echo "cargo-cyclonedx produced no bom.json" >&2
-              exit 1
-            fi
-            cp "${SBOM_SRC}" "dist/surch-sbom-${GITHUB_REF_NAME}.cdx.json"
+            key="$RUNNER_TEMP/release.key"
+            printf '%s' "$MINISIGN_PRIVATE_KEY" | base64 -d > "$key"
+            pub="$PWD/surch.pub"
           fi
-          ls -la "dist/surch-sbom-${GITHUB_REF_NAME}.cdx.json"
+          echo "SURCH_PUBKEY=$pub" >> "$GITHUB_ENV"
+          cp "$pub" dist/surch.pub
+          cd dist
+          sign() {
+            printf '%s\n' "$MINISIGN_PASSWORD" | minisign -Sm "$1" -s "$key"
+            minisign -Vm "$1" -p surch.pub
+          }
+          for archive in *.tar.xz; do sign "$archive"; done
+          sha256sum release-manifest.json surch.pub surch-sbom-*.cdx.json *.tar.xz *.tar.xz.minisig > SHA256SUMS
+          sign SHA256SUMS
 
-      - name: Upload SBOM artifact for downstream jobs
-        uses: actions/upload-artifact@v4
+      - name: Rehearse signing locally and verify the complete candidate
+        env:
+          COSIGN_PASSWORD: ''
+          COSIGN_REPOSITORY: localhost:5500/surch
+        run: |
+          set -euo pipefail
+          # Redirect only signature/attestation storage. The subject is the
+          # actual GHCR index. This job has no package write or OIDC token.
+          printf 'version: 0.1\nstorage:\n  inmemory: {}\nhttp:\n  addr: 127.0.0.1:5500\n' > "$RUNNER_TEMP/registry.yml"
+          docker-registry serve "$RUNNER_TEMP/registry.yml" &
+          registry=$!
+          trap 'kill "$registry"' EXIT
+          curl -fsS --retry 10 --retry-connrefused http://127.0.0.1:5500/v2/
+          cosign generate-key-pair --output-key-prefix "$RUNNER_TEMP/candidate"
+          flags=(--yes --key "$RUNNER_TEMP/candidate.key" --tlog-upload=false)
+          ref="$IMAGE@$(jq -er .digest dist/release-manifest.json)"
+          cosign sign "${flags[@]}" "$ref"
+          cosign attest "${flags[@]}" --predicate "dist/surch-sbom-$RELEASE_TAG.cdx.json" --type cyclonedx "$ref"
+          scripts/verify-release.sh --candidate "$RELEASE_TAG" dist 2>&1 | tee candidate-verification.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: sbom-cyclonedx
-          path: dist/surch-sbom-*.cdx.json
-          retention-days: 7
+          name: ${{ github.event_name == 'push' && 'verified-candidate' || 'dry-run-evidence' }}
+          path: |
+            dist/
+            candidate/candidate.json
+            candidate-verification.txt
+          if-no-files-found: error
 
+  publish-release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: verify-candidate
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+    env:
+      SURCH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verified-candidate
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        with:
+          cosign-release: 'v2.4.1'
+      - run: sudo apt-get update && sudo apt-get install -y minisign
+      - name: Sign the verified digest and verify keyless evidence before promotion
+        run: |
+          set -euo pipefail
+          scripts/check-release-candidate.sh candidate/candidate.json
+          jq -e --slurpfile build candidate/candidate.json 'del(.tag) == $build[0]' dist/release-manifest.json
+          ref="$IMAGE@$(jq -er .digest candidate/candidate.json)"
+          version="$IMAGE:${RELEASE_TAG#v}"
+          cosign sign --yes "$ref"
+          cosign attest --yes --predicate "dist/surch-sbom-$RELEASE_TAG.cdx.json" --type cyclonedx "$ref"
+          scripts/verify-release.sh --commit "$RELEASE_TAG" dist 2>&1 | tee commit-verification.txt
+          scripts/check-release-candidate.sh candidate/candidate.json
+          # Never overwrite a different index, even on a rerun.
+          if existing=$(docker buildx imagetools inspect --format '{{json .Manifest}}' "$version" 2>&1); then
+            test "$ref" = "$IMAGE@$(jq -er .digest <<<"$existing")"
+          elif grep -Eqi 'manifest unknown|not found' <<<"$existing"; then
+            docker buildx imagetools create --tag "$version" "$ref"
+          else
+            echo "$existing" >&2
+            exit 1
+          fi
+          published=$(docker buildx imagetools inspect --format '{{json .Manifest}}' "$version" | jq -er .digest)
+          test "$ref" = "$IMAGE@$published"
+
+      - name: Verify staged assets and published digest
+        env:
+          SURCH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          scripts/verify-release.sh "$RELEASE_TAG" dist 2>&1 | tee verification.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: release-evidence-${{ github.sha }}
+          path: |
+            dist/release-manifest.json
+            *verification.txt
+          if-no-files-found: error
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@718ea10b132b3b2eba29c1007bb80653f286566b # v3.0.1
         with:
           fail_on_unmatched_files: true
           generate_release_notes: true
           files: |
             dist/*.tar.xz
-            dist/*.zip
             dist/*.minisig
-            dist/*.sha256
             dist/SHA256SUMS
             dist/surch-sbom-*.cdx.json
-            surch.pub
-
-  publish-image:
-    name: publish-docker-image
-    runs-on: ubuntu-22.04
-    needs: [dist-build, publish-release]
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Download SBOM artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: sbom-cyclonedx
-          path: dist
-
-      - name: Set up Docker buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Authenticate to ghcr.io
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Derive image metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/${{ github.repository_owner }}/surch
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
-            type=sha,prefix=sha-,format=long
-
-      - name: Build + push multi-arch image
-        id: build
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: ./Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      - name: Install cosign
-        uses: sigstore/cosign-installer@v3
-        with:
-          cosign-release: 'v2.4.1'
-
-      - name: Sign image by digest (keyless OIDC)
-        env:
-          COSIGN_EXPERIMENTAL: '1'
-          IMAGE: ghcr.io/${{ github.repository_owner }}/surch
-          DIGEST: ${{ steps.build.outputs.digest }}
-        run: |
-          set -euo pipefail
-          # Signing the immutable digest covers every tag pushed by
-          # docker/metadata-action: they all resolve to the same manifest.
-          cosign sign --yes "${IMAGE}@${DIGEST}"
-
-      - name: Attest CycloneDX SBOM against image digest
-        env:
-          COSIGN_EXPERIMENTAL: '1'
-          IMAGE: ghcr.io/${{ github.repository_owner }}/surch
-          DIGEST: ${{ steps.build.outputs.digest }}
-        run: |
-          set -euo pipefail
-          SBOM="dist/surch-sbom-${GITHUB_REF_NAME}.cdx.json"
-          if [ ! -f "${SBOM}" ]; then
-            echo "SBOM ${SBOM} missing — publish-release must have produced it" >&2
-            exit 1
-          fi
-          cosign attest --yes \
-            --predicate "${SBOM}" \
-            --type cyclonedx \
-            "${IMAGE}@${DIGEST}"
+            dist/release-manifest.json
+            dist/surch.pub
+            verification.txt

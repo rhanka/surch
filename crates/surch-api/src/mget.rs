@@ -9,6 +9,7 @@ use axum::{
 use serde_json::{json, Value};
 
 use crate::{
+    document::get_metadata,
     index::validate_index_name,
     search::{apply_source_filter, parse_source_filter, SourceFilter},
     state::AppState,
@@ -235,20 +236,10 @@ fn build_response_item(
 ) -> Value {
     let filter = item.source.as_ref().or(root_source);
     let candidates = state.resolve_index(&item.index);
-    if candidates.is_empty() {
-        return json!({
-            "_index": item.index,
-            "_id": item.id,
-            "found": false,
-        });
-    }
     for index in &candidates {
         if let Some(source) = state.get_document(index, &item.id) {
-            let mut response = json!({
-                "_index": index,
-                "_id": item.id,
-                "found": true,
-            });
+            let mut response = get_metadata(state, index, &item.id);
+            response["found"] = Value::Bool(true);
             if let Some(filtered) = apply_source_filter(&source, filter) {
                 response
                     .as_object_mut()
@@ -258,13 +249,8 @@ fn build_response_item(
             return response;
         }
     }
-    let display_index = candidates
-        .first()
-        .cloned()
-        .unwrap_or_else(|| item.index.clone());
-    json!({
-        "_index": display_index,
-        "_id": item.id,
-        "found": false,
-    })
+    let display_index = candidates.first().unwrap_or(&item.index);
+    let mut response = get_metadata(state, display_index, &item.id);
+    response["found"] = Value::Bool(false);
+    response
 }

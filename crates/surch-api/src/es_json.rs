@@ -192,6 +192,42 @@ fn named_format_pattern(name: &str) -> Option<&'static str> {
     })
 }
 
+/// Only accept patterns the UTC printer implements. Unknown letters in
+/// aggregation formats historically print literally, which is unsafe for sort.
+pub(crate) fn supports_sort_date_format(format: &str) -> bool {
+    format.split("||").map(str::trim).all(|part| {
+        if named_format_pattern(part).is_some() || matches!(part, "epoch_millis" | "epoch_second") {
+            return true;
+        }
+        let mut quoted = false;
+        let mut chars = part.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\'' {
+                // Escaped apostrophes toggle twice, preserving the context.
+                quoted = !quoted;
+            } else if !quoted {
+                let max_width = match c {
+                    'y' | 'u' => 19,
+                    // Three or more Ms require textual month names.
+                    'M' | 'd' | 'H' | 'm' | 's' => 2,
+                    'S' => 9,
+                    'X' | 'x' | 'Z' => 5,
+                    '[' | ']' | '{' | '}' | '#' | 'A'..='Z' | 'a'..='z' => return false,
+                    _ => continue,
+                };
+                let mut width = 1;
+                while chars.next_if_eq(&c).is_some() {
+                    width += 1;
+                    if width > max_width {
+                        return false;
+                    }
+                }
+            }
+        }
+        !part.is_empty() && !quoted
+    })
+}
+
 /// L2b: print an epoch-millisecond instant (UTC) the way ES 8.6.1's
 /// `DocValueFormat.DateTime.format` does for `key_as_string` and
 /// `creation.date.string`: the first `||` alternative of `format`, a
@@ -216,6 +252,42 @@ pub(crate) fn format_es_date(millis: i64, format: &str) -> String {
         }
         _ => {}
     }
+    print_date_pattern(millis, None, format)
+}
+
+/// Sort keys are signed longs in the target resolution. Split the
+/// sub-millisecond remainder without rounding the key through a double.
+pub(crate) fn format_sort_date(value: i64, nanos: bool, format: &str) -> String {
+    let format = format.split("||").next().unwrap_or(format).trim();
+    let divisor = match (format, nanos) {
+        ("epoch_second", true) => 1_000_000_000,
+        ("epoch_second", false) => 1000,
+        ("epoch_millis", true) => 1_000_000,
+        ("epoch_millis", false) => return value.to_string(),
+        _ if nanos => {
+            return print_date_pattern(
+                value.div_euclid(1_000_000),
+                Some(value.rem_euclid(1_000_000)),
+                format,
+            )
+        }
+        _ => return print_date_pattern(value, Some(0), format),
+    };
+    let magnitude = value.unsigned_abs();
+    let sign = if value < 0 { "-" } else { "" };
+    let whole = magnitude / divisor;
+    let fraction = magnitude % divisor;
+    if fraction == 0 {
+        return format!("{sign}{whole}");
+    }
+    let width = divisor.ilog10() as usize;
+    let fraction = format!("{fraction:0width$}");
+    format!("{sign}{whole}.{}", fraction.trim_end_matches('0'))
+}
+
+// Only sort keys supply sub-millisecond precision. Preserve the historical
+// aggregation printer for the four-letter zone offsets.
+fn print_date_pattern(millis: i64, sort_sub_millis: Option<i64>, format: &str) -> String {
     let pattern = named_format_pattern(format).unwrap_or(format);
     let days = millis.div_euclid(86_400_000);
     let in_day = millis.rem_euclid(86_400_000);
@@ -278,12 +350,18 @@ pub(crate) fn format_es_date(millis: i64, format: &str) -> String {
             's' => out.push_str(&format!("{second:0run$}")),
             'S' => {
                 // Fraction of second, truncated / zero-padded to `run` digits.
-                let digits = format!("{milli:03}000000");
-                out.push_str(&digits[..run.min(9)]);
+                let digits = format!("{milli:03}{:06}", sort_sub_millis.unwrap_or_default());
+                if format == "strict_date_optional_time_nanos" {
+                    out.push_str(&digits[..digits.trim_end_matches('0').len().max(3)]);
+                } else {
+                    out.push_str(&digits[..run.min(9)]);
+                }
             }
             // UTC offset: `X`/`XXX` print `Z`, `Z` prints `+0000`,
             // `ZZZZZ` prints `Z`, `x` prints `+00`, `xxx` `+00:00`.
             'X' => out.push('Z'),
+            'Z' if run == 4 && sort_sub_millis.is_some() => out.push_str("GMT"),
+            'x' if run == 4 && sort_sub_millis.is_some() => out.push_str("+0000"),
             'Z' => out.push_str(if run >= 5 { "Z" } else { "+0000" }),
             'x' => out.push_str(match run {
                 1 => "+00",

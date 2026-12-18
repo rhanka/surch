@@ -53,13 +53,7 @@ pub struct SearchRequest {
     /// sort ES computes no score, so `_score` and `max_score` are `null`
     /// unless this is `true` (`TopDocsCollectorContext.java:278-292`).
     pub track_scores: Option<bool>,
-    /// CPU Lot 3a review (P1-1): the score-consuming keys the body declared
-    /// that Surch accepts and does not implement — a subset of
-    /// [`UNCONSUMED_SCORE_KEYS`], in that order. They are recorded because a
-    /// request carrying one reads `_score` in ES's pipeline, so it must keep
-    /// the pre-lot scoring behaviour instead of the score-free shortcut
-    /// ([`score_demand`]).
-    pub unconsumed_score_keys: Vec<&'static str>,
+
     /// A12.1: declared aggregations. Today only `terms` aggs are
     /// honoured; the parser rejects every other type with an explicit
     /// "phase 2" error so the wire shape stays diagnosable.
@@ -195,7 +189,9 @@ pub struct SortClause {
     pub mode: Option<SortMode>,
     /// ES `unmapped_type`: the type the clause sorts as when the index
     /// does not map the field.
-    pub unmapped_type: Option<FieldType>,
+    pub unmapped_type: Option<String>,
+    pub numeric_type: Option<String>,
+    pub format: Option<String>,
 }
 
 /// Direction component of a `sort` clause.
@@ -3215,30 +3211,49 @@ pub fn validate_sort_fields(
     let sort_fields = request
         .sort
         .iter()
-        .map(|clause| clause.field.as_str())
-        .filter(|field| *field != "_score" && *field != "_doc");
-    for field in sort_fields.chain(agg_fields) {
+        .filter(|clause| !matches!(clause.field.as_str(), "_score" | "_doc"))
+        .map(|clause| (clause.field.as_str(), Some(clause)));
+    for (field, clause) in sort_fields.chain(agg_fields.map(|field| (field, None))) {
         for index in indices {
-            let Some(mapping) = state.index_mapping(index) else {
-                continue;
-            };
-            let is_text = mapping
-                .resolve_field(field)
-                .is_some_and(|mapped| mapped.field_type == FieldType::Text);
-            if is_text {
+            let mapped = state
+                .index_mapping(index)
+                .and_then(|mapping| mapping.resolve_field(field).map(|f| f.field_type));
+            let mut ty = mapped;
+            if ty.is_none() {
+                if let Some(name) = clause.and_then(|c| c.unmapped_type.as_deref()) {
+                    ty = Some(
+                        unmapped_sort_type(name).ok_or_else(|| unmapped_sort_error(index, name))?,
+                    );
+                }
+            }
+            // FieldSortBuilder.build obtains fielddata before resolving
+            // numeric_type or constructing the sort value formatter.
+            if ty == Some(FieldType::Text) {
+                // ES 7 builds the unmapped fallback under this synthetic name.
+                let (prefix, name) = if mapped.is_some() {
+                    (
+                        format!("Fielddata is disabled on [{field}] in [{index}]. "),
+                        field,
+                    )
+                } else {
+                    (String::new(), "__anonymous_")
+                };
                 return Err(OpenSearchError::query_shard_failure(
                     StatusCode::BAD_REQUEST,
                     index,
                     "illegal_argument_exception",
                     &format!(
-                        "Fielddata is disabled on [{field}] in [{index}]. Text fields are not \
+                        "{prefix}Text fields are not \
                          optimised for operations that require per-document field data like \
                          aggregations and sorting, so these operations are disabled by default. \
                          Please use a keyword field instead. Alternatively, set fielddata=true on \
-                         [{field}] in order to load field data by uninverting the inverted index. \
+                         [{name}] in order to load field data by uninverting the inverted index. \
                          Note that this can use significant memory."
                     ),
                 ));
+            }
+            if let Some(clause) = clause {
+                validate_sort_conversion(clause, ty, mapped.is_none())?;
             }
         }
     }
@@ -4112,6 +4127,7 @@ struct FieldValueView<'a> {
     /// no doc value in ES, so it is not read from `_source` either.
     ignore_above: Option<i32>,
     field_type: Option<FieldType>,
+    unmapped: bool,
     /// Declared `format` of a `date` field (ES default
     /// `strict_date_optional_time||epoch_millis` when absent).
     date_format: Option<String>,
@@ -4131,6 +4147,7 @@ impl<'a> FieldValueView<'a> {
             normalizer,
             ignore_above: mapping.and_then(|m| keyword_ignore_above(m, field)),
             field_type: resolved.map(|f| f.field_type),
+            unmapped: resolved.is_none(),
             date_format: resolved.and_then(|f| f.date_format().map(str::to_owned)),
         }
     }
@@ -5113,29 +5130,6 @@ fn reports_field_sort_score(request: &SearchRequest) -> bool {
     request.track_scores == Some(true) || request.sort.iter().any(|clause| clause.field == "_score")
 }
 
-/// The body keys that read `_score` in ES's search pipeline and that Surch
-/// accepts through [`ES_SEARCH_BODY_KEYS`] without implementing: `explain`
-/// attaches `_explanation` to every hit, `rescore` re-scores the returned
-/// window with its own query, `collapse` groups hits on a field value,
-/// `search_after` pages from a cursor whose values include the score of the
-/// last hit, `profile` reports the scorer's own timings, `suggest` builds
-/// completion candidates from a query, `script_fields` evaluates scripts
-/// that may read `_score`.
-///
-/// None of them is implemented, so a request declaring one is still answered
-/// as if it were absent — but it is answered with the pre-lot scoring
-/// behaviour, never by a path that skipped the scoring such a key would
-/// have read (CPU Lot 3a review P1-1, [`score_demand`]).
-const UNCONSUMED_SCORE_KEYS: &[&str] = &[
-    "explain",
-    "rescore",
-    "collapse",
-    "search_after",
-    "profile",
-    "suggest",
-    "script_fields",
-];
-
 /// `max_score` of a field-sorted answer whose scores are tracked: the best
 /// score of the page it returned, the rule
 /// `docs/wp-d-matchid/l2b-response-shapes.md` already applies to a scroll
@@ -5166,15 +5160,8 @@ fn tracked_max_score(request: &SearchRequest, page: impl Iterator<Item = f64>) -
 ///
 /// A new consumer of the score MUST be added here; a consumer this
 /// decision does not know about would silently read a score that was
-/// never computed. The consumers Surch implements are named above; a
-/// request carrying any of [`UNCONSUMED_SCORE_KEYS`] (`explain`, `rescore`,
-/// `collapse`, `search_after`, `profile`, `suggest`, `script_fields`) is
-/// forced to [`ScoreDemand::RequiredForSelection`], the pre-lot behaviour
-/// (every candidate scored), because ES reads the score through those keys.
-/// They remain unimplemented: `search_after` still returns the first page,
-/// `explain` still attaches no `_explanation`, `collapse` still returns
-/// every match, `rescore` / `profile` / `suggest` / `script_fields` are
-/// still ignored. Closing one of those gaps means implementing it here.
+/// never computed. Unsupported consumers are rejected by the parser
+/// before any scoring path is selected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ScoreDemand {
     None,
@@ -5183,11 +5170,6 @@ enum ScoreDemand {
 }
 
 fn score_demand(request: &SearchRequest) -> ScoreDemand {
-    // CPU Lot 3a review (P1-1): a declared consumer Surch does not
-    // implement reads the score in ES, so it keeps the pre-lot scoring.
-    if !request.unconsumed_score_keys.is_empty() {
-        return ScoreDemand::RequiredForSelection;
-    }
     if is_default_score_sort(&request.sort) {
         return ScoreDemand::RequiredForSelection;
     }
@@ -7859,7 +7841,10 @@ fn is_scoring_query(query: &SearchQuery) -> bool {
         | SearchQuery::Term { .. }
         | SearchQuery::Prefix { .. }
         | SearchQuery::Bool { .. } => true,
-        SearchQuery::FunctionScore { inner, .. } => is_scoring_query(inner),
+        // A filtered weight can vary even when the inner query is match_all.
+        SearchQuery::FunctionScore {
+            inner, functions, ..
+        } => !functions.is_empty() || is_scoring_query(inner),
         // `geo_distance` is a constant-score filter — never the scoring driver.
         SearchQuery::GeoDistance { .. } => false,
         _ => false,
@@ -8933,7 +8918,13 @@ fn plan_score<const PROFILE: u8>(
                 // the sub-query score.
                 return Ok(Some(sub_score));
             }
-            let factor = combine_scoring_functions(functions, *score_mode, source, ctx.mapping());
+            let factor = combine_scoring_functions(
+                functions,
+                *score_mode,
+                source,
+                ctx.mapping(),
+                &ctx.fuzzy_expansions,
+            );
             Ok(Some(combine_with_boost_mode(
                 sub_score,
                 factor,
@@ -9261,11 +9252,14 @@ fn combine_scoring_functions(
     mode: ScoreMode,
     source: Option<&Value>,
     mapping: &IndexMapping,
+    expansions: &PreparedFuzzyExpansions,
 ) -> f64 {
     let mut applied: Vec<(f64, f64)> = Vec::with_capacity(functions.len());
     for clause in functions {
         let applies = match (&clause.filter, source) {
-            (Some(filter), Some(src)) => query_matches(filter, src, mapping),
+            (Some(filter), Some(src)) => {
+                query_matches_with_expansions(filter, src, mapping, Some(expansions))
+            }
             (Some(_), None) => false,
             (None, _) => true,
         };
@@ -9492,7 +9486,7 @@ struct SearchScoringContext<'a> {
     /// MVP L1: per fuzzy clause (keyed by [`fuzzy_clause_key`]), the
     /// expansions of each analysed token, resolved once per query. Their
     /// terms have slots like any other token.
-    fuzzy_expansions: HashMap<FuzzyClauseKey, Vec<FuzzyTokenExpansion>>,
+    fuzzy_expansions: PreparedFuzzyExpansions,
     /// Link lot 2: per `prefix` clause that [`prefix_is_exact`] accepts
     /// (keyed by [`prefix_clause_key`]), its postings (`None`: no document
     /// holds the prefix). A non-required such clause scores by membership.
@@ -9615,11 +9609,11 @@ impl<'a> SearchScoringContext<'a> {
                 continue;
             }
             let expansions = match prepared.and_then(|prepared| prepared.get(&key)) {
-                Some(expansions) => expansions.as_ref().clone(),
-                None => key.expand(reader)?,
+                Some(expansions) => std::sync::Arc::clone(expansions),
+                None => std::sync::Arc::new(key.expand(reader)?),
             };
             let terms = field_tokens.entry(key.field.clone()).or_default();
-            for expansion in &expansions {
+            for expansion in expansions.iter() {
                 terms.extend(expansion.terms.iter().map(|scored| scored.term.clone()));
             }
             fuzzy_expansions.insert(key, expansions);
@@ -10070,7 +10064,19 @@ fn collect_fuzzy_clauses<'q>(query: &'q SearchQuery, out: &mut Vec<&'q SearchQue
                 collect_fuzzy_clauses(clause, out);
             }
         }
-        SearchQuery::FunctionScore { inner, .. } => collect_fuzzy_clauses(inner, out),
+        SearchQuery::FunctionScore {
+            inner, functions, ..
+        } => {
+            collect_fuzzy_clauses(inner, out);
+            // Filters do not narrow the inner hit set. They still need the same
+            // dictionary rewrite to decide which weights apply to each hit.
+            for filter in functions
+                .iter()
+                .filter_map(|function| function.filter.as_ref())
+            {
+                collect_fuzzy_clauses(filter, out);
+            }
+        }
         _ => {}
     }
 }
@@ -10201,8 +10207,8 @@ fn field_tokens_for_source(source: &Value, field: &str, mapping: &IndexMapping) 
 }
 
 /// The top-level keys of an ES 8.6.1 search body
-/// (`SearchSourceBuilder.parseXContent`). Surch ignores the ones it does
-/// not implement, and refuses the others as ES does.
+/// (`SearchSourceBuilder.parseXContent`). Known but unsupported features
+/// can have a more specific refusal than the generic unknown-key error.
 const ES_SEARCH_BODY_KEYS: &[&str] = &[
     "from",
     "size",
@@ -10315,7 +10321,6 @@ fn parse_search_body(body: &str) -> Result<SearchRequest, OpenSearchError> {
             highlight: None,
             min_score: None,
             track_scores: None,
-            unconsumed_score_keys: Vec::new(),
             aggs: Vec::new(),
         });
     }
@@ -10346,6 +10351,64 @@ fn parse_search_body(body: &str) -> Result<SearchRequest, OpenSearchError> {
         ));
     }
 
+    // Fixed precedence, independent of the JSON map implementation. ES
+    // SearchSourceBuilder accepts empty collections of scripts, suggestions
+    // and rescorers. SearchAfterBuilder requires at least one value.
+    for key in [
+        "search_after",
+        "collapse",
+        "rescore",
+        "explain",
+        "profile",
+        "suggest",
+        "script_fields",
+    ] {
+        let Some(value) = object.get(key) else {
+            continue;
+        };
+        match key {
+            "explain" | "profile" if value == false => continue,
+            "script_fields" | "suggest" if value.as_object().is_some_and(|v| v.is_empty()) => {
+                continue
+            }
+            "rescore" if value.as_array().is_some_and(Vec::is_empty) => continue,
+            "search_after" if value.as_array().is_some_and(Vec::is_empty) => {
+                return Err(OpenSearchError::request(
+                    StatusCode::BAD_REQUEST,
+                    "illegal_argument_exception",
+                    "Values must contains at least one value.",
+                    None,
+                ));
+            }
+            "collapse" if value.is_null() => {
+                let reason = "Unknown key for a VALUE_NULL in [collapse].";
+                if let Some(member) = crate::json_locate::members(body)
+                    .and_then(|members| members.into_iter().find(|m| m.depth == 1 && m.key == key))
+                {
+                    return Err(OpenSearchError::located(
+                        "parsing_exception",
+                        reason,
+                        member.line,
+                        member.col,
+                    ));
+                }
+                return Err(OpenSearchError::request(
+                    StatusCode::BAD_REQUEST,
+                    "parsing_exception",
+                    reason,
+                    None,
+                ));
+            }
+            _ => {
+                return Err(OpenSearchError::request(
+                    StatusCode::BAD_REQUEST,
+                    "parsing_exception",
+                    format!("{key} is not supported by Surch"),
+                    None,
+                ))
+            }
+        }
+    }
     let query = object.get("query").map(parse_search_query).transpose()?;
     let from = object
         .get("from")
@@ -10362,7 +10425,7 @@ fn parse_search_body(body: &str) -> Result<SearchRequest, OpenSearchError> {
         .transpose()?;
     let sort = object
         .get("sort")
-        .map(parse_sort)
+        .map(|sort| parse_sort(sort, body))
         .transpose()?
         .unwrap_or_default();
     let highlight = object.get("highlight").map(parse_highlight).transpose()?;
@@ -10371,15 +10434,7 @@ fn parse_search_body(body: &str) -> Result<SearchRequest, OpenSearchError> {
         .get("track_scores")
         .map(parse_track_scores)
         .transpose()?;
-    // CPU Lot 3a review (P1-1): ES reads `_score` through these keys and
-    // Surch does not implement them, so their mere presence is recorded —
-    // an option Surch cannot honour is not a proof that nothing observes
-    // the score.
-    let unconsumed_score_keys: Vec<&'static str> = UNCONSUMED_SCORE_KEYS
-        .iter()
-        .copied()
-        .filter(|key| object.contains_key(*key))
-        .collect();
+
     // ES accepts both `aggs` and `aggregations` — matchID's UI emits
     // the short form, the analytics tab emits the long form.
     let aggs_value = object.get("aggs").or_else(|| object.get("aggregations"));
@@ -10411,7 +10466,6 @@ fn parse_search_body(body: &str) -> Result<SearchRequest, OpenSearchError> {
         highlight,
         min_score,
         track_scores,
-        unconsumed_score_keys,
         aggs,
     })
 }
@@ -11096,65 +11150,256 @@ fn parse_highlight_positive_integer(
     })
 }
 
-fn parse_sort(value: &Value) -> Result<Vec<SortClause>, OpenSearchError> {
-    match value {
-        Value::String(field) => Ok(vec![SortClause {
-            field: parse_sort_field_name(field)?,
-            order: SortOrder::Asc,
-            missing: SortMissing::Last,
-            mode: None,
-            unmapped_type: None,
-        }]),
-        Value::Array(items) => items.iter().map(parse_sort_entry).collect(),
-        Value::Object(_) => parse_sort_entry(value).map(|clause| vec![clause]),
-        _ => Err(OpenSearchError::new(
-            StatusCode::BAD_REQUEST,
-            "parsing_exception",
-            "`sort` must be a string, object, or array",
-        )),
-    }
-}
-
-fn parse_sort_entry(value: &Value) -> Result<SortClause, OpenSearchError> {
-    match value {
-        Value::String(field) => Ok(SortClause {
-            field: parse_sort_field_name(field)?,
-            order: SortOrder::Asc,
-            missing: SortMissing::Last,
-            mode: None,
-            unmapped_type: None,
-        }),
-        Value::Object(object) => {
-            if object.len() != 1 {
+fn parse_sort(value: &Value, raw: &str) -> Result<Vec<SortClause>, OpenSearchError> {
+    let entries = match value {
+        Value::Array(items) => items.as_slice(),
+        Value::String(_) | Value::Object(_) => std::slice::from_ref(value),
+        _ => {
+            return Err(OpenSearchError::new(
+                StatusCode::BAD_REQUEST,
+                "parsing_exception",
+                "`sort` must be a string, object, or array",
+            ))
+        }
+    };
+    // json_locate counts object members, so scalar sort entries do not
+    // advance this ordinal. Scan the raw body only on an error.
+    let mut object_number = 0;
+    let mut clauses = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let (field, body) = match entry {
+            Value::String(field) => (field, None),
+            Value::Object(object) if object.len() == 1 => {
+                object_number += 1;
+                let (field, body) = object.iter().next().expect("one field");
+                (field, Some(body))
+            }
+            Value::Object(_) => {
                 return Err(OpenSearchError::new(
                     StatusCode::BAD_REQUEST,
                     "parsing_exception",
                     "`sort` object must contain exactly one field",
-                ));
+                ))
             }
-            let (field, body) = object.iter().next().expect("object has one field");
-            let field = parse_sort_field_name(field)?;
-            let order = parse_sort_order(body)?;
-            // CPU Lot 3a: the per-clause options ES reads next to `order`
-            // (`SortBuilder.fromXContent`) are kept in the clause — a
-            // parsed-away option cannot be proven unobservable.
-            Ok(SortClause {
-                field,
-                order,
-                missing: parse_sort_missing(body)?,
-                mode: parse_sort_mode(body)?,
-                unmapped_type: parse_sort_unmapped_type(body)?,
-            })
+            _ => {
+                return Err(OpenSearchError::new(
+                    StatusCode::BAD_REQUEST,
+                    "parsing_exception",
+                    "`sort` entries must be strings or objects",
+                ))
+            }
+        };
+        let mut clause = SortClause {
+            field: parse_sort_field_name(field)?,
+            order: SortOrder::Asc,
+            missing: SortMissing::Last,
+            mode: None,
+            unmapped_type: None,
+            numeric_type: None,
+            format: None,
+        };
+        match body {
+            Some(Value::Object(options)) => {
+                // serde_json/preserve_order is enabled workspace-wide. Parse
+                // each value before looking at the next option name.
+                for (key, value) in options {
+                    validate_sort_option(field, key, raw, object_number)?;
+                    // Valid reductions unsupported by Surch have a capability
+                    // error, not a malformed token with a source location.
+                    if key == "mode" {
+                        if let Some(mode @ ("avg" | "sum" | "median")) = value.as_str() {
+                            return Err(OpenSearchError::request(
+                                StatusCode::BAD_REQUEST,
+                                "parsing_exception",
+                                format!("sort mode [{mode}] is not supported by Surch"),
+                                None,
+                            ));
+                        }
+                    }
+                    apply_sort_option(&mut clause, key, value).map_err(|error| {
+                        match sort_option_member(raw, object_number, key) {
+                            Some(m) => OpenSearchError::located(
+                                &error.error.error_type,
+                                error.error.reason,
+                                m.line,
+                                m.col,
+                            ),
+                            None => error,
+                        }
+                    })?;
+                }
+            }
+            Some(value) => clause.order = parse_sort_order(value)?,
+            None => {}
         }
-        _ => Err(OpenSearchError::new(
+        clauses.push(clause);
+    }
+    Ok(clauses)
+}
+
+fn apply_sort_option(
+    clause: &mut SortClause,
+    key: &str,
+    value: &Value,
+) -> Result<(), OpenSearchError> {
+    match key {
+        "order" => clause.order = parse_sort_order(value)?,
+        "mode" => clause.mode = Some(parse_sort_mode(value)?),
+        "missing" => clause.missing = parse_sort_missing(value)?,
+        "unmapped_type" => clause.unmapped_type = Some(sort_string(value, key)?.to_owned()),
+        "numeric_type" => clause.numeric_type = Some(parse_numeric_type(value)?),
+        "format" => clause.format = Some(sort_string(value, key)?.to_owned()),
+        _ => unreachable!("validated sort option"),
+    }
+    Ok(())
+}
+
+fn sort_option_member(
+    raw: &str,
+    object_number: usize,
+    key: &str,
+) -> Option<crate::json_locate::Member> {
+    let mut in_sort = false;
+    let mut current = 0;
+    for member in crate::json_locate::members(raw)? {
+        match member.depth {
+            1 => in_sort = member.key == "sort",
+            2 if in_sort => current += 1,
+            3 if in_sort && current == object_number && member.key == key => return Some(member),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn sort_string<'a>(value: &'a Value, option: &str) -> Result<&'a str, OpenSearchError> {
+    value.as_str().ok_or_else(|| {
+        OpenSearchError::request(
             StatusCode::BAD_REQUEST,
             "parsing_exception",
-            "`sort` entries must be strings or objects",
+            format!("[{option}] must be a string"),
+            None,
+        )
+    })
+}
+
+fn parse_numeric_type(value: &Value) -> Result<String, OpenSearchError> {
+    let kind = sort_string(value, "numeric_type")?.to_ascii_lowercase();
+    match kind.as_str() {
+        "long" | "double" | "date" | "date_nanos" => Ok(kind),
+        _ => Err(OpenSearchError::request(
+            StatusCode::BAD_REQUEST,
+            "illegal_argument_exception",
+            format!("invalid value for [numeric_type], must be [long, double, date, date_nanos], got {kind}"),
+            None,
         )),
     }
 }
 
+fn validate_sort_conversion(
+    clause: &SortClause,
+    ty: Option<FieldType>,
+    unmapped: bool,
+) -> Result<(), OpenSearchError> {
+    let unsupported = |option: &str, value: &str| {
+        OpenSearchError::request(
+            StatusCode::BAD_REQUEST,
+            "illegal_argument_exception",
+            format!(
+                "[{option}] [{value}] on [{}] is not supported by Surch",
+                clause.field
+            ),
+            None,
+        )
+    };
+    if let Some(target) = clause.numeric_type.as_deref() {
+        // SortedNumericIndexFieldData uses numeric values in the target
+        // units directly. Only a mapped date needs a checked millis-to-nanos
+        // conversion on every candidate, including those outside the page.
+        let supported = match ty {
+            Some(
+                FieldType::Integer
+                | FieldType::Long
+                | FieldType::Short
+                | FieldType::Byte
+                | FieldType::Float
+                | FieldType::Double,
+            ) => true,
+            Some(FieldType::Date) => {
+                matches!(target, "long" | "date")
+                    || (unmapped
+                        && target == "date_nanos"
+                        && clause.unmapped_type.as_deref() == Some("date_nanos"))
+            }
+            _ => false,
+        };
+        if !supported {
+            return Err(unsupported("numeric_type", target));
+        }
+    }
+    if let Some(format) = &clause.format {
+        if !(ty == Some(FieldType::Date) || is_date_target(clause))
+            || !crate::es_json::supports_sort_date_format(format)
+        {
+            return Err(unsupported("format", format));
+        }
+    }
+    Ok(())
+}
+
+/// ES 7.17 FieldSortBuilder and ScoreSortBuilder register separate ObjectParsers.
+fn validate_sort_option(
+    field: &str,
+    key: &str,
+    raw: &str,
+    object_number: usize,
+) -> Result<(), OpenSearchError> {
+    let (parser, supported): (_, &[&str]) = if field == "_score" {
+        ("_score", &["order"])
+    } else {
+        (
+            "field_sort",
+            &[
+                "order",
+                "missing",
+                "mode",
+                "unmapped_type",
+                "numeric_type",
+                "format",
+            ],
+        )
+    };
+    if supported.contains(&key) {
+        return Ok(());
+    }
+    if field != "_score" && matches!(key, "nested" | "nested_filter" | "nested_path") {
+        return Err(OpenSearchError::request(
+            StatusCode::BAD_REQUEST,
+            "parsing_exception",
+            "nested sort is not supported by Surch",
+            None,
+        ));
+    }
+    let location = sort_option_member(raw, object_number, key).map(|member| member.key_location);
+    let prefix = location.map_or_else(String::new, |(line, col)| format!("[{line}:{col}] "));
+    let suggestion = es_did_you_mean(key, supported);
+    Err(OpenSearchError::request(
+        StatusCode::BAD_REQUEST,
+        "x_content_parse_exception",
+        format!("{prefix}[{parser}] unknown field [{key}]{suggestion}"),
+        None,
+    ))
+}
+
 fn parse_sort_field_name(field: &str) -> Result<String, OpenSearchError> {
+    if matches!(field, "_geo_distance" | "_script") {
+        return Err(OpenSearchError::request(
+            StatusCode::BAD_REQUEST,
+            "parsing_exception",
+            format!("{field} sort is not supported by Surch"),
+            None,
+        ));
+    }
     if field.is_empty() {
         return Err(OpenSearchError::new(
             StatusCode::BAD_REQUEST,
@@ -11166,28 +11411,7 @@ fn parse_sort_field_name(field: &str) -> Result<String, OpenSearchError> {
 }
 
 fn parse_sort_order(value: &Value) -> Result<SortOrder, OpenSearchError> {
-    let order_string = match value {
-        Value::String(text) => text.clone(),
-        Value::Object(object) => match object.get("order") {
-            Some(Value::String(text)) => text.clone(),
-            Some(_) => {
-                return Err(OpenSearchError::new(
-                    StatusCode::BAD_REQUEST,
-                    "parsing_exception",
-                    "`sort.order` must be a string",
-                ));
-            }
-            None => "asc".to_owned(),
-        },
-        _ => {
-            return Err(OpenSearchError::new(
-                StatusCode::BAD_REQUEST,
-                "parsing_exception",
-                "`sort` order must be a string or object",
-            ));
-        }
-    };
-    match order_string.as_str() {
+    match sort_string(value, "order")? {
         "asc" => Ok(SortOrder::Asc),
         "desc" => Ok(SortOrder::Desc),
         // ES `SortOrder.fromString`: `valueOf(op.toUpperCase(Locale.ROOT))`.
@@ -11220,13 +11444,7 @@ fn parse_track_scores(value: &Value) -> Result<bool, OpenSearchError> {
 /// ES `sort.missing`: the `_first` / `_last` sentinels, or a custom value
 /// the absent document is ordered as (ES reads it with the field's doc
 /// value format, i.e. a JSON scalar).
-fn parse_sort_missing(value: &Value) -> Result<SortMissing, OpenSearchError> {
-    let Some(object) = value.as_object() else {
-        return Ok(SortMissing::Last);
-    };
-    let Some(missing) = object.get("missing") else {
-        return Ok(SortMissing::Last);
-    };
+fn parse_sort_missing(missing: &Value) -> Result<SortMissing, OpenSearchError> {
     match missing {
         Value::String(text) if text == "_first" => Ok(SortMissing::First),
         Value::String(text) if text == "_last" => Ok(SortMissing::Last),
@@ -11244,13 +11462,7 @@ fn parse_sort_missing(value: &Value) -> Result<SortMissing, OpenSearchError> {
 /// ES `sort.mode` (`SortMode.fromString`): `min` and `max` are the two
 /// Surch reduces a multi-valued key with; the aggregate modes are refused
 /// instead of silently answered with the default order.
-fn parse_sort_mode(value: &Value) -> Result<Option<SortMode>, OpenSearchError> {
-    let Some(object) = value.as_object() else {
-        return Ok(None);
-    };
-    let Some(mode) = object.get("mode") else {
-        return Ok(None);
-    };
+fn parse_sort_mode(mode: &Value) -> Result<SortMode, OpenSearchError> {
     let text = mode.as_str().ok_or_else(|| {
         OpenSearchError::new(
             StatusCode::BAD_REQUEST,
@@ -11259,13 +11471,8 @@ fn parse_sort_mode(value: &Value) -> Result<Option<SortMode>, OpenSearchError> {
         )
     })?;
     match text {
-        "min" => Ok(Some(SortMode::Min)),
-        "max" => Ok(Some(SortMode::Max)),
-        "avg" | "sum" | "median" => Err(OpenSearchError::new(
-            StatusCode::BAD_REQUEST,
-            "parsing_exception",
-            format!("`sort.mode` [{text}] is not implemented (only `min` and `max` are)"),
-        )),
+        "min" => Ok(SortMode::Min),
+        "max" => Ok(SortMode::Max),
         // `SortMode.fromString`: `IllegalArgumentException: Unsupported
         // sort mode: [x]`.
         unknown => Err(OpenSearchError::request(
@@ -11277,24 +11484,55 @@ fn parse_sort_mode(value: &Value) -> Result<Option<SortMode>, OpenSearchError> {
     }
 }
 
-/// ES `sort.unmapped_type`: the field type the clause sorts as when the
-/// index does not map the field (`FieldSortBuilder.build` resolves the
-/// sort on it instead of failing).
-fn parse_sort_unmapped_type(value: &Value) -> Result<Option<FieldType>, OpenSearchError> {
-    let Some(object) = value.as_object() else {
-        return Ok(None);
+/// SearchExecutionContext builds an empty "__anonymous_" mapper before
+/// FieldSortBuilder asks for fielddata and finally constructs the sort.
+fn unmapped_sort_error(index: &str, name: &str) -> OpenSearchError {
+    let failure = |kind, reason| {
+        OpenSearchError::query_shard_failure(StatusCode::BAD_REQUEST, index, kind, reason)
     };
-    let Some(unmapped_type) = object.get("unmapped_type") else {
-        return Ok(None);
+    let mapper_error = |reason| failure("mapper_parsing_exception", reason);
+    let reason = match name {
+        "object" | "nested" => format!("Mapper for type [{name}] must be a leaf field"),
+        "dense_vector" => return mapper_error("Missing required parameter [dims] for field [__anonymous_]"),
+        "alias" => return mapper_error("The [path] property must be specified for field [__anonymous_]."),
+        "token_count" => return mapper_error("Analyzer must be set for field [__anonymous_] but wasn't."),
+        "sparse_vector" => "The [sparse_vector] field type is no longer supported.".to_owned(),
+        "geo_shape" => "can't sort on geo_shape field without using specific sorting feature, like geo_distance".to_owned(),
+        "shape" => "can't sort on shape field without using specific sorting feature, like cartesian_distance".to_owned(),
+        "geo_point" | "point" => "can't sort on geo_point or point field without using specific sorting feature, like geo_distance".to_owned(),
+        "rank_feature" | "rank_features" => format!("[{name}] fields do not support sorting, scripting or aggregating"),
+        "match_only_text" => "match_only_text fields do not support sorting and aggregations".to_owned(),
+        "binary" => "Can't load fielddata on [__anonymous_] because fielddata is unsupported on fields of type [binary]. Use doc values instead.".to_owned(),
+        "histogram" => return OpenSearchError::query_shard_failure(
+            StatusCode::INTERNAL_SERVER_ERROR, index, "unsupported_operation_exception", "can't sort on the [histogram] field",
+        ),
+        "percolator" | "completion" | "search_as_you_type" | "join" | "aggregate_metric_double" =>
+            format!("Fielddata is not supported on field [__anonymous_] of type [{name}]"),
+        _ => format!("No mapper found for type [{name}]"),
     };
-    let text = unmapped_type.as_str().ok_or_else(|| {
-        OpenSearchError::new(
-            StatusCode::BAD_REQUEST,
-            "parsing_exception",
-            "`sort.unmapped_type` must be a string",
-        )
-    })?;
-    Ok(FieldType::from_name(text))
+    failure("illegal_argument_exception", &reason)
+}
+
+/// ES builds the anonymous mapper only if the concrete index has no
+/// mapping. With no values to read, only the missing-value family matters.
+/// Keep the ES 7 string alias and exclude internal aliases (int, bool, array).
+fn unmapped_sort_type(name: &str) -> Option<FieldType> {
+    match name {
+        "date_nanos" => Some(FieldType::Date),
+        "unsigned_long" | "murmur3" => Some(FieldType::Long),
+        "half_float" | "scaled_float" => Some(FieldType::Double),
+        "annotated-text" => Some(FieldType::Text),
+        "string" | "constant_keyword" | "wildcard" | "ip" | "version" | "keyword" | "flattened"
+        | "integer_range" | "float_range" | "long_range" | "double_range" | "date_range"
+        | "ip_range" => Some(FieldType::Keyword),
+        _ => FieldType::from_name(name).filter(|ty| {
+            ty.as_str() == name
+                && !matches!(
+                    ty,
+                    FieldType::Array | FieldType::Object | FieldType::GeoPoint
+                )
+        }),
+    }
 }
 
 fn parse_track_total_hits(value: &Value) -> Result<TrackTotalHits, OpenSearchError> {
@@ -14470,9 +14708,8 @@ fn text_in_bounds(value: &str, bounds: &RangeBounds) -> bool {
     true
 }
 
-/// Evaluate a fuzzy clause in source-only predicates without a dictionary
-/// rewrite (such as a scoring function's filter). This uses the edit budget
-/// and has no index-wide expansion limit.
+/// Evaluate the edit budget alone when no dictionary is available.
+/// Scoring function filters always use the bounded rewrite instead.
 fn fuzzy_field_matches(
     source: &Value,
     field: &str,
@@ -14701,7 +14938,7 @@ fn reduce_sort_key(value: &Value, clause: &SortClause) -> Option<Value> {
         .iter()
         .filter(|item| !item.is_null())
         .reduce(|best, item| {
-            let ordering = compare_values(item, best);
+            let ordering = compare_clause_values(item, best, clause);
             let better = match mode {
                 SortMode::Min => ordering.is_lt(),
                 SortMode::Max => ordering.is_gt(),
@@ -14713,6 +14950,29 @@ fn reduce_sort_key(value: &Value, clause: &SortClause) -> Option<Value> {
             }
         })
         .cloned()
+}
+
+fn is_date_target(clause: &SortClause) -> bool {
+    matches!(clause.numeric_type.as_deref(), Some("date" | "date_nanos"))
+}
+
+fn numeric_date_key(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(n) if n.is_f64() => n.as_f64().map(|v| v as i64),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => value.as_i64(),
+    }
+}
+
+fn compare_clause_values(left: &Value, right: &Value, clause: &SortClause) -> std::cmp::Ordering {
+    // Adjacent epoch nanoseconds collapse to the same f64. Compare the
+    // actual long keys both during min/max selection and across documents.
+    if is_date_target(clause) {
+        if let (Some(a), Some(b)) = (numeric_date_key(left), numeric_date_key(right)) {
+            return a.cmp(&b);
+        }
+    }
+    compare_values(left, right)
 }
 
 /// Order two documents for a field clause, honouring the clause's
@@ -14729,19 +14989,33 @@ fn compare_sort_position(
         SortOrder::Asc => base,
         SortOrder::Desc => base.reverse(),
     };
-    let left = left.and_then(|value| reduce_sort_key(value, clause));
-    let right = right.and_then(|value| reduce_sort_key(value, clause));
+    // Cast before comparing so distinct fractional values that truncate
+    // to the same long let the next clause break the tie.
+    let key = |value: &Value| {
+        let picked = reduce_sort_key(value, clause)?;
+        Some(match clause.numeric_type.as_deref() {
+            Some("long") if picked.is_f64() => Value::from(picked.as_f64()? as i64),
+            Some("double") if picked.is_number() => Value::from(picked.as_f64()?),
+            _ => picked,
+        })
+    };
+    let left = left.and_then(key);
+    let right = right.and_then(key);
     match (&clause.missing, &left, &right) {
         // A custom `missing` value is the absent document's key.
         (SortMissing::Value(_), None, None) => Ordering::Equal,
-        (SortMissing::Value(missing), None, Some(right)) => order(compare_values(missing, right)),
-        (SortMissing::Value(missing), Some(left), None) => order(compare_values(left, missing)),
+        (SortMissing::Value(missing), None, Some(right)) => {
+            order(compare_clause_values(missing, right, clause))
+        }
+        (SortMissing::Value(missing), Some(left), None) => {
+            order(compare_clause_values(left, missing, clause))
+        }
         (SortMissing::First, None, Some(_)) => Ordering::Less,
         (SortMissing::First, Some(_), None) => Ordering::Greater,
         (SortMissing::Last, None, Some(_)) => Ordering::Greater,
         (SortMissing::Last, Some(_), None) => Ordering::Less,
         (_, None, None) => Ordering::Equal,
-        (_, Some(left), Some(right)) => order(compare_values(left, right)),
+        (_, Some(left), Some(right)) => order(compare_clause_values(left, right, clause)),
     }
 }
 
@@ -14916,7 +15190,16 @@ impl<'a> SortValueContext<'a> {
                 // not map, so its reported sort value is that type's
                 // missing value instead of `null`
                 // (`FieldSortBuilder.build` resolves the sort on it).
-                view.field_type = view.field_type.or(clause.unmapped_type);
+                if view.field_type == Some(FieldType::Date)
+                    && (clause.numeric_type.is_some() || clause.format.is_some())
+                {
+                    view.date_format = mapping
+                        .and_then(|m| m.resolve_field(&clause.field))
+                        .and_then(|field| field.date_format.clone());
+                }
+                view.field_type = view
+                    .field_type
+                    .or_else(|| clause.unmapped_type.as_deref().and_then(unmapped_sort_type));
                 view
             })
             .collect();
@@ -14956,6 +15239,28 @@ fn keyword_sort_value(value: Option<&Value>, clause: &SortClause) -> Value {
     }
 }
 
+// Unlike histogram buckets, explicitly formatted sort values keep the
+// time of day. A mapping without a format uses the ES default here.
+fn sort_date_millis(value: &Value, field_format: &str) -> Option<i64> {
+    if let Some(ms) = value.as_i64() {
+        return Some(ms);
+    }
+    let text = value.as_str()?.trim();
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(text) {
+        return Some(dt.timestamp_millis());
+    }
+    field_format
+        .split("||")
+        .find_map(|format| match format {
+            "epoch_millis" => crate::es_json::parse_epoch_millis(text, false),
+            "epoch_second" => text.parse::<i64>().ok()?.checked_mul(1000),
+            _ => crate::es_json::parse_es_date_days(text, format)?.checked_mul(MILLIS_PER_DAY),
+        })
+        .or_else(|| {
+            crate::es_json::parse_es_date_days(text, "yyyyMMdd")?.checked_mul(MILLIS_PER_DAY)
+        })
+}
+
 /// The reported `sort` value of one clause: the type's `DocValueFormat`
 /// rendering of `value`, and its `missing` value when the document has
 /// none (CPU Lot 3a: `_first` flips the numeric sentinel, a custom
@@ -14975,18 +15280,57 @@ fn sort_value_for_type(
     let long_missing =
         || missing_sort_value(clause, order == SortOrder::Desc).unwrap_or(Value::Null);
 
-    match view.field_type {
+    // ES stores unsigned longs shifted by 2^63. The two missing
+    // sentinels are unshifted when rendered (DocValueFormat).
+    if view.unmapped
+        && value.is_none()
+        && clause.unmapped_type.as_deref() == Some("unsigned_long")
+        && clause.numeric_type.is_none()
+    {
+        let high = matches!(clause.missing, SortMissing::Last) == (order == SortOrder::Asc);
+        return Value::from(if high { u64::MAX } else { 0 });
+    }
+    let output_type = match (view.field_type, clause.numeric_type.as_deref()) {
+        (Some(FieldType::Date), _) | (_, Some("date" | "date_nanos")) => Some(FieldType::Date),
+        (_, Some("double")) => Some(FieldType::Double),
+        (_, Some("long")) => Some(FieldType::Long),
+        (ty, _) => ty,
+    };
+    match output_type {
         Some(FieldType::Integer | FieldType::Long | FieldType::Short | FieldType::Byte) => value
             .and_then(|v| match v {
+                Value::Number(n)
+                    if n.is_f64() && clause.numeric_type.as_deref() == Some("long") =>
+                {
+                    n.as_f64().map(|v| Value::from(v as i64))
+                }
                 Value::Number(n) => n.as_i64().map(Value::from),
                 Value::String(s) => s.trim().parse::<i64>().ok().map(Value::from),
                 _ => None,
             })
             .unwrap_or_else(long_missing),
-        Some(FieldType::Date) => value
-            .and_then(|v| date_value_epoch_days(&v, view.date_format_or_default()))
-            .map(|days| Value::from(days * MILLIS_PER_DAY))
-            .unwrap_or_else(long_missing),
+        Some(FieldType::Date) => {
+            let key = value.as_ref().and_then(|v| {
+                if view.field_type != Some(FieldType::Date) {
+                    return numeric_date_key(v);
+                }
+                if clause.format.is_none() && clause.numeric_type.is_none() {
+                    return date_value_epoch_days(v, view.date_format_or_default())?
+                        .checked_mul(MILLIS_PER_DAY);
+                }
+                sort_date_millis(v, view.date_format_or_default())
+            });
+            let key = key.map(Value::from).unwrap_or_else(long_missing);
+            match (&clause.format, key.as_i64()) {
+                (Some(format), Some(value)) => Value::String(crate::es_json::format_sort_date(
+                    value,
+                    clause.numeric_type.as_deref() == Some("date_nanos"),
+                    format,
+                )),
+                (Some(_), None) => Value::Null,
+                (None, _) => key,
+            }
+        }
         Some(FieldType::Float | FieldType::Double) => value
             .and_then(|v| match v {
                 Value::Number(n) => n.as_f64().map(Value::from),

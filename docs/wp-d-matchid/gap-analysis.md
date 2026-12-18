@@ -46,3 +46,21 @@ Status legend:
   that close the gap; bullet-list when several
 - `Notes` = link to the decision file under
   `docs/wp-d-matchid/decisions/` and any scope adjustment we agreed on
+
+## D2 remaining gap in numeric sorting
+
+Elasticsearch 7.17 `MultiValueMode` reduces the sorted numeric doc values
+of each hit. For a long field containing `[2, 2, 8]`, `avg` yields 4,
+`sum` yields 12 and `median` yields 2. Duplicate values matter.
+
+Surch's `state_doc_values.rs` classifies arrays and floats as `KIND_OTHER`.
+`IndexReader::doc_value_kind` cannot recover the complete numeric sequence
+from postings. Raw JSON also lacks the mapping's numeric conversions.
+Until the column exposes all values with multiplicity and mapped precision,
+Surch returns HTTP 400 with a `parsing_exception` and the reason
+`sort mode [<mode>] is not supported by Surch` for these three modes.
+`min`, `max` and the defaults remain available. The matchID request inventory
+and replay bodies use none of the three refused modes.
+
+The regression test is `aggregate_sort_modes_report_the_numeric_doc_values_gap`
+in `crates/surch-api/tests/es_sort_errors.rs`.

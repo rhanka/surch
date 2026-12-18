@@ -5739,3 +5739,49 @@ async fn unknown_query_name_is_the_es_parsing_exception() {
         "unknown query [rang] did you mean [range]?"
     );
 }
+
+// ES 7 search_after advances the page, collapse groups hits and rescore
+// reranks them. Until implemented, none may return an ordinary first page.
+#[tokio::test]
+async fn unsupported_search_features_fail_before_selection() {
+    use serde_json::json;
+    let router = app_router();
+    index_product(&router, "sku-1", r#"{"name":"desk"}"#).await;
+    for (key, value) in [
+        ("search_after", json!(["desk"])),
+        ("collapse", json!({"field":"name.keyword"})),
+        (
+            "rescore",
+            json!({"query":{"rescore_query":{"match_all":{}}}}),
+        ),
+        ("explain", json!(true)),
+        ("profile", json!(true)),
+        (
+            "suggest",
+            json!({"n":{"text":"desk","term":{"field":"name"}}}),
+        ),
+        ("script_fields", json!({"s":{"script":"_score"}})),
+    ] {
+        let request = json!({"sort":["name.keyword"], (key):value});
+        let response = router
+            .clone()
+            .oneshot(
+                Request::post("/products/_search")
+                    .header("content-type", "application/json")
+                    .body(Body::from(request.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{key}");
+        let reason = format!("{key} is not supported by Surch");
+        let cause = json!({"type":"parsing_exception","reason":reason});
+        assert_eq!(
+            response_json(response).await,
+            json!({
+                "error":{"root_cause":[cause],"type":"parsing_exception","reason":reason},
+                "status":400
+            })
+        );
+    }
+}

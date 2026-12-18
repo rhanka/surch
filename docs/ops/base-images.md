@@ -12,8 +12,8 @@ interpreter, and this repository never adds one.
 
 | Stage | Base | Shipped | Why |
 |---|---|---|---|
-| `builder` | `rust:${RUST_VERSION}-slim-bookworm` | no | Build-only Rust toolchain; the official image is fine for a stage that never leaves CI. |
-| `bench-driver` | `debian:bookworm-slim` | yes | Blocked on `bash` only: the bench scripts are busybox-safe (no GNU coreutils, no procps, no gawk) and `ghcr.io/rhanka/base/toolbox` ships no `bash`. Target base: `ghcr.io/rhanka/base/toolbox-bash` (see the `TODO(base-images)` comment in the `Dockerfile`). |
+| `builder` | `rust:1.91.1-slim-bookworm@sha256:8514999d…7dc1a65` | no | Build-only Rust toolchain; the official image is fine for a stage that never leaves CI. |
+| `bench-driver` | `debian:bookworm-slim@sha256:e67eeead…b49ce0e` | yes | Blocked on `bash` only: the bench scripts are busybox-safe (no GNU coreutils, no procps, no gawk) and `ghcr.io/rhanka/base/toolbox` ships no `bash`. Target base: `ghcr.io/rhanka/base/toolbox-bash` (see the `TODO(base-images)` comment in the `Dockerfile`). |
 | `runtime` | `ghcr.io/rhanka/base/cc:glibc@sha256:f09262d6…ee66842` | yes | glibc, libgcc, libstdc++, libatomic, CA bundle, tzdata, uid/gid 65532, no shell, no package manager. |
 
 Last runtime digest bump: `2026-12-14`, to
@@ -36,13 +36,14 @@ only OpenSSL-based clients scan.
 
 ## Digest pinning rule
 
-- A `FROM` that ships names the moving tag for humans **and** a digest:
-  `ghcr.io/rhanka/base/cc:glibc@sha256:…`. Docker resolves the digest, so a
-  moved tag can never smuggle a different image into a build. Today this
-  covers the `runtime` stage only: `bench-driver` still pulls
-  `debian:bookworm-slim` by tag, until it can move to `base/toolbox-bash` (see
-  Open items).
-- The digest is the authority; the tag is for humans. `rollout.json` records
+- Every external image used in `FROM`, `COPY --from=` or
+  `RUN --mount=...,from=...` requires a literal tag and SHA256 index
+  digest. Local stages and `scratch` require no registry pull. Run
+  `scripts/check-dockerfile-pins.sh` for all Dockerfiles including the
+  archive. The offline check validates syntax only.
+  Resolve Rust and Debian with `docker buildx imagetools inspect <image:tag>`
+  and check both Linux amd64 and arm64. Use the top-level digest.
+- For the owner's runtime base the digest is authoritative. `rollout.json` records
   `current.<image>` as `ref`, `track` (the moving tag: `glibc` for `cc`, `1`
   for `toolbox`, `26` for `node`), `digest`, `lockSha256`, `since` and
   `rollout`. Every entry in `rollouts[]` moves that `track` to a new digest,
@@ -72,12 +73,10 @@ only OpenSSL-based clients scan.
 2. Verify the image before touching the `Dockerfile` (see the next section).
 3. Replace the digest in the runtime `FROM` line of `Dockerfile`, keeping the
    tag: `ghcr.io/rhanka/base/cc:glibc@sha256:<new>`.
-4. Open a PR. `docker-build.yml` republishes `dev` and `sha-<full sha>` on the
-   default branch, so the bump is testable before it becomes a release.
-5. Smoke the `dev` image: `GET /` and `GET /_cluster/health` on port 7700, one
-   `_bulk`, and one S3 snapshot round-trip (take + restore) to prove the CA
-   trust store and the glibc ABI both still work.
-6. The next `v*.*.*` tag turns that `dev` digest into `latest` / semver.
+4. After merge, check the `docker-build.yml` smoke for the commit.
+5. Exercise `GET /`, `GET /_cluster/health`, one bulk and one S3 snapshot
+   round-trip in staging before release.
+6. Follow [release verification](release-verification.md) for promotion.
 
 Never bump several images in one PR: one digest per PR keeps the smoke and the
 rollback unambiguous.
@@ -113,23 +112,13 @@ in-toto statement (one statement per call), and a mismatch is a non-zero exit.
 `certificate-identity` must equal the base-images `build.yml` on `main`. Any
 other identity means the digest was not produced by the owner's pipeline.
 
-## Tags published by `docker-build.yml`
+## Publication
 
-| Trigger | Runtime tags | Bench driver tags |
-|---|---|---|
-| push to the default branch (`main`) | `dev`, `sha-<full sha>` | `bench-dev`, `bench-sha-<full sha>` |
-| tag `v*.*.*` | `latest`, `<semver>`, `<major>.<minor>`, `sha-<full sha>` | `bench-latest`, `bench-<semver>`, `bench-<major>.<minor>`, `bench-sha-<full sha>` |
-| `workflow_dispatch` | `dev` + `sha-<full sha>` on the default branch, else `sha-<full sha>` | `bench-dev` + `bench-sha-<full sha>` on the default branch, else `bench-sha-<full sha>` |
-
-`dev` / `bench-dev` are moving tags for pre-prod verification only; versions
-and K8s manifests pin `sha-<full sha>` / `bench-sha-<full sha>`.
-
-`sha-<full sha>` has more than one writer: `docker-build.yml` on `main` pushes
-and manual runs, and `release.yml` on `v*.*.*` tags, where it publishes the
-same `sha-<full sha>` on the multi-arch, cosign-signed runtime image. Those
-tags are immutable by convention only: neither the registry nor the signature
-stops a republish, so a consumer that needs strict immutability pins the
-manifest digest (`ghcr.io/rhanka/surch@sha256:…`) instead of the tag.
+`docker-build.yml` owns the runtime `sha-<full sha>` and the driver's
+`bench-sha-<full sha>` on main and manual branch builds. Only
+`release.yml` promotes the runtime to an exact version. See the
+[release runbook](release-verification.md) for the signed manifest,
+digest verification and persistent Helm install.
 
 ## Open items
 
