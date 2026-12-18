@@ -6780,12 +6780,23 @@ impl AppState {
     /// Invalidation drops the map entry, even on delete and recreate. A
     /// pending publisher keeps only its token alive, never the cached bytes.
     pub(crate) fn search_cache_generation(&self, index: &str) -> Arc<()> {
+        if let Some(entry) = self
+            .search_cache
+            .read()
+            .expect("search cache lock")
+            .get(index)
+        {
+            return entry.generation.clone();
+        }
         let mut cache = self.search_cache.write().expect("search cache lock");
-        cache
-            .entry(index.to_owned())
-            .or_default()
-            .generation
-            .clone()
+        // A competing first miss may have installed it during the upgrade.
+        if let Some(entry) = cache.get(index) {
+            return entry.generation.clone();
+        }
+        let entry = IndexSearchCache::default();
+        let token = entry.generation.clone();
+        cache.insert(index.to_owned(), entry);
+        token
     }
 
     pub(crate) fn search_cache_put(
@@ -12212,6 +12223,22 @@ fn record_exact_prefix_construction() {
 mod write_store_for_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn review_generation_readers_do_not_serialize_misses() {
+        let app = AppState::default();
+        let initial = app.search_cache_generation("docs");
+        let read = app.search_cache.read().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let other = app.clone();
+        let thread = std::thread::spawn(move || {
+            let _ = tx.send(other.search_cache_generation("docs"));
+        });
+        let result = rx.recv_timeout(Duration::from_secs(2));
+        drop(read);
+        thread.join().unwrap();
+        assert!(Arc::ptr_eq(&initial, &result.unwrap()));
+    }
 
     #[test]
     fn scroll_shares_prefixes_and_excludes_writer_state() {
