@@ -81,8 +81,8 @@ plumbing is historical and lives in [main-infra.md](main-infra.md).
     defaults to `USER 65532`), stage still ends as `USER 65532:65532`.
     `scripts/check-dockerfile-pins.sh` passes.
   - [x] Refresh `docs/ops/base-images.md`: the tag table, the digest
-    pinning rule and the open item that still says `bench-driver` pulls a
-    floating tag. Commit `e271ce0`: table row now names the pinned
+    pinning rule and the open item that used to say `bench-driver` pulls
+    a floating tag. Commit `e271ce0`: table row now names the pinned
     toolbox-bash digest, the open item is removed, the CA paragraph
     covers both shipped bases.
   - [x] Smoke the bench path on the new stage: one `ndcg-gate` driver run
@@ -109,6 +109,14 @@ plumbing is historical and lives in [main-infra.md](main-infra.md).
       Recall@10 0.8033, 300/300 queries, bulk_ms 349.2 vs 345.5 (noise).
     - All smoke containers, the network and the smoke image removed
       afterwards; fleet lock held for the whole session.
+    - The UID of the insee-bench / ndcg-gate kiri smoke runs was not
+      recorded in the earlier evidence; the stage ends as
+      `USER 65532:65532` and the base defaults to uid 65532, but no
+      explicit `id` output from those two driver runs was captured.
+    - Limitation found later by CI: the kiri smoke called the tools by
+      absolute path (`/usr/local/bin/...`), so it did not catch that the
+      base `PATH` excludes `/usr/local/bin` (see the fix round 2 entry
+      below).
   - Build lane: vibe mistral-5-flash, review: agy Helium (owner order
     2026-12-19, 0 % Anthropic build). Helium review 2026-12-19: NO-GO on
     evidence/wording only (Dockerfile change sound, zero P0); this fix
@@ -116,6 +124,33 @@ plumbing is historical and lives in [main-infra.md](main-infra.md).
     `pull_request` trigger in `docker-build.yml`), P2 (tool inventory,
     digest-pinning wording, `WORKDIR /work` noted as pre-existing
     follow-up).
+  - [x] Fix round 2 (CI blocker + remaining Helium P2), commits
+    `1df7b37` + plan updates:
+    - CI blocker: `docker-build.yml` `workflow_dispatch` run
+      `50571633413`, job `smoke`, failed with
+      `/__w/_temp/....sh: line 2: b1_oracle: not found`, exit 127.
+      Root cause: the `toolbox-bash` base sets
+      `PATH=/usr/sbin:/sbin:/usr/bin:/bin` (no `/usr/local/bin`), so
+      the binaries and scripts copied into `/usr/local/bin` were not
+      on `PATH`. The kiri smoke called them by absolute path and missed
+      it.
+    - Fix: `ENV PATH=/usr/local/bin:/usr/sbin:/sbin:/usr/bin:/bin` in
+      the `bench-driver` stage of `Dockerfile` (commit `1df7b37`),
+      keeping the base order after `/usr/local/bin`.
+    - Bare-name invocations of `artillery_bench`, `bench_report`,
+      `b1_oracle`, `rss-sample.sh`, `scifact-ndcg.sh`,
+      `trec-covid-ndcg.sh`, `beir-ndcg.sh` inside the driver image,
+      grepped across `deploy/k8s/`, `charts/`, `.github/workflows/`,
+      `scripts/`: only `.github/workflows/docker-build.yml` (the
+      `smoke` job's `b1_oracle --help`) calls a tool by bare name; all
+      K8s Jobs in `deploy/k8s/jobs/` use absolute `/usr/local/bin/...`
+      paths, `charts/` has no reference, and `scripts/bench/run-pair.sh`
+      uses `$SCRIPT_DIR/...` (host-side, not in the image). All are
+      covered by the `PATH` fix; no change needed there.
+    - Remaining Helium P2 fixed in this round: the leftover "still says
+      bench-driver pulls a floating tag" wording above (now past
+      tense), the unrecorded UID of the kiri smoke runs (stated above),
+      and the stale "plan update below" in Merge status (removed).
 
 - [x] Lot 4 - Runtime digest update, PR #46 (`23ee7f7`).
   - [x] Bump `base/cc` to the next `rollout.json` `current.cc.digest` in a
@@ -157,13 +192,23 @@ plumbing is historical and lives in [main-infra.md](main-infra.md).
   kept hits, ids and scores identical with equivalent time and RSS.
 - PR #45 (`df87a22`): the four bench scripts run without GNU coreutils,
   procps or gawk, which is the precondition for the `toolbox-bash` move.
-- Lot 3b (branch `base-images-lot3b`, `50f30cf` + `e271ce0`): bench-driver
-  on `toolbox-bash:1@sha256:2ace8196…482603d`. kiri smoke 2026-12-19, no
+- Lot 3b (branch `base-images-lot3b`, `50f30cf` + `e271ce0` + `1df7b37`):
+  bench-driver on `toolbox-bash:1@sha256:2ace8196…482603d` with
+  `/usr/local/bin` prepended to `PATH`. kiri smoke 2026-12-19, no
   local Rust build: binaries resolve libgcc_s/libm/libc only; insee-bench
   driver run (10k deces bootstrap + artillery_bench + bench_report) same
   summary shape as the old base; scifact-ndcg.sh A/B old vs new base
   identical NDCG@10 0.6537 / Recall@10 0.8033. TREC-COVID half of
-  ndcg-gate deferred to CI (needs the 171k corpus PVC).
+  ndcg-gate deferred to CI (needs the 171k corpus PVC). The kiri smoke
+  called the tools by absolute path and did not record the run UID.
+- Lot 3b CI smoke failure and fix (fix round 2): `docker-build.yml`
+  `workflow_dispatch` run `50571633413`, job `smoke`, failed with
+  `b1_oracle: not found`, exit 127 — the base `PATH` excludes
+  `/usr/local/bin`. Fixed by `ENV PATH=/usr/local/bin:…` in the
+  bench-driver stage (commit `1df7b37`); the only bare-name caller
+  inside the driver image is the `docker-build.yml` smoke step, all
+  K8s Jobs use absolute paths. The conductor `workflow_dispatch`
+  re-run on the branch stays open (box below unticked).
 - Lot 3b provenance gate, run by the conductor on kiri 2026-12-19 with
   cosign v3.0.2 against the base-images `build.yml` identity
   (`https://github.com/rhanka/base-images/.github/workflows/build.yml@refs/heads/main`,
@@ -182,9 +227,12 @@ plumbing is historical and lives in [main-infra.md](main-infra.md).
 - [x] PR #42 merged to `main` at `54cfa38` on DeepSeek review GO.
 - [x] PR #45 merged to `main` at `df87a22` on DeepSeek review GO.
 - [x] PR #46 merged at `23ee7f7` and PR #47 at `9c770e5`.
-- [ ] Lot 3b implemented on branch `base-images-lot3b` (commits `50f30cf`,
-  `e271ce0`, plan update below): bench-driver now on the pinned
-  toolbox-bash digest, smoke green on kiri. Awaiting review (agy Helium).
+- [ ] Lot 3b implemented on branch `base-images-lot3b` (commits
+  `50f30cf`, `e271ce0`, `1df7b37` + plan updates): bench-driver now on
+  the pinned toolbox-bash digest with `/usr/local/bin` prepended to
+  `PATH`, smoke green on kiri, CI smoke blocker (run `50571633413`)
+  fixed. Awaiting review (agy Helium) and the conductor
+  `workflow_dispatch` re-run.
   - [ ] Before merge, the conductor runs `docker-build.yml` via
     `workflow_dispatch` on branch `base-images-lot3b` (there is no
     `pull_request` trigger: push to `main` + `workflow_dispatch` only),
