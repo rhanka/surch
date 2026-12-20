@@ -344,6 +344,16 @@ five minutes on the frozen release.
   digest inside the real `bench-sha` image), candidate=skipped.
 - [x] Persistence (`8504241`), snapshot v2 with restore rename (`a65add8`)
   and release verification (`75a7b35`) shipped on `main`.
+- [x] Dependency lock refresh 2026-12 (branch `deps-lock-refresh`, base
+  `272c699`): grouped Dependabot patch/minor resolution. Rust `Cargo.lock`
+  (`7fdfa71`): aws-smithy-json 0.62.7, quinn-proto 0.11.19, rustls 0.23.46,
+  cmov 0.5.4, serde_with 3.21.0, tar 0.4.46 — build/test (1530 passed)/clippy
+  all green under the guarded lane. Demo lock (`2004973`): vite 6.4.6
+  (CRITICAL CVE-2026-140097), postcss 8.5.35, devalue 5.9.4, source-map-js
+  1.3.0, vitest 4.1.12, @sveltejs/kit 2.70.4 — npm ci/test/build/check all
+  green. Deferred: opentelemetry_sdk 0.32.1 (needs Cargo.toml change),
+  @sveltejs/kit 3.x (#15) and csv-parse 7.x (#14) (major bumps). Evidence:
+  [finalisation plan](plan/finalisation.md#dependency-lock-refresh-2026-12).
 
 <details>
 <summary>Earlier packaging and snapshot evidence</summary>
@@ -678,10 +688,12 @@ Paper work is deferred outside release qualification. The
 
 ## Maintenance outside tracks
 
-- [ ] Dependabot demo deps: 4 moderate alerts on
-  `demo/package-lock.json` (Svelte / @sveltejs/kit / svelte / cookie,
-  all `scope: development`). The Surch crates carry no open alert.
-  Fix as an isolated commit on `demo/`, not a Track A-E item.
+- [x] Dependabot demo deps: resolved in the grouped lock refresh on
+  `deps-lock-refresh` (`2004973`, demo lock; `7fdfa71`, Rust lock).
+  Remaining open alerts are the deferred major bumps (@sveltejs/kit 3.x
+  #15, csv-parse 7.x #14) and opentelemetry_sdk 0.32.1 (Cargo.toml
+  change required). See
+  [plan/finalisation.md](plan/finalisation.md#dependency-lock-refresh-2026-12).
 - [x] Legacy `plan/00_AUTONOMOUS_PORTAGE_EXECUTION.md` (dated
   2026-05-04, predates the A-E track split) archived under
   `archive/plan/`.

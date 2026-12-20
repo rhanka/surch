@@ -239,3 +239,38 @@ to GO after four fixes.
 CI passed. The passing test counts were 244 for `surch-index`, 76 for
 `surch-codec` and 786 for `surch-api`. On the 28.9 M document benchmark
 volume, parity with pre-merge `main` (`6f21b85`) stayed at 920/920.
+
+## Dependency lock refresh 2026-12
+
+Grouped Dependabot alert resolution (owner decision 2026-12-19, "PR
+groupée Mistral"), Track C supply chain. Branch `deps-lock-refresh`
+(base `main` `272c699`), patch/minor lock updates only, no Cargo.toml
+version requirement changes except the demo vite patch-range floor.
+
+- [x] Rust `Cargo.lock`: aws-smithy-json 0.62.5 -> 0.62.7,
+  quinn-proto 0.11.14 -> 0.11.19, rustls 0.23.40 -> 0.23.46,
+  cmov 0.5.3 -> 0.5.4, serde_with 3.20.0 -> 3.21.0, tar 0.4.45 -> 0.4.46
+  (commit `7fdfa71`). The aws-smithy-json bump moved the aws-sdk family
+  together (aws-config 1.8.18, aws-sdk-s3 1.137.0, aws-sdk-sts 1.107.0,
+  aws-smithy-runtime-api 1.12.3), all within existing requirements.
+  Gates: `cargo build --locked --workspace` OK, `cargo test --locked
+  --workspace -j 1` 1530 passed / 0 failed / 6 ignored, `cargo clippy
+  --locked --workspace --all-targets -- -D warnings` OK, all under the
+  guarded lane (flock + systemd-run MemoryMax=8G + ionice -c3 nice -n 19,
+  CARGO_BUILD_JOBS=2, CARGO_INCREMENTAL=0).
+- [x] Demo `demo/package-lock.json`: vite 6.4.2 -> 6.4.6 (CRITICAL
+  CVE-2026-140097), postcss 8.5.14 -> 8.5.35, devalue 5.8.1 -> 5.9.4,
+  source-map-js 1.2.1 -> 1.3.0, vitest/@vitest/* 4.1.5 -> 4.1.12,
+  @sveltejs/kit 2.61.0 -> 2.70.4 (commit `2004973`). `demo/package.json`
+  vite range floored ^6.4.2 -> ^6.4.6 (patch range only). Gates:
+  `npm ci` clean, `npm test` 51/51 passed, `npm run build` OK,
+  `npm run check` 0 errors 0 warnings, `NODE_OPTIONS=--max-old-space-size=2048`.
+- [ ] Deferred — opentelemetry_sdk 0.31.0 -> 0.32.1: requires a
+  Cargo.toml requirement change (0.x semver-breaking), out of the
+  lock-only scope. Needs an explicit owner decision.
+- [ ] Deferred — @sveltejs/kit 3.x (Dependabot #15) and csv-parse 7.x
+  (#14): major bumps, out of scope. Remaining `npm audit` after this
+  refresh: 1 low (@sveltejs/adapter-node via kit advisories),
+  1 moderate (csv-parse), 1 high (@sveltejs/kit 3.x advisories);
+  `npm audit --omit=dev`: 1 moderate (csv-parse). All three trace to
+  the two deferred major bumps.
