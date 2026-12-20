@@ -59,7 +59,8 @@ RUN cargo build --release --locked -p surch-api -p surch-demo --bins
 # runtime `cc` base (`current.toolbox-bash.digest` in base-images
 # rollout.json). It covers every tool the four bench scripts and the
 # driver args use: bash 5 `$EPOCHREALTIME`, busybox awk (the NDCG
-# reduction needs no libm), curl, jq, tar, gunzip, and the CA bundle.
+# reduction needs no libm), curl, jq, tar, gunzip, unzip, fractional
+# `sleep`, non-root `mktemp`, and the CA bundle.
 # The three Rust binaries link only libgcc_s/libm/libc (rustls, no
 # OpenSSL), all present in the base. Unlike debian, this base defaults
 # to `USER 65532`, so the chmod below runs as root first.
