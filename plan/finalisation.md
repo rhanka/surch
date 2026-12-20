@@ -276,7 +276,11 @@ demo `demo/package.json` vite patch-range floor.
   itself, which stays at 0.62.7, so the security target is preserved.
   All other crates moved in `7fdfa71` audited via `cargo metadata`
   rust_version: none exceeds 1.91.1. Gates re-run under
-  RUSTUP_TOOLCHAIN=1.91.1 with the same guarded lane (see below).
+  RUSTUP_TOOLCHAIN=1.91.1 (`rustc 1.91.1 (ed61e7d7e 2025-11-07)`)
+  with the same guarded lane: `cargo build --locked --workspace` OK
+  (3m02s), `cargo test --locked --workspace -j 1` 1530 passed /
+  0 failed / 6 ignored, `cargo clippy --locked --workspace
+  --all-targets -- -D warnings` OK (52s, 0 errors).
 - [x] Demo `demo/package-lock.json`: vite 6.4.2 -> 6.4.6 (CRITICAL
   CVE-2026-140097), postcss 8.5.14 -> 8.5.35, devalue 5.8.1 -> 5.9.4,
   source-map-js 1.2.1 -> 1.3.0, vitest/@vitest/* 4.1.5 -> 4.1.12,
