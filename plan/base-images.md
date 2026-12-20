@@ -1,7 +1,8 @@
 # Base Images Plan
 
 - Primary track: C - ops / packaging / snapshots.
-- Branch: `main` through the runtime repin (#46) and probe update (#47).
+- Branch: `base-images-lot3b` for Lot 3b; the runtime repin (#46) and
+  probe update (#47) are already merged on `main`.
 - Ownership: ops/packaging owns the `Dockerfile` stages and the GHCR tag
   contract. The base images themselves are owned by the base-images
   pipeline (`rhanka/base-images`): Surch pins, verifies and follows, it
@@ -66,9 +67,15 @@ plumbing is historical and lives in [main-infra.md](main-infra.md).
     amd64 manifest `sha256:c88dac3725cb291b42008c05b0fc666181d90b3206c845352f922b588ab91eb9`.
     Pulled and inventoried on kiri: bash 5.3, busybox 1.38 applets, curl,
     jq, tar, gunzip, CA bundle (`SSL_CERT_FILE` set), libgcc_s; no wget,
-    no gawk (neither is used any more).
-  - [x] Pin it by digest like `cc`, replacing `debian:bookworm-slim` and
-    the `TODO(base-images)` comment in the `Dockerfile`. Commit `50f30cf`:
+    no gawk (neither is used any more). Also verified on kiri 2026-12-19
+    in the pinned image as the default user: `id` = uid=65532(nonroot)
+    gid=65532(nonroot); busybox applets `unzip` (/usr/sbin/unzip),
+    `sleep`, `mktemp` present; `sleep 0.5` works (fractional sleep);
+    `mktemp -d` as non-root creates /tmp/tmp.XXXX.
+  - [x] Pin it by digest like `cc`, replacing the previous
+    `debian:bookworm-slim@sha256:e67eeead…49ce0e` pin (already
+    digest-pinned, not a floating tag) and the `TODO(base-images)`
+    comment in the `Dockerfile`. Commit `50f30cf`:
     `FROM ghcr.io/rhanka/base/toolbox-bash:1@sha256:2ace8196…482603d`,
     apt RUN dropped, `USER root` added before the chmod (the base
     defaults to `USER 65532`), stage still ends as `USER 65532:65532`.
@@ -103,7 +110,12 @@ plumbing is historical and lives in [main-infra.md](main-infra.md).
     - All smoke containers, the network and the smoke image removed
       afterwards; fleet lock held for the whole session.
   - Build lane: vibe mistral-5-flash, review: agy Helium (owner order
-    2026-12-19, 0 % Anthropic build).
+    2026-12-19, 0 % Anthropic build). Helium review 2026-12-19: NO-GO on
+    evidence/wording only (Dockerfile change sound, zero P0); this fix
+    round addresses P1-1 (provenance gate evidence), P1-2 (no
+    `pull_request` trigger in `docker-build.yml`), P2 (tool inventory,
+    digest-pinning wording, `WORKDIR /work` noted as pre-existing
+    follow-up).
 
 - [x] Lot 4 - Runtime digest update, PR #46 (`23ee7f7`).
   - [x] Bump `base/cc` to the next `rollout.json` `current.cc.digest` in a
@@ -123,12 +135,18 @@ plumbing is historical and lives in [main-infra.md](main-infra.md).
   resolver; no stage pulls a floating tag. (bench-driver moved to the
   pinned toolbox-bash digest in Lot 3b; only the build-only `builder`
   stage keeps the official Rust image, also digest-pinned.)
-- [ ] Each pinned digest verified through `cosign verify` and
+- [x] toolbox-bash pinned digest verified through `cosign verify` and
   `cosign verify-attestation` against the base-images `build.yml` identity
-  before it lands. (Still open for the new toolbox-bash digest: the
-  verify block in `docs/ops/base-images.md` must be run with
-  `IMAGE=ghcr.io/rhanka/base/toolbox-bash` and
-  `DIGEST` from `current.toolbox-bash.digest`.)
+  before it lands. (Verified on kiri 2026-12-19 by the conductor with
+  cosign v3.0.2, identity
+  `https://github.com/rhanka/base-images/.github/workflows/build.yml@refs/heads/main`,
+  issuer `https://token.actions.githubusercontent.com`:
+  `cosign verify ghcr.io/rhanka/base/toolbox-bash@sha256:2ace8196…482603d`
+  exit 0 — transparency log claims verified, certificate verified against
+  trusted CA; `cosign verify-attestation --type
+  https://slsa.dev/provenance/v1` on the same index digest exit 0;
+  `cosign verify-attestation --type spdxjson` on the amd64 manifest
+  `sha256:c88dac37…8ab91eb9` exit 0.)
 
 ## Evidence
 
@@ -146,6 +164,16 @@ plumbing is historical and lives in [main-infra.md](main-infra.md).
   summary shape as the old base; scifact-ndcg.sh A/B old vs new base
   identical NDCG@10 0.6537 / Recall@10 0.8033. TREC-COVID half of
   ndcg-gate deferred to CI (needs the 171k corpus PVC).
+- Lot 3b provenance gate, run by the conductor on kiri 2026-12-19 with
+  cosign v3.0.2 against the base-images `build.yml` identity
+  (`https://github.com/rhanka/base-images/.github/workflows/build.yml@refs/heads/main`,
+  issuer `https://token.actions.githubusercontent.com`):
+  `cosign verify` on the toolbox-bash index digest
+  `sha256:2ace8196…482603d` exit 0 (transparency log claims verified,
+  certificate verified against trusted CA);
+  `cosign verify-attestation --type https://slsa.dev/provenance/v1` on
+  the same index digest exit 0; `cosign verify-attestation --type
+  spdxjson` on the amd64 manifest `sha256:c88dac37…8ab91eb9` exit 0.
 - Rollout source of truth: `current.<image>.digest` in the base-images
   `rollout.json`.
 
@@ -156,8 +184,17 @@ plumbing is historical and lives in [main-infra.md](main-infra.md).
 - [x] PR #46 merged at `23ee7f7` and PR #47 at `9c770e5`.
 - [ ] Lot 3b implemented on branch `base-images-lot3b` (commits `50f30cf`,
   `e271ce0`, plan update below): bench-driver now on the pinned
-  toolbox-bash digest, smoke green on kiri. Awaiting review (agy Helium)
-  and the PR's `docker-build` job, which builds the real
-  `bench-sha-<sha>` image including the Rust builder stage. The builder
-  stage still lacks a digest pin of its own rollout entry (out of scope
-  here: it is build-only and never shipped).
+  toolbox-bash digest, smoke green on kiri. Awaiting review (agy Helium).
+  - [ ] Before merge, the conductor runs `docker-build.yml` via
+    `workflow_dispatch` on branch `base-images-lot3b` (there is no
+    `pull_request` trigger: push to `main` + `workflow_dispatch` only),
+    which builds the real `bench-sha-<sha>` image including the Rust
+    builder stage. The conductor ticks this box with the run id.
+  - Pre-existing P2 follow-up, out of scope here: the bench-driver stage
+    keeps `WORKDIR /work` (inherited from the old debian stage, commit
+    `0b23a67`); decide whether the driver scripts expect that working
+    directory.
+  - The builder stage is digest-pinned to
+    `rust:1.91.1-slim-bookworm@sha256:8514999d…7dc1a65` but has no digest
+    entry of its own in the base-images `rollout.json` (out of scope
+    here: it is build-only and never shipped).
