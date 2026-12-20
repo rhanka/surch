@@ -335,8 +335,10 @@ five minutes on the frozen release.
   digest `f09262d6` in #46 (`23ee7f7`) and curl probes in #47 (`9c770e5`).
   C2 pinned the remaining base images. Lot 3b (branch `base-images-lot3b`,
   `50f30cf`+`e271ce0`) moves bench-driver to the pinned
-  `base/toolbox-bash:1@sha256:2ace8196…`; kiri smoke green, awaiting
-  review + PR docker-build.
+  `base/toolbox-bash:1@sha256:2ace8196…`; kiri smoke green, provenance
+  gate verified (cosign v3.0.2, 2026-12-19), awaiting review + conductor
+  `workflow_dispatch` run of `docker-build.yml` on the branch before
+  merge (no `pull_request` trigger).
 - [x] Persistence (`8504241`), snapshot v2 with restore rename (`a65add8`)
   and release verification (`75a7b35`) shipped on `main`.
 
