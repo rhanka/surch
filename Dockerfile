@@ -5,13 +5,13 @@
 # (apko + Wolfi, glibc track): no shell, no package manager, CA certificates,
 # non-root uid/gid 65532, and a small base image.
 #
-# The runtime ships on the owner's hardened base images
-# (https://github.com/rhanka/base-images), always pinned by digest: the
-# authoritative value is `current.<image>.digest` in rollout.json, the moving
-# tag (`glibc`) is for humans only. The bench-driver stage cannot move there
-# yet (see its TODO). The builder stage is build-only and never shipped, so it
-# keeps the official Rust image. Bump and verify procedure:
-# docs/ops/base-images.md. No stage installs or relies on a Python interpreter.
+# The runtime and the bench-driver ship on the owner's hardened base
+# images (https://github.com/rhanka/base-images), always pinned by digest:
+# the authoritative value is `current.<image>.digest` in rollout.json, the
+# moving tag (`glibc`, `1`) is for humans only. The builder stage is
+# build-only and never shipped, so it keeps the official Rust image. Bump
+# and verify procedure: docs/ops/base-images.md. No stage installs or
+# relies on a Python interpreter.
 #
 # Build:
 #   docker build -t ghcr.io/rhanka/surch:dev .
@@ -50,38 +50,22 @@ RUN cargo build --release --locked -p surch-api -p surch-demo --bins
 # Bench driver stage: used only by K8s Jobs that need `/bin/sh`, curl,
 # jq, awk, tar, and the benchmark/reporting tools. No shell code here
 # calls `wget` any more: readiness probes use `curl`, so a busybox with
-# no `wget` applet (the `base/toolbox-bash` target below) is enough.
+# no `wget` applet is enough.
 # Keeping it separate preserves the small runtime image for the actual
 # API server.
 #
-# TODO(base-images): this stage is still on debian:bookworm-slim. The four
-# bench scripts shipped here are now busybox-safe: no GNU coreutils, no
-# procps and no gawk (POSIX awk only, `$EPOCHREALTIME` instead of
-# `date +%s.%N`, VmRSS from /proc/<pid>/status instead of `ps -p`, the NDCG
-# discount table instead of awk `log()`/`^`). The owner's
-# ghcr.io/rhanka/base/toolbox:1 (busybox, curl, jq, s5cmd,
-# postgresql-18-client, ca-certificates-bundle, tzdata) covers curl, jq, the
-# CA bundle and every applet used here, but ships no bash, and every script
-# in scripts/bench/ is `#!/usr/bin/env bash` and uses bash syntax (`<<<`
-# here-strings, `set -o pipefail`, `local`, `$EPOCHREALTIME`). That makes
-# bash the only missing piece: this stage needs bash plus busybox, curl, jq
-# and CA certificates, nothing else. Switch to
-# ghcr.io/rhanka/base/toolbox-bash:1@sha256:<digest> once that variant is
-# published (pin the digest from base-images rollout.json, as for `cc`), and
-# drop the apt list below with the old base. See docs/ops/base-images.md.
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS bench-driver
+# Base: the owner's ghcr.io/rhanka/base/toolbox-bash:1 (Wolfi busybox +
+# bash >= 5 + curl + jq + CA bundle + libgcc), pinned by digest like the
+# runtime `cc` base (`current.toolbox-bash.digest` in base-images
+# rollout.json). It covers every tool the four bench scripts and the
+# driver args use: bash 5 `$EPOCHREALTIME`, busybox awk (the NDCG
+# reduction needs no libm), curl, jq, tar, gunzip, and the CA bundle.
+# The three Rust binaries link only libgcc_s/libm/libc (rustls, no
+# OpenSSL), all present in the base. Unlike debian, this base defaults
+# to `USER 65532`, so the chmod below runs as root first.
+FROM ghcr.io/rhanka/base/toolbox-bash:1@sha256:2ace81963b35d1aa83ead8345077e47822c7ee8d762dbe49ec46a4e47482603d AS bench-driver
 
-RUN apt-get update \
- && apt-get install -y --no-install-recommends \
-      bash \
-      ca-certificates \
-      curl \
-      gawk \
-      jq \
-      libssl3 \
-      tar \
-      wget \
- && rm -rf /var/lib/apt/lists/*
+USER root
 
 COPY --from=builder /usr/src/surch/target/release/artillery_bench /usr/local/bin/artillery_bench
 COPY --from=builder /usr/src/surch/target/release/bench_report /usr/local/bin/bench_report
