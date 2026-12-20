@@ -12,7 +12,7 @@ carries a Python interpreter, and this repository never adds one.
 | Stage | Base | Shipped | Why |
 |---|---|---|---|
 | `builder` | `rust:1.91.1-slim-bookworm@sha256:8514999d…7dc1a65` | no | Build-only Rust toolchain; the official image is fine for a stage that never leaves CI. |
-| `bench-driver` | `ghcr.io/rhanka/base/toolbox-bash:1@sha256:2ace8196…482603d` | yes | Wolfi busybox + bash >= 5 + curl + jq + CA bundle + libgcc. Covers every tool the bench scripts and driver args use (bash 5 `$EPOCHREALTIME`, busybox awk without libm, curl, jq, tar, gunzip); the three Rust binaries link only libgcc_s/libm/libc (rustls, no OpenSSL). The base defaults to `USER 65532`, so the stage runs its chmod as root first. |
+| `bench-driver` | `ghcr.io/rhanka/base/toolbox-bash:1@sha256:2ace8196…482603d` | yes | Wolfi busybox + bash >= 5 + curl + jq + CA bundle + libgcc. Covers every tool the bench scripts and driver args use (bash 5 `$EPOCHREALTIME`, busybox awk without libm, curl, jq, tar, gunzip, unzip, fractional `sleep`, non-root `mktemp`); the three Rust binaries link only libgcc_s/libm/libc (rustls, no OpenSSL). The base defaults to `USER 65532`, so the stage runs its chmod as root first. |
 | `runtime` | `ghcr.io/rhanka/base/cc:glibc@sha256:f09262d6…ee66842` | yes | glibc, libgcc, libstdc++, libatomic, CA bundle, tzdata, uid/gid 65532, no shell, no package manager. |
 
 Last runtime digest bump: `2026-12-14`, to
@@ -23,11 +23,23 @@ The previous pin stays reachable through git history.
 Bench-driver base: `ghcr.io/rhanka/base/toolbox-bash:1@sha256:2ace8196…482603d`,
 published `2026-12-18` by the k8s session (rhanka/base-images PR #6), the
 `current.toolbox-bash.digest` in `rollout.json`. Multi-arch index; the
-amd64 manifest is `sha256:c88dac37…8ab91eb9`. It replaces
-`debian:bookworm-slim` + an apt list (bash, ca-certificates, curl, gawk,
+amd64 manifest is `sha256:c88dac37…8ab91eb9`. It replaces the previous
+`debian:bookworm-slim@sha256:e67eeead…49ce0e` pin (already digest-pinned,
+not a floating tag) + an apt list (bash, ca-certificates, curl, gawk,
 jq, libssl3, tar, wget): the base ships bash >= 5, busybox applets, curl,
 jq, the CA bundle and libgcc, and nothing the driver runs needs wget,
 gawk or libssl (the Rust binaries use rustls).
+
+Tool inventory verified on kiri 2026-12-19 in the pinned toolbox-bash
+image as the default user: `id` = uid=65532(nonroot) gid=65532(nonroot);
+busybox applets `unzip` (/usr/sbin/unzip), `sleep`, `mktemp` present;
+`sleep 0.5` works (fractional sleep); `mktemp -d` as non-root creates
+/tmp/tmp.XXXX. Provenance verified the same day by the conductor with
+cosign v3.0.2 (see the verify block below): `cosign verify` on the index
+digest exit 0 (transparency log claims verified, certificate verified
+against trusted CA), `cosign verify-attestation --type
+https://slsa.dev/provenance/v1` on the same index digest exit 0,
+`cosign verify-attestation --type spdxjson` on the amd64 manifest exit 0.
 
 The runtime image is the only one that runs as a service; `cc` replaces the
 former `gcr.io/distroless/cc-debian12:nonroot` base and keeps the same
