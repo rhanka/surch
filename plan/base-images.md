@@ -208,7 +208,10 @@ plumbing is historical and lives in [main-infra.md](main-infra.md).
   bench-driver stage (commit `1df7b37`); the only bare-name caller
   inside the driver image is the `docker-build.yml` smoke step, all
   K8s Jobs use absolute paths. The conductor `workflow_dispatch`
-  re-run on the branch stays open (box below unticked).
+  re-run on the branch passed: run `50576311383` on `dde22e1`, jobs
+  build=success and smoke=success (`b1_oracle --help` + curl/jq probe
+  of the runtime by digest, inside the real `bench-sha` image),
+  candidate=skipped (box below ticked).
 - Lot 3b provenance gate, run by the conductor on kiri 2026-12-19 with
   cosign v3.0.2 against the base-images `build.yml` identity
   (`https://github.com/rhanka/base-images/.github/workflows/build.yml@refs/heads/main`,
@@ -227,17 +230,21 @@ plumbing is historical and lives in [main-infra.md](main-infra.md).
 - [x] PR #42 merged to `main` at `54cfa38` on DeepSeek review GO.
 - [x] PR #45 merged to `main` at `df87a22` on DeepSeek review GO.
 - [x] PR #46 merged at `23ee7f7` and PR #47 at `9c770e5`.
-- [ ] Lot 3b implemented on branch `base-images-lot3b` (commits
+- [x] Lot 3b implemented on branch `base-images-lot3b` (commits
   `50f30cf`, `e271ce0`, `1df7b37` + plan updates): bench-driver now on
   the pinned toolbox-bash digest with `/usr/local/bin` prepended to
   `PATH`, smoke green on kiri, CI smoke blocker (run `50571633413`)
-  fixed. Awaiting review (agy Helium) and the conductor
-  `workflow_dispatch` re-run.
-  - [ ] Before merge, the conductor runs `docker-build.yml` via
+  fixed, conductor `workflow_dispatch` re-run passed (run
+  `50576311383` on `dde22e1`, build=success, smoke=success).
+  Lot 3b done; merge pending PR #68.
+  - [x] Before merge, the conductor runs `docker-build.yml` via
     `workflow_dispatch` on branch `base-images-lot3b` (there is no
     `pull_request` trigger: push to `main` + `workflow_dispatch` only),
     which builds the real `bench-sha-<sha>` image including the Rust
-    builder stage. The conductor ticks this box with the run id.
+    builder stage. Done: run `50576311383` on `dde22e1`, jobs
+    build=success, smoke=success (`b1_oracle --help` + curl/jq probe
+    of the runtime by digest inside the real `bench-sha` image),
+    candidate=skipped. Box ticked with the run id.
   - Pre-existing P2 follow-up, out of scope here: the bench-driver stage
     keeps `WORKDIR /work` (inherited from the old debian stage, commit
     `0b23a67`); decide whether the driver scripts expect that working
