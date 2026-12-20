@@ -1,19 +1,18 @@
 # Base images
 
-Status: Track C. The Surch runtime image ships on the owner's hardened base
-images from [`rhanka/base-images`](https://github.com/rhanka/base-images):
+Status: Track C. The Surch runtime and bench-driver images ship on the
+owner's hardened base images from [`rhanka/base-images`](https://github.com/rhanka/base-images):
 apko + Wolfi, cosign-signed (keyless, GitHub OIDC), SPDX SBOM and SLSA
 provenance attestations, published on the public GHCR under
-`ghcr.io/rhanka/base/*` (anonymous pull, no pull secret). The bench driver
-image is not there yet (see Open items). No image carries a Python
-interpreter, and this repository never adds one.
+`ghcr.io/rhanka/base/*` (anonymous pull, no pull secret). No image
+carries a Python interpreter, and this repository never adds one.
 
 ## Base per stage
 
 | Stage | Base | Shipped | Why |
 |---|---|---|---|
 | `builder` | `rust:1.91.1-slim-bookworm@sha256:8514999d…7dc1a65` | no | Build-only Rust toolchain; the official image is fine for a stage that never leaves CI. |
-| `bench-driver` | `debian:bookworm-slim@sha256:e67eeead…b49ce0e` | yes | Blocked on `bash` only: the bench scripts are busybox-safe (no GNU coreutils, no procps, no gawk) and `ghcr.io/rhanka/base/toolbox` ships no `bash`. Target base: `ghcr.io/rhanka/base/toolbox-bash` (see the `TODO(base-images)` comment in the `Dockerfile`). |
+| `bench-driver` | `ghcr.io/rhanka/base/toolbox-bash:1@sha256:2ace8196…482603d` | yes | Wolfi busybox + bash >= 5 + curl + jq + CA bundle + libgcc. Covers every tool the bench scripts and driver args use (bash 5 `$EPOCHREALTIME`, busybox awk without libm, curl, jq, tar, gunzip, unzip, fractional `sleep`, non-root `mktemp`); the three Rust binaries link only libgcc_s/libm/libc (rustls, no OpenSSL). The base defaults to `USER 65532`, so the stage runs its chmod as root first. |
 | `runtime` | `ghcr.io/rhanka/base/cc:glibc@sha256:f09262d6…ee66842` | yes | glibc, libgcc, libstdc++, libatomic, CA bundle, tzdata, uid/gid 65532, no shell, no package manager. |
 
 Last runtime digest bump: `2026-12-14`, to
@@ -21,13 +20,35 @@ Last runtime digest bump: `2026-12-14`, to
 `current.cc.digest` that `rollout.json` publishes with `rollout` `2026-12-14`.
 The previous pin stays reachable through git history.
 
+Bench-driver base: `ghcr.io/rhanka/base/toolbox-bash:1@sha256:2ace8196…482603d`,
+published `2026-12-18` by the k8s session (rhanka/base-images PR #6), the
+`current.toolbox-bash.digest` in `rollout.json`. Multi-arch index; the
+amd64 manifest is `sha256:c88dac37…8ab91eb9`. It replaces the previous
+`debian:bookworm-slim@sha256:e67eeead…49ce0e` pin (already digest-pinned,
+not a floating tag) + an apt list (bash, ca-certificates, curl, gawk,
+jq, libssl3, tar, wget): the base ships bash >= 5, busybox applets, curl,
+jq, the CA bundle and libgcc, and nothing the driver runs needs wget,
+gawk or libssl (the Rust binaries use rustls).
+
+Tool inventory verified on kiri 2026-12-19 in the pinned toolbox-bash
+image as the default user: `id` = uid=65532(nonroot) gid=65532(nonroot);
+busybox applets `unzip` (/usr/sbin/unzip), `sleep`, `mktemp` present;
+`sleep 0.5` works (fractional sleep); `mktemp -d` as non-root creates
+/tmp/tmp.XXXX. Provenance verified the same day by the conductor with
+cosign v3.0.2 (see the verify block below): `cosign verify` on the index
+digest exit 0 (transparency log claims verified, certificate verified
+against trusted CA), `cosign verify-attestation --type
+https://slsa.dev/provenance/v1` on the same index digest exit 0,
+`cosign verify-attestation --type spdxjson` on the amd64 manifest exit 0.
+
 The runtime image is the only one that runs as a service; `cc` replaces the
 former `gcr.io/distroless/cc-debian12:nonroot` base and keeps the same
 contract (glibc dynamic loader, `/etc/passwd` with uid 65532, CA trust store,
 no shell). The `USER` is numeric (`USER 65532:65532`) so the image never
 depends on a `nonroot` name resolving.
 
-CA certificates: `base/cc` ships `ca-certificates-bundle` and sets
+CA certificates: both shipped bases (`base/cc` and `base/toolbox-bash`)
+ship `ca-certificates-bundle` and set
 `SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt`, which covers outbound TLS
 (S3 snapshot repositories, remote clusters). Surch links no OpenSSL (reqwest
 and the AWS SDK use rustls) and `rustls-native-certs` honours `SSL_CERT_FILE`.
@@ -46,9 +67,9 @@ only OpenSSL-based clients scan.
   [docker-build.yml](../../.github/workflows/docker-build.yml). Use the top-level digest.
 - For the owner's runtime base the digest is authoritative. `rollout.json` records
   `current.<image>` as `ref`, `track` (the moving tag: `glibc` for `cc`, `1`
-  for `toolbox`, `26` for `node`), `digest`, `lockSha256`, `since` and
-  `rollout`. Every entry in `rollouts[]` moves that `track` to a new digest,
-  which is exactly why the build pins the digest and never the tag.
+  for `toolbox` and `toolbox-bash`, `26` for `node`), `digest`, `lockSha256`,
+  `since` and `rollout`. Every entry in `rollouts[]` moves that `track` to a
+  new digest, which is exactly why the build pins the digest and never the tag.
 - Single source of truth: `current.<image>.digest` in
   [`rollout.json`](https://raw.githubusercontent.com/rhanka/base-images/main/rollout.json).
   `images/*/apko.yaml` and `images/*/apko.lock.json` describe what an image
@@ -123,19 +144,6 @@ digest verification and persistent Helm install.
 
 ## Open items
 
-- `bench-driver` still uses `debian:bookworm-slim`, and `bash` is the only
-  thing `base/toolbox` (busybox, `curl`, `jq`, `ca-certificates`, `tar`,
-  busybox `awk`) lacks for it: every script in `scripts/bench/` is
-  `#!/usr/bin/env bash`. Nothing the driver runs calls `wget` any more:
-  the readiness probes in `deploy/k8s/jobs/*` and
-  `deploy/bench-local/oracle-local.sh` use `curl -fsS`, so a busybox with
-  no `wget` applet is enough. Those scripts no longer need GNU coreutils,
-  procps or gawk: sub-second timing comes from bash 5 `$EPOCHREALTIME`, RSS
-  sampling reads `VmRSS` from `/proc/<pid>/status`, and the NDCG reduction
-  builds its `1/log2(rank+1)` discounts and `2^rel - 1` gains without awk
-  `log()`/`^` (a busybox `awk` can be built without libm). Unblock by
-  publishing a `toolbox-bash` variant in `rhanka/base-images`, then pin it
-  by digest like the `cc` base.
 - `docs/ops/packaging-plan.md` still records the distroless base decision; that
   page is a design record, this page is the current rule.
 - The images are built by GitHub Actions only. Do not build or pull a base
