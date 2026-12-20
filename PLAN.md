@@ -333,7 +333,15 @@ five minutes on the frozen release.
   `_version` and `_seq_no` in META 5 with formats 2–4 readable.
 - [x] [Base images](plan/base-images.md) include #42 and #45, runtime
   digest `f09262d6` in #46 (`23ee7f7`) and curl probes in #47 (`9c770e5`).
-  C2 pinned the remaining base images.
+  C2 pinned the remaining base images. Lot 3b done, merge pending
+  PR #68 (branch `base-images-lot3b`, `50f30cf`+`e271ce0`+`1df7b37`):
+  bench-driver on the pinned `base/toolbox-bash:1@sha256:2ace8196…`
+  with `/usr/local/bin` on `PATH`; kiri smoke green, provenance gate
+  verified (cosign v3.0.2, 2026-12-19), CI smoke blocker (run
+  `50571633413`, exit 127) fixed, conductor `workflow_dispatch` re-run
+  of `docker-build.yml` passed on `dde22e1`: run `50576311383`, jobs
+  build=success, smoke=success (`b1_oracle --help` + curl/jq probe by
+  digest inside the real `bench-sha` image), candidate=skipped.
 - [x] Persistence (`8504241`), snapshot v2 with restore rename (`a65add8`)
   and release verification (`75a7b35`) shipped on `main`.
 
