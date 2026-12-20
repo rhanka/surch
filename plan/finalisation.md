@@ -239,3 +239,63 @@ to GO after four fixes.
 CI passed. The passing test counts were 244 for `surch-index`, 76 for
 `surch-codec` and 786 for `surch-api`. On the 28.9 M document benchmark
 volume, parity with pre-merge `main` (`6f21b85`) stayed at 920/920.
+
+## Dependency lock refresh 2026-12
+
+Grouped Dependabot alert resolution (owner decision 2026-12-19, "PR
+groupée Mistral"), Track C supply chain. Branch `deps-lock-refresh`
+(base `main` `272c699`), patch/minor lock updates only. No Rust
+`Cargo.toml` requirement changes; the only manifest change is the
+demo `demo/package.json` vite patch-range floor.
+
+- [x] Rust `Cargo.lock`: aws-smithy-json 0.62.5 -> 0.62.7,
+  quinn-proto 0.11.14 -> 0.11.19, rustls 0.23.40 -> 0.23.46,
+  cmov 0.5.3 -> 0.5.4, serde_with 3.20.0 -> 3.21.0, tar 0.4.45 -> 0.4.46
+  (commit `7fdfa71`). The aws-smithy-json bump moved the aws-sdk family
+  together (aws-config 1.8.16 -> 1.8.18, aws-sdk-s3 1.132.0 -> 1.137.0,
+  aws-sdk-sts 1.103.0 -> 1.107.0, aws-smithy-runtime-api 1.12.0 ->
+  1.12.3), all within existing requirements. New transitive crates
+  pulled in by that move: aws-smithy-schema 0.1.0, arc-swap 1.9.5,
+  rand_pcg 0.10.3. rustls pulled aws-lc-rs 1.16.3 -> 1.20.0 and
+  rustls-webpki 0.103.13 -> 0.103.17.
+  Gates (round 1, local default toolchain 1.96.0): `cargo build
+  --locked --workspace` OK, `cargo test --locked --workspace -j 1`
+  1530 passed / 0 failed / 6 ignored, `cargo clippy --locked
+  --workspace --all-targets -- -D warnings` OK, all under the
+  guarded lane (flock + systemd-run MemoryMax=8G + ionice -c3
+  nice -n 19, CARGO_BUILD_JOBS=2, CARGO_INCREMENTAL=0).
+- [x] Fix round 1 (CI toolchain blocker, commit `dc9c9f0`): CI pins
+  RUSTUP_TOOLCHAIN=1.91.1 and the Dockerfile builder is rust:1.91.1,
+  but aws-smithy-types 1.9.0 (pulled in by `7fdfa71`) declares
+  rust-version 1.94.1, so `cargo clippy`/`cargo test` failed before
+  compiling. Pinned aws-smithy-types 1.9.0 -> 1.5.0, the highest
+  release compatible with rustc 1.91.1 (1.6.1+ all require 1.94.1).
+  Every dependent requirement accepts 1.5.0 (aws-smithy-json 0.62.7
+  wants ^1.4.9, aws-sdk-s3/aws-sdk-sts want ^1.5.0, aws-config wants
+  ^1.4.9). The CVE-2026-18140 fix lives in aws-smithy-json 0.62.7
+  itself, which stays at 0.62.7, so the security target is preserved.
+  All other crates moved in `7fdfa71` audited via `cargo metadata`
+  rust_version: none exceeds 1.91.1. Gates re-run under
+  RUSTUP_TOOLCHAIN=1.91.1 (`rustc 1.91.1 (ed61e7d7e 2025-11-07)`)
+  with the same guarded lane: `cargo build --locked --workspace` OK
+  (3m02s), `cargo test --locked --workspace -j 1` 1530 passed /
+  0 failed / 6 ignored, `cargo clippy --locked --workspace
+  --all-targets -- -D warnings` OK (52s, 0 errors).
+- [x] Demo `demo/package-lock.json`: vite 6.4.2 -> 6.4.6 (CRITICAL
+  CVE-2026-140097), postcss 8.5.14 -> 8.5.35, devalue 5.8.1 -> 5.9.4,
+  source-map-js 1.2.1 -> 1.3.0, vitest/@vitest/* 4.1.5 -> 4.1.12,
+  @sveltejs/kit 2.61.0 -> 2.70.4 (commit `2004973`). Transitive demo
+  bumps in the same lock refresh: nanoid 3.3.12 -> 3.3.20,
+  chai 6.2.2 -> 6.3.0, tinyrainbow 3.1.0 -> 3.2.1. `demo/package.json`
+  vite range floored ^6.4.2 -> ^6.4.6 (patch range only). Gates:
+  `npm ci` clean, `npm test` 51/51 passed, `npm run build` OK,
+  `npm run check` 0 errors 0 warnings, `NODE_OPTIONS=--max-old-space-size=2048`.
+- [ ] Deferred — opentelemetry_sdk 0.31.0 -> 0.32.1: requires a
+  Cargo.toml requirement change (0.x semver-breaking), out of the
+  lock-only scope. Needs an explicit owner decision.
+- [ ] Deferred — @sveltejs/kit 3.x (Dependabot #15) and csv-parse 7.x
+  (#14): major bumps, out of scope. Remaining `npm audit` after this
+  refresh: 1 low (@sveltejs/adapter-node via kit advisories),
+  1 moderate (csv-parse), 1 high (@sveltejs/kit 3.x advisories);
+  `npm audit --omit=dev`: 1 moderate (csv-parse). All three trace to
+  the two deferred major bumps.
