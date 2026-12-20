@@ -66,6 +66,10 @@ RUN cargo build --release --locked -p surch-api -p surch-demo --bins
 # to `USER 65532`, so the chmod below runs as root first.
 FROM ghcr.io/rhanka/base/toolbox-bash:1@sha256:2ace81963b35d1aa83ead8345077e47822c7ee8d762dbe49ec46a4e47482603d AS bench-driver
 
+# The base sets PATH=/usr/sbin:/sbin:/usr/bin:/bin (no /usr/local/bin), so
+# the tools copied below would not resolve by bare name; prepend it.
+ENV PATH=/usr/local/bin:/usr/sbin:/sbin:/usr/bin:/bin
+
 USER root
 
 COPY --from=builder /usr/src/surch/target/release/artillery_bench /usr/local/bin/artillery_bench
