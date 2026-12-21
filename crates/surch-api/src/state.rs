@@ -1767,6 +1767,29 @@ static WRITE_LOCK_HOLD_MAX_NS: std::sync::atomic::AtomicU64 = std::sync::atomic:
 static WRITE_LOCK_HOLD_HIST: [std::sync::atomic::AtomicU64; WRITE_LOCK_HIST_BUCKETS] =
     [const { std::sync::atomic::AtomicU64::new(0) }; WRITE_LOCK_HIST_BUCKETS];
 
+#[cfg(test)]
+thread_local! {
+    static BULK_PARALLEL_PREPARE_COMMITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static BULK_IN_LOCK_FALLBACKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static FAIL_MERGE_PREANALYZED_AT_DOC_ID: std::cell::Cell<Option<u32>> =
+        const { std::cell::Cell::new(None) };
+}
+
+struct PreparedWriteBatch {
+    mappings: BTreeMap<String, Arc<IndexMapping>>,
+    trackers: BTreeMap<String, doc_values::OwnedKindTracker>,
+    ops: Vec<PreparedBatchOp>,
+}
+
+enum PreparedBatchOp {
+    Delete,
+    Write {
+        analyzed: surch_index::document_index::AnalyzedDocument,
+        kinds: Vec<u8>,
+        serialized: Vec<u8>,
+    },
+}
+
 fn record_write_lock_hold(elapsed_ns: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     WRITE_LOCK_HOLDS.fetch_add(1, Relaxed);
@@ -1839,6 +1862,8 @@ impl BulkPerfCounters {
 pub struct AppState {
     #[cfg(test)]
     pub(crate) before_cache_put: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    pub(crate) before_bulk_commit: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(crate) elastic_product_compat: bool,
     store: Arc<RwLock<MemoryStore>>,
     catalog: Arc<std::sync::Mutex<()>>,
@@ -1864,6 +1889,8 @@ impl Default for AppState {
             search_cache: Arc::default(),
             #[cfg(test)]
             before_cache_put: None,
+            #[cfg(test)]
+            before_bulk_commit: None,
             search_executor: Arc::default(),
             bounded_search: false,
             phase_metrics: phase_metrics_enabled(),
@@ -3668,7 +3695,16 @@ impl InMemoryIndex {
         Arc::make_mut(&mut self.mapping).ensure_fields(source);
         let serialized =
             serde_json::to_vec(source).expect("a validated _source serialises to JSON");
-        let blob = store_source_bytes(&mut self.source_store, &serialized, source_write_mode());
+        self.upsert_document_deferred_serialized(id, &serialized, existing)
+    }
+
+    fn upsert_document_deferred_serialized(
+        &mut self,
+        id: &str,
+        serialized: &[u8],
+        existing: Option<u32>,
+    ) -> (u32, DocumentRevision) {
+        let blob = store_source_bytes(&mut self.source_store, serialized, source_write_mode());
 
         // Every write (fresh insert or overwrite) mints a new `doc_id`; old
         // `doc_id`s are never reused and are retracted from dirty overlays or
@@ -3976,6 +4012,117 @@ impl InMemoryIndex {
             self.value_kinds = value_kinds.into();
         }
         self.finish_append(documents)
+    }
+
+    /// Bulk Lot C: incremental append consuming documents already extracted
+    /// and analyzed outside the write lock under the matching
+    /// `Arc<IndexMapping>` snapshot. Checks the flush and densify budgets once
+    /// per batch, mirroring [`Self::finish_append`].
+    fn append_preanalyzed_to_index(
+        &mut self,
+        documents: Vec<(u32, surch_index::document_index::AnalyzedDocument)>,
+        value_kinds: Option<doc_values::FieldValueKinds>,
+    ) -> Result<(), RefreshError> {
+        if documents.is_empty() {
+            return Ok(());
+        }
+        self.scroll_generation = Arc::default();
+        if self.terms_finalized || self.index.active_segment_shared() {
+            Arc::make_mut(&mut self.index).resume_after_scroll();
+            self.terms_finalized = false;
+        }
+        if let Some(value_kinds) = value_kinds {
+            self.value_kinds = value_kinds.into();
+        }
+        let mut iter = documents.into_iter();
+        let mut failed_doc_ids = Vec::new();
+        while let Some((doc_id, analyzed)) = iter.next() {
+            let merge_res = {
+                #[cfg(test)]
+                let forced_err = FAIL_MERGE_PREANALYZED_AT_DOC_ID.with(|cell| {
+                    if cell.get() == Some(doc_id) {
+                        cell.set(None);
+                        Some(
+                            surch_index::document_index::DocumentIndexError::DuplicateDocId {
+                                doc_id,
+                            },
+                        )
+                    } else {
+                        None
+                    }
+                });
+                #[cfg(test)]
+                match forced_err {
+                    Some(err) => Err(err),
+                    None => Arc::get_mut(&mut self.index)
+                        .expect("private writer")
+                        .merge_preanalyzed(doc_id, analyzed),
+                }
+                #[cfg(not(test))]
+                Arc::get_mut(&mut self.index)
+                    .expect("private writer")
+                    .merge_preanalyzed(doc_id, analyzed)
+            };
+            if let Err(error) = merge_res {
+                tracing::warn!(
+                    doc_id,
+                    %error,
+                    "failed to merge preanalyzed document; falling back to in-lock path for remaining docs"
+                );
+                failed_doc_ids.push(doc_id);
+                failed_doc_ids.extend(iter.map(|(remaining_id, _)| remaining_id));
+                break;
+            }
+        }
+        if !failed_doc_ids.is_empty() {
+            let mut remaining = Vec::with_capacity(failed_doc_ids.len());
+            for &doc_id in &failed_doc_ids {
+                let Some(blob) = self.blob_for_doc_id(doc_id) else {
+                    tracing::warn!(
+                        doc_id,
+                        "missing stored _source for preanalyzed merge fallback"
+                    );
+                    continue;
+                };
+                let parsed = parse_source_blob(&blob, &self.source_store);
+                remaining.push((doc_id, indexed_fields_for_document(&parsed, &self.mapping)));
+            }
+            if !remaining.is_empty() {
+                let batch_res = Arc::get_mut(&mut self.index)
+                    .expect("private writer")
+                    .add_documents_with_mapping_deferred(remaining, &self.mapping);
+                if let Err(error) = batch_res {
+                    tracing::warn!(
+                        %error,
+                        "batch in-lock fallback failed after preanalyzed merge error; retrying per doc"
+                    );
+                    for doc_id in failed_doc_ids {
+                        let Some(blob) = self.blob_for_doc_id(doc_id) else {
+                            continue;
+                        };
+                        let parsed = parse_source_blob(&blob, &self.source_store);
+                        let doc = (doc_id, indexed_fields_for_document(&parsed, &self.mapping));
+                        if let Err(doc_error) = Arc::get_mut(&mut self.index)
+                            .expect("private writer")
+                            .add_documents_with_mapping_deferred(
+                                std::iter::once(doc),
+                                &self.mapping,
+                            )
+                        {
+                            tracing::warn!(
+                                doc_id,
+                                error = %doc_error,
+                                "per-doc in-lock fallback failed after preanalyzed merge error"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Arc::get_mut(&mut self.index)
+            .expect("private writer")
+            .maybe_flush_by_budget()?;
+        self.maybe_densify_by_budget()
     }
 
     fn finish_append(
@@ -7812,7 +7959,7 @@ impl AppState {
         mut generate_id: impl FnMut() -> String,
     ) -> Vec<DocumentWriteResult> {
         let mut has_generated_ids = false;
-        let mut written = BTreeMap::<&str, bool>::new();
+        let mut written = BTreeMap::<String, bool>::new();
         for (operation, _) in &operations {
             let (index, auto_create) = match operation {
                 DocumentWriteOperation::Index { index, .. }
@@ -7829,7 +7976,11 @@ impl AppState {
                     (index, true)
                 }
             };
-            *written.entry(index).or_default() |= auto_create;
+            if let Some(existing) = written.get_mut(index.as_str()) {
+                *existing |= auto_create;
+            } else {
+                written.insert(index.clone(), auto_create);
+            }
         }
         // Reserve explicit IDs even when their actions occur later in the batch.
         // Later requests can still address a generated ID as any document ID.
@@ -7853,8 +8004,390 @@ impl AppState {
         for index in written.keys() {
             self.bring_id_maps_to_heap(index);
         }
-        let mut store = self.write_store_for(written.keys().copied());
+
+        // Bulk Lot C: snapshot each target index's `Arc<IndexMapping>` under a
+        // short read lock, then extract, classify, analyze, and JSON-serialize
+        // `index`/`create` items in parallel on rayon outside the write lock.
+        // Any `_update`, missing index, unknown field, analysis error, or live
+        // mapping Arc change falls back whole-batch to the sequential in-lock
+        // path below.
+        let prepared_batch =
+            self.try_prepare_batch(&operations, written.keys().map(String::as_str));
+
+        #[cfg(test)]
+        if prepared_batch.is_some() {
+            if let Some(hook) = &self.before_bulk_commit {
+                hook();
+            }
+        }
+
+        let mut store = self.write_store_for(written.keys().map(String::as_str));
         let lock_started = Instant::now();
+
+        let (touched, results) = match prepared_batch {
+            Some(prepared_batch)
+                if prepared_batch.mappings.iter().all(|(index, snapshot)| {
+                    store
+                        .indices
+                        .get(index)
+                        .is_some_and(|data| Arc::ptr_eq(&data.mapping, snapshot))
+                }) =>
+            {
+                #[cfg(test)]
+                BULK_PARALLEL_PREPARE_COMMITS.with(|c| c.set(c.get() + 1));
+                Self::commit_prepared_batch(
+                    &mut store,
+                    operations,
+                    prepared_batch,
+                    explicit_ids,
+                    &mut generate_id,
+                )
+            }
+            _ => {
+                #[cfg(test)]
+                BULK_IN_LOCK_FALLBACKS.with(|c| c.set(c.get() + 1));
+                Self::apply_document_write_batch_in_lock(
+                    &mut store,
+                    operations,
+                    written,
+                    explicit_ids,
+                    &mut generate_id,
+                )
+            }
+        };
+        drop(store);
+        record_write_lock_hold(lock_started.elapsed().as_nanos() as u64);
+        for index in &touched {
+            self.invalidate_search_cache(index);
+            // Lot 1.6: skip `refresh_memory_gauges` between bulk
+            // chunks. Calling it here would force the FST to
+            // materialize after every `_bulk` POST (because the
+            // postings accounting walks the dictionary), which is
+            // exactly the per-chunk rebuild cost this lot is meant
+            // to eliminate. The gauges are refreshed at the next
+            // `/_surch/stats` query, the next `_refresh`, or any
+            // single-doc PUT/DELETE — all of which call
+            // `ensure_terms_ready` and then re-snapshot accurate
+            // numbers. The bench scenario (21 `_bulk` POSTs followed
+            // by one `_refresh`) sees one materialize total instead
+            // of 21.
+        }
+
+        results
+    }
+
+    /// Bulk Lot C: off-lock parallel prepare for a batch whose targets all
+    /// exist and whose items are `index`/`create`/`delete` with every field
+    /// already present in the target index's snapshotted `Arc<IndexMapping>`.
+    /// Returns `None` to trigger whole-batch in-lock fallback.
+    fn try_prepare_batch<'a>(
+        &self,
+        operations: &[(DocumentWriteOperation, Option<ConditionalWrite>)],
+        target_indices: impl IntoIterator<Item = &'a str>,
+    ) -> Option<PreparedWriteBatch> {
+        if operations.is_empty() {
+            return None;
+        }
+        if operations
+            .iter()
+            .any(|(op, _)| matches!(op, DocumentWriteOperation::Update { .. }))
+        {
+            return None;
+        }
+        let mappings: BTreeMap<String, Arc<IndexMapping>> = {
+            let store = self
+                .store
+                .read()
+                .expect("in-memory API state lock should not be poisoned");
+            let mut map = BTreeMap::new();
+            for index in target_indices {
+                let data = store.indices.get(index)?;
+                map.insert(index.to_owned(), Arc::clone(&data.mapping));
+            }
+            map
+        };
+        // Fast pre-check before spawning rayon work: any unknown field forces
+        // whole-batch fallback so intra-batch `ensure_fields` stays sequential.
+        for (operation, _) in operations {
+            let (index, source) = match operation {
+                DocumentWriteOperation::Index { index, source, .. }
+                | DocumentWriteOperation::Create { index, source, .. }
+                | DocumentWriteOperation::CreateWithGeneratedId { index, source } => {
+                    (index, source)
+                }
+                DocumentWriteOperation::Delete { .. } => continue,
+                DocumentWriteOperation::Update { .. } => return None,
+            };
+            let mapping = mappings.get(index)?;
+            if let Some(object) = source.as_object() {
+                if !object.keys().all(|field| mapping.has_field(field)) {
+                    return None;
+                }
+            }
+        }
+        let trackers: BTreeMap<String, doc_values::OwnedKindTracker> = mappings
+            .iter()
+            .map(|(index, mapping)| (index.clone(), doc_values::OwnedKindTracker::new(mapping)))
+            .collect();
+        let ops = operations
+            .par_iter()
+            .map(|(operation, _)| {
+                let (index, source) = match operation {
+                    DocumentWriteOperation::Index { index, source, .. }
+                    | DocumentWriteOperation::Create { index, source, .. }
+                    | DocumentWriteOperation::CreateWithGeneratedId { index, source } => {
+                        (index, source)
+                    }
+                    DocumentWriteOperation::Delete { .. } => {
+                        return Some(PreparedBatchOp::Delete);
+                    }
+                    DocumentWriteOperation::Update { .. } => return None,
+                };
+                let mapping = mappings.get(index)?;
+                let tracker = trackers.get(index)?;
+                let fields = indexed_fields_for_document(source, mapping);
+                let analyzed =
+                    surch_index::document_index::analyze_document(&fields, mapping).ok()?;
+                let kinds = tracker.classify_bits(source);
+                let serialized =
+                    serde_json::to_vec(source).expect("a validated _source serialises to JSON");
+                Some(PreparedBatchOp::Write {
+                    analyzed,
+                    kinds,
+                    serialized,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+
+        Some(PreparedWriteBatch {
+            mappings,
+            trackers,
+            ops,
+        })
+    }
+
+    fn commit_prepared_batch(
+        store: &mut StoreWrite<'_>,
+        operations: Vec<(DocumentWriteOperation, Option<ConditionalWrite>)>,
+        prepared_batch: PreparedWriteBatch,
+        explicit_ids: HashMap<String, HashSet<String>>,
+        generate_id: &mut impl FnMut() -> String,
+    ) -> (BTreeSet<String>, Vec<DocumentWriteResult>) {
+        struct PendingIndexDocs {
+            documents: Vec<(u32, surch_index::document_index::AnalyzedDocument, Vec<u8>)>,
+            minted: HashSet<u32>,
+            superseded: HashSet<u32>,
+            tombstone_ids: Vec<u32>,
+        }
+        let mut touched = BTreeSet::new();
+        let mut pending_per_index: BTreeMap<String, PendingIndexDocs> = BTreeMap::new();
+        let mut results = Vec::with_capacity(operations.len());
+        let PreparedWriteBatch {
+            mappings: _,
+            trackers,
+            ops,
+        } = prepared_batch;
+
+        for ((operation, condition), prepared_op) in operations.into_iter().zip(ops) {
+            let operation = match operation {
+                DocumentWriteOperation::CreateWithGeneratedId { index, source } => {
+                    let existing = store.indices.get(&index);
+                    let reserved = explicit_ids.get(&index);
+                    let id = loop {
+                        let candidate = generate_id();
+                        if !existing.is_some_and(|data| data.has_document(&candidate))
+                            && !reserved.is_some_and(|ids| ids.contains(&candidate))
+                        {
+                            break candidate;
+                        }
+                    };
+                    DocumentWriteOperation::Create { index, id, source }
+                }
+                operation => operation,
+            };
+            let create = matches!(operation, DocumentWriteOperation::Create { .. });
+            let (index, id) = match operation {
+                DocumentWriteOperation::Index { index, id, .. }
+                | DocumentWriteOperation::Create { index, id, .. } => (index, id),
+                DocumentWriteOperation::Delete { index, id } => {
+                    let Some(data) = store.indices.get_mut(&index) else {
+                        results.push(DocumentWriteResult::Failed {
+                            index,
+                            id,
+                            error: DocumentWriteError::IndexMissing,
+                        });
+                        continue;
+                    };
+                    let existing = data.resolve_uid(&id);
+                    if let Some(condition) = condition {
+                        let current = existing.map(|doc_id| data.write_history.revision(doc_id));
+                        if !condition.is_satisfied_by(current) {
+                            results.push(DocumentWriteResult::Failed {
+                                index,
+                                id,
+                                error: DocumentWriteError::SequenceConflict {
+                                    required: condition,
+                                    current,
+                                },
+                            });
+                            continue;
+                        }
+                    }
+                    let revision = data.write_history.record_delete(id.clone(), existing);
+                    let outcome = if let Some(doc_id) = existing {
+                        data.delete_document_deferred(&id, doc_id);
+                        touched.insert(index.clone());
+                        let pending = pending_per_index.entry(index.clone()).or_insert_with(|| {
+                            PendingIndexDocs {
+                                documents: Vec::new(),
+                                minted: HashSet::new(),
+                                superseded: HashSet::new(),
+                                tombstone_ids: Vec::new(),
+                            }
+                        });
+                        if pending.minted.remove(&doc_id) {
+                            pending.superseded.insert(doc_id);
+                        } else {
+                            pending.tombstone_ids.push(doc_id);
+                        }
+                        DocumentWriteOutcome::Deleted
+                    } else {
+                        DocumentWriteOutcome::NotFound
+                    };
+                    results.push(DocumentWriteResult::Applied {
+                        index,
+                        id,
+                        outcome,
+                        revision,
+                    });
+                    continue;
+                }
+                DocumentWriteOperation::Update { .. }
+                | DocumentWriteOperation::CreateWithGeneratedId { .. } => {
+                    unreachable!("prepared batches contain only index/create/delete")
+                }
+            };
+            let PreparedBatchOp::Write {
+                analyzed,
+                kinds,
+                serialized,
+            } = prepared_op
+            else {
+                unreachable!("write operation paired with prepared write payload")
+            };
+            let Some(data) = store.indices.get_mut(&index) else {
+                results.push(DocumentWriteResult::Failed {
+                    index,
+                    id,
+                    error: DocumentWriteError::IndexMissing,
+                });
+                continue;
+            };
+            let existing = data.resolve_uid(&id);
+            if let Some(condition) = condition {
+                let current = existing.map(|doc_id| data.write_history.revision(doc_id));
+                if !condition.is_satisfied_by(current) {
+                    results.push(DocumentWriteResult::Failed {
+                        index,
+                        id,
+                        error: DocumentWriteError::SequenceConflict {
+                            required: condition,
+                            current,
+                        },
+                    });
+                    continue;
+                }
+            }
+            if let (true, Some(doc_id)) = (create, existing) {
+                let version = data.write_history.revision(doc_id).version;
+                results.push(DocumentWriteResult::Failed {
+                    index,
+                    id,
+                    error: DocumentWriteError::VersionConflict { version },
+                });
+                continue;
+            }
+            let (doc_id, revision) =
+                data.upsert_document_deferred_serialized(&id, &serialized, existing);
+            touched.insert(index.clone());
+            let pending =
+                pending_per_index
+                    .entry(index.clone())
+                    .or_insert_with(|| PendingIndexDocs {
+                        documents: Vec::new(),
+                        minted: HashSet::new(),
+                        superseded: HashSet::new(),
+                        tombstone_ids: Vec::new(),
+                    });
+            let outcome = if let Some(old_doc_id) = existing {
+                if pending.minted.remove(&old_doc_id) {
+                    pending.superseded.insert(old_doc_id);
+                } else {
+                    pending.tombstone_ids.push(old_doc_id);
+                }
+                DocumentWriteOutcome::Updated
+            } else {
+                DocumentWriteOutcome::Created
+            };
+            pending.documents.push((doc_id, analyzed, kinds));
+            pending.minted.insert(doc_id);
+            results.push(DocumentWriteResult::Applied {
+                index,
+                id,
+                outcome,
+                revision,
+            });
+        }
+
+        for index in &touched {
+            if let Some(data) = store.indices.get_mut(index) {
+                if let Some(mut pending) = pending_per_index.remove(index) {
+                    if !pending.tombstone_ids.is_empty() {
+                        data.tombstone_index_docs(&pending.tombstone_ids);
+                    }
+                    // Merge value-kind bits for every write in the batch
+                    // (including intra-batch superseded docs) before retaining
+                    // survivors, matching `apply_document_write_batch_in_lock`
+                    // which classifies at upsert time.
+                    let value_kinds = trackers.get(index).and_then(|tracker| {
+                        if tracker.is_empty() {
+                            return None;
+                        }
+                        let mut vk = (*data.value_kinds).clone();
+                        for (_, _, kinds) in &pending.documents {
+                            tracker.merge_bits(&mut vk, kinds);
+                        }
+                        Some(vk)
+                    });
+                    if !pending.superseded.is_empty() {
+                        pending
+                            .documents
+                            .retain(|(doc_id, _, _)| !pending.superseded.contains(doc_id));
+                    }
+                    if !pending.documents.is_empty() {
+                        let docs = pending
+                            .documents
+                            .into_iter()
+                            .map(|(doc_id, analyzed, _)| (doc_id, analyzed))
+                            .collect();
+                        if let Err(error) = data.append_preanalyzed_to_index(docs, value_kinds) {
+                            tracing::warn!(%index, %error, "bulk compaction deferred");
+                        }
+                    }
+                }
+            }
+        }
+
+        (touched, results)
+    }
+
+    fn apply_document_write_batch_in_lock(
+        store: &mut StoreWrite<'_>,
+        operations: Vec<(DocumentWriteOperation, Option<ConditionalWrite>)>,
+        written: BTreeMap<String, bool>,
+        explicit_ids: HashMap<String, HashSet<String>>,
+        generate_id: &mut impl FnMut() -> String,
+    ) -> (BTreeSet<String>, Vec<DocumentWriteResult>) {
         // Elasticsearch creates the batch's write targets before dispatching
         // items. A delete alone cannot create an index, but a delete preceding
         // an index/create (or an upserting update) in that same index gets a
@@ -7862,8 +8395,8 @@ impl AppState {
         for (index, auto_create) in written {
             if auto_create {
                 create_index_if_missing(
-                    &mut store,
-                    index,
+                    store,
+                    &index,
                     IndexMapping::default(),
                     Value::Object(Default::default()),
                     BTreeMap::new(),
@@ -8129,25 +8662,8 @@ impl AppState {
                 }
             }
         }
-        drop(store);
-        record_write_lock_hold(lock_started.elapsed().as_nanos() as u64);
-        for index in &touched {
-            self.invalidate_search_cache(index);
-            // Lot 1.6: skip `refresh_memory_gauges` between bulk
-            // chunks. Calling it here would force the FST to
-            // materialize after every `_bulk` POST (because the
-            // postings accounting walks the dictionary), which is
-            // exactly the per-chunk rebuild cost this lot is meant
-            // to eliminate. The gauges are refreshed at the next
-            // `/_surch/stats` query, the next `_refresh`, or any
-            // single-doc PUT/DELETE — all of which call
-            // `ensure_terms_ready` and then re-snapshot accurate
-            // numbers. The bench scenario (21 `_bulk` POSTs followed
-            // by one `_refresh`) sees one materialize total instead
-            // of 21.
-        }
 
-        results
+        (touched, results)
     }
 
     pub fn count(&self, index: &str) -> u64 {
@@ -13556,5 +14072,348 @@ mod publication_tests {
         let (_, _, _, heap_docs) = disk.to_heap().expect("to_heap with stale CSR spans");
         assert_eq!(heap_docs.len(), upsert_idx.next_doc_id as usize);
         let _ = std::fs::remove_file(&ids_path);
+    }
+
+    #[test]
+    fn bulk_lot_c_mapping_change_hook_forces_fallback_and_reanalyzes() {
+        let mut initial = IndexMapping::new();
+        initial.set_field_mapping("name", FieldMapping::new(FieldType::Keyword, None));
+        let mut state = AppState::default();
+        state.create_index(
+            "hook-idx",
+            Some(initial),
+            serde_json::json!({}),
+            BTreeMap::new(),
+        );
+
+        // Install a test hook that fires strictly between off-lock prepare
+        // and write-lock commit, changing `name` from keyword to text.
+        let hook_state = state.clone();
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fired_clone = Arc::clone(&fired);
+        state.before_bulk_commit = Some(Arc::new(move || {
+            fired_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+            let mut updated = IndexMapping::new();
+            updated.set_field_mapping(
+                "name",
+                FieldMapping::new(FieldType::Text, Some(AnalyzerName::Standard)),
+            );
+            hook_state.set_mapping("hook-idx", updated);
+        }));
+
+        let fallbacks_before = BULK_IN_LOCK_FALLBACKS.with(|c| c.get());
+        let results = state.apply_document_writes(vec![
+            DocumentWriteOperation::Index {
+                index: "hook-idx".to_owned(),
+                id: "1".to_owned(),
+                source: serde_json::json!({ "name": "Jean Dupont" }),
+            },
+            DocumentWriteOperation::Index {
+                index: "hook-idx".to_owned(),
+                id: "2".to_owned(),
+                source: serde_json::json!({ "name": "Marie Curie" }),
+            },
+        ]);
+        assert!(fired.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(results.len(), 2);
+        let fallbacks_after = BULK_IN_LOCK_FALLBACKS.with(|c| c.get());
+        assert_eq!(
+            fallbacks_after,
+            fallbacks_before + 1,
+            "mapping Arc change between prepare and commit must trigger in-lock fallback"
+        );
+
+        // Must be analyzed under the NEW text mapping (tokenized lowercase),
+        // not the stale keyword snapshot ("Jean Dupont").
+        state.ensure_terms_ready("hook-idx");
+        let hits = state
+            .store
+            .read()
+            .unwrap()
+            .indices
+            .get("hook-idx")
+            .unwrap()
+            .term_hits("name", "dupont");
+        assert_eq!(hits, vec!["1".to_owned()]);
+    }
+
+    #[test]
+    fn bulk_lot_c_paths_dispatch_expected_fast_and_fallback_routes() {
+        let mut mapping = IndexMapping::new();
+        mapping.set_field_mapping("name", FieldMapping::new(FieldType::Text, None));
+        let state = AppState::default();
+        state.create_index(
+            "route-idx",
+            Some(mapping),
+            serde_json::json!({}),
+            BTreeMap::new(),
+        );
+
+        let fast0 = BULK_PARALLEL_PREPARE_COMMITS.with(|c| c.get());
+        let fb0 = BULK_IN_LOCK_FALLBACKS.with(|c| c.get());
+
+        // Known fields -> parallel prepare fast path.
+        let _ = state.apply_document_writes(vec![
+            DocumentWriteOperation::Index {
+                index: "route-idx".to_owned(),
+                id: "1".to_owned(),
+                source: serde_json::json!({ "name": "alpha" }),
+            },
+            DocumentWriteOperation::Create {
+                index: "route-idx".to_owned(),
+                id: "2".to_owned(),
+                source: serde_json::json!({ "name": "beta" }),
+            },
+        ]);
+        assert_eq!(
+            BULK_PARALLEL_PREPARE_COMMITS.with(|c| c.get()),
+            fast0 + 1,
+            "known-field batch must use parallel prepare path"
+        );
+        assert_eq!(BULK_IN_LOCK_FALLBACKS.with(|c| c.get()), fb0);
+
+        // Unknown field -> whole-batch in-lock fallback.
+        let _ = state.apply_document_writes(vec![
+            DocumentWriteOperation::Index {
+                index: "route-idx".to_owned(),
+                id: "3".to_owned(),
+                source: serde_json::json!({ "name": "gamma" }),
+            },
+            DocumentWriteOperation::Index {
+                index: "route-idx".to_owned(),
+                id: "4".to_owned(),
+                source: serde_json::json!({ "name": "delta", "extra": 42 }),
+            },
+        ]);
+        assert_eq!(
+            BULK_IN_LOCK_FALLBACKS.with(|c| c.get()),
+            fb0 + 1,
+            "unknown field must trigger in-lock fallback"
+        );
+
+        // `_update` -> whole-batch in-lock fallback.
+        let _ = state.apply_document_writes(vec![DocumentWriteOperation::Update {
+            index: "route-idx".to_owned(),
+            id: "1".to_owned(),
+            change: DocumentUpdate {
+                doc: serde_json::json!({ "name": "alpha updated" })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                upsert: None,
+                doc_as_upsert: false,
+                detect_noop: false,
+            },
+        }]);
+        assert_eq!(
+            BULK_IN_LOCK_FALLBACKS.with(|c| c.get()),
+            fb0 + 2,
+            "_update batch must trigger in-lock fallback"
+        );
+
+        assert_eq!(state.count("route-idx"), 4);
+    }
+
+    #[test]
+    fn bulk_lot_c_merge_preanalyzed_error_mid_batch_falls_back_for_remaining_docs() {
+        let mut mapping = IndexMapping::new();
+        mapping.set_field_mapping(
+            "title",
+            FieldMapping::new(FieldType::Text, Some(AnalyzerName::Standard)),
+        );
+        mapping.set_field_mapping("tag", FieldMapping::new(FieldType::Keyword, None));
+        let state = AppState::default();
+        state.create_index(
+            "merge-err-idx",
+            Some(mapping),
+            serde_json::json!({}),
+            BTreeMap::new(),
+        );
+
+        let fast0 = BULK_PARALLEL_PREPARE_COMMITS.with(|c| c.get());
+        FAIL_MERGE_PREANALYZED_AT_DOC_ID.with(|c| c.set(Some(2)));
+
+        let ops = (0..5)
+            .map(|i| DocumentWriteOperation::Index {
+                index: "merge-err-idx".to_owned(),
+                id: format!("d{i}"),
+                source: serde_json::json!({
+                    "title": format!("tok{i}"),
+                    "tag": format!("k{i}"),
+                }),
+            })
+            .collect();
+        let results = state.apply_document_writes(ops);
+
+        assert_eq!(
+            BULK_PARALLEL_PREPARE_COMMITS.with(|c| c.get()),
+            fast0 + 1,
+            "batch must enter the parallel prepare path"
+        );
+        assert_eq!(
+            FAIL_MERGE_PREANALYZED_AT_DOC_ID.with(|c| c.get()),
+            None,
+            "mid-batch merge error hook must have fired"
+        );
+        assert_eq!(results.len(), 5);
+        for (i, res) in results.iter().enumerate() {
+            assert!(
+                matches!(
+                    res,
+                    DocumentWriteResult::Applied {
+                        id,
+                        outcome: DocumentWriteOutcome::Created,
+                        ..
+                    } if id == &format!("d{i}")
+                ),
+                "unexpected result for doc {i}: {res:?}"
+            );
+        }
+        assert_eq!(state.count("merge-err-idx"), 5);
+
+        state.ensure_terms_ready("merge-err-idx");
+        let store = state.store.read().unwrap();
+        let data = store.indices.get("merge-err-idx").unwrap();
+        for i in 0..5 {
+            assert_eq!(
+                data.term_hits("title", &format!("tok{i}")),
+                vec![format!("d{i}")],
+                "doc d{i} must be searchable by title after mid-batch fallback"
+            );
+            assert_eq!(
+                data.term_hits("tag", &format!("k{i}")),
+                vec![format!("d{i}")],
+                "doc d{i} must be searchable by tag after mid-batch fallback"
+            );
+        }
+    }
+
+    #[test]
+    fn bulk_lot_c_value_kinds_parity_on_intra_batch_kind_change() {
+        fn make_mapping() -> IndexMapping {
+            let mut mapping = IndexMapping::new();
+            mapping.set_field_mapping(
+                "title",
+                FieldMapping::new(FieldType::Text, Some(AnalyzerName::Standard)),
+            );
+            mapping.set_field_mapping("tag", FieldMapping::new(FieldType::Keyword, None));
+            mapping
+        }
+
+        let make_overwrite_batch = |index: &str| {
+            vec![
+                DocumentWriteOperation::Index {
+                    index: index.to_owned(),
+                    id: "same".to_owned(),
+                    source: serde_json::json!({ "title": "first", "tag": "alpha" }),
+                },
+                DocumentWriteOperation::Index {
+                    index: index.to_owned(),
+                    id: "same".to_owned(),
+                    source: serde_json::json!({ "title": "second", "tag": 42 }),
+                },
+            ]
+        };
+
+        let prep_state = AppState::default();
+        prep_state.create_index(
+            "vk-prep",
+            Some(make_mapping()),
+            serde_json::json!({}),
+            BTreeMap::new(),
+        );
+        let fast0 = BULK_PARALLEL_PREPARE_COMMITS.with(|c| c.get());
+        let _ = prep_state.apply_document_writes(make_overwrite_batch("vk-prep"));
+        assert_eq!(
+            BULK_PARALLEL_PREPARE_COMMITS.with(|c| c.get()),
+            fast0 + 1,
+            "prepared state must take the fast path"
+        );
+
+        let mut fb_state = AppState::default();
+        fb_state.create_index(
+            "vk-fb",
+            Some(make_mapping()),
+            serde_json::json!({}),
+            BTreeMap::new(),
+        );
+        let hook_state = fb_state.clone();
+        fb_state.before_bulk_commit = Some(Arc::new(move || {
+            // Swap in an identical mapping Arc so `Arc::ptr_eq` fails and the
+            // exact same batch runs through `apply_document_write_batch_in_lock`.
+            hook_state.set_mapping("vk-fb", make_mapping());
+        }));
+        let fb0 = BULK_IN_LOCK_FALLBACKS.with(|c| c.get());
+        let _ = fb_state.apply_document_writes(make_overwrite_batch("vk-fb"));
+        assert_eq!(
+            BULK_IN_LOCK_FALLBACKS.with(|c| c.get()),
+            fb0 + 1,
+            "fallback state must take the in-lock fallback path"
+        );
+
+        let prep_store = prep_state.store.read().unwrap();
+        let prep_vk = &prep_store.indices.get("vk-prep").unwrap().value_kinds;
+        let fb_store = fb_state.store.read().unwrap();
+        let fb_vk = &fb_store.indices.get("vk-fb").unwrap().value_kinds;
+        assert_eq!(prep_vk.is_unknown(), fb_vk.is_unknown());
+        assert_eq!(prep_vk.by_field(), fb_vk.by_field());
+        assert_eq!(prep_vk.kind("tag"), None);
+        assert_eq!(fb_vk.kind("tag"), None);
+        drop(prep_store);
+        drop(fb_store);
+
+        // Also verify parity when an intra-batch write is deleted before commit
+        // (all docs superseded, leaving nothing to append).
+        let make_delete_batch = |index: &str| {
+            vec![
+                DocumentWriteOperation::Index {
+                    index: index.to_owned(),
+                    id: "ephemeral".to_owned(),
+                    source: serde_json::json!({ "title": "gone", "tag": "temp" }),
+                },
+                DocumentWriteOperation::Delete {
+                    index: index.to_owned(),
+                    id: "ephemeral".to_owned(),
+                },
+            ]
+        };
+        let prep_del = AppState::default();
+        prep_del.create_index(
+            "vk-del-prep",
+            Some(make_mapping()),
+            serde_json::json!({}),
+            BTreeMap::new(),
+        );
+        let _ = prep_del.apply_document_writes(make_delete_batch("vk-del-prep"));
+
+        let mut fb_del = AppState::default();
+        fb_del.create_index(
+            "vk-del-fb",
+            Some(make_mapping()),
+            serde_json::json!({}),
+            BTreeMap::new(),
+        );
+        let hook_del = fb_del.clone();
+        fb_del.before_bulk_commit = Some(Arc::new(move || {
+            hook_del.set_mapping("vk-del-fb", make_mapping());
+        }));
+        let _ = fb_del.apply_document_writes(make_delete_batch("vk-del-fb"));
+
+        let prep_del_store = prep_del.store.read().unwrap();
+        let fb_del_store = fb_del.store.read().unwrap();
+        assert_eq!(
+            prep_del_store
+                .indices
+                .get("vk-del-prep")
+                .unwrap()
+                .value_kinds
+                .by_field(),
+            fb_del_store
+                .indices
+                .get("vk-del-fb")
+                .unwrap()
+                .value_kinds
+                .by_field(),
+        );
     }
 }

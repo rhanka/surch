@@ -3154,12 +3154,14 @@ impl DocumentIndex {
         // merge into the shared `postings_builder`/side-tables stays serial.
         // Document order is preserved by `collect`, so the postings are
         // byte-identical to the previous serial path (parity-preserving).
-        let analyzed: Vec<AnalyzedDocument> = documents
+        let analyzed: Vec<(u32, AnalyzedDocument)> = documents
             .into_par_iter()
-            .map(|(doc_id, fields)| analyze_document(doc_id, &fields, mapping))
-            .collect();
-        for document in analyzed {
-            self.merge_analyzed(document)?;
+            .map(|(doc_id, fields)| {
+                analyze_document(&fields, mapping).map(|analyzed| (doc_id, analyzed))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for (doc_id, document) in analyzed {
+            self.merge_analyzed(doc_id, document)?;
         }
 
         if defer_terms_build {
@@ -5024,9 +5026,27 @@ impl DocumentIndex {
     /// with budget flush unset the active segment's `doc_base` is always
     /// `0`, so `local_doc_id == doc_id` and every write below is
     /// byte-for-byte the S1 behaviour.
-    fn merge_analyzed(&mut self, document: AnalyzedDocument) -> Result<()> {
+    /// Merge one pre-analyzed document under `doc_id` into the active segment,
+    /// deferring term-dictionary materialization until [`Self::materialize_terms`].
+    ///
+    /// Duplicate checks run here against the active segment's range and live
+    /// bitset before any mutation so a rejected `doc_id` leaves the index intact.
+    pub fn merge_preanalyzed(&mut self, doc_id: u32, document: AnalyzedDocument) -> Result<()> {
+        let active = self.active_segment();
+        let is_duplicate = match doc_id.checked_sub(active.doc_base) {
+            None => true,
+            Some(local) => active.live_docs.contains(local),
+        };
+        if is_duplicate {
+            return Err(DocumentIndexError::DuplicateDocId { doc_id });
+        }
+        self.merge_analyzed(doc_id, document)?;
+        self.terms_dirty = true;
+        Ok(())
+    }
+
+    fn merge_analyzed(&mut self, doc_id: u32, document: AnalyzedDocument) -> Result<()> {
         self.materialize_prefix_postings()?;
-        let doc_id = document.doc_id;
         let local_doc_id = doc_id.checked_sub(self.active_segment().doc_base).expect(
             "doc_id must be >= the active segment's doc_base (monotonic, \
                  non-reused doc_id invariant)",
@@ -6166,9 +6186,10 @@ fn tracing_log_segment_merge(
 /// sub-field it is the leading token. `None` when the value analyzed to no
 /// tokens (empty / whitespace-only source).
 /// Pure, off-lock analysis output for one document. Produced in parallel by
-/// [`analyze_document`] and merged serially by `DocumentIndex::merge_analyzed`.
-struct AnalyzedDocument {
-    doc_id: u32,
+/// [`analyze_document`] and merged serially by
+/// [`DocumentIndex::merge_preanalyzed`].
+#[derive(Debug, Clone)]
+pub struct AnalyzedDocument {
     /// Main + sub-field postings: `(field path, term, positions)`.
     postings: Vec<(String, String, Vec<u32>)>,
     /// `index_prefixes` fan-out: `(field, prefix)`.
@@ -6180,15 +6201,20 @@ struct AnalyzedDocument {
 }
 
 /// Analyze one document into an [`AnalyzedDocument`] without touching any shared
-/// index state — a pure function of `(doc, mapping)`, so it runs in parallel
-/// across documents. Mirrors the previous serial `add_validated_document`
-/// exactly (same tokens, prefix fan-out, sub-field projections); only the
-/// execution is parallelized, the merged index is byte-identical.
-fn analyze_document(
-    doc_id: u32,
+/// index state — a pure function of `(fields, mapping)`, so it runs in parallel
+/// across documents and outside the store write lock. Mirrors the previous
+/// serial `add_validated_document` exactly (same tokens, prefix fan-out,
+/// sub-field projections).
+pub fn analyze_document(
     fields: &[(String, String)],
     mapping: &IndexMapping,
-) -> AnalyzedDocument {
+) -> Result<AnalyzedDocument> {
+    for (name, _) in fields {
+        if name.trim().is_empty() {
+            return Err(DocumentIndexError::EmptyFieldName);
+        }
+    }
+
     let mut field_lengths = BTreeMap::<String, (u64, bool)>::new();
     let mut postings: Vec<(String, String, Vec<u32>)> = Vec::new();
     let mut prefixes: Vec<(String, String)> = Vec::new();
@@ -6298,13 +6324,12 @@ fn analyze_document(
         .map(|(field, (doc_len, norms_enabled))| (field, doc_len, norms_enabled))
         .collect();
 
-    AnalyzedDocument {
-        doc_id,
+    Ok(AnalyzedDocument {
         postings,
         prefixes,
         subfield_values,
         field_lengths,
-    }
+    })
 }
 
 fn lowest_position_term(analyzed: &BTreeMap<String, Vec<u32>>) -> Option<String> {
@@ -9024,5 +9049,46 @@ mod tests {
         // Doc 1 is untouched.
         index.tombstone_docs(&[1]);
         assert_eq!(index.live_doc_count(), 0);
+    }
+
+    #[test]
+    fn analyze_document_and_merge_preanalyzed_match_and_guard_errors() {
+        let mut mapping = IndexMapping::new();
+        mapping.set_field_mapping(
+            "title",
+            FieldMapping::new(FieldType::Text, Some(AnalyzerName::Standard)),
+        );
+        mapping.set_field_mapping("tag", FieldMapping::new(FieldType::Keyword, None));
+
+        // Empty field name rejected before analysis touches any index.
+        let empty = vec![("  ".to_owned(), "oops".to_owned())];
+        assert!(matches!(
+            analyze_document(&empty, &mapping),
+            Err(DocumentIndexError::EmptyFieldName)
+        ));
+
+        let fields = vec![
+            ("title".to_owned(), "Hello Rust World".to_owned()),
+            ("tag".to_owned(), "alpha".to_owned()),
+        ];
+        let analyzed = analyze_document(&fields, &mapping).expect("valid document");
+
+        let mut index = DocumentIndex::new();
+        index
+            .merge_preanalyzed(0, analyzed.clone())
+            .expect("first merge succeeds");
+        assert!(index.terms_dirty());
+        index.materialize_terms();
+        assert_eq!(index.live_doc_count(), 1);
+        assert_eq!(index.term_doc_ids("title", "rust"), vec![0]);
+        assert_eq!(index.term_doc_ids("tag", "alpha"), vec![0]);
+
+        // Duplicate doc_id rejected without mutating index state.
+        assert!(matches!(
+            index.merge_preanalyzed(0, analyzed),
+            Err(DocumentIndexError::DuplicateDocId { doc_id: 0 })
+        ));
+        assert_eq!(index.live_doc_count(), 1);
+        assert_eq!(index.term_doc_ids("title", "rust"), vec![0]);
     }
 }
