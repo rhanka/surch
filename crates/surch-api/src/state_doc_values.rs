@@ -209,6 +209,34 @@ impl OwnedKindTracker {
         self.fields.is_empty()
     }
 
+    pub(crate) fn classify_bits(&self, source: &Value) -> Vec<u8> {
+        if self.fields.is_empty() {
+            return Vec::new();
+        }
+        let Some(object) = source.as_object() else {
+            return vec![0; self.fields.len()];
+        };
+        self.fields
+            .iter()
+            .map(|(name, analyzer, normalized, ignore_above)| {
+                classify_field_value(
+                    object.get(name.as_str()),
+                    analyzer,
+                    *normalized,
+                    *ignore_above,
+                )
+            })
+            .collect()
+    }
+
+    pub(crate) fn merge_bits(&self, dst: &mut FieldValueKinds, bits: &[u8]) {
+        for ((name, _, _, _), &bit) in self.fields.iter().zip(bits) {
+            if bit != 0 {
+                *dst.by_field.entry(name.clone()).or_insert(0) |= bit;
+            }
+        }
+    }
+
     pub(crate) fn classify_into(&self, source: &Value, dst: &mut FieldValueKinds) {
         if self.fields.is_empty() {
             return;

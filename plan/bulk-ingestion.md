@@ -38,11 +38,11 @@ Unblock matchID's monthly dataprep concurrent `_bulk` workload (30 concurrent wr
 - [x] Run `apply_bulk_operations` inside `tokio::task::spawn_blocking` from both stateful bulk handlers (`60a7ce1`).
 - [x] Tests: `char_filter` fast/slow parity property test and escaped-`$` test, mixed bulk parity test (`fresh + update + delete + _update + dynamic new field mid-batch`), and concurrent smoke test (8 tasks x 50 bulks, exact count) (`60a7ce1`).
 
-### Lot 2 — Parallel prepare outside the lock; short serial commit
-- [ ] Split `DocumentIndex::add_documents_with_mapping_internal` into pure analysis and `merge_preanalyzed`.
-- [ ] Snapshot `Arc<IndexMapping>` per target index under short `store.read()`, run extract + classify + `analyze_document` in parallel outside the write lock, and commit sequentially in body order under `store.write()`.
-- [ ] Conservative whole-batch fallback for `_update`, unknown fields, missing index, or changed mapping `Arc`.
-- [ ] Mapping-evolution matrix tests and 30-writer x 200-bulk + 4-searcher stress test.
+### Lot 2 (Lot C) — Parallel prepare outside the lock; short serial commit (`bulk-lot-c`)
+- [x] Split `DocumentIndex::add_documents_with_mapping_internal` into pure `pub fn analyze_document(fields, mapping) -> Result<AnalyzedDocument>` (no `doc_id` yet, rejects empty field name) and `pub fn merge_preanalyzed(&mut self, doc_id, AnalyzedDocument) -> Result<()>` (duplicate check + `terms_dirty = true` at commit).
+- [x] Snapshot `Arc<IndexMapping>` per target index under short `store.read()`, run extract + `OwnedKindTracker::classify_bits` + `analyze_document` + `serde_json::to_vec` in parallel on rayon outside the write lock, and commit in body order under `store.write()` (`upsert_document_deferred_serialized`, Lot B tombstones/appends/intra-batch dedup, `value_kinds` merged for surviving docs, budgets checked once per batch).
+- [x] Conservative whole-batch in-lock fallback (`apply_document_write_batch_in_lock`) for `_update`, unknown field (fast pre-check before rayon), missing index, analysis error, or live mapping `Arc` pointer inequality under `store.write()`.
+- [x] Unit + integration tests: `analyze_document_and_merge_preanalyzed_match_and_guard_errors`, `bulk_lot_c_mapping_change_hook_forces_fallback_and_reanalyzes` (`#[cfg(test)] before_bulk_commit` hook), `bulk_lot_c_paths_dispatch_expected_fast_and_fallback_routes`, `tests/bulk_lot_c.rs` (mapping-evolution at doc 0/250, concurrent dynamic-field batches, `_update` fallback parity, and 30-writer x 200-bulk + 4-searcher stress with exact `_count` and sampled GET sweep).
 
 ### Lot 3 (Lot B) — Tombstone overwrites and deletes; `rebuild_index` off the write path (`bulk-lot-b`)
 - [x] Symmetric `WriteHistory::record_overwrite(id, old, new)` releasing `old`'s insert step and counting `new` under the current offset, plus brute-force oracle + framed encode/decode round-trip property test (`9df2840`).
@@ -144,6 +144,46 @@ Gate verdicts (vs `< 133 docs/s` timeout before Lot B at 1% duplicates):
 - `retry p50 <= 1.2x fresh`: PASS (`pre=0.85x / post=0.89x` at 0%, `pre=0.94x / post=1.11x` at 1%).
 - `exact count`: PASS (`1,000,000` at 0%, `990,005` at 1%, asserted in-bench).
 
+### Lot C (`bulk-lot-c`) `bulk_bench` production-env gate (`--mapping dataprep --docs 1000000 --data-dir $PWD/.tmp/bench`)
+
+Env: `SURCH_POSTINGS_DISK=1 SURCH_PREFIX_DISK=1 SURCH_IDMAP_DISK=1 SURCH_SOURCE_COMPRESS=1 SURCH_DENSIFY_BUDGET_DOCS=1000000 SURCH_FLUSH_BUDGET_BYTES=268435456 SURCH_MERGE_MAX_DOCS=7000000 SURCH_MERGE_FANIN=8`.
+Host: workstation `nproc=3` (3 vCPU; `systemd-run --user --scope` unavailable in sandbox, all other build guardrails kept). Scale: 1 M docs per cell, one process per cell wrapped in `/usr/bin/time -v`, `.tmp/bench` deleted between cells and at end.
+
+BEFORE (`bulk-lot-b` = `36a7ea8`):
+
+| writers | dup% | count | docs/s | p50 ms | p95 ms | p99 ms | flsh | dnsf | lkp50 ms | lkp95 ms | lkmax ms | user s | sys s | CPU-s/1M | wall s | CPU% (of 3 vCPU) | vol ctx | peak RSS KiB |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 0.0% | 1000000 | 13899 | 34.58 | 43.11 | 48.99 | 3 | 1 | 33.55 | 67.11 | 869.94 | 99.27 | 1.26 | 100.53 | 73.84 | 136% (1.36/3) | 133435 | 1480468 |
+| 8 | 0.0% | 1000000 | 16251 | 206.48 | 501.62 | 896.40 | 3 | 1 | 33.55 | 67.11 | 1060.55 | 91.53 | 3.65 | 95.18 | 62.60 | 152% (1.52/3) | 1787436 | 1629912 |
+| 30 | 0.0% | 1000000 | 17788 | 442.44 | 3051.57 | 7124.16 | 3 | 1 | 33.55 | 67.11 | 944.76 | 84.32 | 3.61 | 87.93 | 57.27 | 153% (1.53/3) | 1669874 | 1873072 |
+| 1 | 1.0% | 990005 | 18970 | 24.09 | 35.18 | 41.57 | 3 | 1 | 33.55 | 33.55 | 933.38 | 72.45 | 1.01 | 73.46 | 54.31 | 135% (1.35/3) | 107708 | 1459584 |
+| 8 | 1.0% | 990005 | 18565 | 178.57 | 441.14 | 997.44 | 3 | 1 | 33.55 | 33.55 | 935.94 | 80.08 | 2.93 | 83.01 | 54.80 | 151% (1.51/3) | 1673738 | 1594120 |
+| 30 | 1.0% | 990005 | 18174 | 549.98 | 2268.35 | 5788.64 | 3 | 1 | 33.55 | 67.11 | 1027.93 | 82.09 | 3.35 | 85.44 | 56.03 | 152% (1.52/3) | 1682819 | 1843988 |
+
+AFTER (`bulk-lot-c`):
+
+| writers | dup% | count | docs/s | p50 ms | p95 ms | p99 ms | flsh | dnsf | lkp50 ms | lkp95 ms | lkmax ms | user s | sys s | CPU-s/1M | wall s | CPU% (of 3 vCPU) | vol ctx | peak RSS KiB |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 0.0% | 1000000 | 14401 | 31.31 | 39.86 | 83.93 | 3 | 1 | 33.55 | 33.55 | 1134.46 | 93.87 | 1.25 | 95.12 | 80.00 | 118% (1.18/3) | 20581 | 1462732 |
+| 8 | 0.0% | 1000000 | 13808 | 266.14 | 541.28 | 885.70 | 3 | 1 | 33.55 | 67.11 | 754.43 | 110.62 | 6.99 | 117.61 | 73.77 | 159% (1.59/3) | 3416055 | 1726444 |
+| 30 | 0.0% | 1000000 | 16007 | 877.95 | 1573.37 | 2439.91 | 3 | 1 | 33.55 | 33.55 | 1335.06 | 93.76 | 8.44 | 102.20 | 65.90 | 155% (1.55/3) | 4123549 | 2104200 |
+| 1 | 1.0% | 990005 | 16491 | 28.88 | 36.09 | 52.42 | 3 | 1 | 16.78 | 33.55 | 638.79 | 88.06 | 0.90 | 88.96 | 62.51 | 142% (1.42/3) | 20514 | 1458776 |
+| 8 | 1.0% | 990005 | 16854 | 231.55 | 369.19 | 773.16 | 3 | 1 | 33.55 | 33.55 | 719.99 | 92.68 | 6.28 | 98.96 | 60.30 | 164% (1.64/3) | 3734901 | 1685080 |
+| 30 | 1.0% | 990005 | 18208 | 793.51 | 1348.82 | 1745.29 | 3 | 1 | 33.55 | 33.55 | 902.60 | 85.85 | 7.45 | 93.30 | 55.91 | 166% (1.66/3) | 4089731 | 2048588 |
+
+200 k-doc phase-split probe (temporary instrumentation, reverted before commit; `dup=1.0%`, `flsh=0`, `dnsf=0`):
+- `w=1`: `mean_prep_ms = 7.40`, `mean_commit_ms = 15.10`, `mean_merge_plus_budgets_ms = 12.24` (81% of commit lock hold).
+- `w=30`: `mean_prep_ms = 172.47` (30 writers queueing on 3 rayon threads), `mean_commit_ms = 20.31`, `mean_merge_plus_budgets_ms = 12.24`.
+
+Lot C gate verdicts (3-vCPU workstation — re-run on 32-vCPU VM for true concurrency scaling):
+- `rebuild_index_calls == 0` and exact `_count`: PASS (0 rebuilds, `1,000,000` / `990,005` across all 6 cells).
+- `p99 < 5 s` (30w/1%): PASS (`5,788.64 ms -> 1,745.29 ms`, **3.32x lower**; `lkp95` halved `67.11 -> 33.55 ms`).
+- `30w >= 2x Lot B at 1%` (target >= 20 k docs/s): NOT MET on 3 vCPU (`18,174 -> 18,208 docs/s`, `1.00x`). Physically capped by `nproc=3` (2x requires ~36.3 k docs/s, exceeding 300% CPU at 85 CPU-s/1M) and by serial `merge_preanalyzed` (`12.24 ms / 500 docs` = 40.9 k docs/s merge-only ceiling; `15.10 ms` commit = 33.1 k docs/s ceiling even with 32 vCPUs).
+- `lkp50 >= 5x lower`: NOT MET (`33.55 -> 33.55 ms` log2 bucket `[16.78, 33.55]`; probe shows `15.10 ms` single-writer / `20.31 ms` 30-writer commit hold, of which `12.24 ms` = 81% is serial `merge_preanalyzed`). **This directly scopes Lot D1** (sorted-run pre-aggregation outside the lock + linear merge into `PostingsBuilder`, plus `prefix_postings` BTree contention).
+- `CPU-s/1M <= Lot B` (30w/1%): NOT MET (`85.44 -> 93.30`, `+9.2%`: user `+4.6%`, sys `3.35 -> 7.45 s` from `2.43x` more voluntary context switches `1.68M -> 4.09M` as 30 writers contend on 3 rayon threads). At `w=1 dup=0%`, CPU-s dropped `-5.4%` (`100.53 -> 95.12`) and voluntary ctx switches dropped `6.5x` (`133k -> 21k`).
+- `peak RSS <= Lot B x 1.10` (30w/1%): MARGINAL (`1,843,988 -> 2,048,588 KiB`, `1.111x`, ~200 MiB delta from 30 concurrent pre-analyzed batches in flight).
+
 ## Merge status
 
 - `bulk-lot-b` (based on `bulk-lot1` at `f98b38d`): pending review and merge (not pushed).
+- `bulk-lot-c` (based on `bulk-lot-b` at `36a7ea8`): pending review and 32-vCPU rerun (not pushed).
