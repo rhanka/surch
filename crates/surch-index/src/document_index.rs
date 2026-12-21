@@ -3505,6 +3505,11 @@ impl DocumentIndex {
     /// Marks `global_ids` dead without deep-cloning sealed, scroll-shared, or
     /// previously-persisted segments. Active-private segment ids clear
     /// `live_docs` directly; all others enter `pending_tombstones`.
+    ///
+    /// Idempotent across the private transition (Lot B review P2-1): if an id
+    /// was first tombstoned via the pending overlay and the segment later
+    /// becomes active-private, the direct `remove` also clears the pending
+    /// bit so `live_doc_count` does not double-count the dead id.
     pub fn tombstone_docs(&mut self, global_ids: &[u32]) {
         if global_ids.is_empty() {
             return;
@@ -3526,7 +3531,16 @@ impl DocumentIndex {
                 && Arc::weak_count(&self.segments[seg_idx]) == 0;
             if active_private {
                 if let Some(segment) = Arc::get_mut(&mut self.segments[seg_idx]) {
-                    if segment.live_docs.remove(local) {
+                    let was_live = segment.live_docs.remove(local);
+                    // Clear any pending bit for this id: the direct remove
+                    // above (or a prior remove) already made it dead, so the
+                    // overlay must not count it a second time.
+                    if self.pending_tombstones.contains(global_id) {
+                        let pending = Arc::make_mut(&mut self.pending_tombstones);
+                        pending_mut = true;
+                        pending.remove(global_id);
+                    }
+                    if was_live {
                         self.has_tombstones = true;
                         newly_dead = true;
                     }
@@ -8948,5 +8962,64 @@ mod tests {
         assert_eq!(post.doc_count, 1);
         assert_eq!(post.total_terms, 1);
         assert_eq!(index.live_doc_count(), 2);
+    }
+
+    /// Lot B review P2-1: `tombstone_docs` must be idempotent across the
+    /// private transition. Tombstone once via the pending overlay (segment
+    /// not active-private), then again after the segment becomes
+    /// active-private — the direct `remove` must clear the pending bit so
+    /// `live_doc_count` does not undercount by 1 until fold/merge.
+    #[test]
+    fn tombstone_docs_is_idempotent_across_the_private_transition() {
+        let mut mapping = IndexMapping::new();
+        mapping.set_field_mapping(
+            "body",
+            crate::mapping::FieldMapping::new(crate::mapping::FieldType::Text, None),
+        );
+
+        let mut index = DocumentIndex::new();
+        index.set_postings_disk_enabled(false);
+        index
+            .add_documents_with_mapping_deferred(
+                [(0u32, vec![("body", "alpha")]), (1u32, vec![("body", "beta")])],
+                &mapping,
+            )
+            .unwrap();
+        assert_eq!(index.live_doc_count(), 2);
+
+        // Simulate the segment being shared (e.g. pinned by a scroll) so the
+        // first tombstone goes through the pending overlay instead of the
+        // direct active-private path.
+        let shared = Arc::clone(&index.segments[0]);
+        index.tombstone_docs(&[0]);
+        assert!(
+            index.has_pending_tombstones(),
+            "first tombstone on a shared segment must use the pending overlay"
+        );
+        assert_eq!(index.live_doc_count(), 1);
+
+        // Release the share: the segment is now active-private. Tombstoning
+        // the same id again must clear the pending bit (the direct remove
+        // handles it) instead of leaving it set.
+        drop(shared);
+        index.tombstone_docs(&[0]);
+        assert_eq!(
+            index.live_doc_count(),
+            1,
+            "re-tombstoning must not double-count the dead id"
+        );
+        assert!(
+            !index.has_pending_tombstones(),
+            "direct path must clear the pending bit for the same id"
+        );
+
+        // Triple-tombstone for good measure: still a no-op.
+        index.tombstone_docs(&[0]);
+        assert_eq!(index.live_doc_count(), 1);
+        assert!(!index.has_pending_tombstones());
+
+        // Doc 1 is untouched.
+        index.tombstone_docs(&[1]);
+        assert_eq!(index.live_doc_count(), 0);
     }
 }
