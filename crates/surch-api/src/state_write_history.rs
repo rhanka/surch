@@ -5,7 +5,7 @@ use surch_store::persist::{FramedReader, FramedWriter, PersistError};
 
 /// How long a deleted document keeps its version, so that recreating it
 /// continues the version instead of restarting at 1.
-const DELETE_RETENTION_MS: u64 = 60_000;
+pub(super) const DELETE_RETENTION_MS: u64 = 60_000;
 
 /// Document ids covered by one slot array of [`Revisions::chunks`].
 const SLOT_CHUNK_BITS: u32 = 8;
@@ -17,6 +17,46 @@ const SLOT_EMPTY: u32 = 0;
 pub struct DocumentRevision {
     pub version: u64,
     pub seq_no: u64,
+}
+
+/// One resolved write-history operation logged by a sequencer for exact-order
+/// publish replay (`.design-fable.md` §2.5).
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum HistoryOpKind {
+    /// Fresh insert (`existed == false`) or in-place revision bump
+    /// (`existed == true`).
+    Upsert { doc_id: u32, existed: bool },
+    /// Mint-new overwrite: `old_doc_id` is tombstoned, `new_doc_id` carries
+    /// the new revision.
+    Overwrite { old_doc_id: u32, new_doc_id: u32 },
+    /// Delete of a live document (`Some(doc_id)`) or a missing `_id` (`None`).
+    Delete { doc_id: Option<u32> },
+}
+
+/// Resolved history operation paired with the revision decided at sequencing
+/// time and the wall-clock timestamp `now` captured once when the decision was
+/// made (never re-read at replay time).
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct HistoryOp {
+    pub(super) kind: HistoryOpKind,
+    pub(super) id: String,
+    pub(super) revision: DocumentRevision,
+    pub(super) now: u64,
+}
+
+/// Read-only view of the history a decision is computed against.
+///
+/// The live [`WriteHistory`] implements it directly; a sequencer serves it
+/// from the writer's id layers backed by the published `WriteHistory` without
+/// mutating the published history until publish replay.
+pub(super) trait HistoryView {
+    /// Revision of a live document (version 1 docs are derived from the
+    /// insert steps).
+    fn revision(&self, doc_id: u32) -> DocumentRevision;
+    /// Version of an unexpired delete record for `id`, if any.
+    fn live_deleted_version(&self, id: &str, now: u64) -> Option<u64>;
 }
 
 #[derive(Debug)]
@@ -191,6 +231,19 @@ pub(super) struct WriteHistory {
     next_prune: u64,
 }
 
+impl HistoryView for WriteHistory {
+    fn revision(&self, doc_id: u32) -> DocumentRevision {
+        self.revision(doc_id)
+    }
+
+    fn live_deleted_version(&self, id: &str, now: u64) -> Option<u64> {
+        self.deleted
+            .get(id)
+            .filter(|record| record.expires_at > now)
+            .map(|record| record.version)
+    }
+}
+
 impl WriteHistory {
     /// Old META formats recorded neither versions nor sequences. Seed their
     /// surviving documents at version 1 in internal insertion order, with
@@ -220,25 +273,92 @@ impl WriteHistory {
         }
     }
 
+    /// Decide the revision of an upsert without mutating the history.
+    ///
+    /// Pure function of the read-only view, `next_seq_no`, and `now`: both the
+    /// serial `record_upsert` / `record_upsert_at` and the future sequencer
+    /// share this single implementation of the version rules.
+    pub(super) fn decide_upsert<V: HistoryView + ?Sized>(
+        view: &V,
+        next_seq_no: u64,
+        id: &str,
+        doc_id: u32,
+        existed: bool,
+        now: u64,
+    ) -> DocumentRevision {
+        let raw_version = if existed {
+            view.revision(doc_id).version.saturating_add(1)
+        } else {
+            view.live_deleted_version(id, now)
+                .map_or(1, |version| version.saturating_add(1))
+        };
+        Self::clamp_revision(raw_version, next_seq_no)
+    }
+
+    /// Decide the revision of a mint-new overwrite without mutating the
+    /// history.
+    pub(super) fn decide_overwrite<V: HistoryView + ?Sized>(
+        view: &V,
+        next_seq_no: u64,
+        old_doc_id: u32,
+        _new_doc_id: u32,
+    ) -> DocumentRevision {
+        let raw_version = view.revision(old_doc_id).version.saturating_add(1);
+        Self::clamp_revision(raw_version, next_seq_no)
+    }
+
+    /// Decide the revision of a delete without mutating the history.
+    pub(super) fn decide_delete<V: HistoryView + ?Sized>(
+        view: &V,
+        next_seq_no: u64,
+        id: &str,
+        doc_id: Option<u32>,
+        now: u64,
+    ) -> DocumentRevision {
+        let previous = match doc_id {
+            Some(doc_id) => view.revision(doc_id).version,
+            None => view.live_deleted_version(id, now).unwrap_or(0),
+        };
+        Self::clamp_revision(previous.saturating_add(1), next_seq_no)
+    }
+
+    /// The revision arena stores versions as `u32`: a document written more
+    /// than `u32::MAX` times saturates instead of wrapping.
+    fn clamp_revision(version: u64, seq_no: u64) -> DocumentRevision {
+        DocumentRevision {
+            version: version.min(u64::from(u32::MAX)),
+            seq_no,
+        }
+    }
+
     pub(super) fn record_upsert(
         &mut self,
         id: &str,
         doc_id: u32,
         existed: bool,
     ) -> DocumentRevision {
-        let now = now_ms();
+        self.record_upsert_at(id, doc_id, existed, now_ms())
+    }
+
+    /// Time-explicit upsert used by both `record_upsert` and publish replay,
+    /// using the `now` captured when the operation was decided (never re-read
+    /// at replay time). Recomputes the revision through [`Self::decide_upsert`]
+    /// against `self` so replay mismatch checks genuinely verify history state.
+    pub(super) fn record_upsert_at(
+        &mut self,
+        id: &str,
+        doc_id: u32,
+        existed: bool,
+        now: u64,
+    ) -> DocumentRevision {
+        let revision = Self::decide_upsert(self, self.next_seq_no, id, doc_id, existed, now);
         self.maybe_purge_expired_deletes(now);
-        let version = if existed {
-            self.revision(doc_id).version + 1
-        } else {
+        if !existed {
             let offset = self.next_seq_no - u64::from(doc_id);
             self.count_insert(doc_id, offset);
-            self.deleted
-                .remove(id)
-                .filter(|record| record.expires_at > now)
-                .map_or(1, |record| record.version + 1)
-        };
-        let revision = self.advance(version);
+            self.deleted.remove(id);
+        }
+        self.next_seq_no += 1;
         if revision.version > 1 {
             self.revised.insert(doc_id, revision);
         }
@@ -256,12 +376,22 @@ impl WriteHistory {
         old_doc_id: u32,
         new_doc_id: u32,
     ) -> DocumentRevision {
-        let now = now_ms();
+        self.record_overwrite_at(id, old_doc_id, new_doc_id, now_ms())
+    }
+
+    /// Time-explicit overwrite (see [`Self::record_upsert_at`]).
+    pub(super) fn record_overwrite_at(
+        &mut self,
+        id: &str,
+        old_doc_id: u32,
+        new_doc_id: u32,
+        now: u64,
+    ) -> DocumentRevision {
+        let revision = Self::decide_overwrite(self, self.next_seq_no, old_doc_id, new_doc_id);
         self.maybe_purge_expired_deletes(now);
-        let version = self.revision(old_doc_id).version + 1;
         self.revised.remove(old_doc_id);
         self.release_insert(old_doc_id);
-        let revision = self.advance(version);
+        self.next_seq_no += 1;
         let offset = revision.seq_no - u64::from(new_doc_id);
         self.count_insert(new_doc_id, offset);
         // An overwrite always produces version >= 2.
@@ -271,20 +401,23 @@ impl WriteHistory {
     }
 
     pub(super) fn record_delete(&mut self, id: String, doc_id: Option<u32>) -> DocumentRevision {
-        let now = now_ms();
+        self.record_delete_at(id, doc_id, now_ms())
+    }
+
+    /// Time-explicit delete (see [`Self::record_upsert_at`]).
+    pub(super) fn record_delete_at(
+        &mut self,
+        id: String,
+        doc_id: Option<u32>,
+        now: u64,
+    ) -> DocumentRevision {
+        let revision = Self::decide_delete(self, self.next_seq_no, &id, doc_id, now);
         self.maybe_purge_expired_deletes(now);
-        let previous = if let Some(doc_id) = doc_id {
-            let previous = self.revision(doc_id).version;
+        if let Some(doc_id) = doc_id {
             self.revised.remove(doc_id);
             self.release_insert(doc_id);
-            previous
-        } else {
-            self.deleted
-                .get(&id)
-                .filter(|record| record.expires_at > now)
-                .map_or(0, |record| record.version)
-        };
-        let revision = self.advance(previous + 1);
+        }
+        self.next_seq_no += 1;
         self.deleted.insert(
             id,
             DeletedRevision {
@@ -293,6 +426,25 @@ impl WriteHistory {
             },
         );
         revision
+    }
+
+    /// Replay one logged [`HistoryOp`] at publish time with its captured `now`.
+    /// Returns the replayed [`DocumentRevision`] so the publisher can assert it
+    /// equals `op.revision`.
+    #[allow(dead_code)]
+    pub(super) fn replay_op(&mut self, op: &HistoryOp) -> DocumentRevision {
+        match op.kind {
+            HistoryOpKind::Upsert { doc_id, existed } => {
+                self.record_upsert_at(&op.id, doc_id, existed, op.now)
+            }
+            HistoryOpKind::Overwrite {
+                old_doc_id,
+                new_doc_id,
+            } => self.record_overwrite_at(&op.id, old_doc_id, new_doc_id, op.now),
+            HistoryOpKind::Delete { doc_id } => {
+                self.record_delete_at(op.id.clone(), doc_id, op.now)
+            }
+        }
     }
 
     /// Count a fresh document under the step that describes its sequence
@@ -325,17 +477,6 @@ impl WriteHistory {
         step.live = step.live.saturating_sub(1);
         if step.live == 0 {
             self.insert_offsets.remove(index);
-        }
-    }
-
-    fn advance(&mut self, version: u64) -> DocumentRevision {
-        let seq_no = self.next_seq_no;
-        self.next_seq_no += 1;
-        // The revision arena stores versions as `u32`: a document written more
-        // than 4 294 967 295 times saturates instead of wrapping.
-        DocumentRevision {
-            version: version.min(u64::from(u32::MAX)),
-            seq_no,
         }
     }
 
@@ -468,7 +609,28 @@ impl WriteHistory {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only pinned clock for `now_ms()`. Zero means "use the wall
+    /// clock". Thread-local so concurrent tests never observe each other's
+    /// pinned time. Used by T-hist to run the monolithic `record_*` path and
+    /// the `decide` + `record_*_at(now)` replay in the SAME time domain,
+    /// which is what makes their encoded bytes comparable.
+    static TEST_NOW_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn set_test_now_ms(now: u64) {
+    TEST_NOW_MS.with(|cell| cell.set(now));
+}
+
 fn now_ms() -> u64 {
+    #[cfg(test)]
+    if let Ok(pinned) = TEST_NOW_MS.try_with(|cell| cell.get()) {
+        if pinned != 0 {
+            return pinned;
+        }
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -749,5 +911,417 @@ mod tests {
                 }
             }
         }
+    }
+
+    struct TestClockGuard;
+
+    impl TestClockGuard {
+        fn pin(now: u64) -> Self {
+            set_test_now_ms(now);
+            Self
+        }
+
+        fn set(&self, now: u64) {
+            set_test_now_ms(now);
+        }
+    }
+
+    impl Drop for TestClockGuard {
+        fn drop(&mut self) {
+            set_test_now_ms(0);
+        }
+    }
+
+    fn encode_framed_bytes(history: &WriteHistory, tag: &str) -> Vec<u8> {
+        let path =
+            std::env::temp_dir().join(format!("surch-t-hist-{}-{tag}.bin", std::process::id()));
+        let mut writer =
+            FramedWriter::create(&path, *b"WHIS", 1).expect("create write history frame");
+        history.encode(&mut writer).expect("encode write history");
+        writer.finish().expect("finish write history frame");
+        let bytes = std::fs::read(&path).expect("read encoded write history frame");
+        let _ = std::fs::remove_file(&path);
+        bytes
+    }
+
+    fn round_trip_decode(bytes: &[u8], next_doc_id: u32, tag: &str) -> WriteHistory {
+        let path =
+            std::env::temp_dir().join(format!("surch-t-hist-dec-{}-{tag}.bin", std::process::id()));
+        std::fs::write(&path, bytes).expect("write frame for decode");
+        let mut reader = FramedReader::open(&path, *b"WHIS", 1).expect("open write history frame");
+        let decoded = WriteHistory::decode(&mut reader, next_doc_id).expect("decode write history");
+        reader.finish().expect("finish reading write history frame");
+        let _ = std::fs::remove_file(&path);
+        decoded
+    }
+
+    /// Sequencer-style read-only history view: reads unpublished revisions and
+    /// delete tombstones from queued generations first (newest to oldest) and
+    /// falls back to the lagged published [`WriteHistory`]. Never mutates the
+    /// published history until publish replay.
+    struct UnpublishedGenView {
+        revisions: std::collections::HashMap<u32, DocumentRevision>,
+        /// Last state per `_id` touched in this generation: `Some((version, expires_at))`
+        /// if the last op on `_id` was a delete, `None` if the last op was an upsert/overwrite
+        /// (which shadows any older delete record for that `_id`).
+        deleted: std::collections::HashMap<String, Option<(u64, u64)>>,
+        ops: Vec<HistoryOp>,
+        doc_end: u32,
+    }
+
+    impl UnpublishedGenView {
+        fn new(doc_base: u32) -> Self {
+            Self {
+                revisions: std::collections::HashMap::new(),
+                deleted: std::collections::HashMap::new(),
+                ops: Vec::new(),
+                doc_end: doc_base,
+            }
+        }
+    }
+
+    struct SequencerHistoryView<'a> {
+        published: &'a WriteHistory,
+        frozen: &'a [UnpublishedGenView],
+        current: &'a UnpublishedGenView,
+    }
+
+    impl HistoryView for SequencerHistoryView<'_> {
+        fn revision(&self, doc_id: u32) -> DocumentRevision {
+            if let Some(&rev) = self.current.revisions.get(&doc_id) {
+                return rev;
+            }
+            for gen in self.frozen.iter().rev() {
+                if let Some(&rev) = gen.revisions.get(&doc_id) {
+                    return rev;
+                }
+            }
+            self.published.revision(doc_id)
+        }
+
+        fn live_deleted_version(&self, id: &str, now: u64) -> Option<u64> {
+            if let Some(entry) = self.current.deleted.get(id) {
+                return entry
+                    .filter(|&(_, expires_at)| expires_at > now)
+                    .map(|(version, _)| version);
+            }
+            for gen in self.frozen.iter().rev() {
+                if let Some(entry) = gen.deleted.get(id) {
+                    return entry
+                        .filter(|&(_, expires_at)| expires_at > now)
+                        .map(|(version, _)| version);
+                }
+            }
+            self.published.live_deleted_version(id, now)
+        }
+    }
+
+    /// T-hist (M1, `.design-review.md` §5 / `.design-fable.md` §6.1):
+    /// write-history differential. Random operation sequences are cut into
+    /// random generations (including multiple queued unpublished generations);
+    /// `decide_*` against a read-only layered view over the lagged published
+    /// history plus exact-order `record_*_at(now)` replay must produce the
+    /// exact revisions and exact framed `WriteHistory::encode` bytes of the
+    /// monolithic `record_*` path at every publish point, and round-trip
+    /// cleanly through `WriteHistory::decode`.
+    #[test]
+    fn t_hist_decide_replay_matches_monolithic_record() {
+        let mut rng: u64 = 0x7111_7E57_5EED_0001;
+        let mut next_rand = || {
+            rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        let key_space = 32usize;
+        let mut monolithic = WriteHistory::default();
+        let mut replayed = WriteHistory::default();
+        let mut seq_live: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+        let mut pub_live: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+        let mut next_doc_id: u32 = 0;
+        let mut next_seq_no: u64 = 0;
+        let mut frozen: std::collections::VecDeque<UnpublishedGenView> =
+            std::collections::VecDeque::new();
+        let mut current = UnpublishedGenView::new(0);
+        let mut now: u64 = 1_000_000;
+        let clock = TestClockGuard::pin(now);
+        let mut ops_in_current = 0usize;
+
+        for step in 0..6_000usize {
+            now += match next_rand() % 20 {
+                0 => DELETE_RETENTION_MS + 1 + next_rand() % 1000,
+                _ => next_rand() % 50,
+            };
+            clock.set(now);
+            let id = format!("id_{}", next_rand() as usize % key_space);
+            let pick = next_rand() % 100;
+
+            let frozen_slice = frozen.make_contiguous();
+            let op = {
+                let view = SequencerHistoryView {
+                    published: &replayed,
+                    frozen: frozen_slice,
+                    current: &current,
+                };
+                if pick < 50 {
+                    match seq_live.get(&id).copied() {
+                        Some(old_doc_id) => {
+                            let new_doc_id = next_doc_id;
+                            next_doc_id += 1;
+                            let revision = WriteHistory::decide_overwrite(
+                                &view,
+                                next_seq_no,
+                                old_doc_id,
+                                new_doc_id,
+                            );
+                            next_seq_no += 1;
+                            seq_live.insert(id.clone(), new_doc_id);
+                            HistoryOp {
+                                kind: HistoryOpKind::Overwrite {
+                                    old_doc_id,
+                                    new_doc_id,
+                                },
+                                id,
+                                revision,
+                                now,
+                            }
+                        }
+                        None => {
+                            let doc_id = next_doc_id;
+                            next_doc_id += 1;
+                            let revision = WriteHistory::decide_upsert(
+                                &view,
+                                next_seq_no,
+                                &id,
+                                doc_id,
+                                false,
+                                now,
+                            );
+                            next_seq_no += 1;
+                            seq_live.insert(id.clone(), doc_id);
+                            HistoryOp {
+                                kind: HistoryOpKind::Upsert {
+                                    doc_id,
+                                    existed: false,
+                                },
+                                id,
+                                revision,
+                                now,
+                            }
+                        }
+                    }
+                } else {
+                    let existing = seq_live.remove(&id);
+                    let revision =
+                        WriteHistory::decide_delete(&view, next_seq_no, &id, existing, now);
+                    next_seq_no += 1;
+                    HistoryOp {
+                        kind: HistoryOpKind::Delete { doc_id: existing },
+                        id,
+                        revision,
+                        now,
+                    }
+                }
+            };
+
+            // Update the writer's unpublished generation overlay (never mutating `replayed`).
+            match op.kind {
+                HistoryOpKind::Upsert { doc_id, .. } => {
+                    current.revisions.insert(doc_id, op.revision);
+                    current.deleted.insert(op.id.clone(), None);
+                }
+                HistoryOpKind::Overwrite { new_doc_id, .. } => {
+                    current.revisions.insert(new_doc_id, op.revision);
+                    current.deleted.insert(op.id.clone(), None);
+                }
+                HistoryOpKind::Delete { .. } => {
+                    current.deleted.insert(
+                        op.id.clone(),
+                        Some((op.revision.version, op.now + DELETE_RETENTION_MS)),
+                    );
+                }
+            }
+            current.doc_end = next_doc_id;
+            current.ops.push(op);
+            ops_in_current += 1;
+
+            // Randomly freeze current generation into the unpublished queue.
+            if ops_in_current > (next_rand() as usize % 7) {
+                frozen.push_back(std::mem::replace(
+                    &mut current,
+                    UnpublishedGenView::new(next_doc_id),
+                ));
+                ops_in_current = 0;
+            }
+
+            // Publish oldest frozen generation (allowing 0..=3 generations to
+            // queue up so `SequencerHistoryView` exercises multi-layer reads).
+            if frozen.len() > (next_rand() as usize % 4) {
+                let gen = frozen.pop_front().expect("non-empty frozen queue");
+                publish_and_verify(
+                    &gen.ops,
+                    &mut monolithic,
+                    &mut replayed,
+                    &mut pub_live,
+                    &clock,
+                    now,
+                    gen.doc_end,
+                    step,
+                );
+            }
+        }
+
+        // Drain all remaining frozen generations plus current.
+        if !current.ops.is_empty() {
+            frozen.push_back(current);
+        }
+        while let Some(gen) = frozen.pop_front() {
+            publish_and_verify(
+                &gen.ops,
+                &mut monolithic,
+                &mut replayed,
+                &mut pub_live,
+                &clock,
+                now,
+                gen.doc_end,
+                usize::MAX,
+            );
+        }
+        assert_eq!(pub_live, seq_live);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_and_verify(
+        ops: &[HistoryOp],
+        monolithic: &mut WriteHistory,
+        replayed: &mut WriteHistory,
+        pub_live: &mut std::collections::HashMap<String, u32>,
+        clock: &TestClockGuard,
+        publish_now: u64,
+        next_doc_id: u32,
+        step: usize,
+    ) {
+        for op in ops {
+            // Monolithic path applies the same op prefix at its captured `op.now`.
+            clock.set(op.now);
+            let expected = match op.kind {
+                HistoryOpKind::Upsert { doc_id, existed } => {
+                    monolithic.record_upsert(&op.id, doc_id, existed)
+                }
+                HistoryOpKind::Overwrite {
+                    old_doc_id,
+                    new_doc_id,
+                } => monolithic.record_overwrite(&op.id, old_doc_id, new_doc_id),
+                HistoryOpKind::Delete { doc_id } => monolithic.record_delete(op.id.clone(), doc_id),
+            };
+            assert_eq!(
+                expected, op.revision,
+                "step {step}: decide_* disagreed with monolithic record_*"
+            );
+
+            // Replay path applies `record_*_at(..., op.now)` independent of wall clock.
+            clock.set(publish_now);
+            let actual = replayed.replay_op(op);
+            assert_eq!(
+                actual, op.revision,
+                "step {step}: replayed revision disagreed with decided revision"
+            );
+
+            match op.kind {
+                HistoryOpKind::Upsert { doc_id, .. } => {
+                    pub_live.insert(op.id.clone(), doc_id);
+                }
+                HistoryOpKind::Overwrite { new_doc_id, .. } => {
+                    pub_live.insert(op.id.clone(), new_doc_id);
+                }
+                HistoryOpKind::Delete { .. } => {
+                    pub_live.remove(&op.id);
+                }
+            }
+        }
+
+        // Compare real `WriteHistory::encode` framed bytes at `publish_now`.
+        clock.set(publish_now);
+        assert_eq!(
+            monolithic.next_seq_no, replayed.next_seq_no,
+            "step {step}: next_seq_no diverged at publish"
+        );
+        assert_eq!(
+            monolithic.insert_offsets, replayed.insert_offsets,
+            "step {step}: insert steps diverged at publish"
+        );
+        assert_eq!(
+            monolithic.revised.iter().collect::<Vec<_>>(),
+            replayed.revised.iter().collect::<Vec<_>>(),
+            "step {step}: revised arena diverged at publish"
+        );
+        let mono_bytes = encode_framed_bytes(monolithic, "mono");
+        let replay_bytes = encode_framed_bytes(replayed, "replay");
+        assert_eq!(
+            mono_bytes, replay_bytes,
+            "step {step}: framed WriteHistory::encode bytes diverged at publish"
+        );
+
+        let decoded = round_trip_decode(&replay_bytes, next_doc_id, "rt");
+        assert_eq!(decoded.next_seq_no, replayed.next_seq_no);
+        for &doc_id in pub_live.values() {
+            assert_eq!(
+                decoded.revision(doc_id),
+                replayed.revision(doc_id),
+                "step {step}: decoded revision mismatch for doc_id {doc_id}"
+            );
+        }
+    }
+
+    #[test]
+    fn t_hist_existed_upsert_and_version_saturation_match_decide() {
+        let clock = TestClockGuard::pin(2_000_000);
+        let mut monolithic = WriteHistory::default();
+        let mut replayed = WriteHistory::default();
+
+        // Exercise fresh upsert, in-place existed=true upsert, and u32::MAX saturation.
+        let r0 = WriteHistory::decide_upsert(&replayed, 0, "a", 0, false, 2_000_000);
+        assert_eq!(monolithic.record_upsert("a", 0, false), r0);
+        assert_eq!(replayed.record_upsert_at("a", 0, false, 2_000_000), r0);
+
+        let r1 = WriteHistory::decide_upsert(&replayed, 1, "a", 0, true, 2_000_005);
+        clock.set(2_000_005);
+        assert_eq!(monolithic.record_upsert("a", 0, true), r1);
+        assert_eq!(replayed.record_upsert_at("a", 0, true, 2_000_005), r1);
+
+        // Seed both at u32::MAX and verify decide_* saturates identically to record_*.
+        let max_rev = DocumentRevision {
+            version: u64::from(u32::MAX),
+            seq_no: 1,
+        };
+        monolithic.revised.insert(0, max_rev);
+        replayed.revised.insert(0, max_rev);
+
+        let r2 = WriteHistory::decide_upsert(&replayed, 2, "a", 0, true, 2_000_010);
+        assert_eq!(r2.version, u64::from(u32::MAX));
+        clock.set(2_000_010);
+        assert_eq!(monolithic.record_upsert("a", 0, true), r2);
+        assert_eq!(replayed.record_upsert_at("a", 0, true, 2_000_010), r2);
+
+        let r3 = WriteHistory::decide_overwrite(&replayed, 3, 0, 1);
+        assert_eq!(r3.version, u64::from(u32::MAX));
+        assert_eq!(monolithic.record_overwrite("a", 0, 1), r3);
+        assert_eq!(replayed.record_overwrite_at("a", 0, 1, 2_000_010), r3);
+
+        let r4 = WriteHistory::decide_delete(&replayed, 4, "a", Some(1), 2_000_015);
+        assert_eq!(r4.version, u64::from(u32::MAX));
+        clock.set(2_000_015);
+        assert_eq!(monolithic.record_delete("a".into(), Some(1)), r4);
+        assert_eq!(
+            replayed.record_delete_at("a".into(), Some(1), 2_000_015),
+            r4
+        );
+
+        assert_eq!(
+            encode_framed_bytes(&monolithic, "sat-mono"),
+            encode_framed_bytes(&replayed, "sat-replay"),
+        );
     }
 }
