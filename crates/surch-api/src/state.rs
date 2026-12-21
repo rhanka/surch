@@ -1771,6 +1771,8 @@ static WRITE_LOCK_HOLD_HIST: [std::sync::atomic::AtomicU64; WRITE_LOCK_HIST_BUCK
 thread_local! {
     static BULK_PARALLEL_PREPARE_COMMITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static BULK_IN_LOCK_FALLBACKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static FAIL_MERGE_PREANALYZED_AT_DOC_ID: std::cell::Cell<Option<u32>> =
+        const { std::cell::Cell::new(None) };
 }
 
 struct PreparedWriteBatch {
@@ -4032,11 +4034,87 @@ impl InMemoryIndex {
         if let Some(value_kinds) = value_kinds {
             self.value_kinds = value_kinds.into();
         }
-        let index = Arc::get_mut(&mut self.index).expect("private writer");
-        for (doc_id, analyzed) in documents {
-            if let Err(error) = index.merge_preanalyzed(doc_id, analyzed) {
-                tracing::warn!(doc_id, %error, "failed to merge preanalyzed document");
+        let mut iter = documents.into_iter();
+        let mut failed_doc_ids = Vec::new();
+        while let Some((doc_id, analyzed)) = iter.next() {
+            let merge_res = {
+                #[cfg(test)]
+                let forced_err = FAIL_MERGE_PREANALYZED_AT_DOC_ID.with(|cell| {
+                    if cell.get() == Some(doc_id) {
+                        cell.set(None);
+                        Some(surch_index::document_index::DocumentIndexError::DuplicateDocId {
+                            doc_id,
+                        })
+                    } else {
+                        None
+                    }
+                });
+                #[cfg(test)]
+                match forced_err {
+                    Some(err) => Err(err),
+                    None => Arc::get_mut(&mut self.index)
+                        .expect("private writer")
+                        .merge_preanalyzed(doc_id, analyzed),
+                }
+                #[cfg(not(test))]
+                Arc::get_mut(&mut self.index)
+                    .expect("private writer")
+                    .merge_preanalyzed(doc_id, analyzed)
+            };
+            if let Err(error) = merge_res {
+                tracing::warn!(
+                    doc_id,
+                    %error,
+                    "failed to merge preanalyzed document; falling back to in-lock path for remaining docs"
+                );
+                failed_doc_ids.push(doc_id);
+                failed_doc_ids.extend(iter.map(|(remaining_id, _)| remaining_id));
                 break;
+            }
+        }
+        if !failed_doc_ids.is_empty() {
+            let mut remaining = Vec::with_capacity(failed_doc_ids.len());
+            for &doc_id in &failed_doc_ids {
+                let Some(blob) = self.blob_for_doc_id(doc_id) else {
+                    tracing::warn!(
+                        doc_id,
+                        "missing stored _source for preanalyzed merge fallback"
+                    );
+                    continue;
+                };
+                let parsed = parse_source_blob(&blob, &self.source_store);
+                remaining.push((doc_id, indexed_fields_for_document(&parsed, &self.mapping)));
+            }
+            if !remaining.is_empty() {
+                let batch_res = Arc::get_mut(&mut self.index)
+                    .expect("private writer")
+                    .add_documents_with_mapping_deferred(remaining, &self.mapping);
+                if let Err(error) = batch_res {
+                    tracing::warn!(
+                        %error,
+                        "batch in-lock fallback failed after preanalyzed merge error; retrying per doc"
+                    );
+                    for doc_id in failed_doc_ids {
+                        let Some(blob) = self.blob_for_doc_id(doc_id) else {
+                            continue;
+                        };
+                        let parsed = parse_source_blob(&blob, &self.source_store);
+                        let doc = (doc_id, indexed_fields_for_document(&parsed, &self.mapping));
+                        if let Err(doc_error) = Arc::get_mut(&mut self.index)
+                            .expect("private writer")
+                            .add_documents_with_mapping_deferred(
+                                std::iter::once(doc),
+                                &self.mapping,
+                            )
+                        {
+                            tracing::warn!(
+                                doc_id,
+                                error = %doc_error,
+                                "per-doc in-lock fallback failed after preanalyzed merge error"
+                            );
+                        }
+                    }
+                }
             }
         }
         Arc::get_mut(&mut self.index)
@@ -14128,5 +14206,79 @@ mod publication_tests {
         );
 
         assert_eq!(state.count("route-idx"), 4);
+    }
+
+    #[test]
+    fn bulk_lot_c_merge_preanalyzed_error_mid_batch_falls_back_for_remaining_docs() {
+        let mut mapping = IndexMapping::new();
+        mapping.set_field_mapping(
+            "title",
+            FieldMapping::new(FieldType::Text, Some(AnalyzerName::Standard)),
+        );
+        mapping.set_field_mapping("tag", FieldMapping::new(FieldType::Keyword, None));
+        let state = AppState::default();
+        state.create_index(
+            "merge-err-idx",
+            Some(mapping),
+            serde_json::json!({}),
+            BTreeMap::new(),
+        );
+
+        let fast0 = BULK_PARALLEL_PREPARE_COMMITS.with(|c| c.get());
+        FAIL_MERGE_PREANALYZED_AT_DOC_ID.with(|c| c.set(Some(2)));
+
+        let ops = (0..5)
+            .map(|i| DocumentWriteOperation::Index {
+                index: "merge-err-idx".to_owned(),
+                id: format!("d{i}"),
+                source: serde_json::json!({
+                    "title": format!("tok{i}"),
+                    "tag": format!("k{i}"),
+                }),
+            })
+            .collect();
+        let results = state.apply_document_writes(ops);
+
+        assert_eq!(
+            BULK_PARALLEL_PREPARE_COMMITS.with(|c| c.get()),
+            fast0 + 1,
+            "batch must enter the parallel prepare path"
+        );
+        assert_eq!(
+            FAIL_MERGE_PREANALYZED_AT_DOC_ID.with(|c| c.get()),
+            None,
+            "mid-batch merge error hook must have fired"
+        );
+        assert_eq!(results.len(), 5);
+        for (i, res) in results.iter().enumerate() {
+            assert!(
+                matches!(
+                    res,
+                    DocumentWriteResult::Applied {
+                        id,
+                        outcome: DocumentWriteOutcome::Created,
+                        ..
+                    } if id == &format!("d{i}")
+                ),
+                "unexpected result for doc {i}: {res:?}"
+            );
+        }
+        assert_eq!(state.count("merge-err-idx"), 5);
+
+        state.ensure_terms_ready("merge-err-idx");
+        let store = state.store.read().unwrap();
+        let data = store.indices.get("merge-err-idx").unwrap();
+        for i in 0..5 {
+            assert_eq!(
+                data.term_hits("title", &format!("tok{i}")),
+                vec![format!("d{i}")],
+                "doc d{i} must be searchable by title after mid-batch fallback"
+            );
+            assert_eq!(
+                data.term_hits("tag", &format!("k{i}")),
+                vec![format!("d{i}")],
+                "doc d{i} must be searchable by tag after mid-batch fallback"
+            );
+        }
     }
 }
