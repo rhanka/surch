@@ -310,6 +310,15 @@ multi-fields), 20 `_bulk` chunks of 10 000, one `_refresh`. The restart
 follows a `kill -9` of the server (no graceful shutdown). Single run,
 no repetition: treat the build-time delta as indicative.
 
+Since lot D0 (`plan/bulk-ingestion.md`), `SURCH_FLUSH_BUDGET_BYTES`
+(256 MiB) and `SURCH_DENSIFY_BUDGET_DOCS` (1 000 000 docs) are code
+defaults when unset, so the production memory behaviour no longer
+depends on the deployment env carrying them. An explicit value
+overrides the default; `0` disables the budget
+(`SURCH_FLUSH_BUDGET_BYTES=0` keeps the index mono-segment,
+`SURCH_DENSIFY_BUDGET_DOCS=0` drains the id-map overlay only at
+`_refresh`).
+
 Replay: `ROOT=<scratch dir> scripts/bench/l6-persistence-200k.sh
 <release surch-api binary> <mapping.json>` (bash + awk only; `ROOT` is
 wiped).

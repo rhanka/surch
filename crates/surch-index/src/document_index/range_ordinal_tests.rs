@@ -82,6 +82,10 @@ fn a_column_above_the_distinct_value_cap_keeps_the_term_walk() {
 fn an_unreadable_spilled_dictionary_is_a_read_error_not_a_refusal() {
     let mapping = deces_mapping_raw();
     let mut index = DocumentIndex::new();
+    // Mono-segment pinned: with the code-default flush budget the seal
+    // below would append a fresh active segment and `segment_mut()`
+    // would land on it instead of the sealed column's segment.
+    index.set_flush_budget_bytes_override(None);
     index.set_postings_disk_enabled(true);
     index
         .add_documents_with_mapping(vec![(0_u32, vec![(PARENT, "19900101")])], &mapping)
