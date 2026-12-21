@@ -1,7 +1,5 @@
-use axum::{extract::State, Json};
+use axum::Json;
 use serde::Serialize;
-
-use crate::state::AppState;
 
 /// OpenSearch wire-compatibility version Surch emulates. Bump when the
 /// emulated wire contract changes; never derived from `CARGO_PKG_VERSION`.
@@ -59,8 +57,14 @@ pub struct RootVersion {
 }
 
 /// Axum handler for `GET /`.
-pub async fn root_handler(State(state): State<AppState>) -> Json<RootResponse> {
-    Json(root_response_for(state.elastic_product_compat))
+///
+/// This 6f21b85-based bench branch has no `AppState.elastic_product_compat`
+/// field: the mode comes from `SURCH_ELASTIC_PRODUCT_COMPAT` via
+/// [`crate::elastic_product_compat_enabled`], read once per process (same
+/// `OnceLock` the `x-elastic-product` header middleware uses), so the root
+/// identity and the product header can never disagree.
+pub async fn root_handler() -> Json<RootResponse> {
+    Json(root_response_for(crate::elastic_product_compat_enabled()))
 }
 
 /// Build a deterministic bootstrap response compatible with OpenSearch clients.
