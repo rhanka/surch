@@ -2481,11 +2481,37 @@ impl MergeReader {
 /// (being fixed for the process's/index's whole lifetime — see
 /// [`postings_disk_enabled`]'s doc comment) necessarily already agrees
 /// with every source's own `disk_backed()`.
+/// Per-field surviving term statistics emitted by
+/// [`merge_term_dictionaries_filtered`] so `merge_field_stats` can recompute
+/// exact `total_terms` (and `doc_count` for no-norms fields) after tombstones
+/// are stripped from postings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct MergedFieldTermStats {
+    pub(crate) total_terms: u64,
+    pub(crate) distinct_docs: u64,
+}
+
+#[cfg(test)]
 pub(crate) fn merge_term_dictionaries(
     sources: &[&TermDictionary],
     disk_enabled: bool,
     p2_integrity_max_bytes: u64,
 ) -> core::result::Result<TermDictionary, MergeError> {
+    let (dict, _) = merge_term_dictionaries_filtered(
+        sources,
+        disk_enabled,
+        p2_integrity_max_bytes,
+        None,
+    )?;
+    Ok(dict)
+}
+
+pub(crate) fn merge_term_dictionaries_filtered(
+    sources: &[&TermDictionary],
+    disk_enabled: bool,
+    p2_integrity_max_bytes: u64,
+    live_filter: Option<(u32, u32, &dyn Fn(u32) -> bool)>,
+) -> core::result::Result<(TermDictionary, BTreeMap<String, MergedFieldTermStats>), MergeError> {
     let mut field_names: BTreeSet<&str> = BTreeSet::new();
     for source in sources {
         field_names.extend(source.fields.keys().map(String::as_str));
@@ -2494,7 +2520,13 @@ pub(crate) fn merge_term_dictionaries(
     let mut postings_segment = PostingsSegment::try_new();
     let mut codec_stats = BlockedEncodeStats::default();
     let mut fields: BTreeMap<String, FieldPostings> = BTreeMap::new();
+    let mut field_term_stats: BTreeMap<String, MergedFieldTermStats> = BTreeMap::new();
     let mut p2_integrity = P2IntegrityBuilder::with_max_bytes(p2_integrity_max_bytes);
+    let mut seen_epoch: Vec<u32> = match live_filter {
+        Some((_, doc_count, _)) => vec![0u32; doc_count as usize],
+        None => Vec::new(),
+    };
+    let mut epoch: u32 = 0;
 
     for (field_ordinal, field) in field_names.into_iter().enumerate() {
         let participants: Vec<(&TermDictionary, &FieldPostings)> = sources
@@ -2505,6 +2537,16 @@ pub(crate) fn merge_term_dictionaries(
         if participants.is_empty() {
             continue;
         }
+
+        if live_filter.is_some() {
+            epoch = epoch.wrapping_add(1);
+            if epoch == 0 {
+                seen_epoch.fill(0);
+                epoch = 1;
+            }
+        }
+        let mut total_terms = 0u64;
+        let mut distinct_docs = 0u64;
 
         let mut readers = Vec::with_capacity(participants.len());
         for (_, fp) in &participants {
@@ -2550,7 +2592,38 @@ pub(crate) fn merge_term_dictionaries(
                         error,
                     })?;
             }
+            if let Some((doc_base, _, is_live)) = live_filter {
+                let mut write = 0usize;
+                for read in 0..merged_doc_ids.len() {
+                    let id = merged_doc_ids[read];
+                    if is_live(id) {
+                        let freq = merged_freqs[read];
+                        merged_doc_ids[write] = id;
+                        merged_freqs[write] = freq;
+                        write += 1;
+                        total_terms = total_terms.saturating_add(u64::from(freq));
+                        if let Some(slot) = id
+                            .checked_sub(doc_base)
+                            .and_then(|local| seen_epoch.get_mut(local as usize))
+                        {
+                            if *slot != epoch {
+                                *slot = epoch;
+                                distinct_docs += 1;
+                            }
+                        }
+                    }
+                }
+                merged_doc_ids.truncate(write);
+                merged_freqs.truncate(write);
+                if merged_doc_ids.is_empty() {
+                    continue;
+                }
+            }
             acc.push_term(term_bytes, &merged_doc_ids, &merged_freqs)?;
+        }
+
+        if live_filter.is_some() && distinct_docs == 0 {
+            continue;
         }
 
         let (field_postings, field_codec_stats) = acc.finish(
@@ -2560,17 +2633,29 @@ pub(crate) fn merge_term_dictionaries(
         )?;
         codec_stats.merge(field_codec_stats);
         fields.insert(field.to_string(), field_postings);
+        if live_filter.is_some() {
+            field_term_stats.insert(
+                field.to_string(),
+                MergedFieldTermStats {
+                    total_terms,
+                    distinct_docs,
+                },
+            );
+        }
     }
 
-    Ok(TermDictionary {
-        fields,
-        postings_segment: postings_segment.map(Arc::new),
-        postings_skipped_terms: 0,
-        disk_enabled,
-        p2_integrity: Arc::new(p2_integrity.finish()),
-        p2_runtime_metrics: Arc::default(),
-        postings_codec_stats: codec_stats,
-    })
+    Ok((
+        TermDictionary {
+            fields,
+            postings_segment: postings_segment.map(Arc::new),
+            postings_skipped_terms: 0,
+            disk_enabled,
+            p2_integrity: Arc::new(p2_integrity.finish()),
+            p2_runtime_metrics: Arc::default(),
+            postings_codec_stats: codec_stats,
+        },
+        field_term_stats,
+    ))
 }
 
 /// SHADOW validation (Lot C `C1a-batché`, only ever called from inside a
