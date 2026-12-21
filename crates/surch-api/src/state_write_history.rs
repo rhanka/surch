@@ -621,7 +621,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn set_test_now_ms(now: u64) {
+pub(crate) fn set_test_now_ms(now: u64) {
     TEST_NOW_MS.with(|cell| cell.set(now));
 }
 

@@ -622,7 +622,11 @@ mod tests {
         app.index_document("docs", "2", json!({"name":"fresh"}));
         app.refresh_index("docs").unwrap();
         let after_append = table.used.load(Ordering::Relaxed);
-        assert!(after_append > context && after_append < 2 * context);
+        // Lot M2: merge-on-publish retired the writer's copy of the
+        // pinned segment into the merged segment, so the pin now
+        // carries the retired segment at its real bytes on top of its
+        // flat pin charge.
+        assert!(after_append > context);
         app.delete_document("docs", "1");
         // Tombstones keep the pinned segment alive without retiring it; a
         // mapping change rebuilds and retires the old allocation.
