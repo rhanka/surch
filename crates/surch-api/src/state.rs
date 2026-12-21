@@ -4042,9 +4042,11 @@ impl InMemoryIndex {
                 let forced_err = FAIL_MERGE_PREANALYZED_AT_DOC_ID.with(|cell| {
                     if cell.get() == Some(doc_id) {
                         cell.set(None);
-                        Some(surch_index::document_index::DocumentIndexError::DuplicateDocId {
-                            doc_id,
-                        })
+                        Some(
+                            surch_index::document_index::DocumentIndexError::DuplicateDocId {
+                                doc_id,
+                            },
+                        )
                     } else {
                         None
                     }
