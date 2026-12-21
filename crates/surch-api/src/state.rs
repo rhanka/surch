@@ -1615,6 +1615,12 @@ pub(crate) use fuzzy_union::UnionScratch;
 mod write_history;
 pub use write_history::DocumentRevision;
 use write_history::WriteHistory;
+/// M1.3 layered id map library (IdLayer / LayeredIdMap / dead bits).
+/// NOT wired into any write or read path yet; M4b will drive the
+/// forward side through the `DenseForward` seam.
+#[allow(dead_code)]
+#[path = "state_id_layers.rs"]
+mod id_layers;
 
 /// Throwaway M0 spike hooks (`ingest_spike` binary only).
 /// Zero production behaviour change: only forwards to `merge_forward_fst`,
