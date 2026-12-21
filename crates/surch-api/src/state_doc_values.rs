@@ -161,60 +161,130 @@ impl<'m> KindTracker<'m> {
         };
         self.fields
             .iter()
-            .map(
-                |(name, analyzer, normalized, ignore_above)| match object.get(*name) {
-                    None | Some(Value::Null) => 0,
-                    // A value above `ignore_above` is not indexed: the document
-                    // has no term, i.e. no doc value, for the field.
-                    Some(Value::String(text))
-                        if ignore_above.is_some_and(|limit| exceeds_ignore_above(text, limit)) =>
-                    {
-                        0
-                    }
-                    Some(Value::Number(number))
-                        if ignore_above.is_some_and(|limit| {
-                            exceeds_ignore_above(&number.to_string(), limit)
-                        }) =>
-                    {
-                        0
-                    }
-                    Some(Value::String(text)) => {
-                        let terms = analyzer.terms(text);
-                        // A blank term is never indexed (`PostingsBuilder::add`
-                        // rejects `term.trim().is_empty()`; ES indexes `""`), so a
-                        // value normalised to blanks has no term to read.
-                        let indexed = terms.len() == 1 && !terms[0].trim().is_empty();
-                        if indexed && (*normalized || terms[0] == *text) {
-                            KIND_STRING
-                        } else {
-                            KIND_OTHER
-                        }
-                    }
-                    Some(Value::Number(number)) => {
-                        let exact = number
-                            .as_u64()
-                            .map(|n| n <= MAX_EXACT_INTEGER)
-                            .or_else(|| {
-                                number
-                                    .as_i64()
-                                    .map(|n| n.unsigned_abs() <= MAX_EXACT_INTEGER)
-                            })
-                            .unwrap_or(false);
-                        if !exact {
-                            return KIND_OTHER;
-                        }
-                        let text = number.to_string();
-                        let terms = analyzer.terms(&text);
-                        if terms.len() == 1 && terms[0] == text {
-                            KIND_INTEGER
-                        } else {
-                            KIND_OTHER
-                        }
-                    }
-                    Some(_) => KIND_OTHER,
-                },
-            )
+            .map(|(name, analyzer, normalized, ignore_above)| {
+                classify_field_value(object.get(*name), analyzer, *normalized, *ignore_above)
+            })
             .collect()
+    }
+}
+
+/// Owned counterpart of [`KindTracker`] that can be cached across documents
+/// in a bulk batch without borrowing `InMemoryIndex::mapping`.
+pub(crate) struct OwnedKindTracker {
+    mapping_field_count: usize,
+    fields: Vec<(String, ResolvedAnalyzer, bool, Option<i32>)>,
+}
+
+impl OwnedKindTracker {
+    pub(crate) fn new(mapping: &IndexMapping) -> Self {
+        let mut mapping_field_count = 0usize;
+        let mut fields = Vec::new();
+        for (name, field) in mapping.fields() {
+            mapping_field_count += 1;
+            if is_doc_value_type(field.field_type) {
+                let normalized =
+                    field.field_type == FieldType::Keyword && field.normalizer_name().is_some();
+                let ignore_above = (field.field_type == FieldType::Keyword)
+                    .then_some(field.ignore_above)
+                    .flatten();
+                fields.push((
+                    name.to_owned(),
+                    field.index_analyzer(mapping.analysis()),
+                    normalized,
+                    ignore_above,
+                ));
+            }
+        }
+        Self {
+            mapping_field_count,
+            fields,
+        }
+    }
+
+    pub(crate) fn matches_field_count(&self, field_count: usize) -> bool {
+        self.mapping_field_count == field_count
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.fields.is_empty()
+    }
+
+    pub(crate) fn classify_into(&self, source: &Value, dst: &mut FieldValueKinds) {
+        if self.fields.is_empty() {
+            return;
+        }
+        let Some(object) = source.as_object() else {
+            return;
+        };
+        for (name, analyzer, normalized, ignore_above) in &self.fields {
+            let bit = classify_field_value(
+                object.get(name.as_str()),
+                analyzer,
+                *normalized,
+                *ignore_above,
+            );
+            if bit != 0 {
+                *dst.by_field.entry(name.clone()).or_insert(0) |= bit;
+            }
+        }
+    }
+}
+
+fn classify_field_value(
+    value: Option<&Value>,
+    analyzer: &ResolvedAnalyzer,
+    normalized: bool,
+    ignore_above: Option<i32>,
+) -> u8 {
+    match value {
+        None | Some(Value::Null) => 0,
+        // A value above `ignore_above` is not indexed: the document
+        // has no term, i.e. no doc value, for the field.
+        Some(Value::String(text))
+            if ignore_above.is_some_and(|limit| exceeds_ignore_above(text, limit)) =>
+        {
+            0
+        }
+        Some(Value::Number(number))
+            if ignore_above
+                .is_some_and(|limit| exceeds_ignore_above(&number.to_string(), limit)) =>
+        {
+            0
+        }
+        Some(Value::String(text)) => {
+            let terms = analyzer.terms(text);
+            // A blank term is never indexed (`PostingsBuilder::add`
+            // rejects `term.trim().is_empty()`; ES indexes `""`), so a
+            // value normalised to blanks has no term to read.
+            let indexed = terms.len() == 1 && !terms[0].trim().is_empty();
+            if indexed && (normalized || terms[0] == *text) {
+                KIND_STRING
+            } else {
+                KIND_OTHER
+            }
+        }
+        Some(Value::Number(number)) => {
+            let exact = number
+                .as_u64()
+                .map(|n| n <= MAX_EXACT_INTEGER)
+                .or_else(|| {
+                    number
+                        .as_i64()
+                        .map(|n| n.unsigned_abs() <= MAX_EXACT_INTEGER)
+                })
+                .unwrap_or(false);
+            if !exact {
+                return KIND_OTHER;
+            }
+            let text = number.to_string();
+            let terms = analyzer.terms(&text);
+            if terms.len() == 1 && terms[0] == text {
+                KIND_INTEGER
+            } else {
+                KIND_OTHER
+            }
+        }
+        Some(_) => KIND_OTHER,
     }
 }
 

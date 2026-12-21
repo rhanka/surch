@@ -339,6 +339,10 @@ pub fn translate_java_replacement(
 pub struct PatternReplaceCharFilter {
     regex: Regex,
     replacement: String,
+    /// Pre-unescaped literal replacement when `replacement` contains no group
+    /// reference (`$`), enabling the `find_iter` fast path without PikeVM
+    /// capture tracking.
+    literal_replacement: Option<String>,
     java_pattern: String,
 }
 
@@ -353,9 +357,11 @@ impl PatternReplaceCharFilter {
         })?;
         let group_count = regex.captures_len().saturating_sub(1);
         let replacement = translate_java_replacement(replacement, group_count)?;
+        let literal_replacement = literal_replacement_if_no_group_ref(&replacement);
         Ok(Self {
             regex,
             replacement,
+            literal_replacement,
             java_pattern: pattern.to_owned(),
         })
     }
@@ -369,6 +375,31 @@ impl PatternReplaceCharFilter {
     /// back to `input` (same algorithm as Lucene `PatternReplaceCharFilter`,
     /// in byte units).
     pub fn filter(&self, input: &str) -> (String, OffsetCorrection) {
+        if let Some(literal) = &self.literal_replacement {
+            let mut output = String::with_capacity(input.len());
+            let mut correction = OffsetCorrection::default();
+            let mut cumulative: isize = 0;
+            let mut last_end = 0_usize;
+            for whole in self.regex.find_iter(input) {
+                output.push_str(&input[last_end..whole.start()]);
+                let before = output.len();
+                output.push_str(literal);
+                record_offset_correction(
+                    &mut correction,
+                    &mut cumulative,
+                    before,
+                    literal.len(),
+                    whole.end() - whole.start(),
+                );
+                last_end = whole.end();
+            }
+            output.push_str(&input[last_end..]);
+            return (output, correction);
+        }
+        self.filter_with_captures(input)
+    }
+
+    fn filter_with_captures(&self, input: &str) -> (String, OffsetCorrection) {
         let mut output = String::with_capacity(input.len());
         let mut correction = OffsetCorrection::default();
         let mut cumulative: isize = 0;
@@ -379,20 +410,57 @@ impl PatternReplaceCharFilter {
             let before = output.len();
             expand(&captures, &self.replacement, &mut output);
             let replacement_len = output.len() - before;
-            let group_len = whole.end() - whole.start();
-            if replacement_len < group_len {
-                cumulative += (group_len - replacement_len) as isize;
-                correction.add(before + replacement_len, cumulative);
-            } else {
-                for extra in group_len..replacement_len {
-                    cumulative -= 1;
-                    correction.add(before + extra, cumulative);
-                }
-            }
+            record_offset_correction(
+                &mut correction,
+                &mut cumulative,
+                before,
+                replacement_len,
+                whole.end() - whole.start(),
+            );
             last_end = whole.end();
         }
         output.push_str(&input[last_end..]);
         (output, correction)
+    }
+}
+
+/// Returns the unescaped literal replacement if the translated `regex`
+/// replacement contains no group reference (only `$$` escapes or no `$`).
+fn literal_replacement_if_no_group_ref(translated: &str) -> Option<String> {
+    if !translated.contains('$') {
+        return Some(translated.to_owned());
+    }
+    let mut out = String::with_capacity(translated.len());
+    let mut chars = translated.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '$' {
+            match chars.next() {
+                Some('$') => out.push('$'),
+                _ => return None,
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
+
+#[inline]
+fn record_offset_correction(
+    correction: &mut OffsetCorrection,
+    cumulative: &mut isize,
+    before: usize,
+    replacement_len: usize,
+    group_len: usize,
+) {
+    if replacement_len < group_len {
+        *cumulative += (group_len - replacement_len) as isize;
+        correction.add(before + replacement_len, *cumulative);
+    } else {
+        for extra in group_len..replacement_len {
+            *cumulative -= 1;
+            correction.add(before + extra, *cumulative);
+        }
     }
 }
 
@@ -462,5 +530,82 @@ mod tests {
         assert_eq!(filter.filter("aé").0, "_é");
         let filter = PatternReplaceCharFilter::new(r"\p{IsLatin}", "_", "").unwrap();
         assert_eq!(filter.filter("aé1").0, "__1");
+    }
+
+    #[test]
+    fn escaped_dollar_literal_takes_fast_path_with_exact_parity() {
+        let filter = PatternReplaceCharFilter::new(r"[^\p{L}\d]", r"\$", "").unwrap();
+        assert_eq!(filter.literal_replacement.as_deref(), Some("$"));
+        for input in ["a-b", "d’Arc", "foo bar 123", "-’!"] {
+            let fast = filter.filter(input);
+            let slow = filter.filter_with_captures(input);
+            assert_eq!(fast.0, slow.0, "text mismatch for {input:?}");
+            for off in 0..=fast.0.len() {
+                assert_eq!(
+                    fast.1.correct(off),
+                    slow.1.correct(off),
+                    "offset {off} mismatch for {input:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fast_and_slow_paths_have_identical_text_and_offsets_across_patterns() {
+        let cases = [
+            (r"[^\p{L}\d]", " ", ""),
+            (r"[^\p{L}\d]", "", ""),
+            (r"[^\p{L}\d]", "XYZ", ""),
+            (r"[^\p{L}\d]", r"a\$b", ""),
+            (r"(\p{L}+)-(\p{L}+)", "$2_$1", ""),
+            (r"(\d)", r"\$$1", ""),
+            (r"\s+", " ", ""),
+            (r"a", "bcdef", "CASE_INSENSITIVE"),
+        ];
+        let alphabet: &[char] = &[
+            'a', 'A', 'b', 'é', 'É', 'ç', 'Ÿ', '0', '9', '٣', '-', '\'', '’', ' ', '(', ')', '!',
+            '\n', 'λ',
+        ];
+        let mut seed = 0x5EED_1234_ABCD_5678u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed
+        };
+
+        for (pattern, replacement, flags) in cases {
+            let filter = PatternReplaceCharFilter::new(pattern, replacement, flags).unwrap();
+            let has_group_ref = replacement.contains("$1") || replacement.contains("$2");
+            assert_eq!(
+                filter.literal_replacement.is_none(),
+                has_group_ref,
+                "unexpected fast-path classification for replacement={replacement:?}"
+            );
+            for _ in 0..200 {
+                let len = (next() as usize) % 40;
+                let mut input = String::new();
+                for _ in 0..len {
+                    input.push(alphabet[(next() as usize) % alphabet.len()]);
+                }
+                let (fast_text, fast_corr) = filter.filter(&input);
+                let (slow_text, slow_corr) = filter.filter_with_captures(&input);
+                assert_eq!(
+                    fast_text, slow_text,
+                    "pattern={pattern:?} replacement={replacement:?} input={input:?}"
+                );
+                assert_eq!(
+                    fast_corr, slow_corr,
+                    "offset map mismatch for pattern={pattern:?} input={input:?}"
+                );
+                for off in 0..=fast_text.len() {
+                    assert_eq!(
+                        fast_corr.correct(off),
+                        slow_corr.correct(off),
+                        "correct({off}) mismatch for pattern={pattern:?} input={input:?}"
+                    );
+                }
+            }
+        }
     }
 }
