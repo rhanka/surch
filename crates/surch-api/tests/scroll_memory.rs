@@ -198,6 +198,12 @@ async fn search_timing_at_scroll_segment_limit() {
         };
         let initial = if name == "mono" { 8192 } else { 4096 };
         state.apply_document_writes((0..initial).map(op).collect());
+        if name == "mono" {
+            // Pin the mono-segment arm explicitly: unset now defaults
+            // to a 256 MiB flush budget, whose refresh seal would make
+            // this 2 segments instead of 1.
+            state.set_flush_budget_bytes_override(name, None);
+        }
         state.refresh_index(name).unwrap();
         if name == "fork" {
             call(
