@@ -216,7 +216,8 @@ AFTER (`bulk-lot-c`, 3 vCPU):
 
 - `bulk-lot-b` (based on `bulk-lot1` at `f98b38d`): merged into `main` (`25bf57c`).
 - `bulk-lot-c` (based on `bulk-lot-b` at `36a7ea8`): merged into `main` (`fb57fcd`).
-- `ingest-m0-spike` (based on `main` at `fb57fcd`): M0 spike and baseline harnesses in progress (not pushed).
+- `ingest-m0-spike` (based on `main` at `fb57fcd`): M0 spike and baseline harnesses (not pushed).
+- `ingest-m1` (based on `ingest-m0-spike` at `254f226`): M1 pure foundations complete, unwired, zero behaviour change (not pushed).
 
 ## Concurrent writers (M0–M7)
 
@@ -250,6 +251,21 @@ Design authority: `.design-review.md` (merged design = `.design-fable.md` skelet
   - S1 <= 8 us/doc at 29 M ids and 30 threads (decides whether FST pre-resolution is required in M3).
   - S3 and S4 each >= 80 k docs/s-equivalent on one lane.
   - S5 `merge_forward_fst` rebuild <= 8 s at 29 M hash and UUID ids (if FAIL, M4b layered forward FST becomes mandatory before M3 acceptance).
+
+### M1 checklist (`ingest-m1` — pure foundations, unwired, zero production behaviour change)
+
+- [x] `WriteHistory` split in `crates/surch-api/src/state_write_history.rs`: read-only `HistoryView` trait, pure `decide_upsert` / `decide_overwrite` / `decide_delete` (with `u32::MAX` saturation), time-explicit `record_upsert_at` / `record_overwrite_at` / `record_delete_at` (recomputing via `decide_*`), and `HistoryOp` / `replay_op`; existing `record_*` methods delegate directly with `now_ms()`.
+- [x] New unwired module `crates/surch-index/src/document_index/generation.rs` (+ `PostingsBuilder::merge_from`): per-batch `ColumnBlock`, writer-private `SlotBuilder`, pure `seal_generation` (K-way postings union + `doc_base`-sorted block concatenation + intra-generation tombstones + pinned `disk_enabled` and `p2_integrity_max_bytes`), explicit `TombstoneMode::{Inferred, Published}` (`tombstone_docs_mode`), and `DocumentIndex::install_sealed_segment` (O(1) `Arc` install + `has_tombstones` latch).
+- [x] New unwired library `crates/surch-api/src/state_id_layers.rs`: `IdEntry::{Live, Deleted { version, expires_at }}`, `IdLayer`, `IdLayerBuilder`, `DeadBits`, `DenseForward` trait (implemented for `DenseIdMaps` and `LayeredDenseIdMaps`), `LayeredIdMap` (newest-first `_id` lookup + `O(log L)` `doc_end` binary search), and M4b tiered forward-FST building blocks (`ForwardFstTier`, `LayeredDenseIdMaps`, `O(folded log folded)` `fold_layers_into_tier`, streaming `compact_forward_tiers`, and COW `zero_dead_slots`).
+- [x] Tests (hand-rolled seeded splitmix64 RNG, zero new dependencies):
+  - **T-hist** (`state::write_history::tests::t_hist_*`): lagged published `WriteHistory` + multi-generation `SequencerHistoryView` vs monolithic `record_*` (equal revisions, byte-identical framed `WriteHistory::encode` payloads at every publish cut, `WriteHistory::decode` round-trip, `existed=true` and `u32::MAX` saturation).
+  - **T-seal** (`document_index::generation::tests::t_seal_*`, `seal_generation_tiling_edges`, `tombstone_mode_published_matches_overlay_branch`, `install_sealed_segment_pushes_segment_and_prefix_layer`): shuffled multi-slot batches under both `disk_enabled = false` and `true` with pinned P2 budget, comparing decoded term dictionary, `field_stats`, `live_docs`, materialized `SubfieldColumn` `dict`+`codes`, prefix layer, persisted `.seg`/`.pst`/`.sub` bytes, non-zero `doc_base`, and `has_tombstones` latch.
+  - **T-lvm** (`state::id_layers::tests::t_lvm_*`): `LayeredIdMap` over both `LayeredDenseIdMaps` (partial folds, tier compaction with interleaved carry-over deletes, COW `zero_dead_slots` with scroll-pinned `IdChunk` + `dead.clear()`) and `DenseIdMaps` vs current overlays (`InMemoryIndex::densify`) and `densify_full` oracle at every freeze/publish/fold/compact/commit point.
+- [x] Verification (`RUSTUP_TOOLCHAIN=1.91.1`, `systemd-run --user --scope` unavailable in this environment; all other cargo guardrails applied):
+  - `cargo fmt --all -- --check`: PASS.
+  - `cargo clippy --workspace --all-targets -- -D warnings`: PASS (0 warnings).
+  - `cargo test -p surch-index -j 1`: PASS (14 suites, 254 passed, 0 failed, 0 ignored).
+  - `cargo test -p surch-api -j 1`: PASS (59 suites, 903 passed, 0 failed, 6 ignored).
 
 ### Full-scale run commands (32-core host, disk budget < 25 GB)
 
