@@ -254,6 +254,11 @@ impl IdLayerBuilder {
         self.revisions[local] = Some(revision);
     }
 
+    /// The last state recorded for `id` in this builder, if written here.
+    pub fn entry(&self, id: &str) -> Option<&IdEntry> {
+        self.forward.get(id)
+    }
+
     /// The revision recorded for `doc_id` minted by this builder, if any.
     pub fn revision(&self, doc_id: u32) -> Option<DocumentRevision> {
         if doc_id < self.doc_base || doc_id >= self.next_doc_id {
@@ -511,7 +516,7 @@ impl<'a, D: DenseForward> LayeredIdMap<'a, D> {
     /// UID for `doc_id`: `dead` FIRST (a tombstoned doc id can never become
     /// live again), then current layer, then binary search over frozen
     /// layers, then the dense base.
-    pub fn uid_for_doc_id(&self, doc_id: u32) -> Option<Cow<'_, str>> {
+    pub fn uid_for_doc_id(&self, doc_id: u32) -> Option<Cow<'a, str>> {
         if self.dead.contains(doc_id) {
             return None;
         }
@@ -1222,14 +1227,16 @@ mod tests {
                 layers.drain(..fold_count);
 
                 // Also densify overlay & oracle periodically.
-                overlay.densify().expect("overlay densify");
-                oracle.source_store.flush_pending_block();
-                if !oracle.forward_dirty.is_empty()
-                    || !oracle.deleted_since_dense.is_empty()
-                    || !oracle.documents_dirty.is_empty()
-                {
-                    oracle.densify_full().expect("oracle densify_full");
-                    oracle.dense_epoch += 1;
+                // Lot M2: both sides now publish + fold through the same
+                // layered machinery (the library side above remains the
+                // independent model compared against them).
+                overlay
+                    .finalize_terms_for_refresh()
+                    .expect("overlay finalize");
+                if !oracle.generation_is_empty() || !oracle.published_layers.is_empty() {
+                    oracle
+                        .finalize_terms_for_refresh()
+                        .expect("oracle finalize");
                 }
 
                 let view = LayeredIdMap {
