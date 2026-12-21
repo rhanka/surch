@@ -1117,6 +1117,43 @@ impl PostingsBuilder {
         self.memory_bytes
     }
 
+    /// Number of distinct `(field, term)` entries currently in this builder.
+    /// Used by the M0 ingest spike to measure term-key duplication across slots.
+    #[doc(hidden)]
+    pub fn term_count(&self) -> usize {
+        self.fields.values().map(BTreeMap::len).sum()
+    }
+
+    /// K-way union of `builders` into a single [`TermDictionary`] using the
+    /// production `build_with_disk_flag` path (sort + dedup + FST + optional
+    /// disk segment). Returns `(dictionary, unique_terms, sum_slot_terms)`.
+    /// Used only by the M0 ingest spike (S2/S3/S6).
+    #[doc(hidden)]
+    pub fn merge_and_build_for_spike(
+        builders: Vec<Self>,
+        disk_enabled: bool,
+    ) -> (TermDictionary, usize, usize) {
+        let sum_slot_terms: usize = builders.iter().map(Self::term_count).sum();
+        let mut iter = builders.into_iter();
+        let mut merged = iter.next().unwrap_or_default();
+        for other in iter {
+            for (field, terms) in other.fields {
+                let target_terms = merged.fields.entry(field).or_default();
+                for (term, mut postings) in terms {
+                    let target_postings = target_terms.entry(term).or_default();
+                    if target_postings.is_empty() {
+                        *target_postings = postings;
+                    } else {
+                        target_postings.append(&mut postings);
+                    }
+                }
+            }
+        }
+        let unique_terms = merged.term_count();
+        let dict = merged.build_with_disk_flag(disk_enabled);
+        (dict, unique_terms, sum_slot_terms)
+    }
+
     fn compute_memory_bytes(&self) -> u64 {
         let mut total: u64 = 0;
         for (field, terms) in &self.fields {
