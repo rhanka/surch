@@ -944,7 +944,10 @@ async fn retry_of_committed_bulk_returns_updated_with_version_plus_one() {
         "retry of a committed bulk must return updated, not created"
     );
     assert_eq!(body["items"][0]["index"]["_version"], 2);
-    assert_eq!(body["items"][0]["index"]["_seq_no"].as_u64().unwrap(), seq0 + 1);
+    assert_eq!(
+        body["items"][0]["index"]["_seq_no"].as_u64().unwrap(),
+        seq0 + 1
+    );
 
     // Third retry: version 3.
     let (s, body) = send(&router, Method::POST, "/_bulk", bulk_body.to_owned()).await;
