@@ -176,6 +176,7 @@ review verdicts, passing `es-oracle` checks and local measurements.
   bits, `min_score`, `after_key`, errors, every `_msearch` item and accepted
   CSV rows against ES 8.6.1. Deliver the signed human acceptance report
   with exceptions and a separate owner cutover decision.
+- [x] ES root identity in product-compat mode (elasticsearch-py 7.17 product check) — branch es-root-compat
 
 ## Gates and proofs
 
