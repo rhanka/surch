@@ -245,6 +245,31 @@ impl WriteHistory {
         revision
     }
 
+    /// Record a mint-new overwrite where `old_doc_id` is tombstoned and
+    /// `new_doc_id` carries the new document revision. Releases `old_doc_id`'s
+    /// insert-step contribution and symmetrically counts `new_doc_id` under
+    /// the current offset so derived `_seq_no` values for surviving version-1
+    /// docs stay exact.
+    pub(super) fn record_overwrite(
+        &mut self,
+        id: &str,
+        old_doc_id: u32,
+        new_doc_id: u32,
+    ) -> DocumentRevision {
+        let now = now_ms();
+        self.maybe_purge_expired_deletes(now);
+        let version = self.revision(old_doc_id).version + 1;
+        self.revised.remove(old_doc_id);
+        self.release_insert(old_doc_id);
+        let revision = self.advance(version);
+        let offset = revision.seq_no - u64::from(new_doc_id);
+        self.count_insert(new_doc_id, offset);
+        // An overwrite always produces version >= 2.
+        self.revised.insert(new_doc_id, revision);
+        self.deleted.remove(id);
+        revision
+    }
+
     pub(super) fn record_delete(&mut self, id: String, doc_id: Option<u32>) -> DocumentRevision {
         let now = now_ms();
         self.maybe_purge_expired_deletes(now);
@@ -614,5 +639,115 @@ mod tests {
                 seq_no: 1
             }
         );
+    }
+
+    #[test]
+    fn record_overwrite_matches_brute_force_oracle_and_round_trips() {
+        use std::collections::HashMap;
+
+        let mut rng: u64 = 0x5EED_CAFE_BABE_1234;
+        let mut next_rand = || {
+            rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        let mut history = WriteHistory::default();
+        let mut oracle_live: HashMap<String, (u32, DocumentRevision)> = HashMap::new();
+        let mut oracle_deleted: HashMap<String, u64> = HashMap::new();
+        let mut oracle_seq: u64 = 0;
+        let mut next_doc_id: u32 = 0;
+        let key_space = 24usize;
+
+        for step in 0..4_000usize {
+            let id = format!("id_{}", next_rand() as usize % key_space);
+            let op = next_rand() % 100;
+            if op < 55 {
+                // Upsert (fresh or mint-new overwrite).
+                if let Some((old_doc_id, old_rev)) = oracle_live.get(&id).copied() {
+                    let new_doc_id = next_doc_id;
+                    next_doc_id += 1;
+                    let expected = DocumentRevision {
+                        version: old_rev.version + 1,
+                        seq_no: oracle_seq,
+                    };
+                    oracle_seq += 1;
+                    let actual = history.record_overwrite(&id, old_doc_id, new_doc_id);
+                    assert_eq!(actual, expected, "step {step} overwrite {id}");
+                    oracle_live.insert(id.clone(), (new_doc_id, expected));
+                    oracle_deleted.remove(&id);
+                } else {
+                    let new_doc_id = next_doc_id;
+                    next_doc_id += 1;
+                    let version = oracle_deleted.remove(&id).map_or(1, |v| v + 1);
+                    let expected = DocumentRevision {
+                        version,
+                        seq_no: oracle_seq,
+                    };
+                    oracle_seq += 1;
+                    let actual = history.record_upsert(&id, new_doc_id, false);
+                    assert_eq!(actual, expected, "step {step} insert {id}");
+                    oracle_live.insert(id.clone(), (new_doc_id, expected));
+                }
+            } else if op < 90 {
+                // Delete (existing or missing).
+                let existing = oracle_live.remove(&id);
+                let prev_version = existing
+                    .map(|(_, rev)| rev.version)
+                    .or_else(|| oracle_deleted.get(&id).copied())
+                    .unwrap_or(0);
+                let expected = DocumentRevision {
+                    version: prev_version + 1,
+                    seq_no: oracle_seq,
+                };
+                oracle_seq += 1;
+                let actual = history.record_delete(id.clone(), existing.map(|(d, _)| d));
+                assert_eq!(actual, expected, "step {step} delete {id}");
+                oracle_deleted.insert(id, expected.version);
+            } else {
+                // Simulate delete tombstone expiry on a key.
+                if let Some(record) = history.deleted.get_mut(&id) {
+                    record.expires_at = 0;
+                    history.next_prune = 0;
+                    oracle_deleted.remove(&id);
+                }
+            }
+
+            // Check every live document's derived revision matches the oracle.
+            for (k, &(doc_id, expected)) in &oracle_live {
+                assert_eq!(
+                    history.revision(doc_id),
+                    expected,
+                    "step {step} live revision mismatch for {k} (doc_id={doc_id})"
+                );
+            }
+            assert_eq!(history.next_seq_no, oracle_seq);
+
+            // Periodically validate framed encode/decode round-trip.
+            if step % 125 == 0 {
+                let path = std::env::temp_dir()
+                    .join(format!("surch-wh-oracle-{}-{step}.bin", std::process::id()));
+                let mut writer =
+                    FramedWriter::create(&path, *b"WHIS", 1).expect("create write history frame");
+                history.encode(&mut writer).expect("encode write history");
+                writer.finish().expect("finish write history frame");
+                let mut reader =
+                    FramedReader::open(&path, *b"WHIS", 1).expect("open write history frame");
+                let decoded =
+                    WriteHistory::decode(&mut reader, next_doc_id).expect("decode write history");
+                reader.finish().expect("finish reading write history frame");
+                let _ = std::fs::remove_file(&path);
+                assert_eq!(decoded.next_seq_no, oracle_seq);
+                for (k, &(doc_id, expected)) in &oracle_live {
+                    assert_eq!(
+                        decoded.revision(doc_id),
+                        expected,
+                        "step {step} decoded mismatch for {k} (doc_id={doc_id})"
+                    );
+                }
+            }
+        }
     }
 }

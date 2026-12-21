@@ -58,7 +58,9 @@ pub(super) const INDEX: &str = "deces";
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Layout {
-    /// One RAM segment, documents deleted after the bulk (full rebuild).
+    /// One RAM segment with no deletes (clean doc-values fast path).
+    SingleRam,
+    /// One RAM segment, documents deleted after the bulk (tombstoned).
     SingleRamWithDeletes,
     /// One segment per bulk chunk (flush budget 1 byte), RAM postings.
     MultiSegment,
@@ -68,7 +70,17 @@ pub(super) enum Layout {
     DiskMultiSegment,
 }
 
-pub(super) const LAYOUTS: [Layout; 4] = [
+impl Layout {
+    fn has_deletes(self) -> bool {
+        matches!(
+            self,
+            Self::SingleRamWithDeletes | Self::DiskBackedWithDeletes
+        )
+    }
+}
+
+pub(super) const LAYOUTS: [Layout; 5] = [
+    Layout::SingleRam,
     Layout::SingleRamWithDeletes,
     Layout::MultiSegment,
     Layout::DiskBackedWithDeletes,
@@ -177,6 +189,7 @@ pub(super) async fn build(
     assert_eq!(created["acknowledged"], true, "PUT /{INDEX}: {created}");
     state.set_merge_fanin_override(INDEX, 0);
     let (multi, disk, deletes) = match layout {
+        Layout::SingleRam => (false, false, false),
         Layout::SingleRamWithDeletes => (false, false, true),
         Layout::MultiSegment => (true, false, false),
         Layout::DiskBackedWithDeletes => (false, true, true),
@@ -409,7 +422,9 @@ async fn doc_values_aggregations_equal_the_source_path() {
     let docs = corpus(700);
     for layout in LAYOUTS {
         let state = build(layout, &docs, &[]).await;
-        assert_paths_agree(&state, layout, true).await;
+        // Tombstoned layouts intentionally decline the df-based doc-values
+        // fast path and fall back to exact `_source` hydration.
+        assert_paths_agree(&state, layout, !layout.has_deletes()).await;
     }
 }
 
@@ -489,13 +504,20 @@ async fn the_walk_memo_answers_like_the_source_path_in_any_aggregation_order() {
                     }
                     let (reference, fast, served) = both_paths(&state, &body);
                     assert_eq!(fast, reference, "{layout:?} {label} {budget:?}: {body}");
-                    assert!(served, "{layout:?} {label} {budget:?}: {body}");
+                    assert_eq!(
+                        served,
+                        !layout.has_deletes(),
+                        "{layout:?} {label} {budget:?}: {body}"
+                    );
                 }
                 let (kept, refused) = super::doc_values_aggs::take_memo_admissions();
                 admissions[slot].0 += kept;
                 admissions[slot].1 += refused;
             }
             super::doc_values_aggs::set_memo_max_bytes_override(None);
+        }
+        if layout.has_deletes() {
+            continue;
         }
         let [default, none, partial] = admissions;
         assert!(
@@ -529,7 +551,7 @@ async fn fields_that_do_not_rebuild_from_terms_keep_the_source_path() {
             json!({"UID": "o3", "SOURCE": "", "AGE_DECES": 8.5}),
         ),
     ];
-    for layout in [Layout::SingleRamWithDeletes, Layout::DiskMultiSegment] {
+    for layout in [Layout::SingleRam, Layout::DiskMultiSegment] {
         let state = build(layout, &docs, &odd).await;
         for aggs in [
             json!({"sex": {"terms": {"field": "SEXE"}}}),
@@ -1193,7 +1215,7 @@ async fn sparse_term_source_composite_equals_the_source_path() {
             {"age": {"terms": {"field": "AGE_DECES"}}},
         ]}}},
     });
-    for layout in [Layout::SingleRamWithDeletes, Layout::DiskMultiSegment] {
+    for layout in [Layout::SingleRam, Layout::DiskMultiSegment] {
         let state = build(layout, &docs, &[]).await;
         let (reference, fast, served) = both_paths(&state, &body);
         assert_eq!(fast, reference, "{layout:?}: {body}");
@@ -1434,7 +1456,7 @@ async fn a_blank_term_document_is_indexed_with_the_rest_of_its_batch() {
             .skip(120)
             .map(|(id, source)| (format!("{id}x"), source)),
     );
-    let state = build(Layout::SingleRamWithDeletes, &docs, &after).await;
+    let state = build(Layout::SingleRam, &docs, &after).await;
     let covers = state.with_search_reader(INDEX, |reader| {
         reader.expect("index").index_covers_live_documents()
     });
@@ -2339,7 +2361,7 @@ fn assert_page(
 async fn composite_bounded_pages_match_full_enumeration() {
     let mut docs = corpus(700);
     docs.extend(descending_docs());
-    for layout in [Layout::SingleRamWithDeletes, Layout::DiskMultiSegment] {
+    for layout in [Layout::SingleRam, Layout::DiskMultiSegment] {
         let state = build(layout, &docs, &[]).await;
         for (names, fields) in [
             (
@@ -2433,7 +2455,7 @@ async fn composite_bounded_pages_match_full_enumeration() {
 #[tokio::test]
 async fn composite_bounded_date_source_pages_match_full_enumeration() {
     let docs = corpus(700);
-    for layout in [Layout::SingleRamWithDeletes, Layout::DiskMultiSegment] {
+    for layout in [Layout::SingleRam, Layout::DiskMultiSegment] {
         let state = build(layout, &docs, &[]).await;
         let sources = json!([{"deathDate": {"date_histogram": {
             "field": "DATE_DECES_NORM", "calendar_interval": "month",
@@ -2498,7 +2520,7 @@ async fn aggregations_with_hits_on_whole_index_match_agree() {
             {"lastName": {"terms": {"field": "NOM.raw"}}},
         ]}},
     });
-    for layout in [Layout::SingleRamWithDeletes, Layout::DiskMultiSegment] {
+    for layout in [Layout::SingleRam, Layout::DiskMultiSegment] {
         let state = build(layout, &docs, &[]).await;
         let served_bodies = [
             json!({"query": {"match_all": {}}, "sort": [{"_score": "desc"}],
@@ -2603,7 +2625,7 @@ async fn review_shapes_keep_main_decision_and_bytes() {
             false,
         ),
     ];
-    for layout in [Layout::SingleRamWithDeletes, Layout::DiskMultiSegment] {
+    for layout in [Layout::SingleRam, Layout::DiskMultiSegment] {
         let state = build(layout, &docs, &[]).await;
         for (name, query, main_serves) in &shapes {
             let body = json!({"query": query, "sort": [{"_score": "desc"}], "size": 20,
@@ -2717,7 +2739,7 @@ async fn whole_index_envelopes_serve_hits_from_doc_values() {
             false,
         ),
     ];
-    for layout in [Layout::SingleRamWithDeletes, Layout::DiskMultiSegment] {
+    for layout in [Layout::SingleRam, Layout::DiskMultiSegment] {
         let state = build(layout, &docs, &[]).await;
         for (name, query, shortcut) in &queries {
             for (window, extra, serves_hits) in &windows {
@@ -2826,7 +2848,7 @@ async fn whole_index_envelopes_fold_boosts_like_the_general_scorer() {
             true,
         ),
     ];
-    for layout in [Layout::SingleRamWithDeletes, Layout::DiskMultiSegment] {
+    for layout in [Layout::SingleRam, Layout::DiskMultiSegment] {
         let state = build(layout, &docs, &[]).await;
         for (name, query, expected, shortcut) in &cases {
             for extra in [
@@ -2893,7 +2915,7 @@ async fn main_prices_the_whole_index_envelope_before_the_shortcut() {
         "sex": {"terms": {"field": "SEXE", "size": 10}},
         "sexCount": {"cardinality": {"field": "SEXE"}},
     });
-    for layout in [Layout::SingleRamWithDeletes, Layout::DiskMultiSegment] {
+    for layout in [Layout::SingleRam, Layout::DiskMultiSegment] {
         let state = build(layout, &docs, &[]).await;
         // Counter-example 1: `-0.0` keeps its sign through main's top-down
         // product, and is serialised `-0.0`.
@@ -3013,7 +3035,7 @@ async fn whole_index_envelopes_keep_the_general_path_for_every_other_request() {
         json!({"min_score": 0, "sort": [{"_score": "asc"}], "size": 20}),
         json!({"min_score": 2.0, "sort": [{"NOM.raw": "asc"}], "size": 20}),
     ];
-    for layout in [Layout::SingleRamWithDeletes, Layout::DiskMultiSegment] {
+    for layout in [Layout::SingleRam, Layout::DiskMultiSegment] {
         let state = build(layout, &docs, &[]).await;
         for extra in &bodies {
             let mut body = extra.clone();
@@ -3149,7 +3171,7 @@ async fn whole_index_envelopes_serve_without_the_test_override() {
             false,
         ),
     ];
-    for layout in [Layout::SingleRamWithDeletes, Layout::DiskMultiSegment] {
+    for layout in [Layout::SingleRam, Layout::DiskMultiSegment] {
         let state = build(layout, &docs, &[]).await;
         for (body, shortcut_serves) in &bodies {
             let mut body = body.clone();
@@ -3223,7 +3245,7 @@ async fn deces_backend_body_with_min_score_is_served_above_the_threshold() {
     let docs = corpus(2_600);
     let indices = vec![INDEX.to_owned()];
     let score_sort = json!([{"_score": "desc"}]);
-    for layout in [Layout::SingleRamWithDeletes, Layout::DiskMultiSegment] {
+    for layout in [Layout::SingleRam, Layout::DiskMultiSegment] {
         let state = build(layout, &docs, &[]).await;
         // Live documents the constant keeps, learned from `min_score: 0`
         // (every live document passes it, as on the general path).

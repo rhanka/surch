@@ -265,6 +265,25 @@ start after a crash.
   layout they were built with and the next rebuild follows the
   environment flags.
 
+## Downgrade safety (Lot B tombstones)
+
+**Never open a data dir written by a Lot-B (tombstone) binary with an
+older, pre-Lot-B binary.** Lot B records overwrites and deletes as
+tombstones: `.seg` live-doc bits, zeroed id slots in the dense id maps,
+and raw prefix side tables that still contain dead doc ids. A pre-Lot-B
+binary has no zeroed-slot guard in `DenseIdMaps::uid` and no
+postings/prefix filtering behind `has_tombstones`, so it serves ghosts
+(dead documents) and double-visible `_id`s — and a full merge does not
+make the dir safe for an old binary, because raw prefix side tables and
+stale reverse spans survive merges.
+
+The only supported downgrade path is logical: take a logical snapshot
+(ES snapshot API v1, `docs/ops/snapshot-plan.md`) or re-ingest the
+documents into a fresh index/data dir with the older binary. Physical
+(segment-file) snapshots and restores (`docs/ops/snapshot-v2.md`) pin a
+persisted generation and are only safe between binaries that share the
+same tombstone semantics.
+
 ## Not covered yet (L6 step 2+)
 
 - ~~S3 snapshot of sealed segment files~~: done in L6.2, segment

@@ -11,10 +11,11 @@ use thiserror::Error;
 
 use crate::mapping::{AnalysisSettings, IndexMapping, ResolvedAnalyzer};
 use crate::postings::{
-    for_each_common_doc, merge_term_dictionaries, postings_disk_enabled, BlockMeta,
+    for_each_common_doc, merge_term_dictionaries_filtered, postings_disk_enabled, BlockMeta,
     BlockedEncodeStats, CheckedPostings, DiskPostingsAdvance, DiskPostingsCursor,
-    P2IntegrityMetrics, PostingsBlockSkipIter, PostingsBuilder, PostingsEnum, PostingsError,
-    PostingsList, PostingsReadError, TermDictionary, TermsEnum, P2_INTEGRITY_MAX_BYTES,
+    MergedFieldTermStats, P2IntegrityMetrics, PostingsBlockSkipIter, PostingsBuilder, PostingsEnum,
+    PostingsError, PostingsList, PostingsReadError, TermDictionary, TermsEnum,
+    P2_INTEGRITY_MAX_BYTES,
 };
 use crate::roaring::RoaringDocSet;
 use crate::stored_fields::{StoredDocument, StoredFieldsError};
@@ -131,6 +132,22 @@ impl LiveDocsBitset {
         }
     }
 
+    /// Marks `doc_id` dead. Returns `true` iff it was previously live.
+    fn remove(&mut self, doc_id: u32) -> bool {
+        let idx = doc_id as usize;
+        let word = idx / 64;
+        let Some(slot) = self.bits.get_mut(word) else {
+            return false;
+        };
+        let mask = 1u64 << (idx % 64);
+        if *slot & mask == 0 {
+            return false;
+        }
+        *slot &= !mask;
+        self.count -= 1;
+        true
+    }
+
     /// Whether `doc_id` is currently live. `doc_id`s past the highest one
     /// ever inserted are simply absent (never resized), so this is a safe
     /// bounds-checked lookup rather than a panic.
@@ -147,9 +164,79 @@ impl LiveDocsBitset {
         self.count
     }
 
+    fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
     fn clear(&mut self) {
         self.bits.clear();
         self.count = 0;
+    }
+
+    /// Returns whether any bit in `[start, end)` is set.
+    fn any_in_range(&self, start: u32, end: u32) -> bool {
+        if start >= end || self.count == 0 {
+            return false;
+        }
+        let max_bits = self.bits.len().saturating_mul(64);
+        let lo = (start as usize).min(max_bits);
+        let hi = (end as usize).min(max_bits);
+        if lo >= hi {
+            return false;
+        }
+        let first_word = lo / 64;
+        let last_word = (hi - 1) / 64;
+        for word_idx in first_word..=last_word {
+            let mut mask = !0u64;
+            if word_idx == first_word {
+                mask &= !0u64 << (lo % 64);
+            }
+            if word_idx == last_word {
+                let rem = hi % 64;
+                if rem != 0 {
+                    mask &= (1u64 << rem) - 1;
+                }
+            }
+            if self.bits[word_idx] & mask != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Clears every set bit in `[start, end)` and returns how many were set.
+    fn clear_range(&mut self, start: u32, end: u32) -> usize {
+        if start >= end || self.count == 0 {
+            return 0;
+        }
+        let max_bits = self.bits.len().saturating_mul(64);
+        let lo = (start as usize).min(max_bits);
+        let hi = (end as usize).min(max_bits);
+        if lo >= hi {
+            return 0;
+        }
+        let first_word = lo / 64;
+        let last_word = (hi - 1) / 64;
+        let mut cleared = 0usize;
+        for word_idx in first_word..=last_word {
+            let mut mask = !0u64;
+            if word_idx == first_word {
+                mask &= !0u64 << (lo % 64);
+            }
+            if word_idx == last_word {
+                let rem = hi % 64;
+                if rem != 0 {
+                    mask &= (1u64 << rem) - 1;
+                }
+            }
+            let hit = self.bits[word_idx] & mask;
+            if hit != 0 {
+                cleared += hit.count_ones() as usize;
+                self.bits[word_idx] &= !mask;
+            }
+        }
+        self.count = self.count.saturating_sub(cleared);
+        cleared
     }
 
     /// Ascending doc_id iteration — same contract as the previous
@@ -581,8 +668,43 @@ pub struct DocumentIndex {
     // A budget seal can leave no dirty builder or id overlays. Persistence
     // must still retry an aborted merge before linking any generation.
     merge_retry: Option<MergeRetry>,
+    /// Global-doc_id bits of tombstoned documents belonging to sealed,
+    /// scroll-shared, or previously-persisted segments (so we never
+    /// `Arc::make_mut` a segment). Folded into `Segment::live_docs` on merge
+    /// and persist.
+    pending_tombstones: Arc<LiveDocsBitset>,
+    /// Fast-path latch: `true` whenever `pending_tombstones` is non-empty or
+    /// any segment has fewer live docs than its covered doc-id span (meaning
+    /// postings/prefix maps may contain dead doc ids). While `false`, every
+    /// reader runs its untouched pre-Lot-B fast path.
+    has_tombstones: bool,
+    /// Monotonic epoch bumped whenever the set of dead doc ids changes: in
+    /// [`Self::tombstone_docs`] when an id newly becomes dead, and on
+    /// fold/merge-clear of `pending_tombstones`. Readers that snapshot
+    /// postings-derived state (e.g. `surch-api`'s `ScoringPostingsSnapshot`)
+    /// include it so a delete-only batch — which touches no term dictionary
+    /// and no segment count — still invalidates the snapshot.
+    tombstone_epoch: u64,
     #[cfg(test)]
     p2_integrity_max_bytes_override: Option<u64>,
+}
+
+/// Per-segment effective-liveness predicate passed to cursors only when
+/// `DocumentIndex::has_tombstones` is `true`.
+#[derive(Debug, Clone, Copy)]
+pub struct LiveFilter<'a> {
+    doc_base: u32,
+    live_docs: &'a LiveDocsBitset,
+    pending: &'a LiveDocsBitset,
+}
+
+impl LiveFilter<'_> {
+    #[inline]
+    fn is_live(&self, global_id: u32) -> bool {
+        global_id >= self.doc_base
+            && self.live_docs.contains(global_id - self.doc_base)
+            && !self.pending.contains(global_id)
+    }
 }
 
 /// Avance commune aux curseurs RAM et disque d'un segment. Le chemin P2 doit
@@ -606,6 +728,10 @@ pub enum SegmentPostingsCursor<'a> {
         freqs: &'a [u32],
         local_df: u64,
     },
+    Filtered {
+        inner: Box<SegmentPostingsCursor<'a>>,
+        filter: LiveFilter<'a>,
+    },
 }
 
 impl SegmentPostingsCursor<'_> {
@@ -615,6 +741,7 @@ impl SegmentPostingsCursor<'_> {
         match self {
             Self::Disk(cursor) => cursor.doc_freq() as u64,
             Self::Ram { local_df, .. } => *local_df,
+            Self::Filtered { inner, .. } => inner.local_df(),
         }
     }
 
@@ -630,6 +757,59 @@ impl SegmentPostingsCursor<'_> {
                 Some(doc_id) => SegmentPostingsAdvance::Found(doc_id),
                 None => SegmentPostingsAdvance::Exhausted,
             },
+            Self::Filtered { inner, filter } => {
+                let mut next = target;
+                loop {
+                    match inner.advance_to_with_status(next) {
+                        SegmentPostingsAdvance::Found(doc_id) => {
+                            if filter.is_live(doc_id) {
+                                return SegmentPostingsAdvance::Found(doc_id);
+                            }
+                            match doc_id.checked_add(1) {
+                                Some(after) => next = after,
+                                None => return SegmentPostingsAdvance::Exhausted,
+                            }
+                        }
+                        other => return other,
+                    }
+                }
+            }
+        }
+    }
+
+    fn advance_to_canonical_with_status(&mut self, target: u32) -> SegmentPostingsAdvance {
+        match self {
+            Self::Disk(cursor) => match cursor.advance_to_canonical(target) {
+                DiskPostingsAdvance::Found(doc_id) => SegmentPostingsAdvance::Found(doc_id),
+                DiskPostingsAdvance::Exhausted => SegmentPostingsAdvance::Exhausted,
+                DiskPostingsAdvance::Error => SegmentPostingsAdvance::Error,
+            },
+            Self::Ram { .. } => self.advance_to_with_status(target),
+            Self::Filtered { inner, filter } => {
+                let mut next = target;
+                loop {
+                    match inner.advance_to_canonical_with_status(next) {
+                        SegmentPostingsAdvance::Found(doc_id) => {
+                            if filter.is_live(doc_id) {
+                                return SegmentPostingsAdvance::Found(doc_id);
+                            }
+                            match doc_id.checked_add(1) {
+                                Some(after) => next = after,
+                                None => return SegmentPostingsAdvance::Exhausted,
+                            }
+                        }
+                        other => return other,
+                    }
+                }
+            }
+        }
+    }
+
+    fn should_probe(&self, targets: &[u32]) -> bool {
+        match self {
+            Self::Disk(cursor) => cursor.should_probe(targets),
+            Self::Ram { .. } => true,
+            Self::Filtered { inner, .. } => inner.should_probe(targets),
         }
     }
 
@@ -641,6 +821,7 @@ impl SegmentPostingsCursor<'_> {
                 .get(iter.position().saturating_sub(1))
                 .copied()
                 .unwrap_or_default(),
+            Self::Filtered { inner, .. } => inner.freq(),
         }
     }
 
@@ -650,6 +831,7 @@ impl SegmentPostingsCursor<'_> {
         match self {
             Self::Disk(cursor) => Some((cursor.blocks_read() as u64, cursor.blocks_total() as u64)),
             Self::Ram { .. } => None,
+            Self::Filtered { inner, .. } => inner.disk_block_counts(),
         }
     }
 }
@@ -769,16 +951,28 @@ impl<'a> TermFrequencyCursor<'a> {
     /// Materialize all postings for consumers that need complete slices.
     /// Transfer any lists already decoded while checking df or seeking.
     pub fn into_postings(mut self) -> CheckedPostings<DecodedTerm> {
-        let postings = if self.index.postings_disk_backed() {
-            self.index
-                .decode_from_segments_checked(&self.field, &self.term, &mut self.decoded)?
+        let mut postings = if self.index.postings_disk_backed() {
+            self.index.decode_from_segments_checked_raw(
+                &self.field,
+                &self.term,
+                &mut self.decoded,
+            )?
         } else {
             self.index
                 .postings_with_block_metas_checked(&self.field, &self.term)?
                 .map(|list| (list.doc_ids().to_vec(), list.freqs().to_vec()))
         };
+        // Validate against raw dictionary df before tombstone filtering.
         if postings.as_ref().map_or(0, |(ids, _)| ids.len() as u64) != self.doc_freq {
             return Err(PostingsReadError::Corrupt);
+        }
+        if self.index.has_tombstones {
+            if let Some((ids, freqs)) = postings.as_mut() {
+                self.index.filter_postings_in_place(ids, freqs);
+                if ids.is_empty() {
+                    postings = None;
+                }
+            }
         }
         Ok(postings)
     }
@@ -830,7 +1024,13 @@ impl<'a> TermFrequencyCursor<'a> {
             });
             let (local, rest) = targets.split_at(end);
             let terms = &segments[idx].terms;
-            let mut visit_local = |slot, freq| visit(base + slot, freq);
+            let has_tombstones = self.index.has_tombstones;
+            let filter = has_tombstones.then(|| self.index.live_filter(idx));
+            let mut visit_local = |slot, freq| {
+                if filter.is_none_or(|f| f.is_live(local[slot])) {
+                    visit(base + slot, freq);
+                }
+            };
             if let Some((ids, freqs)) = self.decoded.get(&idx) {
                 for_each_common_doc(local, ids, |slot, posting| {
                     visit_local(slot, freqs[posting])
@@ -864,6 +1064,9 @@ impl<'a> TermFrequencyCursor<'a> {
     /// across misses. A backwards lookup reopens the cursor.
     pub fn frequency(&mut self, target: u32) -> std::result::Result<u64, PostingsReadError> {
         if self.doc_freq == 0 {
+            return Ok(0);
+        }
+        if self.index.has_tombstones && !self.index.is_live(target) {
             return Ok(0);
         }
         let segments = &self.index.segments;
@@ -1067,6 +1270,9 @@ impl Default for DocumentIndex {
             merge_fanin_override: MergeFaninOverride::UseEnv,
             merge_max_docs_override: MergeMaxDocsOverride::UseEnv,
             merge_retry: None,
+            pending_tombstones: Arc::default(),
+            has_tombstones: false,
+            tombstone_epoch: 0,
             #[cfg(test)]
             p2_integrity_max_bytes_override: None,
         }
@@ -2506,30 +2712,44 @@ impl DocumentIndex {
         // Keep only Arc handles. A later failure in a cascade also rolls
         // back the earlier splices, without cloning the postings builder.
         let mut original = None;
+        let mut merged_ranges: Vec<(u32, u32)> = Vec::new();
         while let Some((start, end)) = self
             .find_eligible_merge_run(first, fanin, max_docs)
             .or_else(|| self.scroll_overflow_run(first, max_docs))
         {
             let inputs = original.get_or_insert_with(|| self.segments.clone());
-            if let Err(error) = self.merge_segments_run(start, end) {
-                self.segments = std::mem::take(inputs);
-                let delay = self
-                    .merge_retry
-                    .as_ref()
-                    .map_or(Duration::from_secs(1), |last| {
-                        (last.delay * 2).min(Duration::from_secs(60))
+            match self.merge_segments_run(start, end) {
+                Ok(range) => merged_ranges.push(range),
+                Err(error) => {
+                    self.segments = std::mem::take(inputs);
+                    let delay = self
+                        .merge_retry
+                        .as_ref()
+                        .map_or(Duration::from_secs(1), |last| {
+                            (last.delay * 2).min(Duration::from_secs(60))
+                        });
+                    self.merge_retry = Some(MergeRetry {
+                        error: error.clone(),
+                        retry_at: Instant::now() + delay,
+                        delay,
                     });
-                self.merge_retry = Some(MergeRetry {
-                    error: error.clone(),
-                    retry_at: Instant::now() + delay,
-                    delay,
-                });
-                let reason = error.reason();
-                metrics::counter!("surch_merge_aborted_total", "reason" => reason).increment(1);
-                tracing::error!(%error, reason, start, end, retry_in_secs = delay.as_secs(),
-                    "segment merge aborted, retaining sealed inputs");
-                return Err(error);
+                    let reason = error.reason();
+                    metrics::counter!("surch_merge_aborted_total", "reason" => reason).increment(1);
+                    tracing::error!(%error, reason, start, end, retry_in_secs = delay.as_secs(),
+                        "segment merge aborted, retaining sealed inputs");
+                    return Err(error);
+                }
             }
+        }
+        // Only clear overlay bits once the entire cascade has succeeded, so a
+        // rollback retains every tombstone against the unmerged segments.
+        if !merged_ranges.is_empty() && !self.pending_tombstones.is_empty() {
+            let pending = Arc::make_mut(&mut self.pending_tombstones);
+            for (lo, hi) in merged_ranges {
+                pending.clear_range(lo, hi);
+            }
+            self.recompute_has_tombstones();
+            self.tombstone_epoch = self.tombstone_epoch.wrapping_add(1);
         }
         self.merge_retry = None;
         Ok(())
@@ -2669,7 +2889,7 @@ impl DocumentIndex {
     /// exactly "ancien local + offset du segment dans le run", since the
     /// run's contiguity makes that offset equal to the cumulative
     /// `doc_count` of the run's earlier segments.
-    fn merge_segments_run(&mut self, start: usize, end: usize) -> MergeResult<()> {
+    fn merge_segments_run(&mut self, start: usize, end: usize) -> MergeResult<(u32, u32)> {
         let merge_started_at = std::time::Instant::now();
         let p2_integrity_budget = self.p2_integrity_budget_excluding(start..end);
         let run = &self.segments[start..end];
@@ -2684,10 +2904,35 @@ impl DocumentIndex {
                 .ok_or(MergeError::InvalidRun)?;
         }
         let merged_doc_count = next - merged_doc_base;
+        let pending = &self.pending_tombstones;
+        let run_has_tombstones = run
+            .iter()
+            .any(|segment| segment.live_docs.count() < segment.doc_count as usize)
+            || pending.any_in_range(merged_doc_base, next);
+        let live_docs = merge_live_docs(run, merged_doc_base, pending)?;
         let disk_enabled = self.resolved_postings_disk_enabled();
         let term_dicts: Vec<&TermDictionary> = run.iter().map(|segment| &segment.terms).collect();
-        let terms = merge_term_dictionaries(&term_dicts, disk_enabled, p2_integrity_budget)?;
-        let field_stats = merge_field_stats(run)?;
+        let is_live = |global_id: u32| {
+            global_id >= merged_doc_base
+                && global_id < next
+                && live_docs.contains(global_id - merged_doc_base)
+        };
+        let (terms, term_stats) = merge_term_dictionaries_filtered(
+            &term_dicts,
+            disk_enabled,
+            p2_integrity_budget,
+            run_has_tombstones.then_some((
+                merged_doc_base,
+                merged_doc_count,
+                &is_live as &dyn Fn(u32) -> bool,
+            )),
+        )?;
+        let field_stats = merge_field_stats(
+            run,
+            merged_doc_base,
+            &live_docs,
+            run_has_tombstones.then_some(&term_stats),
+        )?;
         // Plan segments S3b (design doc §S3b, "spill incrémental des
         // colonnes fusionnées pendant le merge"): unlike the S5c
         // build-then-spill pattern this replaces, `merge_subfield_values`
@@ -2697,7 +2942,6 @@ impl DocumentIndex {
         // no separate `seal_subfield_columns` pass needed for the paths it
         // successfully streamed.
         let (subfield_values, subfield_segment) = merge_subfield_values(run, disk_enabled)?;
-        let live_docs = merge_live_docs(run, merged_doc_base)?;
         let merged_segment_count = run.len();
 
         let merged = Segment {
@@ -2717,7 +2961,7 @@ impl DocumentIndex {
             merged_doc_count,
             merge_started_at.elapsed(),
         );
-        Ok(())
+        Ok((merged_doc_base, next))
     }
 
     /// Plan segments S2: if `postings_builder.memory_bytes()` has reached
@@ -3073,6 +3317,8 @@ impl DocumentIndex {
     /// of how many segments a prior budget flush / `_refresh` had sealed.
     pub fn clear(&mut self) {
         self.merge_retry = None;
+        self.pending_tombstones = Arc::default();
+        self.has_tombstones = false;
         self.postings_builder = PostingsBuilder::new();
         self.prefix_disk = None;
         self.prefix_postings = Arc::default();
@@ -3124,12 +3370,232 @@ impl DocumentIndex {
     /// so each segment's local ids are offset back by its own `doc_base`
     /// before being collected — a no-op offset (`+ 0`) when there is only
     /// one segment, i.e. bit-identical to S1.
+    /// Fast-path latch: `true` when any tombstone overlay bit or segment
+    /// live-docs hole may leave dead doc ids in postings or prefix sets.
+    pub fn has_tombstones(&self) -> bool {
+        self.has_tombstones
+    }
+
+    /// Monotonic epoch of the dead-doc-id set: bumped in
+    /// [`Self::tombstone_docs`] when an id newly becomes dead and on
+    /// fold/merge-clear of the pending overlay. Included in scoring
+    /// postings snapshots so delete-only writes invalidate them.
+    pub fn tombstone_epoch(&self) -> u64 {
+        self.tombstone_epoch
+    }
+
+    /// Whether any tombstone is waiting in the overlay to be folded into a
+    /// segment's `live_docs` on merge or persist.
+    pub fn has_pending_tombstones(&self) -> bool {
+        !self.pending_tombstones.is_empty()
+    }
+
+    /// Folds `pending_tombstones` into each affected segment's `live_docs`
+    /// bitset and returns the segment indices whose `.seg` file must be
+    /// rewritten by [`Self::persist_segments_dirty`].
+    ///
+    /// For any segment referenced by a scroll reader or a `Weak` inside
+    /// `SegmentPersistCache`, `Arc::make_mut` forks a new `Arc<Segment>`
+    /// (preserving the old snapshot and missing the cache naturally). The
+    /// returned index list additionally guarantees a cache bypass even if a
+    /// segment was uniquely owned and mutated in place.
+    pub fn fold_pending_tombstones(&mut self) -> Vec<usize> {
+        if self.pending_tombstones.is_empty() {
+            return Vec::new();
+        }
+        let pending = std::mem::take(&mut self.pending_tombstones);
+        let dead: Vec<u32> = pending.iter().collect();
+        let seg_count = self.segments.len();
+        let bounds: Vec<(u32, u32)> = self
+            .segments
+            .iter()
+            .enumerate()
+            .map(|(seg_idx, segment)| {
+                let lo = segment.doc_base;
+                let hi = if segment.doc_count == 0 {
+                    if seg_idx + 1 == seg_count {
+                        self.next_doc_id_hint
+                    } else {
+                        self.segments[seg_idx + 1].doc_base
+                    }
+                } else {
+                    lo.saturating_add(segment.doc_count)
+                };
+                (lo, hi)
+            })
+            .collect();
+        let mut dirty = Vec::new();
+        let mut cursor = 0usize;
+        for (seg_idx, segment) in self.segments.iter_mut().enumerate() {
+            let (lo, hi) = bounds[seg_idx];
+            while cursor < dead.len() && dead[cursor] < lo {
+                cursor += 1;
+            }
+            let start = cursor;
+            while cursor < dead.len() && dead[cursor] < hi {
+                cursor += 1;
+            }
+            if start == cursor {
+                continue;
+            }
+            let seg_mut = Arc::make_mut(segment);
+            let mut changed = false;
+            for &global_id in &dead[start..cursor] {
+                if seg_mut.live_docs.remove(global_id - lo) {
+                    changed = true;
+                }
+            }
+            if changed {
+                dirty.push(seg_idx);
+            }
+        }
+        self.recompute_has_tombstones();
+        self.tombstone_epoch = self.tombstone_epoch.wrapping_add(1);
+        dirty
+    }
+
+    #[inline]
+    fn live_filter(&self, segment_idx: usize) -> LiveFilter<'_> {
+        let segment = &self.segments[segment_idx];
+        LiveFilter {
+            doc_base: segment.doc_base,
+            live_docs: &segment.live_docs,
+            pending: &self.pending_tombstones,
+        }
+    }
+
+    #[inline]
+    pub fn is_live(&self, global_id: u32) -> bool {
+        if self.has_tombstones && self.pending_tombstones.contains(global_id) {
+            return false;
+        }
+        let idx = self
+            .segments
+            .partition_point(|segment| segment.doc_base <= global_id);
+        let Some(segment) = idx.checked_sub(1).and_then(|i| self.segments.get(i)) else {
+            return false;
+        };
+        segment.live_docs.contains(global_id - segment.doc_base)
+    }
+
+    #[inline]
+    fn is_live_in_segment(&self, segment_idx: usize, global_id: u32) -> bool {
+        if self.has_tombstones && self.pending_tombstones.contains(global_id) {
+            return false;
+        }
+        let segment = &self.segments[segment_idx];
+        global_id >= segment.doc_base && segment.live_docs.contains(global_id - segment.doc_base)
+    }
+
+    fn filter_postings_in_place(&self, doc_ids: &mut Vec<u32>, freqs: &mut Vec<u32>) {
+        debug_assert_eq!(doc_ids.len(), freqs.len());
+        let mut write = 0usize;
+        for read in 0..doc_ids.len() {
+            let id = doc_ids[read];
+            if self.is_live(id) {
+                doc_ids[write] = id;
+                freqs[write] = freqs[read];
+                write += 1;
+            }
+        }
+        doc_ids.truncate(write);
+        freqs.truncate(write);
+    }
+
+    /// Marks `global_ids` dead without deep-cloning sealed, scroll-shared, or
+    /// previously-persisted segments. Active-private segment ids clear
+    /// `live_docs` directly; all others enter `pending_tombstones`.
+    ///
+    /// Idempotent across the private transition (Lot B review P2-1): if an id
+    /// was first tombstoned via the pending overlay and the segment later
+    /// becomes active-private, the direct `remove` also clears the pending
+    /// bit so `live_doc_count` does not double-count the dead id.
+    pub fn tombstone_docs(&mut self, global_ids: &[u32]) {
+        if global_ids.is_empty() {
+            return;
+        }
+        let last_idx = self.segments.len() - 1;
+        let mut pending_mut = false;
+        let mut newly_dead = false;
+        for &global_id in global_ids {
+            let Some(seg_idx) = self
+                .segments
+                .partition_point(|segment| segment.doc_base <= global_id)
+                .checked_sub(1)
+            else {
+                continue;
+            };
+            let local = global_id - self.segments[seg_idx].doc_base;
+            let active_private = seg_idx == last_idx
+                && Arc::strong_count(&self.segments[seg_idx]) == 1
+                && Arc::weak_count(&self.segments[seg_idx]) == 0;
+            if active_private {
+                if let Some(segment) = Arc::get_mut(&mut self.segments[seg_idx]) {
+                    let was_live = segment.live_docs.remove(local);
+                    // Clear any pending bit for this id: the direct remove
+                    // above (or a prior remove) already made it dead, so the
+                    // overlay must not count it a second time.
+                    if self.pending_tombstones.contains(global_id) {
+                        let pending = Arc::make_mut(&mut self.pending_tombstones);
+                        pending_mut = true;
+                        pending.remove(global_id);
+                    }
+                    if was_live {
+                        self.has_tombstones = true;
+                        newly_dead = true;
+                    }
+                    continue;
+                }
+            }
+            if !self.segments[seg_idx].live_docs.contains(local) {
+                continue;
+            }
+            if !pending_mut && self.pending_tombstones.contains(global_id) {
+                continue;
+            }
+            let pending = Arc::make_mut(&mut self.pending_tombstones);
+            pending_mut = true;
+            pending.insert(global_id);
+            self.has_tombstones = true;
+            newly_dead = true;
+        }
+        if newly_dead {
+            self.tombstone_epoch = self.tombstone_epoch.wrapping_add(1);
+        }
+    }
+
+    /// Recomputes `has_tombstones` after reopening segments from disk.
+    pub(crate) fn recompute_has_tombstones(&mut self) {
+        let last_idx = self.segments.len().saturating_sub(1);
+        self.has_tombstones = !self.pending_tombstones.is_empty()
+            || self.segments.iter().enumerate().any(|(idx, segment)| {
+                let span = if segment.doc_count == 0 {
+                    let end = if idx == last_idx {
+                        self.next_doc_id_hint
+                    } else {
+                        self.segments[idx + 1].doc_base
+                    };
+                    end.saturating_sub(segment.doc_base)
+                } else {
+                    segment.doc_count
+                };
+                segment.live_docs.count() < span as usize
+            });
+    }
+
     pub fn doc_ids(&self) -> Vec<u32> {
+        let has_pending = !self.pending_tombstones.is_empty();
         self.segments
             .iter()
             .flat_map(|segment| {
                 let doc_base = segment.doc_base;
-                segment.live_docs.iter().map(move |local| local + doc_base)
+                segment
+                    .live_docs
+                    .iter()
+                    .map(move |local| local + doc_base)
+                    .filter(move |&global| {
+                        !has_pending || !self.pending_tombstones.contains(global)
+                    })
             })
             .collect()
     }
@@ -3159,7 +3625,17 @@ impl DocumentIndex {
     /// method's doc) is only possible when `segment_count() == 1` — so
     /// this is never reached in a genuinely multi-segment index; left
     /// unchanged (no extra allocation on the RAM hot path).
+    ///
+    /// Lot B: UNFILTERED — returns raw postings including tombstoned doc
+    /// ids when `has_tombstones()` is `true`. Callers must gate on
+    /// `!postings_disk_backed()` (which includes `!has_tombstones()`);
+    /// the `debug_assert!` catches a caller that forgets in debug builds.
     pub fn postings(&self, field: &str, term: &str) -> Option<PostingsEnum<'_>> {
+        debug_assert!(
+            !self.has_tombstones(),
+            "DocumentIndex::postings is unfiltered; gate on !postings_disk_backed() \
+             (which includes !has_tombstones()) or use a filtered reader"
+        );
         self.segment().terms.postings(field, term)
     }
 
@@ -3167,8 +3643,14 @@ impl DocumentIndex {
     /// aligned with [`postings`] chunks of 128 entries. See
     /// [`crate::postings::BlockMeta`] for the schema. Single-segment
     /// passthrough, see [`Self::postings`]'s doc for why this is safe
-    /// unchanged under S2.
+    /// unchanged under S2. UNFILTERED like [`Self::postings`]: callers
+    /// must gate on `!postings_disk_backed()`.
     pub fn block_metas(&self, field: &str, term: &str) -> Option<&[BlockMeta]> {
+        debug_assert!(
+            !self.has_tombstones(),
+            "DocumentIndex::block_metas is unfiltered; gate on !postings_disk_backed() \
+             (which includes !has_tombstones()) or use a filtered reader"
+        );
         self.segment().terms.block_metas(field, term)
     }
 
@@ -3179,7 +3661,15 @@ impl DocumentIndex {
     /// passthrough, see [`Self::postings`]'s doc for why this is safe
     /// unchanged under S2 (every call site is gated behind
     /// `!postings_disk_backed()`, itself gated on `segment_count() == 1`).
+    /// UNFILTERED like [`Self::postings`]: callers must gate on
+    /// `!postings_disk_backed()`.
     pub fn postings_with_block_metas(&self, field: &str, term: &str) -> Option<PostingsList<'_>> {
+        debug_assert!(
+            !self.has_tombstones(),
+            "DocumentIndex::postings_with_block_metas is unfiltered; gate on \
+             !postings_disk_backed() (which includes !has_tombstones()) or use a \
+             filtered reader"
+        );
         self.segment().terms.postings_with_block_metas(field, term)
     }
 
@@ -3204,7 +3694,7 @@ impl DocumentIndex {
     /// `SURCH_FLUSH_BUDGET_BYTES` is unset) this reduces to that
     /// segment's own flag, bit-identical to before this refactor.
     pub fn postings_disk_backed(&self) -> bool {
-        self.segments.len() > 1 || self.segment().terms.disk_backed()
+        self.segments.len() > 1 || self.has_tombstones || self.segment().terms.disk_backed()
     }
 
     /// Lot C `C1b` sous-pas 2: block-addressed disk cursor over
@@ -3255,7 +3745,7 @@ impl DocumentIndex {
         let mut global_df = 0u64;
         let mut any = false;
 
-        for segment in &self.segments {
+        for (seg_idx, segment) in self.segments.iter().enumerate() {
             let cursor: CheckedPostings<SegmentPostingsCursor<'_>> = if segment.terms.disk_backed()
             {
                 segment
@@ -3288,6 +3778,14 @@ impl DocumentIndex {
             };
             if let Some(cursor) = cursor {
                 let local_df = cursor.local_df();
+                let cursor = if self.has_tombstones {
+                    SegmentPostingsCursor::Filtered {
+                        inner: Box::new(cursor),
+                        filter: self.live_filter(seg_idx),
+                    }
+                } else {
+                    cursor
+                };
                 per_segment.push(Some(cursor));
                 global_df = match global_df.checked_add(local_df) {
                     Some(global_df) => global_df,
@@ -3335,26 +3833,44 @@ impl DocumentIndex {
     /// them here could silently drop a term's postings. Returns `None`
     /// only when NO segment has any postings for `(field, term)`.
     pub fn decode_from_segment(&self, field: &str, term: &str) -> Option<(Vec<u32>, Vec<u32>)> {
-        if self.segments.len() == 1 {
-            return self.segment().terms.decode_from_segment(field, term);
-        }
-        let mut doc_ids = Vec::new();
-        let mut freqs = Vec::new();
-        let mut any = false;
-        for segment in &self.segments {
+        let mut result = if self.segments.len() == 1 {
+            let segment = self.segment();
             if segment.terms.disk_backed() {
-                if let Some((ids, fr)) = segment.terms.decode_from_segment(field, term) {
+                segment.terms.decode_from_segment(field, term)
+            } else {
+                segment
+                    .terms
+                    .postings_with_block_metas(field, term)
+                    .map(|list| (list.doc_ids().to_vec(), list.freqs().to_vec()))
+            }
+        } else {
+            let mut doc_ids = Vec::new();
+            let mut freqs = Vec::new();
+            let mut any = false;
+            for segment in &self.segments {
+                if segment.terms.disk_backed() {
+                    if let Some((ids, fr)) = segment.terms.decode_from_segment(field, term) {
+                        any = true;
+                        doc_ids.extend(ids);
+                        freqs.extend(fr);
+                    }
+                } else if let Some(list) = segment.terms.postings_with_block_metas(field, term) {
                     any = true;
-                    doc_ids.extend(ids);
-                    freqs.extend(fr);
+                    doc_ids.extend_from_slice(list.doc_ids());
+                    freqs.extend_from_slice(list.freqs());
                 }
-            } else if let Some(list) = segment.terms.postings_with_block_metas(field, term) {
-                any = true;
-                doc_ids.extend_from_slice(list.doc_ids());
-                freqs.extend_from_slice(list.freqs());
+            }
+            any.then_some((doc_ids, freqs))
+        };
+        if self.has_tombstones {
+            if let Some((ids, freqs)) = result.as_mut() {
+                self.filter_postings_in_place(ids, freqs);
+                if ids.is_empty() {
+                    return None;
+                }
             }
         }
-        any.then_some((doc_ids, freqs))
+        result
     }
 
     /// Variante vérifiée de la fusion des postings. Un terme absent d'un
@@ -3374,14 +3890,37 @@ impl DocumentIndex {
         term: &str,
         decoded: &mut BTreeMap<usize, DecodedTerm>,
     ) -> CheckedPostings<DecodedTerm> {
+        let mut result = self.decode_from_segments_checked_raw(field, term, decoded)?;
+        if self.has_tombstones {
+            if let Some((ids, freqs)) = result.as_mut() {
+                self.filter_postings_in_place(ids, freqs);
+                if ids.is_empty() {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    fn decode_from_segments_checked_raw(
+        &self,
+        field: &str,
+        term: &str,
+        decoded: &mut BTreeMap<usize, DecodedTerm>,
+    ) -> CheckedPostings<DecodedTerm> {
         if self.segments.len() == 1 {
             if let Some(postings) = decoded.remove(&0) {
                 return Ok(Some(postings));
             }
-            return self
-                .segment()
-                .terms
-                .decode_from_segment_checked(field, term);
+            let segment = self.segment();
+            return if segment.terms.disk_backed() {
+                segment.terms.decode_from_segment_checked(field, term)
+            } else {
+                Ok(segment
+                    .terms
+                    .postings_with_block_metas_checked(field, term)?
+                    .map(|list| (list.doc_ids().to_vec(), list.freqs().to_vec())))
+            };
         }
         let mut doc_ids = Vec::new();
         let mut freqs = Vec::new();
@@ -3868,6 +4407,31 @@ impl DocumentIndex {
     /// with the read cache; a read failure panics, see
     /// `PrefixPostingsOnDisk::get`).
     pub fn prefix_postings(&self, field: &str, prefix: &str) -> Option<PrefixSet<'_>> {
+        if self.has_tombstones {
+            let mut filtered = RoaringDocSet::default();
+            if let Some(disk) = &self.prefix_disk {
+                let raw = disk.get(field, prefix)?;
+                for id in raw.iter() {
+                    if self.is_live(id) {
+                        filtered.insert(id);
+                    }
+                }
+            } else {
+                let mut any = false;
+                for set in self.prefix_maps().filter_map(|m| m.get(field)?.get(prefix)) {
+                    any = true;
+                    for id in set.iter() {
+                        if self.is_live(id) {
+                            filtered.insert(id);
+                        }
+                    }
+                }
+                if !any {
+                    return None;
+                }
+            }
+            return (!filtered.is_empty()).then(|| PrefixSet::Terms(Arc::new(filtered)));
+        }
         if let Some(disk) = &self.prefix_disk {
             return disk.get(field, prefix).map(PrefixSet::Disk);
         }
@@ -3897,15 +4461,39 @@ impl DocumentIndex {
     ) -> core::result::Result<Option<PrefixSet<'_>>, PostingsReadError> {
         if let Some(disk) = &self.prefix_disk {
             return match disk.get_checked(field, prefix) {
-                Some(read) => read.map(|set| Some(PrefixSet::Disk(set))),
+                Some(Ok(set)) => {
+                    if !self.has_tombstones {
+                        return Ok(Some(PrefixSet::Disk(set)));
+                    }
+                    let mut filtered = RoaringDocSet::default();
+                    for id in set.iter() {
+                        if self.is_live(id) {
+                            filtered.insert(id);
+                        }
+                    }
+                    Ok((!filtered.is_empty()).then(|| PrefixSet::Terms(Arc::new(filtered))))
+                }
+                Some(Err(err)) => Err(err),
                 None => Ok(None),
             };
         }
         Ok(self.prefix_postings(field, prefix))
     }
 
-    /// Cardinality from the prefix table without loading its document ids.
+    /// Live cardinality from the prefix table.
     pub fn prefix_postings_count(&self, field: &str, prefix: &str) -> u64 {
+        if self.has_tombstones {
+            return self
+                .prefix_postings(field, prefix)
+                .map_or(0, |set| set.len() as u64);
+        }
+        self.prefix_postings_raw_count(field, prefix)
+    }
+
+    /// Raw (unfiltered) cardinality from the prefix table without loading ids.
+    /// Used by the persist encoder so the persisted count always matches the
+    /// raw id list written immediately after it.
+    pub(crate) fn prefix_postings_raw_count(&self, field: &str, prefix: &str) -> u64 {
         if let Some(disk) = &self.prefix_disk {
             return disk.postings_count(field, prefix);
         }
@@ -4167,12 +4755,19 @@ impl DocumentIndex {
     /// Checked passthrough of [`Self::postings_with_block_metas`] for the
     /// single RAM segment. Callers gate on `!postings_disk_backed()`
     /// (which implies one segment, see that method), exactly like the
-    /// lossy form.
+    /// lossy form. UNFILTERED like [`Self::postings`]: callers must gate
+    /// on `!postings_disk_backed()`.
     pub fn postings_with_block_metas_checked(
         &self,
         field: &str,
         term: &str,
     ) -> CheckedPostings<PostingsList<'_>> {
+        debug_assert!(
+            !self.has_tombstones(),
+            "DocumentIndex::postings_with_block_metas_checked is unfiltered; gate on \
+             !postings_disk_backed() (which includes !has_tombstones()) or use a \
+             filtered reader"
+        );
         self.segment()
             .terms
             .postings_with_block_metas_checked(field, term)
@@ -4199,11 +4794,24 @@ impl DocumentIndex {
         term: &str,
         mut visitor: impl FnMut(&[u32]),
     ) -> core::result::Result<(), PostingsReadError> {
-        for segment in &self.segments {
+        let mut live_buf = Vec::new();
+        for (seg_idx, segment) in self.segments.iter().enumerate() {
+            let filter = self.has_tombstones.then(|| self.live_filter(seg_idx));
+            let mut emit = |block: &[u32]| {
+                if let Some(filter) = filter {
+                    live_buf.clear();
+                    live_buf.extend(block.iter().copied().filter(|&id| filter.is_live(id)));
+                    if !live_buf.is_empty() {
+                        visitor(&live_buf);
+                    }
+                } else {
+                    visitor(block);
+                }
+            };
             if segment.terms.disk_backed() {
                 segment
                     .terms
-                    .visit_term_doc_ids_checked(field, term, &mut visitor)?;
+                    .visit_term_doc_ids_checked(field, term, &mut emit)?;
             } else if let Some(list) = segment
                 .terms
                 .postings_with_block_metas_checked(field, term)?
@@ -4214,7 +4822,7 @@ impl DocumentIndex {
                             .check()
                             .map_err(|_| PostingsReadError::Cancelled)?;
                     }
-                    visitor(chunk);
+                    emit(chunk);
                 }
             }
         }
@@ -4328,18 +4936,15 @@ impl DocumentIndex {
             let Some(cursor) = postings.cursor_at_mut(segment_idx) else {
                 continue;
             };
-            if matches!(cursor, SegmentPostingsCursor::Disk(cursor) if !cursor.should_probe(targets))
-            {
+            if !cursor.should_probe(targets) {
                 let (ids, _) = self.segments[segment_idx]
                     .terms
                     .decode_from_segment_checked(field, term)?
                     .ok_or(PostingsReadError::Corrupt)?;
-                hits.extend(
-                    targets
-                        .iter()
-                        .copied()
-                        .filter(|id| ids.binary_search(id).is_ok()),
-                );
+                hits.extend(targets.iter().copied().filter(|&id| {
+                    (!self.has_tombstones || self.is_live_in_segment(segment_idx, id))
+                        && ids.binary_search(&id).is_ok()
+                }));
                 continue;
             }
             // Advance consumes the posting it returns. Hold an overshoot
@@ -4347,16 +4952,7 @@ impl DocumentIndex {
             let mut current = None;
             for &target in targets {
                 if current.is_none_or(|id| id < target) {
-                    let advance = match &mut *cursor {
-                        SegmentPostingsCursor::Disk(cursor) => {
-                            match cursor.advance_to_canonical(target) {
-                                DiskPostingsAdvance::Found(id) => SegmentPostingsAdvance::Found(id),
-                                DiskPostingsAdvance::Exhausted => SegmentPostingsAdvance::Exhausted,
-                                DiskPostingsAdvance::Error => SegmentPostingsAdvance::Error,
-                            }
-                        }
-                        ram => ram.advance_to_with_status(target),
-                    };
+                    let advance = cursor.advance_to_canonical_with_status(target);
                     current = match advance {
                         SegmentPostingsAdvance::Found(id) => Some(id),
                         SegmentPostingsAdvance::Exhausted => break,
@@ -4392,7 +4988,12 @@ impl DocumentIndex {
     /// — with one segment this is that segment's own `count()`, O(1),
     /// unchanged from before this refactor.
     pub fn live_doc_count(&self) -> usize {
-        self.segments.iter().map(|s| s.live_docs.count()).sum()
+        let total: usize = self.segments.iter().map(|s| s.live_docs.count()).sum();
+        if self.has_tombstones {
+            total.saturating_sub(self.pending_tombstones.count())
+        } else {
+            total
+        }
     }
 
     pub fn live_docs(&self) -> Vec<u32> {
@@ -5096,7 +5697,12 @@ impl DocumentIndex {
 /// `live_docs`/`subfield_values` below.
 /// A field with no recorded length anywhere in the run (no norms) keeps an
 /// empty column (memory lot M2): offsets only matter for non-zero bytes.
-fn merge_field_stats(run: &[Arc<Segment>]) -> MergeResult<BTreeMap<String, FieldLengthStats>> {
+fn merge_field_stats(
+    run: &[Arc<Segment>],
+    _merged_doc_base: u32,
+    live_docs: &LiveDocsBitset,
+    filtered_term_stats: Option<&BTreeMap<String, MergedFieldTermStats>>,
+) -> MergeResult<BTreeMap<String, FieldLengthStats>> {
     let mut field_names: BTreeSet<&str> = BTreeSet::new();
     for segment in run {
         field_names.extend(segment.field_stats.keys().map(String::as_str));
@@ -5126,18 +5732,20 @@ fn merge_field_stats(run: &[Arc<Segment>]) -> MergeResult<BTreeMap<String, Field
             let segment_len = segment.doc_count as usize;
             match segment.field_stats.get(field) {
                 Some(stats) => {
-                    doc_count = doc_count
-                        .checked_add(stats.doc_count)
-                        .ok_or(MergeError::InvalidRun)?;
-                    total_terms = total_terms
-                        .checked_add(stats.total_terms)
-                        .ok_or(MergeError::InvalidRun)?;
-                    if let Some(segment_min) = stats.min_doc_len() {
-                        min_doc_len = if min_doc_len == 0 {
-                            segment_min
-                        } else {
-                            min_doc_len.min(segment_min)
-                        };
+                    if filtered_term_stats.is_none() {
+                        doc_count = doc_count
+                            .checked_add(stats.doc_count)
+                            .ok_or(MergeError::InvalidRun)?;
+                        total_terms = total_terms
+                            .checked_add(stats.total_terms)
+                            .ok_or(MergeError::InvalidRun)?;
+                        if let Some(segment_min) = stats.min_doc_len() {
+                            min_doc_len = if min_doc_len == 0 {
+                                segment_min
+                            } else {
+                                min_doc_len.min(segment_min)
+                            };
+                        }
                     }
                     let bytes = stats.doc_len_dense();
                     if bytes.len() > segment_len {
@@ -5156,6 +5764,41 @@ fn merge_field_stats(run: &[Arc<Segment>]) -> MergeResult<BTreeMap<String, Field
                         doc_len_dense.resize(doc_len_dense.len() + segment_len, 0);
                     }
                 }
+            }
+        }
+        if let Some(term_stats_by_field) = filtered_term_stats {
+            let term_stats = term_stats_by_field.get(field).copied().unwrap_or_default();
+            total_terms = term_stats.total_terms;
+            if any_length {
+                let mut live_doc_count = 0u64;
+                let mut live_min_len = 0u64;
+                for (local, byte) in doc_len_dense.iter_mut().enumerate() {
+                    if *byte == 0 {
+                        continue;
+                    }
+                    if live_docs.contains(local as u32) {
+                        live_doc_count += 1;
+                        let decoded = small_float::byte4_to_int(*byte) as u64;
+                        live_min_len = if live_min_len == 0 {
+                            decoded
+                        } else {
+                            live_min_len.min(decoded)
+                        };
+                    } else {
+                        *byte = 0;
+                    }
+                }
+                if live_doc_count == 0 {
+                    doc_len_dense.clear();
+                }
+                doc_count = live_doc_count;
+                min_doc_len = live_min_len;
+            } else {
+                doc_count = term_stats.distinct_docs;
+                min_doc_len = 0;
+            }
+            if doc_count == 0 && total_terms == 0 {
+                continue;
             }
         }
         merged.insert(
@@ -5472,18 +6115,27 @@ fn append_codes_chunk(codes: &[u32], store: &mut subfield_segment::SubfieldSegme
 /// S3 carries no tombstones yet, so this is a pure concatenation: no
 /// doc_id is ever dropped or deduplicated (a run's segments cover
 /// disjoint doc_id ranges by construction).
-fn merge_live_docs(run: &[Arc<Segment>], merged_doc_base: u32) -> MergeResult<LiveDocsBitset> {
+fn merge_live_docs(
+    run: &[Arc<Segment>],
+    merged_doc_base: u32,
+    pending: &LiveDocsBitset,
+) -> MergeResult<LiveDocsBitset> {
     let mut merged = LiveDocsBitset::default();
     for segment in run {
         let offset = segment.doc_base - merged_doc_base;
         let before = merged.count();
+        let mut expected = segment.live_docs.count();
         for local in segment.live_docs.iter() {
             if local >= segment.doc_count {
                 return Err(MergeError::InvalidRun);
             }
+            if pending.contains(segment.doc_base + local) {
+                expected -= 1;
+                continue;
+            }
             merged.insert(local + offset);
         }
-        if merged.count() - before != segment.live_docs.count() {
+        if merged.count() - before != expected {
             return Err(MergeError::InvalidRun);
         }
     }
@@ -8167,5 +8819,210 @@ mod tests {
             Ok(Some(vec![None])),
             "ABSENT stays distinct on the spilled column too"
         );
+    }
+
+    #[test]
+    fn merge_filters_tombstoned_postings_and_recomputes_stats_ram_and_disk() {
+        let mut mapping = IndexMapping::new();
+        mapping.set_field_mapping(
+            "body",
+            crate::mapping::FieldMapping::new(crate::mapping::FieldType::Text, None),
+        );
+        mapping.set_field_mapping(
+            "tag",
+            crate::mapping::FieldMapping::new(crate::mapping::FieldType::Keyword, None),
+        );
+
+        for disk_enabled in [false, true] {
+            let mut index = DocumentIndex::new();
+            index.set_postings_disk_enabled(disk_enabled);
+            index.set_flush_budget_bytes_override(Some(1));
+            index.set_merge_fanin_override(0);
+
+            // Seal three separate segments (doc_ids 0, 1, 2).
+            index
+                .add_documents_with_mapping_deferred(
+                    [(0u32, vec![("body", "deadonly alpha"), ("tag", "t0")])],
+                    &mapping,
+                )
+                .unwrap();
+            index.maybe_flush_by_budget().unwrap();
+            index
+                .add_documents_with_mapping_deferred(
+                    [(1u32, vec![("body", "alpha beta gamma"), ("tag", "t1")])],
+                    &mapping,
+                )
+                .unwrap();
+            index.maybe_flush_by_budget().unwrap();
+            index
+                .add_documents_with_mapping_deferred(
+                    [(2u32, vec![("body", "deadonly delta"), ("tag", "t2")])],
+                    &mapping,
+                )
+                .unwrap();
+            index.maybe_flush_by_budget().unwrap();
+            assert!(index.segment_count() >= 3);
+
+            // Pre-merge BM25 stats must still include dead docs (ES/Lucene rule).
+            let pre_body = index.field_stats_aggregated("body").unwrap();
+            let pre_tag = index.field_stats_aggregated("tag").unwrap();
+            index.tombstone_docs(&[0, 2]);
+            assert_eq!(index.live_doc_count(), 1);
+            assert_eq!(index.live_docs(), vec![1]);
+            assert_eq!(
+                index.field_stats_aggregated("body").unwrap().doc_count,
+                pre_body.doc_count
+            );
+            assert_eq!(
+                index.field_stats_aggregated("body").unwrap().total_terms,
+                pre_body.total_terms
+            );
+            assert_eq!(
+                index.field_stats_aggregated("tag").unwrap().doc_count,
+                pre_tag.doc_count
+            );
+            // Filtered readers hide dead docs immediately.
+            assert!(index.term_doc_ids("body", "deadonly").is_empty());
+            assert_eq!(index.term_doc_ids("body", "alpha"), vec![1]);
+
+            // Trigger merge across the three sealed segments.
+            index.set_merge_fanin_override(2);
+            index.maybe_merge_after_seal().unwrap();
+            assert!(
+                index.pending_tombstones.is_empty(),
+                "overlay bits must be cleared after merge (disk={disk_enabled})"
+            );
+
+            // Dead-only terms must be stripped from the merged dictionary.
+            let merged_seg = &index.segments[0];
+            assert!(merged_seg
+                .terms
+                .decode_from_segment("body", "deadonly")
+                .is_none());
+            assert!(merged_seg.terms.postings("body", "deadonly").is_none());
+            assert!(merged_seg.terms.decode_from_segment("tag", "t0").is_none());
+            assert!(merged_seg.terms.decode_from_segment("tag", "t2").is_none());
+
+            // Post-merge stats must reflect surviving doc 1 only.
+            let body_stats = index.field_stats_aggregated("body").unwrap();
+            assert_eq!(body_stats.doc_count, 1, "disk={disk_enabled}");
+            assert_eq!(body_stats.total_terms, 3, "disk={disk_enabled}");
+            assert_eq!(body_stats.min_doc_len, 3, "disk={disk_enabled}");
+            let tag_stats = index.field_stats_aggregated("tag").unwrap();
+            assert_eq!(tag_stats.doc_count, 1, "disk={disk_enabled}");
+            assert_eq!(tag_stats.total_terms, 1, "disk={disk_enabled}");
+            assert_eq!(index.live_doc_count(), 1);
+            assert_eq!(index.live_docs(), vec![1]);
+            assert_eq!(index.term_doc_ids("body", "alpha"), vec![1]);
+            assert_eq!(index.term_doc_ids("tag", "t1"), vec![1]);
+        }
+    }
+
+    /// Pins the documented empty-keyword merge-stats epsilon from the review:
+    /// an empty keyword value adds 1 to `doc_count`/`total_terms` with no
+    /// posting, so a tombstone-filtered merge recomputes keyword stats from
+    /// surviving postings and undercounts the empty keyword value.
+    #[test]
+    fn merge_empty_keyword_stats_epsilon_is_pinned() {
+        let mut mapping = IndexMapping::new();
+        mapping.set_field_mapping(
+            "kw",
+            crate::mapping::FieldMapping::new(crate::mapping::FieldType::Keyword, None),
+        );
+        let mut index = DocumentIndex::new();
+        index.set_postings_disk_enabled(false);
+        index.set_flush_budget_bytes_override(Some(1));
+        index.set_merge_fanin_override(0);
+
+        index
+            .add_documents_with_mapping_deferred([(0u32, vec![("kw", "")])], &mapping)
+            .unwrap();
+        index.maybe_flush_by_budget().unwrap();
+        index
+            .add_documents_with_mapping_deferred([(1u32, vec![("kw", "live")])], &mapping)
+            .unwrap();
+        index.maybe_flush_by_budget().unwrap();
+        index
+            .add_documents_with_mapping_deferred([(2u32, vec![("kw", "dead")])], &mapping)
+            .unwrap();
+        index.maybe_flush_by_budget().unwrap();
+
+        // Pre-merge: all 3 docs counted (including empty keyword doc 0).
+        let pre = index.field_stats_aggregated("kw").unwrap();
+        assert_eq!(pre.doc_count, 3);
+        assert_eq!(pre.total_terms, 3);
+
+        index.tombstone_docs(&[2]);
+        index.set_merge_fanin_override(2);
+        index.maybe_merge_after_seal().unwrap();
+
+        // Post-merge epsilon: only doc 1 has a posting, so doc 0's empty
+        // keyword is not counted by the postings-based recompute.
+        let post = index.field_stats_aggregated("kw").unwrap();
+        assert_eq!(post.doc_count, 1);
+        assert_eq!(post.total_terms, 1);
+        assert_eq!(index.live_doc_count(), 2);
+    }
+
+    /// Lot B review P2-1: `tombstone_docs` must be idempotent across the
+    /// private transition. Tombstone once via the pending overlay (segment
+    /// not active-private), then again after the segment becomes
+    /// active-private — the direct `remove` must clear the pending bit so
+    /// `live_doc_count` does not undercount by 1 until fold/merge.
+    #[test]
+    fn tombstone_docs_is_idempotent_across_the_private_transition() {
+        let mut mapping = IndexMapping::new();
+        mapping.set_field_mapping(
+            "body",
+            crate::mapping::FieldMapping::new(crate::mapping::FieldType::Text, None),
+        );
+
+        let mut index = DocumentIndex::new();
+        index.set_postings_disk_enabled(false);
+        index
+            .add_documents_with_mapping_deferred(
+                [
+                    (0u32, vec![("body", "alpha")]),
+                    (1u32, vec![("body", "beta")]),
+                ],
+                &mapping,
+            )
+            .unwrap();
+        assert_eq!(index.live_doc_count(), 2);
+
+        // Simulate the segment being shared (e.g. pinned by a scroll) so the
+        // first tombstone goes through the pending overlay instead of the
+        // direct active-private path.
+        let shared = Arc::clone(&index.segments[0]);
+        index.tombstone_docs(&[0]);
+        assert!(
+            index.has_pending_tombstones(),
+            "first tombstone on a shared segment must use the pending overlay"
+        );
+        assert_eq!(index.live_doc_count(), 1);
+
+        // Release the share: the segment is now active-private. Tombstoning
+        // the same id again must clear the pending bit (the direct remove
+        // handles it) instead of leaving it set.
+        drop(shared);
+        index.tombstone_docs(&[0]);
+        assert_eq!(
+            index.live_doc_count(),
+            1,
+            "re-tombstoning must not double-count the dead id"
+        );
+        assert!(
+            !index.has_pending_tombstones(),
+            "direct path must clear the pending bit for the same id"
+        );
+
+        // Triple-tombstone for good measure: still a no-op.
+        index.tombstone_docs(&[0]);
+        assert_eq!(index.live_doc_count(), 1);
+        assert!(!index.has_pending_tombstones());
+
+        // Doc 1 is untouched.
+        index.tombstone_docs(&[1]);
+        assert_eq!(index.live_doc_count(), 0);
     }
 }

@@ -97,7 +97,7 @@ struct Config {
     dup_docs: Option<usize>,
     batch_size: usize,
     writers: Vec<usize>,
-    dup_pcts: Vec<usize>,
+    dup_permilles: Vec<usize>,
     data_dir: Option<PathBuf>,
     mapping: MappingChoice,
 }
@@ -109,7 +109,7 @@ impl Default for Config {
             dup_docs: None,
             batch_size: 500,
             writers: vec![1, 8, 30],
-            dup_pcts: vec![0, 10],
+            dup_permilles: vec![0, 100],
             data_dir: None,
             mapping: MappingChoice::default(),
         }
@@ -147,7 +147,14 @@ fn parse_args() -> Config {
             }
             "--dup-pct" | "--dup-pcts" => {
                 i += 1;
-                cfg.dup_pcts = parse_csv_usize(&args[i]);
+                cfg.dup_permilles = parse_csv_usize(&args[i])
+                    .into_iter()
+                    .map(|p| p * 10)
+                    .collect();
+            }
+            "--dup-permille" | "--dup-permilles" => {
+                i += 1;
+                cfg.dup_permilles = parse_csv_usize(&args[i]);
             }
             "--data-dir" => {
                 i += 1;
@@ -163,7 +170,7 @@ fn parse_args() -> Config {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: bulk_bench [--docs N] [--dup-docs N] [--batch-size B] [--writers 1,8,30] [--dup-pct 0,10] [--data-dir PATH] [--mapping real|dataprep]"
+                    "Usage: bulk_bench [--docs N] [--dup-docs N] [--batch-size B] [--writers 1,8,30] [--dup-pct 0,10 | --dup-permille 0,10] [--data-dir PATH] [--mapping real|dataprep]"
                 );
                 std::process::exit(0);
             }
@@ -195,20 +202,20 @@ impl Rng {
 fn build_batches(
     total_docs: usize,
     batch_size: usize,
-    dup_pct: usize,
+    dup_permille: usize,
     mapping: MappingChoice,
-) -> Vec<String> {
+) -> (Vec<String>, usize) {
     let num_batches = total_docs.div_ceil(batch_size);
     let mut batches = Vec::with_capacity(num_batches);
-    let mut rng = Rng(0xDECE_5EED_0000_0001 ^ (dup_pct as u64));
+    let mut rng = Rng(0xDECE_5EED_0000_0001 ^ (dup_permille as u64));
     let mut written_ids = 0usize;
 
     for batch_idx in 0..num_batches {
         let start = batch_idx * batch_size;
         let end = (start + batch_size).min(total_docs);
         let mut body = String::with_capacity((end - start) * 520);
-        let dups_in_batch = if batch_idx > 0 && dup_pct > 0 {
-            ((end - start) * dup_pct) / 100
+        let dups_in_batch = if batch_idx > 0 && dup_permille > 0 {
+            ((end - start) * dup_permille) / 1000
         } else {
             0
         };
@@ -219,8 +226,9 @@ fn build_batches(
             let doc_num = if local < dups_in_batch && batch_base_ids > 0 {
                 (rng.next_u64() as usize) % batch_base_ids
             } else {
+                let id = written_ids;
                 written_ids += 1;
-                seq
+                id
             };
             let uid = format!("syn-{doc_num:09}");
             let nom = LAST_NAMES[(rng.next_u64() as usize) % LAST_NAMES.len()];
@@ -292,7 +300,7 @@ fn build_batches(
         batches.push(body);
     }
 
-    batches
+    (batches, written_ids)
 }
 
 fn percentile_ms(sorted_ns: &[u64], pct: f64) -> f64 {
@@ -371,13 +379,14 @@ fn dir_size_bytes(dir: &FsPath) -> u64 {
 
 async fn run_scenario(
     writers: usize,
-    dup_pct: usize,
+    dup_permille: usize,
     total_docs: usize,
+    expected_count: usize,
     batches: Arc<Vec<String>>,
     data_dir: Option<&FsPath>,
     mapping: MappingChoice,
 ) {
-    let scenario_label = format!("w{writers}-dup{dup_pct}");
+    let scenario_label = format!("w{writers}-duppm{dup_permille}");
     let scenario_dir = data_dir.map(|root| prepare_scenario_dir(root, &scenario_label));
     // Same pairing as the server (main.rs): with a data dir, spill tempfiles
     // (_source segments, sealed postings) must live on the data directory's
@@ -443,11 +452,86 @@ async fn run_scenario(
     let counters = AppState::bulk_perf_counters();
     let docs_per_s = total_docs as f64 / elapsed.as_secs_f64();
     let final_count = state.count(INDEX_NAME);
+    assert_eq!(
+        final_count, expected_count as u64,
+        "exact _count mismatch for {scenario_label}: got {final_count}, expected {expected_count}"
+    );
+
+    // Retry-of-committed-500 vs fresh-500 probe (pre- and post-refresh/seal)
+    // for single-writer runs where there is no background queueing noise.
+    let retry_ratio_str = if writers == 1 && batches.len() >= 10 {
+        let (fresh_batches, _) = build_batches(500 * 5, 500, 0, mapping);
+        let stride = (batches.len() / 10).max(1);
+        let mut retry_pre = Vec::with_capacity(5);
+        for i in 0..5 {
+            let probe_batch = batches[i * stride].clone();
+            let t0 = Instant::now();
+            let resp = bulk_state_handler(State(state.clone()), RawQuery(None), probe_batch)
+                .await
+                .into_response();
+            assert!(resp.status().is_success());
+            retry_pre.push(t0.elapsed().as_nanos() as u64);
+        }
+        let mut fresh_pre = Vec::with_capacity(5);
+        for (idx, b) in fresh_batches.iter().enumerate() {
+            let fresh_body = b.replace("syn-", &format!("fp{idx}-"));
+            let t0 = Instant::now();
+            let resp = bulk_state_handler(State(state.clone()), RawQuery(None), fresh_body)
+                .await
+                .into_response();
+            assert!(resp.status().is_success());
+            fresh_pre.push(t0.elapsed().as_nanos() as u64);
+        }
+        retry_pre.sort_unstable();
+        fresh_pre.sort_unstable();
+        state
+            .refresh_index(INDEX_NAME)
+            .expect("refresh before post-seal retry probe");
+        let mut retry_post = Vec::with_capacity(5);
+        for i in 5..10 {
+            let probe_batch = batches[i * stride].clone();
+            let t0 = Instant::now();
+            let resp = bulk_state_handler(State(state.clone()), RawQuery(None), probe_batch)
+                .await
+                .into_response();
+            assert!(resp.status().is_success());
+            retry_post.push(t0.elapsed().as_nanos() as u64);
+        }
+        retry_post.sort_unstable();
+        let mut fresh_post = Vec::with_capacity(fresh_batches.len());
+        for (idx, b) in fresh_batches.into_iter().enumerate() {
+            // Re-tag IDs so they are genuinely fresh against the existing corpus.
+            let fresh_body = b.replace("syn-", &format!("fr{idx}-"));
+            let t0 = Instant::now();
+            let resp = bulk_state_handler(State(state.clone()), RawQuery(None), fresh_body)
+                .await
+                .into_response();
+            assert!(resp.status().is_success());
+            fresh_post.push(t0.elapsed().as_nanos() as u64);
+        }
+        fresh_post.sort_unstable();
+        let fresh_pre_p50 = percentile_ms(&fresh_pre, 0.50).max(0.01);
+        let fresh_post_p50 = percentile_ms(&fresh_post, 0.50).max(0.01);
+        format!(
+            "pre={:.2}x({:.1}/{:.1}ms) post={:.2}x({:.1}/{:.1}ms) [raw pre={:?} post={:?} fpost={:?}]",
+            percentile_ms(&retry_pre, 0.50) / fresh_pre_p50,
+            percentile_ms(&retry_pre, 0.50),
+            fresh_pre_p50,
+            percentile_ms(&retry_post, 0.50) / fresh_post_p50,
+            percentile_ms(&retry_post, 0.50),
+            fresh_post_p50,
+            retry_pre.iter().map(|&n| (n as f64 / 1e5).round() / 10.0).collect::<Vec<_>>(),
+            retry_post.iter().map(|&n| (n as f64 / 1e5).round() / 10.0).collect::<Vec<_>>(),
+            fresh_post.iter().map(|&n| (n as f64 / 1e5).round() / 10.0).collect::<Vec<_>>(),
+        )
+    } else {
+        "-".to_owned()
+    };
 
     println!(
-        "{:>7} {:>5}% {:>9} {:>9.0} {:>7.2} {:>7.2} {:>7.2} {:>6} {:>7.1} {:>5} {:>5} {:>5} {:>7.2} {:>7.2} {:>7.2}",
+        "{:>7} {:>5.1}% {:>9} {:>9.0} {:>7.2} {:>7.2} {:>7.2} {:>6} {:>7.1} {:>5} {:>5} {:>5} {:>7.2} {:>7.2} {:>7.2}",
         writers,
-        dup_pct,
+        dup_permille as f64 / 10.0,
         final_count,
         docs_per_s,
         percentile_ms(&all_lats, 0.50),
@@ -462,6 +546,9 @@ async fn run_scenario(
         counters.write_lock_hold_percentile_ns(0.95) as f64 / 1_000_000.0,
         counters.write_lock_hold_max_ns as f64 / 1_000_000.0,
     );
+    if retry_ratio_str != "-" {
+        println!("  retry/fresh p50 ({scenario_label}): {retry_ratio_str}");
+    }
 
     if let Some(dir) = &scenario_dir {
         // Drop the state first: its `Drop` unlinks non-persistent spill
@@ -480,12 +567,12 @@ async fn run_scenario(
 async fn main() {
     let cfg = parse_args();
     println!(
-        "bulk_bench: docs={} dup_docs={} batch_size={} writers={:?} dup_pcts={:?} data_dir={:?} mapping={}",
+        "bulk_bench: docs={} dup_docs={} batch_size={} writers={:?} dup_permilles={:?} data_dir={:?} mapping={}",
         cfg.docs,
         cfg.dup_docs.unwrap_or(cfg.docs),
         cfg.batch_size,
         cfg.writers,
-        cfg.dup_pcts,
+        cfg.dup_permilles,
         cfg.data_dir,
         cfg.mapping.as_str()
     );
@@ -509,23 +596,21 @@ async fn main() {
         "lkmax"
     );
 
-    for &dup_pct in &cfg.dup_pcts {
-        let total_docs = if dup_pct > 0 {
+    for &dup_permille in &cfg.dup_permilles {
+        let total_docs = if dup_permille > 0 {
             cfg.dup_docs.unwrap_or(cfg.docs)
         } else {
             cfg.docs
         };
-        let batches = Arc::new(build_batches(
-            total_docs,
-            cfg.batch_size,
-            dup_pct,
-            cfg.mapping,
-        ));
+        let (batches, expected_count) =
+            build_batches(total_docs, cfg.batch_size, dup_permille, cfg.mapping);
+        let batches = Arc::new(batches);
         for &writers in &cfg.writers {
             run_scenario(
                 writers,
-                dup_pct,
+                dup_permille,
                 total_docs,
+                expected_count,
                 Arc::clone(&batches),
                 cfg.data_dir.as_deref(),
                 cfg.mapping,

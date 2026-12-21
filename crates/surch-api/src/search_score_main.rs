@@ -865,6 +865,7 @@ fn collect_term_groups<'p>(node: &'p ScoreNode, out: &mut Vec<(usize, &'p [TermN
 // carry the context through the same request entry points as the live scorer.
 #[derive(Debug)]
 struct DecodedTerm {
+    doc_freq: u64,
     doc_ids: Vec<u32>,
     freqs: Vec<u32>,
     block_metas: Vec<BlockMeta>,
@@ -1072,9 +1073,15 @@ impl<'a> SearchScoringContext<'a> {
                             max_term_freq: chunk.iter().copied().max().unwrap_or(0),
                         })
                         .collect();
+                    // Raw dictionary df matches raw `field_stats.doc_count`
+                    // (ES/Lucene rule: both include deleted docs until merge).
+                    let doc_freq = reader
+                        .candidate_term_cost(&field, &token)
+                        .unwrap_or(doc_ids.len() as u64);
                     decoded_terms.entry(field.clone()).or_default().insert(
                         token,
                         DecodedTerm {
+                            doc_freq,
                             doc_ids,
                             freqs,
                             block_metas,
@@ -1177,7 +1184,7 @@ impl<'a> SearchScoringContext<'a> {
             .and_then(|tokens| tokens.get(token))
         {
             return Some(TermScoringView {
-                doc_freq: decoded.doc_ids.len() as u64,
+                doc_freq: decoded.doc_freq,
                 doc_ids: &decoded.doc_ids,
                 freqs: &decoded.freqs,
                 block_metas: &decoded.block_metas,
