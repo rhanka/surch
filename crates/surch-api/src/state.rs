@@ -1538,35 +1538,61 @@ fn parse_source_blob_profiled(
 /// per budget tranche) than the rare large tiered merge. A future pass
 /// can stream this one too if a concrete corpus proves the memory
 /// transient matters.
+/// Streaming merge-join of the old forward FST with a sorted tranche of
+/// newly minted `(uid, doc_id)` entries, dropping any old entry whose
+/// `doc_id` is in `deleted` and replacing any old entry whose key matches a
+/// new entry (upsert join).
 fn merge_forward_fst(
     old: Option<&Map<Vec<u8>>>,
     new_entries: &[(Arc<str>, u32)],
+    deleted: &HashSet<u32>,
 ) -> Option<Map<Vec<u8>>> {
     if new_entries.is_empty() && old.is_none() {
         return None;
     }
     let mut builder = MapBuilder::memory();
     let mut next_new = 0usize;
+    let mut emitted = 0usize;
     if let Some(old_map) = old {
         let mut stream = old_map.stream();
         while let Some((key, value)) = stream.next() {
             while next_new < new_entries.len() && new_entries[next_new].0.as_bytes() < key {
                 let (uid, doc_id) = &new_entries[next_new];
-                builder.insert(uid.as_bytes(), u64::from(*doc_id)).expect(
-                    "new_entries sorted ascending and disjoint from `old` — \
-                         this key sorts strictly before the old FST's next key",
-                );
+                builder
+                    .insert(uid.as_bytes(), u64::from(*doc_id))
+                    .expect("new_entries sorted ascending");
+                emitted += 1;
                 next_new += 1;
             }
-            builder
-                .insert(key, value)
-                .expect("fst::Map::stream re-emits its own keys in strictly ascending order");
+            if next_new < new_entries.len() && new_entries[next_new].0.as_bytes() == key {
+                debug_assert!(
+                    deleted.contains(&(value as u32)),
+                    "overwritten old doc_id must be marked in deleted_since_dense"
+                );
+                let (uid, doc_id) = &new_entries[next_new];
+                builder
+                    .insert(uid.as_bytes(), u64::from(*doc_id))
+                    .expect("upsert key emitted in ascending order");
+                emitted += 1;
+                next_new += 1;
+                continue;
+            }
+            if !deleted.contains(&(value as u32)) {
+                builder
+                    .insert(key, value)
+                    .expect("fst::Map::stream re-emits its own keys in strictly ascending order");
+                emitted += 1;
+            }
         }
     }
     for (uid, doc_id) in &new_entries[next_new..] {
         builder
             .insert(uid.as_bytes(), u64::from(*doc_id))
-            .expect("new_entries sorted ascending by the caller, disjoint from `old`");
+            .expect("new_entries sorted ascending by the caller");
+        emitted += 1;
+    }
+    if emitted == 0 {
+        return None;
     }
     let bytes = builder
         .into_inner()
@@ -2178,6 +2204,9 @@ impl DenseIdMaps {
             return disk.uid(doc_id).map(std::borrow::Cow::Owned);
         }
         let (chunk, idx) = self.chunk(doc_id);
+        // A zeroed slot marks a doc tombstoned in a prior densify upsert whose
+        // CSR reverse_uids span could not shrink in place.
+        unpack_document_slot(*chunk.documents.get(idx)?)?;
         let start = *chunk.reverse_offsets.get(idx)?;
         let end = *chunk.reverse_offsets.get(idx + 1)?;
         if start == end {
@@ -2413,7 +2442,7 @@ impl IdMapRegions {
     }
 
     fn has_uid(&self, doc_id: u32) -> bool {
-        bit_is_set(&self.uid_present, doc_id)
+        bit_is_set(&self.uid_present, doc_id) && bit_is_set(&self.slot_present, doc_id)
     }
 
     fn has_slot(&self, doc_id: u32) -> bool {
@@ -2526,9 +2555,13 @@ impl IdMapRegions {
                 .get(pair[0] as usize..pair[1] as usize)
                 .ok_or_else(invalid)?;
             let present = unpack_document_slot(documents[id]).is_some();
-            if present == uid.is_empty()
+            let has_uid_span = !uid.is_empty();
+            // Densify upsert zeroes `documents[id]` while leaving stale
+            // reverse_uids spans in place, so `!present && has_uid_span` is
+            // valid; a live slot must always have a non-empty uid span.
+            if (present && !has_uid_span)
                 || present != self.has_slot(id as u32)
-                || present != self.has_uid(id as u32)
+                || has_uid_span != bit_is_set(&self.uid_present, id as u32)
             {
                 return Err(invalid());
             }
@@ -3408,44 +3441,11 @@ impl<'a> FieldScoringStats<'a> {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TermScoringStats {
-    pub doc_freq: u64,
-    /// Sorted ascending by `doc_id`.
-    pub term_freq_by_doc_id: Vec<(u32, u64)>,
-    /// Per-block stats aligned with `term_freq_by_doc_id.chunks(128)` —
-    /// computed once at `PostingsBuilder::build()` time and copied here
-    /// when the scoring context is built, so `maxscore_match` does not
-    /// have to re-iterate the postings to recompute the per-block max
-    /// term frequency at every query.
-    pub block_metas: Vec<BlockMeta>,
-}
-
-impl TermScoringStats {
-    pub fn term_freq(&self, doc_id: u32) -> u64 {
-        self.term_freq_by_doc_id
-            .binary_search_by_key(&doc_id, |(id, _)| *id)
-            .ok()
-            .map(|idx| self.term_freq_by_doc_id[idx].1)
-            .unwrap_or(0)
-    }
-
-    pub fn max_term_freq(&self) -> u64 {
-        self.term_freq_by_doc_id
-            .iter()
-            .map(|(_, tf)| *tf)
-            .max()
-            .unwrap_or(0)
-    }
-}
-
-/// Zero-copy borrowed counterpart of [`TermScoringStats`] (optimisation
-/// #7). A [`TermScoringStats`] copies the whole posting list into an owned
-/// `Vec<(u32, u64)>` (widening `freq` `u32` → `u64`) and clones the
-/// `block_metas` on every query for every distinct token. The scoring hot
-/// path does not need owned data — it only reads it while the single
-/// search read guard (optimisation #8) is held. `TermScoringView` borrows
-/// the live `doc_ids` / `freqs` SoA slices (Lot C Phase 1 levier 5:
+/// Zero-copy borrowed term stats (optimisation #7). Borrows the postings +
+/// block metas directly from the live term dictionary instead of copying
+/// them into owned `Vec`s. The scoring hot path only reads them while the
+/// single search read guard (optimisation #8) is held. `TermScoringView`
+/// borrows the live `doc_ids` / `freqs` SoA slices (Lot C Phase 1 levier 5:
 /// `surch_index::postings::PostingsList::doc_ids` / `::freqs`) and the
 /// [`BlockMeta`] slice straight out of the in-memory term dictionary,
 /// eliminating both per-token allocations.
@@ -3453,11 +3453,8 @@ impl TermScoringStats {
 /// Parity: the postings come from the `TermDictionary` in ascending
 /// `doc_id` order with exactly one `(doc_id, freq)` pair per
 /// `(doc_id, field, term)` triple (the `analyzed_terms` invariant in
-/// `DocumentIndex::add_validated_document`). So these borrowed slices are
-/// element-for-element the same sequence the owned `term_freq_by_doc_id`
-/// held, only with `freq` kept as `u32` (widened to `u64` at the exact
-/// points the scorer consumes it). `doc_freq` equals `doc_ids.len()`,
-/// matching the owned struct's `term_freq_by_doc_id.len()`.
+/// `DocumentIndex::add_validated_document`). `doc_freq` equals
+/// `doc_ids.len()` (one posting per doc).
 #[derive(Clone, Copy, Debug)]
 pub struct TermScoringView<'a> {
     pub doc_freq: u64,
@@ -3472,8 +3469,7 @@ pub struct TermScoringView<'a> {
 
 impl<'a> TermScoringView<'a> {
     /// Empty view (term absent / field unknown). `doc_freq == 0` so the
-    /// scorer skips it exactly as it skipped the default
-    /// [`TermScoringStats`].
+    /// scorer skips it.
     pub fn empty() -> Self {
         Self {
             doc_freq: 0,
@@ -3484,8 +3480,7 @@ impl<'a> TermScoringView<'a> {
     }
 
     /// Term frequency for `doc_id`, or 0 when the doc is absent. Binary
-    /// search over the ascending-`doc_id` channel — identical lookup
-    /// semantics to [`TermScoringStats::term_freq`], widening the stored
+    /// search over the ascending-`doc_id` channel, widening the stored
     /// `u32` freq to `u64`.
     pub fn term_freq(&self, doc_id: u32) -> u64 {
         self.doc_ids
@@ -3496,7 +3491,6 @@ impl<'a> TermScoringView<'a> {
     }
 
     /// Greatest term frequency across the postings (widened to `u64`).
-    /// Matches [`TermScoringStats::max_term_freq`].
     pub fn max_term_freq(&self) -> u64 {
         self.freqs
             .iter()
@@ -3545,13 +3539,24 @@ impl InMemoryIndex {
     fn upsert_document(&mut self, id: &str, source: Value) {
         let existing = self.resolve_uid(id);
         let (doc_id, _) = self.upsert_document_deferred(id, &source, existing);
-        if existing.is_none() {
-            if let Err(error) = self.append_to_index(&[doc_id]) {
-                tracing::warn!(%error, "compaction deferred");
-            }
-        } else {
-            self.rebuild_index();
+        if let Some(old_doc_id) = existing {
+            self.tombstone_index_docs(&[old_doc_id]);
         }
+        if let Err(error) = self.append_to_index(&[doc_id]) {
+            tracing::warn!(%error, "compaction deferred");
+        }
+    }
+
+    fn tombstone_index_docs(&mut self, doc_ids: &[u32]) {
+        if doc_ids.is_empty() {
+            return;
+        }
+        self.scroll_generation = Arc::default();
+        if self.terms_finalized || self.index.active_segment_shared() {
+            Arc::make_mut(&mut self.index).resume_after_scroll();
+            self.terms_finalized = false;
+        }
+        Arc::make_mut(&mut self.index).tombstone_docs(doc_ids);
     }
 
     /// Lot C `C2` : resout `id` vers son `doc_id` VIVANT courant, en
@@ -3611,7 +3616,7 @@ impl InMemoryIndex {
     /// le changement de contrat documente sur `AppState::documents`/
     /// `AppState::documents_paginated`.
     fn live_doc_ids(&self) -> impl Iterator<Item = u32> + '_ {
-        (0..self.next_doc_id).filter(move |&doc_id| !self.deleted_since_dense.contains(&doc_id))
+        (0..self.next_doc_id).filter(move |&doc_id| self.is_live_document(doc_id))
     }
 
     /// MVP L1c: whether `doc_id` is a document the hydrating readers
@@ -3665,33 +3670,31 @@ impl InMemoryIndex {
             serde_json::to_vec(source).expect("a validated _source serialises to JSON");
         let blob = store_source_bytes(&mut self.source_store, &serialized, source_write_mode());
 
-        if let Some(doc_id) = existing {
-            // Update : le `doc_id` ne change JAMAIS, seul le blob
-            // stocke change. Va dans l'overlay dirty que le doc soit deja
-            // densifie (`doc_id < dense.doc_count()`) ou encore frais —
-            // `blob_for_doc_id` regarde `documents_dirty` avant `dense`
-            // dans les deux cas.
-            self.documents_dirty.insert(doc_id, blob);
-            return (doc_id, self.write_history.record_upsert(id, doc_id, true));
-        }
-
-        // Insert frais — un uid jamais vu, OU un uid deja vu mais
-        // supprime depuis (voir `resolve_uid` : un `doc_id` tombstonne
-        // reste tombstonne pour toujours, donc ceci mint TOUJOURS un
-        // `doc_id` neuf, jamais une resurrection de l'ancien).
-        //
-        // Lot C `C2` (mirroir de l'ancien "levier 3") : un SEUL
-        // `Arc<str>` porte l'UID, partage entre `forward_dirty` (clé) et
-        // `reverse_dirty` (valeur) via `Arc::clone` — un seul alloc pour
-        // les deux handles.
+        // Every write (fresh insert or overwrite) mints a new `doc_id`; old
+        // `doc_id`s are never reused and are retracted from dirty overlays or
+        // tombstoned in `deleted_since_dense` so forward/reverse resolution
+        // immediately hides the superseded revision.
         let doc_id = self.next_doc_id;
         self.next_doc_id += 1;
         let uid: Arc<str> = Arc::from(id);
         self.reverse_dirty.insert(doc_id, Arc::clone(&uid));
         self.forward_dirty.insert(uid, doc_id);
         self.documents_dirty.insert(doc_id, blob);
-        self.live_count += 1;
-        (doc_id, self.write_history.record_upsert(id, doc_id, false))
+        if let Some(old_doc_id) = existing {
+            if old_doc_id < self.dense.doc_count() {
+                self.deleted_since_dense.insert(old_doc_id);
+            } else {
+                self.reverse_dirty.remove(&old_doc_id);
+                self.documents_dirty.remove(&old_doc_id);
+            }
+            (
+                doc_id,
+                self.write_history.record_overwrite(id, old_doc_id, doc_id),
+            )
+        } else {
+            self.live_count += 1;
+            (doc_id, self.write_history.record_upsert(id, doc_id, false))
+        }
     }
 
     fn delete_document(&mut self, id: &str) {
@@ -3699,7 +3702,7 @@ impl InMemoryIndex {
         self.write_history.record_delete(id.to_owned(), existing);
         if let Some(doc_id) = existing {
             self.delete_document_deferred(id, doc_id);
-            self.rebuild_index();
+            self.tombstone_index_docs(&[doc_id]);
         }
     }
 
@@ -4208,22 +4211,20 @@ impl InMemoryIndex {
         }
 
         let old_boundary = self.dense.doc_count();
-        // Interference = un update OU un delete touchant un doc_id DEJA
-        // densifie (`doc_id < old_boundary`). `deleted_since_dense` ne
-        // contient JAMAIS que de tels doc_id par construction
-        // (`delete_document_deferred` n'y insere que si `doc_id <
-        // self.dense.doc_count()` — un doc frais jamais densifie n'a pas
-        // besoin de tombstone), donc le verifier vide suffit sans avoir
-        // a comparer chaque entree a `old_boundary`. `documents_dirty`,
-        // en revanche, recoit AUSSI les updates de docs frais (pas
-        // encore densifies) — d'ou le scan explicite par seuil.
-        let has_old_interference = !self.deleted_since_dense.is_empty()
+        // With mint-new overwrites, normal writes never touch dirty entries
+        // below `old_boundary`; `deleted_since_dense` is handled directly by
+        // the upsert join and slot-zeroing path below. Fall back to
+        // `densify_full` only if a dirty override violates that invariant.
+        let has_dirty_under_boundary = self
+            .documents_dirty
+            .keys()
+            .any(|&doc_id| doc_id < old_boundary)
             || self
-                .documents_dirty
+                .reverse_dirty
                 .keys()
                 .any(|&doc_id| doc_id < old_boundary);
 
-        if has_old_interference {
+        if has_dirty_under_boundary {
             self.densify_full()?;
         } else {
             // Gaps from create-then-delete are valid only when both
@@ -4459,7 +4460,42 @@ impl InMemoryIndex {
             ));
         }
         let dense = Arc::get_mut(&mut self.dense).expect("exclusive append buffers");
-        let tail = Arc::get_mut(&mut dense.tail).expect("exclusive append tail");
+        // Zero packed slots for tombstoned densified docs, cloning only the
+        // specific chunks that are shared with a pinned scroll reader. Stale
+        // bytes in `reverse_uids` stay unreachable because `DenseIdMaps::uid`
+        // and `IdMapRegions::has_uid` both require a live slot.
+        if !self.deleted_since_dense.is_empty() {
+            let mut dead: Vec<u32> = self.deleted_since_dense.iter().copied().collect();
+            dead.sort_unstable();
+            let tail_start = dense.tail.start;
+            let split = dead.partition_point(|&id| id < tail_start);
+            let (dead_frozen, dead_tail) = dead.split_at(split);
+            if !dead_frozen.is_empty() {
+                let mut i = 0usize;
+                let mut fi = 0usize;
+                while i < dead_frozen.len() {
+                    let id = dead_frozen[i];
+                    debug_assert!(id < old_boundary);
+                    while fi + 1 < dense.frozen.len() && dense.frozen[fi + 1].start <= id {
+                        fi += 1;
+                    }
+                    let chunk = Arc::make_mut(&mut dense.frozen[fi]);
+                    let chunk_end = chunk.start + chunk.documents.len() as u32;
+                    while i < dead_frozen.len() && dead_frozen[i] < chunk_end {
+                        chunk.documents[(dead_frozen[i] - chunk.start) as usize] = 0;
+                        i += 1;
+                    }
+                }
+            }
+            if !dead_tail.is_empty() {
+                let tail = Arc::make_mut(&mut dense.tail);
+                for &old_id in dead_tail {
+                    debug_assert!(old_id < old_boundary);
+                    tail.documents[(old_id - tail_start) as usize] = 0;
+                }
+            }
+        }
+        let tail = Arc::make_mut(&mut dense.tail);
         let mut documents = std::mem::take(&mut tail.documents);
         documents.reserve(tranche_len);
 
@@ -4514,7 +4550,7 @@ impl InMemoryIndex {
             .as_ref()
             .and_then(|p| p.forward.as_ref())
             .or(dense.forward.as_ref());
-        dense.forward = merge_forward_fst(old, &new_entries);
+        dense.forward = merge_forward_fst(old, &new_entries, &self.deleted_since_dense);
         tail.reverse_uids = reverse_uids;
         tail.reverse_offsets = reverse_offsets;
         tail.documents = documents;
@@ -4527,10 +4563,8 @@ impl InMemoryIndex {
         self.reverse_dirty.shrink_to_fit();
         self.documents_dirty.clear();
         self.documents_dirty.shrink_to_fit();
-        debug_assert!(
-            self.deleted_since_dense.is_empty(),
-            "densify_append_only must only run when the caller's interference check found no old tombstone"
-        );
+        self.deleted_since_dense.clear();
+        self.deleted_since_dense.shrink_to_fit();
     }
 
     /// Convertit en bloc tous les `SourceBlob::OnDisk` vivants en
@@ -4961,77 +4995,15 @@ impl InMemoryIndex {
         })
     }
 
-    fn term_scoring_stats(&self, field: &str, term: &str) -> TermScoringStats {
-        // Postings come from `TermDictionary` in ascending `doc_id` order
-        // (see `PostingsBuilder::build`), so a single pass produces a sorted
-        // accumulator without re-sorting. The same-doc merge below (tail
-        // check) is now a pure defensive no-op: `PostingsBuilder::build()`'s
-        // `dedup_merge_postings` already guarantees at most one posting per
-        // `(field, term, doc_id)` — a multi-valued source field used to be
-        // able to violate that (several array values sharing a doc_id, each
-        // `add`-ed separately) before that fix. Kept here as
-        // belt-and-suspenders in case a future caller bypasses the builder.
-        let mut term_freq_by_doc_id: Vec<(u32, u64)> = Vec::new();
-        for posting in self.index.postings(field, term).into_iter().flatten() {
-            let freq = u64::from(posting.freq);
-            match term_freq_by_doc_id.last_mut() {
-                Some((id, current)) if *id == posting.doc_id => {
-                    *current += freq;
-                }
-                _ => term_freq_by_doc_id.push((posting.doc_id, freq)),
-            }
-        }
-
-        // Pre-built per-block stats live next to the postings in
-        // `DocumentIndex` (FST-indexed parallel `Vec<Vec<BlockMeta>>`).
-        // We copy the slice into the scoring stats so the scoring loop
-        // does not have to keep a reference into the index — and so
-        // the data path matches the on-disk codec we're building
-        // toward, where these metas live in their own block.
-        //
-        // The 128-block alignment between `block_metas` (built from raw
-        // postings) and `term_freq_by_doc_id.chunks(128)` (built here)
-        // relies on the `PostingsBuilder::build()` invariant: a given
-        // `(doc_id, field, term)` triple produces exactly one posting
-        // (`dedup_merge_postings` merges any multi-valued-field run before
-        // the block metas are computed), so the merge branch above is a
-        // defensive no-op and both Vecs have the same length. The
-        // `debug_assert_eq!` below catches a regression as soon as it
-        // happens.
-        let block_metas = self
-            .index
-            .block_metas(field, term)
-            .map(<[BlockMeta]>::to_vec)
-            .unwrap_or_default();
-        debug_assert_eq!(
-            block_metas.len(),
-            term_freq_by_doc_id.len().div_ceil(128),
-            "block_metas alignment with term_freq_by_doc_id chunks broken \
-             (field={field}, term={term}, postings={}, metas={})",
-            term_freq_by_doc_id.len(),
-            block_metas.len(),
-        );
-
-        TermScoringStats {
-            doc_freq: term_freq_by_doc_id.len() as u64,
-            term_freq_by_doc_id,
-            block_metas,
-        }
-    }
-
     /// Zero-copy borrowed term stats (optimisation #7). Returns a
     /// [`TermScoringView`] that borrows the postings + block metas
-    /// directly from the term dictionary instead of copying them into
-    /// owned `Vec`s like [`Self::term_scoring_stats`] does.
+    /// directly from the term dictionary.
     ///
-    /// Parity with the owned path: `doc_freq` is `postings.len()` (one
-    /// posting per `(doc_id, field, term)` triple — see the invariant
-    /// documented on `term_scoring_stats`), so it equals the owned
-    /// struct's `term_freq_by_doc_id.len()`. The `debug_assert_eq!`
-    /// mirrors the owned path's block-meta alignment guard so a codec
+    /// `doc_freq` is `postings.len()` (one posting per `(doc_id, field,
+    /// term)` triple — the `analyzed_terms` invariant). The
+    /// `debug_assert_eq!` guards block-meta alignment so a codec
     /// regression is caught in debug builds. An absent field/term yields
-    /// an empty view (`doc_freq == 0`), exactly like the default
-    /// `TermScoringStats`.
+    /// an empty view (`doc_freq == 0`).
     fn term_scoring_view(&self, field: &str, term: &str) -> TermScoringView<'_> {
         match self.index.postings_with_block_metas(field, term) {
             Some(list) => {
@@ -5957,19 +5929,23 @@ impl InMemoryIndex {
 ///
 /// Because it is a plain borrow of the live index, the term-stats lookups
 /// it exposes ([`Self::term_scoring_view`]) hand out zero-copy
-/// [`TermScoringView`]s (optimisation #7) instead of the owned
-/// [`TermScoringStats`] copies the lock-per-token path produced.
+/// [`TermScoringView`]s (optimisation #7) borrowed from the live term
+/// dictionary.
 pub struct IndexReader<'a> {
     index: &'a str,
     data: &'a InMemoryIndex,
     bounded_search: bool,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ScoringPostingsSnapshot {
     source_epoch: u64,
     terms_build_count: u64,
     segment_count: usize,
+    /// Monotonic dead-doc-id epoch: a delete-only batch changes no term
+    /// dictionary and no segment count, but must still invalidate any
+    /// snapshot taken before it (Lot B review P1-1).
+    tombstone_epoch: u64,
 }
 
 /// MVP L1: the fuzzy expansions of one analysed query token — the terms of
@@ -6023,9 +5999,8 @@ impl<'a> IndexReader<'a> {
         self.data.field_scoring_stats(field)
     }
 
-    /// Zero-copy borrowed term stats (optimisation #7). Equivalent data to
-    /// [`AppState::term_scoring_stats`] but borrowed from the live term
-    /// dictionary instead of copied into owned `Vec`s.
+    /// Zero-copy borrowed term stats (optimisation #7), borrowed from the
+    /// live term dictionary.
     pub fn term_scoring_view(&self, field: &str, term: &str) -> TermScoringView<'a> {
         self.data.term_scoring_view(field, term)
     }
@@ -6052,6 +6027,7 @@ impl<'a> IndexReader<'a> {
                 source_epoch: self.data.source_store.epoch,
                 terms_build_count: self.data.index.terms_build_count(),
                 segment_count: self.data.index.segment_count(),
+                tombstone_epoch: self.data.index.tombstone_epoch(),
             }
         })
     }
@@ -6357,6 +6333,7 @@ impl<'a> IndexReader<'a> {
     /// `_source` stays readable. Doc values must not be read then.
     pub(crate) fn index_covers_live_documents(&self) -> bool {
         self.data.index.live_doc_count() == self.data.live_count as usize
+            && !self.data.index.has_tombstones()
     }
 
     /// MVP L1c: number of live documents the index holds.
@@ -6379,7 +6356,8 @@ impl<'a> IndexReader<'a> {
         // A term whose disk encode failed has a count but no readable
         // postings (`postings_segment_skipped_terms`, 0 in steady state):
         // keep the postings walk, which sees what the queries see.
-        if self.data.index.postings_segment_skipped_terms() != 0 {
+        if self.data.index.has_tombstones() || self.data.index.postings_segment_skipped_terms() != 0
+        {
             return None;
         }
         let mut values = Vec::new();
@@ -7895,16 +7873,20 @@ impl AppState {
         let mut touched = BTreeSet::new();
         struct PreparedBatchDocs {
             documents: Vec<(u32, Vec<(String, String)>)>,
+            /// Doc ids minted during this batch so intra-batch overwrites/
+            /// deletes drop superseded entries before tokenization without
+            /// tombstoning ids that were never indexed.
+            minted: HashSet<u32>,
+            superseded: HashSet<u32>,
+            tombstone_ids: Vec<u32>,
             value_kinds: Option<doc_values::FieldValueKinds>,
             tracker: Option<doc_values::OwnedKindTracker>,
         }
-        // Track A `wp-a-perf-followups.md` Lot 1: bulk batches that only
-        // insert fresh doc ids skip the cumulative `rebuild_index()` via
-        // `append_prepared_to_index`. Any update of an existing id or any
-        // delete forces the full rebuild because the term dictionary cannot
-        // detach old postings incrementally today.
+        // Bulk Lot B: overwrites and deletes record tombstones against
+        // previously-indexed doc_ids and skip tokenization for doc_ids
+        // superseded within the same batch. `rebuild_index()` is never called
+        // from CRUD write paths (only `set_mapping`).
         let mut prepared_per_index: BTreeMap<String, PreparedBatchDocs> = BTreeMap::new();
-        let mut needs_full_rebuild: BTreeSet<String> = BTreeSet::new();
         let mut results = Vec::with_capacity(operations.len());
 
         for (operation, condition) in operations {
@@ -7963,8 +7945,25 @@ impl AppState {
                     let outcome = if let Some(doc_id) = existing {
                         data.delete_document_deferred(&id, doc_id);
                         touched.insert(index.clone());
-                        needs_full_rebuild.insert(index.clone());
-                        prepared_per_index.remove(&index);
+                        let prepared =
+                            prepared_per_index.entry(index.clone()).or_insert_with(|| {
+                                PreparedBatchDocs {
+                                    documents: Vec::new(),
+                                    minted: HashSet::new(),
+                                    superseded: HashSet::new(),
+                                    tombstone_ids: Vec::new(),
+                                    value_kinds: None,
+                                    tracker: None,
+                                }
+                            });
+                        if prepared.minted.remove(&doc_id) {
+                            // Minted and deleted inside this batch: never
+                            // entered DocumentIndex, so skip tokenization and
+                            // do not tombstone.
+                            prepared.superseded.insert(doc_id);
+                        } else {
+                            prepared.tombstone_ids.push(doc_id);
+                        }
                         DocumentWriteOutcome::Deleted
                     } else {
                         DocumentWriteOutcome::NotFound
@@ -8057,41 +8056,48 @@ impl AppState {
             };
             let (doc_id, revision) = data.upsert_document_deferred(&id, &source, existing);
             touched.insert(index.clone());
-            let outcome = if existing.is_some() {
-                needs_full_rebuild.insert(index.clone());
-                prepared_per_index.remove(&index);
+            let prepared =
+                prepared_per_index
+                    .entry(index.clone())
+                    .or_insert_with(|| PreparedBatchDocs {
+                        documents: Vec::new(),
+                        minted: HashSet::new(),
+                        superseded: HashSet::new(),
+                        tombstone_ids: Vec::new(),
+                        value_kinds: None,
+                        tracker: None,
+                    });
+            let outcome = if let Some(old_doc_id) = existing {
+                if prepared.minted.remove(&old_doc_id) {
+                    // Superseded inside this batch: never entered DocumentIndex.
+                    prepared.superseded.insert(old_doc_id);
+                } else {
+                    prepared.tombstone_ids.push(old_doc_id);
+                }
                 DocumentWriteOutcome::Updated
             } else {
-                if !needs_full_rebuild.contains(&index) {
-                    let prepared = prepared_per_index.entry(index.clone()).or_insert_with(|| {
-                        PreparedBatchDocs {
-                            documents: Vec::new(),
-                            value_kinds: None,
-                            tracker: None,
-                        }
-                    });
-                    let field_count = data.mapping.fields().count();
-                    if prepared
-                        .tracker
-                        .as_ref()
-                        .is_none_or(|t| !t.matches_field_count(field_count))
-                    {
-                        let tracker = doc_values::OwnedKindTracker::new(&data.mapping);
-                        if !tracker.is_empty() && prepared.value_kinds.is_none() {
-                            prepared.value_kinds = Some((*data.value_kinds).clone());
-                        }
-                        prepared.tracker = Some(tracker);
-                    }
-                    if let (Some(tracker), Some(value_kinds)) =
-                        (prepared.tracker.as_ref(), prepared.value_kinds.as_mut())
-                    {
-                        tracker.classify_into(&source, value_kinds);
-                    }
-                    let fields = indexed_fields_for_document(&source, &data.mapping);
-                    prepared.documents.push((doc_id, fields));
-                }
                 DocumentWriteOutcome::Created
             };
+            let field_count = data.mapping.fields().count();
+            if prepared
+                .tracker
+                .as_ref()
+                .is_none_or(|t| !t.matches_field_count(field_count))
+            {
+                let tracker = doc_values::OwnedKindTracker::new(&data.mapping);
+                if !tracker.is_empty() && prepared.value_kinds.is_none() {
+                    prepared.value_kinds = Some((*data.value_kinds).clone());
+                }
+                prepared.tracker = Some(tracker);
+            }
+            if let (Some(tracker), Some(value_kinds)) =
+                (prepared.tracker.as_ref(), prepared.value_kinds.as_mut())
+            {
+                tracker.classify_into(&source, value_kinds);
+            }
+            let fields = indexed_fields_for_document(&source, &data.mapping);
+            prepared.documents.push((doc_id, fields));
+            prepared.minted.insert(doc_id);
             results.push(DocumentWriteResult::Applied {
                 index,
                 id,
@@ -8102,15 +8108,23 @@ impl AppState {
 
         for index in &touched {
             if let Some(data) = store.indices.get_mut(index) {
-                if needs_full_rebuild.contains(index) {
-                    data.rebuild_index();
-                } else if let Some(prepared) = prepared_per_index.remove(index) {
-                    if let Err(error) =
-                        data.append_prepared_to_index(prepared.documents, prepared.value_kinds)
-                    {
-                        // The inserts are live in their original segments.
-                        // Report the failed compaction separately from writes.
-                        tracing::warn!(%index, %error, "bulk compaction deferred");
+                if let Some(mut prepared) = prepared_per_index.remove(index) {
+                    if !prepared.tombstone_ids.is_empty() {
+                        data.tombstone_index_docs(&prepared.tombstone_ids);
+                    }
+                    if !prepared.superseded.is_empty() {
+                        prepared
+                            .documents
+                            .retain(|(doc_id, _)| !prepared.superseded.contains(doc_id));
+                    }
+                    if !prepared.documents.is_empty() {
+                        if let Err(error) =
+                            data.append_prepared_to_index(prepared.documents, prepared.value_kinds)
+                        {
+                            // The inserts are live in their original segments.
+                            // Report the failed compaction separately from writes.
+                            tracing::warn!(%index, %error, "bulk compaction deferred");
+                        }
                     }
                 }
             }
@@ -10142,6 +10156,10 @@ impl AppState {
             return None;
         }
         let token = recall.into_iter().next().expect("len checked == 1");
+        // Tombstoned indices cannot use raw `global_df()` as exact `total_hits`.
+        if data.index.has_tombstones() {
+            return None;
+        }
 
         let field_stats = data.field_scoring_stats(field)?;
         if field_stats.doc_count == 0 {
@@ -10574,22 +10592,6 @@ impl AppState {
         public_ids.iter().map(|id| data.resolve_uid(id)).collect()
     }
 
-    pub fn term_scoring_stats(&self, index: &str, field: &str, term: &str) -> TermScoringStats {
-        // Lot 1.6: scoring stats read `block_metas` + `postings` from
-        // the FST; rebuild before snapshotting if writes are pending.
-        self.ensure_terms_ready(index);
-        let store = self
-            .store
-            .read()
-            .expect("in-memory API state lock should not be poisoned");
-        store
-            .indices
-            .get(index)
-            .map_or_else(TermScoringStats::default, |data| {
-                data.term_scoring_stats(field, term)
-            })
-    }
-
     /// Optimisation #7 + #8: run `f` against a single scoped read guard.
     ///
     /// `ensure_terms_ready` is invoked FIRST (it may take the write lock to
@@ -10720,6 +10722,12 @@ impl AppState {
             index: index.to_owned(),
             id,
         }]);
+        // Lot B deletes no longer mark `terms_dirty`; trigger a rebuild in
+        // this test hook so the dirty-dictionary retry window stays covered.
+        let mut store = self.write_store_for([index]);
+        if let Some(data) = store.indices.get_mut(index) {
+            data.rebuild_index();
+        }
     }
 
     /// Approximate memory usage for `index`. Returns `None` when the
@@ -11123,6 +11131,7 @@ impl InMemoryIndex {
         // data directory).
         let pending = self.index.merge_pending()
             || self.index.terms_dirty()
+            || self.index.has_pending_tombstones()
             || !self.forward_dirty.is_empty()
             || !self.reverse_dirty.is_empty()
             || !self.documents_dirty.is_empty()
@@ -11191,10 +11200,20 @@ impl InMemoryIndex {
             }
         }
 
-        // 2. Sealed segments (only the ones not already on disk).
-        let (segments, segment_cache) =
-            self.index
-                .persist_segments(&dir, &state.segment_cache, &mut state.next_file_id)?;
+        // 2. Fold pending tombstones into segment live_docs, disarming the
+        //    SegmentPersistCache identity trap so modified `.seg` files are
+        //    always rewritten before manifest commit.
+        let dirty_segments = if self.index.has_pending_tombstones() {
+            Arc::make_mut(&mut self.index).fold_pending_tombstones()
+        } else {
+            Vec::new()
+        };
+        let (segments, segment_cache) = self.index.persist_segments_dirty(
+            &dir,
+            &state.segment_cache,
+            &mut state.next_file_id,
+            &dirty_segments,
+        )?;
 
         // 3. Dense id maps, rewritten only when `densify` changed them.
         let ids = match &state.ids {
@@ -12678,6 +12697,33 @@ mod write_store_for_tests {
         assert_eq!(app.documents_for_term("docs", "name", "single"), ["3"]);
     }
 
+    /// Lot B review P1-1: a delete-only batch changes no term dictionary and
+    /// no segment count, but must invalidate a `ScoringPostingsSnapshot`
+    /// taken before it via the monotonic tombstone epoch.
+    #[test]
+    fn delete_only_batch_invalidates_scoring_postings_snapshot() {
+        let app = AppState::default();
+        app.create_index("docs", None, json!({}), BTreeMap::new());
+        // Disk-backed postings so `scoring_postings_snapshot` returns `Some`.
+        app.set_postings_disk_enabled("docs", true);
+        app.index_document("docs", "1", json!({"name": "alpha"}));
+        app.index_document("docs", "2", json!({"name": "beta"}));
+        app.refresh_index("docs").unwrap();
+
+        let before = app.scoring_postings_snapshot("docs");
+        assert!(before.is_some(), "snapshot requires disk-backed postings");
+
+        // Delete-only: no append, no FST rebuild, no new segment.
+        app.delete_document("docs", "1");
+
+        let after = app.scoring_postings_snapshot("docs");
+        assert!(after.is_some(), "snapshot still available after the delete");
+        assert_ne!(
+            before, after,
+            "a delete-only batch must invalidate the scoring postings snapshot"
+        );
+    }
+
     #[test]
     fn scroll_bulk_updates_do_not_walk_the_dictionary_for_admission() {
         let app = AppState::default();
@@ -12710,7 +12756,7 @@ mod write_store_for_tests {
                 .map(|n| DocumentWriteOperation::Index {
                     index: "docs".into(),
                     id: n.to_string(),
-                    source: json!({}),
+                    source: serde_json::json!({}),
                 })
                 .collect(),
         );
@@ -12966,7 +13012,12 @@ mod write_store_for_tests {
         let mut data = InMemoryIndex::new(IndexMapping::new(), json!({}));
         data.upsert_document("old", json!({"body": "original"}));
         data.finalize_terms_for_refresh().unwrap();
-        data.upsert_document("old", json!({"body": "changed"}));
+        // Force the `densify_full` invariant-violation fallback by inserting a
+        // dirty blob override below `old_boundary` (normal mint-new overwrites
+        // take the upsert join path and never read `reverse_uids[0]`).
+        let old_blob = data.blob_for_doc_id(0).unwrap();
+        data.documents_dirty.insert(0, old_blob);
+        data.terms_finalized = false;
         let epoch = data.dense_epoch;
         Arc::get_mut(&mut Arc::get_mut(&mut data.dense).unwrap().tail)
             .unwrap()
@@ -12983,7 +13034,7 @@ mod write_store_for_tests {
             .unwrap()
             .reverse_uids[0] = b'o';
         data.finalize_terms_for_refresh().unwrap();
-        assert_eq!(data.term_hits("body", "changed"), ["old"]);
+        assert_eq!(data.term_hits("body", "original"), ["old"]);
     }
 
     #[test]
@@ -13337,5 +13388,173 @@ mod publication_tests {
                 assert_eq!(app.document_count("new"), 1);
             });
         }
+    }
+
+    #[test]
+    fn densify_upsert_matches_densify_full_oracle_and_disk_reopen() {
+        let mut rng: u64 = 0xD3A5_1F70_9042_0001;
+        let mut next_rand = || {
+            rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        let mut upsert_idx = InMemoryIndex::new(IndexMapping::default(), json!({}));
+        let mut oracle_idx = InMemoryIndex::new(IndexMapping::default(), json!({}));
+        let key_space = 48usize;
+
+        for step in 0..1_200usize {
+            let id = format!("k{}", next_rand() as usize % key_space);
+            let op = next_rand() % 100;
+            if op < 70 {
+                let doc = json!({ "v": step as u64, "k": id });
+                let e1 = upsert_idx.resolve_uid(&id);
+                let e2 = oracle_idx.resolve_uid(&id);
+                assert_eq!(e1, e2, "step {step} resolve_uid mismatch before upsert");
+                upsert_idx.upsert_document_deferred(&id, &doc, e1);
+                oracle_idx.upsert_document_deferred(&id, &doc, e2);
+            } else {
+                let e1 = upsert_idx.resolve_uid(&id);
+                let e2 = oracle_idx.resolve_uid(&id);
+                assert_eq!(e1, e2, "step {step} resolve_uid mismatch before delete");
+                if let Some(d) = e1 {
+                    upsert_idx.delete_document_deferred(&id, d);
+                    oracle_idx.delete_document_deferred(&id, d);
+                }
+            }
+
+            if step % 23 == 0 {
+                // Upsert path (densify_append_only / upsert join + slot zeroing).
+                upsert_idx.densify().expect("densify upsert");
+                // Oracle path (densify_full from scratch).
+                oracle_idx.source_store.flush_pending_block();
+                if !oracle_idx.forward_dirty.is_empty()
+                    || !oracle_idx.deleted_since_dense.is_empty()
+                    || !oracle_idx.documents_dirty.is_empty()
+                {
+                    oracle_idx.densify_full().expect("densify_full oracle");
+                    oracle_idx.dense_epoch += 1;
+                }
+
+                // Compare forward FST bytes exactly.
+                let f1 = upsert_idx
+                    .dense
+                    .forward
+                    .as_ref()
+                    .map(|m| m.as_fst().as_bytes());
+                let f2 = oracle_idx
+                    .dense
+                    .forward
+                    .as_ref()
+                    .map(|m| m.as_fst().as_bytes());
+                assert_eq!(f1, f2, "step {step} forward FST bytes differ");
+                assert_eq!(upsert_idx.live_count, oracle_idx.live_count);
+                assert_eq!(upsert_idx.next_doc_id, oracle_idx.next_doc_id);
+                assert_eq!(upsert_idx.dense.doc_count(), oracle_idx.dense.doc_count());
+
+                // Compare every uid lookup and every doc_id accessor.
+                for k in 0..key_space {
+                    let id = format!("k{k}");
+                    assert_eq!(
+                        upsert_idx.resolve_uid(&id),
+                        oracle_idx.resolve_uid(&id),
+                        "step {step} resolve_uid({id})"
+                    );
+                }
+                for d in 0..upsert_idx.next_doc_id {
+                    assert_eq!(
+                        upsert_idx.uid_for_doc_id(d).as_deref(),
+                        oracle_idx.uid_for_doc_id(d).as_deref(),
+                        "step {step} uid_for_doc_id({d})"
+                    );
+                    assert_eq!(
+                        upsert_idx.is_live_document(d),
+                        oracle_idx.is_live_document(d),
+                        "step {step} is_live_document({d})"
+                    );
+                    let blob_key = |b: Option<SourceBlob>| {
+                        b.map(|blob| match blob {
+                            SourceBlob::OnDisk {
+                                offset,
+                                length,
+                                codec,
+                            } => (offset, length, codec),
+                            SourceBlob::Compressed(_) => unreachable!(),
+                        })
+                    };
+                    assert_eq!(
+                        blob_key(upsert_idx.blob_for_doc_id(d)),
+                        blob_key(oracle_idx.blob_for_doc_id(d)),
+                        "step {step} blob_for_doc_id({d})"
+                    );
+                    assert_eq!(
+                        upsert_idx.dense.has_uid(d),
+                        oracle_idx.dense.has_uid(d),
+                        "step {step} dense.has_uid({d})"
+                    );
+                    assert_eq!(
+                        upsert_idx.dense.has_blob(d),
+                        oracle_idx.dense.has_blob(d),
+                        "step {step} dense.has_blob({d})"
+                    );
+                }
+            }
+        }
+
+        // Persist the upsert-densified id maps (with stale CSR spans and zeroed slots)
+        // and verify disk-backed IdMapRegions decode + accessors + to_heap()!
+        let ids_path =
+            std::env::temp_dir().join(format!("surch-idmap-upsert-{}.ids", std::process::id()));
+        upsert_idx.densify().expect("final densify upsert");
+        let mut writer = FramedWriter::create(&ids_path, IDMAP_KIND, 1).expect("create ids file");
+        upsert_idx
+            .encode_id_maps(&mut writer)
+            .expect("encode id maps");
+        writer.finish().expect("finish ids file");
+
+        let mut reader = FramedReader::open(&ids_path, IDMAP_KIND, 1).expect("open ids file");
+        let decoded =
+            decode_id_maps_on_disk(&mut reader, &ids_path, upsert_idx.next_doc_id, &|_| true)
+                .expect("decode_id_maps_on_disk");
+        assert!(decoded.shape_ok && decoded.slots_ok);
+        for d in 0..upsert_idx.next_doc_id {
+            assert_eq!(
+                decoded.maps.uid(d).as_deref(),
+                upsert_idx.dense.uid(d).as_deref(),
+                "disk uid({d})"
+            );
+            assert_eq!(
+                decoded.maps.has_uid(d),
+                upsert_idx.dense.has_uid(d),
+                "disk has_uid({d})"
+            );
+            assert_eq!(
+                decoded.maps.has_blob(d),
+                upsert_idx.dense.has_blob(d),
+                "disk has_blob({d})"
+            );
+            let blob_key = |b: Option<SourceBlob>| {
+                b.map(|blob| match blob {
+                    SourceBlob::OnDisk {
+                        offset,
+                        length,
+                        codec,
+                    } => (offset, length, codec),
+                    SourceBlob::Compressed(_) => unreachable!(),
+                })
+            };
+            assert_eq!(
+                blob_key(decoded.maps.blob(d)),
+                blob_key(upsert_idx.dense.blob(d)),
+                "disk blob({d})"
+            );
+        }
+        // `to_heap()` must accept stale CSR spans paired with zeroed slots.
+        let disk = decoded.maps.disk.as_ref().expect("disk regions");
+        let (_, _, _, heap_docs) = disk.to_heap().expect("to_heap with stale CSR spans");
+        assert_eq!(heap_docs.len(), upsert_idx.next_doc_id as usize);
+        let _ = std::fs::remove_file(&ids_path);
     }
 }

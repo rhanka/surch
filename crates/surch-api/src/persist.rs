@@ -1008,7 +1008,8 @@ mod tests {
                     json!({"note": "updated"}),
                     DocumentRevision {
                         version: 1,
-                        seq_no: 1
+                        // Mint-new overwrite allocates doc_id 2 for "updated".
+                        seq_no: 2
                     }
                 ))
             );
@@ -1020,7 +1021,7 @@ mod tests {
                     json!({"note": "new"}),
                     DocumentRevision {
                         version: 2,
-                        seq_no: 2
+                        seq_no: 3
                     }
                 ))
             );

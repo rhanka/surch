@@ -16580,12 +16580,15 @@ mod c2_lecture_streamee_tests {
             state.delete_document(index, &doc_id.to_string());
         }
         state.refresh_index(index).unwrap();
-        assert!(comparer_toutes_fenetres(
+        // With tombstones, the streamed single-term path declines to the
+        // reference path so `total_hits` stays exact; equality is asserted
+        // inside `comparer_toutes_fenetres` for every window.
+        assert!(!comparer_toutes_fenetres(
             &state,
             index,
             &requete("nom", "martin", MatchOperator::Or)
         ));
-        assert!(comparer_toutes_fenetres(
+        assert!(!comparer_toutes_fenetres(
             &state,
             index,
             &requete("corps", "commun", MatchOperator::Or)

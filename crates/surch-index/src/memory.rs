@@ -76,8 +76,7 @@ pub struct MemoryUsage {
     /// gap-closer), summed across fields.
     pub roaring_bytes: u64,
     /// #17: per-term `Vec<BlockMeta>` capacity bytes — the block-skip
-    /// metadata that drives BMW. (Distinct from `term_stats_bytes`, which
-    /// counts the API-side `TermScoringStats` copies.)
+    /// metadata that drives BMW. (Distinct from `term_stats_bytes`.)
     pub block_metas_bytes: u64,
     /// #17c: Vec capacity slack on per-term `Vec<Posting>` + `Vec<u32>`
     /// channels (bytes allocated but unused). Surfaces the bytes

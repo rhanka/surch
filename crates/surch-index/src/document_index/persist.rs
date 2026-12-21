@@ -337,6 +337,18 @@ impl DocumentIndex {
         cache: &SegmentPersistCache,
         next_file_id: &mut u64,
     ) -> Result<(Vec<PersistedSegment>, SegmentPersistCache)> {
+        self.persist_segments_dirty(dir, cache, next_file_id, &[])
+    }
+
+    /// Like [`Self::persist_segments`], but forces a rewrite (bypassing
+    /// `SegmentPersistCache`) for every segment index listed in `dirty`.
+    pub fn persist_segments_dirty(
+        &self,
+        dir: &Path,
+        cache: &SegmentPersistCache,
+        next_file_id: &mut u64,
+        dirty: &[usize],
+    ) -> Result<(Vec<PersistedSegment>, SegmentPersistCache)> {
         if self.merge_pending() || self.terms_dirty {
             return Err(PersistError::corrupt(
                 dir,
@@ -345,8 +357,13 @@ impl DocumentIndex {
         }
         let mut persisted = Vec::with_capacity(self.segments.len());
         let mut next_cache = SegmentPersistCache::default();
-        for segment in &self.segments {
-            let entry = match cache.lookup(segment) {
+        for (seg_idx, segment) in self.segments.iter().enumerate() {
+            let cached = if dirty.contains(&seg_idx) {
+                None
+            } else {
+                cache.lookup(segment)
+            };
+            let entry = match cached {
                 Some(existing) => existing.clone(),
                 None => {
                     let id = *next_file_id;
@@ -426,7 +443,7 @@ impl DocumentIndex {
                 out.put_u64(prefixes.clone().count() as u64)?;
                 for prefix in prefixes {
                     out.put_str(prefix)?;
-                    out.put_u64(self.prefix_postings_count(field, prefix))?;
+                    out.put_u64(self.prefix_postings_raw_count(field, prefix))?;
                     for set in maps().filter_map(|m| m.get(prefix)) {
                         for id in set.iter() {
                             out.put_u32(id)?;
@@ -568,7 +585,7 @@ impl DocumentIndex {
         // that boundary across reopen so each restart cannot add another
         // full set of deltas, or merge the unstamped base.
         let scroll_base = (loaded.len() > 1 && loaded[0].doc_count == 0).then_some(1);
-        let index = DocumentIndex {
+        let mut index = DocumentIndex {
             scroll_base,
             segments: loaded.into(),
             prefix_postings: prefix_postings.into(),
@@ -576,6 +593,7 @@ impl DocumentIndex {
             next_doc_id_hint,
             ..DocumentIndex::default()
         };
+        index.recompute_has_tombstones();
         Ok((index, cache))
     }
 }
@@ -2022,6 +2040,52 @@ mod tests {
                 "non-strictly-ascending prefix ids {bad_ids:?} must fail closed"
             );
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn fold_pending_tombstones_rewrites_cached_segment_and_survives_reopen() {
+        let dir = scratch("fold-tombstones");
+        let mut index = build(true);
+        let mut next = 1;
+        let (first_segments, first_cache) =
+            persist(&index, &dir, &SegmentPersistCache::default(), &mut next);
+        assert_eq!(first_cache.len(), index.segment_count());
+        assert!(index.live_doc_count() >= 2);
+        let victim = index.live_docs()[0];
+        let survivor = index.live_docs()[1];
+
+        // Tombstone against the cached (already-persisted) segment.
+        index.tombstone_docs(&[victim]);
+        assert!(index.has_pending_tombstones());
+        assert!(index.has_tombstones());
+        assert!(!index.is_live(victim));
+        assert!(index.is_live(survivor));
+
+        // Fold must rewrite the segment even though it was previously cached.
+        let dirty = index.fold_pending_tombstones();
+        assert!(!dirty.is_empty());
+        assert!(!index.has_pending_tombstones());
+        assert!(index.has_tombstones());
+        let (second_segments, _) = index
+            .persist_segments_dirty(&dir, &first_cache, &mut next, &dirty)
+            .expect("persist folded segments");
+        atomic_replace_framed(&dir, "STATE", STATE_KIND, 1, |out| {
+            index.encode_index_state(out)
+        })
+        .expect("write state");
+        assert_ne!(
+            second_segments[dirty[0]].meta.name, first_segments[dirty[0]].meta.name,
+            "folded segment must get a fresh .seg file"
+        );
+
+        let (reopened, _) = reopen(&dir, &second_segments).expect("reopen folded index");
+        assert!(reopened.has_tombstones());
+        assert!(!reopened.is_live(victim));
+        assert!(reopened.is_live(survivor));
+        assert_eq!(reopened.live_doc_count(), index.live_doc_count());
+        assert!(!reopened.live_docs().contains(&victim));
+        assert!(reopened.live_docs().contains(&survivor));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
