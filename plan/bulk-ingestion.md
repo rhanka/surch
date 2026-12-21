@@ -212,6 +212,12 @@ AFTER (`bulk-lot-c`, 3 vCPU):
 - `w=1`: `mean_prep_ms = 7.40`, `mean_commit_ms = 15.10`, `mean_merge_plus_budgets_ms = 12.24` (81% of commit lock hold).
 - `w=30`: `mean_prep_ms = 172.47` (30 writers queueing on 3 rayon threads), `mean_commit_ms = 20.31`, `mean_merge_plus_budgets_ms = 12.24`.
 
+### Lot D0 (`budget-defaults`) — code defaults for the flush/densify budgets (`9021a81`)
+
+- [x] `flush_budget_bytes()` defaults to `268435456` (256 MiB) and `densify_budget_docs()` to `1000000` when their env vars are unset (pure helpers `flush_budget_bytes_from` / `densify_budget_docs_from`; unparseable also yields the default). Explicit `0` still disables either budget; per-index overrides unchanged. Unit tests cover unset / `0` / explicit for both. Mono-segment tests switched to the per-index overrides (`set_flush_budget_bytes_override(None)`): `range_ordinal_tests::an_unreadable_spilled_dictionary_is_a_read_error_not_a_refusal`, ignored `scroll_memory::search_timing_at_scroll_segment_limit`.
+- [x] Full workspace suite green (`1565 passed, 0 failed`), `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` clean.
+- [x] `bulk_bench --mapping dataprep --docs 1000000 --writers 1,30 --dup-permille 10 --data-dir $PWD/.tmp/bench-*` under the explicit production env (`SURCH_POSTINGS_DISK=1 SURCH_PREFIX_DISK=1 SURCH_IDMAP_DISK=1 SURCH_SOURCE_COMPRESS=1 SURCH_DENSIFY_BUDGET_DOCS=1000000 SURCH_FLUSH_BUDGET_BYTES=268435456 SURCH_MERGE_MAX_DOCS=7000000 SURCH_MERGE_FANIN=8`), A/B/A/B on this 3-vCPU workstation vs base `fb57fcd`: BEFORE w1 `8301`/`12918` docs/s, w30 `12668`/`14934`; AFTER w1 `13884`/`8393`, w30 `14567`/`10505`. Run-to-run noise (±40% at w1) dominates; means within ~5–9%, and every run shows exact `_count` (`990005`), `rebld=0`, `flsh=3`, `dnsf=1`, byte-identical on-disk sizes (`413611657` / `134221134`). No regression.
+
 ## Merge status
 
 - `bulk-lot-b` (based on `bulk-lot1` at `f98b38d`): pending review and merge (not pushed).
