@@ -8343,22 +8343,26 @@ impl AppState {
                     if !pending.tombstone_ids.is_empty() {
                         data.tombstone_index_docs(&pending.tombstone_ids);
                     }
+                    // Merge value-kind bits for every write in the batch
+                    // (including intra-batch superseded docs) before retaining
+                    // survivors, matching `apply_document_write_batch_in_lock`
+                    // which classifies at upsert time.
+                    let value_kinds = trackers.get(index).and_then(|tracker| {
+                        if tracker.is_empty() {
+                            return None;
+                        }
+                        let mut vk = (*data.value_kinds).clone();
+                        for (_, _, kinds) in &pending.documents {
+                            tracker.merge_bits(&mut vk, kinds);
+                        }
+                        Some(vk)
+                    });
                     if !pending.superseded.is_empty() {
                         pending
                             .documents
                             .retain(|(doc_id, _, _)| !pending.superseded.contains(doc_id));
                     }
                     if !pending.documents.is_empty() {
-                        let value_kinds = trackers.get(index).and_then(|tracker| {
-                            if tracker.is_empty() {
-                                return None;
-                            }
-                            let mut vk = (*data.value_kinds).clone();
-                            for (_, _, kinds) in &pending.documents {
-                                tracker.merge_bits(&mut vk, kinds);
-                            }
-                            Some(vk)
-                        });
                         let docs = pending
                             .documents
                             .into_iter()
@@ -14280,5 +14284,134 @@ mod publication_tests {
                 "doc d{i} must be searchable by tag after mid-batch fallback"
             );
         }
+    }
+
+    #[test]
+    fn bulk_lot_c_value_kinds_parity_on_intra_batch_kind_change() {
+        fn make_mapping() -> IndexMapping {
+            let mut mapping = IndexMapping::new();
+            mapping.set_field_mapping(
+                "title",
+                FieldMapping::new(FieldType::Text, Some(AnalyzerName::Standard)),
+            );
+            mapping.set_field_mapping("tag", FieldMapping::new(FieldType::Keyword, None));
+            mapping
+        }
+
+        let make_overwrite_batch = |index: &str| {
+            vec![
+                DocumentWriteOperation::Index {
+                    index: index.to_owned(),
+                    id: "same".to_owned(),
+                    source: serde_json::json!({ "title": "first", "tag": "alpha" }),
+                },
+                DocumentWriteOperation::Index {
+                    index: index.to_owned(),
+                    id: "same".to_owned(),
+                    source: serde_json::json!({ "title": "second", "tag": 42 }),
+                },
+            ]
+        };
+
+        let prep_state = AppState::default();
+        prep_state.create_index(
+            "vk-prep",
+            Some(make_mapping()),
+            serde_json::json!({}),
+            BTreeMap::new(),
+        );
+        let fast0 = BULK_PARALLEL_PREPARE_COMMITS.with(|c| c.get());
+        let _ = prep_state.apply_document_writes(make_overwrite_batch("vk-prep"));
+        assert_eq!(
+            BULK_PARALLEL_PREPARE_COMMITS.with(|c| c.get()),
+            fast0 + 1,
+            "prepared state must take the fast path"
+        );
+
+        let mut fb_state = AppState::default();
+        fb_state.create_index(
+            "vk-fb",
+            Some(make_mapping()),
+            serde_json::json!({}),
+            BTreeMap::new(),
+        );
+        let hook_state = fb_state.clone();
+        fb_state.before_bulk_commit = Some(Arc::new(move || {
+            // Swap in an identical mapping Arc so `Arc::ptr_eq` fails and the
+            // exact same batch runs through `apply_document_write_batch_in_lock`.
+            hook_state.set_mapping("vk-fb", make_mapping());
+        }));
+        let fb0 = BULK_IN_LOCK_FALLBACKS.with(|c| c.get());
+        let _ = fb_state.apply_document_writes(make_overwrite_batch("vk-fb"));
+        assert_eq!(
+            BULK_IN_LOCK_FALLBACKS.with(|c| c.get()),
+            fb0 + 1,
+            "fallback state must take the in-lock fallback path"
+        );
+
+        let prep_store = prep_state.store.read().unwrap();
+        let prep_vk = &prep_store.indices.get("vk-prep").unwrap().value_kinds;
+        let fb_store = fb_state.store.read().unwrap();
+        let fb_vk = &fb_store.indices.get("vk-fb").unwrap().value_kinds;
+        assert_eq!(prep_vk.is_unknown(), fb_vk.is_unknown());
+        assert_eq!(prep_vk.by_field(), fb_vk.by_field());
+        assert_eq!(prep_vk.kind("tag"), None);
+        assert_eq!(fb_vk.kind("tag"), None);
+        drop(prep_store);
+        drop(fb_store);
+
+        // Also verify parity when an intra-batch write is deleted before commit
+        // (all docs superseded, leaving nothing to append).
+        let make_delete_batch = |index: &str| {
+            vec![
+                DocumentWriteOperation::Index {
+                    index: index.to_owned(),
+                    id: "ephemeral".to_owned(),
+                    source: serde_json::json!({ "title": "gone", "tag": "temp" }),
+                },
+                DocumentWriteOperation::Delete {
+                    index: index.to_owned(),
+                    id: "ephemeral".to_owned(),
+                },
+            ]
+        };
+        let prep_del = AppState::default();
+        prep_del.create_index(
+            "vk-del-prep",
+            Some(make_mapping()),
+            serde_json::json!({}),
+            BTreeMap::new(),
+        );
+        let _ = prep_del.apply_document_writes(make_delete_batch("vk-del-prep"));
+
+        let mut fb_del = AppState::default();
+        fb_del.create_index(
+            "vk-del-fb",
+            Some(make_mapping()),
+            serde_json::json!({}),
+            BTreeMap::new(),
+        );
+        let hook_del = fb_del.clone();
+        fb_del.before_bulk_commit = Some(Arc::new(move || {
+            hook_del.set_mapping("vk-del-fb", make_mapping());
+        }));
+        let _ = fb_del.apply_document_writes(make_delete_batch("vk-del-fb"));
+
+        let prep_del_store = prep_del.store.read().unwrap();
+        let fb_del_store = fb_del.store.read().unwrap();
+        assert_eq!(
+            prep_del_store
+                .indices
+                .get("vk-del-prep")
+                .unwrap()
+                .value_kinds
+                .by_field(),
+            fb_del_store
+                .indices
+                .get("vk-del-fb")
+                .unwrap()
+                .value_kinds
+                .by_field(),
+        );
     }
 }
