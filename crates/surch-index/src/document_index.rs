@@ -3385,15 +3385,29 @@ impl DocumentIndex {
         }
         let pending = std::mem::take(&mut self.pending_tombstones);
         let dead: Vec<u32> = pending.iter().collect();
+        let seg_count = self.segments.len();
+        let bounds: Vec<(u32, u32)> = self
+            .segments
+            .iter()
+            .enumerate()
+            .map(|(seg_idx, segment)| {
+                let lo = segment.doc_base;
+                let hi = if segment.doc_count == 0 {
+                    if seg_idx + 1 == seg_count {
+                        self.next_doc_id_hint
+                    } else {
+                        self.segments[seg_idx + 1].doc_base
+                    }
+                } else {
+                    lo.saturating_add(segment.doc_count)
+                };
+                (lo, hi)
+            })
+            .collect();
         let mut dirty = Vec::new();
         let mut cursor = 0usize;
         for (seg_idx, segment) in self.segments.iter_mut().enumerate() {
-            let lo = segment.doc_base;
-            let hi = if segment.doc_count == 0 {
-                self.next_doc_id_hint
-            } else {
-                lo.saturating_add(segment.doc_count)
-            };
+            let (lo, hi) = bounds[seg_idx];
             while cursor < dead.len() && dead[cursor] < lo {
                 cursor += 1;
             }
@@ -3514,8 +3528,13 @@ impl DocumentIndex {
         let last_idx = self.segments.len().saturating_sub(1);
         self.has_tombstones = !self.pending_tombstones.is_empty()
             || self.segments.iter().enumerate().any(|(idx, segment)| {
-                let span = if idx == last_idx && segment.doc_count == 0 {
-                    self.next_doc_id_hint.saturating_sub(segment.doc_base)
+                let span = if segment.doc_count == 0 {
+                    let end = if idx == last_idx {
+                        self.next_doc_id_hint
+                    } else {
+                        self.segments[idx + 1].doc_base
+                    };
+                    end.saturating_sub(segment.doc_base)
                 } else {
                     segment.doc_count
                 };

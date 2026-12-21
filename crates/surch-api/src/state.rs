@@ -3580,13 +3580,24 @@ impl InMemoryIndex {
     fn upsert_document(&mut self, id: &str, source: Value) {
         let existing = self.resolve_uid(id);
         let (doc_id, _) = self.upsert_document_deferred(id, &source, existing);
-        if existing.is_none() {
-            if let Err(error) = self.append_to_index(&[doc_id]) {
-                tracing::warn!(%error, "compaction deferred");
-            }
-        } else {
-            self.rebuild_index();
+        if let Some(old_doc_id) = existing {
+            self.tombstone_index_docs(&[old_doc_id]);
         }
+        if let Err(error) = self.append_to_index(&[doc_id]) {
+            tracing::warn!(%error, "compaction deferred");
+        }
+    }
+
+    fn tombstone_index_docs(&mut self, doc_ids: &[u32]) {
+        if doc_ids.is_empty() {
+            return;
+        }
+        self.scroll_generation = Arc::default();
+        if self.terms_finalized || self.index.active_segment_shared() {
+            Arc::make_mut(&mut self.index).resume_after_scroll();
+            self.terms_finalized = false;
+        }
+        Arc::make_mut(&mut self.index).tombstone_docs(doc_ids);
     }
 
     /// Lot C `C2` : resout `id` vers son `doc_id` VIVANT courant, en
@@ -3646,7 +3657,7 @@ impl InMemoryIndex {
     /// le changement de contrat documente sur `AppState::documents`/
     /// `AppState::documents_paginated`.
     fn live_doc_ids(&self) -> impl Iterator<Item = u32> + '_ {
-        (0..self.next_doc_id).filter(move |&doc_id| !self.deleted_since_dense.contains(&doc_id))
+        (0..self.next_doc_id).filter(move |&doc_id| self.is_live_document(doc_id))
     }
 
     /// MVP L1c: whether `doc_id` is a document the hydrating readers
@@ -3732,7 +3743,7 @@ impl InMemoryIndex {
         self.write_history.record_delete(id.to_owned(), existing);
         if let Some(doc_id) = existing {
             self.delete_document_deferred(id, doc_id);
-            self.rebuild_index();
+            self.tombstone_index_docs(&[doc_id]);
         }
     }
 
@@ -7960,16 +7971,20 @@ impl AppState {
         let mut touched = BTreeSet::new();
         struct PreparedBatchDocs {
             documents: Vec<(u32, Vec<(String, String)>)>,
+            /// Doc ids minted during this batch so intra-batch overwrites/
+            /// deletes drop superseded entries before tokenization without
+            /// tombstoning ids that were never indexed.
+            minted: HashSet<u32>,
+            superseded: HashSet<u32>,
+            tombstone_ids: Vec<u32>,
             value_kinds: Option<doc_values::FieldValueKinds>,
             tracker: Option<doc_values::OwnedKindTracker>,
         }
-        // Track A `wp-a-perf-followups.md` Lot 1: bulk batches that only
-        // insert fresh doc ids skip the cumulative `rebuild_index()` via
-        // `append_prepared_to_index`. Any update of an existing id or any
-        // delete forces the full rebuild because the term dictionary cannot
-        // detach old postings incrementally today.
+        // Bulk Lot B: overwrites and deletes record tombstones against
+        // previously-indexed doc_ids and skip tokenization for doc_ids
+        // superseded within the same batch. `rebuild_index()` is never called
+        // from CRUD write paths (only `set_mapping`).
         let mut prepared_per_index: BTreeMap<String, PreparedBatchDocs> = BTreeMap::new();
-        let mut needs_full_rebuild: BTreeSet<String> = BTreeSet::new();
         let mut results = Vec::with_capacity(operations.len());
 
         for (operation, condition) in operations {
@@ -8028,8 +8043,25 @@ impl AppState {
                     let outcome = if let Some(doc_id) = existing {
                         data.delete_document_deferred(&id, doc_id);
                         touched.insert(index.clone());
-                        needs_full_rebuild.insert(index.clone());
-                        prepared_per_index.remove(&index);
+                        let prepared =
+                            prepared_per_index
+                                .entry(index.clone())
+                                .or_insert_with(|| PreparedBatchDocs {
+                                    documents: Vec::new(),
+                                    minted: HashSet::new(),
+                                    superseded: HashSet::new(),
+                                    tombstone_ids: Vec::new(),
+                                    value_kinds: None,
+                                    tracker: None,
+                                });
+                        if prepared.minted.remove(&doc_id) {
+                            // Minted and deleted inside this batch: never
+                            // entered DocumentIndex, so skip tokenization and
+                            // do not tombstone.
+                            prepared.superseded.insert(doc_id);
+                        } else {
+                            prepared.tombstone_ids.push(doc_id);
+                        }
                         DocumentWriteOutcome::Deleted
                     } else {
                         DocumentWriteOutcome::NotFound
@@ -8122,41 +8154,47 @@ impl AppState {
             };
             let (doc_id, revision) = data.upsert_document_deferred(&id, &source, existing);
             touched.insert(index.clone());
-            let outcome = if existing.is_some() {
-                needs_full_rebuild.insert(index.clone());
-                prepared_per_index.remove(&index);
+            let prepared = prepared_per_index
+                .entry(index.clone())
+                .or_insert_with(|| PreparedBatchDocs {
+                    documents: Vec::new(),
+                    minted: HashSet::new(),
+                    superseded: HashSet::new(),
+                    tombstone_ids: Vec::new(),
+                    value_kinds: None,
+                    tracker: None,
+                });
+            let outcome = if let Some(old_doc_id) = existing {
+                if prepared.minted.remove(&old_doc_id) {
+                    // Superseded inside this batch: never entered DocumentIndex.
+                    prepared.superseded.insert(old_doc_id);
+                } else {
+                    prepared.tombstone_ids.push(old_doc_id);
+                }
                 DocumentWriteOutcome::Updated
             } else {
-                if !needs_full_rebuild.contains(&index) {
-                    let prepared = prepared_per_index.entry(index.clone()).or_insert_with(|| {
-                        PreparedBatchDocs {
-                            documents: Vec::new(),
-                            value_kinds: None,
-                            tracker: None,
-                        }
-                    });
-                    let field_count = data.mapping.fields().count();
-                    if prepared
-                        .tracker
-                        .as_ref()
-                        .is_none_or(|t| !t.matches_field_count(field_count))
-                    {
-                        let tracker = doc_values::OwnedKindTracker::new(&data.mapping);
-                        if !tracker.is_empty() && prepared.value_kinds.is_none() {
-                            prepared.value_kinds = Some((*data.value_kinds).clone());
-                        }
-                        prepared.tracker = Some(tracker);
-                    }
-                    if let (Some(tracker), Some(value_kinds)) =
-                        (prepared.tracker.as_ref(), prepared.value_kinds.as_mut())
-                    {
-                        tracker.classify_into(&source, value_kinds);
-                    }
-                    let fields = indexed_fields_for_document(&source, &data.mapping);
-                    prepared.documents.push((doc_id, fields));
-                }
                 DocumentWriteOutcome::Created
             };
+            let field_count = data.mapping.fields().count();
+            if prepared
+                .tracker
+                .as_ref()
+                .is_none_or(|t| !t.matches_field_count(field_count))
+            {
+                let tracker = doc_values::OwnedKindTracker::new(&data.mapping);
+                if !tracker.is_empty() && prepared.value_kinds.is_none() {
+                    prepared.value_kinds = Some((*data.value_kinds).clone());
+                }
+                prepared.tracker = Some(tracker);
+            }
+            if let (Some(tracker), Some(value_kinds)) =
+                (prepared.tracker.as_ref(), prepared.value_kinds.as_mut())
+            {
+                tracker.classify_into(&source, value_kinds);
+            }
+            let fields = indexed_fields_for_document(&source, &data.mapping);
+            prepared.documents.push((doc_id, fields));
+            prepared.minted.insert(doc_id);
             results.push(DocumentWriteResult::Applied {
                 index,
                 id,
@@ -8167,15 +8205,23 @@ impl AppState {
 
         for index in &touched {
             if let Some(data) = store.indices.get_mut(index) {
-                if needs_full_rebuild.contains(index) {
-                    data.rebuild_index();
-                } else if let Some(prepared) = prepared_per_index.remove(index) {
-                    if let Err(error) =
-                        data.append_prepared_to_index(prepared.documents, prepared.value_kinds)
-                    {
-                        // The inserts are live in their original segments.
-                        // Report the failed compaction separately from writes.
-                        tracing::warn!(%index, %error, "bulk compaction deferred");
+                if let Some(mut prepared) = prepared_per_index.remove(index) {
+                    if !prepared.tombstone_ids.is_empty() {
+                        data.tombstone_index_docs(&prepared.tombstone_ids);
+                    }
+                    if !prepared.superseded.is_empty() {
+                        prepared
+                            .documents
+                            .retain(|(doc_id, _)| !prepared.superseded.contains(doc_id));
+                    }
+                    if !prepared.documents.is_empty() {
+                        if let Err(error) =
+                            data.append_prepared_to_index(prepared.documents, prepared.value_kinds)
+                        {
+                            // The inserts are live in their original segments.
+                            // Report the failed compaction separately from writes.
+                            tracing::warn!(%index, %error, "bulk compaction deferred");
+                        }
                     }
                 }
             }
@@ -10207,6 +10253,10 @@ impl AppState {
             return None;
         }
         let token = recall.into_iter().next().expect("len checked == 1");
+        // Tombstoned indices cannot use raw `global_df()` as exact `total_hits`.
+        if data.index.has_tombstones() {
+            return None;
+        }
 
         let field_stats = data.field_scoring_stats(field)?;
         if field_stats.doc_count == 0 {
@@ -10785,6 +10835,12 @@ impl AppState {
             index: index.to_owned(),
             id,
         }]);
+        // Lot B deletes no longer mark `terms_dirty`; trigger a rebuild in
+        // this test hook so the dirty-dictionary retry window stays covered.
+        let mut store = self.write_store_for([index]);
+        if let Some(data) = store.indices.get_mut(index) {
+            data.rebuild_index();
+        }
     }
 
     /// Approximate memory usage for `index`. Returns `None` when the
@@ -12786,7 +12842,7 @@ mod write_store_for_tests {
                 .map(|n| DocumentWriteOperation::Index {
                     index: "docs".into(),
                     id: n.to_string(),
-                    source: json!({}),
+                    source: serde_json::json!({}),
                 })
                 .collect(),
         );
@@ -13042,7 +13098,12 @@ mod write_store_for_tests {
         let mut data = InMemoryIndex::new(IndexMapping::new(), json!({}));
         data.upsert_document("old", json!({"body": "original"}));
         data.finalize_terms_for_refresh().unwrap();
-        data.upsert_document("old", json!({"body": "changed"}));
+        // Force the `densify_full` invariant-violation fallback by inserting a
+        // dirty blob override below `old_boundary` (normal mint-new overwrites
+        // take the upsert join path and never read `reverse_uids[0]`).
+        let old_blob = data.blob_for_doc_id(0).unwrap();
+        data.documents_dirty.insert(0, old_blob);
+        data.terms_finalized = false;
         let epoch = data.dense_epoch;
         Arc::get_mut(&mut Arc::get_mut(&mut data.dense).unwrap().tail)
             .unwrap()
@@ -13059,7 +13120,7 @@ mod write_store_for_tests {
             .unwrap()
             .reverse_uids[0] = b'o';
         data.finalize_terms_for_refresh().unwrap();
-        assert_eq!(data.term_hits("body", "changed"), ["old"]);
+        assert_eq!(data.term_hits("body", "original"), ["old"]);
     }
 
     #[test]

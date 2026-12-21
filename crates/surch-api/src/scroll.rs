@@ -624,6 +624,10 @@ mod tests {
         let after_append = table.used.load(Ordering::Relaxed);
         assert!(after_append > context && after_append < 2 * context);
         app.delete_document("docs", "1");
+        // Tombstones keep the pinned segment alive without retiring it; a
+        // mapping change rebuilds and retires the old allocation.
+        assert_eq!(table.used.load(Ordering::Relaxed), after_append);
+        app.set_mapping("docs", surch_index::mapping::IndexMapping::default());
         assert!(table.used.load(Ordering::Relaxed) > after_append);
         assert!(table.charge("docs", context).is_err());
         drop(a);
