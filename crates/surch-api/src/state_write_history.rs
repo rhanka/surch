@@ -400,6 +400,7 @@ impl WriteHistory {
         revision
     }
 
+    #[cfg(test)]
     pub(super) fn record_delete(&mut self, id: String, doc_id: Option<u32>) -> DocumentRevision {
         self.record_delete_at(id, doc_id, now_ms())
     }

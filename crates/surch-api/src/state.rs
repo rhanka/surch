@@ -271,6 +271,7 @@ mod source_segment {
         /// fois que TOUS les `SourceBlob::OnDisk` ont ete migres en
         /// `Compressed` — les bytes du segment sont alors orphelins
         /// (plus reference par aucun slot `documents`).
+        #[cfg(test)]
         pub(super) fn reset(&mut self) {
             if Arc::strong_count(&self.file) > 1 {
                 *self = Self::default();
@@ -364,6 +365,7 @@ mod source_segment {
             self.buf[start..end].to_vec()
         }
 
+        #[cfg(test)]
         pub(super) fn reset(&mut self) {
             self.buf = Default::default();
         }
@@ -581,6 +583,7 @@ impl SourceStore {
         self.segment.read(offset, length)
     }
 
+    #[cfg(test)]
     fn reset(&mut self) {
         self.segment.reset();
         self.blocks = Arc::default();
@@ -783,6 +786,10 @@ enum SourceBlob {
     OnDisk { offset: u64, length: u32, codec: u8 },
     /// Bytes deflate-bruts produits par `compact_after_refresh()`.
     /// Decode via [`SourceBlob::decode_compressed`] (Decompress thread-local).
+    /// Lot M2: construction is retired with `compact_after_refresh`; the
+    /// variant stays because persisted dense slots written by older
+    /// builds still decode through it.
+    #[allow(dead_code)]
     Compressed(Arc<[u8]>),
 }
 
@@ -1276,6 +1283,7 @@ impl SourceBlob {
     /// `Compression::fast()` (level 1) : ~3× plus rapide que `default()`
     /// pour ~10 % de ratio en moins ; option B est dominée par la
     /// SOMME (refresh + decode hot path), pas par le ratio.
+    #[allow(dead_code)]
     fn encode_for_compact(raw: &[u8]) -> Vec<u8> {
         thread_local! {
             static ENCODER: RefCell<Compress> = RefCell::new(
@@ -1833,9 +1841,8 @@ static ID_MAP_MATERIALIZATIONS: std::sync::atomic::AtomicUsize =
 const WRITE_LOCK_HIST_BUCKETS: usize = 36;
 static REBUILD_INDEX_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REBUILD_INDEX_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static TERMS_MATERIALIZATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static TERMS_MATERIALIZATIONS_NS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+static PUBLICATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PUBLICATIONS_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DENSIFY_FIRINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DENSIFY_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WRITE_LOCK_HOLDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1885,8 +1892,8 @@ fn record_write_lock_hold(elapsed_ns: u64) {
 pub struct BulkPerfCounters {
     pub rebuild_index_calls: u64,
     pub rebuild_index_ns: u64,
-    pub terms_materializations: u64,
-    pub terms_materializations_ns: u64,
+    pub publishes: u64,
+    pub publishes_ns: u64,
     pub flush_firings: u64,
     pub flush_ns: u64,
     pub densify_firings: u64,
@@ -1902,8 +1909,8 @@ impl Default for BulkPerfCounters {
         Self {
             rebuild_index_calls: 0,
             rebuild_index_ns: 0,
-            terms_materializations: 0,
-            terms_materializations_ns: 0,
+            publishes: 0,
+            publishes_ns: 0,
             flush_firings: 0,
             flush_ns: 0,
             densify_firings: 0,
@@ -3289,51 +3296,128 @@ mod source_block_store_tests {
     }
 }
 
+/// Lot M2: the one unpublished generation inside [`InMemoryIndex`]
+/// (`.design-fable.md` §1.2/§1.6, still serial under the store write
+/// lock in this lot). Sequencing mints into `builder` and logs the
+/// resolved [`write_history::HistoryOp`]s in `ops`; postings/columns
+/// accumulate in the writer-private `slot`. Publish seals `slot` into
+/// one segment, freezes `builder`, and replays `ops` into the
+/// published [`WriteHistory`] in exact sequence order.
+struct PendingGeneration {
+    builder: id_layers::IdLayerBuilder,
+    slot: surch_index::document_index::generation::SlotBuilder,
+    ops: Vec<write_history::HistoryOp>,
+}
+
+impl PendingGeneration {
+    fn new(generation: u64, doc_base: u32) -> Self {
+        Self {
+            builder: id_layers::IdLayerBuilder::new(generation, doc_base),
+            slot: surch_index::document_index::generation::SlotBuilder::new(),
+            ops: Vec::new(),
+        }
+    }
+}
+
+impl std::fmt::Debug for PendingGeneration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingGeneration")
+            .field("doc_base", &self.builder.doc_base())
+            .field("next_doc_id", &self.builder.next_doc_id())
+            .field("ops", &self.ops.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for PendingGeneration {
+    fn default() -> Self {
+        Self::new(0, 0)
+    }
+}
+
+/// Lot M2 sequencer history view (`.design-fable.md` §2.5): revisions
+/// and delete tombstones are read from the unpublished current layer
+/// and the frozen published layers (newest first) before falling back
+/// to the lagging published [`WriteHistory`]. Decisions taken against
+/// this view are replayed into the published history at publish time
+/// with the `now` captured here, never re-read.
+struct SequencerView<'a> {
+    published: &'a WriteHistory,
+    layers: &'a [Arc<id_layers::IdLayer>],
+    current: &'a id_layers::IdLayerBuilder,
+}
+
+impl write_history::HistoryView for SequencerView<'_> {
+    fn revision(&self, doc_id: u32) -> DocumentRevision {
+        if let Some(revision) = self.current.revision(doc_id) {
+            return revision;
+        }
+        for layer in self.layers.iter().rev() {
+            if let Some(revision) = layer.revision(doc_id) {
+                return revision;
+            }
+        }
+        self.published.revision(doc_id)
+    }
+
+    fn live_deleted_version(&self, id: &str, now: u64) -> Option<u64> {
+        fn from_entry(entry: Option<&id_layers::IdEntry>, now: u64) -> Option<Option<u64>> {
+            entry.map(|entry| match entry {
+                id_layers::IdEntry::Live { .. } => None,
+                id_layers::IdEntry::Deleted {
+                    version,
+                    expires_at,
+                } => (*expires_at > now).then_some(*version),
+            })
+        }
+        if let Some(version) = from_entry(self.current.entry(id), now) {
+            return version;
+        }
+        for layer in self.layers.iter().rev() {
+            if let Some(version) = from_entry(layer.forward.get(id), now) {
+                return version;
+            }
+        }
+        self.published.live_deleted_version(id, now)
+    }
+}
+
 #[derive(Debug, Default)]
 struct InMemoryIndex {
     /// Lot C `C2` : snapshot immuable, dense, materialise au dernier
-    /// `_refresh` — voir [`DenseIdMaps`]. Les ecritures posterieures a ce
-    /// snapshot vivent dans les 4 champs `*_dirty` / `deleted_since_dense`
-    /// ci-dessous jusqu'au PROCHAIN `_refresh` ([`InMemoryIndex::densify`],
-    /// appele par [`InMemoryIndex::finalize_terms_for_refresh`]). Toute
-    /// lecture (`_id` GET, `_source`, scoring, `_count`) doit passer par
+    /// densify — voir [`DenseIdMaps`]. Les ecritures posterieures a ce
+    /// snapshot vivent dans les couches `published_layers` / `current`
+    /// ci-dessous (lot M2) jusqu'au prochain densify
+    /// ([`InMemoryIndex::densify`], appele par
+    /// [`InMemoryIndex::finalize_terms_for_refresh`]). Toute lecture
+    /// (`_id` GET, `_source`, scoring, `_count`) doit passer par
     /// [`InMemoryIndex::resolve_uid`] / [`InMemoryIndex::uid_for_doc_id`] /
-    /// [`InMemoryIndex::blob_for_doc_id`], qui fusionnent les deux
-    /// couches — ne JAMAIS lire `dense` directement hors de ces helpers,
-    /// une lecture directe verrait un etat perime des l'instant ou une
-    /// ecriture arrive apres le dernier `_refresh` (le cas courant sur le
-    /// hot path bulk : `ensure_terms_ready` materialise les postings
-    /// SANS `_refresh`, donc une recherche peut voir des docs encore
-    /// uniquement `*_dirty`).
+    /// [`InMemoryIndex::blob_for_doc_id`] — ne JAMAIS lire `dense`
+    /// directement hors de ces helpers.
     dense: Arc<DenseIdMaps>,
-    /// UID -> doc_id pour les documents INSERES depuis le dernier
-    /// densify (absents de `dense.forward`). Une mise a jour d'un
-    /// document DEJA densifie ne touche PAS cette map (le doc_id ne
-    /// change jamais) — seul `documents_dirty` change alors. Retire
-    /// l'entree d'un uid frais supprime (voir
-    /// `delete_document_deferred`). Cle `Arc<str>` partagee avec
-    /// `reverse_dirty` (meme trick "levier 3" que l'ancien design : un
-    /// seul alloc par UID frais, pas deux).
-    forward_dirty: HashMap<Arc<str>, u32>,
-    /// doc_id -> UID, miroir de `forward_dirty` (memes instances
-    /// `Arc<str>`, `Arc::clone`). Ne couvre QUE les doc_id frais (jamais
-    /// densifies) — un doc deja densifie garde son UID dans `dense`,
-    /// jamais duplique ici meme apres update.
-    reverse_dirty: HashMap<u32, Arc<str>>,
-    /// doc_id -> `_source`, pour les inserts frais ET les updates d'un
-    /// doc deja densifie (le blob change, le doc_id jamais). Prioritaire
-    /// sur `dense.documents` a la lecture (voir `blob_for_doc_id`).
-    documents_dirty: HashMap<u32, SourceBlob>,
-    /// doc_id du snapshot `dense` (`< dense.doc_count()`) supprimes
-    /// depuis ce densify. Verifie EN PREMIER par toute lecture
-    /// doc_id-keyed (`uid_for_doc_id` / `blob_for_doc_id`) avant de
-    /// consulter `*_dirty` / `dense` : un doc_id tombstonne ne peut
-    /// jamais redevenir vivant (voir la garantie "jamais reutilise" sur
-    /// [`DenseIdMaps`]), donc cet ordre est correct par construction,
-    /// pas seulement grace au nettoyage best-effort fait par
-    /// `delete_document_deferred`. Vide a chaque densify (les trous sont
-    /// alors codes en dur dans le nouveau `dense.reverse_offsets`).
-    deleted_since_dense: HashSet<u32>,
+    /// Lot M2 (`.design-review.md` §5): the four mutable overlays are
+    /// replaced by layered id maps. `published_layers` are the frozen
+    /// generations already installed in the published `DocumentIndex`
+    /// (oldest first, contiguous `[doc_base, doc_end)` ranges above the
+    /// dense base); `current` is the one unpublished generation (id
+    /// layer builder + slot builder + history op log). Densify folds
+    /// the published layers into `dense` and clears their span.
+    published_layers: Vec<Arc<id_layers::IdLayer>>,
+    /// The unpublished generation being sequenced into. Its documents
+    /// are realtime-visible through the layered helpers but invisible
+    /// to searches until [`Self::publish_generation`] seals and
+    /// installs them.
+    current: PendingGeneration,
+    /// Lot M2: global dead doc-id bitset replacing
+    /// `deleted_since_dense`. Bits are set at sequencing time for every
+    /// tombstone target (realtime reads hide superseded documents
+    /// immediately, exactly as the overlay did) and cleared below the
+    /// dense boundary at each densify fold, once the holes are encoded
+    /// in the dense slots. Behind an `Arc` so scroll views snapshot it
+    /// by COW (`Arc::make_mut` copies only when shared).
+    dead: Arc<id_layers::DeadBits>,
+    /// Monotonic generation ordinal, stamped into each frozen layer.
+    generation_ordinal: u64,
     /// Nombre de documents vivants, maintenu de façon incrementale (+1
     /// sur un insert frais, -1 sur un delete reussi, inchange sur un
     /// update) pour eviter un scan O(doc_count) a chaque `_count` /
@@ -3691,24 +3775,48 @@ impl InMemoryIndex {
     fn upsert_document(&mut self, id: &str, source: Value) {
         let existing = self.resolve_uid(id);
         let (doc_id, _) = self.upsert_document_deferred(id, &source, existing);
-        if let Some(old_doc_id) = existing {
-            self.tombstone_index_docs(&[old_doc_id]);
-        }
         if let Err(error) = self.append_to_index(&[doc_id]) {
             tracing::warn!(%error, "compaction deferred");
         }
     }
 
-    fn tombstone_index_docs(&mut self, doc_ids: &[u32]) {
-        if doc_ids.is_empty() {
-            return;
+    /// Lot M2: the layered lookup over dense base + published layers +
+    /// current generation + `dead` bits — the single resolution path
+    /// every reader (`resolve_uid`, `uid_for_doc_id`, `blob_for_doc_id`,
+    /// `is_live_document`) goes through. Never read `dense` directly.
+    fn layered(&self) -> id_layers::LayeredIdMap<'_, DenseIdMaps> {
+        id_layers::LayeredIdMap {
+            dense: &self.dense,
+            layers: &self.published_layers,
+            current: Some(&self.current.builder),
+            dead: &self.dead,
         }
-        self.scroll_generation = Arc::default();
-        if self.terms_finalized || self.index.active_segment_shared() {
-            Arc::make_mut(&mut self.index).resume_after_scroll();
-            self.terms_finalized = false;
+    }
+
+    /// Lot M2: revision of a live document across unpublished layers
+    /// and the published history (realtime GET and conditional-write
+    /// checks; the published history alone lags the current generation).
+    fn revision_for(&self, doc_id: u32) -> DocumentRevision {
+        if let Some(revision) = self.current.builder.revision(doc_id) {
+            return revision;
         }
-        Arc::make_mut(&mut self.index).tombstone_docs(doc_ids);
+        for layer in self.published_layers.iter().rev() {
+            if let Some(revision) = layer.revision(doc_id) {
+                return revision;
+            }
+        }
+        self.write_history.revision(doc_id)
+    }
+
+    /// Lot M2: next sequence number the sequencer will mint — published
+    /// history plus the current generation's logged operations.
+    fn sequencer_next_seq_no(&self) -> u64 {
+        self.write_history.next_seq_no + self.current.ops.len() as u64
+    }
+
+    /// Whether the unpublished generation holds any sequenced operation.
+    fn generation_is_empty(&self) -> bool {
+        self.current.ops.is_empty()
     }
 
     /// Lot C `C2` : resout `id` vers son `doc_id` VIVANT courant, en
@@ -3719,15 +3827,7 @@ impl InMemoryIndex {
     /// (`has_document`, `parsed_source`, `internal_doc_ids`) — ne JAMAIS
     /// interroger `dense.forward`/`forward_dirty` directement ailleurs.
     fn resolve_uid(&self, id: &str) -> Option<u32> {
-        if let Some(&doc_id) = self.forward_dirty.get(id) {
-            return Some(doc_id);
-        }
-        let doc_id = self.dense.forward_get(id)?;
-        if self.deleted_since_dense.contains(&doc_id) {
-            None
-        } else {
-            Some(doc_id)
-        }
+        self.layered().resolve_uid(id)
     }
 
     /// Lot C `C2` : UID public pour `doc_id`, fusionnant les deux
@@ -3736,13 +3836,8 @@ impl InMemoryIndex {
     /// redevenir vivant, donc court-circuiter ici est correct meme si un
     /// override `*_dirty` obsolete traine encore.
     fn uid_for_doc_id(&self, doc_id: u32) -> Option<std::borrow::Cow<'_, str>> {
-        if self.deleted_since_dense.contains(&doc_id) {
-            return None;
-        }
-        if let Some(uid) = self.reverse_dirty.get(&doc_id) {
-            return Some(std::borrow::Cow::Borrowed(uid.as_ref()));
-        }
-        self.dense.uid(doc_id)
+        let layered = self.layered();
+        layered.uid_for_doc_id(doc_id)
     }
 
     /// Lot C `C2` : `_source` stocke pour `doc_id`, fusionnant les deux
@@ -3752,13 +3847,7 @@ impl InMemoryIndex {
     /// copie des scalaires, `Compressed` bump un `Arc` refcount, les deux
     /// pas chers).
     fn blob_for_doc_id(&self, doc_id: u32) -> Option<SourceBlob> {
-        if self.deleted_since_dense.contains(&doc_id) {
-            return None;
-        }
-        if let Some(blob) = self.documents_dirty.get(&doc_id) {
-            return Some(blob.clone());
-        }
-        self.dense.blob(doc_id)
+        self.layered().blob_for_doc_id(doc_id)
     }
 
     /// Lot C `C2` : `doc_id`s vivants en ordre ascendant (`0..next_doc_id`,
@@ -3777,11 +3866,7 @@ impl InMemoryIndex {
     /// Review P0: no read of the id maps (same layers and priorities as
     /// `uid_for_doc_id` and `blob_for_doc_id`).
     fn is_live_document(&self, doc_id: u32) -> bool {
-        if self.deleted_since_dense.contains(&doc_id) {
-            return false;
-        }
-        let has_uid = self.reverse_dirty.contains_key(&doc_id) || self.dense.has_uid(doc_id);
-        has_uid && (self.documents_dirty.contains_key(&doc_id) || self.dense.has_blob(doc_id))
+        self.layered().is_live_document(doc_id)
     }
 
     fn upsert_document_deferred(
@@ -3831,59 +3916,106 @@ impl InMemoryIndex {
     ) -> (u32, DocumentRevision) {
         let blob = store_source_bytes(&mut self.source_store, serialized, source_write_mode());
 
-        // Every write (fresh insert or overwrite) mints a new `doc_id`; old
-        // `doc_id`s are never reused and are retracted from dirty overlays or
-        // tombstoned in `deleted_since_dense` so forward/reverse resolution
-        // immediately hides the superseded revision.
-        let doc_id = self.next_doc_id;
-        self.next_doc_id += 1;
-        let uid: Arc<str> = Arc::from(id);
-        self.reverse_dirty.insert(doc_id, Arc::clone(&uid));
-        self.forward_dirty.insert(uid, doc_id);
-        self.documents_dirty.insert(doc_id, blob);
-        if let Some(old_doc_id) = existing {
-            if old_doc_id < self.dense.doc_count() {
-                self.deleted_since_dense.insert(old_doc_id);
-            } else {
-                self.reverse_dirty.remove(&old_doc_id);
-                self.documents_dirty.remove(&old_doc_id);
+        // Lot M2 sequencing (`.design-fable.md` §2.5): decide the
+        // revision against the layered view with `now` captured once,
+        // mint into the current id layer, log the resolved history op
+        // for exact-order replay at publish. The published
+        // `WriteHistory` is NOT mutated here. Every write mints a new
+        // `doc_id`; the superseded doc id is tombstoned in the layer
+        // and marked in `dead` so realtime resolution hides it at once.
+        let now = write_history::now_ms();
+        let new_doc_id = self.current.builder.next_doc_id();
+        let seq_next = self.sequencer_next_seq_no();
+        let revision = {
+            let view = SequencerView {
+                published: &self.write_history,
+                layers: &self.published_layers,
+                current: &self.current.builder,
+            };
+            match existing {
+                Some(old_doc_id) => {
+                    WriteHistory::decide_overwrite(&view, seq_next, old_doc_id, new_doc_id)
+                }
+                None => WriteHistory::decide_upsert(&view, seq_next, id, new_doc_id, false, now),
             }
-            (
+        };
+        let doc_id = self.current.builder.record_upsert(id, blob, existing);
+        debug_assert_eq!(doc_id, new_doc_id);
+        self.current.builder.record_revision(doc_id, revision);
+        let kind = match existing {
+            Some(old_doc_id) => write_history::HistoryOpKind::Overwrite {
+                old_doc_id,
+                new_doc_id: doc_id,
+            },
+            None => write_history::HistoryOpKind::Upsert {
                 doc_id,
-                self.write_history.record_overwrite(id, old_doc_id, doc_id),
-            )
+                existed: false,
+            },
+        };
+        self.current.ops.push(write_history::HistoryOp {
+            kind,
+            id: id.to_owned(),
+            revision,
+            now,
+        });
+        if let Some(old_doc_id) = existing {
+            Arc::make_mut(&mut self.dead).insert(old_doc_id);
         } else {
             self.live_count += 1;
-            (doc_id, self.write_history.record_upsert(id, doc_id, false))
         }
+        self.next_doc_id = self.current.builder.next_doc_id();
+        self.terms_finalized = false;
+        (doc_id, revision)
+    }
+
+    /// Lot M2: sequence a delete — decide its revision against the
+    /// layered view, record the `Deleted` entry (retaining version and
+    /// expiry for delete→recreate continuation), log the history op,
+    /// and mark the doc id dead for realtime reads. Returns the
+    /// decided revision; a missing `_id` still consumes a sequence
+    /// number and a delete-retention record, exactly as before.
+    fn sequence_delete(&mut self, id: &str, existing: Option<u32>) -> DocumentRevision {
+        let now = write_history::now_ms();
+        let seq_next = self.sequencer_next_seq_no();
+        let revision = {
+            let view = SequencerView {
+                published: &self.write_history,
+                layers: &self.published_layers,
+                current: &self.current.builder,
+            };
+            WriteHistory::decide_delete(&view, seq_next, id, existing, now)
+        };
+        self.current.builder.record_delete(
+            id,
+            existing,
+            revision.version,
+            now + write_history::DELETE_RETENTION_MS,
+        );
+        self.current.ops.push(write_history::HistoryOp {
+            kind: write_history::HistoryOpKind::Delete { doc_id: existing },
+            id: id.to_owned(),
+            revision,
+            now,
+        });
+        if let Some(doc_id) = existing {
+            Arc::make_mut(&mut self.dead).insert(doc_id);
+            self.live_count -= 1;
+        }
+        self.terms_finalized = false;
+        revision
     }
 
     fn delete_document(&mut self, id: &str) {
         let existing = self.resolve_uid(id);
-        self.write_history.record_delete(id.to_owned(), existing);
-        if let Some(doc_id) = existing {
-            self.delete_document_deferred(id, doc_id);
-            self.tombstone_index_docs(&[doc_id]);
-        }
+        self.sequence_delete(id, existing);
     }
 
+    #[cfg(test)]
     fn delete_document_deferred(&mut self, id: &str, doc_id: u32) {
-        // Retire tout override dirty pour ce doc_id/uid — couvre a la
-        // fois un insert frais jamais densifie (retraction complete,
-        // aucun tombstone requis puisqu'il n'a jamais existe dans
-        // `dense`) ET un doc deja densifie mis a jour puis supprime dans
-        // la meme fenetre (no-op si aucun override n'existait).
-        self.forward_dirty.remove(id);
-        self.reverse_dirty.remove(&doc_id);
-        self.documents_dirty.remove(&doc_id);
-        // Un `doc_id` du snapshot dense doit etre tombstonne
-        // explicitement (le buffer `dense` est immuable jusqu'au
-        // prochain densify) ; un `doc_id` frais (jamais densifie) n'a
-        // besoin de rien de plus, la retraction ci-dessus suffit.
-        if doc_id < self.dense.doc_count() {
-            self.deleted_since_dense.insert(doc_id);
-        }
-        self.live_count -= 1;
+        // Lot M2: sequencing a delete of a known-live doc id (the bulk
+        // commit paths decide existence first for their per-item
+        // outcome, then sequence through this helper).
+        let _ = self.sequence_delete(id, Some(doc_id));
     }
 
     fn mapping_value(&self) -> Value {
@@ -3941,16 +4073,28 @@ impl InMemoryIndex {
                 0
             },
         ));
+        // Lot M2: published id layers + dead bits ride along with the
+        // pinned view (shared `Arc`s; the writer copies on write).
+        for layer in &self.published_layers {
+            let bytes = (layer.forward.len() * 64
+                + layer.reverse.len() * 24
+                + layer.documents.len() * 24) as u64;
+            parts.push((Arc::as_ptr(layer) as usize, bytes));
+        }
+        parts.push((
+            Arc::as_ptr(&self.dead) as usize,
+            (self.dead.word_count() * 8) as u64,
+        ));
         parts
     }
 
     fn scroll_view(&self, index: Arc<DocumentIndex>) -> Self {
         InMemoryIndex {
             dense: self.dense.clone(),
-            forward_dirty: Default::default(),
-            reverse_dirty: Default::default(),
-            documents_dirty: Default::default(),
-            deleted_since_dense: Default::default(),
+            published_layers: self.published_layers.clone(),
+            current: PendingGeneration::new(self.generation_ordinal, self.next_doc_id),
+            dead: self.dead.clone(),
+            generation_ordinal: self.generation_ordinal,
             live_count: self.live_count,
             source_store: SourceStore {
                 segment: self.source_store.segment.pin(),
@@ -3974,59 +4118,92 @@ impl InMemoryIndex {
         }
     }
 
-    fn has_scroll_readers(&self) -> bool {
-        Arc::strong_count(&self.index) > 1 || self.index.shares_segments()
-    }
-
     fn rebuild_index(&mut self) {
+        // Lot M2 exclusive rebuild (mapping change): collect every live
+        // source through the layered helpers FIRST (the realtime view,
+        // unpublished generation included), drain the generation
+        // through publish so the published history advances exactly,
+        // then reseal the whole corpus as one mono-segment generation
+        // in the cleared published index. The published index is never
+        // left dirty: readers keep seeing the pre-rebuild segments
+        // until the single install below (a scroll pinning the old
+        // `Arc` keeps its view untouched, as before).
         let rebuild_started = Instant::now();
         self.scroll_generation = Arc::default();
-        // A pinned DocumentIndex is sealed. Its empty builder and Arc
-        // directory can be detached cheaply. clear() drops shared segments
-        // instead of copying their postings. Bound the extra analysis
-        // scratch while replaying live sources beside the old reader.
-        let pinned = self.has_scroll_readers();
-        Arc::make_mut(&mut self.index).clear();
+        let next_doc_id = self.next_doc_id;
         let mut documents: Vec<(u32, Vec<(String, String)>)> = Vec::new();
         // MVP L1c: a full rebuild re-records the value kinds from scratch
         // (deleted / overwritten documents no longer count).
         let tracker = doc_values::KindTracker::new(&self.mapping);
         let mut value_kinds = doc_values::FieldValueKinds::default();
-        for doc_id in 0..self.next_doc_id {
+        for doc_id in 0..next_doc_id {
             let Some(blob) = self.blob_for_doc_id(doc_id) else {
                 continue;
             };
-            // #15 + `mmap M1` : on parse le `_source` stocke (OnDisk ->
-            // pread sur le segment file-backed, Compressed -> decode
-            // thread-local). Seul chemin d'INDEXATION qui touche le
-            // decode/pread ; pas le hot path bulk steady-state.
             let parsed = parse_source_blob(&blob, &self.source_store);
             if !tracker.is_empty() {
                 value_kinds.merge(&tracker, &tracker.classify(&parsed));
             }
             documents.push((doc_id, indexed_fields_for_document(&parsed, &self.mapping)));
-            if pinned && documents.len() == 4096 {
-                let _ = Arc::get_mut(&mut self.index)
-                    .expect("private writer")
-                    .add_documents_with_mapping_deferred(
-                        std::mem::take(&mut documents),
-                        &self.mapping,
-                    );
-            }
         }
         drop(tracker);
         self.value_kinds = value_kinds.into();
-        // Lot 1.6: defer the FST rebuild. The bulk path then chains
-        // several rebuild/append calls without paying the per-call
-        // build cost; the next `_refresh` or first search will
-        // materialize once via `ensure_terms_ready`.
-        let _ = Arc::get_mut(&mut self.index)
-            .expect("private writer")
-            .add_documents_with_mapping_deferred(documents, &self.mapping);
-        // Lot 1.5: keep the postings builder live across rebuilds. It is
-        // the source of truth for `append_to_index`, and `refresh_index`
-        // is now responsible for dropping it via `finalize_postings()`
-        // once the index is declared read-mostly.
+
+        // Advance the published history past the current generation so
+        // no sequenced operation is lost when the rebuilt segment
+        // replaces the published layout below. Publish/merge failures
+        // here are deferred compactions (the segment install is
+        // discarded by `clear()` anyway); `MergeRetry` stays armed
+        // fail-closed for persist, exactly as the old rebuild path.
+        let _ = self.publish_generation();
+        let _ = self.densify();
+
+        Arc::make_mut(&mut self.index).clear();
+        if next_doc_id > 0 {
+            let mut slot = surch_index::document_index::generation::SlotBuilder::new();
+            let mut analyzed: Vec<(u32, surch_index::document_index::AnalyzedDocument)> =
+                Vec::new();
+            let flush_chunk = |slot: &mut surch_index::document_index::generation::SlotBuilder,
+                               analyzed: &mut Vec<(
+                u32,
+                surch_index::document_index::AnalyzedDocument,
+            )>| {
+                if analyzed.is_empty() {
+                    return;
+                }
+                let base = analyzed.first().expect("non-empty chunk").0;
+                let count = analyzed.last().expect("non-empty chunk").0 - base + 1;
+                let _ = slot.insert_batch(base, count, std::mem::take(analyzed));
+            };
+            for (doc_id, fields) in documents {
+                match surch_index::document_index::analyze_document(&fields, &self.mapping) {
+                    Ok(document) => analyzed.push((doc_id, document)),
+                    Err(error) => {
+                        tracing::warn!(doc_id, %error, "rebuild analysis failed; document stays retrievable but unindexed");
+                        metrics::counter!("surch_unindexed_docs_total").increment(1);
+                    }
+                }
+                if analyzed.len() == 4096 {
+                    flush_chunk(&mut slot, &mut analyzed);
+                }
+            }
+            flush_chunk(&mut slot, &mut analyzed);
+            let (disk_enabled, p2_integrity_max_bytes) = self.index.generation_seal_params();
+            if let Some(sealed) = surch_index::document_index::generation::seal_generation(
+                surch_index::document_index::generation::FrozenGeneration {
+                    slots: vec![slot],
+                    doc_base: 0,
+                    doc_end: next_doc_id,
+                    intra_tombstones: Vec::new(),
+                    disk_enabled,
+                    p2_integrity_max_bytes,
+                },
+            ) {
+                let writer = Arc::make_mut(&mut self.index);
+                writer.install_sealed_segment(&sealed);
+                writer.push_empty_active_segment(next_doc_id);
+            }
+        }
         self.terms_finalized = false;
         REBUILD_INDEX_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         REBUILD_INDEX_NS.fetch_add(
@@ -4059,12 +4236,6 @@ impl InMemoryIndex {
             return Ok(());
         }
         self.scroll_generation = Arc::default();
-        if self.terms_finalized || self.index.active_segment_shared() {
-            // Keep the sealed postings in place, even without readers. Only
-            // a real scroll can require detaching the Arc directory.
-            Arc::make_mut(&mut self.index).resume_after_scroll();
-            self.terms_finalized = false;
-        }
         // Étape 1 du plan indexation 2× ES : parallélisation tokenization.
         // À ce point, `ensure_fields` a déjà été appelé pour CHAQUE doc du
         // batch (via `upsert_document_deferred`), donc `self.mapping` est
@@ -4095,26 +4266,27 @@ impl InMemoryIndex {
                 let blob = self_ref.blob_for_doc_id(doc_id)?;
                 let source = parse_source_blob(&blob, &self_ref.source_store);
                 let kinds = (!tracker.is_empty()).then(|| tracker.classify(&source));
-                Some((
-                    doc_id,
-                    indexed_fields_for_document(&source, &self_ref.mapping),
-                    kinds,
-                ))
+                let fields = indexed_fields_for_document(&source, &self_ref.mapping);
+                let document =
+                    surch_index::document_index::analyze_document(&fields, &self_ref.mapping)
+                        .ok()?;
+                Some((doc_id, document, kinds))
             })
             .collect::<Vec<_>>();
         let mut value_kinds = (*self.value_kinds).clone();
         let documents = analyzed
             .into_iter()
-            .map(|(doc_id, fields, kinds)| {
+            .map(|(doc_id, document, kinds)| {
                 if let Some(kinds) = kinds {
                     value_kinds.merge(&tracker, &kinds);
                 }
-                (doc_id, fields)
+                (doc_id, document)
             })
             .collect::<Vec<_>>();
         drop(tracker);
         self.value_kinds = value_kinds.into();
-        self.finish_append(documents)
+        self.insert_into_generation(documents);
+        self.finish_generation_batch()
     }
 
     /// Bulk Lot 1: incremental append consuming fields and value kinds
@@ -4129,20 +4301,30 @@ impl InMemoryIndex {
             return Ok(());
         }
         self.scroll_generation = Arc::default();
-        if self.terms_finalized || self.index.active_segment_shared() {
-            Arc::make_mut(&mut self.index).resume_after_scroll();
-            self.terms_finalized = false;
-        }
         if let Some(value_kinds) = value_kinds {
             self.value_kinds = value_kinds.into();
         }
-        self.finish_append(documents)
+        // Lot M2: the in-lock fallback analyzes serially into the
+        // generation slot (it already ran under the write lock).
+        let mut analyzed = Vec::with_capacity(documents.len());
+        for (doc_id, fields) in documents {
+            match surch_index::document_index::analyze_document(&fields, &self.mapping) {
+                Ok(document) => analyzed.push((doc_id, document)),
+                Err(error) => {
+                    tracing::warn!(doc_id, %error, "analysis failed for prepared document; document stays retrievable but unindexed");
+                    metrics::counter!("surch_unindexed_docs_total").increment(1);
+                }
+            }
+        }
+        self.insert_into_generation(analyzed);
+        self.finish_generation_batch()
     }
 
     /// Bulk Lot C: incremental append consuming documents already extracted
     /// and analyzed outside the write lock under the matching
-    /// `Arc<IndexMapping>` snapshot. Checks the flush and densify budgets once
-    /// per batch, mirroring [`Self::finish_append`].
+    /// `Arc<IndexMapping>` snapshot. Lot M2: inserts into the
+    /// generation slot instead of the published index, then checks
+    /// the rotation and densify budgets once per batch.
     fn append_preanalyzed_to_index(
         &mut self,
         documents: Vec<(u32, surch_index::document_index::AnalyzedDocument)>,
@@ -4152,135 +4334,196 @@ impl InMemoryIndex {
             return Ok(());
         }
         self.scroll_generation = Arc::default();
-        if self.terms_finalized || self.index.active_segment_shared() {
-            Arc::make_mut(&mut self.index).resume_after_scroll();
-            self.terms_finalized = false;
-        }
         if let Some(value_kinds) = value_kinds {
             self.value_kinds = value_kinds.into();
         }
-        let mut iter = documents.into_iter();
-        let mut failed_doc_ids = Vec::new();
-        while let Some((doc_id, analyzed)) = iter.next() {
-            let merge_res = {
-                #[cfg(test)]
-                let forced_err = FAIL_MERGE_PREANALYZED_AT_DOC_ID.with(|cell| {
-                    if cell.get() == Some(doc_id) {
-                        cell.set(None);
-                        Some(
-                            surch_index::document_index::DocumentIndexError::DuplicateDocId {
-                                doc_id,
-                            },
-                        )
-                    } else {
-                        None
-                    }
-                });
-                #[cfg(test)]
-                match forced_err {
-                    Some(err) => Err(err),
-                    None => Arc::get_mut(&mut self.index)
-                        .expect("private writer")
-                        .merge_preanalyzed(doc_id, analyzed),
-                }
-                #[cfg(not(test))]
-                Arc::get_mut(&mut self.index)
-                    .expect("private writer")
-                    .merge_preanalyzed(doc_id, analyzed)
-            };
-            if let Err(error) = merge_res {
-                tracing::warn!(
-                    doc_id,
-                    %error,
-                    "failed to merge preanalyzed document; falling back to in-lock path for remaining docs"
-                );
-                failed_doc_ids.push(doc_id);
-                failed_doc_ids.extend(iter.map(|(remaining_id, _)| remaining_id));
-                break;
-            }
+        self.insert_into_generation(documents);
+        self.finish_generation_batch()
+    }
+
+    /// Lot M2: insert one sequenced batch (ascending doc ids) into the
+    /// unpublished generation's slot builder, as one column block
+    /// covering `[first, last]`. Failure handling follows
+    /// `.design-fable.md` §2.7: a failed batch insert retries per
+    /// document re-derived from `_source` against the slot builder;
+    /// a document that still fails stays live in the id maps (hence
+    /// retrievable and counted) and is counted, never published short
+    /// of an explicit error trail.
+    fn insert_into_generation(
+        &mut self,
+        documents: Vec<(u32, surch_index::document_index::AnalyzedDocument)>,
+    ) {
+        if documents.is_empty() {
+            return;
         }
-        if !failed_doc_ids.is_empty() {
-            let mut remaining = Vec::with_capacity(failed_doc_ids.len());
-            for &doc_id in &failed_doc_ids {
+        debug_assert!(
+            documents.windows(2).all(|pair| pair[0].0 < pair[1].0),
+            "generation inserts must be in ascending doc_id order"
+        );
+        let doc_ids: Vec<u32> = documents.iter().map(|(doc_id, _)| *doc_id).collect();
+        let base = doc_ids[0];
+        let count = doc_ids[doc_ids.len() - 1] - base + 1;
+        #[cfg(test)]
+        let forced_failure = doc_ids.iter().any(|&doc_id| {
+            FAIL_MERGE_PREANALYZED_AT_DOC_ID.with(|cell| {
+                if cell.get() == Some(doc_id) {
+                    cell.set(None);
+                    true
+                } else {
+                    false
+                }
+            })
+        });
+        #[cfg(not(test))]
+        let forced_failure = false;
+        let batch_result = if forced_failure {
+            Err(surch_index::document_index::DocumentIndexError::DuplicateDocId { doc_id: base })
+        } else {
+            self.current.slot.insert_batch(base, count, documents)
+        };
+        if let Err(error) = batch_result {
+            tracing::warn!(%error, "generation batch insert failed; retrying per document from _source");
+            for doc_id in doc_ids {
                 let Some(blob) = self.blob_for_doc_id(doc_id) else {
                     tracing::warn!(
                         doc_id,
-                        "missing stored _source for preanalyzed merge fallback"
+                        "missing stored _source for generation insert fallback"
                     );
+                    metrics::counter!("surch_unindexed_docs_total").increment(1);
                     continue;
                 };
                 let parsed = parse_source_blob(&blob, &self.source_store);
-                remaining.push((doc_id, indexed_fields_for_document(&parsed, &self.mapping)));
-            }
-            if !remaining.is_empty() {
-                let batch_res = Arc::get_mut(&mut self.index)
-                    .expect("private writer")
-                    .add_documents_with_mapping_deferred(remaining, &self.mapping);
-                if let Err(error) = batch_res {
-                    tracing::warn!(
-                        %error,
-                        "batch in-lock fallback failed after preanalyzed merge error; retrying per doc"
-                    );
-                    for doc_id in failed_doc_ids {
-                        let Some(blob) = self.blob_for_doc_id(doc_id) else {
-                            continue;
-                        };
-                        let parsed = parse_source_blob(&blob, &self.source_store);
-                        let doc = (doc_id, indexed_fields_for_document(&parsed, &self.mapping));
-                        if let Err(doc_error) = Arc::get_mut(&mut self.index)
-                            .expect("private writer")
-                            .add_documents_with_mapping_deferred(
-                                std::iter::once(doc),
-                                &self.mapping,
-                            )
-                        {
-                            tracing::warn!(
-                                doc_id,
-                                error = %doc_error,
-                                "per-doc in-lock fallback failed after preanalyzed merge error"
-                            );
-                        }
-                    }
+                let fields = indexed_fields_for_document(&parsed, &self.mapping);
+                let retry = surch_index::document_index::analyze_document(&fields, &self.mapping)
+                    .and_then(|document| self.current.slot.insert_one(doc_id, document));
+                if let Err(doc_error) = retry {
+                    tracing::warn!(doc_id, error = %doc_error, "per-doc generation insert fallback failed");
+                    metrics::counter!("surch_unindexed_docs_total").increment(1);
                 }
             }
         }
-        Arc::get_mut(&mut self.index)
-            .expect("private writer")
-            .maybe_flush_by_budget()?;
+    }
+
+    /// Lot M2 chunk boundary, once per `_bulk` chunk / single-doc
+    /// write: rotate (publish) at the flush budget, then fold id
+    /// layers at the densify budget. Replaces the old
+    /// `finish_append` + `maybe_flush_by_budget` pairing — the
+    /// published index is never touched by inserts, only by publish.
+    fn finish_generation_batch(&mut self) -> Result<(), RefreshError> {
+        self.maybe_rotate_by_budget()?;
         self.maybe_densify_by_budget()
     }
 
-    fn finish_append(
-        &mut self,
-        documents: Vec<(u32, Vec<(String, String)>)>,
-    ) -> Result<(), RefreshError> {
-        // Lot 1.6: defer the FST rebuild on the bulk hot path. Reads
-        // arriving between two `_bulk` POSTs go through
-        // `AppState::ensure_terms_ready`, which materializes lazily.
-        let _ = Arc::get_mut(&mut self.index)
-            .expect("private writer")
-            .add_documents_with_mapping_deferred(documents, &self.mapping);
-        // Plan segments S2: check the flush-by-budget threshold ONCE per
-        // bulk chunk — this function IS the chunk boundary (one call per
-        // `_bulk` POST / `apply_document_writes` batch of fresh inserts).
-        // No-op when the flush budget is disabled
-        // (`SURCH_FLUSH_BUDGET_BYTES=0`, the S1 reversibility flag).
-        // Deliberately NOT called from
-        // `rebuild_index()`, which must always reproduce a mono-segment
-        // index (see `DocumentIndex::clear`'s doc).
-        // The chunk has already been indexed. A failed optional compaction
-        // keeps all its sealed inputs and is logged and counted by the
-        // scheduler. Subsequent seals respect the index retry delay.
-        Arc::get_mut(&mut self.index)
-            .expect("private writer")
-            .maybe_flush_by_budget()?;
-        // C1 fix: same chunk-boundary hook, for the id-maps overlay this
-        // time — see `maybe_densify_by_budget`'s doc comment. No-op when
-        // the densify budget is disabled (`SURCH_DENSIFY_BUDGET_DOCS=0`),
-        // and (like the postings budget above) deliberately not called
-        // from `rebuild_index()`.
-        self.maybe_densify_by_budget()
+    /// Lot M2 rotation: once the generation slot reaches the flush
+    /// budget, seal + publish it (still inline, under the same lock;
+    /// background lanes are lot M4). No-op when the budget is disabled.
+    fn maybe_rotate_by_budget(&mut self) -> Result<(), RefreshError> {
+        let Some(budget) = self.index.generation_flush_budget_bytes() else {
+            return Ok(());
+        };
+        if self.current.slot.memory_bytes() < budget {
+            return Ok(());
+        }
+        self.publish_generation()
     }
+
+    /// Lot M2 publish (`.design-fable.md` §1.8, serial under the store
+    /// write lock in this lot): seal the current generation into one
+    /// segment, install it with its prefix layer, apply cross-generation
+    /// tombstones through the published overlay, freeze the id layer,
+    /// replay the history op log in exact sequence order, then run
+    /// merge-on-publish + the tiered cascade. The new document version
+    /// and its predecessor's death become searchable in this one
+    /// section — no double visibility, no gap. A merge failure is
+    /// logged and arms `MergeRetry` (fail-closed at persist); the
+    /// installed state stays consistent either way.
+    fn publish_generation(&mut self) -> Result<(), RefreshError> {
+        if self.current.ops.is_empty() {
+            return Ok(());
+        }
+        let publish_started = Instant::now();
+        let next_ordinal = self.generation_ordinal + 1;
+        let generation = std::mem::replace(
+            &mut self.current,
+            PendingGeneration::new(next_ordinal, self.next_doc_id),
+        );
+        self.generation_ordinal = next_ordinal;
+        let PendingGeneration { builder, slot, ops } = generation;
+        let doc_base = builder.doc_base();
+        let doc_end = builder.next_doc_id();
+        let layer = builder.freeze();
+        let tombstones = layer.tombstones.clone();
+
+        if doc_end > doc_base {
+            let (disk_enabled, p2_integrity_max_bytes) = self.index.generation_seal_params();
+            let intra_tombstones: Vec<u32> = tombstones
+                .iter()
+                .copied()
+                .filter(|&target| target >= doc_base && target < doc_end)
+                .collect();
+            if let Some(sealed) = surch_index::document_index::generation::seal_generation(
+                surch_index::document_index::generation::FrozenGeneration {
+                    slots: vec![slot],
+                    doc_base,
+                    doc_end,
+                    intra_tombstones,
+                    disk_enabled,
+                    p2_integrity_max_bytes,
+                },
+            ) {
+                let writer = Arc::make_mut(&mut self.index);
+                writer.seal_trailing_segment_doc_count();
+                writer.install_sealed_segment(&sealed);
+                writer.push_empty_active_segment(doc_end);
+            }
+        }
+
+        let cross_tombstones: Vec<u32> = tombstones
+            .iter()
+            .copied()
+            .filter(|&target| target < doc_base)
+            .collect();
+        if !cross_tombstones.is_empty() {
+            Arc::make_mut(&mut self.index).tombstone_docs_mode(
+                &cross_tombstones,
+                surch_index::document_index::generation::TombstoneMode::Published,
+            );
+        }
+
+        for op in &ops {
+            let replayed = self.write_history.replay_op(op);
+            if replayed != op.revision {
+                metrics::counter!("surch_history_replay_mismatch_total").increment(1);
+                debug_assert_eq!(
+                    replayed, op.revision,
+                    "history replay diverged from sequencing decision"
+                );
+            }
+        }
+        drop(ops);
+
+        self.published_layers.push(Arc::new(layer));
+        self.scroll_generation = Arc::default();
+        let merge_result = Arc::make_mut(&mut self.index).merge_on_publish();
+        self.index.note_generation_sealed(publish_started.elapsed());
+        // The segment is installed and history replayed — the state is
+        // consistent whatever the merge did — but a failed merge arms
+        // `MergeRetry` and is reported to the caller (rotation and
+        // `_refresh` surface it exactly as the old flush seal did;
+        // read-triggered publish logs and continues).
+        match merge_result {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                tracing::warn!(%error, "merge-on-publish deferred; retry armed fail-closed for persist");
+                Err(RefreshError::Merge(error))
+            }
+        }
+    }
+    // (Lot M2: the pre-M2 per-document merge into the published
+    // builder is gone; inserts go through `insert_into_generation`.)
+
+    // (Lot M2: `finish_append` is replaced by
+    // `insert_into_generation` + `finish_generation_batch` above.)
 
     /// C1 fix (design doc §C1): resolve this index's densify budget,
     /// honoring the `densify_budget_override` field when forced (test/ops
@@ -4321,7 +4564,14 @@ impl InMemoryIndex {
         let Some(budget) = self.resolved_densify_budget_docs() else {
             return Ok(());
         };
-        let overlay_docs = u64::from(self.next_doc_id - self.dense.doc_count());
+        // Lot M2: only PUBLISHED layers are foldable; the unpublished
+        // generation's span is bounded by the flush-budget rotation
+        // instead. Fold once the published lag crosses the budget.
+        let published_end = self
+            .published_layers
+            .last()
+            .map_or(self.dense.doc_count(), |layer| layer.doc_end);
+        let overlay_docs = u64::from(published_end - self.dense.doc_count());
         if overlay_docs < budget {
             return Ok(());
         }
@@ -4348,41 +4598,32 @@ impl InMemoryIndex {
     /// doc, then drop the builder.
     fn finalize_terms_for_refresh(&mut self) -> Result<(), RefreshError> {
         if self.terms_finalized {
-            // Invariant : `terms_finalized == true` only happens right
-            // after this method ran (and every write path resets it to
-            // `false` again via `rebuild_index`/`append_to_index` — see
-            // their doc comments), so the 4 `densify` overlays below are
-            // necessarily already empty here; nothing pending to fold in.
+            // Invariant: `terms_finalized == true` only happens right
+            // after this method ran (every sequencing path resets it to
+            // `false`), so nothing is pending here.
             debug_assert!(
-                self.forward_dirty.is_empty()
-                    && self.reverse_dirty.is_empty()
-                    && self.documents_dirty.is_empty()
-                    && self.deleted_since_dense.is_empty(),
-                "terms_finalized=true but id-map overlays are non-empty — \
-                 a write path bypassed rebuild_index/append_to_index's \
-                 terms_finalized reset"
+                self.generation_is_empty() && self.published_layers.is_empty(),
+                "terms_finalized=true but id layers are non-empty — \
+                 a write path bypassed the terms_finalized reset"
             );
             return Ok(());
         }
-        // Validate the id maps before consuming the active builder. If the
-        // segment merge then fails, merge_pending forces a retry even
-        // though the id overlays are now empty.
+        // Lot M2: publish the current generation (seal + install +
+        // history replay), then fold every published id layer into
+        // the dense base. The published index is clean throughout —
+        // there is no builder left to materialize or drop.
+        self.publish_generation()?;
         self.densify()?;
-        let writer = Arc::get_mut(&mut self.index).expect("private writer");
-        // A scroll may have published the mutable tail. Only the API
-        // writer knows this ownership contract. Other index users can
-        // keep Arc handles for rollback without creating a scroll.
-        if writer.active_segment_shared() {
-            writer.resume_after_scroll();
-        }
-        writer.materialize_terms_and_finalize_postings()?;
+        // A `_refresh` also runs the merge policy over the published
+        // layout (the old seal path merged at refresh time too), so a
+        // faulted sealed segment fails the refresh here — fail-closed
+        // — instead of being linked into a manifest at persist.
+        Arc::make_mut(&mut self.index).merge_on_publish()?;
         self.scroll_generation = Arc::default();
         if let Some(dense) = Arc::get_mut(&mut self.dense) {
             dense.compact_scroll_chunks();
         }
-        Arc::get_mut(&mut self.index)
-            .expect("private writer")
-            .compact_scroll_prefixes();
+        Arc::make_mut(&mut self.index).compact_scroll_prefixes();
         self.terms_finalized = true;
         // P1 mmap M1 + Option B se neutralisent : Option B compressait
         // OnDisk -> Compressed(Arc<[u8]>) en RAM, ce qui rapatriait les
@@ -4461,10 +4702,21 @@ impl InMemoryIndex {
         // quand le tampon est vide, donc pose AVANT le retour anticipe.
         self.source_store.flush_pending_block();
 
-        if self.forward_dirty.is_empty()
-            && self.deleted_since_dense.is_empty()
-            && self.documents_dirty.is_empty()
-        {
+        // Lot M2: foldable work is the published layer stack above the
+        // dense boundary, plus dead-bit slot zeroing below it. The
+        // current (unpublished) generation is never folded here —
+        // `finalize_terms_for_refresh` publishes it first.
+        let boundary = self.dense.doc_count();
+        let published_end = self
+            .published_layers
+            .last()
+            .map_or(boundary, |layer| layer.doc_end);
+        let has_dead_below_boundary = self
+            .dead
+            .iter()
+            .next()
+            .is_some_and(|doc_id| doc_id < boundary);
+        if self.published_layers.is_empty() && !has_dead_below_boundary {
             // Rien de neuf depuis le dernier densify (ex: deux
             // `_refresh` consecutifs sans ecriture) — `self.dense` est
             // deja a jour, evite un rescan O(doc_count) inutile.
@@ -4485,222 +4737,68 @@ impl InMemoryIndex {
         }
 
         let old_boundary = self.dense.doc_count();
-        // With mint-new overwrites, normal writes never touch dirty entries
-        // below `old_boundary`; `deleted_since_dense` is handled directly by
-        // the upsert join and slot-zeroing path below. Fall back to
-        // `densify_full` only if a dirty override violates that invariant.
-        let has_dirty_under_boundary = self
-            .documents_dirty
-            .keys()
-            .any(|&doc_id| doc_id < old_boundary)
-            || self
-                .reverse_dirty
-                .keys()
-                .any(|&doc_id| doc_id < old_boundary);
-
-        if has_dirty_under_boundary {
-            self.densify_full()?;
-        } else {
-            // Gaps from create-then-delete are valid only when both
-            // channels are absent. Check before taking any dense buffer.
-            if self.reverse_dirty.len() != self.documents_dirty.len()
-                || self
-                    .reverse_dirty
-                    .keys()
-                    .any(|id| !self.documents_dirty.contains_key(id))
-            {
+        // Layers tile [old_boundary, published_end) contiguously by
+        // construction (each publish freezes the next span). Validate
+        // before touching any dense buffer so a failure retains the
+        // previous maps intact.
+        let mut expected = old_boundary;
+        for layer in &self.published_layers {
+            if layer.doc_base != expected {
                 return Err(RefreshError::IdMaps);
             }
-            self.densify_append_only(old_boundary);
+            expected = layer.doc_end;
         }
+        debug_assert_eq!(expected, published_end);
+        self.fold_published_layers(old_boundary, published_end)?;
+        self.published_layers.clear();
+        Arc::make_mut(&mut self.dead).clear_below(published_end);
         self.dense_epoch += 1;
         Ok(())
     }
 
-    /// Chemin complet (from-scratch) — l'algorithme `densify` historique,
-    /// utilise en fallback quand [`Self::densify`] detecte une interference
-    /// avec un doc_id deja densifie (un update ou un delete contre un vieux
-    /// doc_id).
-    ///
-    /// Precision (revue independante) : CE fallback n'est PAS conditionne
-    /// par `SURCH_DENSIFY_BUDGET_DOCS` — le dispatch rapide/complet dans
-    /// [`Self::densify`] ne regarde QUE l'interference, jamais le flag ;
-    /// celui-ci ne controle QUE la CADENCE de declenchement mi-bulk
-    /// (`Self::maybe_densify_by_budget`). Consequence assumee : meme flag
-    /// absent, un `_refresh` explicite APRES un `_refresh` precedent sans
-    /// interference entre les deux (insertions pures) emprunte deja
-    /// [`Self::densify_append_only`], pas ce chemin complet — ce n'est PAS
-    /// une regression de comportement OBSERVABLE (sortie prouvee
-    /// equivalente, voir le commentaire de `densify_append_only`), mais ce
-    /// n'est pas non plus "l'ancien chemin de code au mot pres" ; seul le
-    /// TOUT PREMIER appel jamais interference-libre partage exactement le
-    /// meme calcul que l'ancien `densify()` faisait a chaque fois.
-    ///
-    /// O(doc courant vivant + trous) : meme ordre de grandeur que le
-    /// rescan complet deja paye par `rebuild_index()` sur un delete/update
-    /// et que la reconstruction FST des postings a chaque refresh — pas
-    /// un cout nouveau de nature, juste un cout supplementaire du meme
-    /// ordre.
-    ///
-    /// Cout transitoire assume : le nouveau snapshot est construit
-    /// PENDANT que l'ancien `self.dense.reverse_uids`/`reverse_offsets`/
-    /// `documents` restent alloues (ils sont lus tout du long — `.blob`/
-    /// `.uid` ci-dessous), donc le pic memoire pendant cette methode est
-    /// `ancien dense + nouveau dense` pour CES TROIS buffers — un
-    /// doublement transitoire, borne et libere des la sortie de cette
-    /// methode (`self.dense = ...` droppe l'ancien).
-    ///
-    /// Keep the old forward map until the uid and source slots have
-    /// been checked, so a failed merge leaves the old maps intact.
-    fn densify_full(&mut self) -> Result<(), RefreshError> {
-        let doc_count = self.next_doc_id;
-        // `live_uids[i]` correspond a `documents[i]` par construction (la
-        // meme condition `Some(blob) && Some(uid)` remplit les deux au
-        // meme rang) — voir le `debug_assert!` plus bas.
-        let mut live_uids: Vec<(u32, Arc<str>)> = Vec::new();
-        // Plan 2c : `documents` est desormais un `Vec<u64>` packe — un
-        // slot vaut `0` (trou, `length == 0`) ou le pack de l'`OnDisk`
-        // vivant ([`pack_source_blob`], jamais de `Compressed` sur ce
-        // chemin, voir son doc comment).
-        let mut documents: Vec<u64> = Vec::with_capacity(doc_count as usize);
-        for doc_id in 0..doc_count {
-            if self.deleted_since_dense.contains(&doc_id) {
-                documents.push(0);
-                continue;
-            }
-            let blob = self
-                .documents_dirty
-                .get(&doc_id)
-                .cloned()
-                .or_else(|| self.dense.blob(doc_id));
-            let uid: Option<Arc<str>> = match self.reverse_dirty.get(&doc_id) {
-                Some(uid) => Some(Arc::clone(uid)),
-                None => match self.dense.uid(doc_id) {
-                    Some(uid) => {
-                        let owned: Arc<str> = Arc::from(uid);
-                        Some(owned)
-                    }
-                    None => None,
-                },
-            };
-            match (blob, uid) {
-                (Some(blob), Some(uid)) => {
-                    live_uids.push((doc_id, uid));
-                    documents.push(pack_source_blob(&blob));
+    /// Lot M2: fold the published layer stack `[old_boundary,
+    /// published_end)` into the dense maps — append-only tail growth
+    /// plus a streaming forward-FST merge-join, the exact algorithm
+    /// the pre-M2 `densify_append_only` ran over the overlays, now
+    /// sourced from the frozen layers and the `dead` bitset. Dead
+    /// dense slots are zeroed with chunk COW (scroll-pinned chunks
+    /// fork, amendment 5); holes in the folded range stay holes.
+    /// Validation runs before any dense buffer is taken, so an
+    /// `IdMaps` error leaves the previous maps intact.
+    fn fold_published_layers(
+        &mut self,
+        old_boundary: u32,
+        published_end: u32,
+    ) -> Result<(), RefreshError> {
+        // Validation pass: every non-dead doc id in the folded range
+        // must carry uid XOR blob consistently (create-then-delete
+        // holes carry neither and are dead by construction).
+        {
+            let mut layer_idx = 0usize;
+            for doc_id in old_boundary..published_end {
+                while layer_idx < self.published_layers.len()
+                    && self.published_layers[layer_idx].doc_end <= doc_id
+                {
+                    layer_idx += 1;
                 }
-                (None, None) => documents.push(0),
-                _ => return Err(RefreshError::IdMaps),
-            }
-        }
-        if live_uids.len() != self.live_count as usize {
-            return Err(RefreshError::IdMaps);
-        }
-        if let Some(dense) = Arc::get_mut(&mut self.dense) {
-            dense.forward = None;
-        }
-        debug_assert_eq!(
-            documents.len(),
-            doc_count as usize,
-            "densify_full must produce exactly one documents slot per doc_id in 0..next_doc_id"
-        );
-
-        // Reverse (doc_id -> uid), empaquete, positionnel par
-        // construction : `live_uids` est deja en ordre de doc_id
-        // croissant (boucle ci-dessus), donc un simple parcours en
-        // parallele avec `0..doc_count` place chaque uid au bon offset,
-        // un "trou" (doc_id absent de `live_uids`) obtenant un span vide.
-        let mut reverse_uids: Vec<u8> = Vec::new();
-        let mut reverse_offsets: Vec<u32> = Vec::with_capacity(doc_count as usize + 1);
-        reverse_offsets.push(0);
-        let mut live_iter = live_uids.iter().peekable();
-        for doc_id in 0..doc_count {
-            if let Some((next_id, uid)) = live_iter.peek() {
-                if *next_id == doc_id {
-                    reverse_uids.extend_from_slice(uid.as_bytes());
-                    reverse_offsets.push(reverse_uids.len() as u32);
-                    live_iter.next();
+                if self.dead.contains(doc_id) {
                     continue;
                 }
+                let layer = self
+                    .published_layers
+                    .get(layer_idx)
+                    .filter(|layer| layer.covers(doc_id));
+                let (has_uid, has_blob) = match layer {
+                    Some(layer) => (layer.has_uid(doc_id), layer.has_blob(doc_id)),
+                    None => (false, false),
+                };
+                if has_uid != has_blob {
+                    return Err(RefreshError::IdMaps);
+                }
             }
-            reverse_offsets.push(reverse_uids.len() as u32);
         }
 
-        // Forward (uid -> doc_id) : le `fst::MapBuilder` exige des cles
-        // strictement croissantes, donc on trie `live_uids` par octets
-        // d'uid (il est actuellement en ordre de doc_id).
-        let mut by_uid = live_uids;
-        by_uid.sort_unstable_by(|a, b| a.1.as_bytes().cmp(b.1.as_bytes()));
-        debug_assert!(
-            by_uid
-                .windows(2)
-                .all(|pair| pair[0].1.as_bytes() < pair[1].1.as_bytes()),
-            "two live doc_ids resolved to the same uid — forward resolution invariant violated"
-        );
-        let forward = if by_uid.is_empty() {
-            None
-        } else {
-            let mut builder = MapBuilder::memory();
-            for (doc_id, uid) in &by_uid {
-                builder
-                    .insert(uid.as_bytes(), u64::from(*doc_id))
-                    .expect("live uids are unique and were just sorted ascending");
-            }
-            let bytes = builder
-                .into_inner()
-                .expect("fst::MapBuilder memory writer never fails I/O");
-            Some(Map::new(bytes).expect("fst::Map from valid MapBuilder bytes"))
-        };
-
-        self.dense = Arc::new(DenseIdMaps {
-            forward,
-            frozen: vec![],
-            tail: Arc::new(IdChunk {
-                start: 0,
-                reverse_uids,
-                reverse_offsets,
-                documents,
-            }),
-            disk: None,
-        });
-        self.forward_dirty.clear();
-        self.forward_dirty.shrink_to_fit();
-        self.reverse_dirty.clear();
-        self.reverse_dirty.shrink_to_fit();
-        self.documents_dirty.clear();
-        self.documents_dirty.shrink_to_fit();
-        self.deleted_since_dense.clear();
-        self.deleted_since_dense.shrink_to_fit();
-        Ok(())
-    }
-
-    /// C1 fix: chemin rapide de [`Self::densify`], valide UNIQUEMENT
-    /// quand rien dans l'overlay ne touche un `doc_id` deja densifie
-    /// (`old_boundary == self.dense.doc_count()`, garanti par l'appelant
-    /// — voir son detecteur d'interference). C'est le cas courant d'un
-    /// bulk append-only (le corpus INSEE deces du gate 28,9M : aucun
-    /// update/delete).
-    ///
-    /// `reverse_uids`/`reverse_offsets`/`documents` sont ETENDUS via
-    /// `Vec::reserve`/`push` (voir `DenseIdMaps`'s doc comment : ces
-    /// champs sont des `Vec<T>`, PAS des `Box<[T]>`, precisement pour que
-    /// la capacite geometrique accumulee survive d'un appel au suivant —
-    /// sans ca, `.reserve()` re-copierait la TOTALITE du buffer courant a
-    /// CHAQUE tranche, un piege repere en revue independante). Cout
-    /// AMORTI sur l'ensemble du bulk : O(N) total (comme n'importe quel
-    /// `Vec` qui grossit par `push`), la plupart des tranches ne
-    /// reallouant PAS du tout (capacite deja suffisante) ; seules les
-    /// tranches qui franchissent un palier de croissance de `Vec`
-    /// (rare, ~O(log N) fois sur tout le bulk) paient une copie de la
-    /// taille courante — un pic ponctuel, PAS le pic systematique a
-    /// CHAQUE tranche que `densify_full` paierait s'il etait appele en
-    /// boucle (cout cumulatif O(N²/tranche) inacceptable, un
-    /// `Arc::from(uid)` neuf par uid DEJA densifie a chaque appel).
-    /// `forward` est reconstruit via [`merge_forward_fst`], une fusion
-    /// streaming (merge-join) de l'ANCIEN FST avec la tranche neuve
-    /// triee, O(ancien FST + tranche) — voir le commentaire de cette
-    /// fonction pour l'argument de disjonction des cles.
-    fn densify_append_only(&mut self, old_boundary: u32) {
-        let new_upper = self.next_doc_id;
+        let new_upper = published_end;
         let tranche_len = (new_upper - old_boundary) as usize;
 
         // C1 fix (revue independante) : `mem::take` recupere directement le
@@ -4738,12 +4836,15 @@ impl InMemoryIndex {
         // specific chunks that are shared with a pinned scroll reader. Stale
         // bytes in `reverse_uids` stay unreachable because `DenseIdMaps::uid`
         // and `IdMapRegions::has_uid` both require a live slot.
-        if !self.deleted_since_dense.is_empty() {
-            let mut dead: Vec<u32> = self.deleted_since_dense.iter().copied().collect();
-            dead.sort_unstable();
+        let dead_below: Vec<u32> = self
+            .dead
+            .iter()
+            .filter(|&doc_id| doc_id < old_boundary)
+            .collect();
+        if !dead_below.is_empty() {
             let tail_start = dense.tail.start;
-            let split = dead.partition_point(|&id| id < tail_start);
-            let (dead_frozen, dead_tail) = dead.split_at(split);
+            let split = dead_below.partition_point(|&id| id < tail_start);
+            let (dead_frozen, dead_tail) = dead_below.split_at(split);
             if !dead_frozen.is_empty() {
                 let mut i = 0usize;
                 let mut fi = 0usize;
@@ -4784,25 +4885,37 @@ impl InMemoryIndex {
         reverse_offsets.reserve(tranche_len);
 
         let mut new_entries: Vec<(Arc<str>, u32)> = Vec::with_capacity(tranche_len);
+        let mut layer_idx = 0usize;
         for doc_id in old_boundary..new_upper {
-            // Plan 2c : pack direct depuis `documents_dirty` — `0` (trou)
-            // quand ce doc_id a ete cree PUIS supprime dans cette meme
-            // fenetre (voir le commentaire sur `reverse_offsets` juste en
-            // dessous, meme cas).
-            let packed = self
-                .documents_dirty
-                .get(&doc_id)
-                .map(pack_source_blob)
-                .unwrap_or(0);
-            documents.push(packed);
-            if let Some(uid) = self.reverse_dirty.get(&doc_id) {
-                reverse_uids.extend_from_slice(uid.as_bytes());
-                new_entries.push((Arc::clone(uid), doc_id));
+            while layer_idx < self.published_layers.len()
+                && self.published_layers[layer_idx].doc_end <= doc_id
+            {
+                layer_idx += 1;
             }
-            // Un doc_id sans entree `reverse_dirty` a ete cree PUIS
-            // supprime DANS cette meme fenetre (jamais entre dans
-            // `dense`, donc jamais besoin de tombstone) — span vide,
-            // meme convention de trou que `densify_full`.
+            // Plan 2c : pack direct depuis la couche — `0` (trou) pour un
+            // doc_id mort (tombstone de la generation) ou cree PUIS
+            // supprime dans la meme fenetre.
+            if self.dead.contains(doc_id) {
+                documents.push(0);
+                reverse_offsets.push(reverse_uids.len() as u32);
+                continue;
+            }
+            let layer = self
+                .published_layers
+                .get(layer_idx)
+                .filter(|layer| layer.covers(doc_id));
+            match layer {
+                Some(layer) => {
+                    if let (Some(uid), Some(blob)) = (layer.uid(doc_id), layer.blob(doc_id)) {
+                        documents.push(pack_source_blob(blob));
+                        reverse_uids.extend_from_slice(uid.as_bytes());
+                        new_entries.push((Arc::clone(uid), doc_id));
+                    } else {
+                        documents.push(0);
+                    }
+                }
+                None => documents.push(0),
+            }
             reverse_offsets.push(reverse_uids.len() as u32);
         }
         debug_assert_eq!(documents.len(), (new_upper - tail.start) as usize);
@@ -4824,90 +4937,15 @@ impl InMemoryIndex {
             .as_ref()
             .and_then(|p| p.forward.as_ref())
             .or(dense.forward.as_ref());
-        dense.forward = merge_forward_fst(old, &new_entries, &self.deleted_since_dense);
+        let deleted: HashSet<u32> = self.dead.iter().collect();
+        dense.forward = merge_forward_fst(old, &new_entries, &deleted);
         tail.reverse_uids = reverse_uids;
         tail.reverse_offsets = reverse_offsets;
         tail.documents = documents;
         if dense.frozen.len() > surch_index::document_index::MAX_SCROLL_LAYERS {
             dense.compact_scroll_chunks();
         }
-        self.forward_dirty.clear();
-        self.forward_dirty.shrink_to_fit();
-        self.reverse_dirty.clear();
-        self.reverse_dirty.shrink_to_fit();
-        self.documents_dirty.clear();
-        self.documents_dirty.shrink_to_fit();
-        self.deleted_since_dense.clear();
-        self.deleted_since_dense.shrink_to_fit();
-    }
-
-    /// Convertit en bloc tous les `SourceBlob::OnDisk` vivants en
-    /// `SourceBlob::Compressed` (deflate). Appelée UNE SEULE FOIS par
-    /// `_refresh`, en dehors du hot path bulk : c'est le contrat de
-    /// l'option B (cf. `docs/paper/memory-pivot-decision.md`) compose
-    /// avec `mmap M1`.
-    ///
-    /// Sequence par blob :
-    /// 1. Lit les bytes depuis `source.dat` via `pread`.
-    /// 2. Encode deflate via `Compress` thread-local.
-    /// 3. Remplace le slot par `Compressed(Arc<[u8]>)`.
-    ///
-    /// Une fois TOUS les blobs migres en `Compressed`, on tronque le
-    /// segment `source.dat` a 0 (`source_store.reset()`) — les bytes
-    /// du fichier sont alors orphelins, et la prochaine vague de bulk
-    /// recommencera a offset 0.
-    ///
-    /// NOTE: Plus appelée depuis `finalize_terms_for_refresh` — avec P1
-    /// mmap M1 actif les blobs OnDisk restent sur disque (pread O(1)) et
-    /// le heap baisse plus que via la compression option B. Conservée pour
-    /// usage manuel/test et resurrection éventuelle (`P2 manifest` notamment).
-    /// Lot C `C2` : adaptee aux structures dense/dirty — parcourt les
-    /// deux (le dense snapshot ET l'overlay dirty), en ignorant les trous
-    /// (`None`).
-    ///
-    /// Plan 2c (`docs/paper/plan-packing-sidetable-2026-07-12.md`) :
-    /// `dense.documents` est desormais un `Vec<u64>` packe qui ne peut
-    /// encoder QUE des pointeurs `OnDisk { offset, length, codec }` —
-    /// aucune representation possible pour des bytes `Compressed` tenus
-    /// en RAM (voir [`pack_document_slot`]). Le cote dense de cette
-    /// fonction est donc structurellement irrealisable depuis ce packing
-    /// (deja fonctionnellement mort depuis `mmap M1`, cf. la note
-    /// ci-dessus) : on ne compacte plus QUE `documents_dirty`, seul cote
-    /// qui peut encore porter un `Compressed`.
-    #[allow(dead_code)]
-    fn compact_after_refresh(&mut self) {
-        for blob in self.documents_dirty.values_mut() {
-            let SourceBlob::OnDisk {
-                offset,
-                length,
-                codec,
-            } = *blob
-            else {
-                continue;
-            };
-            // `read_on_disk_bytes` decode selon `codec` (raw ou zstd,
-            // tranche 2b) : les bytes obtenus ici sont TOUJOURS le JSON
-            // brut, quel que soit le codec du blob source — condition
-            // necessaire pour que `encode_for_compact` (deflate) reçoive
-            // du JSON et non un flux zstd deja compresse.
-            let raw_bytes = read_on_disk_bytes(&self.source_store, offset, length, codec);
-            let compressed = SourceBlob::encode_for_compact(&raw_bytes);
-            *blob = SourceBlob::Compressed(Arc::from(compressed.into_boxed_slice()));
-        }
-        // Un `source.dat` ne peut etre tronque en securite que si AUCUN
-        // pointeur `OnDisk` n'y fait plus reference. Cote dense, un slot
-        // packe vivant EST TOUJOURS un `OnDisk` par construction (jamais
-        // de `Compressed` possible depuis ce packing) — toute entree
-        // dense vivante interdit donc le reset tant qu'elle existe.
-        let dense_still_on_disk =
-            (0..self.dense.doc_count()).any(|doc_id| self.dense.blob(doc_id).is_some());
-        let dirty_still_on_disk = self
-            .documents_dirty
-            .values()
-            .any(|blob| matches!(blob, SourceBlob::OnDisk { .. }));
-        if !dense_still_on_disk && !dirty_still_on_disk {
-            self.source_store.reset();
-        }
+        Ok(())
     }
 
     fn set_mapping(&mut self, mapping: IndexMapping) {
@@ -7133,30 +7171,28 @@ fn scalar_values(document: &Value, mapping: &IndexMapping, field: &str) -> Vec<S
 }
 
 impl AppState {
-    /// Build dirty dictionaries under a shared lock. A racing mutation
-    /// replaces the generation token, in which case we seal the current
-    /// writer under the same exclusive lock used for all requested indices.
+    /// Lot M2: pin the published view for a scroll. The published
+    /// index is always finalised, so when no generation is pending
+    /// this is a read-lock-only `Arc` clone (plus the published id
+    /// layers and `dead` bits, shared by COW). A pending generation
+    /// is published first under the write lock — the same
+    /// read-triggered visibility every search gets — and the scroll
+    /// then pins that immutable view.
     pub(crate) fn scroll_snapshot(
         &self,
         indices: &[String],
     ) -> Result<Self, crate::OpenSearchError> {
         let store = self.store.read().expect("state lock");
         let mut snapshot = MemoryStore::default();
-        let mut pending = Vec::new();
+        let mut pending = false;
         for name in indices {
             let data = store
                 .indices
                 .get(name)
                 .ok_or_else(|| crate::OpenSearchError::index_not_found(name))?;
-            if !data.terms_finalized {
-                pending.push((
-                    name,
-                    data.scroll_generation.clone(),
-                    data.index.terms_dirty().then(|| data.index.prepare_terms()),
-                ));
-            }
+            pending |= !data.generation_is_empty();
         }
-        if pending.is_empty() {
+        if !pending {
             for name in indices {
                 let data = &store.indices[name];
                 snapshot
@@ -7169,35 +7205,16 @@ impl AppState {
                 store: self.store.write().expect("state lock"),
                 table: &self.scroll_table,
             };
-            for (name, generation, terms) in pending {
-                if let (Some(data), Some(terms)) = (store.indices.get_mut(name), terms) {
-                    if Arc::ptr_eq(&data.scroll_generation, &generation) && data.index.terms_dirty()
-                    {
-                        Arc::get_mut(&mut data.index)
-                            .expect("private writer")
-                            .install_terms(terms);
-                    }
-                }
-            }
             for name in indices {
                 let data = store
                     .indices
                     .get_mut(name)
                     .ok_or_else(|| crate::OpenSearchError::index_not_found(name))?;
-                let reader = if data.terms_finalized {
-                    data.index.clone()
-                } else {
-                    data.densify()
-                        .map_err(|_| crate::OpenSearchError::internal_server_error())?;
-                    Arc::new(
-                        Arc::get_mut(&mut data.index)
-                            .expect("private writer")
-                            .scroll_reader(),
-                    )
-                };
+                data.publish_generation()
+                    .map_err(|_| crate::OpenSearchError::internal_server_error())?;
                 snapshot
                     .indices
-                    .insert(name.clone(), data.scroll_view(reader));
+                    .insert(name.clone(), data.scroll_view(data.index.clone()));
             }
         }
         Ok(Self {
@@ -7763,8 +7780,8 @@ impl AppState {
         BulkPerfCounters {
             rebuild_index_calls: REBUILD_INDEX_CALLS.load(Relaxed),
             rebuild_index_ns: REBUILD_INDEX_NS.load(Relaxed),
-            terms_materializations: TERMS_MATERIALIZATIONS.load(Relaxed),
-            terms_materializations_ns: TERMS_MATERIALIZATIONS_NS.load(Relaxed),
+            publishes: PUBLICATIONS.load(Relaxed),
+            publishes_ns: PUBLICATIONS_NS.load(Relaxed),
             flush_firings,
             flush_ns,
             densify_firings: DENSIFY_FIRINGS.load(Relaxed),
@@ -7781,8 +7798,8 @@ impl AppState {
         use std::sync::atomic::Ordering::Relaxed;
         REBUILD_INDEX_CALLS.store(0, Relaxed);
         REBUILD_INDEX_NS.store(0, Relaxed);
-        TERMS_MATERIALIZATIONS.store(0, Relaxed);
-        TERMS_MATERIALIZATIONS_NS.store(0, Relaxed);
+        PUBLICATIONS.store(0, Relaxed);
+        PUBLICATIONS_NS.store(0, Relaxed);
         DENSIFY_FIRINGS.store(0, Relaxed);
         DENSIFY_NS.store(0, Relaxed);
         WRITE_LOCK_HOLDS.store(0, Relaxed);
@@ -7837,21 +7854,21 @@ impl AppState {
             .map_or(1, |data| data.index.segment_count())
     }
 
-    /// Track A `wp-a-perf-followups.md` Lot 1.6: lazily rebuild the
-    /// FST term dictionary on the named index iff writes are pending.
-    /// Search entry points on `AppState` (search/match/term/prefix
-    /// lookups, scoring stats) call this before grabbing the read
-    /// lock so the deferred-build invariant in `DocumentIndex` is
-    /// upheld without forcing every read path to take a write lock.
+    /// Lot M2: publish the unpublished generation on the named index
+    /// iff writes are pending — the read-triggered visibility step
+    /// replacing the Lot 1.6 deferred FST materialization. Search
+    /// entry points call this before grabbing the read lock, so every
+    /// search sees exactly the writes sequenced before it started
+    /// (today's visibility, unchanged). The published `DocumentIndex`
+    /// is never dirty, so there is no builder to clone or rebuild:
+    /// publish seals only the delta since the last publish.
     ///
-    /// Implementation: fast-path read-lock probes the `terms_dirty`
-    /// flag; slow-path takes the write lock to actually materialize.
-    /// Both paths are cheap when the index is clean. The
-    /// double-checked pattern below is safe because
-    /// `materialize_terms` is idempotent: a racing writer that flips
-    /// the flag while we drop the read lock will see the materialize
-    /// run, and a racing materializer will short-circuit the second
-    /// call as a no-op.
+    /// Implementation: fast-path read-lock probes whether the current
+    /// generation is empty; slow-path takes the write lock to publish.
+    /// The double-checked pattern is safe because publish is
+    /// idempotent: a racing publisher empties the generation, and the
+    /// second call becomes a no-op. Must never be called while holding
+    /// the store lock (it may take the write lock).
     pub fn ensure_terms_ready(&self, index: &str) {
         {
             let store = self
@@ -7860,7 +7877,7 @@ impl AppState {
                 .expect("in-memory API state lock should not be poisoned");
             match store.indices.get(index) {
                 None => return,
-                Some(data) if !data.index.terms_dirty() => return,
+                Some(data) if data.generation_is_empty() => return,
                 Some(_) => {}
             }
         }
@@ -7869,18 +7886,18 @@ impl AppState {
             .write()
             .expect("in-memory API state lock should not be poisoned");
         if let Some(data) = store.indices.get_mut(index) {
-            // `materialize_terms` is idempotent: a racing materializer
-            // that ran while we were upgrading the lock will have
-            // flipped `terms_dirty` back to `false`, and this call
-            // becomes a no-op.
-            if data.index.terms_dirty() {
-                let materialize_started = Instant::now();
-                Arc::get_mut(&mut data.index)
-                    .expect("private writer")
-                    .materialize_terms();
-                TERMS_MATERIALIZATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                TERMS_MATERIALIZATIONS_NS.fetch_add(
-                    materialize_started.elapsed().as_nanos() as u64,
+            if !data.generation_is_empty() {
+                let publish_started = Instant::now();
+                if let Err(error) = data.publish_generation() {
+                    // Publish is seal+install+replay (infallible in
+                    // practice) followed by best-effort merges; a
+                    // failure is logged and deferred, never turned
+                    // into a failed search over consistent state.
+                    tracing::warn!(%error, index, "generation publish deferred");
+                }
+                PUBLICATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                PUBLICATIONS_NS.fetch_add(
+                    publish_started.elapsed().as_nanos() as u64,
                     std::sync::atomic::Ordering::Relaxed,
                 );
             }
@@ -8304,7 +8321,6 @@ impl AppState {
             documents: Vec<(u32, surch_index::document_index::AnalyzedDocument, Vec<u8>)>,
             minted: HashSet<u32>,
             superseded: HashSet<u32>,
-            tombstone_ids: Vec<u32>,
         }
         let mut touched = BTreeSet::new();
         let mut pending_per_index: BTreeMap<String, PendingIndexDocs> = BTreeMap::new();
@@ -8347,7 +8363,7 @@ impl AppState {
                     };
                     let existing = data.resolve_uid(&id);
                     if let Some(condition) = condition {
-                        let current = existing.map(|doc_id| data.write_history.revision(doc_id));
+                        let current = existing.map(|doc_id| data.revision_for(doc_id));
                         if !condition.is_satisfied_by(current) {
                             results.push(DocumentWriteResult::Failed {
                                 index,
@@ -8360,22 +8376,18 @@ impl AppState {
                             continue;
                         }
                     }
-                    let revision = data.write_history.record_delete(id.clone(), existing);
+                    let revision = data.sequence_delete(&id, existing);
                     let outcome = if let Some(doc_id) = existing {
-                        data.delete_document_deferred(&id, doc_id);
                         touched.insert(index.clone());
                         let pending = pending_per_index.entry(index.clone()).or_insert_with(|| {
                             PendingIndexDocs {
                                 documents: Vec::new(),
                                 minted: HashSet::new(),
                                 superseded: HashSet::new(),
-                                tombstone_ids: Vec::new(),
                             }
                         });
                         if pending.minted.remove(&doc_id) {
                             pending.superseded.insert(doc_id);
-                        } else {
-                            pending.tombstone_ids.push(doc_id);
                         }
                         DocumentWriteOutcome::Deleted
                     } else {
@@ -8412,7 +8424,7 @@ impl AppState {
             };
             let existing = data.resolve_uid(&id);
             if let Some(condition) = condition {
-                let current = existing.map(|doc_id| data.write_history.revision(doc_id));
+                let current = existing.map(|doc_id| data.revision_for(doc_id));
                 if !condition.is_satisfied_by(current) {
                     results.push(DocumentWriteResult::Failed {
                         index,
@@ -8426,7 +8438,7 @@ impl AppState {
                 }
             }
             if let (true, Some(doc_id)) = (create, existing) {
-                let version = data.write_history.revision(doc_id).version;
+                let version = data.revision_for(doc_id).version;
                 results.push(DocumentWriteResult::Failed {
                     index,
                     id,
@@ -8444,13 +8456,10 @@ impl AppState {
                         documents: Vec::new(),
                         minted: HashSet::new(),
                         superseded: HashSet::new(),
-                        tombstone_ids: Vec::new(),
                     });
             let outcome = if let Some(old_doc_id) = existing {
                 if pending.minted.remove(&old_doc_id) {
                     pending.superseded.insert(old_doc_id);
-                } else {
-                    pending.tombstone_ids.push(old_doc_id);
                 }
                 DocumentWriteOutcome::Updated
             } else {
@@ -8469,9 +8478,9 @@ impl AppState {
         for index in &touched {
             if let Some(data) = store.indices.get_mut(index) {
                 if let Some(mut pending) = pending_per_index.remove(index) {
-                    if !pending.tombstone_ids.is_empty() {
-                        data.tombstone_index_docs(&pending.tombstone_ids);
-                    }
+                    // Lot M2: tombstones against pre-batch documents were
+                    // recorded in the id layer at sequencing time and are
+                    // applied to the published index at publish.
                     // Merge value-kind bits for every write in the batch
                     // (including intra-batch superseded docs) before retaining
                     // survivors, matching `apply_document_write_batch_in_lock`
@@ -8538,7 +8547,6 @@ impl AppState {
             /// tombstoning ids that were never indexed.
             minted: HashSet<u32>,
             superseded: HashSet<u32>,
-            tombstone_ids: Vec<u32>,
             value_kinds: Option<doc_values::FieldValueKinds>,
             tracker: Option<doc_values::OwnedKindTracker>,
         }
@@ -8588,7 +8596,7 @@ impl AppState {
                     // missing document cannot satisfy a condition: it is the
                     // conflict's current state, not a `not_found` delete.
                     if let Some(condition) = condition {
-                        let current = existing.map(|doc_id| data.write_history.revision(doc_id));
+                        let current = existing.map(|doc_id| data.revision_for(doc_id));
                         if !condition.is_satisfied_by(current) {
                             results.push(DocumentWriteResult::Failed {
                                 index,
@@ -8601,9 +8609,8 @@ impl AppState {
                             continue;
                         }
                     }
-                    let revision = data.write_history.record_delete(id.clone(), existing);
+                    let revision = data.sequence_delete(&id, existing);
                     let outcome = if let Some(doc_id) = existing {
-                        data.delete_document_deferred(&id, doc_id);
                         touched.insert(index.clone());
                         let prepared =
                             prepared_per_index.entry(index.clone()).or_insert_with(|| {
@@ -8611,7 +8618,6 @@ impl AppState {
                                     documents: Vec::new(),
                                     minted: HashSet::new(),
                                     superseded: HashSet::new(),
-                                    tombstone_ids: Vec::new(),
                                     value_kinds: None,
                                     tracker: None,
                                 }
@@ -8621,8 +8627,6 @@ impl AppState {
                             // entered DocumentIndex, so skip tokenization and
                             // do not tombstone.
                             prepared.superseded.insert(doc_id);
-                        } else {
-                            prepared.tombstone_ids.push(doc_id);
                         }
                         DocumentWriteOutcome::Deleted
                     } else {
@@ -8654,7 +8658,7 @@ impl AppState {
             };
             let existing = data.resolve_uid(&id);
             if let Some(condition) = condition {
-                let current = existing.map(|doc_id| data.write_history.revision(doc_id));
+                let current = existing.map(|doc_id| data.revision_for(doc_id));
                 // `_update` reads the document before it writes, so a missing
                 // target keeps its own `document_missing_exception` (or its
                 // upsert) below; every other write compares here, and a
@@ -8672,7 +8676,7 @@ impl AppState {
                 }
             }
             if let (true, Some(doc_id)) = (create, existing) {
-                let version = data.write_history.revision(doc_id).version;
+                let version = data.revision_for(doc_id).version;
                 results.push(DocumentWriteResult::Failed {
                     index,
                     id,
@@ -8691,7 +8695,7 @@ impl AppState {
                     };
                     let changed = merge_document_fields(&mut merged, change.doc);
                     if change.detect_noop && !changed {
-                        let revision = data.write_history.revision(doc_id);
+                        let revision = data.revision_for(doc_id);
                         results.push(DocumentWriteResult::Applied {
                             index,
                             id,
@@ -8723,7 +8727,6 @@ impl AppState {
                         documents: Vec::new(),
                         minted: HashSet::new(),
                         superseded: HashSet::new(),
-                        tombstone_ids: Vec::new(),
                         value_kinds: None,
                         tracker: None,
                     });
@@ -8731,8 +8734,6 @@ impl AppState {
                 if prepared.minted.remove(&old_doc_id) {
                     // Superseded inside this batch: never entered DocumentIndex.
                     prepared.superseded.insert(old_doc_id);
-                } else {
-                    prepared.tombstone_ids.push(old_doc_id);
                 }
                 DocumentWriteOutcome::Updated
             } else {
@@ -8769,9 +8770,8 @@ impl AppState {
         for index in &touched {
             if let Some(data) = store.indices.get_mut(index) {
                 if let Some(mut prepared) = prepared_per_index.remove(index) {
-                    if !prepared.tombstone_ids.is_empty() {
-                        data.tombstone_index_docs(&prepared.tombstone_ids);
-                    }
+                    // Lot M2: tombstones were recorded in the id layer at
+                    // sequencing time; publish applies them.
                     if !prepared.superseded.is_empty() {
                         prepared
                             .documents
@@ -9393,7 +9393,7 @@ impl AppState {
         let blob = data.blob_for_doc_id(doc_id)?;
         Some((
             parse_source_blob(&blob, &data.source_store),
-            data.write_history.revision(doc_id),
+            data.revision_for(doc_id),
         ))
     }
 
@@ -11488,8 +11488,19 @@ impl AppState {
         // `densify_append_only` tranches — see `DenseIdMaps`'s doc
         // comment. `.capacity()` is the honest resident-bytes measure.
         let (dense_documents_bytes, dense_reverse_bytes) = data.dense.reverse_bytes();
-        let dirty_documents_bytes = (data.documents_dirty.len() as u64)
-            .saturating_mul(HASH_ENTRY_OVERHEAD + u32_size + source_blob_slot);
+        // Lot M2: layer document slots (published layers + current
+        // generation) — `Vec<Option<SourceBlob>>` per minted doc id.
+        let layer_documents: u64 = data
+            .published_layers
+            .iter()
+            .map(|layer| layer.documents.len() as u64)
+            .sum::<u64>()
+            + data
+                .current
+                .builder
+                .next_doc_id()
+                .saturating_sub(data.current.builder.doc_base()) as u64;
+        let dirty_documents_bytes = layer_documents.saturating_mul(source_blob_slot);
         let documents_overhead = dense_documents_bytes.saturating_add(dirty_documents_bytes);
 
         let dense_forward_bytes = data
@@ -11502,18 +11513,21 @@ impl AppState {
                 .disk
                 .as_ref()
                 .map_or(0, IdMapRegions::forward_bytes);
-        // `forward_dirty` porte les octets UTF-8 de l'UID (cle) ; `reverse_dirty`
-        // partage le MEME `Arc<str>` (voir `upsert_document_deferred`) donc ne
-        // recompte que son en-tête `Arc`/overhead de bucket, pas les octets.
+        // Lot M2: layer forward maps carry the uid bytes (keys);
+        // reverse vecs and the dead bitset are priced per slot/word.
         let forward_dirty_bytes: u64 = data
-            .forward_dirty
-            .keys()
+            .published_layers
+            .iter()
+            .flat_map(|layer| layer.forward.keys())
             .map(|uid| HASH_ENTRY_OVERHEAD + ARC_HEADER + uid.len() as u64)
             .sum();
-        let reverse_dirty_bytes =
-            (data.reverse_dirty.len() as u64).saturating_mul(HASH_ENTRY_OVERHEAD + u32_size);
-        let deleted_since_dense_bytes =
-            (data.deleted_since_dense.len() as u64).saturating_mul(HASH_ENTRY_OVERHEAD + u32_size);
+        let reverse_dirty_bytes = data
+            .published_layers
+            .iter()
+            .map(|layer| layer.reverse.len() as u64)
+            .sum::<u64>()
+            .saturating_mul(u32_size + source_blob_slot);
+        let deleted_since_dense_bytes = (data.dead.word_count() as u64).saturating_mul(8);
 
         let id_maps = dense_reverse_bytes
             .saturating_add(dense_forward_bytes)
@@ -11775,10 +11789,9 @@ impl InMemoryIndex {
         let pending = self.index.merge_pending()
             || self.index.terms_dirty()
             || self.index.has_pending_tombstones()
-            || !self.forward_dirty.is_empty()
-            || !self.reverse_dirty.is_empty()
-            || !self.documents_dirty.is_empty()
-            || !self.deleted_since_dense.is_empty();
+            || !self.generation_is_empty()
+            || !self.published_layers.is_empty()
+            || !self.dead.is_empty();
         if pending {
             self.finalize_terms_for_refresh().map_err(|error| {
                 PersistError::corrupt(data_dir.index_dir(name), error.to_string())
@@ -12136,6 +12149,10 @@ impl InMemoryIndex {
             dense_epoch: 0,
             persist: Some(state),
             value_kinds: value_kinds.into(),
+            // Lot M2: the writer re-seeds its first generation above
+            // every persisted doc id (everything unpublished at the
+            // crash is gone, exactly as the old overlay state was).
+            current: PendingGeneration::new(0, next_doc_id),
             ..InMemoryIndex::default()
         };
         Ok((manifest.name, index))
@@ -12276,13 +12293,16 @@ impl AppState {
                 .iter()
                 .filter(|(_, data)| {
                     data.live_count <= max_docs
-                        && (!data.terms_finalized
+                        && (!data.generation_is_empty()
                             || data.write_history.next_seq_no != data.committed_next_seq_no)
                 })
                 .map(|(name, data)| {
                     (
                         name.clone(),
-                        (data.write_history.next_seq_no, data.live_count),
+                        // Lot M2: fingerprint on the SEQUENCER's next
+                        // sequence number — unpublished operations do
+                        // not move the published history yet.
+                        (data.sequencer_next_seq_no(), data.live_count),
                     )
                 })
                 .collect()
@@ -13293,8 +13313,9 @@ mod write_store_for_tests {
         assert!(Arc::ptr_eq(&a.dense, &b.dense));
         assert!(!b.index.terms_dirty());
         assert_eq!(b.index.postings_builder_bytes(), 0);
-        assert!(b.forward_dirty.is_empty() && b.reverse_dirty.is_empty());
-        assert!(b.documents_dirty.is_empty() && b.deleted_since_dense.is_empty());
+        assert!(b.generation_is_empty());
+        assert!(Arc::ptr_eq(&a.dead, &b.dead));
+        assert_eq!(b.published_layers.len(), a.published_layers.len());
         assert!(b.source_store.pending.is_empty());
         assert_eq!(b.term_hits("PRENOMS", "marie"), ["1"]);
     }
@@ -13652,30 +13673,46 @@ mod write_store_for_tests {
 
     #[test]
     fn id_map_merge_rejects_a_decode_failure_without_losing_the_old_map() {
+        // Lot M2 rewrite: the fold's fail-closed surface is layer
+        // validation (a uid slot without its `_source` slot). The
+        // corrupt layer is rejected with the previous maps retained —
+        // same contract the old `densify_full` fallback test pinned.
         let mut data = InMemoryIndex::new(IndexMapping::new(), json!({}));
         data.upsert_document("old", json!({"body": "original"}));
         data.finalize_terms_for_refresh().unwrap();
-        // Force the `densify_full` invariant-violation fallback by inserting a
-        // dirty blob override below `old_boundary` (normal mint-new overwrites
-        // take the upsert join path and never read `reverse_uids[0]`).
-        let old_blob = data.blob_for_doc_id(0).unwrap();
-        data.documents_dirty.insert(0, old_blob);
+        let boundary = data.dense.doc_count();
+        assert_eq!(boundary, 1);
+        let mut forward = std::collections::HashMap::new();
+        forward.insert(
+            Arc::from("ghost"),
+            id_layers::IdEntry::Live { doc_id: boundary },
+        );
+        data.published_layers.push(Arc::new(id_layers::IdLayer {
+            generation: 99,
+            doc_base: boundary,
+            doc_end: boundary + 1,
+            forward,
+            reverse: vec![Some(Arc::from("ghost"))],
+            documents: vec![None],
+            revisions: vec![None],
+            tombstones: Vec::new(),
+            live_delta: 1,
+        }));
         data.terms_finalized = false;
         let epoch = data.dense_epoch;
-        Arc::get_mut(&mut Arc::get_mut(&mut data.dense).unwrap().tail)
-            .unwrap()
-            .reverse_uids[0] = 0xff;
         assert!(matches!(
             data.finalize_terms_for_refresh(),
             Err(RefreshError::IdMaps)
         ));
         assert_eq!(data.dense_epoch, epoch);
         assert_eq!(data.resolve_uid("old"), Some(0));
-        assert!(data.documents_dirty.contains_key(&0));
+        assert_eq!(
+            data.published_layers.len(),
+            1,
+            "rejected fold retains layers"
+        );
         assert!(!data.terms_finalized);
-        Arc::get_mut(&mut Arc::get_mut(&mut data.dense).unwrap().tail)
-            .unwrap()
-            .reverse_uids[0] = b'o';
+        data.published_layers.clear();
         data.finalize_terms_for_refresh().unwrap();
         assert_eq!(data.term_hits("body", "original"), ["old"]);
     }
@@ -13715,7 +13752,7 @@ mod write_store_for_tests {
         let path = {
             let store = app.store.read().unwrap();
             let data = &store.indices[index];
-            assert!(data.forward_dirty.is_empty() && !data.index.terms_dirty());
+            assert!(data.generation_is_empty() && !data.index.terms_dirty());
             let (segments, _) = data
                 .index
                 .persist_segments(&scratch, &Default::default(), &mut 1)
@@ -14069,33 +14106,17 @@ mod publication_tests {
             }
 
             if step % 23 == 0 {
-                // Upsert path (densify_append_only / upsert join + slot zeroing).
-                upsert_idx.densify().expect("densify upsert");
-                // Oracle path (densify_full from scratch).
-                oracle_idx.source_store.flush_pending_block();
-                if !oracle_idx.forward_dirty.is_empty()
-                    || !oracle_idx.deleted_since_dense.is_empty()
-                    || !oracle_idx.documents_dirty.is_empty()
-                {
-                    oracle_idx.densify_full().expect("densify_full oracle");
-                    oracle_idx.dense_epoch += 1;
-                }
-
-                // Compare forward FST bytes exactly.
-                let f1 = upsert_idx
-                    .dense
-                    .forward
-                    .as_ref()
-                    .map(|m| m.as_fst().as_bytes());
-                let f2 = oracle_idx
-                    .dense
-                    .forward
-                    .as_ref()
-                    .map(|m| m.as_fst().as_bytes());
-                assert_eq!(f1, f2, "step {step} forward FST bytes differ");
+                // Lot M2: the upsert side publishes + folds
+                // incrementally; the oracle side stays one unpublished
+                // generation until the one-shot finalize at the end.
+                // Realtime lookups must agree at every cut regardless
+                // of fold timing (exact dense-shape equality is
+                // asserted after both sides finalize, below).
+                upsert_idx
+                    .finalize_terms_for_refresh()
+                    .expect("finalize upsert");
                 assert_eq!(upsert_idx.live_count, oracle_idx.live_count);
                 assert_eq!(upsert_idx.next_doc_id, oracle_idx.next_doc_id);
-                assert_eq!(upsert_idx.dense.doc_count(), oracle_idx.dense.doc_count());
 
                 // Compare every uid lookup and every doc_id accessor.
                 for k in 0..key_space {
@@ -14132,16 +14153,6 @@ mod publication_tests {
                         blob_key(oracle_idx.blob_for_doc_id(d)),
                         "step {step} blob_for_doc_id({d})"
                     );
-                    assert_eq!(
-                        upsert_idx.dense.has_uid(d),
-                        oracle_idx.dense.has_uid(d),
-                        "step {step} dense.has_uid({d})"
-                    );
-                    assert_eq!(
-                        upsert_idx.dense.has_blob(d),
-                        oracle_idx.dense.has_blob(d),
-                        "step {step} dense.has_blob({d})"
-                    );
                 }
             }
         }
@@ -14150,7 +14161,30 @@ mod publication_tests {
         // and verify disk-backed IdMapRegions decode + accessors + to_heap()!
         let ids_path =
             std::env::temp_dir().join(format!("surch-idmap-upsert-{}.ids", std::process::id()));
-        upsert_idx.densify().expect("final densify upsert");
+        oracle_idx
+            .finalize_terms_for_refresh()
+            .expect("oracle finalize");
+        upsert_idx
+            .finalize_terms_for_refresh()
+            .expect("final densify upsert");
+        assert_eq!(
+            upsert_idx
+                .dense
+                .forward
+                .as_ref()
+                .map(|m| m.as_fst().as_bytes()),
+            oracle_idx
+                .dense
+                .forward
+                .as_ref()
+                .map(|m| m.as_fst().as_bytes()),
+            "forward FST bytes differ after one-shot fold"
+        );
+        assert_eq!(
+            upsert_idx.dense.doc_count(),
+            oracle_idx.dense.doc_count(),
+            "dense doc_count differs after one-shot fold"
+        );
         let mut writer = FramedWriter::create(&ids_path, IDMAP_KIND, 1).expect("create ids file");
         upsert_idx
             .encode_id_maps(&mut writer)

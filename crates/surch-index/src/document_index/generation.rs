@@ -540,6 +540,23 @@ impl DocumentIndex {
         self.terms_build_count.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Lot M2 publish support: stamp the trailing segment's
+    /// `doc_count` from the doc-id hint when it is a legacy
+    /// mono-segment active segment (reopened pre-M2 state: one segment
+    /// covering `[0, next_doc_id)` with `doc_count == 0`). Without this,
+    /// installing the first generation segment would leave an empty
+    /// range at the head of the tiling. The trailing EMPTY active
+    /// segment the publish path itself maintains (`doc_base == hint`)
+    /// is untouched.
+    pub fn seal_trailing_segment_doc_count(&mut self) {
+        let hint = self.next_doc_id_hint;
+        if let Some(last) = self.segments.last_mut() {
+            if last.doc_count == 0 && hint > last.doc_base {
+                Arc::make_mut(last).doc_count = hint - last.doc_base;
+            }
+        }
+    }
+
     /// Lot M2 publish support: the `(disk_enabled, p2_integrity budget)`
     /// a generation seal must pin to stay byte-identical to the serial
     /// seal (S-eq, review amendment 6). The budget excludes the trailing
@@ -598,8 +615,12 @@ impl DocumentIndex {
     /// clear only once the whole publish merge succeeds.
     pub fn merge_on_publish(&mut self) -> std::result::Result<(), super::MergeError> {
         let floor_docs = self.resolved_merge_floor_docs();
+        // The fan-in reversibility flag (`0`/`1` = merging disabled)
+        // disables the floor collapse too, exactly as it disables the
+        // tiered cascade below.
+        let merging_enabled = self.resolved_merge_fanin() >= 2;
         let mut merged_ranges: Vec<(u32, u32)> = Vec::new();
-        if floor_docs > 0 && self.merge_retry.is_none() {
+        if floor_docs > 0 && merging_enabled && self.merge_retry.is_none() {
             loop {
                 let end = self.segments.len().saturating_sub(1);
                 if end < 2 {
@@ -819,6 +840,9 @@ mod tests {
                 // with disk flag pinned per index.
                 let mut serial = DocumentIndex::new();
                 serial.set_postings_disk_enabled(disk_enabled);
+                // Mono-segment serial seal (the budget code default would
+                // rotate + trailing-active; pin it off for this oracle).
+                serial.set_flush_budget_bytes_override(None);
                 for (doc_id, fields) in &corpus.docs {
                     serial
                         .add_document_with_mapping(*doc_id, fields.clone(), &mapping)
