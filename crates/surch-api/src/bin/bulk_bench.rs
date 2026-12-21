@@ -1,9 +1,14 @@
 //! In-process `_bulk` ingestion benchmark on the deces mapping.
 //!
-//! Uses `tests/matchid_compat/deces/mapping_real.json` (including the
-//! `pattern_replace` char filter `[^\p{L}\d]` -> `" "`), purely synthetic
-//! deces-shaped documents (no real data), and `_bulk` bodies of 500 docs
-//! with explicit `_id` driven through `surch_api::bulk::bulk_state_handler`.
+//! Uses `tests/matchid_compat/deces/mapping_real.json` by default
+//! (including the `pattern_replace` char filter `[^\p{L}\d]` -> `" "`),
+//! or `--mapping dataprep` with
+//! `tests/matchid_compat/deces/mapping_dataprep.json` (hand-translation of
+//! the matchID dataprep `.deces_index.yml`: `store.preload`, `geo_point`
+//! fields, `index_prefixes` date fields). Documents are purely synthetic
+//! deces-shaped (no real data), and `_bulk` bodies of 500 docs with
+//! explicit `_id` are driven through
+//! `surch_api::bulk::bulk_state_handler`.
 
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
@@ -16,7 +21,32 @@ use surch_api::index::create_index_handler;
 use surch_api::state::AppState;
 
 const MAPPING_REAL: &str = include_str!("../../../../tests/matchid_compat/deces/mapping_real.json");
+const MAPPING_DATAPREP: &str =
+    include_str!("../../../../tests/matchid_compat/deces/mapping_dataprep.json");
 const INDEX_NAME: &str = "deces";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum MappingChoice {
+    #[default]
+    Real,
+    Dataprep,
+}
+
+impl MappingChoice {
+    fn body(self) -> &'static str {
+        match self {
+            Self::Real => MAPPING_REAL,
+            Self::Dataprep => MAPPING_DATAPREP,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Real => "real",
+            Self::Dataprep => "dataprep",
+        }
+    }
+}
 
 const LAST_NAMES: &[&str] = &[
     "MARTIN",
@@ -69,6 +99,7 @@ struct Config {
     writers: Vec<usize>,
     dup_pcts: Vec<usize>,
     data_dir: Option<PathBuf>,
+    mapping: MappingChoice,
 }
 
 impl Default for Config {
@@ -80,6 +111,7 @@ impl Default for Config {
             writers: vec![1, 8, 30],
             dup_pcts: vec![0, 10],
             data_dir: None,
+            mapping: MappingChoice::default(),
         }
     }
 }
@@ -121,9 +153,17 @@ fn parse_args() -> Config {
                 i += 1;
                 cfg.data_dir = Some(PathBuf::from(&args[i]));
             }
+            "--mapping" => {
+                i += 1;
+                cfg.mapping = match args[i].as_str() {
+                    "real" => MappingChoice::Real,
+                    "dataprep" => MappingChoice::Dataprep,
+                    other => panic!("unknown --mapping value: {other} (expected real|dataprep)"),
+                };
+            }
             "--help" | "-h" => {
                 println!(
-                    "Usage: bulk_bench [--docs N] [--dup-docs N] [--batch-size B] [--writers 1,8,30] [--dup-pct 0,10] [--data-dir PATH]"
+                    "Usage: bulk_bench [--docs N] [--dup-docs N] [--batch-size B] [--writers 1,8,30] [--dup-pct 0,10] [--data-dir PATH] [--mapping real|dataprep]"
                 );
                 std::process::exit(0);
             }
@@ -152,7 +192,12 @@ impl Rng {
     }
 }
 
-fn build_batches(total_docs: usize, batch_size: usize, dup_pct: usize) -> Vec<String> {
+fn build_batches(
+    total_docs: usize,
+    batch_size: usize,
+    dup_pct: usize,
+    mapping: MappingChoice,
+) -> Vec<String> {
     let num_batches = total_docs.div_ceil(batch_size);
     let mut batches = Vec::with_capacity(num_batches);
     let mut rng = Rng(0xDECE_5EED_0000_0001 ^ (dup_pct as u64));
@@ -194,10 +239,18 @@ fn build_batches(total_docs: usize, batch_size: usize, dup_pct: usize) -> Vec<St
             let date_n = format!("{birth_year:04}{birth_month:02}{birth_day:02}");
             let date_d = format!("{death_year:04}{death_month:02}{death_day:02}");
 
+            // Synthetic coordinates near the chosen communes (no real
+            // data): plausible mainland-France lat/lon pairs derived from
+            // the doc sequence.
+            let lat_n = 42.0 + (seq % 900) as f64 / 100.0;
+            let lon_n = -4.0 + ((seq / 7) % 800) as f64 / 100.0;
+            let lat_d = 43.0 + ((seq / 3) % 700) as f64 / 100.0;
+            let lon_d = 1.0 + ((seq / 11) % 600) as f64 / 100.0;
+
             body.push_str(&format!(
                 "{{\"index\":{{\"_index\":\"{INDEX_NAME}\",\"_id\":\"{uid}\"}}}}\n"
             ));
-            body.push_str(&format!(
+            let mut doc = format!(
                 "{{\"UID\":\"{uid}\",\"SOURCE\":\"synthetic\",\"SOURCE_LINE\":{seq},\
                  \"NOM\":\"{nom}\",\"PRENOM\":\"{p1}\",\"PRENOMS\":[\"{p1}\",\"{p2}\"],\
                  \"PRENOM_NOM\":\"{p1} {nom}\",\"PRENOMS_NOM\":\"{p1} {p2} {nom}\",\
@@ -208,8 +261,33 @@ fn build_batches(total_docs: usize, batch_size: usize, dup_pct: usize) -> Vec<St
                  \"DATE_DECES\":\"{date_d}\",\"DATE_DECES_NORM\":\"{date_d}\",\"AGE_DECES\":{age},\
                  \"COMMUNE_DECES\":\"{cd}\",\"CODE_INSEE_DECES\":\"{insee_d}\",\
                  \"CODE_POSTAL_DECES\":\"{cp_d}\",\"DEPARTEMENT_DECES\":\"{dept_d}\",\
-                 \"PAYS_DECES\":\"FRANCE\"}}\n"
-            ));
+                 \"PAYS_DECES\":\"FRANCE\""
+            );
+            if mapping == MappingChoice::Dataprep {
+                // Every field the dataprep mapping indexes that the base
+                // document above does not already carry. Geo points
+                // alternate between the `"lat,lon"` string form and the
+                // `{"lat":..,"lon":..}` object form; the historique codes
+                // reuse plausible synthetic INSEE codes.
+                let geopoint_n = if seq.is_multiple_of(2) {
+                    format!("\"{lat_n:.2},{lon_n:.2}\"")
+                } else {
+                    format!("{{\"lat\":{lat_n:.2},\"lon\":{lon_n:.2}}}")
+                };
+                let geopoint_d = if seq.is_multiple_of(2) {
+                    format!("{{\"lat\":{lat_d:.2},\"lon\":{lon_d:.2}}}")
+                } else {
+                    format!("\"{lat_d:.2},{lon_d:.2}\"")
+                };
+                doc.push_str(&format!(
+                    ",\"CODE_INSEE_NAISSANCE_HISTORIQUE\":\"{insee_n}\",\
+                     \"GEOPOINT_NAISSANCE\":{geopoint_n},\
+                     \"CODE_INSEE_DECES_HISTORIQUE\":\"{insee_d}\",\
+                     \"GEOPOINT_DECES\":{geopoint_d}"
+                ));
+            }
+            doc.push_str("}\n");
+            body.push_str(&doc);
         }
         batches.push(body);
     }
@@ -297,6 +375,7 @@ async fn run_scenario(
     total_docs: usize,
     batches: Arc<Vec<String>>,
     data_dir: Option<&FsPath>,
+    mapping: MappingChoice,
 ) {
     let scenario_label = format!("w{writers}-dup{dup_pct}");
     let scenario_dir = data_dir.map(|root| prepare_scenario_dir(root, &scenario_label));
@@ -311,7 +390,7 @@ async fn run_scenario(
     let create_resp = create_index_handler(
         State(state.clone()),
         Path(INDEX_NAME.to_owned()),
-        MAPPING_REAL.to_owned(),
+        mapping.body().to_owned(),
     )
     .await
     .into_response();
@@ -401,13 +480,14 @@ async fn run_scenario(
 async fn main() {
     let cfg = parse_args();
     println!(
-        "bulk_bench: docs={} dup_docs={} batch_size={} writers={:?} dup_pcts={:?} data_dir={:?}",
+        "bulk_bench: docs={} dup_docs={} batch_size={} writers={:?} dup_pcts={:?} data_dir={:?} mapping={}",
         cfg.docs,
         cfg.dup_docs.unwrap_or(cfg.docs),
         cfg.batch_size,
         cfg.writers,
         cfg.dup_pcts,
-        cfg.data_dir
+        cfg.data_dir,
+        cfg.mapping.as_str()
     );
     print_env_report(cfg.data_dir.as_deref());
     println!(
@@ -435,7 +515,12 @@ async fn main() {
         } else {
             cfg.docs
         };
-        let batches = Arc::new(build_batches(total_docs, cfg.batch_size, dup_pct));
+        let batches = Arc::new(build_batches(
+            total_docs,
+            cfg.batch_size,
+            dup_pct,
+            cfg.mapping,
+        ));
         for &writers in &cfg.writers {
             run_scenario(
                 writers,
@@ -443,6 +528,7 @@ async fn main() {
                 total_docs,
                 Arc::clone(&batches),
                 cfg.data_dir.as_deref(),
+                cfg.mapping,
             )
             .await;
         }
