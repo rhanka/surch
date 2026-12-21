@@ -3441,44 +3441,11 @@ impl<'a> FieldScoringStats<'a> {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TermScoringStats {
-    pub doc_freq: u64,
-    /// Sorted ascending by `doc_id`.
-    pub term_freq_by_doc_id: Vec<(u32, u64)>,
-    /// Per-block stats aligned with `term_freq_by_doc_id.chunks(128)` —
-    /// computed once at `PostingsBuilder::build()` time and copied here
-    /// when the scoring context is built, so `maxscore_match` does not
-    /// have to re-iterate the postings to recompute the per-block max
-    /// term frequency at every query.
-    pub block_metas: Vec<BlockMeta>,
-}
-
-impl TermScoringStats {
-    pub fn term_freq(&self, doc_id: u32) -> u64 {
-        self.term_freq_by_doc_id
-            .binary_search_by_key(&doc_id, |(id, _)| *id)
-            .ok()
-            .map(|idx| self.term_freq_by_doc_id[idx].1)
-            .unwrap_or(0)
-    }
-
-    pub fn max_term_freq(&self) -> u64 {
-        self.term_freq_by_doc_id
-            .iter()
-            .map(|(_, tf)| *tf)
-            .max()
-            .unwrap_or(0)
-    }
-}
-
-/// Zero-copy borrowed counterpart of [`TermScoringStats`] (optimisation
-/// #7). A [`TermScoringStats`] copies the whole posting list into an owned
-/// `Vec<(u32, u64)>` (widening `freq` `u32` → `u64`) and clones the
-/// `block_metas` on every query for every distinct token. The scoring hot
-/// path does not need owned data — it only reads it while the single
-/// search read guard (optimisation #8) is held. `TermScoringView` borrows
-/// the live `doc_ids` / `freqs` SoA slices (Lot C Phase 1 levier 5:
+/// Zero-copy borrowed term stats (optimisation #7). Borrows the postings +
+/// block metas directly from the live term dictionary instead of copying
+/// them into owned `Vec`s. The scoring hot path only reads them while the
+/// single search read guard (optimisation #8) is held. `TermScoringView`
+/// borrows the live `doc_ids` / `freqs` SoA slices (Lot C Phase 1 levier 5:
 /// `surch_index::postings::PostingsList::doc_ids` / `::freqs`) and the
 /// [`BlockMeta`] slice straight out of the in-memory term dictionary,
 /// eliminating both per-token allocations.
@@ -3486,11 +3453,8 @@ impl TermScoringStats {
 /// Parity: the postings come from the `TermDictionary` in ascending
 /// `doc_id` order with exactly one `(doc_id, freq)` pair per
 /// `(doc_id, field, term)` triple (the `analyzed_terms` invariant in
-/// `DocumentIndex::add_validated_document`). So these borrowed slices are
-/// element-for-element the same sequence the owned `term_freq_by_doc_id`
-/// held, only with `freq` kept as `u32` (widened to `u64` at the exact
-/// points the scorer consumes it). `doc_freq` equals `doc_ids.len()`,
-/// matching the owned struct's `term_freq_by_doc_id.len()`.
+/// `DocumentIndex::add_validated_document`). `doc_freq` equals
+/// `doc_ids.len()` (one posting per doc).
 #[derive(Clone, Copy, Debug)]
 pub struct TermScoringView<'a> {
     pub doc_freq: u64,
@@ -3505,8 +3469,7 @@ pub struct TermScoringView<'a> {
 
 impl<'a> TermScoringView<'a> {
     /// Empty view (term absent / field unknown). `doc_freq == 0` so the
-    /// scorer skips it exactly as it skipped the default
-    /// [`TermScoringStats`].
+    /// scorer skips it.
     pub fn empty() -> Self {
         Self {
             doc_freq: 0,
@@ -3517,8 +3480,7 @@ impl<'a> TermScoringView<'a> {
     }
 
     /// Term frequency for `doc_id`, or 0 when the doc is absent. Binary
-    /// search over the ascending-`doc_id` channel — identical lookup
-    /// semantics to [`TermScoringStats::term_freq`], widening the stored
+    /// search over the ascending-`doc_id` channel, widening the stored
     /// `u32` freq to `u64`.
     pub fn term_freq(&self, doc_id: u32) -> u64 {
         self.doc_ids
@@ -3529,7 +3491,6 @@ impl<'a> TermScoringView<'a> {
     }
 
     /// Greatest term frequency across the postings (widened to `u64`).
-    /// Matches [`TermScoringStats::max_term_freq`].
     pub fn max_term_freq(&self) -> u64 {
         self.freqs
             .iter()
@@ -5034,77 +4995,15 @@ impl InMemoryIndex {
         })
     }
 
-    fn term_scoring_stats(&self, field: &str, term: &str) -> TermScoringStats {
-        // Postings come from `TermDictionary` in ascending `doc_id` order
-        // (see `PostingsBuilder::build`), so a single pass produces a sorted
-        // accumulator without re-sorting. The same-doc merge below (tail
-        // check) is now a pure defensive no-op: `PostingsBuilder::build()`'s
-        // `dedup_merge_postings` already guarantees at most one posting per
-        // `(field, term, doc_id)` — a multi-valued source field used to be
-        // able to violate that (several array values sharing a doc_id, each
-        // `add`-ed separately) before that fix. Kept here as
-        // belt-and-suspenders in case a future caller bypasses the builder.
-        let mut term_freq_by_doc_id: Vec<(u32, u64)> = Vec::new();
-        for posting in self.index.postings(field, term).into_iter().flatten() {
-            let freq = u64::from(posting.freq);
-            match term_freq_by_doc_id.last_mut() {
-                Some((id, current)) if *id == posting.doc_id => {
-                    *current += freq;
-                }
-                _ => term_freq_by_doc_id.push((posting.doc_id, freq)),
-            }
-        }
-
-        // Pre-built per-block stats live next to the postings in
-        // `DocumentIndex` (FST-indexed parallel `Vec<Vec<BlockMeta>>`).
-        // We copy the slice into the scoring stats so the scoring loop
-        // does not have to keep a reference into the index — and so
-        // the data path matches the on-disk codec we're building
-        // toward, where these metas live in their own block.
-        //
-        // The 128-block alignment between `block_metas` (built from raw
-        // postings) and `term_freq_by_doc_id.chunks(128)` (built here)
-        // relies on the `PostingsBuilder::build()` invariant: a given
-        // `(doc_id, field, term)` triple produces exactly one posting
-        // (`dedup_merge_postings` merges any multi-valued-field run before
-        // the block metas are computed), so the merge branch above is a
-        // defensive no-op and both Vecs have the same length. The
-        // `debug_assert_eq!` below catches a regression as soon as it
-        // happens.
-        let block_metas = self
-            .index
-            .block_metas(field, term)
-            .map(<[BlockMeta]>::to_vec)
-            .unwrap_or_default();
-        debug_assert_eq!(
-            block_metas.len(),
-            term_freq_by_doc_id.len().div_ceil(128),
-            "block_metas alignment with term_freq_by_doc_id chunks broken \
-             (field={field}, term={term}, postings={}, metas={})",
-            term_freq_by_doc_id.len(),
-            block_metas.len(),
-        );
-
-        TermScoringStats {
-            doc_freq: term_freq_by_doc_id.len() as u64,
-            term_freq_by_doc_id,
-            block_metas,
-        }
-    }
-
     /// Zero-copy borrowed term stats (optimisation #7). Returns a
     /// [`TermScoringView`] that borrows the postings + block metas
-    /// directly from the term dictionary instead of copying them into
-    /// owned `Vec`s like [`Self::term_scoring_stats`] does.
+    /// directly from the term dictionary.
     ///
-    /// Parity with the owned path: `doc_freq` is `postings.len()` (one
-    /// posting per `(doc_id, field, term)` triple — see the invariant
-    /// documented on `term_scoring_stats`), so it equals the owned
-    /// struct's `term_freq_by_doc_id.len()`. The `debug_assert_eq!`
-    /// mirrors the owned path's block-meta alignment guard so a codec
+    /// `doc_freq` is `postings.len()` (one posting per `(doc_id, field,
+    /// term)` triple — the `analyzed_terms` invariant). The
+    /// `debug_assert_eq!` guards block-meta alignment so a codec
     /// regression is caught in debug builds. An absent field/term yields
-    /// an empty view (`doc_freq == 0`), exactly like the default
-    /// `TermScoringStats`.
+    /// an empty view (`doc_freq == 0`).
     fn term_scoring_view(&self, field: &str, term: &str) -> TermScoringView<'_> {
         match self.index.postings_with_block_metas(field, term) {
             Some(list) => {
@@ -6030,8 +5929,8 @@ impl InMemoryIndex {
 ///
 /// Because it is a plain borrow of the live index, the term-stats lookups
 /// it exposes ([`Self::term_scoring_view`]) hand out zero-copy
-/// [`TermScoringView`]s (optimisation #7) instead of the owned
-/// [`TermScoringStats`] copies the lock-per-token path produced.
+/// [`TermScoringView`]s (optimisation #7) borrowed from the live term
+/// dictionary.
 pub struct IndexReader<'a> {
     index: &'a str,
     data: &'a InMemoryIndex,
@@ -6100,9 +5999,8 @@ impl<'a> IndexReader<'a> {
         self.data.field_scoring_stats(field)
     }
 
-    /// Zero-copy borrowed term stats (optimisation #7). Equivalent data to
-    /// [`AppState::term_scoring_stats`] but borrowed from the live term
-    /// dictionary instead of copied into owned `Vec`s.
+    /// Zero-copy borrowed term stats (optimisation #7), borrowed from the
+    /// live term dictionary.
     pub fn term_scoring_view(&self, field: &str, term: &str) -> TermScoringView<'a> {
         self.data.term_scoring_view(field, term)
     }
@@ -10692,22 +10590,6 @@ impl AppState {
             return vec![None; public_ids.len()];
         };
         public_ids.iter().map(|id| data.resolve_uid(id)).collect()
-    }
-
-    pub fn term_scoring_stats(&self, index: &str, field: &str, term: &str) -> TermScoringStats {
-        // Lot 1.6: scoring stats read `block_metas` + `postings` from
-        // the FST; rebuild before snapshotting if writes are pending.
-        self.ensure_terms_ready(index);
-        let store = self
-            .store
-            .read()
-            .expect("in-memory API state lock should not be poisoned");
-        store
-            .indices
-            .get(index)
-            .map_or_else(TermScoringStats::default, |data| {
-                data.term_scoring_stats(field, term)
-            })
     }
 
     /// Optimisation #7 + #8: run `f` against a single scoped read guard.
