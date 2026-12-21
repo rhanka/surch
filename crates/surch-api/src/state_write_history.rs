@@ -624,7 +624,10 @@ fn set_test_now_ms(now: u64) {
     TEST_NOW_MS.with(|cell| cell.set(now));
 }
 
-fn now_ms() -> u64 {
+/// Lot M2: the sequencer captures `now` once per operation and logs it in
+/// the generation's [`HistoryOp`] for exact replay at publish; the serial
+/// `record_*` delegations keep reading it here.
+pub(super) fn now_ms() -> u64 {
     #[cfg(test)]
     if let Ok(pinned) = TEST_NOW_MS.try_with(|cell| cell.get()) {
         if pinned != 0 {
