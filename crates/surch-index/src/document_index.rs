@@ -3364,6 +3364,61 @@ impl DocumentIndex {
         self.has_tombstones
     }
 
+    /// Whether any tombstone is waiting in the overlay to be folded into a
+    /// segment's `live_docs` on merge or persist.
+    pub fn has_pending_tombstones(&self) -> bool {
+        !self.pending_tombstones.is_empty()
+    }
+
+    /// Folds `pending_tombstones` into each affected segment's `live_docs`
+    /// bitset and returns the segment indices whose `.seg` file must be
+    /// rewritten by [`Self::persist_segments_dirty`].
+    ///
+    /// For any segment referenced by a scroll reader or a `Weak` inside
+    /// `SegmentPersistCache`, `Arc::make_mut` forks a new `Arc<Segment>`
+    /// (preserving the old snapshot and missing the cache naturally). The
+    /// returned index list additionally guarantees a cache bypass even if a
+    /// segment was uniquely owned and mutated in place.
+    pub fn fold_pending_tombstones(&mut self) -> Vec<usize> {
+        if self.pending_tombstones.is_empty() {
+            return Vec::new();
+        }
+        let pending = std::mem::take(&mut self.pending_tombstones);
+        let dead: Vec<u32> = pending.iter().collect();
+        let mut dirty = Vec::new();
+        let mut cursor = 0usize;
+        for (seg_idx, segment) in self.segments.iter_mut().enumerate() {
+            let lo = segment.doc_base;
+            let hi = if segment.doc_count == 0 {
+                self.next_doc_id_hint
+            } else {
+                lo.saturating_add(segment.doc_count)
+            };
+            while cursor < dead.len() && dead[cursor] < lo {
+                cursor += 1;
+            }
+            let start = cursor;
+            while cursor < dead.len() && dead[cursor] < hi {
+                cursor += 1;
+            }
+            if start == cursor {
+                continue;
+            }
+            let seg_mut = Arc::make_mut(segment);
+            let mut changed = false;
+            for &global_id in &dead[start..cursor] {
+                if seg_mut.live_docs.remove(global_id - lo) {
+                    changed = true;
+                }
+            }
+            if changed {
+                dirty.push(seg_idx);
+            }
+        }
+        self.recompute_has_tombstones();
+        dirty
+    }
+
     #[inline]
     fn live_filter(&self, segment_idx: usize) -> LiveFilter<'_> {
         let segment = &self.segments[segment_idx];

@@ -11188,6 +11188,7 @@ impl InMemoryIndex {
         // data directory).
         let pending = self.index.merge_pending()
             || self.index.terms_dirty()
+            || self.index.has_pending_tombstones()
             || !self.forward_dirty.is_empty()
             || !self.reverse_dirty.is_empty()
             || !self.documents_dirty.is_empty()
@@ -11256,10 +11257,20 @@ impl InMemoryIndex {
             }
         }
 
-        // 2. Sealed segments (only the ones not already on disk).
-        let (segments, segment_cache) =
-            self.index
-                .persist_segments(&dir, &state.segment_cache, &mut state.next_file_id)?;
+        // 2. Fold pending tombstones into segment live_docs, disarming the
+        //    SegmentPersistCache identity trap so modified `.seg` files are
+        //    always rewritten before manifest commit.
+        let dirty_segments = if self.index.has_pending_tombstones() {
+            Arc::make_mut(&mut self.index).fold_pending_tombstones()
+        } else {
+            Vec::new()
+        };
+        let (segments, segment_cache) = self.index.persist_segments_dirty(
+            &dir,
+            &state.segment_cache,
+            &mut state.next_file_id,
+            &dirty_segments,
+        )?;
 
         // 3. Dense id maps, rewritten only when `densify` changed them.
         let ids = match &state.ids {
