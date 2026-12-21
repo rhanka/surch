@@ -684,7 +684,13 @@ async fn scroll_document_refresh_barriers_preserve_write_revisions() {
         .await;
         assert_eq!(page["hits"], search["hits"]);
         if seq == 3 {
-            assert_eq!(page["hits"]["hits"][0]["_source"]["name"], "new");
+            let updated = page["hits"]["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|h| h["_id"] == "1")
+                .expect("doc 1 present after update");
+            assert_eq!(updated["_source"]["name"], "new");
         }
     }
     call(
