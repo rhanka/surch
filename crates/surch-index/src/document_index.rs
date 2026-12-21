@@ -2604,6 +2604,22 @@ impl DocumentIndex {
         self.segments.len()
     }
 
+    /// Lot M2: number of segments holding data — the raw count minus
+    /// the trailing empty active segment the generation publish path
+    /// maintains (`doc_count == 0`, no live docs). A fresh or
+    /// never-written index still reports `1` (its sole segment).
+    pub fn data_segment_count(&self) -> usize {
+        let mut count = self.segments.len();
+        if count > 1 {
+            if let Some(last) = self.segments.last() {
+                if last.doc_count == 0 && last.live_docs.is_empty() {
+                    count -= 1;
+                }
+            }
+        }
+        count
+    }
+
     /// Plan segments S2: read-only handle on the currently active
     /// (last) segment — the immutable counterpart of [`Self::segment_mut`].
     fn active_segment(&self) -> &Segment {
