@@ -614,6 +614,28 @@ impl DocumentIndex {
     /// the error; earlier collapsed runs stand and their overlay bits
     /// clear only once the whole publish merge succeeds.
     pub fn merge_on_publish(&mut self) -> std::result::Result<(), super::MergeError> {
+        // Pin safety: an M2 scroll pin holds its own forked segment
+        // vector (the publish `Arc::make_mut` cloned the directory), so
+        // splicing shared segment `Arc`s out of the WRITER's vector
+        // cannot disturb the pin's snapshot — merges may replace
+        // pinned segments freely and fanout stays bounded. The bound
+        // below only mirrors the cascade's own `scroll_base` rule for
+        // direct-API users of `resume_after_scroll`, whose delta-read
+        // machinery (`scroll_overflow_run`) DOES depend on segment
+        // identity after the base.
+        let min_start = self.scroll_base.map_or(0, |base| {
+            base + self.segments[base..]
+                .iter()
+                .rposition(|segment| Arc::strong_count(segment) > 1)
+                .map_or(0, |index| index + 1)
+        });
+        self.merge_on_publish_bounded(min_start)
+    }
+
+    fn merge_on_publish_bounded(
+        &mut self,
+        min_start: usize,
+    ) -> std::result::Result<(), super::MergeError> {
         let floor_docs = self.resolved_merge_floor_docs();
         // The fan-in reversibility flag (`0`/`1` = merging disabled)
         // disables the floor collapse too, exactly as it disables the
@@ -623,12 +645,12 @@ impl DocumentIndex {
         if floor_docs > 0 && merging_enabled && self.merge_retry.is_none() {
             loop {
                 let end = self.segments.len().saturating_sub(1);
-                if end < 2 {
+                if end.saturating_sub(min_start) < 2 {
                     break;
                 }
                 let mut start = end;
                 let mut total: u64 = 0;
-                while start > 0 {
+                while start > min_start {
                     let docs = u64::from(self.segments[start - 1].doc_count);
                     if docs == 0 || (docs >= floor_docs && start < end) {
                         break;

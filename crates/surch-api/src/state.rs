@@ -7851,7 +7851,7 @@ impl AppState {
         store
             .indices
             .get(index)
-            .map_or(1, |data| data.index.segment_count())
+            .map_or(1, |data| data.index.data_segment_count())
     }
 
     /// Lot M2: publish the unpublished generation on the named index
@@ -11327,14 +11327,14 @@ impl AppState {
                 .store
                 .read()
                 .expect("in-memory API state lock should not be poisoned");
-            if store
-                .indices
-                .get(index)
-                .is_some_and(|data| data.index.terms_dirty())
-            {
-                // A write landed between the materialisation above and this
-                // guard: its rebuild emptied the dictionary. Drop the guard
-                // and materialise again.
+            if store.indices.get(index).is_some_and(|data| {
+                // Lot M2: the stale window is a write sequenced after the
+                // publish above — the published dictionary lags the
+                // realtime state (`terms_dirty` is kept for direct
+                // `DocumentIndex` users; the published index itself is
+                // never dirty). Drop the guard and publish again.
+                data.index.terms_dirty() || !data.generation_is_empty()
+            }) {
                 drop(store);
                 continue;
             }
@@ -11365,12 +11365,10 @@ impl AppState {
             index: index.to_owned(),
             id,
         }]);
-        // Lot B deletes no longer mark `terms_dirty`; trigger a rebuild in
-        // this test hook so the dirty-dictionary retry window stays covered.
-        let mut store = self.write_store_for([index]);
-        if let Some(data) = store.indices.get_mut(index) {
-            data.rebuild_index();
-        }
+        // Lot M2: the delete stays sequenced in the unpublished
+        // generation, which is exactly the stale window the reader
+        // loop now retries on (publish on the next round). Arming N
+        // victims therefore exhausts N rounds, as before.
     }
 
     /// Approximate memory usage for `index`. Returns `None` when the
@@ -13346,7 +13344,10 @@ mod write_store_for_tests {
                 "only append the new slot"
             );
             assert_eq!(old.index.terms_build_count(), build + 1);
-            assert!(new.index.shares_segments());
+            // Lot M2: merge-on-publish may replace the pinned base
+            // segment in the writer's vector (the pin keeps its own
+            // forked vector — asserted intact through the view below);
+            // segment sharing is no longer the invariant.
             assert_eq!(Arc::strong_count(&new.index), 1);
         }
         drop(pinned);
@@ -13551,7 +13552,9 @@ mod write_store_for_tests {
                 let data = &store.indices["docs"];
                 assert!(data.index.segment_count() <= 18, "cycle {n}");
                 if n == 8 && !pin_every_generation {
-                    assert_eq!(data.index.segment_count(), 3, "merge the private tail");
+                    // Lot M2: merge-on-publish collapses base + tail into
+                    // one sealed segment (+ trailing empty active).
+                    assert_eq!(data.index.segment_count(), 2, "merge the private tail");
                 }
                 assert!(data.index.prefix_layer_count() <= 17, "cycle {n}");
                 assert!(data.dense.frozen.len() <= 16, "cycle {n}");
@@ -13601,10 +13604,20 @@ mod write_store_for_tests {
             let store = app.store.read().unwrap();
             let data = &store.indices["docs"];
             assert!(!data.index.terms_dirty());
-            assert!(data.index.postings_builder_bytes() > 0);
+            // Lot M2: the published builder is never written; the
+            // writer's accumulating bytes live in the generation slot.
+            assert_eq!(data.index.postings_builder_bytes(), 0);
             assert_eq!(data.index.terms_build_count(), 1);
         }
         app.apply_document_writes(vec![put("2", "second")]);
+        {
+            let store = app.store.read().unwrap();
+            let data = &store.indices["docs"];
+            assert!(
+                data.current.slot.memory_bytes() > 0,
+                "the unpublished generation holds the new write"
+            );
+        }
         app.refresh_index("docs").unwrap();
         app.apply_document_writes(vec![put("1", "new"), put("3", "third")]);
         assert_eq!(app.documents_for_term("docs", "name", "new"), ["1"]);
@@ -13782,7 +13795,8 @@ mod write_store_for_tests {
                 .auto_commit_idle_small_indices(&mut previous, 100)
                 .is_empty());
         }
-        assert_eq!(app.index_segment_count(index), 5);
+        // Lot M2: data segments only (4 sealed + trailing empty active).
+        assert_eq!(app.index_segment_count(index), 4);
         assert_eq!(hits(&app), [0]);
         assert_eq!(std::fs::read(&manifest).unwrap(), before);
         drop(app);
@@ -13997,6 +14011,141 @@ mod publication_tests {
         });
     }
 
+    /// T-crash (M2, `.design-review.md` §5): a crash with an unpublished
+    /// generation — even one a search already published in RAM — loses
+    /// exactly the uncommitted operations; the reopened state is the
+    /// last MANIFEST commit with its sequence counter intact. The
+    /// `m2-committed` cut (refresh persisted the generation) survives.
+    #[test]
+    fn m2_generation_crash() {
+        if let Some(root) = std::env::var_os("SURCH_TEST_DATA_DIR") {
+            let step = std::env::var("SURCH_TEST_CRASH_AT").unwrap_or_default();
+            let app = AppState::open_with_data_dir(std::path::Path::new(&root)).unwrap();
+            app.create_index("docs", None, json!({}), BTreeMap::new());
+            app.apply_document_writes(vec![
+                DocumentWriteOperation::Index {
+                    index: "docs".into(),
+                    id: "a".into(),
+                    source: json!({"body": "alpha original"}),
+                },
+                DocumentWriteOperation::Index {
+                    index: "docs".into(),
+                    id: "b".into(),
+                    source: json!({"body": "bravo"}),
+                },
+            ]);
+            app.refresh_index("docs").unwrap();
+            let results = app.apply_document_writes(vec![
+                DocumentWriteOperation::Index {
+                    index: "docs".into(),
+                    id: "a".into(),
+                    source: json!({"body": "alpha changed"}),
+                },
+                DocumentWriteOperation::Delete {
+                    index: "docs".into(),
+                    id: "b".into(),
+                },
+                DocumentWriteOperation::Index {
+                    index: "docs".into(),
+                    id: "d".into(),
+                    source: json!({"body": "delta"}),
+                },
+            ]);
+            for (result, (seq_no, version)) in results.iter().zip([(2, 2), (3, 2), (4, 1)]) {
+                let DocumentWriteResult::Applied { revision, .. } = result else {
+                    panic!("{result:?}");
+                };
+                assert_eq!(*revision, DocumentRevision { seq_no, version });
+            }
+            // A search publishes the generation in RAM (no persist).
+            assert_eq!(app.documents_for_term("docs", "body", "changed"), ["a"]);
+            if step == "m2-committed" {
+                app.apply_document_writes(vec![DocumentWriteOperation::Index {
+                    index: "docs".into(),
+                    id: "e".into(),
+                    source: json!({"body": "echo"}),
+                }]);
+                app.refresh_index("docs").unwrap();
+                crash_at("m2-committed");
+                unreachable!();
+            }
+            app.apply_document_writes(vec![DocumentWriteOperation::Index {
+                index: "docs".into(),
+                id: "e".into(),
+                source: json!({"body": "echo"}),
+            }]);
+            crash_at("m2-unpublished");
+            unreachable!();
+        }
+        crash_and_reopen("m2_generation_crash", "m2-unpublished", |app| {
+            assert_eq!(app.count("docs"), 2);
+            assert_eq!(
+                app.get_document_with_revision("docs", "a"),
+                Some((
+                    json!({"body": "alpha original"}),
+                    DocumentRevision {
+                        seq_no: 0,
+                        version: 1
+                    }
+                ))
+            );
+            assert_eq!(
+                app.get_document_with_revision("docs", "b"),
+                Some((
+                    json!({"body": "bravo"}),
+                    DocumentRevision {
+                        seq_no: 1,
+                        version: 1
+                    }
+                ))
+            );
+            assert!(app.get_document("docs", "d").is_none());
+            assert!(app.get_document("docs", "e").is_none());
+            // The committed sequence counter survived: the next write
+            // continues at seq_no 2 (no replay divergence leaked).
+            app.index_document("docs", "a", json!({"body": "alpha again"}));
+            assert_eq!(
+                app.get_document_with_revision("docs", "a").unwrap().1,
+                DocumentRevision {
+                    seq_no: 2,
+                    version: 2
+                }
+            );
+        });
+        crash_and_reopen("m2_generation_crash", "m2-committed", |app| {
+            assert_eq!(app.count("docs"), 3);
+            assert_eq!(
+                app.get_document_with_revision("docs", "a"),
+                Some((
+                    json!({"body": "alpha changed"}),
+                    DocumentRevision {
+                        seq_no: 2,
+                        version: 2
+                    }
+                ))
+            );
+            assert!(app.get_document("docs", "b").is_none());
+            assert_eq!(
+                app.get_document_with_revision("docs", "e"),
+                Some((
+                    json!({"body": "echo"}),
+                    DocumentRevision {
+                        seq_no: 5,
+                        version: 1
+                    }
+                ))
+            );
+            app.index_document("docs", "a", json!({"body": "alpha third"}));
+            assert_eq!(
+                app.get_document_with_revision("docs", "a").unwrap().1,
+                DocumentRevision {
+                    seq_no: 6,
+                    version: 3
+                }
+            );
+        });
+    }
+
     #[test]
     fn remove_index_crash() {
         if let Some(root) = std::env::var_os("SURCH_TEST_DATA_DIR") {
@@ -14068,6 +14217,110 @@ mod publication_tests {
                 assert_eq!(app.document_count("new"), 1);
             });
         }
+    }
+
+    /// T-diff (M2, `.design-review.md` §5 invariant): the published
+    /// state after each publish equals the serial engine after the
+    /// same op prefix, at the same cuts. Side A sequences into
+    /// generations and publishes only on read (`ensure_terms_ready`);
+    /// side B finalizes (publish + densify) after every op — the
+    /// Lot-C serial materialize-everywhere shape. Per-op write results
+    /// (revisions), realtime GETs, counts, and published term hits
+    /// must agree at every cut, including delete→recreate version
+    /// continuation inside one unpublished generation.
+    #[test]
+    fn t_diff_serial_published_state_matches_serial_engine() {
+        let mut rng: u64 = 0x7D1F_5EED_0003;
+        let mut next_rand = move || {
+            rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        let key_space = 24usize;
+        let terms = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"];
+        let mut script: Vec<DocumentWriteOperation> = Vec::new();
+        for step in 0..400usize {
+            let id = format!("k{}", next_rand() as usize % key_space);
+            let body = format!(
+                "{} {} {}",
+                terms[next_rand() as usize % terms.len()],
+                terms[next_rand() as usize % terms.len()],
+                step
+            );
+            let op = match next_rand() % 100 {
+                0..=54 => DocumentWriteOperation::Index {
+                    index: "docs".into(),
+                    id,
+                    source: json!({ "body": body }),
+                },
+                55..=69 => DocumentWriteOperation::Create {
+                    index: "docs".into(),
+                    id,
+                    source: json!({ "body": body }),
+                },
+                70..=84 => DocumentWriteOperation::Delete {
+                    index: "docs".into(),
+                    id,
+                },
+                _ => DocumentWriteOperation::Update {
+                    index: "docs".into(),
+                    id,
+                    change: DocumentUpdate {
+                        doc: json!({ "body": body }).as_object().unwrap().clone(),
+                        upsert: None,
+                        doc_as_upsert: false,
+                        detect_noop: true,
+                    },
+                },
+            };
+            script.push(op);
+        }
+
+        let gen = AppState::default();
+        let serial = AppState::default();
+        for app in [&gen, &serial] {
+            app.create_index("docs", None, json!({}), BTreeMap::new());
+        }
+        for (step, op) in script.iter().enumerate() {
+            let result_gen = gen.apply_document_writes(vec![op.clone()]);
+            let result_serial = serial.apply_document_writes(vec![op.clone()]);
+            assert_eq!(
+                result_gen, result_serial,
+                "step {step}: write result diverged"
+            );
+            serial.refresh_index("docs").unwrap();
+
+            assert_eq!(
+                gen.count("docs"),
+                serial.count("docs"),
+                "step {step}: count"
+            );
+            for k in 0..key_space {
+                let id = format!("k{k}");
+                assert_eq!(
+                    gen.get_document_with_revision("docs", &id),
+                    serial.get_document_with_revision("docs", &id),
+                    "step {step}: realtime get {id}"
+                );
+            }
+            // Published cut: A's search-triggered publish must expose
+            // exactly B's finalized state.
+            gen.ensure_terms_ready("docs");
+            for term in terms {
+                assert_eq!(
+                    gen.documents_for_term("docs", "body", term),
+                    serial.documents_for_term("docs", "body", term),
+                    "step {step}: term hits {term}"
+                );
+            }
+        }
+        assert_eq!(
+            gen.documents("docs"),
+            serial.documents("docs"),
+            "final documents listing diverged"
+        );
     }
 
     #[test]

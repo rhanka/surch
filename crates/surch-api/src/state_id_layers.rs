@@ -1408,8 +1408,10 @@ mod tests {
                 live_idx.delete_document_deferred(&id, d);
             }
         }
-        base_idx.densify().expect("seed densify");
-        live_idx.densify().expect("live seed densify");
+        base_idx.finalize_terms_for_refresh().expect("seed densify");
+        live_idx
+            .finalize_terms_for_refresh()
+            .expect("live seed densify");
         let dense_live = u64::from(base_idx.live_count);
         let dense_base = Arc::clone(&base_idx.dense);
 
