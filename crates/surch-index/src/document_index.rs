@@ -571,8 +571,9 @@ pub struct DocumentIndex {
     /// layout). **S2** (budget-triggered flush, [`Self::maybe_flush_by_budget`],
     /// and `_refresh`, [`Self::materialize_terms_and_finalize_postings`])
     /// can genuinely append more — `segments.len()` stays `1` forever
-    /// only while `SURCH_FLUSH_BUDGET_BYTES` is unset (the S1
-    /// reversibility flag).
+    /// only while the flush budget is disabled (explicit
+    /// `SURCH_FLUSH_BUDGET_BYTES=0`, the S1 reversibility flag; unset
+    /// now defaults to 256 MiB).
     ///
     /// Every eager write (`merge_analyzed`) mutates the ACTIVE segment
     /// (`segments.last()`) in place via `Arc::make_mut` (never clones:
@@ -1279,10 +1280,31 @@ impl Default for DocumentIndex {
     }
 }
 
+/// Code default for the flush-by-budget threshold (256 MiB), applied
+/// when `SURCH_FLUSH_BUDGET_BYTES` is unset or unparseable so bounded
+/// memory no longer depends on the deployment env.
+const DEFAULT_FLUSH_BUDGET_BYTES: u64 = 268_435_456;
+
+/// Pure env-value resolution for [`flush_budget_bytes`]: unset, empty,
+/// or unparseable yields [`DEFAULT_FLUSH_BUDGET_BYTES`]; an explicit
+/// `"0"` disables the budget (`None`, the S1 reversibility flag); any
+/// other value is used as-is.
+fn flush_budget_bytes_from(value: Option<&str>) -> Option<u64> {
+    match value
+        .map(str::trim)
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        Some(0) => None,
+        Some(bytes) => Some(bytes),
+        None => Some(DEFAULT_FLUSH_BUDGET_BYTES),
+    }
+}
+
 /// Plan segments S2: env-configured flush-by-budget threshold in bytes,
 /// read ONCE per process (mirrors [`crate::postings::postings_disk_enabled`]'s
-/// established `OnceLock` pattern). `None` when unset, empty, `"0"`, or
-/// unparseable — the S1 reversibility flag: with no budget configured,
+/// established `OnceLock` pattern). Defaults to
+/// [`DEFAULT_FLUSH_BUDGET_BYTES`] (256 MiB) when unset; an explicit `"0"`
+/// disables the budget — the S1 reversibility flag: with no budget,
 /// [`DocumentIndex::maybe_flush_by_budget`] is always a no-op and
 /// `_refresh` never seals a new segment either, so `DocumentIndex` stays
 /// forever mono-segment, bit-identical to before this feature existed.
@@ -1292,10 +1314,7 @@ static FLUSH_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 fn flush_budget_bytes() -> Option<u64> {
     static BUDGET: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *BUDGET.get_or_init(|| {
-        std::env::var("SURCH_FLUSH_BUDGET_BYTES")
-            .ok()
-            .and_then(|value| value.trim().parse::<u64>().ok())
-            .filter(|&bytes| bytes > 0)
+        flush_budget_bytes_from(std::env::var("SURCH_FLUSH_BUDGET_BYTES").ok().as_deref())
     })
 }
 
@@ -2980,8 +2999,9 @@ impl DocumentIndex {
     /// (`surch-api::InMemoryIndex::append_to_index`) — NEVER from the
     /// `rebuild_index()` replay path, which must always reproduce a
     /// mono-segment index (tombstone reclamation lands in S4). No-op
-    /// (and therefore free — a single `OnceLock` read) when
-    /// `SURCH_FLUSH_BUDGET_BYTES` is unset/0, the S1 reversibility flag.
+    /// (and therefore free — a single `OnceLock` read) when the flush
+    /// budget is disabled (`SURCH_FLUSH_BUDGET_BYTES=0`, the S1
+    /// reversibility flag).
     pub fn maybe_flush_by_budget(&mut self) -> MergeResult<()> {
         // A dirty scroll can freeze a delta without an explicit refresh.
         if self
@@ -3291,13 +3311,15 @@ impl DocumentIndex {
     /// d'interning des sub-fields — voir `SubfieldColumn::finalize` pour
     /// la preuve qu'il est sans danger de le vider ici, write-only,
     /// toujours repeuple depuis zero par le prochain write via
-    /// `clear()`). Si le budget de flush est CONFIGURE
-    /// (`SURCH_FLUSH_BUDGET_BYTES`), `_refresh` referme EN PLUS la
-    /// génération courante comme un segment scellé de plus (même
-    /// mécanique que [`Self::maybe_flush_by_budget`]) — "un segment de
-    /// plus par refresh". Budget non configuré (flag de réversibilité
-    /// S1) : ce scellement reste EXACTEMENT l'ancien comportement,
-    /// remplace `segments[0]` en place, pour toujours mono-segment.
+    /// `clear()`). Si le budget de flush est actif
+    /// (`SURCH_FLUSH_BUDGET_BYTES`, défaut code 256 MiB quand unset),
+    /// `_refresh` referme EN PLUS la génération courante comme un
+    /// segment scellé de plus (même mécanique que
+    /// [`Self::maybe_flush_by_budget`]) — "un segment de plus par
+    /// refresh". Budget désactivé (`SURCH_FLUSH_BUDGET_BYTES=0`, flag
+    /// de réversibilité S1) : ce scellement reste EXACTEMENT l'ancien
+    /// comportement, remplace `segments[0]` en place, pour toujours
+    /// mono-segment.
     ///
     /// Plan segments S3 : lance ENSUITE la politique de merge tiered
     /// ([`Self::maybe_merge_after_seal`]) — no-op quand
@@ -3692,8 +3714,8 @@ impl DocumentIndex {
     /// zero-copy RAM path, so reusing it also routes multi-segment
     /// queries through that same owned/merged fallback with ZERO changes
     /// to those call sites — see the design's S2 read-path note. With
-    /// exactly one segment (the S1 case, forever true while
-    /// `SURCH_FLUSH_BUDGET_BYTES` is unset) this reduces to that
+    /// exactly one segment (the S1 case, forever true while the flush
+    /// budget is disabled with `SURCH_FLUSH_BUDGET_BYTES=0`) this reduces to that
     /// segment's own flag, bit-identical to before this refactor.
     pub fn postings_disk_backed(&self) -> bool {
         self.segments.len() > 1 || self.has_tombstones || self.segment().terms.disk_backed()
@@ -7708,6 +7730,33 @@ mod tests {
             Some("dupont")
         );
         assert_eq!(index.subfield_value("NOM.raw", 1).as_deref(), Some("dupre"));
+    }
+
+    #[test]
+    fn flush_budget_env_resolution_defaults_and_disables() {
+        // Unset (and unparseable) yields the code default (256 MiB).
+        assert_eq!(
+            flush_budget_bytes_from(None),
+            Some(DEFAULT_FLUSH_BUDGET_BYTES)
+        );
+        assert_eq!(DEFAULT_FLUSH_BUDGET_BYTES, 268_435_456);
+        assert_eq!(
+            flush_budget_bytes_from(Some("")),
+            Some(DEFAULT_FLUSH_BUDGET_BYTES)
+        );
+        assert_eq!(
+            flush_budget_bytes_from(Some("not-a-number")),
+            Some(DEFAULT_FLUSH_BUDGET_BYTES)
+        );
+        // An explicit `0` disables the budget.
+        assert_eq!(flush_budget_bytes_from(Some("0")), None);
+        assert_eq!(flush_budget_bytes_from(Some(" 0 ")), None);
+        // An explicit value is used as-is.
+        assert_eq!(flush_budget_bytes_from(Some("1024")), Some(1024));
+        assert_eq!(
+            flush_budget_bytes_from(Some("268435456")),
+            Some(268_435_456)
+        );
     }
 
     #[test]
