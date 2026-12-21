@@ -63,7 +63,7 @@ only downgrade path is a logical snapshot / re-ingest into a fresh index.
 See `docs/ops/persistence.md` ("Downgrade safety").
 
 ### Lot 4 — Commit scaling, budget defaults, and admission (gated on Lot 2/3 measurements)
-- [ ] Code defaults for `SURCH_FLUSH_BUDGET_BYTES` (256 MiB) and `SURCH_DENSIFY_BUDGET_DOCS` (500 k–1 M), with `0` still disabling.
+- [x] Code defaults for `SURCH_FLUSH_BUDGET_BYTES` (256 MiB) and `SURCH_DENSIFY_BUDGET_DOCS` (500 k–1 M), with `0` still disabling.
 - [ ] Off-lock seal/densify handoff or tuned budgets based on measured tail spikes.
 - [ ] Per-index writer lock without changing NRT/refresh visibility semantics.
 - [ ] Queueing bounded bulk admission modeled on `search_executor` (429 only past a hard bound and after verifying dataprep retry handling).
