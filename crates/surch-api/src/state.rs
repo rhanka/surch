@@ -3544,7 +3544,7 @@ impl InMemoryIndex {
 
     fn upsert_document(&mut self, id: &str, source: Value) {
         let existing = self.resolve_uid(id);
-        let (doc_id, _) = self.upsert_document_deferred(id, source, existing);
+        let (doc_id, _) = self.upsert_document_deferred(id, &source, existing);
         if existing.is_none() {
             if let Err(error) = self.append_to_index(&[doc_id]) {
                 tracing::warn!(%error, "compaction deferred");
@@ -3630,7 +3630,7 @@ impl InMemoryIndex {
     fn upsert_document_deferred(
         &mut self,
         id: &str,
-        source: Value,
+        source: &Value,
         existing: Option<u32>,
     ) -> (u32, DocumentRevision) {
         // `mmap M1` + option B : on serialise puis on append au segment
@@ -3660,9 +3660,9 @@ impl InMemoryIndex {
         // pour P1 ; P2/P3 ajoutent une compaction segments). En pratique
         // le bulk matchID est append-only par construction, donc zero
         // orphelin.
-        Arc::make_mut(&mut self.mapping).ensure_fields(&source);
+        Arc::make_mut(&mut self.mapping).ensure_fields(source);
         let serialized =
-            serde_json::to_vec(&source).expect("a validated _source serialises to JSON");
+            serde_json::to_vec(source).expect("a validated _source serialises to JSON");
         let blob = store_source_bytes(&mut self.source_store, &serialized, source_write_mode());
 
         if let Some(doc_id) = existing {
@@ -3950,6 +3950,35 @@ impl InMemoryIndex {
             .collect::<Vec<_>>();
         drop(tracker);
         self.value_kinds = value_kinds.into();
+        self.finish_append(documents)
+    }
+
+    /// Bulk Lot 1: incremental append consuming fields and value kinds
+    /// already extracted from the in-hand `Value` right after each doc's
+    /// `ensure_fields`, avoiding the `pread` + JSON re-parse detour.
+    fn append_prepared_to_index(
+        &mut self,
+        documents: Vec<(u32, Vec<(String, String)>)>,
+        value_kinds: Option<doc_values::FieldValueKinds>,
+    ) -> Result<(), RefreshError> {
+        if documents.is_empty() {
+            return Ok(());
+        }
+        self.scroll_generation = Arc::default();
+        if self.terms_finalized || self.index.active_segment_shared() {
+            Arc::make_mut(&mut self.index).resume_after_scroll();
+            self.terms_finalized = false;
+        }
+        if let Some(value_kinds) = value_kinds {
+            self.value_kinds = value_kinds.into();
+        }
+        self.finish_append(documents)
+    }
+
+    fn finish_append(
+        &mut self,
+        documents: Vec<(u32, Vec<(String, String)>)>,
+    ) -> Result<(), RefreshError> {
         // Lot 1.6: defer the FST rebuild on the bulk hot path. Reads
         // arriving between two `_bulk` POSTs go through
         // `AppState::ensure_terms_ready`, which materializes lazily.
@@ -7864,12 +7893,17 @@ impl AppState {
             }
         }
         let mut touched = BTreeSet::new();
+        struct PreparedBatchDocs {
+            documents: Vec<(u32, Vec<(String, String)>)>,
+            value_kinds: Option<doc_values::FieldValueKinds>,
+            tracker: Option<doc_values::OwnedKindTracker>,
+        }
         // Track A `wp-a-perf-followups.md` Lot 1: bulk batches that only
         // insert fresh doc ids skip the cumulative `rebuild_index()` via
-        // `append_to_index`. Any update of an existing id or any delete
-        // forces the full rebuild because the term dictionary cannot
+        // `append_prepared_to_index`. Any update of an existing id or any
+        // delete forces the full rebuild because the term dictionary cannot
         // detach old postings incrementally today.
-        let mut new_doc_ids_per_index: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+        let mut prepared_per_index: BTreeMap<String, PreparedBatchDocs> = BTreeMap::new();
         let mut needs_full_rebuild: BTreeSet<String> = BTreeSet::new();
         let mut results = Vec::with_capacity(operations.len());
 
@@ -7930,6 +7964,7 @@ impl AppState {
                         data.delete_document_deferred(&id, doc_id);
                         touched.insert(index.clone());
                         needs_full_rebuild.insert(index.clone());
+                        prepared_per_index.remove(&index);
                         DocumentWriteOutcome::Deleted
                     } else {
                         DocumentWriteOutcome::NotFound
@@ -8020,16 +8055,41 @@ impl AppState {
             } else {
                 source
             };
-            let (doc_id, revision) = data.upsert_document_deferred(&id, source, existing);
+            let (doc_id, revision) = data.upsert_document_deferred(&id, &source, existing);
             touched.insert(index.clone());
             let outcome = if existing.is_some() {
                 needs_full_rebuild.insert(index.clone());
+                prepared_per_index.remove(&index);
                 DocumentWriteOutcome::Updated
             } else {
-                new_doc_ids_per_index
-                    .entry(index.clone())
-                    .or_default()
-                    .push(doc_id);
+                if !needs_full_rebuild.contains(&index) {
+                    let prepared = prepared_per_index.entry(index.clone()).or_insert_with(|| {
+                        PreparedBatchDocs {
+                            documents: Vec::new(),
+                            value_kinds: None,
+                            tracker: None,
+                        }
+                    });
+                    let field_count = data.mapping.fields().count();
+                    if prepared
+                        .tracker
+                        .as_ref()
+                        .is_none_or(|t| !t.matches_field_count(field_count))
+                    {
+                        let tracker = doc_values::OwnedKindTracker::new(&data.mapping);
+                        if !tracker.is_empty() && prepared.value_kinds.is_none() {
+                            prepared.value_kinds = Some((*data.value_kinds).clone());
+                        }
+                        prepared.tracker = Some(tracker);
+                    }
+                    if let (Some(tracker), Some(value_kinds)) =
+                        (prepared.tracker.as_ref(), prepared.value_kinds.as_mut())
+                    {
+                        tracker.classify_into(&source, value_kinds);
+                    }
+                    let fields = indexed_fields_for_document(&source, &data.mapping);
+                    prepared.documents.push((doc_id, fields));
+                }
                 DocumentWriteOutcome::Created
             };
             results.push(DocumentWriteResult::Applied {
@@ -8044,8 +8104,10 @@ impl AppState {
             if let Some(data) = store.indices.get_mut(index) {
                 if needs_full_rebuild.contains(index) {
                     data.rebuild_index();
-                } else if let Some(new_ids) = new_doc_ids_per_index.get(index) {
-                    if let Err(error) = data.append_to_index(new_ids) {
+                } else if let Some(prepared) = prepared_per_index.remove(index) {
+                    if let Err(error) =
+                        data.append_prepared_to_index(prepared.documents, prepared.value_kinds)
+                    {
                         // The inserts are live in their original segments.
                         // Report the failed compaction separately from writes.
                         tracing::warn!(%index, %error, "bulk compaction deferred");

@@ -6,6 +6,7 @@ use axum::{
 };
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::time::Instant;
 use thiserror::Error;
 
@@ -143,7 +144,16 @@ pub fn build_bulk_response(
     operations: &[BulkItemParseResult],
     took: u64,
 ) -> Result<BulkResponse, OpenSearchError> {
-    let (items, errors) = apply_bulk_operations(&AppState::default(), operations, false)?;
+    let state = AppState::default();
+    let doc_type = state.document_type();
+    let owned: Vec<Result<BulkOperation, BulkResponseItem>> = operations
+        .iter()
+        .map(|item| match item {
+            Ok(operation) => Ok(operation.clone()),
+            Err(parse_error) => Err(bulk_response_item_for_parse_error(parse_error, doc_type)),
+        })
+        .collect();
+    let (items, errors) = apply_bulk_operations(&state, owned, false)?;
     Ok(BulkResponse {
         took,
         errors,
@@ -158,8 +168,12 @@ pub async fn bulk_state_handler(
     body: String,
 ) -> impl IntoResponse {
     let started_at = Instant::now();
+    let doc_type = state.document_type();
     match require_any_valid_operation(parse_bulk_ndjson(&body)) {
-        Ok(operations) => bulk_response(&state, &operations, started_at, query.as_deref()),
+        Ok(operations) => {
+            let operations = into_owned_or_response_error(operations, doc_type);
+            bulk_response(state, operations, started_at, query.as_deref()).await
+        }
         Err(error) => bulk_parse_error_response(error),
     }
 }
@@ -176,16 +190,20 @@ pub async fn index_bulk_state_handler(
     }
 
     let started_at = Instant::now();
+    let doc_type = state.document_type();
     match require_any_valid_operation(parse_bulk_ndjson(&body)) {
         Ok(operations) => {
-            let operations: Vec<BulkItemParseResult> = operations
+            let operations = operations
                 .into_iter()
-                .map(|operation| {
-                    operation.map(|operation| apply_default_index(&operation, Some(index.as_str())))
+                .map(|operation| match operation {
+                    Ok(operation) => Ok(apply_default_index(operation, Some(index.as_str()))),
+                    Err(parse_error) => {
+                        Err(bulk_response_item_for_parse_error(&parse_error, doc_type))
+                    }
                 })
                 .collect();
 
-            bulk_response(&state, &operations, started_at, query.as_deref())
+            bulk_response(state, operations, started_at, query.as_deref()).await
         }
         Err(error) => bulk_parse_error_response(error),
     }
@@ -202,12 +220,26 @@ pub async fn bulk_handler(body: String) -> impl IntoResponse {
     }
 }
 
+fn into_owned_or_response_error(
+    operations: Vec<BulkItemParseResult>,
+    doc_type: Option<&'static str>,
+) -> Vec<Result<BulkOperation, BulkResponseItem>> {
+    operations
+        .into_iter()
+        .map(|item| match item {
+            Ok(operation) => Ok(operation),
+            Err(parse_error) => Err(bulk_response_item_for_parse_error(&parse_error, doc_type)),
+        })
+        .collect()
+}
+
 /// Answer one parsed body: a request-shape rejection rejects the whole bulk
 /// (`BulkRequest.validate`), everything the dispatch reports per item keeps
-/// its own status in a 200 response.
-fn bulk_response(
-    state: &AppState,
-    operations: &[BulkItemParseResult],
+/// its own status in a 200 response. Runs the bulk apply on Tokio's blocking
+/// pool so HTTP I/O workers remain responsive during write-lock contention.
+async fn bulk_response(
+    state: AppState,
+    operations: Vec<Result<BulkOperation, BulkResponseItem>>,
     started_at: Instant,
     query: Option<&str>,
 ) -> Response {
@@ -215,8 +247,11 @@ fn bulk_response(
         Ok(refresh) => refresh,
         Err(error) => return error.into_response(),
     };
-    match apply_bulk_operations(state, operations, refresh) {
-        Ok((items, errors)) => (
+    let result =
+        tokio::task::spawn_blocking(move || apply_bulk_operations(&state, operations, refresh))
+            .await;
+    match result {
+        Ok(Ok((items, errors))) => (
             StatusCode::OK,
             Json(BulkResponse {
                 took: started_at.elapsed().as_millis() as u64,
@@ -225,13 +260,17 @@ fn bulk_response(
             }),
         )
             .into_response(),
-        Err(error) => error.into_response(),
+        Ok(Err(error)) => error.into_response(),
+        Err(join_error) => {
+            tracing::error!(target: "surch_api", error = %join_error, "bulk blocking task failed");
+            OpenSearchError::internal_server_error().into_response()
+        }
     }
 }
 
 fn apply_bulk_operations(
     state: &AppState,
-    operations: &[BulkItemParseResult],
+    operations: Vec<Result<BulkOperation, BulkResponseItem>>,
     refresh: bool,
 ) -> Result<(Vec<BulkResponseItem>, bool), OpenSearchError> {
     let prepared = prepare_bulk_items(state, operations)?;
@@ -306,16 +345,16 @@ struct PreparedBulkItem {
 /// One `_bulk` item resolved against its action line and body, before its
 /// write target is looked up: enough to validate the request shape of the
 /// whole body without touching the store.
-struct BulkItemRequest<'a> {
+struct BulkItemRequest {
     kind: BulkActionKind,
-    index: Option<&'a str>,
-    id: Option<&'a str>,
+    index: Option<String>,
+    id: Option<String>,
     parameters: WriteParameters,
-    source: Option<&'a Value>,
+    source: Option<Value>,
     change: Option<DocumentUpdate>,
 }
 
-impl BulkItemRequest<'_> {
+impl BulkItemRequest {
     /// The request shape Elasticsearch validates for this action. An `index`
     /// item without an id is dispatched as a create with a generated id, and
     /// a create has no document to compare a condition with
@@ -340,13 +379,14 @@ impl BulkItemRequest<'_> {
 /// status, and a genuine revision conflict stays the shard's 409.
 fn prepare_bulk_items(
     state: &AppState,
-    operations: &[BulkItemParseResult],
+    operations: Vec<Result<BulkOperation, BulkResponseItem>>,
 ) -> Result<Vec<Result<PreparedBulkItem, BulkResponseItem>>, OpenSearchError> {
     let mut requests = Vec::with_capacity(operations.len());
     let mut errors = Vec::new();
+    let doc_type = state.document_type();
     for item in operations {
         match item {
-            Ok(operation) => match resolve_bulk_request(operation, state.document_type()) {
+            Ok(operation) => match resolve_bulk_request(operation, doc_type) {
                 Ok(request) => {
                     errors.extend(validation_errors(
                         request.validation_kind(),
@@ -358,22 +398,18 @@ fn prepare_bulk_items(
                 }
                 Err(item) => requests.push(Err(item)),
             },
-            Err(parse_error) => {
-                requests.push(Err(bulk_response_item_for_parse_error(
-                    parse_error,
-                    state.document_type(),
-                )));
-            }
+            Err(item) => requests.push(Err(item)),
         }
     }
     if !errors.is_empty() {
         return Err(validation_error(&errors));
     }
 
+    let mut target_cache: HashMap<String, Result<String, String>> = HashMap::new();
     Ok(requests
         .into_iter()
         .map(|request| match request {
-            Ok(request) => dispatch_bulk_request(state, request),
+            Ok(request) => dispatch_bulk_request(state, request, &mut target_cache),
             Err(item) => Err(item),
         })
         .collect())
@@ -382,81 +418,56 @@ fn prepare_bulk_items(
 /// Resolve one parsed operation into the request it describes: its write
 /// parameters, and for an `_update` the parsed body (the only action whose
 /// body can still make the request shape invalid).
-fn resolve_bulk_request<'a>(
-    operation: &'a BulkOperation,
+fn resolve_bulk_request(
+    operation: BulkOperation,
     doc_type: Option<&'static str>,
-) -> Result<BulkItemRequest<'a>, BulkResponseItem> {
-    let (kind, index, id, parameters, source) = match operation {
+) -> Result<BulkItemRequest, BulkResponseItem> {
+    let (kind, index, id, mut parameters, source) = match operation {
         BulkOperation::Index {
             index,
             id,
             source,
             parameters,
-        } => (
-            BulkActionKind::Index,
-            index.as_deref(),
-            id.as_deref(),
-            parameters,
-            Some(source),
-        ),
+        } => (BulkActionKind::Index, index, id, parameters, Some(source)),
         BulkOperation::Create {
             index,
             id,
             source,
             parameters,
-        } => (
-            BulkActionKind::Create,
-            index.as_deref(),
-            id.as_deref(),
-            parameters,
-            Some(source),
-        ),
+        } => (BulkActionKind::Create, index, id, parameters, Some(source)),
         BulkOperation::Delete {
             index,
             id,
             parameters,
-        } => (
-            BulkActionKind::Delete,
-            index.as_deref(),
-            id.as_deref(),
-            parameters,
-            None,
-        ),
+        } => (BulkActionKind::Delete, index, id, parameters, None),
         BulkOperation::Update {
             index,
             id,
             source,
             parameters,
-        } => (
-            BulkActionKind::Update,
-            index.as_deref(),
-            id.as_deref(),
-            parameters,
-            Some(source),
-        ),
+        } => (BulkActionKind::Update, index, id, parameters, Some(source)),
     };
 
-    let mut parameters = parameters.clone();
-    let change = match (kind, source) {
-        (BulkActionKind::Update, Some(source)) => match parse_document_update(source.clone()) {
+    let (source, change) = match (kind, source) {
+        (BulkActionKind::Update, Some(source)) => match parse_document_update(source) {
             Ok((change, body_condition)) => {
                 // An `_update` body may carry the compare-and-set pair too,
                 // after the action line (`UpdateRequest.PARSER`).
                 parameters.condition = parameters.condition.overridden_by(body_condition);
-                Some(change)
+                (None, Some(change))
             }
             Err(reason) => {
                 return Err(kind.wrap(item_status_with_error(
                     doc_type,
-                    index,
-                    id,
+                    index.as_deref(),
+                    id.as_deref(),
                     400,
                     "parsing_exception",
                     &reason,
                 )));
             }
         },
-        _ => None,
+        (_, source) => (source, None),
     };
 
     Ok(BulkItemRequest {
@@ -474,7 +485,8 @@ fn resolve_bulk_request<'a>(
 /// ones Elasticsearch reports per item.
 fn dispatch_bulk_request(
     state: &AppState,
-    request: BulkItemRequest<'_>,
+    request: BulkItemRequest,
+    target_cache: &mut HashMap<String, Result<String, String>>,
 ) -> Result<PreparedBulkItem, BulkResponseItem> {
     let BulkItemRequest {
         kind,
@@ -484,34 +496,25 @@ fn dispatch_bulk_request(
         source,
         change,
     } = request;
-    let index = resolve_bulk_target(state, index, id).map_err(|status| kind.wrap(status))?;
+    let index = resolve_bulk_target(state, index.as_deref(), id.as_deref(), target_cache)
+        .map_err(|status| kind.wrap(status))?;
     let condition = parameters.condition.required();
     let operation = match (kind, source, id) {
         (BulkActionKind::Index | BulkActionKind::Create, Some(source), None) => {
-            DocumentWriteOperation::CreateWithGeneratedId {
-                index,
-                source: source.clone(),
-            }
+            DocumentWriteOperation::CreateWithGeneratedId { index, source }
         }
-        (BulkActionKind::Index, Some(source), Some(id)) => DocumentWriteOperation::Index {
+        (BulkActionKind::Index, Some(source), Some(id)) => {
+            DocumentWriteOperation::Index { index, id, source }
+        }
+        (BulkActionKind::Create, Some(source), Some(id)) => {
+            DocumentWriteOperation::Create { index, id, source }
+        }
+        (BulkActionKind::Update, None, Some(id)) => DocumentWriteOperation::Update {
             index,
-            id: id.to_owned(),
-            source: source.clone(),
-        },
-        (BulkActionKind::Create, Some(source), Some(id)) => DocumentWriteOperation::Create {
-            index,
-            id: id.to_owned(),
-            source: source.clone(),
-        },
-        (BulkActionKind::Update, Some(_), Some(id)) => DocumentWriteOperation::Update {
-            index,
-            id: id.to_owned(),
+            id,
             change: change.expect("a dispatched update item carries its parsed body"),
         },
-        (BulkActionKind::Delete, None, Some(id)) => DocumentWriteOperation::Delete {
-            index,
-            id: id.to_owned(),
-        },
+        (BulkActionKind::Delete, None, Some(id)) => DocumentWriteOperation::Delete { index, id },
         _ => unreachable!(
             "request validation rejects every item without the id or body its action needs"
         ),
@@ -528,6 +531,7 @@ fn resolve_bulk_target(
     state: &AppState,
     index: Option<&str>,
     id: Option<&str>,
+    target_cache: &mut HashMap<String, Result<String, String>>,
 ) -> Result<String, BulkItemStatus> {
     let Some(index) = index else {
         return Err(item_status_with_error(
@@ -539,16 +543,23 @@ fn resolve_bulk_target(
             "missing _index in bulk operation metadata",
         ));
     };
-    state.resolve_write_target(index).map_err(|reason| {
-        item_status_with_error(
+    let resolved = if let Some(cached) = target_cache.get(index) {
+        cached
+    } else {
+        let lookup = state.resolve_write_target(index);
+        target_cache.entry(index.to_owned()).or_insert(lookup)
+    };
+    match resolved {
+        Ok(target) => Ok(target.clone()),
+        Err(reason) => Err(item_status_with_error(
             state.document_type(),
             Some(index),
             id,
             400,
             "illegal_argument_exception",
-            &reason,
-        )
-    })
+            reason,
+        )),
+    }
 }
 
 fn bulk_item_from_write_result(
@@ -622,8 +633,8 @@ fn bulk_response_item_for_parse_error(
     }
 }
 
-fn apply_default_index(operation: &BulkOperation, default_index: Option<&str>) -> BulkOperation {
-    let index = |index: &Option<String>| index.clone().or_else(|| default_index.map(str::to_owned));
+fn apply_default_index(operation: BulkOperation, default_index: Option<&str>) -> BulkOperation {
+    let index = |index: Option<String>| index.or_else(|| default_index.map(str::to_owned));
     match operation {
         BulkOperation::Index {
             index: target,
@@ -632,9 +643,9 @@ fn apply_default_index(operation: &BulkOperation, default_index: Option<&str>) -
             parameters,
         } => BulkOperation::Index {
             index: index(target),
-            id: id.clone(),
-            source: source.clone(),
-            parameters: parameters.clone(),
+            id,
+            source,
+            parameters,
         },
         BulkOperation::Create {
             index: target,
@@ -643,9 +654,9 @@ fn apply_default_index(operation: &BulkOperation, default_index: Option<&str>) -
             parameters,
         } => BulkOperation::Create {
             index: index(target),
-            id: id.clone(),
-            source: source.clone(),
-            parameters: parameters.clone(),
+            id,
+            source,
+            parameters,
         },
         BulkOperation::Delete {
             index: target,
@@ -653,8 +664,8 @@ fn apply_default_index(operation: &BulkOperation, default_index: Option<&str>) -
             parameters,
         } => BulkOperation::Delete {
             index: index(target),
-            id: id.clone(),
-            parameters: parameters.clone(),
+            id,
+            parameters,
         },
         BulkOperation::Update {
             index: target,
@@ -663,9 +674,9 @@ fn apply_default_index(operation: &BulkOperation, default_index: Option<&str>) -
             parameters,
         } => BulkOperation::Update {
             index: index(target),
-            id: id.clone(),
-            source: source.clone(),
-            parameters: parameters.clone(),
+            id,
+            source,
+            parameters,
         },
     }
 }
