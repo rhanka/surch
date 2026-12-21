@@ -1538,35 +1538,61 @@ fn parse_source_blob_profiled(
 /// per budget tranche) than the rare large tiered merge. A future pass
 /// can stream this one too if a concrete corpus proves the memory
 /// transient matters.
+/// Streaming merge-join of the old forward FST with a sorted tranche of
+/// newly minted `(uid, doc_id)` entries, dropping any old entry whose
+/// `doc_id` is in `deleted` and replacing any old entry whose key matches a
+/// new entry (upsert join).
 fn merge_forward_fst(
     old: Option<&Map<Vec<u8>>>,
     new_entries: &[(Arc<str>, u32)],
+    deleted: &HashSet<u32>,
 ) -> Option<Map<Vec<u8>>> {
     if new_entries.is_empty() && old.is_none() {
         return None;
     }
     let mut builder = MapBuilder::memory();
     let mut next_new = 0usize;
+    let mut emitted = 0usize;
     if let Some(old_map) = old {
         let mut stream = old_map.stream();
         while let Some((key, value)) = stream.next() {
             while next_new < new_entries.len() && new_entries[next_new].0.as_bytes() < key {
                 let (uid, doc_id) = &new_entries[next_new];
-                builder.insert(uid.as_bytes(), u64::from(*doc_id)).expect(
-                    "new_entries sorted ascending and disjoint from `old` — \
-                         this key sorts strictly before the old FST's next key",
-                );
+                builder
+                    .insert(uid.as_bytes(), u64::from(*doc_id))
+                    .expect("new_entries sorted ascending");
+                emitted += 1;
                 next_new += 1;
             }
-            builder
-                .insert(key, value)
-                .expect("fst::Map::stream re-emits its own keys in strictly ascending order");
+            if next_new < new_entries.len() && new_entries[next_new].0.as_bytes() == key {
+                debug_assert!(
+                    deleted.contains(&(value as u32)),
+                    "overwritten old doc_id must be marked in deleted_since_dense"
+                );
+                let (uid, doc_id) = &new_entries[next_new];
+                builder
+                    .insert(uid.as_bytes(), u64::from(*doc_id))
+                    .expect("upsert key emitted in ascending order");
+                emitted += 1;
+                next_new += 1;
+                continue;
+            }
+            if !deleted.contains(&(value as u32)) {
+                builder
+                    .insert(key, value)
+                    .expect("fst::Map::stream re-emits its own keys in strictly ascending order");
+                emitted += 1;
+            }
         }
     }
     for (uid, doc_id) in &new_entries[next_new..] {
         builder
             .insert(uid.as_bytes(), u64::from(*doc_id))
-            .expect("new_entries sorted ascending by the caller, disjoint from `old`");
+            .expect("new_entries sorted ascending by the caller");
+        emitted += 1;
+    }
+    if emitted == 0 {
+        return None;
     }
     let bytes = builder
         .into_inner()
@@ -2178,6 +2204,11 @@ impl DenseIdMaps {
             return disk.uid(doc_id).map(std::borrow::Cow::Owned);
         }
         let (chunk, idx) = self.chunk(doc_id);
+        // A zeroed slot marks a doc tombstoned in a prior densify upsert whose
+        // CSR reverse_uids span could not shrink in place.
+        if unpack_document_slot(*chunk.documents.get(idx)?).is_none() {
+            return None;
+        }
         let start = *chunk.reverse_offsets.get(idx)?;
         let end = *chunk.reverse_offsets.get(idx + 1)?;
         if start == end {
@@ -2413,7 +2444,7 @@ impl IdMapRegions {
     }
 
     fn has_uid(&self, doc_id: u32) -> bool {
-        bit_is_set(&self.uid_present, doc_id)
+        bit_is_set(&self.uid_present, doc_id) && bit_is_set(&self.slot_present, doc_id)
     }
 
     fn has_slot(&self, doc_id: u32) -> bool {
@@ -2526,9 +2557,13 @@ impl IdMapRegions {
                 .get(pair[0] as usize..pair[1] as usize)
                 .ok_or_else(invalid)?;
             let present = unpack_document_slot(documents[id]).is_some();
-            if present == uid.is_empty()
+            let has_uid_span = !uid.is_empty();
+            // Densify upsert zeroes `documents[id]` while leaving stale
+            // reverse_uids spans in place, so `!present && has_uid_span` is
+            // valid; a live slot must always have a non-empty uid span.
+            if (present && !has_uid_span)
                 || present != self.has_slot(id as u32)
-                || present != self.has_uid(id as u32)
+                || has_uid_span != bit_is_set(&self.uid_present, id as u32)
             {
                 return Err(invalid());
             }
@@ -3665,33 +3700,31 @@ impl InMemoryIndex {
             serde_json::to_vec(source).expect("a validated _source serialises to JSON");
         let blob = store_source_bytes(&mut self.source_store, &serialized, source_write_mode());
 
-        if let Some(doc_id) = existing {
-            // Update : le `doc_id` ne change JAMAIS, seul le blob
-            // stocke change. Va dans l'overlay dirty que le doc soit deja
-            // densifie (`doc_id < dense.doc_count()`) ou encore frais —
-            // `blob_for_doc_id` regarde `documents_dirty` avant `dense`
-            // dans les deux cas.
-            self.documents_dirty.insert(doc_id, blob);
-            return (doc_id, self.write_history.record_upsert(id, doc_id, true));
-        }
-
-        // Insert frais — un uid jamais vu, OU un uid deja vu mais
-        // supprime depuis (voir `resolve_uid` : un `doc_id` tombstonne
-        // reste tombstonne pour toujours, donc ceci mint TOUJOURS un
-        // `doc_id` neuf, jamais une resurrection de l'ancien).
-        //
-        // Lot C `C2` (mirroir de l'ancien "levier 3") : un SEUL
-        // `Arc<str>` porte l'UID, partage entre `forward_dirty` (clé) et
-        // `reverse_dirty` (valeur) via `Arc::clone` — un seul alloc pour
-        // les deux handles.
+        // Every write (fresh insert or overwrite) mints a new `doc_id`; old
+        // `doc_id`s are never reused and are retracted from dirty overlays or
+        // tombstoned in `deleted_since_dense` so forward/reverse resolution
+        // immediately hides the superseded revision.
         let doc_id = self.next_doc_id;
         self.next_doc_id += 1;
         let uid: Arc<str> = Arc::from(id);
         self.reverse_dirty.insert(doc_id, Arc::clone(&uid));
         self.forward_dirty.insert(uid, doc_id);
         self.documents_dirty.insert(doc_id, blob);
-        self.live_count += 1;
-        (doc_id, self.write_history.record_upsert(id, doc_id, false))
+        if let Some(old_doc_id) = existing {
+            if old_doc_id < self.dense.doc_count() {
+                self.deleted_since_dense.insert(old_doc_id);
+            } else {
+                self.reverse_dirty.remove(&old_doc_id);
+                self.documents_dirty.remove(&old_doc_id);
+            }
+            (
+                doc_id,
+                self.write_history.record_overwrite(id, old_doc_id, doc_id),
+            )
+        } else {
+            self.live_count += 1;
+            (doc_id, self.write_history.record_upsert(id, doc_id, false))
+        }
     }
 
     fn delete_document(&mut self, id: &str) {
@@ -4208,22 +4241,20 @@ impl InMemoryIndex {
         }
 
         let old_boundary = self.dense.doc_count();
-        // Interference = un update OU un delete touchant un doc_id DEJA
-        // densifie (`doc_id < old_boundary`). `deleted_since_dense` ne
-        // contient JAMAIS que de tels doc_id par construction
-        // (`delete_document_deferred` n'y insere que si `doc_id <
-        // self.dense.doc_count()` — un doc frais jamais densifie n'a pas
-        // besoin de tombstone), donc le verifier vide suffit sans avoir
-        // a comparer chaque entree a `old_boundary`. `documents_dirty`,
-        // en revanche, recoit AUSSI les updates de docs frais (pas
-        // encore densifies) — d'ou le scan explicite par seuil.
-        let has_old_interference = !self.deleted_since_dense.is_empty()
+        // With mint-new overwrites, normal writes never touch dirty entries
+        // below `old_boundary`; `deleted_since_dense` is handled directly by
+        // the upsert join and slot-zeroing path below. Fall back to
+        // `densify_full` only if a dirty override violates that invariant.
+        let has_dirty_under_boundary = self
+            .documents_dirty
+            .keys()
+            .any(|&doc_id| doc_id < old_boundary)
             || self
-                .documents_dirty
+                .reverse_dirty
                 .keys()
                 .any(|&doc_id| doc_id < old_boundary);
 
-        if has_old_interference {
+        if has_dirty_under_boundary {
             self.densify_full()?;
         } else {
             // Gaps from create-then-delete are valid only when both
@@ -4459,7 +4490,42 @@ impl InMemoryIndex {
             ));
         }
         let dense = Arc::get_mut(&mut self.dense).expect("exclusive append buffers");
-        let tail = Arc::get_mut(&mut dense.tail).expect("exclusive append tail");
+        // Zero packed slots for tombstoned densified docs, cloning only the
+        // specific chunks that are shared with a pinned scroll reader. Stale
+        // bytes in `reverse_uids` stay unreachable because `DenseIdMaps::uid`
+        // and `IdMapRegions::has_uid` both require a live slot.
+        if !self.deleted_since_dense.is_empty() {
+            let mut dead: Vec<u32> = self.deleted_since_dense.iter().copied().collect();
+            dead.sort_unstable();
+            let tail_start = dense.tail.start;
+            let split = dead.partition_point(|&id| id < tail_start);
+            let (dead_frozen, dead_tail) = dead.split_at(split);
+            if !dead_frozen.is_empty() {
+                let mut i = 0usize;
+                let mut fi = 0usize;
+                while i < dead_frozen.len() {
+                    let id = dead_frozen[i];
+                    debug_assert!(id < old_boundary);
+                    while fi + 1 < dense.frozen.len() && dense.frozen[fi + 1].start <= id {
+                        fi += 1;
+                    }
+                    let chunk = Arc::make_mut(&mut dense.frozen[fi]);
+                    let chunk_end = chunk.start + chunk.documents.len() as u32;
+                    while i < dead_frozen.len() && dead_frozen[i] < chunk_end {
+                        chunk.documents[(dead_frozen[i] - chunk.start) as usize] = 0;
+                        i += 1;
+                    }
+                }
+            }
+            if !dead_tail.is_empty() {
+                let tail = Arc::make_mut(&mut dense.tail);
+                for &old_id in dead_tail {
+                    debug_assert!(old_id < old_boundary);
+                    tail.documents[(old_id - tail_start) as usize] = 0;
+                }
+            }
+        }
+        let tail = Arc::make_mut(&mut dense.tail);
         let mut documents = std::mem::take(&mut tail.documents);
         documents.reserve(tranche_len);
 
@@ -4514,7 +4580,7 @@ impl InMemoryIndex {
             .as_ref()
             .and_then(|p| p.forward.as_ref())
             .or(dense.forward.as_ref());
-        dense.forward = merge_forward_fst(old, &new_entries);
+        dense.forward = merge_forward_fst(old, &new_entries, &self.deleted_since_dense);
         tail.reverse_uids = reverse_uids;
         tail.reverse_offsets = reverse_offsets;
         tail.documents = documents;
@@ -4527,10 +4593,8 @@ impl InMemoryIndex {
         self.reverse_dirty.shrink_to_fit();
         self.documents_dirty.clear();
         self.documents_dirty.shrink_to_fit();
-        debug_assert!(
-            self.deleted_since_dense.is_empty(),
-            "densify_append_only must only run when the caller's interference check found no old tombstone"
-        );
+        self.deleted_since_dense.clear();
+        self.deleted_since_dense.shrink_to_fit();
     }
 
     /// Convertit en bloc tous les `SourceBlob::OnDisk` vivants en
@@ -13337,5 +13401,172 @@ mod publication_tests {
                 assert_eq!(app.document_count("new"), 1);
             });
         }
+    }
+
+    #[test]
+    fn densify_upsert_matches_densify_full_oracle_and_disk_reopen() {
+        let mut rng: u64 = 0xD3A5_1F70_9042_0001;
+        let mut next_rand = || {
+            rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        let mut upsert_idx = InMemoryIndex::new(IndexMapping::default(), json!({}));
+        let mut oracle_idx = InMemoryIndex::new(IndexMapping::default(), json!({}));
+        let key_space = 48usize;
+
+        for step in 0..1_200usize {
+            let id = format!("k{}", next_rand() as usize % key_space);
+            let op = next_rand() % 100;
+            if op < 70 {
+                let doc = json!({ "v": step as u64, "k": id });
+                let e1 = upsert_idx.resolve_uid(&id);
+                let e2 = oracle_idx.resolve_uid(&id);
+                assert_eq!(e1, e2, "step {step} resolve_uid mismatch before upsert");
+                upsert_idx.upsert_document_deferred(&id, &doc, e1);
+                oracle_idx.upsert_document_deferred(&id, &doc, e2);
+            } else {
+                let e1 = upsert_idx.resolve_uid(&id);
+                let e2 = oracle_idx.resolve_uid(&id);
+                assert_eq!(e1, e2, "step {step} resolve_uid mismatch before delete");
+                if let Some(d) = e1 {
+                    upsert_idx.delete_document_deferred(&id, d);
+                    oracle_idx.delete_document_deferred(&id, d);
+                }
+            }
+
+            if step % 23 == 0 {
+                // Upsert path (densify_append_only / upsert join + slot zeroing).
+                upsert_idx.densify().expect("densify upsert");
+                // Oracle path (densify_full from scratch).
+                oracle_idx.source_store.flush_pending_block();
+                if !oracle_idx.forward_dirty.is_empty()
+                    || !oracle_idx.deleted_since_dense.is_empty()
+                    || !oracle_idx.documents_dirty.is_empty()
+                {
+                    oracle_idx.densify_full().expect("densify_full oracle");
+                    oracle_idx.dense_epoch += 1;
+                }
+
+                // Compare forward FST bytes exactly.
+                let f1 = upsert_idx.dense.forward.as_ref().map(|m| m.as_fst().as_bytes());
+                let f2 = oracle_idx.dense.forward.as_ref().map(|m| m.as_fst().as_bytes());
+                assert_eq!(f1, f2, "step {step} forward FST bytes differ");
+                assert_eq!(upsert_idx.live_count, oracle_idx.live_count);
+                assert_eq!(upsert_idx.next_doc_id, oracle_idx.next_doc_id);
+                assert_eq!(upsert_idx.dense.doc_count(), oracle_idx.dense.doc_count());
+
+                // Compare every uid lookup and every doc_id accessor.
+                for k in 0..key_space {
+                    let id = format!("k{k}");
+                    assert_eq!(
+                        upsert_idx.resolve_uid(&id),
+                        oracle_idx.resolve_uid(&id),
+                        "step {step} resolve_uid({id})"
+                    );
+                }
+                for d in 0..upsert_idx.next_doc_id {
+                    assert_eq!(
+                        upsert_idx.uid_for_doc_id(d).as_deref(),
+                        oracle_idx.uid_for_doc_id(d).as_deref(),
+                        "step {step} uid_for_doc_id({d})"
+                    );
+                    assert_eq!(
+                        upsert_idx.is_live_document(d),
+                        oracle_idx.is_live_document(d),
+                        "step {step} is_live_document({d})"
+                    );
+                    let blob_key = |b: Option<SourceBlob>| {
+                        b.map(|blob| match blob {
+                            SourceBlob::OnDisk {
+                                offset,
+                                length,
+                                codec,
+                            } => (offset, length, codec),
+                            SourceBlob::Compressed(_) => unreachable!(),
+                        })
+                    };
+                    assert_eq!(
+                        blob_key(upsert_idx.blob_for_doc_id(d)),
+                        blob_key(oracle_idx.blob_for_doc_id(d)),
+                        "step {step} blob_for_doc_id({d})"
+                    );
+                    assert_eq!(
+                        upsert_idx.dense.has_uid(d),
+                        oracle_idx.dense.has_uid(d),
+                        "step {step} dense.has_uid({d})"
+                    );
+                    assert_eq!(
+                        upsert_idx.dense.has_blob(d),
+                        oracle_idx.dense.has_blob(d),
+                        "step {step} dense.has_blob({d})"
+                    );
+                }
+            }
+        }
+
+        // Persist the upsert-densified id maps (with stale CSR spans and zeroed slots)
+        // and verify disk-backed IdMapRegions decode + accessors + to_heap()!
+        let ids_path = std::env::temp_dir().join(format!(
+            "surch-idmap-upsert-{}.ids",
+            std::process::id()
+        ));
+        upsert_idx.densify().expect("final densify upsert");
+        let mut writer =
+            FramedWriter::create(&ids_path, IDMAP_KIND, 1).expect("create ids file");
+        upsert_idx
+            .encode_id_maps(&mut writer)
+            .expect("encode id maps");
+        writer.finish().expect("finish ids file");
+
+        let mut reader = FramedReader::open(&ids_path, IDMAP_KIND, 1).expect("open ids file");
+        let decoded = decode_id_maps_on_disk(
+            &mut reader,
+            &ids_path,
+            upsert_idx.next_doc_id,
+            &|_| true,
+        )
+        .expect("decode_id_maps_on_disk");
+        assert!(decoded.shape_ok && decoded.slots_ok);
+        for d in 0..upsert_idx.next_doc_id {
+            assert_eq!(
+                decoded.maps.uid(d).as_deref(),
+                upsert_idx.dense.uid(d).as_deref(),
+                "disk uid({d})"
+            );
+            assert_eq!(
+                decoded.maps.has_uid(d),
+                upsert_idx.dense.has_uid(d),
+                "disk has_uid({d})"
+            );
+            assert_eq!(
+                decoded.maps.has_blob(d),
+                upsert_idx.dense.has_blob(d),
+                "disk has_blob({d})"
+            );
+            let blob_key = |b: Option<SourceBlob>| {
+                b.map(|blob| match blob {
+                    SourceBlob::OnDisk {
+                        offset,
+                        length,
+                        codec,
+                    } => (offset, length, codec),
+                    SourceBlob::Compressed(_) => unreachable!(),
+                })
+            };
+            assert_eq!(
+                blob_key(decoded.maps.blob(d)),
+                blob_key(upsert_idx.dense.blob(d)),
+                "disk blob({d})"
+            );
+        }
+        // `to_heap()` must accept stale CSR spans paired with zeroed slots.
+        let disk = decoded.maps.disk.as_ref().expect("disk regions");
+        let (_, _, _, heap_docs) = disk.to_heap().expect("to_heap with stale CSR spans");
+        assert_eq!(heap_docs.len(), upsert_idx.next_doc_id as usize);
+        let _ = std::fs::remove_file(&ids_path);
     }
 }
