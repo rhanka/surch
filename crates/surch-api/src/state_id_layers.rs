@@ -48,6 +48,7 @@ use std::sync::Arc;
 use fst::map::OpBuilder;
 use fst::{Map, MapBuilder, Streamer};
 
+use super::write_history::DocumentRevision;
 use super::{pack_source_blob, unpack_document_slot, DenseIdMaps, IdChunk, SourceBlob};
 
 /// The last state of one `_id` inside one generation.
@@ -79,6 +80,12 @@ pub struct IdLayer {
     pub reverse: Vec<Option<Arc<str>>>,
     /// `doc_id - doc_base` → `_source` handle.
     pub documents: Vec<Option<SourceBlob>>,
+    /// `doc_id - doc_base` → revision decided at sequencing time (lot M2:
+    /// realtime reads and condition checks for unpublished documents read
+    /// it here; the published history carries the same revision after
+    /// publish replay). `None` until [`IdLayerBuilder::record_revision`]
+    /// fills the slot; slots of superseded documents keep their revision.
+    pub revisions: Vec<Option<DocumentRevision>>,
     /// Doc ids killed by the generation, any age, sorted & deduped at freeze.
     pub tombstones: Vec<u32>,
     /// Live-document delta of the generation (+1 per fresh insert, −1 per
@@ -121,6 +128,17 @@ impl IdLayer {
     pub fn has_blob(&self, doc_id: u32) -> bool {
         self.blob(doc_id).is_some()
     }
+
+    /// The revision decided for `doc_id` when this generation minted it.
+    pub fn revision(&self, doc_id: u32) -> Option<DocumentRevision> {
+        if !self.covers(doc_id) {
+            return None;
+        }
+        self.revisions
+            .get((doc_id - self.doc_base) as usize)
+            .copied()
+            .flatten()
+    }
 }
 
 /// The mutable current layer of a writer. Freeze it into an [`IdLayer`] at
@@ -133,6 +151,7 @@ pub struct IdLayerBuilder {
     forward: HashMap<Arc<str>, IdEntry>,
     reverse: Vec<Option<Arc<str>>>,
     documents: Vec<Option<SourceBlob>>,
+    revisions: Vec<Option<DocumentRevision>>,
     tombstones: Vec<u32>,
     live_delta: i64,
 }
@@ -170,6 +189,7 @@ impl IdLayerBuilder {
         if self.reverse.len() <= local {
             self.reverse.resize(local + 1, None);
             self.documents.resize(local + 1, None);
+            self.revisions.resize(local + 1, None);
         }
         self.reverse[local] = Some(Arc::clone(&uid));
         self.documents[local] = Some(blob);
@@ -221,6 +241,30 @@ impl IdLayerBuilder {
         }
     }
 
+    /// Record the revision decided for a document this builder minted.
+    /// Lot M2 sequencing decides the revision first (against the layered
+    /// history view), mints through [`Self::record_upsert`], then fills
+    /// the slot here so realtime reads of the unpublished document see
+    /// the acknowledged `(version, seq_no)` before publish replay.
+    pub fn record_revision(&mut self, doc_id: u32, revision: DocumentRevision) {
+        let local = (doc_id - self.doc_base) as usize;
+        if self.revisions.len() <= local {
+            self.revisions.resize(local + 1, None);
+        }
+        self.revisions[local] = Some(revision);
+    }
+
+    /// The revision recorded for `doc_id` minted by this builder, if any.
+    pub fn revision(&self, doc_id: u32) -> Option<DocumentRevision> {
+        if doc_id < self.doc_base || doc_id >= self.next_doc_id {
+            return None;
+        }
+        self.revisions
+            .get((doc_id - self.doc_base) as usize)
+            .copied()
+            .flatten()
+    }
+
     /// Freeze into an immutable [`IdLayer`]. Tombstones are sorted and
     /// deduplicated; trailing `None` slots beyond `doc_end` are trimmed.
     pub fn freeze(self) -> IdLayer {
@@ -231,8 +275,10 @@ impl IdLayerBuilder {
         let used = (doc_end - self.doc_base) as usize;
         let mut reverse = self.reverse;
         let mut documents = self.documents;
+        let mut revisions = self.revisions;
         reverse.truncate(used);
         documents.truncate(used);
+        revisions.truncate(used);
         IdLayer {
             generation: self.generation,
             doc_base: self.doc_base,
@@ -240,6 +286,7 @@ impl IdLayerBuilder {
             forward: self.forward,
             reverse,
             documents,
+            revisions,
             tombstones,
             live_delta: self.live_delta,
         }
@@ -360,6 +407,39 @@ impl DeadBits {
     pub fn clear(&mut self) {
         self.bits.clear();
         self.count = 0;
+    }
+
+    /// Forget every dead doc id below `boundary` (lot M2 densify: the
+    /// folded dense slots encode those deaths as holes, so the bits have
+    /// done their work). Bits at or above `boundary` — tombstones of the
+    /// still-current generation — survive. Word storage is shrunk from
+    /// the front only logically: fully-below words are zeroed in place
+    /// (doc ids are absolute indices, so no shifting is possible or
+    /// needed), keeping the clear O(words below boundary).
+    pub fn clear_below(&mut self, boundary: u32) {
+        if boundary == 0 || self.bits.is_empty() {
+            return;
+        }
+        let full_words = (boundary as usize) / 64;
+        let mut cleared = 0usize;
+        for word in self.bits.iter_mut().take(full_words) {
+            cleared += word.count_ones() as usize;
+            *word = 0;
+        }
+        let rem = (boundary as usize) % 64;
+        if rem > 0 {
+            if let Some(word) = self.bits.get_mut(full_words) {
+                let mask = (1u64 << rem) - 1;
+                cleared += (*word & mask).count_ones() as usize;
+                *word &= !mask;
+            }
+        }
+        self.count -= cleared.min(self.count);
+    }
+
+    /// Number of backing `u64` words allocated (memory accounting).
+    pub fn word_count(&self) -> usize {
+        self.bits.len()
     }
 
     /// Dead doc ids in ascending order.
