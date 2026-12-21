@@ -678,6 +678,13 @@ pub struct DocumentIndex {
     /// postings/prefix maps may contain dead doc ids). While `false`, every
     /// reader runs its untouched pre-Lot-B fast path.
     has_tombstones: bool,
+    /// Monotonic epoch bumped whenever the set of dead doc ids changes: in
+    /// [`Self::tombstone_docs`] when an id newly becomes dead, and on
+    /// fold/merge-clear of `pending_tombstones`. Readers that snapshot
+    /// postings-derived state (e.g. `surch-api`'s `ScoringPostingsSnapshot`)
+    /// include it so a delete-only batch — which touches no term dictionary
+    /// and no segment count — still invalidates the snapshot.
+    tombstone_epoch: u64,
     #[cfg(test)]
     p2_integrity_max_bytes_override: Option<u64>,
 }
@@ -1265,6 +1272,7 @@ impl Default for DocumentIndex {
             merge_retry: None,
             pending_tombstones: Arc::default(),
             has_tombstones: false,
+            tombstone_epoch: 0,
             #[cfg(test)]
             p2_integrity_max_bytes_override: None,
         }
@@ -2741,6 +2749,7 @@ impl DocumentIndex {
                 pending.clear_range(lo, hi);
             }
             self.recompute_has_tombstones();
+            self.tombstone_epoch = self.tombstone_epoch.wrapping_add(1);
         }
         self.merge_retry = None;
         Ok(())
@@ -3367,6 +3376,14 @@ impl DocumentIndex {
         self.has_tombstones
     }
 
+    /// Monotonic epoch of the dead-doc-id set: bumped in
+    /// [`Self::tombstone_docs`] when an id newly becomes dead and on
+    /// fold/merge-clear of the pending overlay. Included in scoring
+    /// postings snapshots so delete-only writes invalidate them.
+    pub fn tombstone_epoch(&self) -> u64 {
+        self.tombstone_epoch
+    }
+
     /// Whether any tombstone is waiting in the overlay to be folded into a
     /// segment's `live_docs` on merge or persist.
     pub fn has_pending_tombstones(&self) -> bool {
@@ -3433,6 +3450,7 @@ impl DocumentIndex {
             }
         }
         self.recompute_has_tombstones();
+        self.tombstone_epoch = self.tombstone_epoch.wrapping_add(1);
         dirty
     }
 
@@ -3493,6 +3511,7 @@ impl DocumentIndex {
         }
         let last_idx = self.segments.len() - 1;
         let mut pending_mut = false;
+        let mut newly_dead = false;
         for &global_id in global_ids {
             let Some(seg_idx) = self
                 .segments
@@ -3509,6 +3528,7 @@ impl DocumentIndex {
                 if let Some(segment) = Arc::get_mut(&mut self.segments[seg_idx]) {
                     if segment.live_docs.remove(local) {
                         self.has_tombstones = true;
+                        newly_dead = true;
                     }
                     continue;
                 }
@@ -3523,6 +3543,10 @@ impl DocumentIndex {
             pending_mut = true;
             pending.insert(global_id);
             self.has_tombstones = true;
+            newly_dead = true;
+        }
+        if newly_dead {
+            self.tombstone_epoch = self.tombstone_epoch.wrapping_add(1);
         }
     }
 

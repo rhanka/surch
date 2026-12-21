@@ -6038,11 +6038,15 @@ pub struct IndexReader<'a> {
     bounded_search: bool,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ScoringPostingsSnapshot {
     source_epoch: u64,
     terms_build_count: u64,
     segment_count: usize,
+    /// Monotonic dead-doc-id epoch: a delete-only batch changes no term
+    /// dictionary and no segment count, but must still invalidate any
+    /// snapshot taken before it (Lot B review P1-1).
+    tombstone_epoch: u64,
 }
 
 /// MVP L1: the fuzzy expansions of one analysed query token — the terms of
@@ -6125,6 +6129,7 @@ impl<'a> IndexReader<'a> {
                 source_epoch: self.data.source_store.epoch,
                 terms_build_count: self.data.index.terms_build_count(),
                 segment_count: self.data.index.segment_count(),
+                tombstone_epoch: self.data.index.tombstone_epoch(),
             }
         })
     }
@@ -12808,6 +12813,36 @@ mod write_store_for_tests {
         assert!(app.get_document("docs", "1").is_none());
         assert_eq!(app.documents_for_term("docs", "name", "bulk"), ["2"]);
         assert_eq!(app.documents_for_term("docs", "name", "single"), ["3"]);
+    }
+
+    /// Lot B review P1-1: a delete-only batch changes no term dictionary and
+    /// no segment count, but must invalidate a `ScoringPostingsSnapshot`
+    /// taken before it via the monotonic tombstone epoch.
+    #[test]
+    fn delete_only_batch_invalidates_scoring_postings_snapshot() {
+        let app = AppState::default();
+        app.create_index("docs", None, json!({}), BTreeMap::new());
+        // Disk-backed postings so `scoring_postings_snapshot` returns `Some`.
+        app.set_postings_disk_enabled("docs", true);
+        app.index_document("docs", "1", json!({"name": "alpha"}));
+        app.index_document("docs", "2", json!({"name": "beta"}));
+        app.refresh_index("docs").unwrap();
+
+        let before = app.scoring_postings_snapshot("docs");
+        assert!(before.is_some(), "snapshot requires disk-backed postings");
+
+        // Delete-only: no append, no FST rebuild, no new segment.
+        app.delete_document("docs", "1");
+
+        let after = app.scoring_postings_snapshot("docs");
+        assert!(
+            after.is_some(),
+            "snapshot still available after the delete"
+        );
+        assert_ne!(
+            before, after,
+            "a delete-only batch must invalidate the scoring postings snapshot"
+        );
     }
 
     #[test]
