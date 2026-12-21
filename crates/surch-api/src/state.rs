@@ -3411,11 +3411,32 @@ enum FuzzyDensePostingsOverride {
     Forced(u64),
 }
 
+/// Code default for the densify doc-count budget, applied when
+/// `SURCH_DENSIFY_BUDGET_DOCS` is unset or unparseable so bounded
+/// overlay memory no longer depends on the deployment env.
+const DEFAULT_DENSIFY_BUDGET_DOCS: u64 = 1_000_000;
+
+/// Pure env-value resolution for [`densify_budget_docs`]: unset, empty,
+/// or unparseable yields [`DEFAULT_DENSIFY_BUDGET_DOCS`]; an explicit
+/// `"0"` disables the budget (`None`, the reversibility flag); any
+/// other value is used as-is.
+fn densify_budget_docs_from(value: Option<&str>) -> Option<u64> {
+    match value
+        .map(str::trim)
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        Some(0) => None,
+        Some(docs) => Some(docs),
+        None => Some(DEFAULT_DENSIFY_BUDGET_DOCS),
+    }
+}
+
 /// C1 fix: env-configured doc-count threshold for
 /// [`InMemoryIndex::maybe_densify_by_budget`], read ONCE per process
 /// (mirrors `surch_index::document_index::flush_budget_bytes`'s
-/// established `OnceLock` pattern). `None` when unset, empty, `"0"`, or
-/// unparseable — the reversibility flag: with no budget configured, the
+/// established `OnceLock` pattern). Defaults to
+/// [`DEFAULT_DENSIFY_BUDGET_DOCS`] when unset; an explicit `"0"`
+/// disables the budget — the reversibility flag: with no budget, the
 /// id-maps overlay (`forward_dirty`/`reverse_dirty`/`documents_dirty`/
 /// `deleted_since_dense`) is only ever drained by an explicit `_refresh`
 /// (`InMemoryIndex::densify`, called from `finalize_terms_for_refresh`),
@@ -3427,14 +3448,14 @@ enum FuzzyDensePostingsOverride {
 /// NOT gate which internal algorithm `InMemoryIndex::densify` picks —
 /// that dispatch (`densify_append_only` vs `densify_full`) is decided
 /// SOLELY by interference detection, in every call, flag or no flag. So
-/// even with this env var unset, a SECOND (and later) explicit `_refresh`
+/// even with this budget disabled, a SECOND (and later) explicit `_refresh`
 /// on an append-only sequence already takes the incremental path, not
 /// just the historical from-scratch one — proven output-equivalent (not
 /// literally the same code path) to what ran before this fix. What THIS
 /// flag changes is purely the CADENCE: whether densify also runs
 /// mid-bulk, before an explicit `_refresh` ever happens.
 ///
-/// When set, every `_bulk` chunk boundary
+/// While a budget is active (the code default), every `_bulk` chunk boundary
 /// (`InMemoryIndex::append_to_index`) ALSO checks the overlay's size and
 /// drains it early via the incremental append-only fast path
 /// (`InMemoryIndex::densify_append_only`) once it crosses the budget —
@@ -3450,11 +3471,37 @@ enum FuzzyDensePostingsOverride {
 fn densify_budget_docs() -> Option<u64> {
     static BUDGET: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *BUDGET.get_or_init(|| {
-        std::env::var("SURCH_DENSIFY_BUDGET_DOCS")
-            .ok()
-            .and_then(|value| value.trim().parse::<u64>().ok())
-            .filter(|&docs| docs > 0)
+        densify_budget_docs_from(std::env::var("SURCH_DENSIFY_BUDGET_DOCS").ok().as_deref())
     })
+}
+
+#[cfg(test)]
+mod densify_budget_tests {
+    use super::{densify_budget_docs_from, DEFAULT_DENSIFY_BUDGET_DOCS};
+
+    #[test]
+    fn densify_budget_env_resolution_defaults_and_disables() {
+        // Unset (and unparseable) yields the code default (1 M docs).
+        assert_eq!(
+            densify_budget_docs_from(None),
+            Some(DEFAULT_DENSIFY_BUDGET_DOCS)
+        );
+        assert_eq!(DEFAULT_DENSIFY_BUDGET_DOCS, 1_000_000);
+        assert_eq!(
+            densify_budget_docs_from(Some("")),
+            Some(DEFAULT_DENSIFY_BUDGET_DOCS)
+        );
+        assert_eq!(
+            densify_budget_docs_from(Some("not-a-number")),
+            Some(DEFAULT_DENSIFY_BUDGET_DOCS)
+        );
+        // An explicit `0` disables the budget.
+        assert_eq!(densify_budget_docs_from(Some("0")), None);
+        assert_eq!(densify_budget_docs_from(Some(" 0 ")), None);
+        // An explicit value is used as-is.
+        assert_eq!(densify_budget_docs_from(Some("42")), Some(42));
+        assert_eq!(densify_budget_docs_from(Some("1000000")), Some(1_000_000));
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -3475,8 +3522,9 @@ pub struct StoredDocument {
 /// indexed LOCALLY (`doc_id - doc_base`, see `surch_index`'s `Segment`
 /// design note), so resolving a global `doc_id` needs to know which
 /// segment it falls into. `Single` is the fast path used whenever there is
-/// exactly one segment (forever true while `SURCH_FLUSH_BUDGET_BYTES` is
-/// unset — the S1 reversibility flag): it borrows the SAME slice
+/// exactly one segment (forever true while the flush budget is disabled
+/// with `SURCH_FLUSH_BUDGET_BYTES=0` — the S1 reversibility flag): it
+/// borrows the SAME slice
 /// `doc_len_dense` used to be, with NO extra allocation and NO
 /// `partition_point` — bit-identical to before this enum existed.
 /// `Segments` is the genuine multi-segment case (`Vec` allocated once per
@@ -4215,8 +4263,9 @@ impl InMemoryIndex {
         // Plan segments S2: check the flush-by-budget threshold ONCE per
         // bulk chunk — this function IS the chunk boundary (one call per
         // `_bulk` POST / `apply_document_writes` batch of fresh inserts).
-        // No-op when `SURCH_FLUSH_BUDGET_BYTES` is unset (the S1
-        // reversibility flag). Deliberately NOT called from
+        // No-op when the flush budget is disabled
+        // (`SURCH_FLUSH_BUDGET_BYTES=0`, the S1 reversibility flag).
+        // Deliberately NOT called from
         // `rebuild_index()`, which must always reproduce a mono-segment
         // index (see `DocumentIndex::clear`'s doc).
         // The chunk has already been indexed. A failed optional compaction
@@ -4227,8 +4276,9 @@ impl InMemoryIndex {
             .maybe_flush_by_budget()?;
         // C1 fix: same chunk-boundary hook, for the id-maps overlay this
         // time — see `maybe_densify_by_budget`'s doc comment. No-op when
-        // `SURCH_DENSIFY_BUDGET_DOCS` is unset, and (like the postings
-        // budget above) deliberately not called from `rebuild_index()`.
+        // the densify budget is disabled (`SURCH_DENSIFY_BUDGET_DOCS=0`),
+        // and (like the postings budget above) deliberately not called
+        // from `rebuild_index()`.
         self.maybe_densify_by_budget()
     }
 
@@ -5164,7 +5214,7 @@ impl InMemoryIndex {
         // aggregate across every sealed segment (Σ doc_count, Σ
         // total_terms / Σ doc_count) — non-negotiable for oracle parity
         // once `segments.len() > 1`. With exactly one segment (S1, the
-        // default while `SURCH_FLUSH_BUDGET_BYTES` is unset) this reduces
+        // layout while the flush budget is disabled) this reduces
         // to the same single division `FieldLengthStats::avg_doc_len()`
         // performed directly, so the value is bit-for-bit identical to
         // the pre-segment code path.
@@ -5182,8 +5232,8 @@ impl InMemoryIndex {
         // Plan segments S2: `doc_len` needs to resolve a GLOBAL doc_id to
         // the right segment's LOCALLY-indexed dense byte slice (see
         // `DocLenDense`'s doc). Fast path: with exactly one segment
-        // (`segment_count() == 1`, forever true while budget flush is
-        // unset), borrow the SAME zero-copy slice as before this
+        // (`segment_count() == 1`, forever true while the flush budget
+        // is disabled), borrow the SAME zero-copy slice as before this
         // refactor — no allocation, bit-identical to S1. Only the
         // genuinely multi-segment case pays a small per-query `Vec`
         // allocation (bounded by segment count).
