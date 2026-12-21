@@ -1137,21 +1137,35 @@ impl PostingsBuilder {
         let mut iter = builders.into_iter();
         let mut merged = iter.next().unwrap_or_default();
         for other in iter {
-            for (field, terms) in other.fields {
-                let target_terms = merged.fields.entry(field).or_default();
-                for (term, mut postings) in terms {
-                    let target_postings = target_terms.entry(term).or_default();
-                    if target_postings.is_empty() {
-                        *target_postings = postings;
-                    } else {
-                        target_postings.append(&mut postings);
-                    }
-                }
-            }
+            merged.merge_from(other);
         }
         let unique_terms = merged.term_count();
         let dict = merged.build_with_disk_flag(disk_enabled);
         (dict, unique_terms, sum_slot_terms)
+    }
+
+    /// Union `other` into `self`: concatenate the posting vectors of every
+    /// `(field, term)`. The production build sorts and dedups each list
+    /// afterwards, so the union order cannot change the built result.
+    ///
+    /// M1 (`document_index::generation::seal_generation`): the K-way union
+    /// step of a generation seal over the slots' private builders. The
+    /// incrementally maintained `memory_bytes` estimate is recomputed from
+    /// the merged maps (the per-`add` deltas of two builders do not sum to
+    /// the merged map's own estimate once vectors are shared/appended).
+    pub fn merge_from(&mut self, other: Self) {
+        for (field, terms) in other.fields {
+            let target_terms = self.fields.entry(field).or_default();
+            for (term, mut postings) in terms {
+                let target_postings = target_terms.entry(term).or_default();
+                if target_postings.is_empty() {
+                    *target_postings = postings;
+                } else {
+                    target_postings.append(&mut postings);
+                }
+            }
+        }
+        self.memory_bytes = self.compute_memory_bytes();
     }
 
     fn compute_memory_bytes(&self) -> u64 {
