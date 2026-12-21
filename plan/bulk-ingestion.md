@@ -214,5 +214,125 @@ AFTER (`bulk-lot-c`, 3 vCPU):
 
 ## Merge status
 
-- `bulk-lot-b` (based on `bulk-lot1` at `f98b38d`): pending review and merge (not pushed).
-- `bulk-lot-c` (based on `bulk-lot-b` at `36a7ea8`): review GO with P1 fixes applied; 32-core gate measured (p99 and CPU-s PASS, throughput 1.31x vs 2x target, RSS 1.12x marginal; serial `merge_preanalyzed` scopes Lot D1). Not pushed.
+- `bulk-lot-b` (based on `bulk-lot1` at `f98b38d`): merged into `main` (`25bf57c`).
+- `bulk-lot-c` (based on `bulk-lot-b` at `36a7ea8`): merged into `main` (`fb57fcd`).
+- `ingest-m0-spike` (based on `main` at `fb57fcd`): M0 spike and baseline harnesses in progress (not pushed).
+
+## Concurrent writers (M0–M7)
+
+Design authority: `.design-review.md` (merged design = `.design-fable.md` skeleton with 6 amendments). Field facts: `.design-facts.md` (PRO2-L, 32 vCPU, Lot C sustains 6.8 k docs/s mean over 26 M docs using ~2/32 cores, 715 retried batches, 292 lost sub-chunks at 10 s timeout; ES 8.6.1 sustains 42.5 k docs/s with 0 loss).
+
+### Lot roadmap
+
+- **M0** — Spike and baselines (hard go/no-go; current branch `ingest-m0-spike`).
+- **M1** — Pure foundations (`WriteHistory` `decide`/`record_*_at`, `seal_generation`, `IdLayer`/`dead` bitset, unwired).
+- **M2** — Generations under existing lock (serial structural switch + 256 MiB flush / 1 M densify code defaults).
+- **M3** — Concurrent writers + background seal lane (per-index `IndexWriter`, LIFO slots, `SourceStore` `RwLock`, writer-assisted sealing, chunked oversized bulks).
+- **M4** — Background merge and densify lanes (+ **M4b** layered forward FST if M0/S5 exceeds 8 s at 29 M).
+- **M5** — Opt-in `index.refresh_interval` semantics (unset keeps read-triggered visibility).
+- **M6** — Generic write paths (optimistic `_update`, process-wide buffer budget, idle-writer housekeeping).
+- **M7** — PRO2-L 29.4 M acceptance + G1–G6 matrix + ES-oracle parity.
+
+### M0 checklist
+
+- [x] Minimal `#[doc(hidden)]` spike visibility hooks (`PostingsBuilder::term_count`, `PostingsBuilder::merge_and_build_for_spike`, `document_index::spike_hooks`, `state::spike_hooks`) with zero production behaviour change.
+- [x] `bulk_bench` generic modes G1–G6 (`--mode g1|g2|g3|g4|g5|g6|all`) preserving default `--mode throughput`.
+- [x] `bulk_bench` real-HTTP client-timeout harness (`--mode http-timeout`, loopback axum server, configurable `--timeout-ms 10000` and `--max-tries 3`, retry/drop accounting, refresh + exact `_count` check on 0 loss).
+- [x] Throwaway spike binary `crates/surch-api/src/bin/ingest_spike.rs` implementing S1–S6 with `--scale smoke|full`, JSONL output (`name`, `params`, `docs_per_s`, `us_per_doc`, `wall_s`, `cpu_s`, `peak_rss_kib`), compact in-memory key generators (zero disk preload for 29 M ids).
+- [x] Dataprep `_count` / `_refresh` finding recorded (from `.design-facts.md` addendum, verified in matchID code):
+  - The dataprep never calls `_count`, `_refresh`, or `_flush` during ingestion — only `_bulk` (op `index`, explicit `_id`) plus index delete/create at start; mapping sets `refresh_interval: 30s`.
+  - The bench produces the final `_count` after the recipe ends by calling `POST /deces/_refresh` (Lot C: 61.7 s, Lot B: 54.7 s vs a few seconds on ES), then `GET _count`, then `_flush` before snapshot. During ingestion it probes `_count` without refresh at most once per 60 s.
+  - M5 input: exact `_count` after explicit `_refresh`; without refresh, ~30 s lag is acceptable; explicit `_refresh` taking ~60 s is itself a defect to fix (target: a few seconds).
+- [x] Smoke-scale verification of S1–S6, G1–G6, and `http-timeout` on the local 3-core host (numbers below are smoke only, NOT gates).
+- [ ] Run full-scale M0 matrix on the 32-core host and record Lot C baselines for every row (commands below).
+- [ ] Evaluate M0 go/no-go gates:
+  - S6 >= 51 k docs/s at 30 writers and CPU/doc within 1.10x of Lot C.
+  - S1 <= 8 us/doc at 29 M ids and 30 threads (decides whether FST pre-resolution is required in M3).
+  - S3 and S4 each >= 80 k docs/s-equivalent on one lane.
+  - S5 `merge_forward_fst` rebuild <= 8 s at 29 M hash and UUID ids (if FAIL, M4b layered forward FST becomes mandatory before M3 acceptance).
+
+### Full-scale run commands (32-core host, disk budget < 25 GB)
+
+Release build (keep `$PWD/target/release/ingest_spike` and `$PWD/target/release/bulk_bench`):
+
+```bash
+mkdir -p .tmp/m0-data
+RUSTUP_TOOLCHAIN=1.91.1 CARGO_TARGET_DIR=$PWD/target TMPDIR=$PWD/.tmp \
+  cargo build --release -p surch-api --bin bulk_bench --bin ingest_spike
+```
+
+Common production environment for all runs:
+
+```bash
+export SURCH_POSTINGS_DISK=1
+export SURCH_PREFIX_DISK=1
+export SURCH_IDMAP_DISK=1
+export SURCH_SOURCE_COMPRESS=1
+export SURCH_DENSIFY_BUDGET_DOCS=1000000
+export SURCH_FLUSH_BUDGET_BYTES=268435456
+export SURCH_MERGE_MAX_DOCS=7000000
+export SURCH_MERGE_FANIN=8
+export SURCH_ELASTIC_PRODUCT_COMPAT=1
+```
+
+Spike sub-benches S1–S6 (run one sub-bench per command to isolate `VmHWM` peak RSS cleanly; S1 and S5 use in-memory compact `u64` sort buffers (~232 MB transient for 29 M ids) and zero disk; S4 writes temporary disk segments under `.tmp/m0-data/spike-tmp` (~2.1 GB for 7 M docs) and removes them on exit):
+
+```bash
+# S1: sequencer-only on 1M / 10M / 29M hash-shaped ids, 1/8/30 threads, pre_resolve false/true
+/usr/bin/time -v ./target/release/ingest_spike --scale full --sub S1 --data-dir .tmp/m0-data
+
+# S2: slot insertion scaling P in {1, 2, 4, 8}
+/usr/bin/time -v ./target/release/ingest_spike --scale full --sub S2 --data-dir .tmp/m0-data
+
+# S3: seal throughput of one 256 MiB generation from P in {1, 4, 8} builders
+/usr/bin/time -v ./target/release/ingest_spike --scale full --sub S3 --disk 1 --data-dir .tmp/m0-data
+
+# S4: merge throughput (fan-in-8 generation merge + one 7M-cap merge on one lane)
+/usr/bin/time -v ./target/release/ingest_spike --scale full --sub S4 --disk 1 --data-dir .tmp/m0-data
+
+# S5: merge_forward_fst rebuild at 29M hash ids and 29M UUID ids (wall time + extra RSS)
+/usr/bin/time -v ./target/release/ingest_spike --scale full --sub S5 --data-dir .tmp/m0-data
+
+# S6: end-to-end prepare -> sequencer -> insert -> rotate -> seal (no publish/merge)
+/usr/bin/time -v ./target/release/ingest_spike --scale full --sub S6 --disk 1 --data-dir .tmp/m0-data
+```
+
+Lot C `bulk_bench` baselines (throughput + G1–G6 + HTTP client-timeout harness; delete `.tmp/m0-data` between runs if disk is tight; total peak disk < 5 GB per command):
+
+```bash
+# Throughput baseline (1/8/30 writers, 0/5/10 permille dup, 2M docs)
+/usr/bin/time -v ./target/release/bulk_bench --mode throughput --mapping dataprep \
+  --docs 2000000 --writers 1,8,30 --dup-permille 0,5,10 --data-dir .tmp/m0-data
+
+# Generic matrix G1-G6 (one process per mode for clean VmHWM)
+for mode in g1 g2 g3 g4 g5 g6; do
+  /usr/bin/time -v ./target/release/bulk_bench --mode "$mode" --scale full \
+    --mapping dataprep --data-dir .tmp/m0-data
+done
+
+# Real-HTTP client-timeout harness (10 s timeout, max_tries 3, 30 writers)
+/usr/bin/time -v ./target/release/bulk_bench --mode http-timeout --scale full \
+  --mapping dataprep --docs 2000000 --writers 30 --dup-permille 10 \
+  --timeout-ms 10000 --max-tries 3 --data-dir .tmp/m0-data
+```
+
+### M0 smoke results (3-vCPU local host — smoke only, NOT gates)
+
+Env: `SURCH_POSTINGS_DISK=1 SURCH_PREFIX_DISK=1 SURCH_IDMAP_DISK=1 SURCH_SOURCE_COMPRESS=1 SURCH_DENSIFY_BUDGET_DOCS=1000000 SURCH_FLUSH_BUDGET_BYTES=268435456 SURCH_MERGE_MAX_DOCS=7000000 SURCH_MERGE_FANIN=8 SURCH_ELASTIC_PRODUCT_COMPAT=1`. (`systemd-run --user --scope` unavailable in this environment; all other cargo guardrails applied.)
+
+- **S1** (`ops=10000`, batch 500):
+  - `10k` preload: 1t `0.278 us/doc` (no pre-res) vs `0.232 us/doc` (pre-res); 4t `0.434` vs `0.246 us/doc`.
+  - `50k` preload: 1t `0.409` vs `0.299 us/doc`; 4t `0.517` vs `0.261 us/doc` (batch hold p50 `985 us -> 321 us`).
+- **S2** (`docs=20000`, batch 500): P=1 `81,415 docs/s` (dup `1.000`), P=2 `123,747` (`1.104`), P=4 `274,926` (`1.308`), P=8 `439,506` (`1.662`).
+- **S3** (`16 MiB`, disk=1): P=1 `19,000 docs`, `68,845 docs/s` (`0.276 s`); P=4 `16,000 docs`, `296,659 docs/s` (`0.054 s`, dup `1.381`).
+- **S4** (disk=1, scaled): `fanin8_gen` `16,000 docs`, `225,854 docs/s` (`0.071 s`); `cap_7m` scaled `40,000 docs`, `278,429 docs/s` (`0.144 s`).
+- **S5** (`50k` base + `5k` tranche): `hash` `0.1348 s` (extra RSS `100 KiB`); `uuid` `0.1311 s` (extra RSS `0 KiB`).
+- **S6** (`20,000 docs`, `16 MiB` flush budget, `slots=1` on 3 vCPU): 1w `24,431 docs/s` (`44.0 CPU-s/1M`, `1.07` cores); 4w `36,199 docs/s` (`41.5 CPU-s/1M`, `1.50` cores, `seq_hold p99=1.90 ms`).
+- **G1–G6 & `http-timeout` (`--scale smoke`)**:
+  - `G1` (2w + 2s + stats, 20k): bulk `9,810 docs/s`, search `1,845 qps` (p50 `0.007 ms`, p99 `32.3 ms`, max `165.2 ms`), exact count `19,805`.
+  - `G2` (2k fixed id set, 10k ops, 4w): 50% partial `18,941 docs/s` (p99 `195.7 ms`, rebld `0`); 100% partial `19,279 docs/s` (p99 `159.3 ms`, rebld `0`).
+  - `G3` (10k seed + 10k 50% delete/index, 4w): `47,358 docs/s` (p99 `73.5 ms`, segs `1`, exact count `10,000`).
+  - `G4` (20 indices x 4 x 50 docs): `12,077 docs/s` (p99 `8.3 ms`, threads `11 -> 11`).
+  - `G5` (10k docs, 4w): explicit `29,686 docs/s` vs auto-id `27,071 docs/s` (`0.91x`).
+  - `G6` (8 clients, 1,600 ops): `282 ops/s`, PUT p50/p99 `16.0/29.4 ms`, GET `0.055/9.4 ms`, DELETE `8.7/23.3 ms`.
+  - `http-timeout` (10k docs, 4w, 10 s timeout, max_tries 3): `27,605 docs/s`, p99 `114.7 ms`, retried `0`, lost `0`, refresh `0.278 s`, exact count `9,905` (**PASS**).

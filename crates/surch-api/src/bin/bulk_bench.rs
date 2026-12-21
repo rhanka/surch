@@ -91,8 +91,31 @@ const COMMUNES: &[(&str, &str, &str, &str)] = &[
     ("STRASBOURG", "67482", "67000", "67"),
 ];
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum BenchMode {
+    #[default]
+    Throughput,
+    G1,
+    G2,
+    G3,
+    G4,
+    G5,
+    G6,
+    HttpTimeout,
+    All,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ScaleChoice {
+    #[default]
+    Full,
+    Smoke,
+}
+
 #[derive(Clone, Debug)]
 struct Config {
+    mode: BenchMode,
+    scale: ScaleChoice,
     docs: usize,
     dup_docs: Option<usize>,
     batch_size: usize,
@@ -100,11 +123,18 @@ struct Config {
     dup_permilles: Vec<usize>,
     data_dir: Option<PathBuf>,
     mapping: MappingChoice,
+    searchers: Option<usize>,
+    indices: Option<usize>,
+    clients: Option<usize>,
+    timeout_ms: u64,
+    max_tries: usize,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
+            mode: BenchMode::default(),
+            scale: ScaleChoice::default(),
             docs: 100_000,
             dup_docs: None,
             batch_size: 500,
@@ -112,6 +142,11 @@ impl Default for Config {
             dup_permilles: vec![0, 100],
             data_dir: None,
             mapping: MappingChoice::default(),
+            searchers: None,
+            indices: None,
+            clients: None,
+            timeout_ms: 10_000,
+            max_tries: 3,
         }
     }
 }
@@ -168,9 +203,54 @@ fn parse_args() -> Config {
                     other => panic!("unknown --mapping value: {other} (expected real|dataprep)"),
                 };
             }
+            "--mode" => {
+                i += 1;
+                cfg.mode = match args[i].to_ascii_lowercase().as_str() {
+                    "throughput" | "default" => BenchMode::Throughput,
+                    "g1" => BenchMode::G1,
+                    "g2" => BenchMode::G2,
+                    "g3" => BenchMode::G3,
+                    "g4" => BenchMode::G4,
+                    "g5" => BenchMode::G5,
+                    "g6" => BenchMode::G6,
+                    "http-timeout" | "timeout" => BenchMode::HttpTimeout,
+                    "all" => BenchMode::All,
+                    other => panic!(
+                        "unknown --mode value: {other} (expected throughput|g1|g2|g3|g4|g5|g6|http-timeout|all)"
+                    ),
+                };
+            }
+            "--scale" => {
+                i += 1;
+                cfg.scale = match args[i].to_ascii_lowercase().as_str() {
+                    "smoke" => ScaleChoice::Smoke,
+                    "full" => ScaleChoice::Full,
+                    other => panic!("unknown --scale value: {other} (expected smoke|full)"),
+                };
+            }
+            "--searchers" => {
+                i += 1;
+                cfg.searchers = Some(args[i].parse().expect("valid --searchers"));
+            }
+            "--indices" => {
+                i += 1;
+                cfg.indices = Some(args[i].parse().expect("valid --indices"));
+            }
+            "--clients" => {
+                i += 1;
+                cfg.clients = Some(args[i].parse().expect("valid --clients"));
+            }
+            "--timeout-ms" => {
+                i += 1;
+                cfg.timeout_ms = args[i].parse().expect("valid --timeout-ms");
+            }
+            "--max-tries" => {
+                i += 1;
+                cfg.max_tries = args[i].parse().expect("valid --max-tries");
+            }
             "--help" | "-h" => {
                 println!(
-                    "Usage: bulk_bench [--docs N] [--dup-docs N] [--batch-size B] [--writers 1,8,30] [--dup-pct 0,10 | --dup-permille 0,10] [--data-dir PATH] [--mapping real|dataprep]"
+                    "Usage: bulk_bench [--mode throughput|g1|g2|g3|g4|g5|g6|http-timeout|all] [--scale smoke|full] [--docs N] [--dup-docs N] [--batch-size B] [--writers 1,8,30] [--dup-pct 0,10 | --dup-permille 0,10] [--data-dir PATH] [--mapping real|dataprep] [--searchers S] [--indices M] [--clients C] [--timeout-ms MS] [--max-tries K]"
                 );
                 std::process::exit(0);
             }
@@ -563,9 +643,1050 @@ async fn run_scenario(
     }
 }
 
+async fn open_bench_state(
+    data_dir: Option<&FsPath>,
+    label: &str,
+    index_name: &str,
+    mapping: MappingChoice,
+) -> (AppState, Option<PathBuf>) {
+    let scenario_dir = data_dir.map(|root| prepare_scenario_dir(root, label));
+    surch_index::postings::set_spill_dir(scenario_dir.as_ref().map(|dir| dir.join("tmp")));
+    let state = match &scenario_dir {
+        Some(dir) => AppState::open_with_data_dir(dir).expect("open scenario data dir"),
+        None => AppState::default(),
+    };
+    let create_resp = create_index_handler(
+        State(state.clone()),
+        Path(index_name.to_owned()),
+        mapping.body().to_owned(),
+    )
+    .await
+    .into_response();
+    assert!(
+        create_resp.status().is_success(),
+        "create_index failed: {}",
+        create_resp.status()
+    );
+    (state, scenario_dir)
+}
+
+fn read_proc_status_u64(key: &str) -> u64 {
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return 0;
+    };
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix(key) {
+            if let Some(val) = rest.split_whitespace().next() {
+                return val.parse().unwrap_or(0);
+            }
+        }
+    }
+    0
+}
+
+fn process_cpu_s() -> f64 {
+    let Ok(stat) = std::fs::read_to_string("/proc/self/stat") else {
+        return 0.0;
+    };
+    let Some(end_comm) = stat.rfind(')') else {
+        return 0.0;
+    };
+    let fields: Vec<&str> = stat[end_comm + 2..].split_whitespace().collect();
+    if fields.len() < 13 {
+        return 0.0;
+    }
+    let utime: f64 = fields[11].parse().unwrap_or(0.0);
+    let stime: f64 = fields[12].parse().unwrap_or(0.0);
+    (utime + stime) / 100.0
+}
+
+fn build_doc_json(seq: usize, uid: &str, rng: &mut Rng, mapping: MappingChoice) -> String {
+    let nom = LAST_NAMES[(rng.next_u64() as usize) % LAST_NAMES.len()];
+    let p1 = FIRST_NAMES[(rng.next_u64() as usize) % FIRST_NAMES.len()];
+    let p2 = FIRST_NAMES[(rng.next_u64() as usize) % FIRST_NAMES.len()];
+    let (cn, insee_n, cp_n, dept_n) = COMMUNES[(rng.next_u64() as usize) % COMMUNES.len()];
+    let (cd, insee_d, cp_d, dept_d) = COMMUNES[(rng.next_u64() as usize) % COMMUNES.len()];
+    let birth_year = 1910 + (seq % 70);
+    let birth_month = 1 + (seq % 12);
+    let birth_day = 1 + ((seq / 12) % 28);
+    let death_year = 1985 + (seq % 40);
+    let death_month = 1 + ((seq * 7) % 12);
+    let death_day = 1 + ((seq * 3) % 28);
+    let age = death_year - birth_year;
+    let sexe = if seq.is_multiple_of(2) { "M" } else { "F" };
+    let date_n = format!("{birth_year:04}{birth_month:02}{birth_day:02}");
+    let date_d = format!("{death_year:04}{death_month:02}{death_day:02}");
+    let lat_n = 42.0 + (seq % 900) as f64 / 100.0;
+    let lon_n = -4.0 + ((seq / 7) % 800) as f64 / 100.0;
+    let lat_d = 43.0 + ((seq / 3) % 700) as f64 / 100.0;
+    let lon_d = 1.0 + ((seq / 11) % 600) as f64 / 100.0;
+
+    let mut doc = format!(
+        "{{\"UID\":\"{uid}\",\"SOURCE\":\"synthetic\",\"SOURCE_LINE\":{seq},\
+         \"NOM\":\"{nom}\",\"PRENOM\":\"{p1}\",\"PRENOMS\":[\"{p1}\",\"{p2}\"],\
+         \"PRENOM_NOM\":\"{p1} {nom}\",\"PRENOMS_NOM\":\"{p1} {p2} {nom}\",\
+         \"SEXE\":\"{sexe}\",\"DATE_NAISSANCE\":\"{date_n}\",\"DATE_NAISSANCE_NORM\":\"{date_n}\",\
+         \"COMMUNE_NAISSANCE\":\"{cn}\",\"CODE_INSEE_NAISSANCE\":\"{insee_n}\",\
+         \"CODE_POSTAL_NAISSANCE\":\"{cp_n}\",\"DEPARTEMENT_NAISSANCE\":\"{dept_n}\",\
+         \"PAYS_NAISSANCE\":\"FRANCE\",\
+         \"DATE_DECES\":\"{date_d}\",\"DATE_DECES_NORM\":\"{date_d}\",\"AGE_DECES\":{age},\
+         \"COMMUNE_DECES\":\"{cd}\",\"CODE_INSEE_DECES\":\"{insee_d}\",\
+         \"CODE_POSTAL_DECES\":\"{cp_d}\",\"DEPARTEMENT_DECES\":\"{dept_d}\",\
+         \"PAYS_DECES\":\"FRANCE\""
+    );
+    if mapping == MappingChoice::Dataprep {
+        let geopoint_n = if seq.is_multiple_of(2) {
+            format!("\"{lat_n:.2},{lon_n:.2}\"")
+        } else {
+            format!("{{\"lat\":{lat_n:.2},\"lon\":{lon_n:.2}}}")
+        };
+        let geopoint_d = if seq.is_multiple_of(2) {
+            format!("{{\"lat\":{lat_d:.2},\"lon\":{lon_d:.2}}}")
+        } else {
+            format!("\"{lat_d:.2},{lon_d:.2}\"")
+        };
+        doc.push_str(&format!(
+            ",\"CODE_INSEE_NAISSANCE_HISTORIQUE\":\"{insee_n}\",\
+             \"GEOPOINT_NAISSANCE\":{geopoint_n},\
+             \"CODE_INSEE_DECES_HISTORIQUE\":\"{insee_d}\",\
+             \"GEOPOINT_DECES\":{geopoint_d}"
+        ));
+    }
+    doc.push('}');
+    doc
+}
+
+/// G1 — Mixed read/write: W writers + S searchers (term/match/prefix/fuzzy/agg)
+/// + 1 Hz stats polling.
+async fn run_g1(cfg: &Config) {
+    let (docs, writers, searchers) = match cfg.scale {
+        ScaleChoice::Smoke => (20_000usize, 2usize, 2usize),
+        ScaleChoice::Full => (
+            cfg.docs.max(500_000),
+            *cfg.writers.last().unwrap_or(&16),
+            cfg.searchers.unwrap_or(16),
+        ),
+    };
+    let (batches, expected_count) = build_batches(docs, cfg.batch_size, 10, cfg.mapping);
+    let batches = Arc::new(batches);
+    let (state, dir) =
+        open_bench_state(cfg.data_dir.as_deref(), "g1", INDEX_NAME, cfg.mapping).await;
+    AppState::reset_bulk_perf_counters();
+
+    let queries: Arc<Vec<String>> = Arc::new(vec![
+        serde_json::json!({"query":{"term":{"CODE_POSTAL_NAISSANCE":"42000"}},"size":10})
+            .to_string(),
+        serde_json::json!({"query":{"match":{"NOM":"MARTIN"}},"size":10}).to_string(),
+        serde_json::json!({"query":{"prefix":{"DATE_NAISSANCE":"1950"}},"size":10}).to_string(),
+        serde_json::json!({"query":{"fuzzy":{"NOM":{"value":"MARTN","fuzziness":1}}},"size":10})
+            .to_string(),
+        serde_json::json!({"size":0,"aggs":{"depts":{"terms":{"field":"DEPARTEMENT_NAISSANCE","size":10}}}})
+            .to_string(),
+    ]);
+
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let next_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let cpu_before = process_cpu_s();
+    let started = Instant::now();
+
+    let mut search_handles = Vec::with_capacity(searchers);
+    for sid in 0..searchers {
+        let state = state.clone();
+        let queries = Arc::clone(&queries);
+        let done = Arc::clone(&done);
+        search_handles.push(tokio::spawn(async move {
+            let mut lats = Vec::new();
+            let mut q = sid;
+            while !done.load(std::sync::atomic::Ordering::Acquire) {
+                let body = queries[q % queries.len()].clone();
+                q += 1;
+                let t0 = Instant::now();
+                let resp = surch_api::search::search_handler(
+                    State(state.clone()),
+                    Path(INDEX_NAME.to_owned()),
+                    axum::extract::Query(std::collections::HashMap::new()),
+                    body,
+                )
+                .await
+                .into_response();
+                assert!(
+                    resp.status().is_success(),
+                    "G1 search failed: {}",
+                    resp.status()
+                );
+                lats.push(t0.elapsed().as_nanos() as u64);
+            }
+            lats
+        }));
+    }
+
+    let stats_state = state.clone();
+    let stats_done = Arc::clone(&done);
+    let stats_handle = tokio::spawn(async move {
+        let mut polls = 0u64;
+        while !stats_done.load(std::sync::atomic::Ordering::Acquire) {
+            let _ = surch_api::stats::stats_handler(
+                State(stats_state.clone()),
+                axum::extract::Query(surch_api::stats::StatsParams {
+                    index: Some(INDEX_NAME.to_owned()),
+                }),
+            )
+            .await;
+            polls += 1;
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        polls
+    });
+
+    let mut writer_handles = Vec::with_capacity(writers);
+    for _ in 0..writers {
+        let state = state.clone();
+        let batches = Arc::clone(&batches);
+        let next_idx = Arc::clone(&next_idx);
+        writer_handles.push(tokio::spawn(async move {
+            let mut lats = Vec::new();
+            loop {
+                let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if idx >= batches.len() {
+                    break;
+                }
+                let body = batches[idx].clone();
+                let t0 = Instant::now();
+                let resp = bulk_state_handler(State(state.clone()), RawQuery(None), body)
+                    .await
+                    .into_response();
+                assert!(resp.status().is_success());
+                lats.push(t0.elapsed().as_nanos() as u64);
+            }
+            lats
+        }));
+    }
+
+    let mut bulk_lats = Vec::with_capacity(batches.len());
+    for h in writer_handles {
+        bulk_lats.extend(h.await.expect("g1 writer"));
+    }
+    done.store(true, std::sync::atomic::Ordering::Release);
+    let mut search_lats = Vec::new();
+    for h in search_handles {
+        search_lats.extend(h.await.expect("g1 searcher"));
+    }
+    let stats_polls = stats_handle.await.expect("g1 stats");
+    let wall_s = started.elapsed().as_secs_f64();
+    let cpu_s = (process_cpu_s() - cpu_before).max(0.0);
+    bulk_lats.sort_unstable();
+    search_lats.sort_unstable();
+    let count = state.count(INDEX_NAME);
+    assert_eq!(count, expected_count as u64, "G1 exact _count mismatch");
+    let counters = AppState::bulk_perf_counters();
+
+    println!(
+        "{}",
+        serde_json::json!({
+            "mode": "G1",
+            "scale": match cfg.scale { ScaleChoice::Smoke => "smoke", ScaleChoice::Full => "full" },
+            "docs": docs,
+            "writers": writers,
+            "searchers": searchers,
+            "bulk_docs_per_s": (docs as f64 / wall_s).round(),
+            "bulk_p50_ms": percentile_ms(&bulk_lats, 0.50),
+            "bulk_p95_ms": percentile_ms(&bulk_lats, 0.95),
+            "bulk_p99_ms": percentile_ms(&bulk_lats, 0.99),
+            "bulk_max_ms": percentile_ms(&bulk_lats, 1.0),
+            "search_queries": search_lats.len(),
+            "search_qps": (search_lats.len() as f64 / wall_s).round(),
+            "search_p50_ms": percentile_ms(&search_lats, 0.50),
+            "search_p95_ms": percentile_ms(&search_lats, 0.95),
+            "search_p99_ms": percentile_ms(&search_lats, 0.99),
+            "search_max_ms": percentile_ms(&search_lats, 1.0),
+            "stats_polls": stats_polls,
+            "lkp95_ms": counters.write_lock_hold_percentile_ns(0.95) as f64 / 1_000_000.0,
+            "wall_s": wall_s,
+            "cpu_s": cpu_s,
+            "peak_rss_kib": read_proc_status_u64("VmHWM:"),
+            "count": count,
+        })
+    );
+    drop(state);
+    if let Some(d) = dir {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// G2 — Update-heavy: partial `_update` and overwrites over a fixed id set (50% and 100%).
+async fn run_g2(cfg: &Config) {
+    let (id_set_size, total_ops, writers) = match cfg.scale {
+        ScaleChoice::Smoke => (2_000usize, 10_000usize, 4usize),
+        ScaleChoice::Full => (
+            50_000usize,
+            cfg.docs.max(200_000),
+            *cfg.writers.last().unwrap_or(&30),
+        ),
+    };
+
+    for &partial_pct in &[50usize, 100usize] {
+        let label = format!("g2-p{partial_pct}");
+        let (state, dir) =
+            open_bench_state(cfg.data_dir.as_deref(), &label, INDEX_NAME, cfg.mapping).await;
+        // Preload fixed id set.
+        let (seed_batches, _) = build_batches(id_set_size, cfg.batch_size, 0, cfg.mapping);
+        for b in seed_batches {
+            let resp = bulk_state_handler(State(state.clone()), RawQuery(None), b)
+                .await
+                .into_response();
+            assert!(resp.status().is_success());
+        }
+
+        // Build mixed partial _update / index-overwrite batches over [0, id_set_size).
+        let num_batches = total_ops.div_ceil(cfg.batch_size);
+        let mut rng = Rng(0x6200_0001 ^ partial_pct as u64);
+        let mut batches = Vec::with_capacity(num_batches);
+        for b in 0..num_batches {
+            let start = b * cfg.batch_size;
+            let end = (start + cfg.batch_size).min(total_ops);
+            let mut body = String::with_capacity((end - start) * 260);
+            for seq in start..end {
+                let id_num = (rng.next_u64() as usize) % id_set_size;
+                let uid = format!("syn-{id_num:09}");
+                let is_partial = (rng.next_u64() % 100) < partial_pct as u64;
+                if is_partial {
+                    let age = 20 + (seq % 80);
+                    body.push_str(&format!(
+                        "{{\"update\":{{\"_index\":\"{INDEX_NAME}\",\"_id\":\"{uid}\"}}}}\n\
+                         {{\"doc\":{{\"AGE_DECES\":{age},\"SOURCE_LINE\":{seq}}}}}\n"
+                    ));
+                } else {
+                    body.push_str(&format!(
+                        "{{\"index\":{{\"_index\":\"{INDEX_NAME}\",\"_id\":\"{uid}\"}}}}\n"
+                    ));
+                    body.push_str(&build_doc_json(seq, &uid, &mut rng, cfg.mapping));
+                    body.push('\n');
+                }
+            }
+            batches.push(body);
+        }
+        let batches = Arc::new(batches);
+        AppState::reset_bulk_perf_counters();
+        let next_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cpu_before = process_cpu_s();
+        let started = Instant::now();
+        let mut handles = Vec::with_capacity(writers);
+        for _ in 0..writers {
+            let state = state.clone();
+            let batches = Arc::clone(&batches);
+            let next_idx = Arc::clone(&next_idx);
+            handles.push(tokio::spawn(async move {
+                let mut lats = Vec::new();
+                loop {
+                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= batches.len() {
+                        break;
+                    }
+                    let body = batches[idx].clone();
+                    let t0 = Instant::now();
+                    let resp = bulk_state_handler(State(state.clone()), RawQuery(None), body)
+                        .await
+                        .into_response();
+                    assert!(resp.status().is_success());
+                    lats.push(t0.elapsed().as_nanos() as u64);
+                }
+                lats
+            }));
+        }
+        let mut all_lats = Vec::with_capacity(batches.len());
+        for h in handles {
+            all_lats.extend(h.await.expect("g2 writer"));
+        }
+        let wall_s = started.elapsed().as_secs_f64();
+        let cpu_s = (process_cpu_s() - cpu_before).max(0.0);
+        all_lats.sort_unstable();
+        let counters = AppState::bulk_perf_counters();
+        let count = state.count(INDEX_NAME);
+        assert_eq!(count, id_set_size as u64, "G2 exact _count mismatch");
+
+        println!(
+            "{}",
+            serde_json::json!({
+                "mode": "G2",
+                "scale": match cfg.scale { ScaleChoice::Smoke => "smoke", ScaleChoice::Full => "full" },
+                "partial_update_pct": partial_pct,
+                "id_set_size": id_set_size,
+                "ops": total_ops,
+                "writers": writers,
+                "docs_per_s": (total_ops as f64 / wall_s).round(),
+                "p50_ms": percentile_ms(&all_lats, 0.50),
+                "p95_ms": percentile_ms(&all_lats, 0.95),
+                "p99_ms": percentile_ms(&all_lats, 0.99),
+                "max_ms": percentile_ms(&all_lats, 1.0),
+                "lkp50_ms": counters.write_lock_hold_percentile_ns(0.50) as f64 / 1_000_000.0,
+                "lkp95_ms": counters.write_lock_hold_percentile_ns(0.95) as f64 / 1_000_000.0,
+                "lkmax_ms": counters.write_lock_hold_max_ns as f64 / 1_000_000.0,
+                "rebld": counters.rebuild_index_calls,
+                "wall_s": wall_s,
+                "cpu_s": cpu_s,
+                "peak_rss_kib": read_proc_status_u64("VmHWM:"),
+                "count": count,
+            })
+        );
+        drop(state);
+        if let Some(d) = dir {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+}
+
+/// G3 — Delete-heavy: index, then interleaved deletes of 50%.
+async fn run_g3(cfg: &Config) {
+    let (seed_docs, mix_ops, writers) = match cfg.scale {
+        ScaleChoice::Smoke => (10_000usize, 10_000usize, 4usize),
+        ScaleChoice::Full => (
+            cfg.docs.max(200_000),
+            cfg.docs.max(200_000),
+            *cfg.writers.last().unwrap_or(&30),
+        ),
+    };
+    let (state, dir) =
+        open_bench_state(cfg.data_dir.as_deref(), "g3", INDEX_NAME, cfg.mapping).await;
+    let (seed_batches, _) = build_batches(seed_docs, cfg.batch_size, 0, cfg.mapping);
+    for b in seed_batches {
+        let resp = bulk_state_handler(State(state.clone()), RawQuery(None), b)
+            .await
+            .into_response();
+        assert!(resp.status().is_success());
+    }
+
+    let num_batches = mix_ops.div_ceil(cfg.batch_size);
+    let mut rng = Rng(0x6300_0001);
+    let mut batches = Vec::with_capacity(num_batches);
+    let mut next_fresh = seed_docs;
+    let mut del_cursor = 0usize;
+    let mut deleted_unique = 0usize;
+    for b in 0..num_batches {
+        let start = b * cfg.batch_size;
+        let end = (start + cfg.batch_size).min(mix_ops);
+        let mut body = String::with_capacity((end - start) * 320);
+        for local in 0..(end - start) {
+            if local % 2 == 0 && del_cursor < seed_docs {
+                let uid = format!("syn-{del_cursor:09}");
+                del_cursor += 1;
+                deleted_unique += 1;
+                body.push_str(&format!(
+                    "{{\"delete\":{{\"_index\":\"{INDEX_NAME}\",\"_id\":\"{uid}\"}}}}\n"
+                ));
+            } else {
+                let seq = next_fresh;
+                next_fresh += 1;
+                let uid = format!("syn-{seq:09}");
+                body.push_str(&format!(
+                    "{{\"index\":{{\"_index\":\"{INDEX_NAME}\",\"_id\":\"{uid}\"}}}}\n"
+                ));
+                body.push_str(&build_doc_json(seq, &uid, &mut rng, cfg.mapping));
+                body.push('\n');
+            }
+        }
+        batches.push(body);
+    }
+    let expected_count = next_fresh - deleted_unique;
+    let batches = Arc::new(batches);
+    AppState::reset_bulk_perf_counters();
+    let next_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let cpu_before = process_cpu_s();
+    let started = Instant::now();
+    let mut handles = Vec::with_capacity(writers);
+    for _ in 0..writers {
+        let state = state.clone();
+        let batches = Arc::clone(&batches);
+        let next_idx = Arc::clone(&next_idx);
+        handles.push(tokio::spawn(async move {
+            let mut lats = Vec::new();
+            loop {
+                let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if idx >= batches.len() {
+                    break;
+                }
+                let body = batches[idx].clone();
+                let t0 = Instant::now();
+                let resp = bulk_state_handler(State(state.clone()), RawQuery(None), body)
+                    .await
+                    .into_response();
+                assert!(resp.status().is_success());
+                lats.push(t0.elapsed().as_nanos() as u64);
+            }
+            lats
+        }));
+    }
+    let mut all_lats = Vec::with_capacity(batches.len());
+    for h in handles {
+        all_lats.extend(h.await.expect("g3 writer"));
+    }
+    let wall_s = started.elapsed().as_secs_f64();
+    let cpu_s = (process_cpu_s() - cpu_before).max(0.0);
+    all_lats.sort_unstable();
+    let count = state.count(INDEX_NAME);
+    assert_eq!(count, expected_count as u64, "G3 exact _count mismatch");
+
+    println!(
+        "{}",
+        serde_json::json!({
+            "mode": "G3",
+            "scale": match cfg.scale { ScaleChoice::Smoke => "smoke", ScaleChoice::Full => "full" },
+            "seed_docs": seed_docs,
+            "ops": mix_ops,
+            "writers": writers,
+            "docs_per_s": (mix_ops as f64 / wall_s).round(),
+            "p50_ms": percentile_ms(&all_lats, 0.50),
+            "p95_ms": percentile_ms(&all_lats, 0.95),
+            "p99_ms": percentile_ms(&all_lats, 0.99),
+            "max_ms": percentile_ms(&all_lats, 1.0),
+            "segment_count": state.index_segment_count(INDEX_NAME),
+            "wall_s": wall_s,
+            "cpu_s": cpu_s,
+            "peak_rss_kib": read_proc_status_u64("VmHWM:"),
+            "count": count,
+        })
+    );
+    drop(state);
+    if let Some(d) = dir {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// G4 — Many small indices (1 000 indices full / 20 smoke), round-robin small batches.
+async fn run_g4(cfg: &Config) {
+    let (index_count, batches_per_index, batch_docs) = match cfg.scale {
+        ScaleChoice::Smoke => (cfg.indices.unwrap_or(20), 4usize, 50usize),
+        ScaleChoice::Full => (cfg.indices.unwrap_or(1_000), 4usize, 50usize),
+    };
+    let scenario_dir = cfg
+        .data_dir
+        .as_deref()
+        .map(|root| prepare_scenario_dir(root, "g4"));
+    surch_index::postings::set_spill_dir(scenario_dir.as_ref().map(|d| d.join("tmp")));
+    let state = match &scenario_dir {
+        Some(d) => AppState::open_with_data_dir(d).expect("open g4 dir"),
+        None => AppState::default(),
+    };
+    let rss_before = read_proc_status_u64("VmRSS:");
+    let threads_before = read_proc_status_u64("Threads:");
+
+    for idx in 0..index_count {
+        let name = format!("idx-{idx:04}");
+        let resp = create_index_handler(
+            State(state.clone()),
+            Path(name),
+            cfg.mapping.body().to_owned(),
+        )
+        .await
+        .into_response();
+        assert!(resp.status().is_success(), "G4 create_index {idx} failed");
+    }
+
+    let total_docs = index_count * batches_per_index * batch_docs;
+    let mut rng = Rng(0x6400_0001);
+    let mut lats = Vec::with_capacity(index_count * batches_per_index);
+    let cpu_before = process_cpu_s();
+    let started = Instant::now();
+    for round in 0..batches_per_index {
+        for idx in 0..index_count {
+            let name = format!("idx-{idx:04}");
+            let mut body = String::with_capacity(batch_docs * 520);
+            for local in 0..batch_docs {
+                let seq = round * batch_docs + local;
+                let uid = format!("syn-{seq:09}");
+                body.push_str(&format!(
+                    "{{\"index\":{{\"_index\":\"{name}\",\"_id\":\"{uid}\"}}}}\n"
+                ));
+                body.push_str(&build_doc_json(seq, &uid, &mut rng, cfg.mapping));
+                body.push('\n');
+            }
+            let t0 = Instant::now();
+            let resp = bulk_state_handler(State(state.clone()), RawQuery(None), body)
+                .await
+                .into_response();
+            assert!(resp.status().is_success());
+            lats.push(t0.elapsed().as_nanos() as u64);
+        }
+    }
+    let wall_s = started.elapsed().as_secs_f64();
+    let cpu_s = (process_cpu_s() - cpu_before).max(0.0);
+    lats.sort_unstable();
+    let rss_after = read_proc_status_u64("VmRSS:");
+    let threads_after = read_proc_status_u64("Threads:");
+
+    println!(
+        "{}",
+        serde_json::json!({
+            "mode": "G4",
+            "scale": match cfg.scale { ScaleChoice::Smoke => "smoke", ScaleChoice::Full => "full" },
+            "indices": index_count,
+            "batches_per_index": batches_per_index,
+            "batch_docs": batch_docs,
+            "total_docs": total_docs,
+            "docs_per_s": (total_docs as f64 / wall_s).round(),
+            "p50_ms": percentile_ms(&lats, 0.50),
+            "p95_ms": percentile_ms(&lats, 0.95),
+            "p99_ms": percentile_ms(&lats, 0.99),
+            "max_ms": percentile_ms(&lats, 1.0),
+            "rss_kib": rss_after,
+            "rss_delta_kib": rss_after.saturating_sub(rss_before),
+            "rss_per_index_kib": (rss_after.saturating_sub(rss_before)) as f64 / index_count.max(1) as f64,
+            "threads_before": threads_before,
+            "threads_after": threads_after,
+            "wall_s": wall_s,
+            "cpu_s": cpu_s,
+            "peak_rss_kib": read_proc_status_u64("VmHWM:"),
+        })
+    );
+    drop(state);
+    if let Some(d) = scenario_dir {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// G5 — Auto-generated ids vs explicit ids.
+async fn run_g5(cfg: &Config) {
+    let (docs, writers) = match cfg.scale {
+        ScaleChoice::Smoke => (10_000usize, 4usize),
+        ScaleChoice::Full => (cfg.docs.max(200_000), *cfg.writers.last().unwrap_or(&30)),
+    };
+    let mut rates = [0.0f64; 2];
+    for (slot, auto_id) in [false, true].into_iter().enumerate() {
+        let label = if auto_id { "g5-auto" } else { "g5-explicit" };
+        let (state, dir) =
+            open_bench_state(cfg.data_dir.as_deref(), label, INDEX_NAME, cfg.mapping).await;
+        let num_batches = docs.div_ceil(cfg.batch_size);
+        let mut rng = Rng(0x6500_0001);
+        let mut batches = Vec::with_capacity(num_batches);
+        for b in 0..num_batches {
+            let start = b * cfg.batch_size;
+            let end = (start + cfg.batch_size).min(docs);
+            let mut body = String::with_capacity((end - start) * 520);
+            for seq in start..end {
+                let uid = format!("syn-{seq:09}");
+                if auto_id {
+                    body.push_str(&format!("{{\"index\":{{\"_index\":\"{INDEX_NAME}\"}}}}\n"));
+                } else {
+                    body.push_str(&format!(
+                        "{{\"index\":{{\"_index\":\"{INDEX_NAME}\",\"_id\":\"{uid}\"}}}}\n"
+                    ));
+                }
+                body.push_str(&build_doc_json(seq, &uid, &mut rng, cfg.mapping));
+                body.push('\n');
+            }
+            batches.push(body);
+        }
+        let batches = Arc::new(batches);
+        let next_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cpu_before = process_cpu_s();
+        let started = Instant::now();
+        let mut handles = Vec::with_capacity(writers);
+        for _ in 0..writers {
+            let state = state.clone();
+            let batches = Arc::clone(&batches);
+            let next_idx = Arc::clone(&next_idx);
+            handles.push(tokio::spawn(async move {
+                let mut lats = Vec::new();
+                loop {
+                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= batches.len() {
+                        break;
+                    }
+                    let body = batches[idx].clone();
+                    let t0 = Instant::now();
+                    let resp = bulk_state_handler(State(state.clone()), RawQuery(None), body)
+                        .await
+                        .into_response();
+                    assert!(resp.status().is_success());
+                    lats.push(t0.elapsed().as_nanos() as u64);
+                }
+                lats
+            }));
+        }
+        let mut all_lats = Vec::with_capacity(batches.len());
+        for h in handles {
+            all_lats.extend(h.await.expect("g5 writer"));
+        }
+        let wall_s = started.elapsed().as_secs_f64();
+        let cpu_s = (process_cpu_s() - cpu_before).max(0.0);
+        all_lats.sort_unstable();
+        let docs_per_s = docs as f64 / wall_s;
+        rates[slot] = docs_per_s;
+        let count = state.count(INDEX_NAME);
+        assert_eq!(count, docs as u64, "G5 exact _count mismatch");
+
+        println!(
+            "{}",
+            serde_json::json!({
+                "mode": "G5",
+                "scale": match cfg.scale { ScaleChoice::Smoke => "smoke", ScaleChoice::Full => "full" },
+                "auto_id": auto_id,
+                "docs": docs,
+                "writers": writers,
+                "docs_per_s": docs_per_s.round(),
+                "p50_ms": percentile_ms(&all_lats, 0.50),
+                "p95_ms": percentile_ms(&all_lats, 0.95),
+                "p99_ms": percentile_ms(&all_lats, 0.99),
+                "max_ms": percentile_ms(&all_lats, 1.0),
+                "ratio_vs_explicit": if slot == 1 && rates[0] > 0.0 { rates[1] / rates[0] } else { 1.0 },
+                "wall_s": wall_s,
+                "cpu_s": cpu_s,
+                "peak_rss_kib": read_proc_status_u64("VmHWM:"),
+                "count": count,
+            })
+        );
+        drop(state);
+        if let Some(d) = dir {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+}
+
+/// G6 — Single-document storm: 64 clients (8 smoke), PUT / GET / DELETE by id.
+async fn run_g6(cfg: &Config) {
+    let (clients, ops_per_client, id_space) = match cfg.scale {
+        ScaleChoice::Smoke => (cfg.clients.unwrap_or(8), 200usize, 2_000usize),
+        ScaleChoice::Full => (cfg.clients.unwrap_or(64), 1_000usize, 50_000usize),
+    };
+    let (state, dir) =
+        open_bench_state(cfg.data_dir.as_deref(), "g6", INDEX_NAME, cfg.mapping).await;
+    // Seed a fraction of ids so GET/DELETE hit live docs immediately.
+    let (seed_batches, _) = build_batches(id_space.min(5_000), cfg.batch_size, 0, cfg.mapping);
+    for b in seed_batches {
+        let resp = bulk_state_handler(State(state.clone()), RawQuery(None), b)
+            .await
+            .into_response();
+        assert!(resp.status().is_success());
+    }
+
+    let cpu_before = process_cpu_s();
+    let started = Instant::now();
+    let mut handles = Vec::with_capacity(clients);
+    for cid in 0..clients {
+        let state = state.clone();
+        let mapping = cfg.mapping;
+        handles.push(tokio::spawn(async move {
+            let mut rng = Rng(0x6600_0001 ^ cid as u64);
+            let mut put_lats = Vec::new();
+            let mut get_lats = Vec::new();
+            let mut del_lats = Vec::new();
+            for step in 0..ops_per_client {
+                let id_num = (rng.next_u64() as usize) % id_space;
+                let uid = format!("syn-{id_num:09}");
+                let pick = rng.next_u64() % 100;
+                if pick < 50 {
+                    let body = build_doc_json(step, &uid, &mut rng, mapping);
+                    let t0 = Instant::now();
+                    let resp = surch_api::document::document_handler(
+                        State(state.clone()),
+                        Path((INDEX_NAME.to_owned(), uid)),
+                        RawQuery(None),
+                        body,
+                    )
+                    .await;
+                    assert!(
+                        resp.status().is_success(),
+                        "G6 PUT failed: {}",
+                        resp.status()
+                    );
+                    put_lats.push(t0.elapsed().as_nanos() as u64);
+                } else if pick < 85 {
+                    let t0 = Instant::now();
+                    let resp = surch_api::document::get_document_handler(
+                        State(state.clone()),
+                        Path((INDEX_NAME.to_owned(), uid)),
+                    )
+                    .await
+                    .into_response();
+                    assert!(
+                        resp.status().is_success() || resp.status().as_u16() == 404,
+                        "G6 GET unexpected status: {}",
+                        resp.status()
+                    );
+                    get_lats.push(t0.elapsed().as_nanos() as u64);
+                } else {
+                    let t0 = Instant::now();
+                    let resp = surch_api::document::delete_document_handler(
+                        State(state.clone()),
+                        Path((INDEX_NAME.to_owned(), uid)),
+                        RawQuery(None),
+                    )
+                    .await;
+                    assert!(
+                        resp.status().is_success() || resp.status().as_u16() == 404,
+                        "G6 DELETE unexpected status: {}",
+                        resp.status()
+                    );
+                    del_lats.push(t0.elapsed().as_nanos() as u64);
+                }
+            }
+            (put_lats, get_lats, del_lats)
+        }));
+    }
+    let mut put_all = Vec::new();
+    let mut get_all = Vec::new();
+    let mut del_all = Vec::new();
+    for h in handles {
+        let (p, g, d) = h.await.expect("g6 client");
+        put_all.extend(p);
+        get_all.extend(g);
+        del_all.extend(d);
+    }
+    let wall_s = started.elapsed().as_secs_f64();
+    let cpu_s = (process_cpu_s() - cpu_before).max(0.0);
+    put_all.sort_unstable();
+    get_all.sort_unstable();
+    del_all.sort_unstable();
+    let total_ops = put_all.len() + get_all.len() + del_all.len();
+
+    println!(
+        "{}",
+        serde_json::json!({
+            "mode": "G6",
+            "scale": match cfg.scale { ScaleChoice::Smoke => "smoke", ScaleChoice::Full => "full" },
+            "clients": clients,
+            "total_ops": total_ops,
+            "ops_per_s": (total_ops as f64 / wall_s).round(),
+            "put": {"n": put_all.len(), "p50_ms": percentile_ms(&put_all, 0.50), "p99_ms": percentile_ms(&put_all, 0.99), "max_ms": percentile_ms(&put_all, 1.0)},
+            "get": {"n": get_all.len(), "p50_ms": percentile_ms(&get_all, 0.50), "p99_ms": percentile_ms(&get_all, 0.99), "max_ms": percentile_ms(&get_all, 1.0)},
+            "delete": {"n": del_all.len(), "p50_ms": percentile_ms(&del_all, 0.50), "p99_ms": percentile_ms(&del_all, 0.99), "max_ms": percentile_ms(&del_all, 1.0)},
+            "wall_s": wall_s,
+            "cpu_s": cpu_s,
+            "peak_rss_kib": read_proc_status_u64("VmHWM:"),
+        })
+    );
+    drop(state);
+    if let Some(d) = dir {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// Minimal HTTP/1.1 POST helper over raw `tokio::net::TcpStream` (no extra deps).
+async fn http_post(
+    addr: std::net::SocketAddr,
+    path: &str,
+    content_type: &str,
+    body: &str,
+) -> std::io::Result<(u16, String)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(addr).await?;
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).await?;
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).await?;
+    let text = String::from_utf8_lossy(&resp);
+    let mut lines = text.splitn(2, "\r\n\r\n");
+    let head = lines.next().unwrap_or("");
+    let resp_body = lines.next().unwrap_or("").to_owned();
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    Ok((status, resp_body))
+}
+
+/// Client-timeout harness: real HTTP over loopback, configurable client timeout
+/// (default 10 s), dataprep retry/drop semantics (max_tries = 3).
+async fn run_http_timeout(cfg: &Config) {
+    let (docs, writers, dup_permille) = match cfg.scale {
+        ScaleChoice::Smoke => (10_000usize, 4usize, 10usize),
+        ScaleChoice::Full => (
+            cfg.docs.max(1_000_000),
+            *cfg.writers.last().unwrap_or(&30),
+            *cfg.dup_permilles.last().unwrap_or(&10),
+        ),
+    };
+    let (batches, expected_count) = build_batches(docs, cfg.batch_size, dup_permille, cfg.mapping);
+    let batches = Arc::new(batches);
+    let (state, dir) = open_bench_state(
+        cfg.data_dir.as_deref(),
+        "http-timeout",
+        INDEX_NAME,
+        cfg.mapping,
+    )
+    .await;
+    let router = surch_api::app_router_with_state(surch_api::AppRouterState {
+        app: state.clone(),
+        ..Default::default()
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let timeout = std::time::Duration::from_millis(cfg.timeout_ms);
+    let max_tries = cfg.max_tries.max(1);
+    let next_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let retried = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let lost_batches = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let lost_docs = Arc::new(std::sync::atomic::AtomicU64::new(0));
+
+    let cpu_before = process_cpu_s();
+    let started = Instant::now();
+    let mut handles = Vec::with_capacity(writers);
+    for _ in 0..writers {
+        let batches = Arc::clone(&batches);
+        let next_idx = Arc::clone(&next_idx);
+        let retried = Arc::clone(&retried);
+        let lost_batches = Arc::clone(&lost_batches);
+        let lost_docs = Arc::clone(&lost_docs);
+        handles.push(tokio::spawn(async move {
+            let mut lats = Vec::new();
+            loop {
+                let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if idx >= batches.len() {
+                    break;
+                }
+                let body = &batches[idx];
+                let docs_in_batch = body.lines().count() / 2;
+                let mut ok = false;
+                for attempt in 0..max_tries {
+                    if attempt > 0 {
+                        retried.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    let t0 = Instant::now();
+                    let res = tokio::time::timeout(
+                        timeout,
+                        http_post(addr, "/_bulk", "application/x-ndjson", body),
+                    )
+                    .await;
+                    lats.push(t0.elapsed().as_nanos() as u64);
+                    if let Ok(Ok((status, _))) = res {
+                        if (200..300).contains(&status) {
+                            ok = true;
+                            break;
+                        }
+                    }
+                }
+                if !ok {
+                    lost_batches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    lost_docs.fetch_add(docs_in_batch as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            lats
+        }));
+    }
+
+    let mut all_lats = Vec::with_capacity(batches.len());
+    for h in handles {
+        all_lats.extend(h.await.expect("http-timeout writer"));
+    }
+    let wall_s = started.elapsed().as_secs_f64();
+    let cpu_s = (process_cpu_s() - cpu_before).max(0.0);
+    all_lats.sort_unstable();
+
+    let t_ref = Instant::now();
+    let (ref_status, _) = http_post(
+        addr,
+        &format!("/{INDEX_NAME}/_refresh"),
+        "application/json",
+        "",
+    )
+    .await
+    .expect("http refresh");
+    let refresh_s = t_ref.elapsed().as_secs_f64();
+    assert!(
+        (200..300).contains(&ref_status),
+        "refresh failed: {ref_status}"
+    );
+
+    let lost_b = lost_batches.load(std::sync::atomic::Ordering::Relaxed);
+    let lost_d = lost_docs.load(std::sync::atomic::Ordering::Relaxed);
+    let retried_b = retried.load(std::sync::atomic::Ordering::Relaxed);
+    let final_count = state.count(INDEX_NAME);
+    if lost_b == 0 {
+        assert_eq!(
+            final_count, expected_count as u64,
+            "http-timeout exact _count mismatch with 0 lost batches"
+        );
+    }
+    server.abort();
+
+    println!(
+        "{}",
+        serde_json::json!({
+            "mode": "http-timeout",
+            "scale": match cfg.scale { ScaleChoice::Smoke => "smoke", ScaleChoice::Full => "full" },
+            "docs": docs,
+            "writers": writers,
+            "dup_permille": dup_permille,
+            "timeout_ms": cfg.timeout_ms,
+            "max_tries": max_tries,
+            "docs_per_s": (docs as f64 / wall_s).round(),
+            "p50_ms": percentile_ms(&all_lats, 0.50),
+            "p95_ms": percentile_ms(&all_lats, 0.95),
+            "p99_ms": percentile_ms(&all_lats, 0.99),
+            "max_ms": percentile_ms(&all_lats, 1.0),
+            "retried_batches": retried_b,
+            "lost_batches": lost_b,
+            "lost_docs": lost_d,
+            "refresh_s": refresh_s,
+            "wall_s": wall_s,
+            "cpu_s": cpu_s,
+            "peak_rss_kib": read_proc_status_u64("VmHWM:"),
+            "count": final_count,
+            "expected_count": expected_count,
+            "verdict": if lost_b == 0 { "PASS" } else { "FAIL" },
+        })
+    );
+    drop(state);
+    if let Some(d) = dir {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
 #[tokio::main(flavor = "multi_thread")]
 async fn main() {
     let cfg = parse_args();
+    match cfg.mode {
+        BenchMode::G1 => {
+            run_g1(&cfg).await;
+            return;
+        }
+        BenchMode::G2 => {
+            run_g2(&cfg).await;
+            return;
+        }
+        BenchMode::G3 => {
+            run_g3(&cfg).await;
+            return;
+        }
+        BenchMode::G4 => {
+            run_g4(&cfg).await;
+            return;
+        }
+        BenchMode::G5 => {
+            run_g5(&cfg).await;
+            return;
+        }
+        BenchMode::G6 => {
+            run_g6(&cfg).await;
+            return;
+        }
+        BenchMode::HttpTimeout => {
+            run_http_timeout(&cfg).await;
+            return;
+        }
+        BenchMode::All => {
+            run_g1(&cfg).await;
+            run_g2(&cfg).await;
+            run_g3(&cfg).await;
+            run_g4(&cfg).await;
+            run_g5(&cfg).await;
+            run_g6(&cfg).await;
+            run_http_timeout(&cfg).await;
+            return;
+        }
+        BenchMode::Throughput => {}
+    }
+
     println!(
         "bulk_bench: docs={} dup_docs={} batch_size={} writers={:?} dup_permilles={:?} data_dir={:?} mapping={}",
         cfg.docs,
