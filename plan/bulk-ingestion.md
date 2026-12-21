@@ -53,6 +53,15 @@ Unblock matchID's monthly dataprep concurrent `_bulk` workload (30 concurrent wr
 - [x] Removed `needs_full_rebuild` from batch writes, flipped single-doc `upsert_document`/`delete_document` and `apply_document_write_batch` to tombstone + append with intra-batch dedup skipping tokenization of superseded docs, fixed `single_term_match_topk_streamed` raw `global_df()` total, `search_score_main.rs` raw `doc_freq` (matching B10 + scoring cursor), and `live_doc_ids()` densified-hole filtering; added `tests/bulk_tombstones.rs` covering version/seq ladder, intra-batch `[alpha, beta, delete, gamma]`, active/sealed-RAM/sealed-disk (`*_DISK=1` + tiny overrides + reopen)/merged docs, scroll isolation, logical v1 + physical v2 snapshots, and deterministic `BTreeMap` oracle state machine (`48d171f`).
 - [x] Added `--dup-permille`, exact in-bench `_count` assertion, contiguous `written_ids`, and pre/post-refresh retry-vs-fresh p50 probe to `bulk_bench` (`bulk-lot-b`).
 
+**Downgrade safety (Lot B review P1-2):** a data dir written by a Lot-B
+binary must NEVER be opened by an older (pre-Lot-B) binary. Tombstones ride
+`.seg` live bits + zeroed id slots + raw prefix side tables; a pre-Lot-B
+binary has no slot guard in `DenseIdMaps::uid` and no postings/prefix
+filtering, so it serves ghosts and double-visible `_id`s — even after a full
+merge (raw prefix side tables and stale reverse spans survive merges). The
+only downgrade path is a logical snapshot / re-ingest into a fresh index.
+See `docs/ops/persistence.md` ("Downgrade safety").
+
 ### Lot 4 — Commit scaling, budget defaults, and admission (gated on Lot 2/3 measurements)
 - [ ] Code defaults for `SURCH_FLUSH_BUDGET_BYTES` (256 MiB) and `SURCH_DENSIFY_BUDGET_DOCS` (500 k–1 M), with `0` still disabling.
 - [ ] Off-lock seal/densify handoff or tuned budgets based on measured tail spikes.
