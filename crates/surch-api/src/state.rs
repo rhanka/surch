@@ -1616,6 +1616,77 @@ mod write_history;
 pub use write_history::DocumentRevision;
 use write_history::WriteHistory;
 
+/// Throwaway M0 spike hooks (`ingest_spike` binary only).
+/// Zero production behaviour change: only forwards to `merge_forward_fst`,
+/// `SourceStore`, and `WriteHistory`.
+#[doc(hidden)]
+pub mod spike_hooks {
+    use super::*;
+
+    /// Forward directly to the production `merge_forward_fst` function.
+    pub fn merge_forward_fst(
+        old: Option<&Map<Vec<u8>>>,
+        new_entries: &[(Arc<str>, u32)],
+        deleted: &HashSet<u32>,
+    ) -> Option<Map<Vec<u8>>> {
+        super::merge_forward_fst(old, new_entries, deleted)
+    }
+
+    /// Thin wrapper over the production `SourceStore`.
+    #[derive(Default)]
+    pub struct SpikeSourceStore(super::SourceStore);
+
+    impl SpikeSourceStore {
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        pub fn append_block_doc(&mut self, raw: &[u8]) -> u64 {
+            self.0.append_block_doc(raw)
+        }
+
+        pub fn flush_pending_block(&mut self) {
+            self.0.flush_pending_block();
+        }
+
+        pub fn bytes_written(&self) -> u64 {
+            self.0.bytes_written()
+        }
+    }
+
+    /// Thin wrapper over the production `WriteHistory`.
+    #[derive(Default)]
+    pub struct SpikeWriteHistory(super::WriteHistory);
+
+    impl SpikeWriteHistory {
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        pub fn record_upsert(
+            &mut self,
+            id: &str,
+            doc_id: u32,
+            existed: bool,
+        ) -> super::DocumentRevision {
+            self.0.record_upsert(id, doc_id, existed)
+        }
+
+        pub fn record_overwrite(
+            &mut self,
+            id: &str,
+            old_doc_id: u32,
+            new_doc_id: u32,
+        ) -> super::DocumentRevision {
+            self.0.record_overwrite(id, old_doc_id, new_doc_id)
+        }
+
+        pub fn next_seq_no(&self) -> u64 {
+            self.0.next_seq_no
+        }
+    }
+}
+
 use crate::persist::{
     get_json, get_mapping, put_json, put_mapping, DataDir, IndexManifest, IndexPersistState,
     FORMAT_VERSION, IDMAP_KIND, MANIFEST_NAME, META_FORMAT_VERSION, META_FORMAT_VERSION_V2,
