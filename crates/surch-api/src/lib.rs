@@ -70,12 +70,14 @@ pub struct AppRouterState {
 
 /// Opt-in Elasticsearch product-compat: when `SURCH_ELASTIC_PRODUCT_COMPAT`
 /// is set (`1`/`true`), Surch stamps every response with
-/// `x-elastic-product: Elasticsearch`. The official `@elastic/elasticsearch`
-/// v8 client enforces a product check on that header and rejects every
-/// request otherwise — so this flag is required for ES-v8-client apps
-/// (e.g. matchID's `deces-backend`) to talk to Surch. Default off keeps the
-/// OpenSearch identity untouched. Read once at startup.
-fn elastic_product_compat_enabled() -> bool {
+/// `x-elastic-product: Elasticsearch` and serves the Elasticsearch root
+/// identity on `GET /`. The official `@elastic/elasticsearch` v8 client
+/// enforces a product check on that header and rejects every request
+/// otherwise — so this flag is required for ES-v8-client apps (e.g.
+/// matchID's `deces-backend`) to talk to Surch. Default off keeps the
+/// OpenSearch identity untouched. Read once per process (first caller
+/// wins), shared by the header middleware and the root handler.
+pub(crate) fn elastic_product_compat_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var("SURCH_ELASTIC_PRODUCT_COMPAT")
