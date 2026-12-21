@@ -5,6 +5,7 @@
 //! deces-shaped documents (no real data), and `_bulk` bodies of 500 docs
 //! with explicit `_id` driven through `surch_api::bulk::bulk_state_handler`.
 
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -67,6 +68,7 @@ struct Config {
     batch_size: usize,
     writers: Vec<usize>,
     dup_pcts: Vec<usize>,
+    data_dir: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -77,6 +79,7 @@ impl Default for Config {
             batch_size: 500,
             writers: vec![1, 8, 30],
             dup_pcts: vec![0, 10],
+            data_dir: None,
         }
     }
 }
@@ -114,9 +117,13 @@ fn parse_args() -> Config {
                 i += 1;
                 cfg.dup_pcts = parse_csv_usize(&args[i]);
             }
+            "--data-dir" => {
+                i += 1;
+                cfg.data_dir = Some(PathBuf::from(&args[i]));
+            }
             "--help" | "-h" => {
                 println!(
-                    "Usage: bulk_bench [--docs N] [--dup-docs N] [--batch-size B] [--writers 1,8,30] [--dup-pct 0,10]"
+                    "Usage: bulk_bench [--docs N] [--dup-docs N] [--batch-size B] [--writers 1,8,30] [--dup-pct 0,10] [--data-dir PATH]"
                 );
                 std::process::exit(0);
             }
@@ -218,13 +225,89 @@ fn percentile_ms(sorted_ns: &[u64], pct: f64) -> f64 {
     sorted_ns[idx.min(sorted_ns.len() - 1)] as f64 / 1_000_000.0
 }
 
+/// Env flags that steer the disk-backed ingestion paths, printed at start so
+/// a run's numbers can be attributed to the flags the process actually saw.
+const REPORTED_ENV_VARS: &[&str] = &[
+    "SURCH_POSTINGS_DISK",
+    "SURCH_PREFIX_DISK",
+    "SURCH_IDMAP_DISK",
+    "SURCH_SOURCE_COMPRESS",
+    "SURCH_DENSIFY_BUDGET_DOCS",
+    "SURCH_FLUSH_BUDGET_BYTES",
+    "SURCH_MERGE_MAX_DOCS",
+    "SURCH_MERGE_FANIN",
+];
+
+fn print_env_report(data_dir: Option<&FsPath>) {
+    println!("bulk_bench env:");
+    for name in REPORTED_ENV_VARS {
+        let value = std::env::var(name).unwrap_or_else(|_| "unset".to_owned());
+        println!("  {name}={value}");
+    }
+    match data_dir {
+        Some(root) => println!("  data_dir={}", root.display()),
+        None => println!("  data_dir=unset (in-memory AppState::default())"),
+    }
+}
+
+/// Fresh empty subdirectory for one scenario. Fails if it exists and is
+/// non-empty: reusing a previous run's data dir would silently benchmark a
+/// reopen instead of a fresh ingestion.
+fn prepare_scenario_dir(root: &FsPath, label: &str) -> PathBuf {
+    let subdir = root.join(label);
+    if subdir.exists() {
+        let non_empty = std::fs::read_dir(&subdir)
+            .expect("read scenario subdir")
+            .next()
+            .is_some();
+        assert!(
+            !non_empty,
+            "scenario subdir {} exists and is non-empty; remove it or pick another --data-dir",
+            subdir.display()
+        );
+    } else {
+        std::fs::create_dir_all(&subdir).expect("create scenario subdir");
+    }
+    subdir
+}
+
+/// Sum of file sizes under `dir`, recursively (symlinks not followed).
+fn dir_size_bytes(dir: &FsPath) -> u64 {
+    let mut total = 0u64;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            total += dir_size_bytes(&path);
+        } else if meta.is_file() {
+            total += meta.len();
+        }
+    }
+    total
+}
+
 async fn run_scenario(
     writers: usize,
     dup_pct: usize,
     total_docs: usize,
     batches: Arc<Vec<String>>,
+    data_dir: Option<&FsPath>,
 ) {
-    let state = AppState::default();
+    let scenario_label = format!("w{writers}-dup{dup_pct}");
+    let scenario_dir = data_dir.map(|root| prepare_scenario_dir(root, &scenario_label));
+    // Same pairing as the server (main.rs): with a data dir, spill tempfiles
+    // (_source segments, sealed postings) must live on the data directory's
+    // filesystem so sealing hard-links them into the index directory.
+    surch_index::postings::set_spill_dir(scenario_dir.as_ref().map(|dir| dir.join("tmp")));
+    let state = match &scenario_dir {
+        Some(dir) => AppState::open_with_data_dir(dir).expect("open scenario data dir"),
+        None => AppState::default(),
+    };
     let create_resp = create_index_handler(
         State(state.clone()),
         Path(INDEX_NAME.to_owned()),
@@ -300,19 +383,33 @@ async fn run_scenario(
         counters.write_lock_hold_percentile_ns(0.95) as f64 / 1_000_000.0,
         counters.write_lock_hold_max_ns as f64 / 1_000_000.0,
     );
+
+    if let Some(dir) = &scenario_dir {
+        // Drop the state first: its `Drop` unlinks non-persistent spill
+        // tempfiles, so the size reflects what a committed scenario leaves
+        // on disk, not transient files still held open.
+        drop(state);
+        println!(
+            "  scenario {scenario_label}: data dir {} on-disk size {} bytes",
+            dir.display(),
+            dir_size_bytes(dir)
+        );
+    }
 }
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() {
     let cfg = parse_args();
     println!(
-        "bulk_bench: docs={} dup_docs={} batch_size={} writers={:?} dup_pcts={:?}",
+        "bulk_bench: docs={} dup_docs={} batch_size={} writers={:?} dup_pcts={:?} data_dir={:?}",
         cfg.docs,
         cfg.dup_docs.unwrap_or(cfg.docs),
         cfg.batch_size,
         cfg.writers,
-        cfg.dup_pcts
+        cfg.dup_pcts,
+        cfg.data_dir
     );
+    print_env_report(cfg.data_dir.as_deref());
     println!(
         "{:>7} {:>6} {:>9} {:>9} {:>7} {:>7} {:>7} {:>6} {:>7} {:>5} {:>5} {:>5} {:>7} {:>7} {:>7}",
         "writers",
@@ -340,7 +437,14 @@ async fn main() {
         };
         let batches = Arc::new(build_batches(total_docs, cfg.batch_size, dup_pct));
         for &writers in &cfg.writers {
-            run_scenario(writers, dup_pct, total_docs, Arc::clone(&batches)).await;
+            run_scenario(
+                writers,
+                dup_pct,
+                total_docs,
+                Arc::clone(&batches),
+                cfg.data_dir.as_deref(),
+            )
+            .await;
         }
     }
 }
