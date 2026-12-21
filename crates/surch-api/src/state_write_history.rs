@@ -693,7 +693,7 @@ mod tests {
                 }
             } else if op < 90 {
                 // Delete (existing or missing).
-                let existing = oracle_live.remove(&id).map(|(doc_id, rev)| (doc_id, rev));
+                let existing = oracle_live.remove(&id);
                 let prev_version = existing
                     .map(|(_, rev)| rev.version)
                     .or_else(|| oracle_deleted.get(&id).copied())
@@ -727,10 +727,8 @@ mod tests {
 
             // Periodically validate framed encode/decode round-trip.
             if step % 125 == 0 {
-                let path = std::env::temp_dir().join(format!(
-                    "surch-wh-oracle-{}-{step}.bin",
-                    std::process::id()
-                ));
+                let path = std::env::temp_dir()
+                    .join(format!("surch-wh-oracle-{}-{step}.bin", std::process::id()));
                 let mut writer =
                     FramedWriter::create(&path, *b"WHIS", 1).expect("create write history frame");
                 history.encode(&mut writer).expect("encode write history");

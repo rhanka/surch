@@ -72,7 +72,10 @@ pub(super) enum Layout {
 
 impl Layout {
     fn has_deletes(self) -> bool {
-        matches!(self, Self::SingleRamWithDeletes | Self::DiskBackedWithDeletes)
+        matches!(
+            self,
+            Self::SingleRamWithDeletes | Self::DiskBackedWithDeletes
+        )
     }
 }
 

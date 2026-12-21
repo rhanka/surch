@@ -2497,20 +2497,20 @@ pub(crate) fn merge_term_dictionaries(
     disk_enabled: bool,
     p2_integrity_max_bytes: u64,
 ) -> core::result::Result<TermDictionary, MergeError> {
-    let (dict, _) = merge_term_dictionaries_filtered(
-        sources,
-        disk_enabled,
-        p2_integrity_max_bytes,
-        None,
-    )?;
+    let (dict, _) =
+        merge_term_dictionaries_filtered(sources, disk_enabled, p2_integrity_max_bytes, None)?;
     Ok(dict)
 }
+
+/// `(merged_doc_base, merged_doc_count, is_live)` passed when a merged run
+/// contains tombstoned documents.
+pub(crate) type MergeLiveFilter<'a> = (u32, u32, &'a dyn Fn(u32) -> bool);
 
 pub(crate) fn merge_term_dictionaries_filtered(
     sources: &[&TermDictionary],
     disk_enabled: bool,
     p2_integrity_max_bytes: u64,
-    live_filter: Option<(u32, u32, &dyn Fn(u32) -> bool)>,
+    live_filter: Option<MergeLiveFilter<'_>>,
 ) -> core::result::Result<(TermDictionary, BTreeMap<String, MergedFieldTermStats>), MergeError> {
     let mut field_names: BTreeSet<&str> = BTreeSet::new();
     for source in sources {
