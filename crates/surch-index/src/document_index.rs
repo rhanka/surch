@@ -111,15 +111,15 @@ impl MergeRetry {
 /// tracks the number of set bits so `live_doc_count()` stays O(1) instead
 /// of a full bitmap scan.
 #[derive(Debug, Default, Clone)]
-struct LiveDocsBitset {
-    bits: Vec<u64>,
-    count: usize,
+pub(super) struct LiveDocsBitset {
+    pub(super) bits: Vec<u64>,
+    pub(super) count: usize,
 }
 
 impl LiveDocsBitset {
     /// Marks `doc_id` live. Idempotent: inserting an already-live doc_id
     /// does not double-count it (mirrors `BTreeSet::insert`).
-    fn insert(&mut self, doc_id: u32) {
+    pub(super) fn insert(&mut self, doc_id: u32) {
         let idx = doc_id as usize;
         let word = idx / 64;
         if word >= self.bits.len() {
@@ -133,7 +133,7 @@ impl LiveDocsBitset {
     }
 
     /// Marks `doc_id` dead. Returns `true` iff it was previously live.
-    fn remove(&mut self, doc_id: u32) -> bool {
+    pub(super) fn remove(&mut self, doc_id: u32) -> bool {
         let idx = doc_id as usize;
         let word = idx / 64;
         let Some(slot) = self.bits.get_mut(word) else {
@@ -151,7 +151,7 @@ impl LiveDocsBitset {
     /// Whether `doc_id` is currently live. `doc_id`s past the highest one
     /// ever inserted are simply absent (never resized), so this is a safe
     /// bounds-checked lookup rather than a panic.
-    fn contains(&self, doc_id: u32) -> bool {
+    pub(super) fn contains(&self, doc_id: u32) -> bool {
         let idx = doc_id as usize;
         let word = idx / 64;
         self.bits
@@ -160,7 +160,7 @@ impl LiveDocsBitset {
     }
 
     /// Number of live doc_ids (population count), O(1).
-    fn count(&self) -> usize {
+    pub(super) fn count(&self) -> usize {
         self.count
     }
 
@@ -497,6 +497,7 @@ mod subfield_segment {
 
 use subfield_segment::SubfieldSegment;
 
+pub mod generation;
 mod persist;
 mod range_ordinal;
 #[cfg(test)]
@@ -540,7 +541,7 @@ pub struct PrefixReadBack {
     from: Arc<persist::PrefixPostingsOnDisk>,
 }
 
-type PrefixMap = BTreeMap<String, BTreeMap<String, RoaringDocSet>>;
+pub(super) type PrefixMap = BTreeMap<String, BTreeMap<String, RoaringDocSet>>;
 
 /// Maximum additional sealed layers beside the original scroll reader.
 pub const MAX_SCROLL_LAYERS: usize = 16;
@@ -599,9 +600,9 @@ pub struct DocumentIndex {
     /// live-docs — prefix postings stay a plain `DocumentIndex` field,
     /// same as before this refactor (a documented, deliberately narrow
     /// scope decision — see the S1 write-up).
-    prefix_postings: Arc<PrefixMap>,
+    pub(super) prefix_postings: Arc<PrefixMap>,
     // Each frozen layer covers a disjoint interval of global doc IDs.
-    frozen_prefixes: Vec<Arc<PrefixMap>>,
+    pub(super) frozen_prefixes: Vec<Arc<PrefixMap>>,
     // First delta after the original reader. The pre-fork mono segment
     // may have no sealed doc_count, so never include it in a delta merge.
     scroll_base: Option<usize>,
@@ -626,7 +627,7 @@ pub struct DocumentIndex {
     /// `Clone` of the index keeps observing the same counter — the
     /// `bulk_router_*` test snapshots the counter pre-bulk and asserts
     /// the rebuild count stayed ~constant across many chunks.
-    terms_build_count: Arc<AtomicU64>,
+    pub(super) terms_build_count: Arc<AtomicU64>,
     /// Lot C `C1b` sous-pas 2: per-index override for the disk-backed
     /// postings read path, bypassing the process-wide
     /// [`crate::postings::postings_disk_enabled`] flag. `None`
@@ -649,7 +650,7 @@ pub struct DocumentIndex {
     /// (`next_doc_id_hint == active.doc_base`) so sealing it twice in a
     /// row (e.g. two `_refresh` calls with no write in between) does not
     /// push a useless empty segment. Reset to `0` by [`Self::clear`].
-    next_doc_id_hint: u32,
+    pub(super) next_doc_id_hint: u32,
     /// Plan segments S2: per-index override for the flush-by-budget
     /// threshold, bypassing the process-wide `SURCH_FLUSH_BUDGET_BYTES`
     /// env var — same rationale as `postings_disk_enabled_override` (a
@@ -672,19 +673,19 @@ pub struct DocumentIndex {
     /// scroll-shared, or previously-persisted segments (so we never
     /// `Arc::make_mut` a segment). Folded into `Segment::live_docs` on merge
     /// and persist.
-    pending_tombstones: Arc<LiveDocsBitset>,
+    pub(super) pending_tombstones: Arc<LiveDocsBitset>,
     /// Fast-path latch: `true` whenever `pending_tombstones` is non-empty or
     /// any segment has fewer live docs than its covered doc-id span (meaning
     /// postings/prefix maps may contain dead doc ids). While `false`, every
     /// reader runs its untouched pre-Lot-B fast path.
-    has_tombstones: bool,
+    pub(super) has_tombstones: bool,
     /// Monotonic epoch bumped whenever the set of dead doc ids changes: in
     /// [`Self::tombstone_docs`] when an id newly becomes dead, and on
     /// fold/merge-clear of `pending_tombstones`. Readers that snapshot
     /// postings-derived state (e.g. `surch-api`'s `ScoringPostingsSnapshot`)
     /// include it so a delete-only batch — which touches no term dictionary
     /// and no segment count — still invalidates the snapshot.
-    tombstone_epoch: u64,
+    pub(super) tombstone_epoch: u64,
     #[cfg(test)]
     p2_integrity_max_bytes_override: Option<u64>,
 }
@@ -1331,35 +1332,35 @@ struct Segment {
     /// Term dictionary: FST + postings (RAM or disk-backed), sealed by
     /// the last `materialize_terms` / `materialize_terms_and_finalize_postings`.
     /// Postings inside store GLOBAL doc_ids (see the struct doc above).
-    terms: TermDictionary,
+    pub(super) terms: TermDictionary,
     /// Per-field BM25 length stats, indexed LOCALLY (`doc_id - doc_base`
     /// — see the struct doc). Unlike `terms`, updated eagerly by every
     /// `merge_analyzed` call (never deferred behind `terms_dirty`) —
     /// moving it into `Segment` does not change when it becomes visible
     /// to readers, only where it physically lives.
-    field_stats: BTreeMap<String, FieldLengthStats>,
+    pub(super) field_stats: BTreeMap<String, FieldLengthStats>,
     /// A10 (Phase 4) write-time sub-field projections, indexed LOCALLY
     /// (see [`SubfieldColumn`]'s doc comment for the full per-doc
     /// contract, and the struct doc above for the local-indexing
     /// rationale) — unchanged behaviour otherwise, only relocated from
     /// `DocumentIndex`.
-    subfield_values: BTreeMap<String, SubfieldColumn>,
+    pub(super) subfield_values: BTreeMap<String, SubfieldColumn>,
     /// Live document ids in this generation (presence bitset), indexed
     /// LOCALLY — see [`LiveDocsBitset`]'s doc comment for the encoding.
     /// Updated eagerly by `merge_analyzed`, same as `field_stats`.
-    live_docs: LiveDocsBitset,
+    pub(super) live_docs: LiveDocsBitset,
     /// Plan segments S2: the smallest GLOBAL doc_id this segment covers.
     /// Fixed once, at the moment the segment is created (either the
     /// first-ever segment, always `0`, or a freshly-pushed segment after
     /// a budget flush / `_refresh` seal, set to `DocumentIndex`'s
     /// `next_doc_id_hint` at that instant) — never mutated afterwards.
     /// Every eager column above is indexed by `global_doc_id - doc_base`.
-    doc_base: u32,
+    pub(super) doc_base: u32,
     /// Plan segments S2: number of doc_ids this SEALED segment covers
     /// (`next_doc_id_hint - doc_base` at the moment it was sealed).
     /// Meaningless (`0`) for the currently-active (not yet sealed)
     /// segment — nothing reads it until sealing sets it.
-    doc_count: u32,
+    pub(super) doc_count: u32,
     /// Plan segments S5c: shared, `pread`-addressed file backing every
     /// disk-spilled column of `subfield_values` (`None` while the column
     /// is being written, while `SURCH_POSTINGS_DISK` is off, or if no
@@ -1368,7 +1369,7 @@ struct Segment {
     /// segment, `Arc`-shared the same way `TermDictionary::postings_segment`
     /// is, dropped (and its tempfile removed) once no `Segment` still
     /// references it.
-    subfield_segment: Option<Arc<SubfieldSegment>>,
+    pub(super) subfield_segment: Option<Arc<SubfieldSegment>>,
 }
 
 impl Segment {
@@ -1398,7 +1399,7 @@ impl Segment {
     /// the historical `column.finalize()` loop: no file is even created,
     /// every column stays fully resident, bit-identical to before this
     /// feature existed.
-    fn seal_subfield_columns(&mut self, disk_enabled: bool) {
+    pub(super) fn seal_subfield_columns(&mut self, disk_enabled: bool) {
         let needs_spill = disk_enabled
             && self.subfield_segment.is_none()
             && self
@@ -1475,8 +1476,8 @@ impl Segment {
 /// [`Self::materialized`] instead.
 #[derive(Debug, Default, Clone)]
 pub struct SubfieldColumn {
-    dict: Vec<Box<str>>,
-    codes: Vec<u32>,
+    pub(super) dict: Vec<Box<str>>,
+    pub(super) codes: Vec<u32>,
     intern_index: HashMap<Box<str>, u32>,
     /// `Some(_)` once this column's `dict`+`codes` have been spilled (see
     /// [`Self::spill`]) — `None` is the flag-off default AND the state of
@@ -1814,7 +1815,7 @@ impl SubfieldColumn {
     /// resizes `doc_len_dense` with `0` — every position between the
     /// previous length and `doc_id` that has no explicit `set()` call
     /// stays `ABSENT`.
-    fn set(&mut self, doc_id: u32, value: String) {
+    pub(super) fn set(&mut self, doc_id: u32, value: String) {
         // Plan segments S5c: writing into an already-spilled column would
         // be silently INVISIBLE to reads (`materialized` ignores the
         // resident `dict`/`codes` once `disk` is `Some`). Unreachable by
@@ -2313,17 +2314,17 @@ pub struct FieldLengthStats {
     pub total_terms: u64,
     /// One byte per `doc_id`, `0` = absent, otherwise the Lucene
     /// `SmallFloat` encoded length (see [`small_float`]).
-    doc_len_dense: Vec<u8>,
+    pub(super) doc_len_dense: Vec<u8>,
     /// Smallest **reconstructed** `doc_len` (`0` = none), maintained
     /// incrementally so the WAND block-max upper bound does not re-scan
     /// the whole dense slice per query. Kept in the same domain as
     /// `doc_len(doc_id)` so the scorer can feed it directly to
     /// `Bm25TermScorer::score`.
-    min_doc_len: u64,
+    pub(super) min_doc_len: u64,
 }
 
 impl FieldLengthStats {
-    fn record_doc_len(&mut self, doc_id: u32, doc_len: u64, norms_enabled: bool) {
+    pub(super) fn record_doc_len(&mut self, doc_id: u32, doc_len: u64, norms_enabled: bool) {
         if doc_len == 0 {
             return;
         }
@@ -6191,13 +6192,13 @@ fn tracing_log_segment_merge(
 #[derive(Debug, Clone)]
 pub struct AnalyzedDocument {
     /// Main + sub-field postings: `(field path, term, positions)`.
-    postings: Vec<(String, String, Vec<u32>)>,
+    pub(super) postings: Vec<(String, String, Vec<u32>)>,
     /// `index_prefixes` fan-out: `(field, prefix)`.
-    prefixes: Vec<(String, String)>,
+    pub(super) prefixes: Vec<(String, String)>,
     /// Sub-field stored projections: `(qualified path, stored value)`.
-    subfield_values: Vec<(String, String)>,
+    pub(super) subfield_values: Vec<(String, String)>,
     /// Per-field length stats: `(field, doc_len, norms_enabled)`.
-    field_lengths: Vec<(String, u64, bool)>,
+    pub(super) field_lengths: Vec<(String, u64, bool)>,
 }
 
 /// Analyze one document into an [`AnalyzedDocument`] without touching any shared
