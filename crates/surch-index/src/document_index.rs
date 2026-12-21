@@ -8981,7 +8981,10 @@ mod tests {
         index.set_postings_disk_enabled(false);
         index
             .add_documents_with_mapping_deferred(
-                [(0u32, vec![("body", "alpha")]), (1u32, vec![("body", "beta")])],
+                [
+                    (0u32, vec![("body", "alpha")]),
+                    (1u32, vec![("body", "beta")]),
+                ],
                 &mapping,
             )
             .unwrap();

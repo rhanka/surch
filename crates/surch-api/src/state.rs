@@ -12717,10 +12717,7 @@ mod write_store_for_tests {
         app.delete_document("docs", "1");
 
         let after = app.scoring_postings_snapshot("docs");
-        assert!(
-            after.is_some(),
-            "snapshot still available after the delete"
-        );
+        assert!(after.is_some(), "snapshot still available after the delete");
         assert_ne!(
             before, after,
             "a delete-only batch must invalidate the scoring postings snapshot"
