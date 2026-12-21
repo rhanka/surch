@@ -2206,9 +2206,7 @@ impl DenseIdMaps {
         let (chunk, idx) = self.chunk(doc_id);
         // A zeroed slot marks a doc tombstoned in a prior densify upsert whose
         // CSR reverse_uids span could not shrink in place.
-        if unpack_document_slot(*chunk.documents.get(idx)?).is_none() {
-            return None;
-        }
+        unpack_document_slot(*chunk.documents.get(idx)?)?;
         let start = *chunk.reverse_offsets.get(idx)?;
         let end = *chunk.reverse_offsets.get(idx + 1)?;
         if start == end {
@@ -6455,7 +6453,8 @@ impl<'a> IndexReader<'a> {
         // A term whose disk encode failed has a count but no readable
         // postings (`postings_segment_skipped_terms`, 0 in steady state):
         // keep the postings walk, which sees what the queries see.
-        if self.data.index.has_tombstones() || self.data.index.postings_segment_skipped_terms() != 0 {
+        if self.data.index.has_tombstones() || self.data.index.postings_segment_skipped_terms() != 0
+        {
             return None;
         }
         let mut values = Vec::new();
@@ -8044,16 +8043,16 @@ impl AppState {
                         data.delete_document_deferred(&id, doc_id);
                         touched.insert(index.clone());
                         let prepared =
-                            prepared_per_index
-                                .entry(index.clone())
-                                .or_insert_with(|| PreparedBatchDocs {
+                            prepared_per_index.entry(index.clone()).or_insert_with(|| {
+                                PreparedBatchDocs {
                                     documents: Vec::new(),
                                     minted: HashSet::new(),
                                     superseded: HashSet::new(),
                                     tombstone_ids: Vec::new(),
                                     value_kinds: None,
                                     tracker: None,
-                                });
+                                }
+                            });
                         if prepared.minted.remove(&doc_id) {
                             // Minted and deleted inside this batch: never
                             // entered DocumentIndex, so skip tokenization and
@@ -8154,16 +8153,17 @@ impl AppState {
             };
             let (doc_id, revision) = data.upsert_document_deferred(&id, &source, existing);
             touched.insert(index.clone());
-            let prepared = prepared_per_index
-                .entry(index.clone())
-                .or_insert_with(|| PreparedBatchDocs {
-                    documents: Vec::new(),
-                    minted: HashSet::new(),
-                    superseded: HashSet::new(),
-                    tombstone_ids: Vec::new(),
-                    value_kinds: None,
-                    tracker: None,
-                });
+            let prepared =
+                prepared_per_index
+                    .entry(index.clone())
+                    .or_insert_with(|| PreparedBatchDocs {
+                        documents: Vec::new(),
+                        minted: HashSet::new(),
+                        superseded: HashSet::new(),
+                        tombstone_ids: Vec::new(),
+                        value_kinds: None,
+                        tracker: None,
+                    });
             let outcome = if let Some(old_doc_id) = existing {
                 if prepared.minted.remove(&old_doc_id) {
                     // Superseded inside this batch: never entered DocumentIndex.
@@ -13525,8 +13525,16 @@ mod publication_tests {
                 }
 
                 // Compare forward FST bytes exactly.
-                let f1 = upsert_idx.dense.forward.as_ref().map(|m| m.as_fst().as_bytes());
-                let f2 = oracle_idx.dense.forward.as_ref().map(|m| m.as_fst().as_bytes());
+                let f1 = upsert_idx
+                    .dense
+                    .forward
+                    .as_ref()
+                    .map(|m| m.as_fst().as_bytes());
+                let f2 = oracle_idx
+                    .dense
+                    .forward
+                    .as_ref()
+                    .map(|m| m.as_fst().as_bytes());
                 assert_eq!(f1, f2, "step {step} forward FST bytes differ");
                 assert_eq!(upsert_idx.live_count, oracle_idx.live_count);
                 assert_eq!(upsert_idx.next_doc_id, oracle_idx.next_doc_id);
@@ -13583,26 +13591,19 @@ mod publication_tests {
 
         // Persist the upsert-densified id maps (with stale CSR spans and zeroed slots)
         // and verify disk-backed IdMapRegions decode + accessors + to_heap()!
-        let ids_path = std::env::temp_dir().join(format!(
-            "surch-idmap-upsert-{}.ids",
-            std::process::id()
-        ));
+        let ids_path =
+            std::env::temp_dir().join(format!("surch-idmap-upsert-{}.ids", std::process::id()));
         upsert_idx.densify().expect("final densify upsert");
-        let mut writer =
-            FramedWriter::create(&ids_path, IDMAP_KIND, 1).expect("create ids file");
+        let mut writer = FramedWriter::create(&ids_path, IDMAP_KIND, 1).expect("create ids file");
         upsert_idx
             .encode_id_maps(&mut writer)
             .expect("encode id maps");
         writer.finish().expect("finish ids file");
 
         let mut reader = FramedReader::open(&ids_path, IDMAP_KIND, 1).expect("open ids file");
-        let decoded = decode_id_maps_on_disk(
-            &mut reader,
-            &ids_path,
-            upsert_idx.next_doc_id,
-            &|_| true,
-        )
-        .expect("decode_id_maps_on_disk");
+        let decoded =
+            decode_id_maps_on_disk(&mut reader, &ids_path, upsert_idx.next_doc_id, &|_| true)
+                .expect("decode_id_maps_on_disk");
         assert!(decoded.shape_ok && decoded.slots_ok);
         for d in 0..upsert_idx.next_doc_id {
             assert_eq!(

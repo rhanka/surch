@@ -44,11 +44,14 @@ Unblock matchID's monthly dataprep concurrent `_bulk` workload (30 concurrent wr
 - [ ] Conservative whole-batch fallback for `_update`, unknown fields, missing index, or changed mapping `Arc`.
 - [ ] Mapping-evolution matrix tests and 30-writer x 200-bulk + 4-searcher stress test.
 
-### Lot 3 — Tombstone overwrites and deletes; `rebuild_index` off the write path
-- [ ] Add `LiveDocsBitset::remove` and writer-owned `pending_tombstones` folded at merge/persist with no on-disk format change.
-- [ ] Audit all postings-derived readers (totals, BM25 stats, `TermScoringView`, prefix postings, sub-field columns, field lengths, fuzzy unions, `doc_value_frequencies` fallback).
-- [ ] Add `WriteHistory::record_overwrite` and remove `rebuild_index()` from batch/single-doc overwrite and delete paths (keep only for `set_mapping`).
-- [ ] Retry/intra-batch/sealed-segment/scroll-isolation/persistence-round-trip and state-machine property tests.
+### Lot 3 (Lot B) — Tombstone overwrites and deletes; `rebuild_index` off the write path (`bulk-lot-b`)
+- [x] Symmetric `WriteHistory::record_overwrite(id, old, new)` releasing `old`'s insert step and counting `new` under the current offset, plus brute-force oracle + framed encode/decode round-trip property test (`9df2840`).
+- [x] Mint-new overwrites in `upsert_document_deferred` and upsert+delete streaming join in `merge_forward_fst` with slot zeroing (scroll-shared chunks forked via `Arc::make_mut`) and zeroed-slot guards in both `DenseIdMaps::uid` (heap) and `IdMapRegions::{has_uid, to_heap}` (disk), plus `densify` vs `densify_full` equivalence oracle test (`9df2840`).
+- [x] `LiveDocsBitset::remove`, `pending_tombstones` overlay (never `Arc::make_mut` a sealed/shared/persisted segment), `has_tombstones` fast-path latch, choke-point filtering across cursors, `decode_from_segment(_checked)`, `visit_term_doc_ids_checked`, `term_doc_ids(_checked)`, `probe_term_doc_ids`, `term_prefix_doc_ids/set`, `prefix_postings(_checked/_count)` (raw count preserved for persist), `TermFrequencyCursor`, `doc_ids`/`live_docs`/`live_doc_count`, and `index_covers_live_documents`/`doc_value_frequencies` gated on `!has_tombstones` (`d61edbf`).
+- [x] Tombstone-filtered `merge_term_dictionaries_filtered` returning per-field surviving `(total_terms, distinct_docs)` stats, atomic cascade-level clearing of `pending_tombstones`, and `merge_field_stats` recompute (norms `doc_count`/`min_doc_len` from live non-zero bytes, `total_terms` from surviving postings; no-norms `doc_count` from distinct live postings); empty-keyword merge-stats epsilon pinned by unit test (`6ef82bf`).
+- [x] `fold_pending_tombstones` + `persist_segments_dirty` bypassing `SegmentPersistCache` on folded segments (no on-disk format change) with cached-segment fold + reopen test (`b3a5094`).
+- [x] Removed `needs_full_rebuild` from batch writes, flipped single-doc `upsert_document`/`delete_document` and `apply_document_write_batch` to tombstone + append with intra-batch dedup skipping tokenization of superseded docs, fixed `single_term_match_topk_streamed` raw `global_df()` total, `search_score_main.rs` raw `doc_freq` (matching B10 + scoring cursor), and `live_doc_ids()` densified-hole filtering; added `tests/bulk_tombstones.rs` covering version/seq ladder, intra-batch `[alpha, beta, delete, gamma]`, active/sealed-RAM/sealed-disk (`*_DISK=1` + tiny overrides + reopen)/merged docs, scroll isolation, logical v1 + physical v2 snapshots, and deterministic `BTreeMap` oracle state machine (`48d171f`).
+- [x] Added `--dup-permille`, exact in-bench `_count` assertion, contiguous `written_ids`, and pre/post-refresh retry-vs-fresh p50 probe to `bulk_bench` (`bulk-lot-b`).
 
 ### Lot 4 — Commit scaling, budget defaults, and admission (gated on Lot 2/3 measurements)
 - [ ] Code defaults for `SURCH_FLUSH_BUDGET_BYTES` (256 MiB) and `SURCH_DENSIFY_BUDGET_DOCS` (500 k–1 M), with `0` still disabling.
@@ -112,6 +115,26 @@ Notes:
 - In the 10% dup mix, ~80–90% of wall time is spent in `rebuild_index` (19–20 rebuilds on 10k docs = 2.65–3.29 s), which Lot 3 addresses.
 - Under `spawn_blocking`, all 30 concurrent writers enter `bulk_response` at once instead of being capped by Tokio worker count, increasing observed `RwLock` queueing tail (still < 10 s) while keeping Tokio I/O workers free.
 
+### Lot B (`bulk-lot-b`) `bulk_bench` production-env gate (`--mapping dataprep --docs 1000000 --data-dir $PWD/.tmp/bench`)
+
+Env: `SURCH_POSTINGS_DISK=1 SURCH_PREFIX_DISK=1 SURCH_IDMAP_DISK=1 SURCH_SOURCE_COMPRESS=1 SURCH_DENSIFY_BUDGET_DOCS=1000000 SURCH_FLUSH_BUDGET_BYTES=268435456 SURCH_MERGE_MAX_DOCS=7000000 SURCH_MERGE_FANIN=8`.
+Scale note: run at **1 M docs** (not 2 M) to stay comfortably above the workstation's 50 GB free-disk guardrail (`57 GB` free during runs; `.tmp/bench` deleted between cells and at end).
+
+| writers | dup% | count | docs/s | p50 ms | p95 ms | p99 ms | rebld | rbld ms | tmat | flsh | dnsf | lkp50 ms | lkp95 ms | lkmax ms | disk bytes | retry/fresh p50 |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 1 | 0.0% | 1000000 | 10363 | 43.80 | 73.40 | 100.90 | 0 | 0.0 | 0 | 3 | 1 | 67.11 | 67.11 | 1155.80 | 412726402 | pre=0.85x (30.6/35.9ms), post=0.89x (32.1/35.9ms) |
+| 1 | 1.0% | 990005 | 11762 | 40.28 | 51.87 | 59.18 | 0 | 0.0 | 0 | 3 | 1 | 67.11 | 67.11 | 1241.81 | 413611657 | pre=0.94x (31.1/33.0ms), post=1.11x (32.1/28.8ms) |
+| 30 | 0.0% | 1000000 | 12845 | 1039.88 | 2088.14 | 2712.51 | 0 | 0.0 | 0 | 3 | 1 | 67.11 | 67.11 | 1360.39 | 134221134 | - |
+| 30 | 1.0% | 990005 | 12893 | 1025.13 | 2084.39 | 3221.64 | 0 | 0.0 | 0 | 3 | 1 | 67.11 | 67.11 | 1339.35 | 134221134 | - |
+
+Gate verdicts (vs `< 133 docs/s` timeout before Lot B at 1% duplicates):
+- `rebuild_index_calls == 0`: PASS (0 across all 4 cells).
+- `1% >= 0.9x 0% docs/s`: PASS (`1.13x` at 1 writer, `1.00x` at 30 writers).
+- `30-writer aggregate >= 9k docs/s at 1%`: PASS (`12,893 docs/s`).
+- `p99 < 10 s` (target `< 5 s`): PASS (`59–101 ms` at 1 writer, `2.71–3.22 s` at 30 writers).
+- `retry p50 <= 1.2x fresh`: PASS (`pre=0.85x / post=0.89x` at 0%, `pre=0.94x / post=1.11x` at 1%).
+- `exact count`: PASS (`1,000,000` at 0%, `990,005` at 1%, asserted in-bench).
+
 ## Merge status
 
-- Pending review and merge from branch `bulk-lot1` to `main` (not pushed).
+- `bulk-lot-b` (based on `bulk-lot1` at `f98b38d`): pending review and merge (not pushed).

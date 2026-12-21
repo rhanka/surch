@@ -38,7 +38,8 @@ impl TestDir {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("surch-lotb-{tag}-{}-{nanos}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("surch-lotb-{tag}-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }
@@ -77,7 +78,10 @@ async fn send(router: &Router, method: Method, uri: &str, body: String) -> (Stat
         Value::Null
     } else {
         serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-            panic!("invalid json ({e}) for {uri}: {}", String::from_utf8_lossy(&bytes))
+            panic!(
+                "invalid json ({e}) for {uri}: {}",
+                String::from_utf8_lossy(&bytes)
+            )
         })
     };
     (status, json)
@@ -120,17 +124,35 @@ async fn version_seq_ladder_and_intrabatch_alpha_beta_delete_gamma() {
     AppState::reset_bulk_perf_counters();
 
     // Create -> update -> update -> delete -> recreate (within retention window).
-    let (s, v) = send(&router, Method::PUT, "/t/_doc/ladder", json!({"name": "v1word"}).to_string()).await;
+    let (s, v) = send(
+        &router,
+        Method::PUT,
+        "/t/_doc/ladder",
+        json!({"name": "v1word"}).to_string(),
+    )
+    .await;
     assert_eq!(s, StatusCode::CREATED);
     assert_eq!(v["_version"], 1);
     let seq0 = v["_seq_no"].as_u64().unwrap();
 
-    let (s, v) = send(&router, Method::PUT, "/t/_doc/ladder", json!({"name": "v2word"}).to_string()).await;
+    let (s, v) = send(
+        &router,
+        Method::PUT,
+        "/t/_doc/ladder",
+        json!({"name": "v2word"}).to_string(),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["_version"], 2);
     assert_eq!(v["_seq_no"], seq0 + 1);
 
-    let (s, v) = send(&router, Method::PUT, "/t/_doc/ladder", json!({"name": "v3word"}).to_string()).await;
+    let (s, v) = send(
+        &router,
+        Method::PUT,
+        "/t/_doc/ladder",
+        json!({"name": "v3word"}).to_string(),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["_version"], 3);
     assert_eq!(v["_seq_no"], seq0 + 2);
@@ -141,7 +163,13 @@ async fn version_seq_ladder_and_intrabatch_alpha_beta_delete_gamma() {
     assert_eq!(v["_version"], 4);
     assert_eq!(v["_seq_no"], seq0 + 3);
 
-    let (s, v) = send(&router, Method::PUT, "/t/_doc/ladder", json!({"name": "v5word"}).to_string()).await;
+    let (s, v) = send(
+        &router,
+        Method::PUT,
+        "/t/_doc/ladder",
+        json!({"name": "v5word"}).to_string(),
+    )
+    .await;
     assert_eq!(s, StatusCode::CREATED);
     assert_eq!(v["_version"], 5);
     assert_eq!(v["_seq_no"], seq0 + 4);
@@ -178,7 +206,10 @@ async fn version_seq_ladder_and_intrabatch_alpha_beta_delete_gamma() {
         items[3]["index"]["_seq_no"].as_u64().unwrap(),
     ]
     .to_vec();
-    assert!(seqs.windows(2).all(|w| w[0] < w[1]), "seq_nos must be strictly increasing: {seqs:?}");
+    assert!(
+        seqs.windows(2).all(|w| w[0] < w[1]),
+        "seq_nos must be strictly increasing: {seqs:?}"
+    );
 
     assert_eq!(app.count("t"), 2);
     for old_word in ["v1word", "v2word", "v3word", "alphaword", "betaword"] {
@@ -189,8 +220,14 @@ async fn version_seq_ladder_and_intrabatch_alpha_beta_delete_gamma() {
             json!({"query": {"match": {"name": old_word}}, "track_total_hits": true}).to_string(),
         )
         .await;
-        assert_eq!(r["hits"]["total"]["value"], 0, "stale word {old_word} returned hits");
-        assert!(hit_ids(&r).is_empty(), "stale word {old_word} returned hits");
+        assert_eq!(
+            r["hits"]["total"]["value"], 0,
+            "stale word {old_word} returned hits"
+        );
+        assert!(
+            hit_ids(&r).is_empty(),
+            "stale word {old_word} returned hits"
+        );
     }
     for (live_word, expected_id) in [("v5word", "ladder"), ("gammaword", "ib")] {
         let (_, r) = send(
@@ -221,7 +258,12 @@ async fn overwrite_delete_across_active_sealed_disk_merged_and_reopen() {
     {
         let app = AppState::open_with_data_dir(&dir.0).unwrap();
         let router = router_for(app.clone());
-        app.create_index(index_name, Some(prefix_mapping()), json!({}), BTreeMap::new());
+        app.create_index(
+            index_name,
+            Some(prefix_mapping()),
+            json!({}),
+            BTreeMap::new(),
+        );
         app.set_postings_disk_enabled(index_name, true);
         app.set_flush_budget_bytes_override(index_name, Some(1));
         app.set_densify_budget_docs_override(index_name, Some(4));
@@ -242,7 +284,13 @@ async fn overwrite_delete_across_active_sealed_disk_merged_and_reopen() {
             assert_eq!(s, StatusCode::OK);
             assert_eq!(resp["errors"], false);
         }
-        send(&router, Method::POST, &format!("/{index_name}/_refresh"), String::new()).await;
+        send(
+            &router,
+            Method::POST,
+            &format!("/{index_name}/_refresh"),
+            String::new(),
+        )
+        .await;
 
         // Phase 2: overwrite 0..6 (sealed-disk), delete 6..10 (sealed-disk),
         // insert builder-resident 20..24, and overwrite one builder-resident doc.
@@ -271,13 +319,31 @@ async fn overwrite_delete_across_active_sealed_disk_merged_and_reopen() {
         assert_eq!(app.count(index_name), 20);
 
         // Refresh (persist fold runs here, disarming SegmentPersistCache).
-        send(&router, Method::POST, &format!("/{index_name}/_refresh"), String::new()).await;
+        send(
+            &router,
+            Method::POST,
+            &format!("/{index_name}/_refresh"),
+            String::new(),
+        )
+        .await;
 
         // Phase 3: delete one more doc WITHOUT merging so the persisted segment
         // carries a folded tombstone with stale dictionary postings & prefix sets.
-        let (s, _) = send(&router, Method::DELETE, &format!("/{index_name}/_doc/d12"), String::new()).await;
+        let (s, _) = send(
+            &router,
+            Method::DELETE,
+            &format!("/{index_name}/_doc/d12"),
+            String::new(),
+        )
+        .await;
         assert_eq!(s, StatusCode::OK);
-        send(&router, Method::POST, &format!("/{index_name}/_refresh"), String::new()).await;
+        send(
+            &router,
+            Method::POST,
+            &format!("/{index_name}/_refresh"),
+            String::new(),
+        )
+        .await;
         assert_eq!(app.count(index_name), 19);
 
         // Verify live search BEFORE reopen: term, prefix, fuzzy.
@@ -289,18 +355,27 @@ async fn overwrite_delete_across_active_sealed_disk_merged_and_reopen() {
                 json!({"query": {"match": {"name": dead}}, "track_total_hits": true}).to_string(),
             )
             .await;
-            assert_eq!(r["hits"]["total"]["value"], 0, "pre-reopen dead term {dead}");
+            assert_eq!(
+                r["hits"]["total"]["value"], 0,
+                "pre-reopen dead term {dead}"
+            );
         }
         let (_, r) = send(
             &router,
             Method::POST,
             &format!("/{index_name}/_search"),
-            json!({"query": {"prefix": {"name": "tokenold"}}, "track_total_hits": true}).to_string(),
+            json!({"query": {"prefix": {"name": "tokenold"}}, "track_total_hits": true})
+                .to_string(),
         )
         .await;
         let ids = sorted_hit_ids(&r);
-        for dead_id in ["d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9", "d12"] {
-            assert!(!ids.contains(&dead_id.to_owned()), "prefix leaked {dead_id}");
+        for dead_id in [
+            "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9", "d12",
+        ] {
+            assert!(
+                !ids.contains(&dead_id.to_owned()),
+                "prefix leaked {dead_id}"
+            );
         }
         assert_eq!(AppState::bulk_perf_counters().rebuild_index_calls, 0);
     }
@@ -311,11 +386,23 @@ async fn overwrite_delete_across_active_sealed_disk_merged_and_reopen() {
         let router = router_for(app.clone());
         assert_eq!(app.count(index_name), 19);
         for dead_id in ["d6", "d7", "d8", "d9", "d12"] {
-            let (s, _) = send(&router, Method::GET, &format!("/{index_name}/_doc/{dead_id}"), String::new()).await;
+            let (s, _) = send(
+                &router,
+                Method::GET,
+                &format!("/{index_name}/_doc/{dead_id}"),
+                String::new(),
+            )
+            .await;
             assert_eq!(s, StatusCode::NOT_FOUND, "reopen resurrected {dead_id}");
         }
         for id in 0..6 {
-            let (s, doc) = send(&router, Method::GET, &format!("/{index_name}/_doc/d{id}"), String::new()).await;
+            let (s, doc) = send(
+                &router,
+                Method::GET,
+                &format!("/{index_name}/_doc/d{id}"),
+                String::new(),
+            )
+            .await;
             assert_eq!(s, StatusCode::OK);
             assert_eq!(doc["_source"]["tag"], "new");
             let (_, r) = send(
@@ -325,7 +412,10 @@ async fn overwrite_delete_across_active_sealed_disk_merged_and_reopen() {
                 json!({"query": {"match": {"name": format!("tokenold{id}")}}, "track_total_hits": true}).to_string(),
             )
             .await;
-            assert_eq!(r["hits"]["total"]["value"], 0, "reopen resurrected old term for d{id}");
+            assert_eq!(
+                r["hits"]["total"]["value"], 0,
+                "reopen resurrected old term for d{id}"
+            );
             let (_, r) = send(
                 &router,
                 Method::POST,
@@ -342,7 +432,10 @@ async fn overwrite_delete_across_active_sealed_disk_merged_and_reopen() {
             json!({"query": {"match": {"name": {"query": "orig12", "fuzziness": 1}}}, "track_total_hits": true}).to_string(),
         )
         .await;
-        assert!(!hit_ids(&r).contains(&"d12".to_owned()), "fuzzy resurrected d12 after reopen");
+        assert!(
+            !hit_ids(&r).contains(&"d12".to_owned()),
+            "fuzzy resurrected d12 after reopen"
+        );
 
         // Trigger another overwrite + merge AFTER disk reopen (exercises idmap to_heap with stale CSR spans!).
         app.set_merge_fanin_override(index_name, 2);
@@ -354,7 +447,13 @@ async fn overwrite_delete_across_active_sealed_disk_merged_and_reopen() {
         )
         .await;
         assert_eq!(s, StatusCode::OK);
-        send(&router, Method::POST, &format!("/{index_name}/_refresh"), String::new()).await;
+        send(
+            &router,
+            Method::POST,
+            &format!("/{index_name}/_refresh"),
+            String::new(),
+        )
+        .await;
         assert_eq!(app.count(index_name), 19);
         let (_, r) = send(
             &router,
@@ -368,7 +467,8 @@ async fn overwrite_delete_across_active_sealed_disk_merged_and_reopen() {
             &router,
             Method::POST,
             &format!("/{index_name}/_search"),
-            json!({"query": {"match": {"name": "afterreopen"}}, "track_total_hits": true}).to_string(),
+            json!({"query": {"match": {"name": "afterreopen"}}, "track_total_hits": true})
+                .to_string(),
         )
         .await;
         assert_eq!(hit_ids(&r), vec!["d15"]);
@@ -446,7 +546,10 @@ async fn scroll_isolation_with_overwrites_and_deletes() {
         for h in hits {
             let id = h["_id"].as_str().unwrap().to_owned();
             let tag = h["_source"]["tag"].as_str().unwrap().to_owned();
-            assert!(seen.insert(id, tag).is_none(), "scroll returned duplicate doc");
+            assert!(
+                seen.insert(id, tag).is_none(),
+                "scroll returned duplicate doc"
+            );
         }
     }
     assert_eq!(seen.len(), 40, "scroll must see all 40 original docs");
@@ -523,12 +626,28 @@ async fn logical_and_physical_snapshot_round_trips_preserve_tombstones() {
     .unwrap();
     assert_eq!(logical_dst.count("snap_logical"), 7);
     for i in 0..3 {
-        let (_, doc) = send(&logical_router, Method::GET, &format!("/snap_logical/_doc/id{i}"), String::new()).await;
+        let (_, doc) = send(
+            &logical_router,
+            Method::GET,
+            &format!("/snap_logical/_doc/id{i}"),
+            String::new(),
+        )
+        .await;
         assert_eq!(doc["_source"]["tag"], "new");
     }
     for i in 3..6 {
-        let (s, _) = send(&logical_router, Method::GET, &format!("/snap_logical/_doc/id{i}"), String::new()).await;
-        assert_eq!(s, StatusCode::NOT_FOUND, "logical snapshot resurrected id{i}");
+        let (s, _) = send(
+            &logical_router,
+            Method::GET,
+            &format!("/snap_logical/_doc/id{i}"),
+            String::new(),
+        )
+        .await;
+        assert_eq!(
+            s,
+            StatusCode::NOT_FOUND,
+            "logical snapshot resurrected id{i}"
+        );
     }
 
     // 2. Physical v2 snapshot round-trip.
@@ -563,26 +682,47 @@ async fn logical_and_physical_snapshot_round_trips_preserve_tombstones() {
         &dst_router,
         Method::POST,
         "/_snapshot/local/s1/_restore?wait_for_completion=true",
-        json!({"indices": "snap", "rename_pattern": "snap", "rename_replacement": "snap_phys"}).to_string(),
+        json!({"indices": "snap", "rename_pattern": "snap", "rename_replacement": "snap_phys"})
+            .to_string(),
     )
     .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(dst_app.count("snap_phys"), 7);
     for i in 0..3 {
-        let (_, doc) = send(&dst_router, Method::GET, &format!("/snap_phys/_doc/id{i}"), String::new()).await;
+        let (_, doc) = send(
+            &dst_router,
+            Method::GET,
+            &format!("/snap_phys/_doc/id{i}"),
+            String::new(),
+        )
+        .await;
         assert_eq!(doc["_source"]["tag"], "new");
         let (_, r) = send(
             &dst_router,
             Method::POST,
             "/snap_phys/_search",
-            json!({"query": {"match": {"name": format!("old{i}")}}, "track_total_hits": true}).to_string(),
+            json!({"query": {"match": {"name": format!("old{i}")}}, "track_total_hits": true})
+                .to_string(),
         )
         .await;
-        assert_eq!(r["hits"]["total"]["value"], 0, "physical snapshot resurrected old{i}");
+        assert_eq!(
+            r["hits"]["total"]["value"], 0,
+            "physical snapshot resurrected old{i}"
+        );
     }
     for i in 3..6 {
-        let (s, _) = send(&dst_router, Method::GET, &format!("/snap_phys/_doc/id{i}"), String::new()).await;
-        assert_eq!(s, StatusCode::NOT_FOUND, "physical snapshot resurrected id{i}");
+        let (s, _) = send(
+            &dst_router,
+            Method::GET,
+            &format!("/snap_phys/_doc/id{i}"),
+            String::new(),
+        )
+        .await;
+        assert_eq!(
+            s,
+            StatusCode::NOT_FOUND,
+            "physical snapshot resurrected id{i}"
+        );
     }
 }
 
@@ -606,7 +746,7 @@ async fn state_machine_no_double_visibility_matches_btreemap_oracle() {
 
     let key_space = 80usize;
     let mut oracle: BTreeMap<String, (String, String)> = BTreeMap::new(); // id -> (word, tag)
-    let mut prev_bulk: Option<(String, Vec<(String, String, String)>)> = None;
+    let mut prev_bulk: Option<String> = None;
 
     for step in 0..90usize {
         let op = next_rand() % 100;
@@ -659,11 +799,11 @@ async fn state_machine_no_double_visibility_matches_btreemap_oracle() {
             let (s, _) = send(&router, Method::POST, "/_bulk", body.clone()).await;
             assert_eq!(s, StatusCode::OK, "step {step}");
             if !applied.is_empty() {
-                prev_bulk = Some((body, applied));
+                prev_bulk = Some(body);
             }
         } else if op < 70 {
             // Retry previous index-only bulk batch (idempotent overwrite semantics).
-            if let Some((ref prev_body, _)) = prev_bulk {
+            if let Some(ref prev_body) = prev_bulk {
                 // Only replay index actions so oracle update stays trivial.
                 let mut replay = String::new();
                 let lines: Vec<&str> = prev_body.lines().collect();
@@ -757,7 +897,12 @@ async fn state_machine_no_double_visibility_matches_btreemap_oracle() {
             .as_array()
             .unwrap()
             .iter()
-            .map(|b| (b["key"].as_str().unwrap().to_owned(), b["doc_count"].as_u64().unwrap()))
+            .map(|b| {
+                (
+                    b["key"].as_str().unwrap().to_owned(),
+                    b["doc_count"].as_u64().unwrap(),
+                )
+            })
             .collect();
         assert_eq!(actual_tags, expected_tags, "step {step} terms agg mismatch");
     }

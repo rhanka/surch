@@ -945,8 +945,11 @@ impl<'a> TermFrequencyCursor<'a> {
     /// Transfer any lists already decoded while checking df or seeking.
     pub fn into_postings(mut self) -> CheckedPostings<DecodedTerm> {
         let mut postings = if self.index.postings_disk_backed() {
-            self.index
-                .decode_from_segments_checked_raw(&self.field, &self.term, &mut self.decoded)?
+            self.index.decode_from_segments_checked_raw(
+                &self.field,
+                &self.term,
+                &mut self.decoded,
+            )?
         } else {
             self.index
                 .postings_with_block_metas_checked(&self.field, &self.term)?
@@ -3552,7 +3555,9 @@ impl DocumentIndex {
                     .live_docs
                     .iter()
                     .map(move |local| local + doc_base)
-                    .filter(move |&global| !has_pending || !self.pending_tombstones.contains(global))
+                    .filter(move |&global| {
+                        !has_pending || !self.pending_tombstones.contains(global)
+                    })
             })
             .collect()
     }
@@ -8826,14 +8831,8 @@ mod tests {
                 .decode_from_segment("body", "deadonly")
                 .is_none());
             assert!(merged_seg.terms.postings("body", "deadonly").is_none());
-            assert!(merged_seg
-                .terms
-                .decode_from_segment("tag", "t0")
-                .is_none());
-            assert!(merged_seg
-                .terms
-                .decode_from_segment("tag", "t2")
-                .is_none());
+            assert!(merged_seg.terms.decode_from_segment("tag", "t0").is_none());
+            assert!(merged_seg.terms.decode_from_segment("tag", "t2").is_none());
 
             // Post-merge stats must reflect surviving doc 1 only.
             let body_stats = index.field_stats_aggregated("body").unwrap();

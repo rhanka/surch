@@ -226,8 +226,9 @@ fn build_batches(
             let doc_num = if local < dups_in_batch && batch_base_ids > 0 {
                 (rng.next_u64() as usize) % batch_base_ids
             } else {
+                let id = written_ids;
                 written_ids += 1;
-                seq
+                id
             };
             let uid = format!("syn-{doc_num:09}");
             let nom = LAST_NAMES[(rng.next_u64() as usize) % LAST_NAMES.len()];
@@ -471,8 +472,21 @@ async fn run_scenario(
             assert!(resp.status().is_success());
             retry_pre.push(t0.elapsed().as_nanos() as u64);
         }
+        let mut fresh_pre = Vec::with_capacity(5);
+        for (idx, b) in fresh_batches.iter().enumerate() {
+            let fresh_body = b.replace("syn-", &format!("fp{idx}-"));
+            let t0 = Instant::now();
+            let resp = bulk_state_handler(State(state.clone()), RawQuery(None), fresh_body)
+                .await
+                .into_response();
+            assert!(resp.status().is_success());
+            fresh_pre.push(t0.elapsed().as_nanos() as u64);
+        }
         retry_pre.sort_unstable();
-        state.refresh_index(INDEX_NAME).expect("refresh before post-seal retry probe");
+        fresh_pre.sort_unstable();
+        state
+            .refresh_index(INDEX_NAME)
+            .expect("refresh before post-seal retry probe");
         let mut retry_post = Vec::with_capacity(5);
         for i in 5..10 {
             let probe_batch = batches[i * stride].clone();
@@ -496,15 +510,19 @@ async fn run_scenario(
             fresh_post.push(t0.elapsed().as_nanos() as u64);
         }
         fresh_post.sort_unstable();
-        let fresh_p50 = percentile_ms(&fresh_post, 0.50).max(0.01);
+        let fresh_pre_p50 = percentile_ms(&fresh_pre, 0.50).max(0.01);
+        let fresh_post_p50 = percentile_ms(&fresh_post, 0.50).max(0.01);
         format!(
-            "pre={:.2}x({:.1}/{:.1}ms) post={:.2}x({:.1}/{:.1}ms)",
-            percentile_ms(&retry_pre, 0.50) / fresh_p50,
+            "pre={:.2}x({:.1}/{:.1}ms) post={:.2}x({:.1}/{:.1}ms) [raw pre={:?} post={:?} fpost={:?}]",
+            percentile_ms(&retry_pre, 0.50) / fresh_pre_p50,
             percentile_ms(&retry_pre, 0.50),
-            fresh_p50,
-            percentile_ms(&retry_post, 0.50) / fresh_p50,
+            fresh_pre_p50,
+            percentile_ms(&retry_post, 0.50) / fresh_post_p50,
             percentile_ms(&retry_post, 0.50),
-            fresh_p50
+            fresh_post_p50,
+            retry_pre.iter().map(|&n| (n as f64 / 1e5).round() / 10.0).collect::<Vec<_>>(),
+            retry_post.iter().map(|&n| (n as f64 / 1e5).round() / 10.0).collect::<Vec<_>>(),
+            fresh_post.iter().map(|&n| (n as f64 / 1e5).round() / 10.0).collect::<Vec<_>>(),
         )
     } else {
         "-".to_owned()
@@ -584,12 +602,8 @@ async fn main() {
         } else {
             cfg.docs
         };
-        let (batches, expected_count) = build_batches(
-            total_docs,
-            cfg.batch_size,
-            dup_permille,
-            cfg.mapping,
-        );
+        let (batches, expected_count) =
+            build_batches(total_docs, cfg.batch_size, dup_permille, cfg.mapping);
         let batches = Arc::new(batches);
         for &writers in &cfg.writers {
             run_scenario(
