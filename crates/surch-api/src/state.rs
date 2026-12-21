@@ -1726,6 +1726,88 @@ mod p1a_fused_must_tests {
 static ID_MAP_MATERIALIZATIONS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+// Track A bulk-ingestion §4 counters: relaxed atomics only, zero cost when unread.
+const WRITE_LOCK_HIST_BUCKETS: usize = 36;
+static REBUILD_INDEX_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REBUILD_INDEX_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TERMS_MATERIALIZATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TERMS_MATERIALIZATIONS_NS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static DENSIFY_FIRINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DENSIFY_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WRITE_LOCK_HOLDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WRITE_LOCK_HOLD_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WRITE_LOCK_HOLD_MAX_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WRITE_LOCK_HOLD_HIST: [std::sync::atomic::AtomicU64; WRITE_LOCK_HIST_BUCKETS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; WRITE_LOCK_HIST_BUCKETS];
+
+fn record_write_lock_hold(elapsed_ns: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    WRITE_LOCK_HOLDS.fetch_add(1, Relaxed);
+    WRITE_LOCK_HOLD_NS.fetch_add(elapsed_ns, Relaxed);
+    WRITE_LOCK_HOLD_MAX_NS.fetch_max(elapsed_ns, Relaxed);
+    let bucket = if elapsed_ns == 0 {
+        0
+    } else {
+        (63 - elapsed_ns.leading_zeros() as usize).min(WRITE_LOCK_HIST_BUCKETS - 1)
+    };
+    WRITE_LOCK_HOLD_HIST[bucket].fetch_add(1, Relaxed);
+}
+
+/// Snapshot of process-wide bulk-ingestion instrumentation counters.
+#[derive(Clone, Copy, Debug)]
+pub struct BulkPerfCounters {
+    pub rebuild_index_calls: u64,
+    pub rebuild_index_ns: u64,
+    pub terms_materializations: u64,
+    pub terms_materializations_ns: u64,
+    pub flush_firings: u64,
+    pub flush_ns: u64,
+    pub densify_firings: u64,
+    pub densify_ns: u64,
+    pub write_lock_holds: u64,
+    pub write_lock_hold_ns: u64,
+    pub write_lock_hold_max_ns: u64,
+    pub write_lock_hold_hist: [u64; WRITE_LOCK_HIST_BUCKETS],
+}
+
+impl Default for BulkPerfCounters {
+    fn default() -> Self {
+        Self {
+            rebuild_index_calls: 0,
+            rebuild_index_ns: 0,
+            terms_materializations: 0,
+            terms_materializations_ns: 0,
+            flush_firings: 0,
+            flush_ns: 0,
+            densify_firings: 0,
+            densify_ns: 0,
+            write_lock_holds: 0,
+            write_lock_hold_ns: 0,
+            write_lock_hold_max_ns: 0,
+            write_lock_hold_hist: [0u64; WRITE_LOCK_HIST_BUCKETS],
+        }
+    }
+}
+
+impl BulkPerfCounters {
+    /// Approximate percentile upper bound (ns) from the log2 histogram.
+    pub fn write_lock_hold_percentile_ns(&self, pct: f64) -> u64 {
+        if self.write_lock_holds == 0 {
+            return 0;
+        }
+        let target = ((self.write_lock_holds as f64) * pct).ceil() as u64;
+        let mut seen = 0u64;
+        for (bucket, &count) in self.write_lock_hold_hist.iter().enumerate() {
+            seen += count;
+            if seen >= target {
+                return (1u64 << (bucket + 1)).min(self.write_lock_hold_max_ns);
+            }
+        }
+        self.write_lock_hold_max_ns
+    }
+}
+
 /// Shared in-memory API state used by API handlers.
 #[derive(Clone)]
 pub struct AppState {
@@ -3462,7 +3544,7 @@ impl InMemoryIndex {
 
     fn upsert_document(&mut self, id: &str, source: Value) {
         let existing = self.resolve_uid(id);
-        let (doc_id, _) = self.upsert_document_deferred(id, source, existing);
+        let (doc_id, _) = self.upsert_document_deferred(id, &source, existing);
         if existing.is_none() {
             if let Err(error) = self.append_to_index(&[doc_id]) {
                 tracing::warn!(%error, "compaction deferred");
@@ -3548,7 +3630,7 @@ impl InMemoryIndex {
     fn upsert_document_deferred(
         &mut self,
         id: &str,
-        source: Value,
+        source: &Value,
         existing: Option<u32>,
     ) -> (u32, DocumentRevision) {
         // `mmap M1` + option B : on serialise puis on append au segment
@@ -3578,9 +3660,9 @@ impl InMemoryIndex {
         // pour P1 ; P2/P3 ajoutent une compaction segments). En pratique
         // le bulk matchID est append-only par construction, donc zero
         // orphelin.
-        Arc::make_mut(&mut self.mapping).ensure_fields(&source);
+        Arc::make_mut(&mut self.mapping).ensure_fields(source);
         let serialized =
-            serde_json::to_vec(&source).expect("a validated _source serialises to JSON");
+            serde_json::to_vec(source).expect("a validated _source serialises to JSON");
         let blob = store_source_bytes(&mut self.source_store, &serialized, source_write_mode());
 
         if let Some(doc_id) = existing {
@@ -3733,6 +3815,7 @@ impl InMemoryIndex {
     }
 
     fn rebuild_index(&mut self) {
+        let rebuild_started = Instant::now();
         self.scroll_generation = Arc::default();
         // A pinned DocumentIndex is sealed. Its empty builder and Arc
         // directory can be detached cheaply. clear() drops shared segments
@@ -3781,6 +3864,11 @@ impl InMemoryIndex {
         // is now responsible for dropping it via `finalize_postings()`
         // once the index is declared read-mostly.
         self.terms_finalized = false;
+        REBUILD_INDEX_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        REBUILD_INDEX_NS.fetch_add(
+            rebuild_started.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     /// Track A `wp-a-perf-followups.md` Lot 1: incremental append path
@@ -3862,6 +3950,35 @@ impl InMemoryIndex {
             .collect::<Vec<_>>();
         drop(tracker);
         self.value_kinds = value_kinds.into();
+        self.finish_append(documents)
+    }
+
+    /// Bulk Lot 1: incremental append consuming fields and value kinds
+    /// already extracted from the in-hand `Value` right after each doc's
+    /// `ensure_fields`, avoiding the `pread` + JSON re-parse detour.
+    fn append_prepared_to_index(
+        &mut self,
+        documents: Vec<(u32, Vec<(String, String)>)>,
+        value_kinds: Option<doc_values::FieldValueKinds>,
+    ) -> Result<(), RefreshError> {
+        if documents.is_empty() {
+            return Ok(());
+        }
+        self.scroll_generation = Arc::default();
+        if self.terms_finalized || self.index.active_segment_shared() {
+            Arc::make_mut(&mut self.index).resume_after_scroll();
+            self.terms_finalized = false;
+        }
+        if let Some(value_kinds) = value_kinds {
+            self.value_kinds = value_kinds.into();
+        }
+        self.finish_append(documents)
+    }
+
+    fn finish_append(
+        &mut self,
+        documents: Vec<(u32, Vec<(String, String)>)>,
+    ) -> Result<(), RefreshError> {
         // Lot 1.6: defer the FST rebuild on the bulk hot path. Reads
         // arriving between two `_bulk` POSTs go through
         // `AppState::ensure_terms_ready`, which materializes lazily.
@@ -3931,7 +4048,14 @@ impl InMemoryIndex {
         if overlay_docs < budget {
             return Ok(());
         }
-        self.densify()
+        let densify_started = Instant::now();
+        let result = self.densify();
+        DENSIFY_FIRINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        DENSIFY_NS.fetch_add(
+            densify_started.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        result
     }
 
     /// Track A `wp-a-perf-followups.md` Lot 1.5: free the in-memory
@@ -7373,6 +7497,51 @@ impl AppState {
         ID_MAP_MATERIALIZATIONS.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Snapshot of process-wide bulk-ingestion instrumentation counters.
+    pub fn bulk_perf_counters() -> BulkPerfCounters {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (flush_firings, flush_ns) = DocumentIndex::flush_stats();
+        let mut write_lock_hold_hist = [0u64; WRITE_LOCK_HIST_BUCKETS];
+        for (dst, src) in write_lock_hold_hist
+            .iter_mut()
+            .zip(WRITE_LOCK_HOLD_HIST.iter())
+        {
+            *dst = src.load(Relaxed);
+        }
+        BulkPerfCounters {
+            rebuild_index_calls: REBUILD_INDEX_CALLS.load(Relaxed),
+            rebuild_index_ns: REBUILD_INDEX_NS.load(Relaxed),
+            terms_materializations: TERMS_MATERIALIZATIONS.load(Relaxed),
+            terms_materializations_ns: TERMS_MATERIALIZATIONS_NS.load(Relaxed),
+            flush_firings,
+            flush_ns,
+            densify_firings: DENSIFY_FIRINGS.load(Relaxed),
+            densify_ns: DENSIFY_NS.load(Relaxed),
+            write_lock_holds: WRITE_LOCK_HOLDS.load(Relaxed),
+            write_lock_hold_ns: WRITE_LOCK_HOLD_NS.load(Relaxed),
+            write_lock_hold_max_ns: WRITE_LOCK_HOLD_MAX_NS.load(Relaxed),
+            write_lock_hold_hist,
+        }
+    }
+
+    /// Reset process-wide bulk-ingestion instrumentation counters.
+    pub fn reset_bulk_perf_counters() {
+        use std::sync::atomic::Ordering::Relaxed;
+        REBUILD_INDEX_CALLS.store(0, Relaxed);
+        REBUILD_INDEX_NS.store(0, Relaxed);
+        TERMS_MATERIALIZATIONS.store(0, Relaxed);
+        TERMS_MATERIALIZATIONS_NS.store(0, Relaxed);
+        DENSIFY_FIRINGS.store(0, Relaxed);
+        DENSIFY_NS.store(0, Relaxed);
+        WRITE_LOCK_HOLDS.store(0, Relaxed);
+        WRITE_LOCK_HOLD_NS.store(0, Relaxed);
+        WRITE_LOCK_HOLD_MAX_NS.store(0, Relaxed);
+        for bucket in &WRITE_LOCK_HOLD_HIST {
+            bucket.store(0, Relaxed);
+        }
+        DocumentIndex::reset_flush_stats();
+    }
+
     /// Memory lot M4: whether the named index reads its id maps from its
     /// persisted file (a reopen under `SURCH_IDMAP_DISK=1`, before any write).
     pub fn index_id_maps_on_disk(&self, index: &str) -> bool {
@@ -7453,9 +7622,15 @@ impl AppState {
             // flipped `terms_dirty` back to `false`, and this call
             // becomes a no-op.
             if data.index.terms_dirty() {
+                let materialize_started = Instant::now();
                 Arc::get_mut(&mut data.index)
                     .expect("private writer")
                     .materialize_terms();
+                TERMS_MATERIALIZATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                TERMS_MATERIALIZATIONS_NS.fetch_add(
+                    materialize_started.elapsed().as_nanos() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
             }
         }
     }
@@ -7701,6 +7876,7 @@ impl AppState {
             self.bring_id_maps_to_heap(index);
         }
         let mut store = self.write_store_for(written.keys().copied());
+        let lock_started = Instant::now();
         // Elasticsearch creates the batch's write targets before dispatching
         // items. A delete alone cannot create an index, but a delete preceding
         // an index/create (or an upserting update) in that same index gets a
@@ -7717,12 +7893,17 @@ impl AppState {
             }
         }
         let mut touched = BTreeSet::new();
+        struct PreparedBatchDocs {
+            documents: Vec<(u32, Vec<(String, String)>)>,
+            value_kinds: Option<doc_values::FieldValueKinds>,
+            tracker: Option<doc_values::OwnedKindTracker>,
+        }
         // Track A `wp-a-perf-followups.md` Lot 1: bulk batches that only
         // insert fresh doc ids skip the cumulative `rebuild_index()` via
-        // `append_to_index`. Any update of an existing id or any delete
-        // forces the full rebuild because the term dictionary cannot
+        // `append_prepared_to_index`. Any update of an existing id or any
+        // delete forces the full rebuild because the term dictionary cannot
         // detach old postings incrementally today.
-        let mut new_doc_ids_per_index: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+        let mut prepared_per_index: BTreeMap<String, PreparedBatchDocs> = BTreeMap::new();
         let mut needs_full_rebuild: BTreeSet<String> = BTreeSet::new();
         let mut results = Vec::with_capacity(operations.len());
 
@@ -7783,6 +7964,7 @@ impl AppState {
                         data.delete_document_deferred(&id, doc_id);
                         touched.insert(index.clone());
                         needs_full_rebuild.insert(index.clone());
+                        prepared_per_index.remove(&index);
                         DocumentWriteOutcome::Deleted
                     } else {
                         DocumentWriteOutcome::NotFound
@@ -7873,16 +8055,41 @@ impl AppState {
             } else {
                 source
             };
-            let (doc_id, revision) = data.upsert_document_deferred(&id, source, existing);
+            let (doc_id, revision) = data.upsert_document_deferred(&id, &source, existing);
             touched.insert(index.clone());
             let outcome = if existing.is_some() {
                 needs_full_rebuild.insert(index.clone());
+                prepared_per_index.remove(&index);
                 DocumentWriteOutcome::Updated
             } else {
-                new_doc_ids_per_index
-                    .entry(index.clone())
-                    .or_default()
-                    .push(doc_id);
+                if !needs_full_rebuild.contains(&index) {
+                    let prepared = prepared_per_index.entry(index.clone()).or_insert_with(|| {
+                        PreparedBatchDocs {
+                            documents: Vec::new(),
+                            value_kinds: None,
+                            tracker: None,
+                        }
+                    });
+                    let field_count = data.mapping.fields().count();
+                    if prepared
+                        .tracker
+                        .as_ref()
+                        .is_none_or(|t| !t.matches_field_count(field_count))
+                    {
+                        let tracker = doc_values::OwnedKindTracker::new(&data.mapping);
+                        if !tracker.is_empty() && prepared.value_kinds.is_none() {
+                            prepared.value_kinds = Some((*data.value_kinds).clone());
+                        }
+                        prepared.tracker = Some(tracker);
+                    }
+                    if let (Some(tracker), Some(value_kinds)) =
+                        (prepared.tracker.as_ref(), prepared.value_kinds.as_mut())
+                    {
+                        tracker.classify_into(&source, value_kinds);
+                    }
+                    let fields = indexed_fields_for_document(&source, &data.mapping);
+                    prepared.documents.push((doc_id, fields));
+                }
                 DocumentWriteOutcome::Created
             };
             results.push(DocumentWriteResult::Applied {
@@ -7897,8 +8104,10 @@ impl AppState {
             if let Some(data) = store.indices.get_mut(index) {
                 if needs_full_rebuild.contains(index) {
                     data.rebuild_index();
-                } else if let Some(new_ids) = new_doc_ids_per_index.get(index) {
-                    if let Err(error) = data.append_to_index(new_ids) {
+                } else if let Some(prepared) = prepared_per_index.remove(index) {
+                    if let Err(error) =
+                        data.append_prepared_to_index(prepared.documents, prepared.value_kinds)
+                    {
                         // The inserts are live in their original segments.
                         // Report the failed compaction separately from writes.
                         tracing::warn!(%index, %error, "bulk compaction deferred");
@@ -7907,6 +8116,7 @@ impl AppState {
             }
         }
         drop(store);
+        record_write_lock_hold(lock_started.elapsed().as_nanos() as u64);
         for index in &touched {
             self.invalidate_search_cache(index);
             // Lot 1.6: skip `refresh_memory_gauges` between bulk

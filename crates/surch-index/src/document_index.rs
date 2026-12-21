@@ -1080,6 +1080,9 @@ impl Default for DocumentIndex {
 /// [`DocumentIndex::maybe_flush_by_budget`] is always a no-op and
 /// `_refresh` never seals a new segment either, so `DocumentIndex` stays
 /// forever mono-segment, bit-identical to before this feature existed.
+static FLUSH_FIRINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FLUSH_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn flush_budget_bytes() -> Option<u64> {
     static BUDGET: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *BUDGET.get_or_init(|| {
@@ -2749,14 +2752,36 @@ impl DocumentIndex {
         if self.postings_builder.memory_bytes() < budget {
             return Ok(());
         }
+        let flush_started = std::time::Instant::now();
         self.materialize_active_segment_terms();
         self.start_new_active_segment_if_nonempty();
         // Compaction is optional for a budget seal. Let the caller drain
         // its ID overlays without logging the same fault on every chunk.
-        if self.merge_retry.as_ref().is_some_and(MergeRetry::deferred) {
-            return Ok(());
-        }
-        self.maybe_merge_after_seal()
+        let result = if self.merge_retry.as_ref().is_some_and(MergeRetry::deferred) {
+            Ok(())
+        } else {
+            self.maybe_merge_after_seal()
+        };
+        FLUSH_FIRINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        FLUSH_NS.fetch_add(
+            flush_started.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        result
+    }
+
+    /// Process-wide flush-by-budget counters: `(firings, elapsed_ns)`.
+    pub fn flush_stats() -> (u64, u64) {
+        (
+            FLUSH_FIRINGS.load(std::sync::atomic::Ordering::Relaxed),
+            FLUSH_NS.load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// Reset process-wide flush-by-budget counters (benchmark helper).
+    pub fn reset_flush_stats() {
+        FLUSH_FIRINGS.store(0, std::sync::atomic::Ordering::Relaxed);
+        FLUSH_NS.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn add_document<I, K, V>(&mut self, doc_id: u32, fields: I) -> Result<()>

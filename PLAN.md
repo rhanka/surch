@@ -96,6 +96,7 @@ replay. E1 owns open-load qualification.
   and 28.9 M documents cut CPU 33% on 292 generated `_msearch` bodies
   and 36% on nested MSM. Median and slow-26 were neutral, frozen Surch
   parity 920/920. Track D records the separate VM run L.
+- [ ] Concurrent `_bulk` ingestion plan: [plan/bulk-ingestion.md](plan/bulk-ingestion.md) (design: [docs/design/bulk-concurrency.md](docs/design/bulk-concurrency.md)); Lot 1 built on branch `bulk-lot1`, pending review/merge.
 
 <details>
 <summary>Earlier performance evidence</summary>

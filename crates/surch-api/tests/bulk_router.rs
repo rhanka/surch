@@ -1445,3 +1445,192 @@ async fn bulk_router_lot1_6_search_between_bulks_materializes_once_per_cycle() {
         "second write→read cycle must trigger exactly one extra FST rebuild",
     );
 }
+
+#[tokio::test]
+async fn bulk_lot1_mixed_batch_and_dynamic_field_parity() {
+    let app = AppState::default();
+    let router = app_router_with_state(AppRouterState {
+        app: app.clone(),
+        ..Default::default()
+    });
+
+    // Seed initial docs so the mixed batch exercises update, delete, and _update.
+    let seed = post_bulk(
+        router.clone(),
+        "/_bulk?refresh=true",
+        concat!(
+            "{\"index\":{\"_index\":\"lot1\",\"_id\":\"upd\"}}\n",
+            "{\"title\":\"oldalpha\",\"tag\":\"v1\"}\n",
+            "{\"index\":{\"_index\":\"lot1\",\"_id\":\"del\"}}\n",
+            "{\"title\":\"goneterm\"}\n",
+            "{\"index\":{\"_index\":\"lot1\",\"_id\":\"pat\"}}\n",
+            "{\"title\":\"patchme\",\"note\":\"keep\"}\n",
+        ),
+    )
+    .await;
+    assert_eq!(seed["errors"], false);
+
+    // Mixed batch: fresh insert + overwrite + delete + _update + dynamic new fields mid-batch.
+    let mixed = post_bulk(
+        router.clone(),
+        "/_bulk?refresh=true",
+        concat!(
+            "{\"index\":{\"_index\":\"lot1\",\"_id\":\"fresh1\"}}\n",
+            "{\"title\":\"freshone\",\"dyn_num\":10,\"dyn_tag\":\"one\"}\n",
+            "{\"index\":{\"_index\":\"lot1\",\"_id\":\"fresh2\"}}\n",
+            "{\"title\":\"freshtwo\",\"dyn_num\":20,\"dyn_tag\":\"two\",\"extra_obj\":{\"nested\":\"ok\"}}\n",
+            "{\"index\":{\"_index\":\"lot1\",\"_id\":\"upd\"}}\n",
+            "{\"title\":\"newalpha\",\"tag\":\"v2\"}\n",
+            "{\"delete\":{\"_index\":\"lot1\",\"_id\":\"del\"}}\n",
+            "{\"update\":{\"_index\":\"lot1\",\"_id\":\"pat\"}}\n",
+            "{\"doc\":{\"title\":\"patched\",\"extra\":\"added\"}}\n",
+        ),
+    )
+    .await;
+    assert_eq!(mixed["errors"], false);
+    assert_eq!(mixed["items"][0]["index"]["result"], "created");
+    assert_eq!(mixed["items"][1]["index"]["result"], "created");
+    assert_eq!(mixed["items"][2]["index"]["result"], "updated");
+    assert_eq!(mixed["items"][3]["delete"]["result"], "deleted");
+    assert_eq!(mixed["items"][4]["update"]["result"], "updated");
+
+    // Fresh-only batch with a dynamic field introduced mid-batch (exercises append_prepared_to_index).
+    let fresh_dyn = post_bulk(
+        router.clone(),
+        "/lot1/_bulk?refresh=true",
+        concat!(
+            "{\"index\":{\"_id\":\"dyn1\"}}\n",
+            "{\"title\":\"dynalpha\"}\n",
+            "{\"index\":{\"_id\":\"dyn2\"}}\n",
+            "{\"title\":\"dynbeta\",\"late_code\":42,\"late_label\":\"lbl\"}\n",
+            "{\"index\":{\"_id\":\"dyn3\"}}\n",
+            "{\"title\":\"dyngamma\",\"late_code\":99,\"late_label\":\"lbl\"}\n",
+        ),
+    )
+    .await;
+    assert_eq!(fresh_dyn["errors"], false);
+
+    // Count must reflect: fresh1, fresh2, upd, pat, dyn1, dyn2, dyn3 (7 docs; del removed).
+    let count_resp = router
+        .clone()
+        .oneshot(
+            Request::get("/lot1/_count")
+                .body(Body::empty())
+                .expect("count request"),
+        )
+        .await
+        .expect("count response");
+    assert_eq!(count_resp.status(), StatusCode::OK);
+    assert_eq!(response_json(count_resp).await["count"], 7);
+
+    // Term hits verify exact indexing and removal of superseded terms.
+    for (term, expected_hits) in [
+        ("freshone", 1),
+        ("freshtwo", 1),
+        ("newalpha", 1),
+        ("oldalpha", 0),
+        ("goneterm", 0),
+        ("patched", 1),
+        ("patchme", 0),
+        ("dynbeta", 1),
+        ("dyngamma", 1),
+    ] {
+        let search_resp = router
+            .clone()
+            .oneshot(
+                Request::post("/lot1/_search")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"query": {"match": {"title": term}}}).to_string(),
+                    ))
+                    .expect("search request"),
+            )
+            .await
+            .expect("search response");
+        let body = response_json(search_resp).await;
+        assert_eq!(
+            body["hits"]["total"]["value"].as_u64(),
+            Some(expected_hits),
+            "unexpected hit count for title term `{term}`"
+        );
+    }
+
+    // Check dynamic field _source preservation and terms search on late_code.
+    let get_resp = router
+        .clone()
+        .oneshot(
+            Request::get("/lot1/_doc/pat")
+                .body(Body::empty())
+                .expect("get request"),
+        )
+        .await
+        .expect("get response");
+    let get_body = response_json(get_resp).await;
+    assert_eq!(
+        get_body["_source"],
+        json!({"title": "patched", "note": "keep", "extra": "added"})
+    );
+
+    let late_search = router
+        .oneshot(
+            Request::post("/lot1/_search")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"query": {"term": {"late_code": 42}}}).to_string(),
+                ))
+                .expect("late search request"),
+        )
+        .await
+        .expect("late search response");
+    let late_body = response_json(late_search).await;
+    assert_eq!(late_body["hits"]["total"]["value"].as_u64(), Some(1));
+    assert_eq!(late_body["hits"]["hits"][0]["_id"], "dyn2");
+}
+
+#[tokio::test]
+async fn bulk_lot1_concurrent_smoke_exact_count() {
+    let app = AppState::default();
+    let router = app_router_with_state(AppRouterState {
+        app: app.clone(),
+        ..Default::default()
+    });
+    let tasks = 8usize;
+    let bulks_per_task = 50usize;
+    let docs_per_bulk = 10usize;
+
+    let mut handles = Vec::with_capacity(tasks);
+    for task_id in 0..tasks {
+        let router = router.clone();
+        handles.push(tokio::spawn(async move {
+            for bulk_id in 0..bulks_per_task {
+                let mut body = String::new();
+                for doc_idx in 0..docs_per_bulk {
+                    let id = format!("t{task_id}-b{bulk_id}-d{doc_idx}");
+                    body.push_str(&format!("{{\"index\":{{\"_id\":\"{id}\"}}}}\n"));
+                    body.push_str(&format!(
+                        "{{\"title\":\"doc {id}\",\"task\":{task_id},\"seq\":{bulk_id}}}\n"
+                    ));
+                }
+                let resp = post_bulk(router.clone(), "/concurrent_smoke/_bulk", body).await;
+                assert_eq!(resp["errors"], false);
+            }
+        }));
+    }
+
+    for handle in handles {
+        handle.await.expect("bulk writer task panicked");
+    }
+
+    let expected = (tasks * bulks_per_task * docs_per_bulk) as u64;
+    let count_resp = router
+        .oneshot(
+            Request::get("/concurrent_smoke/_count")
+                .body(Body::empty())
+                .expect("count request"),
+        )
+        .await
+        .expect("count response");
+    assert_eq!(count_resp.status(), StatusCode::OK);
+    assert_eq!(response_json(count_resp).await["count"], expected);
+    assert_eq!(app.count("concurrent_smoke"), expected);
+}
