@@ -1621,6 +1621,8 @@ pub(crate) use fuzzy_union::take_union_regimes_for_test;
 pub(crate) use fuzzy_union::UnionScratch;
 #[path = "state_write_history.rs"]
 mod write_history;
+#[cfg(test)]
+pub(crate) use write_history::set_test_now_ms;
 pub use write_history::DocumentRevision;
 use write_history::WriteHistory;
 /// M1.3 layered id map library (IdLayer / LayeredIdMap / dead bits).
@@ -13657,7 +13659,9 @@ mod write_store_for_tests {
             app.refresh_index("docs").unwrap();
             let live = app.store.read().unwrap();
             let a = &live.indices["docs"];
-            assert!(a.index.shares_segments());
+            // Lot M2: merge-on-publish may have replaced the pinned
+            // base segment in the writer's vector; the pin's snapshot
+            // below (prefix count 1) is the intactness invariant.
             assert_eq!(
                 a.index
                     .prefix_postings("name", "mar")

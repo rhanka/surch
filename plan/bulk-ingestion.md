@@ -273,6 +273,24 @@ Design authority: `.design-review.md` (merged design = `.design-fable.md` skelet
   - `cargo test -p surch-index -j 1`: PASS (14 suites, 254 passed, 0 failed, 0 ignored).
   - `cargo test -p surch-api -j 1`: PASS (59 suites, 903 passed, 0 failed, 6 ignored).
 
+### M2 checklist (`ingest-m2` — generations under the existing lock, structural switch, still serial)
+
+- [x] One unpublished generation inside `InMemoryIndex` (`PendingGeneration` = `IdLayerBuilder` + `SlotBuilder` + `HistoryOp` log); merges and densify stay inline, no new lock, no visibility change (read-triggered publish on the old `ensure_terms_ready` seam).
+- [x] Layered id maps replace the four overlays (`forward_dirty`/`reverse_dirty`/`documents_dirty`/`deleted_since_dense` removed): `LayeredIdMap` over dense base + `published_layers` + current layer + `Arc<DeadBits>` (realtime tombstone bits at sequencing time, COW for scroll pins, cleared below the dense boundary at each fold).
+- [x] History replay at publish: sequencing decides via `decide_*` against the layered `SequencerView` (published history + frozen layers + current layer, `now` captured once and logged in `HistoryOp`); publish replays `record_*_at` in exact order with a mismatch counter. Published `WriteHistory` is never mutated at sequencing time.
+- [x] Published `DocumentIndex` is never dirty: writes go to the generation slot only; publish seals via `seal_generation` (disk/P2 pinned from the published index, serial-equal) and `install_sealed_segment` + trailing empty active; the builder-clone materialize path (`prepare_terms`/`install_terms` in production) is gone. Counters renamed `terms_materializations` → `publishes` (bench column `tmat` → `publ`).
+- [x] Rotation at budget: `finish_generation_batch` publishes when summed slot bytes reach the flush budget (code default 256 MiB from D0, unchanged); densify folds published layers at the 1 M-doc budget (code default from D0, unchanged).
+- [x] Merge floor + merge-on-publish: `SURCH_MERGE_FLOOR_DOCS` (code default 4096, `0` disables — the reversibility flag) counts sub-floor segments as floor-sized in tiered-run selection and collapses trailing sub-floor runs at publish (`merge_on_publish`, fan-in `< 2` disables both). `DocumentIndex::data_segment_count` and the mono fast-path gates (`postings_disk_backed`, `len == 1` readers) ignore the trailing empty active segment.
+- [x] Densify folds the published layer stack into the dense base (`fold_published_layers`: append-only tail + streaming forward-FST merge-join + chunk-COW slot zeroing), replacing `densify_append_only`/`densify_full`/`compact_after_refresh`. `_refresh` = publish + fold + merge cascade + persist (unchanged protocol; unpublished or published-unpersisted generations are lost at crash exactly like unrefreshed overlays).
+- [x] Scroll pins snapshot published layers + `dead` by COW `Arc` (pin forked at publish `Arc::make_mut`); `with_materialized_terms_reader`'s stale window is now “generation pending at guard time” with the same retry bound and fallback.
+- [x] Tests: **T-diff** (`t_diff_serial_published_state_matches_serial_engine` — generation engine vs finalize-after-every-op serial oracle over a seeded 400-op script: per-op results/revisions, realtime GETs, counts, published term hits at every cut), **T-crash** (`m2_generation_crash` — unpublished and published-unpersisted cuts lose exactly the uncommitted ops with the committed sequence counter intact; committed cut survives). T-seal/T-lvm/T-hist from M1 stay green (T-lvm oracle side now drives the layered wiring; T-seal serial side pins the mono budget override).
+- [x] Verification (`RUSTUP_TOOLCHAIN=1.91.1`; `systemd-run --user --scope` unavailable in this sandbox — no user bus — all other cargo guardrails applied):
+  - `cargo fmt --all -- --check`: PASS.
+  - `cargo clippy --workspace --all-targets -- -D warnings`: PASS (0 warnings).
+  - `cargo test -p surch-index -j 1`: PASS.
+  - `cargo test -p surch-api -j 1`: PASS.
+- [ ] Gate (`bulk_bench`, production env, 32-core rerun by conductor): docs/s ≥ 0.95× Lot C every cell; read-after-write (bulk 500 → search, 1 M docs) ≤ 0.5× Lot C; publish hold p99 ≤ 10 ms append-only / ≤ 50 ms G2; peak RSS ≤ Lot C; T-crash green (above). Indicative local numbers and exact commands recorded below.
+
 ### Full-scale run commands (32-core host, disk budget < 25 GB)
 
 Release build (keep `$PWD/target/release/ingest_spike` and `$PWD/target/release/bulk_bench`):

@@ -3802,7 +3802,9 @@ impl DocumentIndex {
     /// budget is disabled with `SURCH_FLUSH_BUDGET_BYTES=0`) this reduces to that
     /// segment's own flag, bit-identical to before this refactor.
     pub fn postings_disk_backed(&self) -> bool {
-        self.segments.len() > 1 || self.has_tombstones || self.segment().terms.disk_backed()
+        // Lot M2: the trailing empty active segment does not count —
+        // a published mono-segment index keeps the RAM fast paths.
+        self.data_segment_count() > 1 || self.has_tombstones || self.segment().terms.disk_backed()
     }
 
     /// Lot C `C1b` sous-pas 2: block-addressed disk cursor over
@@ -3941,7 +3943,7 @@ impl DocumentIndex {
     /// them here could silently drop a term's postings. Returns `None`
     /// only when NO segment has any postings for `(field, term)`.
     pub fn decode_from_segment(&self, field: &str, term: &str) -> Option<(Vec<u32>, Vec<u32>)> {
-        let mut result = if self.segments.len() == 1 {
+        let mut result = if self.data_segment_count() == 1 {
             let segment = self.segment();
             if segment.terms.disk_backed() {
                 segment.terms.decode_from_segment(field, term)
@@ -4016,7 +4018,7 @@ impl DocumentIndex {
         term: &str,
         decoded: &mut BTreeMap<usize, DecodedTerm>,
     ) -> CheckedPostings<DecodedTerm> {
-        if self.segments.len() == 1 {
+        if self.data_segment_count() == 1 {
             if let Some(postings) = decoded.remove(&0) {
                 return Ok(Some(postings));
             }
@@ -4766,7 +4768,7 @@ impl DocumentIndex {
         lower: std::ops::Bound<&[u8]>,
         upper: std::ops::Bound<&[u8]>,
     ) -> Vec<String> {
-        if self.segments.len() == 1 {
+        if self.data_segment_count() == 1 {
             return self.segment().terms.range_terms(field, lower, upper);
         }
         let merged: BTreeSet<String> = self
@@ -4783,7 +4785,7 @@ impl DocumentIndex {
     /// the term metadata only (no postings payload read). `None` when a
     /// segment's term table cannot be read.
     pub fn term_doc_freqs(&self, field: &str) -> Option<Vec<(String, u64)>> {
-        if self.segments.len() == 1 {
+        if self.data_segment_count() == 1 {
             return self.segment().terms.term_doc_freqs(field);
         }
         let mut merged: BTreeMap<String, u64> = BTreeMap::new();
@@ -4826,7 +4828,7 @@ impl DocumentIndex {
     where
         A::State: Clone,
     {
-        if self.segments.len() == 1 {
+        if self.data_segment_count() == 1 {
             return self.segment().terms.fuzzy_terms(field, automaton);
         }
         // Fuzzy union lot: one walk of the merged dictionary of the field
@@ -5224,7 +5226,7 @@ impl DocumentIndex {
     /// column that may now be a locally-rebuilt temporary cannot outlive
     /// this call).
     pub fn subfield_value(&self, field_path: &str, doc_id: u32) -> Option<String> {
-        if self.segments.len() == 1 {
+        if self.data_segment_count() == 1 {
             let segment = self.segment();
             let column = segment.subfield_values.get(field_path)?;
             return column

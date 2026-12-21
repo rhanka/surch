@@ -195,10 +195,12 @@ async fn build_index_mixte_p2(index: &str) -> axum::Router {
         .await
         .expect("router should respond");
     assert_eq!(refresh_response.status(), StatusCode::OK);
+    // Lot M2: `index_segment_count` counts data segments (the trailing
+    // empty active segment is excluded).
     assert_eq!(
         app_state.index_segment_count(index),
-        4,
-        "trois segments scellés plus le segment actif vide sont attendus"
+        3,
+        "trois segments scellés sont attendus"
     );
     router
 }
@@ -367,11 +369,12 @@ async fn tiered_merge_cascades_and_matches_mono_and_unmerged_bit_identical() {
         1,
         "budget-unset (forced None) index must stay mono-segment — the S1 invariant"
     );
+    // Lot M2: data-segment count (trailing empty active excluded).
     assert_eq!(
         app_state_unmerged.index_segment_count(index),
-        CHUNKS + 1,
+        CHUNKS,
         "fanin=0 (S3 reversibility flag) must reproduce the exact S2 layout: \
-         one sealed segment per chunk plus the fresh active one"
+         one sealed segment per chunk"
     );
     assert!(
         app_state_merged.index_segment_count(index) < app_state_unmerged.index_segment_count(index),
