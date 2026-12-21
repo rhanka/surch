@@ -3611,7 +3611,17 @@ impl DocumentIndex {
     /// method's doc) is only possible when `segment_count() == 1` — so
     /// this is never reached in a genuinely multi-segment index; left
     /// unchanged (no extra allocation on the RAM hot path).
+    ///
+    /// Lot B: UNFILTERED — returns raw postings including tombstoned doc
+    /// ids when `has_tombstones()` is `true`. Callers must gate on
+    /// `!postings_disk_backed()` (which includes `!has_tombstones()`);
+    /// the `debug_assert!` catches a caller that forgets in debug builds.
     pub fn postings(&self, field: &str, term: &str) -> Option<PostingsEnum<'_>> {
+        debug_assert!(
+            !self.has_tombstones(),
+            "DocumentIndex::postings is unfiltered; gate on !postings_disk_backed() \
+             (which includes !has_tombstones()) or use a filtered reader"
+        );
         self.segment().terms.postings(field, term)
     }
 
@@ -3619,8 +3629,14 @@ impl DocumentIndex {
     /// aligned with [`postings`] chunks of 128 entries. See
     /// [`crate::postings::BlockMeta`] for the schema. Single-segment
     /// passthrough, see [`Self::postings`]'s doc for why this is safe
-    /// unchanged under S2.
+    /// unchanged under S2. UNFILTERED like [`Self::postings`]: callers
+    /// must gate on `!postings_disk_backed()`.
     pub fn block_metas(&self, field: &str, term: &str) -> Option<&[BlockMeta]> {
+        debug_assert!(
+            !self.has_tombstones(),
+            "DocumentIndex::block_metas is unfiltered; gate on !postings_disk_backed() \
+             (which includes !has_tombstones()) or use a filtered reader"
+        );
         self.segment().terms.block_metas(field, term)
     }
 
@@ -3631,7 +3647,15 @@ impl DocumentIndex {
     /// passthrough, see [`Self::postings`]'s doc for why this is safe
     /// unchanged under S2 (every call site is gated behind
     /// `!postings_disk_backed()`, itself gated on `segment_count() == 1`).
+    /// UNFILTERED like [`Self::postings`]: callers must gate on
+    /// `!postings_disk_backed()`.
     pub fn postings_with_block_metas(&self, field: &str, term: &str) -> Option<PostingsList<'_>> {
+        debug_assert!(
+            !self.has_tombstones(),
+            "DocumentIndex::postings_with_block_metas is unfiltered; gate on \
+             !postings_disk_backed() (which includes !has_tombstones()) or use a \
+             filtered reader"
+        );
         self.segment().terms.postings_with_block_metas(field, term)
     }
 
@@ -4717,12 +4741,19 @@ impl DocumentIndex {
     /// Checked passthrough of [`Self::postings_with_block_metas`] for the
     /// single RAM segment. Callers gate on `!postings_disk_backed()`
     /// (which implies one segment, see that method), exactly like the
-    /// lossy form.
+    /// lossy form. UNFILTERED like [`Self::postings`]: callers must gate
+    /// on `!postings_disk_backed()`.
     pub fn postings_with_block_metas_checked(
         &self,
         field: &str,
         term: &str,
     ) -> CheckedPostings<PostingsList<'_>> {
+        debug_assert!(
+            !self.has_tombstones(),
+            "DocumentIndex::postings_with_block_metas_checked is unfiltered; gate on \
+             !postings_disk_backed() (which includes !has_tombstones()) or use a \
+             filtered reader"
+        );
         self.segment()
             .terms
             .postings_with_block_metas_checked(field, term)
