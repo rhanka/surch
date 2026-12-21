@@ -667,6 +667,12 @@ pub struct DocumentIndex {
     /// tiered-merge doc-count cap, same rationale/pattern as
     /// `merge_fanin_override` — see [`MergeMaxDocsOverride`].
     merge_max_docs_override: MergeMaxDocsOverride,
+    /// Lot M2 merge floor (`SURCH_MERGE_FLOOR_DOCS`): segments smaller
+    /// than the floor count as floor-sized during tiered-run selection
+    /// and are collapsed by merge-on-publish, so frequent tiny
+    /// generation publishes keep small indices mono-segment. Same
+    /// override rationale as `merge_fanin_override`.
+    merge_floor_override: MergeFloorOverride,
     // A budget seal can leave no dirty builder or id overlays. Persistence
     // must still retry an aborted merge before linking any generation.
     merge_retry: Option<MergeRetry>,
@@ -1255,6 +1261,45 @@ fn merge_max_docs() -> Option<u64> {
     })
 }
 
+/// Lot M2: resolution mode for the merge floor. `UseEnv` (the `Default`)
+/// reads [`merge_floor_docs`]; `Forced(_)` is set via
+/// [`DocumentIndex::set_merge_floor_docs_override`].
+#[derive(Debug, Clone, Copy, Default)]
+enum MergeFloorOverride {
+    #[default]
+    UseEnv,
+    Forced(u64),
+}
+
+/// Code default for the merge floor (lot M2, `.design-review.md` §5):
+/// segments under this many docs count as floor-sized in tiered-run
+/// selection and trailing sub-floor segments collapse at publish
+/// (merge-on-publish), keeping small indices mono-segment under
+/// frequent generation publishes.
+const DEFAULT_MERGE_FLOOR_DOCS: u64 = 4096;
+
+/// Pure env-value resolution for [`merge_floor_docs`]: unset, empty, or
+/// unparseable yields [`DEFAULT_MERGE_FLOOR_DOCS`]; an explicit `"0"`
+/// disables the floor (the reversibility flag: run selection and
+/// merge-on-publish behave exactly as before lot M2).
+fn merge_floor_docs_from(value: Option<&str>) -> u64 {
+    match value
+        .map(str::trim)
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        Some(docs) => docs,
+        None => DEFAULT_MERGE_FLOOR_DOCS,
+    }
+}
+
+/// Lot M2: env-configured merge floor in docs, read ONCE per process.
+fn merge_floor_docs() -> u64 {
+    static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        merge_floor_docs_from(std::env::var("SURCH_MERGE_FLOOR_DOCS").ok().as_deref())
+    })
+}
+
 impl Default for DocumentIndex {
     fn default() -> Self {
         Self {
@@ -1271,6 +1316,7 @@ impl Default for DocumentIndex {
             flush_budget_override: FlushBudgetOverride::UseEnv,
             merge_fanin_override: MergeFaninOverride::UseEnv,
             merge_max_docs_override: MergeMaxDocsOverride::UseEnv,
+            merge_floor_override: MergeFloorOverride::UseEnv,
             merge_retry: None,
             pending_tombstones: Arc::default(),
             has_tombstones: false,
@@ -2643,6 +2689,21 @@ impl DocumentIndex {
         }
     }
 
+    /// Lot M2: pin the merge floor on ONE index instance (`0` disables
+    /// it), independently of the process-wide env var. Same rationale as
+    /// [`Self::set_merge_max_docs_override`].
+    pub fn set_merge_floor_docs_override(&mut self, floor_docs: u64) {
+        self.merge_floor_override = MergeFloorOverride::Forced(floor_docs);
+    }
+
+    /// Lot M2: the merge floor in docs this index should use right now.
+    fn resolved_merge_floor_docs(&self) -> u64 {
+        match self.merge_floor_override {
+            MergeFloorOverride::UseEnv => merge_floor_docs(),
+            MergeFloorOverride::Forced(floor_docs) => floor_docs,
+        }
+    }
+
     /// Plan segments S2: materialize the active segment's pending
     /// `postings_builder`/sub-field-intern state IN PLACE — byte-for-byte
     /// the work [`Self::materialize_terms_and_finalize_postings`] always
@@ -2729,12 +2790,13 @@ impl DocumentIndex {
             return Ok(());
         }
         let max_docs = self.resolved_merge_max_docs();
+        let floor_docs = self.resolved_merge_floor_docs();
         // Keep only Arc handles. A later failure in a cascade also rolls
         // back the earlier splices, without cloning the postings builder.
         let mut original = None;
         let mut merged_ranges: Vec<(u32, u32)> = Vec::new();
         while let Some((start, end)) = self
-            .find_eligible_merge_run(first, fanin, max_docs)
+            .find_eligible_merge_run(first, fanin, max_docs, floor_docs)
             .or_else(|| self.scroll_overflow_run(first, max_docs))
         {
             let inputs = original.get_or_insert_with(|| self.segments.clone());
@@ -2837,6 +2899,7 @@ impl DocumentIndex {
         first: usize,
         fanin: usize,
         max_docs: Option<u64>,
+        floor_docs: u64,
     ) -> Option<(usize, usize)> {
         /// Segments inside an eligible run must stay within this ratio of
         /// the run's smallest `doc_count` — the design doc's "~10×".
@@ -2850,16 +2913,20 @@ impl DocumentIndex {
             .iter()
             .map(|s| u64::from(s.doc_count))
             .collect();
+        // Lot M2 merge floor: sub-floor segments count as floor-sized
+        // for the size-ratio test only; the `max_docs` cap below still
+        // bounds the run's ACTUAL merged doc count (its transient).
+        let effective = |docs: u64| docs.max(floor_docs);
 
         let mut best: Option<(usize, usize)> = None;
         for start in first..sizes.len() {
             let mut end = start + 1;
-            let mut run_min = sizes[start];
-            let mut run_max = sizes[start];
+            let mut run_min = effective(sizes[start]);
+            let mut run_max = effective(sizes[start]);
             let mut run_sum = sizes[start];
             while end < sizes.len() {
-                let candidate_min = run_min.min(sizes[end]);
-                let candidate_max = run_max.max(sizes[end]);
+                let candidate_min = run_min.min(effective(sizes[end]));
+                let candidate_max = run_max.max(effective(sizes[end]));
                 if candidate_max > candidate_min.saturating_mul(SIZE_RATIO) {
                     break;
                 }

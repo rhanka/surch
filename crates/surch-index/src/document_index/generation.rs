@@ -539,6 +539,118 @@ impl DocumentIndex {
         self.next_doc_id_hint = self.next_doc_id_hint.max(sealed.doc_end);
         self.terms_build_count.fetch_add(1, Ordering::Relaxed);
     }
+
+    /// Lot M2 publish support: the `(disk_enabled, p2_integrity budget)`
+    /// a generation seal must pin to stay byte-identical to the serial
+    /// seal (S-eq, review amendment 6). The budget excludes the trailing
+    /// active segment — exactly the range the serial
+    /// `materialize_active_segment_terms` excludes — so the new segment
+    /// receives the same share the active segment would have.
+    pub fn generation_seal_params(&self) -> (bool, u64) {
+        let active = self.segments.len().saturating_sub(1);
+        (
+            self.resolved_postings_disk_enabled(),
+            self.p2_integrity_budget_excluding(active..active + 1),
+        )
+    }
+
+    /// Lot M2 publish support: the flush budget a generation rotates at
+    /// (summed slot-builder bytes), resolved exactly like
+    /// [`Self::maybe_flush_by_budget`] resolves it.
+    pub fn generation_flush_budget_bytes(&self) -> Option<u64> {
+        self.resolved_flush_budget_bytes()
+    }
+
+    /// Lot M2 publish support: count one generation seal in the same
+    /// process-wide flush counters [`Self::maybe_flush_by_budget`]
+    /// feeds, so bench `flsh` rows keep their meaning across the
+    /// structural switch.
+    pub fn note_generation_sealed(&self, elapsed: std::time::Duration) {
+        super::FLUSH_FIRINGS.fetch_add(1, Ordering::Relaxed);
+        super::FLUSH_NS.fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    /// Lot M2 publish support: restore the trailing-active invariant
+    /// [`Self::install_sealed_segment`] leaves behind. The published
+    /// index always ends in one empty segment at `doc_base` (covering no
+    /// doc id), which every sealed-run consumer (`find_eligible_merge_run`'s
+    /// `sealed_end`, persist, reopen) relies on; the generation writer
+    /// never writes into it.
+    pub fn push_empty_active_segment(&mut self, doc_base: u32) {
+        self.segments.push(Arc::new(Segment {
+            doc_base,
+            ..Segment::default()
+        }));
+    }
+
+    /// Lot M2: merge-on-publish for small indices
+    /// (`.design-fable.md` §1.9). After a generation install, collapse
+    /// the trailing run of sub-floor segments (the last segment can be
+    /// the floor-sized remainder) into one segment while their total
+    /// stays within the merge floor, then run the usual tiered cascade
+    /// ([`Self::maybe_merge_after_seal`]). Small indices therefore stay
+    /// mono-segment after every publish; with the floor disabled (`0`)
+    /// this is exactly the pre-M2 cascade.
+    ///
+    /// Failure semantics mirror the cascade: a failed run keeps its
+    /// inputs, arms `MergeRetry` (fail-closed at persist), and returns
+    /// the error; earlier collapsed runs stand and their overlay bits
+    /// clear only once the whole publish merge succeeds.
+    pub fn merge_on_publish(&mut self) -> std::result::Result<(), super::MergeError> {
+        let floor_docs = self.resolved_merge_floor_docs();
+        let mut merged_ranges: Vec<(u32, u32)> = Vec::new();
+        if floor_docs > 0 && self.merge_retry.is_none() {
+            loop {
+                let end = self.segments.len().saturating_sub(1);
+                if end < 2 {
+                    break;
+                }
+                let mut start = end;
+                let mut total: u64 = 0;
+                while start > 0 {
+                    let docs = u64::from(self.segments[start - 1].doc_count);
+                    if docs == 0 || (docs >= floor_docs && start < end) {
+                        break;
+                    }
+                    if total + docs > floor_docs {
+                        break;
+                    }
+                    total += docs;
+                    start -= 1;
+                }
+                if end - start < 2 {
+                    break;
+                }
+                match self.merge_segments_run(start, end) {
+                    Ok(range) => merged_ranges.push(range),
+                    Err(error) => {
+                        let delay = std::time::Duration::from_secs(1);
+                        self.merge_retry = Some(super::MergeRetry {
+                            error: error.clone(),
+                            retry_at: std::time::Instant::now() + delay,
+                            delay,
+                        });
+                        let reason = error.reason();
+                        metrics::counter!("surch_merge_aborted_total", "reason" => reason)
+                            .increment(1);
+                        tracing::error!(%error, reason, start, end, "merge-on-publish aborted, retaining sealed inputs");
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        // Clear overlay bits for collapsed ranges once every run above
+        // succeeded (the cascade's own ranges clear in its epilogue).
+        if !merged_ranges.is_empty() && !self.pending_tombstones.is_empty() {
+            let pending = Arc::make_mut(&mut self.pending_tombstones);
+            for (lo, hi) in merged_ranges {
+                pending.clear_range(lo, hi);
+            }
+            self.recompute_has_tombstones();
+            self.tombstone_epoch = self.tombstone_epoch.wrapping_add(1);
+        }
+        self.maybe_merge_after_seal()
+    }
 }
 
 #[cfg(test)]
@@ -1153,5 +1265,72 @@ mod tests {
         let live = index.doc_ids();
         assert!(!live.contains(&3) && !live.contains(&7));
         assert_eq!(live.len(), 10);
+    }
+
+    /// Lot M2: merge-floor env resolution mirrors the budget defaults —
+    /// unset/unparseable yields the code default, explicit `0` disables.
+    #[test]
+    fn merge_floor_env_resolution_defaults_and_disables() {
+        use super::super::{merge_floor_docs_from, DEFAULT_MERGE_FLOOR_DOCS};
+        assert_eq!(merge_floor_docs_from(None), DEFAULT_MERGE_FLOOR_DOCS);
+        assert_eq!(merge_floor_docs_from(Some("")), DEFAULT_MERGE_FLOOR_DOCS);
+        assert_eq!(
+            merge_floor_docs_from(Some("not-a-number")),
+            DEFAULT_MERGE_FLOOR_DOCS
+        );
+        assert_eq!(merge_floor_docs_from(Some("0")), 0);
+        assert_eq!(merge_floor_docs_from(Some(" 0 ")), 0);
+        assert_eq!(merge_floor_docs_from(Some("8192")), 8192);
+    }
+
+    /// Lot M2 merge-on-publish: trailing sub-floor generations collapse
+    /// into one segment (small indices stay mono-segment), live docs
+    /// are preserved, and a disabled floor leaves the layout untouched.
+    #[test]
+    fn merge_on_publish_collapses_trailing_small_segments() {
+        let mapping = test_mapping();
+        let p2 = crate::postings::P2_INTEGRITY_MAX_BYTES;
+
+        fn publish_generations(index: &mut DocumentIndex, mapping: &IndexMapping, p2: u64) {
+            let mut rng = Rng(0x1A57_A110_0002);
+            for gen in 0..3u32 {
+                let base = gen * 3;
+                let corpus = make_corpus(&mut rng, base, 3, mapping);
+                let mut slot = SlotBuilder::new();
+                slot.insert_batch(base, 3, corpus.analyzed)
+                    .expect("slot insert_batch");
+                let sealed = seal_generation(FrozenGeneration {
+                    slots: vec![slot],
+                    doc_base: base,
+                    doc_end: base + 3,
+                    intra_tombstones: Vec::new(),
+                    disk_enabled: false,
+                    p2_integrity_max_bytes: p2,
+                })
+                .expect("seal");
+                index.install_sealed_segment(&sealed);
+                index.push_empty_active_segment(base + 3);
+            }
+        }
+
+        // Floor enabled (default via override): 3 tiny generations merge
+        // into one sealed segment plus the trailing empty active.
+        let mut merged = DocumentIndex::new();
+        merged.set_merge_floor_docs_override(4096);
+        publish_generations(&mut merged, &mapping, p2);
+        assert_eq!(merged.segments.len(), 4, "3 sealed generations + active");
+        merged.merge_on_publish().expect("merge-on-publish");
+        assert_eq!(merged.segments.len(), 2, "collapsed sealed pair + active");
+        assert_eq!(merged.segments[0].doc_base, 0);
+        assert_eq!(merged.segments[0].doc_count, 9);
+        assert_eq!(merged.doc_ids().len(), 9, "live docs preserved by collapse");
+
+        // Floor disabled: merge-on-publish is the pre-M2 cascade only —
+        // 3 segments stay below fan-in 8, so nothing merges.
+        let mut plain = DocumentIndex::new();
+        plain.set_merge_floor_docs_override(0);
+        publish_generations(&mut plain, &mapping, p2);
+        plain.merge_on_publish().expect("merge-on-publish disabled");
+        assert_eq!(plain.segments.len(), 4);
     }
 }
