@@ -6421,6 +6421,7 @@ impl<'a> IndexReader<'a> {
     /// `_source` stays readable. Doc values must not be read then.
     pub(crate) fn index_covers_live_documents(&self) -> bool {
         self.data.index.live_doc_count() == self.data.live_count as usize
+            && !self.data.index.has_tombstones()
     }
 
     /// MVP L1c: number of live documents the index holds.
@@ -6443,7 +6444,7 @@ impl<'a> IndexReader<'a> {
         // A term whose disk encode failed has a count but no readable
         // postings (`postings_segment_skipped_terms`, 0 in steady state):
         // keep the postings walk, which sees what the queries see.
-        if self.data.index.postings_segment_skipped_terms() != 0 {
+        if self.data.index.has_tombstones() || self.data.index.postings_segment_skipped_terms() != 0 {
             return None;
         }
         let mut values = Vec::new();

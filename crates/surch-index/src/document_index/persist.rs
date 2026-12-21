@@ -426,7 +426,7 @@ impl DocumentIndex {
                 out.put_u64(prefixes.clone().count() as u64)?;
                 for prefix in prefixes {
                     out.put_str(prefix)?;
-                    out.put_u64(self.prefix_postings_count(field, prefix))?;
+                    out.put_u64(self.prefix_postings_raw_count(field, prefix))?;
                     for set in maps().filter_map(|m| m.get(prefix)) {
                         for id in set.iter() {
                             out.put_u32(id)?;
@@ -568,7 +568,7 @@ impl DocumentIndex {
         // that boundary across reopen so each restart cannot add another
         // full set of deltas, or merge the unstamped base.
         let scroll_base = (loaded.len() > 1 && loaded[0].doc_count == 0).then_some(1);
-        let index = DocumentIndex {
+        let mut index = DocumentIndex {
             scroll_base,
             segments: loaded.into(),
             prefix_postings: prefix_postings.into(),
@@ -576,6 +576,7 @@ impl DocumentIndex {
             next_doc_id_hint,
             ..DocumentIndex::default()
         };
+        index.recompute_has_tombstones();
         Ok((index, cache))
     }
 }
