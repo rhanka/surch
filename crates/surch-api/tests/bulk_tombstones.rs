@@ -913,3 +913,299 @@ async fn state_machine_no_double_visibility_matches_btreemap_oracle() {
         "state machine must never call rebuild_index"
     );
 }
+
+/// Lot B review P2-3: retry of a committed bulk re-resolves to the live id
+/// and mints again — the retry returns `updated` with version +1, not
+/// `created`.
+#[tokio::test]
+async fn retry_of_committed_bulk_returns_updated_with_version_plus_one() {
+    let app = AppState::default();
+    let router = router_for(app.clone());
+    app.create_index("retry", Some(prefix_mapping()), json!({}), BTreeMap::new());
+    AppState::reset_bulk_perf_counters();
+
+    let bulk_body = "{\"index\":{\"_index\":\"retry\",\"_id\":\"r1\"}}\n\
+                     {\"name\":\"first\",\"tag\":\"a\",\"val\":1}\n";
+
+    // First commit: created, version 1.
+    let (s, body) = send(&router, Method::POST, "/_bulk", bulk_body.to_owned()).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(body["errors"], false);
+    assert_eq!(body["items"][0]["index"]["result"], "created");
+    assert_eq!(body["items"][0]["index"]["_version"], 1);
+    let seq0 = body["items"][0]["index"]["_seq_no"].as_u64().unwrap();
+
+    // Retry the exact same bulk: updated, version 2, seq_no +1.
+    let (s, body) = send(&router, Method::POST, "/_bulk", bulk_body.to_owned()).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(body["errors"], false);
+    assert_eq!(
+        body["items"][0]["index"]["result"], "updated",
+        "retry of a committed bulk must return updated, not created"
+    );
+    assert_eq!(body["items"][0]["index"]["_version"], 2);
+    assert_eq!(body["items"][0]["index"]["_seq_no"].as_u64().unwrap(), seq0 + 1);
+
+    // Third retry: version 3.
+    let (s, body) = send(&router, Method::POST, "/_bulk", bulk_body.to_owned()).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(body["items"][0]["index"]["result"], "updated");
+    assert_eq!(body["items"][0]["index"]["_version"], 3);
+
+    // Exactly one live doc, no double visibility.
+    assert_eq!(app.count("retry"), 1);
+    let (_, r) = send(
+        &router,
+        Method::POST,
+        "/retry/_search",
+        json!({"query": {"match": {"name": "first"}}, "track_total_hits": true}).to_string(),
+    )
+    .await;
+    assert_eq!(r["hits"]["total"]["value"], 1);
+    assert_eq!(hit_ids(&r), vec!["r1"]);
+
+    assert_eq!(AppState::bulk_perf_counters().rebuild_index_calls, 0);
+}
+
+/// Lot B review P2-3: `if_seq_no`/`if_primary_term` conflict on the mint-new
+/// (overwrite) path — a stale condition fails the item with a 409 conflict
+/// and changes nothing.
+#[tokio::test]
+async fn if_seq_no_conflict_on_mint_new_overwrite_path() {
+    let app = AppState::default();
+    let router = router_for(app.clone());
+    app.create_index("cond", Some(prefix_mapping()), json!({}), BTreeMap::new());
+    AppState::reset_bulk_perf_counters();
+
+    // Seed doc "c1" (version 1, seq_no 0).
+    let (s, v) = send(
+        &router,
+        Method::PUT,
+        "/cond/_doc/c1",
+        json!({"name": "original", "tag": "v1"}).to_string(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    assert_eq!(v["_version"], 1);
+    let seq0 = v["_seq_no"].as_u64().unwrap();
+
+    // Overwrite with the CORRECT if_seq_no: succeeds (mint-new path).
+    let bulk_ok = format!(
+        "{{\"index\":{{\"_index\":\"cond\",\"_id\":\"c1\",\"if_seq_no\":{seq0},\"if_primary_term\":1}}}}\n\
+         {{\"name\":\"updated\",\"tag\":\"v2\"}}\n"
+    );
+    let (s, body) = send(&router, Method::POST, "/_bulk", bulk_ok).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(body["errors"], false);
+    assert_eq!(body["items"][0]["index"]["result"], "updated");
+    assert_eq!(body["items"][0]["index"]["_version"], 2);
+    let seq1 = body["items"][0]["index"]["_seq_no"].as_u64().unwrap();
+
+    // Overwrite with a STALE if_seq_no (the original seq0, now superseded):
+    // must conflict on the mint-new path.
+    let bulk_stale = format!(
+        "{{\"index\":{{\"_index\":\"cond\",\"_id\":\"c1\",\"if_seq_no\":{seq0},\"if_primary_term\":1}}}}\n\
+         {{\"name\":\"stale\",\"tag\":\"v3\"}}\n"
+    );
+    let (s, body) = send(&router, Method::POST, "/_bulk", bulk_stale).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(body["errors"], true);
+    assert_eq!(body["items"][0]["index"]["status"], 409);
+    assert_eq!(
+        body["items"][0]["index"]["error"]["type"],
+        "version_conflict_engine_exception"
+    );
+
+    // The document is unchanged: still version 2 with tag v2.
+    let (s, doc) = send(&router, Method::GET, "/cond/_doc/c1", String::new()).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(doc["_version"], 2);
+    assert_eq!(doc["_seq_no"], seq1);
+    assert_eq!(doc["_source"]["tag"], "v2");
+    assert_eq!(doc["_source"]["name"], "updated");
+
+    // Delete with a stale if_seq_no also conflicts.
+    let bulk_del_stale = format!(
+        "{{\"delete\":{{\"_index\":\"cond\",\"_id\":\"c1\",\"if_seq_no\":{seq0},\"if_primary_term\":1}}}}\n"
+    );
+    let (s, body) = send(&router, Method::POST, "/_bulk", bulk_del_stale).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(body["errors"], true);
+    assert_eq!(body["items"][0]["delete"]["status"], 409);
+
+    // Doc still exists.
+    let (s, _) = send(&router, Method::GET, "/cond/_doc/c1", String::new()).await;
+    assert_eq!(s, StatusCode::OK);
+
+    assert_eq!(AppState::bulk_perf_counters().rebuild_index_calls, 0);
+}
+
+/// Lot B review P2-3: `op_type=create` (bulk `create` action) conflict on an
+/// existing id — the create must fail with a 409 version conflict and leave
+/// the existing document untouched.
+#[tokio::test]
+async fn create_action_conflict_on_existing_id() {
+    let app = AppState::default();
+    let router = router_for(app.clone());
+    app.create_index("create", Some(prefix_mapping()), json!({}), BTreeMap::new());
+    AppState::reset_bulk_perf_counters();
+
+    // Seed doc "k1" via index action.
+    let (s, v) = send(
+        &router,
+        Method::PUT,
+        "/create/_doc/k1",
+        json!({"name": "original", "tag": "first"}).to_string(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    assert_eq!(v["_version"], 1);
+
+    // Bulk create on the same id: must conflict.
+    let bulk = "{\"create\":{\"_index\":\"create\",\"_id\":\"k1\"}}\n\
+                {\"name\":\"intruder\",\"tag\":\"second\"}\n";
+    let (s, body) = send(&router, Method::POST, "/_bulk", bulk.to_owned()).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(body["errors"], true);
+    assert_eq!(body["items"][0]["create"]["status"], 409);
+    assert_eq!(
+        body["items"][0]["create"]["error"]["type"],
+        "version_conflict_engine_exception"
+    );
+
+    // The original document is untouched.
+    let (s, doc) = send(&router, Method::GET, "/create/_doc/k1", String::new()).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(doc["_version"], 1);
+    assert_eq!(doc["_source"]["name"], "original");
+    assert_eq!(doc["_source"]["tag"], "first");
+
+    // Create on a fresh id succeeds.
+    let bulk_fresh = "{\"create\":{\"_index\":\"create\",\"_id\":\"k2\"}}\n\
+                      {\"name\":\"fresh\",\"tag\":\"new\"}\n";
+    let (s, body) = send(&router, Method::POST, "/_bulk", bulk_fresh.to_owned()).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(body["errors"], false);
+    assert_eq!(body["items"][0]["create"]["result"], "created");
+    assert_eq!(body["items"][0]["create"]["_version"], 1);
+
+    // Intra-batch: index then create on the same fresh id — the create
+    // conflicts because the index already created it within the batch.
+    let bulk_intra = "{\"index\":{\"_index\":\"create\",\"_id\":\"k3\"}}\n\
+                      {\"name\":\"first\",\"tag\":\"a\"}\n\
+                      {\"create\":{\"_index\":\"create\",\"_id\":\"k3\"}}\n\
+                      {\"name\":\"second\",\"tag\":\"b\"}\n";
+    let (s, body) = send(&router, Method::POST, "/_bulk", bulk_intra.to_owned()).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(body["errors"], true);
+    assert_eq!(body["items"][0]["index"]["result"], "created");
+    assert_eq!(body["items"][1]["create"]["status"], 409);
+
+    // k3 has the first doc's content.
+    let (s, doc) = send(&router, Method::GET, "/create/_doc/k3", String::new()).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(doc["_source"]["name"], "first");
+
+    assert_eq!(app.count("create"), 3); // k1, k2, k3
+    assert_eq!(AppState::bulk_perf_counters().rebuild_index_calls, 0);
+}
+
+/// Lot B review P2-3: field JSON kind change across overwrite — the header
+/// claims this is covered; pin it here. A field that changes JSON kind
+/// (e.g. string -> number) across an overwrite must not corrupt terms
+/// aggregations on other fields, and `value_kinds` monotone union is safe
+/// by construction (stale kinds only force decline to `_source`).
+#[tokio::test]
+async fn field_json_kind_change_across_overwrite() {
+    let app = AppState::default();
+    let router = router_for(app.clone());
+    app.create_index("kinds", Some(prefix_mapping()), json!({}), BTreeMap::new());
+    AppState::reset_bulk_perf_counters();
+
+    // Doc with "val" as a number and "tag" as a keyword.
+    let (s, v) = send(
+        &router,
+        Method::PUT,
+        "/kinds/_doc/f1",
+        json!({"name": "alpha", "tag": "one", "val": 42}).to_string(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    assert_eq!(v["_version"], 1);
+
+    // Overwrite: "val" changes from number to string (JSON kind change).
+    let (s, v) = send(
+        &router,
+        Method::PUT,
+        "/kinds/_doc/f1",
+        json!({"name": "beta", "tag": "two", "val": "not-a-number"}).to_string(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["_version"], 2);
+
+    // Overwrite back: "val" returns to a number.
+    let (s, v) = send(
+        &router,
+        Method::PUT,
+        "/kinds/_doc/f1",
+        json!({"name": "gamma", "tag": "three", "val": 99}).to_string(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["_version"], 3);
+
+    // Terms aggregation on "tag" stays exact across the kind changes.
+    let (_, r) = send(
+        &router,
+        Method::POST,
+        "/kinds/_search",
+        json!({
+            "size": 0,
+            "aggs": {"tags": {"terms": {"field": "tag", "size": 10}}}
+        })
+        .to_string(),
+    )
+    .await;
+    let buckets: Vec<(String, u64)> = r["aggregations"]["tags"]["buckets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| {
+            (
+                b["key"].as_str().unwrap().to_owned(),
+                b["doc_count"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        buckets,
+        vec![("three".to_owned(), 1)],
+        "terms agg must reflect only the live doc's current tag"
+    );
+
+    // Search on the current name finds the doc; stale names don't.
+    for (word, expected) in [("alpha", 0), ("beta", 0), ("gamma", 1)] {
+        let (_, r) = send(
+            &router,
+            Method::POST,
+            "/kinds/_search",
+            json!({"query": {"match": {"name": word}}, "track_total_hits": true}).to_string(),
+        )
+        .await;
+        assert_eq!(
+            r["hits"]["total"]["value"].as_u64().unwrap(),
+            expected,
+            "match on {word}"
+        );
+    }
+
+    // GET returns the latest source with the numeric val.
+    let (s, doc) = send(&router, Method::GET, "/kinds/_doc/f1", String::new()).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(doc["_source"]["name"], "gamma");
+    assert_eq!(doc["_source"]["val"], 99);
+
+    assert_eq!(app.count("kinds"), 1);
+    assert_eq!(AppState::bulk_perf_counters().rebuild_index_calls, 0);
+}
