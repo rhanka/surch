@@ -1,0 +1,2276 @@
+//! The per-index writer (lot M3 of the segment writer design): everything a
+//! document write mutates before it is published, outside the store lock.
+//!
+//! A write batch goes through four steps:
+//!
+//! 1. **prepare**, no lock: analyse, serialise and resolve the `_id`s against
+//!    an immutable snapshot of the id maps ([`WriterSnapshot`]);
+//! 2. **sequence**, under [`IndexWriter::seq`]: mint doc ids and sequence
+//!    numbers together, decide the revisions, append the `_source`;
+//! 3. **insert**, no lock but the lease of one private slot: merge the
+//!    postings and columns into the current generation
+//!    ([`GenerationSlots`]). The write is acknowledged after this step;
+//! 4. **rotate**, when the generation reaches the flush budget: freeze it and
+//!    queue it. A background lane seals it into a segment off every lock, then
+//!    installs it under the store lock, in generation order.
+//!
+//! A read that needs the latest writes freezes the current generation and
+//! drains the queue itself ([`AppState::ensure_terms_ready`]), so searches see
+//! what they saw when writes were serial.
+//!
+//! [`InMemoryIndex`] is the *published* view: it only changes when a
+//! generation is installed or when an administrative operation holds the gate
+//! exclusively. Once that gate is held and the queue is drained the view is
+//! the whole truth, and the sequencer state is dropped; the next write
+//! rebuilds it from the view.
+//!
+//! Lock order: `catalog -> gate -> seq -> store -> {source, history}`.
+//! `source` and `history` are leaves: nothing else is requested while holding
+//! one. Neither `gate` nor `seq` is ever requested while holding `store`.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, MutexGuard, RwLockReadGuard, RwLockWriteGuard};
+
+use super::id_layers::{IdEntry, IdLayer, IdLayerBuilder};
+use super::write_history::{HistoryOp, HistoryOpKind, HistoryView};
+use super::*;
+use surch_index::document_index::generation::{
+    seal_generation, FrozenGeneration, SealedGeneration, SlotBuilder,
+};
+
+/// Generations that may be frozen and not yet published. Past it a writer
+/// that fills the current generation helps sealing before it goes on: this is
+/// the only back-pressure on writes, and it never rejects one.
+const MAX_FROZEN: usize = 2;
+
+/// Documents and `_source` bytes one sequencer hold may cover. A larger bulk
+/// is sequenced in several holds.
+const CHUNK_MAX_DOCS: usize = 1_024;
+
+/// Id layers are merged whatever their sizes up to this many ids.
+const TINY_LAYER_IDS: usize = 4096;
+
+/// Attempts at preparing a chunk off the sequencer before it is sequenced
+/// under whatever mapping is current.
+const PREPARE_ATTEMPTS: usize = 2;
+
+/// History operations replayed per hold of the history lock.
+const REPLAY_SLICE: usize = 1_024;
+
+/// Fewest documents worth handing to the thread pool.
+const FAN_OUT_MIN_DOCS: usize = 32;
+
+const NO_BUDGET: u64 = u64::MAX;
+
+const POISONED: &str = "index writer lock should not be poisoned";
+
+fn writer_slots() -> usize {
+    static SLOTS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *SLOTS.get_or_init(|| {
+        writer_slots_from(
+            std::env::var("SURCH_WRITER_SLOTS").ok().as_deref(),
+            std::thread::available_parallelism().map_or(1, usize::from),
+        )
+    })
+}
+
+/// `SURCH_WRITER_SLOTS`, or a quarter of the cores, between 1 and 8. Each slot
+/// has its own term dictionary, so more slots trade memory and seal time for
+/// insert parallelism.
+fn writer_slots_from(value: Option<&str>, cores: usize) -> usize {
+    value
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|&slots| slots > 0)
+        .unwrap_or_else(|| (cores / 4).clamp(1, 8))
+}
+
+/// Write batches being processed in the whole process. A few of them share
+/// the thread pool; with more, each keeps to its own thread, which costs less
+/// than queueing behind one another in the pool.
+static WRITES_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+pub(super) struct WriteInFlight;
+
+impl WriteInFlight {
+    pub(super) fn enter() -> Self {
+        WRITES_IN_FLIGHT.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+
+    fn fans_out() -> bool {
+        WRITES_IN_FLIGHT.load(Ordering::Relaxed) <= (rayon::current_num_threads() / 8).max(1)
+    }
+}
+
+impl Drop for WriteInFlight {
+    fn drop(&mut self) {
+        WRITES_IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// `items` mapped in order, on the thread pool when it is worth it.
+fn map_items<T: Sync, R: Send>(items: &[T], map: impl Fn(&T) -> R + Sync + Send) -> Vec<R> {
+    if items.len() >= FAN_OUT_MIN_DOCS && WriteInFlight::fans_out() {
+        items.par_iter().map(map).collect()
+    } else {
+        items.iter().map(map).collect()
+    }
+}
+
+// --- Gate -----------------------------------------------------------------
+
+/// Shared by write batches, exclusive for administrative operations. A
+/// waiting exclusive holder goes first, so that a steady flow of writes cannot
+/// starve a refresh. A batch enters it once and never nests.
+#[derive(Default)]
+struct Gate {
+    state: Mutex<GateState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct GateState {
+    shared: usize,
+    exclusive: bool,
+    waiting: usize,
+    /// The index was deleted: a batch that finds it must look the index up
+    /// again.
+    closed: bool,
+}
+
+pub(super) struct SharedGate(Arc<IndexWriter>);
+
+impl Drop for SharedGate {
+    fn drop(&mut self) {
+        let gate = &self.0.gate;
+        gate.lock().shared -= 1;
+        gate.changed.notify_all();
+    }
+}
+
+pub(super) struct ExclusiveGate(Arc<IndexWriter>);
+
+impl Drop for ExclusiveGate {
+    fn drop(&mut self) {
+        let gate = &self.0.gate;
+        gate.lock().exclusive = false;
+        gate.changed.notify_all();
+    }
+}
+
+impl Gate {
+    /// The state is a few counters, valid whatever the holder was doing.
+    fn lock(&self) -> MutexGuard<'_, GateState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn wait<'a>(&self, state: MutexGuard<'a, GateState>) -> MutexGuard<'a, GateState> {
+        self.changed
+            .wait(state)
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+// --- Generation slots -----------------------------------------------------
+
+/// The slot builders of one generation. Batches insert concurrently, each in a
+/// slot it leases alone; the most recently used slot is handed out first, so
+/// that a light load fills a single one.
+pub(super) struct GenerationSlots {
+    state: Mutex<SlotsState>,
+    changed: Condvar,
+    bytes: AtomicU64,
+}
+
+#[derive(Default)]
+struct SlotsState {
+    idle: Vec<SlotBuilder>,
+    created: usize,
+    /// Batches sequenced into the generation and not yet inserted.
+    tickets: usize,
+    value_kinds: doc_values::FieldValueKinds,
+}
+
+impl GenerationSlots {
+    fn new() -> Self {
+        Self {
+            state: Mutex::default(),
+            changed: Condvar::new(),
+            bytes: AtomicU64::new(0),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, SlotsState> {
+        self.state.lock().expect(POISONED)
+    }
+
+    pub(super) fn memory_bytes(&self) -> u64 {
+        self.bytes.load(Ordering::Relaxed)
+    }
+
+    /// Lease a slot, waiting for one when all of them are in use. The holder
+    /// of a lease waits for nothing, so the wait ends.
+    fn lease(&self) -> SlotLease<'_> {
+        let mut state = self.lock();
+        let slot = loop {
+            if let Some(slot) = state.idle.pop() {
+                break slot;
+            }
+            if state.created < writer_slots() {
+                state.created += 1;
+                break SlotBuilder::new();
+            }
+            state = self.changed.wait(state).expect(POISONED);
+        };
+        SlotLease {
+            slots: self,
+            before: slot.memory_bytes(),
+            slot,
+        }
+    }
+
+    /// Wait until every sequenced batch is inserted, then take the content.
+    fn take_complete(&self) -> (Vec<SlotBuilder>, doc_values::FieldValueKinds) {
+        let mut state = self.lock();
+        while state.tickets > 0 {
+            state = self.changed.wait(state).expect(POISONED);
+        }
+        (
+            std::mem::take(&mut state.idle),
+            std::mem::take(&mut state.value_kinds),
+        )
+    }
+}
+
+struct SlotLease<'a> {
+    slots: &'a GenerationSlots,
+    slot: SlotBuilder,
+    before: u64,
+}
+
+impl Drop for SlotLease<'_> {
+    fn drop(&mut self) {
+        let slot = std::mem::take(&mut self.slot);
+        let added = slot.memory_bytes().saturating_sub(self.before);
+        self.slots.bytes.fetch_add(added, Ordering::Relaxed);
+        if let Ok(mut state) = self.slots.state.lock() {
+            state.idle.push(slot);
+        }
+        self.slots.changed.notify_all();
+    }
+}
+
+/// Proof that a batch was sequenced into a generation and is not inserted yet:
+/// the seal waits for it.
+struct Ticket(Arc<GenerationSlots>);
+
+impl Ticket {
+    fn new(slots: &Arc<GenerationSlots>) -> Self {
+        slots.lock().tickets += 1;
+        Self(Arc::clone(slots))
+    }
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.0.state.lock() {
+            state.tickets -= 1;
+        }
+        self.0.changed.notify_all();
+    }
+}
+
+// --- Id maps seen by the sequencer ----------------------------------------
+
+/// The id maps below the current generation. Immutable: a publish or a
+/// rotation replaces it.
+#[derive(Default)]
+pub(super) struct IdBase {
+    /// Forward map of the dense base. Only this inner `Arc` is shared with the
+    /// published view, which stays the sole owner of its [`DenseIdMaps`].
+    pub(super) forward: Option<Arc<Map<Vec<u8>>>>,
+    /// Every generation below this one is folded into `forward`.
+    pub(super) folded_below: u64,
+    /// The other ones, oldest first, published or not.
+    pub(super) layers: Vec<Arc<IdLayer>>,
+}
+
+/// What the id maps say of an `_id`.
+#[derive(Clone, Debug)]
+enum Resolved {
+    /// Its last state in the newest layer that mentions it.
+    Layer(IdEntry),
+    /// No layer mentions it: the dense base answers.
+    Dense(Option<u32>),
+}
+
+impl Resolved {
+    fn live(&self) -> Option<u32> {
+        match self {
+            Self::Layer(IdEntry::Live { doc_id }) => Some(*doc_id),
+            Self::Layer(IdEntry::Deleted { .. }) => None,
+            Self::Dense(doc_id) => *doc_id,
+        }
+    }
+}
+
+impl IdBase {
+    /// The entry of `id` in the newest layer of generation `since` or later.
+    fn layer_entry(&self, id: &str, since: u64) -> Option<&IdEntry> {
+        self.layers
+            .iter()
+            .rev()
+            .take_while(|layer| layer.generation >= since)
+            .find_map(|layer| layer.forward.get(id))
+    }
+
+    /// Every operation on an `_id` leaves an entry in a layer until the layer
+    /// is folded, so the forward map needs no filter on dead documents.
+    fn resolve(&self, id: &str) -> Resolved {
+        match self.layer_entry(id, 0) {
+            Some(entry) => Resolved::Layer(entry.clone()),
+            None => Resolved::Dense(
+                self.forward
+                    .as_ref()
+                    .and_then(|forward| forward.get(id.as_bytes()))
+                    .map(|doc_id| doc_id as u32),
+            ),
+        }
+    }
+
+    fn blob(&self, doc_id: u32) -> Option<SourceBlob> {
+        let at = self.layers.partition_point(|layer| layer.doc_end <= doc_id);
+        self.layers.get(at)?.blob(doc_id).cloned()
+    }
+}
+
+/// What a batch prepares against, readable without the sequencer.
+#[derive(Clone)]
+pub(super) struct WriterSnapshot {
+    mapping: Arc<IndexMapping>,
+    tracker: Arc<doc_values::OwnedKindTracker>,
+    base: Arc<IdBase>,
+    /// `base` holds every operation of the generations below this one.
+    covers_below: u64,
+}
+
+// --- Sequencer ------------------------------------------------------------
+
+#[derive(Default)]
+pub(super) struct Sequencer {
+    /// `None` until the first write, and after an administrative operation:
+    /// nothing is pending then and the published view is the whole truth.
+    active: Option<Active>,
+}
+
+/// The generation being written.
+struct Active {
+    mapping: Arc<IndexMapping>,
+    tracker: Arc<doc_values::OwnedKindTracker>,
+    base: Arc<IdBase>,
+    generation: u64,
+    builder: IdLayerBuilder,
+    ops: Vec<HistoryOp>,
+    slots: Arc<GenerationSlots>,
+    next_seq_no: u64,
+    live_count: u32,
+}
+
+impl Active {
+    fn snapshot(&self) -> WriterSnapshot {
+        WriterSnapshot {
+            mapping: Arc::clone(&self.mapping),
+            tracker: Arc::clone(&self.tracker),
+            base: Arc::clone(&self.base),
+            covers_below: self.generation,
+        }
+    }
+
+    /// Resolve `id`, starting from what was resolved against an older base
+    /// when nothing that base missed has been folded away since.
+    fn lookup(&self, id: &str, earlier: Option<(&Resolved, u64)>) -> Resolved {
+        if let Some(entry) = self.builder.entry(id) {
+            return Resolved::Layer(entry.clone());
+        }
+        match earlier {
+            Some((resolved, covers_below)) if self.base.folded_below <= covers_below => self
+                .base
+                .layer_entry(id, covers_below)
+                .map_or_else(|| resolved.clone(), |entry| Resolved::Layer(entry.clone())),
+            _ => self.base.resolve(id),
+        }
+    }
+
+    /// `_source` of a document no fold has reached.
+    fn blob(&self, doc_id: u32) -> Option<SourceBlob> {
+        if doc_id >= self.builder.doc_base() {
+            return self.builder.blob(doc_id).cloned();
+        }
+        self.base.blob(doc_id)
+    }
+
+    fn revision(&self, history: &WriteHistory, doc_id: u32) -> DocumentRevision {
+        self.history_view(history).revision(doc_id)
+    }
+
+    fn history_view<'a>(&'a self, history: &'a WriteHistory) -> SequencerView<'a> {
+        SequencerView {
+            published: history,
+            layers: &self.base.layers,
+            current: &self.builder,
+        }
+    }
+
+    fn log(&mut self, kind: HistoryOpKind, id: Arc<str>, revision: DocumentRevision, now: u64) {
+        self.ops.push(HistoryOp {
+            kind,
+            id,
+            revision,
+            now,
+        });
+        self.next_seq_no += 1;
+    }
+
+    /// Give `id` a new document. The one it replaces dies in the same
+    /// generation.
+    fn upsert(
+        &mut self,
+        history: &WriteHistory,
+        id: &str,
+        resolved: &Resolved,
+        blob: SourceBlob,
+        now: u64,
+    ) -> (u32, DocumentRevision) {
+        let existing = resolved.live();
+        let new_doc_id = self.builder.next_doc_id();
+        let revision = {
+            let view = DecisionView {
+                view: self.history_view(history),
+                resolved,
+            };
+            match existing {
+                Some(old) => {
+                    WriteHistory::decide_overwrite(&view, self.next_seq_no, old, new_doc_id)
+                }
+                None => {
+                    WriteHistory::decide_upsert(&view, self.next_seq_no, id, new_doc_id, false, now)
+                }
+            }
+        };
+        let doc_id = self.builder.record_upsert(id, blob, existing);
+        debug_assert_eq!(doc_id, new_doc_id);
+        self.builder.record_revision(doc_id, revision);
+        let kind = match existing {
+            Some(old_doc_id) => HistoryOpKind::Overwrite {
+                old_doc_id,
+                new_doc_id,
+            },
+            None => {
+                self.live_count += 1;
+                HistoryOpKind::Upsert {
+                    doc_id,
+                    existed: false,
+                }
+            }
+        };
+        let id = Arc::clone(self.builder.uid(doc_id).expect("just recorded"));
+        self.log(kind, id, revision, now);
+        (doc_id, revision)
+    }
+
+    /// Delete `id`. A missing `_id` still consumes a sequence number and
+    /// leaves a delete record.
+    fn delete(
+        &mut self,
+        history: &WriteHistory,
+        id: &str,
+        resolved: &Resolved,
+        now: u64,
+    ) -> DocumentRevision {
+        let existing = resolved.live();
+        let revision = {
+            let view = DecisionView {
+                view: self.history_view(history),
+                resolved,
+            };
+            WriteHistory::decide_delete(&view, self.next_seq_no, id, existing, now)
+        };
+        self.builder.record_delete(
+            id,
+            existing,
+            revision.version,
+            now + write_history::DELETE_RETENTION_MS,
+        );
+        if existing.is_some() {
+            self.live_count -= 1;
+        }
+        self.log(
+            HistoryOpKind::Delete { doc_id: existing },
+            Arc::from(id),
+            revision,
+            now,
+        );
+        revision
+    }
+}
+
+/// The history a decision on an already resolved `_id` is taken against: its
+/// delete record, if any, was found together with it.
+struct DecisionView<'a> {
+    view: SequencerView<'a>,
+    resolved: &'a Resolved,
+}
+
+impl HistoryView for DecisionView<'_> {
+    fn revision(&self, doc_id: u32) -> DocumentRevision {
+        self.view.revision(doc_id)
+    }
+
+    fn live_deleted_version(&self, id: &str, now: u64) -> Option<u64> {
+        match self.resolved {
+            Resolved::Layer(IdEntry::Deleted {
+                version,
+                expires_at,
+            }) => (*expires_at > now).then_some(*version),
+            Resolved::Layer(IdEntry::Live { .. }) => None,
+            Resolved::Dense(_) => self.view.published.live_deleted_version(id, now),
+        }
+    }
+}
+
+// --- Frozen queue ---------------------------------------------------------
+
+/// A generation no write will touch again, once the batches already sequenced
+/// into it are inserted.
+struct FrozenWrites {
+    layer: Arc<IdLayer>,
+    ops: Vec<HistoryOp>,
+    slots: Arc<GenerationSlots>,
+    next_seq_no: u64,
+    live_count: u32,
+}
+
+/// A sealed generation, ready to be installed in the published view.
+pub(super) struct SealedWrites {
+    pub(super) layer: Arc<IdLayer>,
+    ops: Vec<HistoryOp>,
+    pub(super) segment: Option<SealedGeneration>,
+    pub(super) value_kinds: doc_values::FieldValueKinds,
+    pub(super) next_seq_no: u64,
+    pub(super) live_count: u32,
+}
+
+enum FrozenState {
+    Pending(FrozenWrites),
+    /// Being sealed or installed by some thread.
+    Busy,
+    Sealed(SealedWrites),
+}
+
+struct FrozenEntry {
+    generation: u64,
+    state: FrozenState,
+}
+
+#[derive(Default)]
+struct FrozenQueue {
+    /// Oldest first, at consecutive generations.
+    entries: VecDeque<FrozenEntry>,
+    /// Every generation below this one is published.
+    published_below: u64,
+    lane_running: bool,
+    /// A seal or an install panicked: its generation is lost, so nothing that
+    /// follows it may be published.
+    failed: bool,
+}
+
+enum Step {
+    Seal(u64, FrozenWrites),
+    Publish(u64, SealedWrites),
+}
+
+impl FrozenQueue {
+    /// The next piece of work nobody took: install the oldest generation, or
+    /// seal the oldest one that waits.
+    fn take_step(&mut self) -> Option<Step> {
+        if let Some(front) = self.entries.front_mut() {
+            if matches!(front.state, FrozenState::Sealed(_)) {
+                let state = std::mem::replace(&mut front.state, FrozenState::Busy);
+                let FrozenState::Sealed(sealed) = state else {
+                    unreachable!("matched above");
+                };
+                return Some(Step::Publish(front.generation, sealed));
+            }
+        }
+        let pending = self
+            .entries
+            .iter_mut()
+            .find(|entry| matches!(entry.state, FrozenState::Pending(_)))?;
+        let state = std::mem::replace(&mut pending.state, FrozenState::Busy);
+        let FrozenState::Pending(frozen) = state else {
+            unreachable!("matched above");
+        };
+        Some(Step::Seal(pending.generation, frozen))
+    }
+}
+
+/// Marks the queue failed when the thread working on a step unwinds, so that
+/// the threads waiting for that step fail instead of waiting for ever.
+struct StepGuard<'a>(&'a IndexWriter);
+
+impl Drop for StepGuard<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            if let Ok(mut queue) = self.0.frozen.lock() {
+                queue.failed = true;
+            }
+            self.0.frozen_changed.notify_all();
+        }
+    }
+}
+
+// --- Writer ---------------------------------------------------------------
+
+/// See the [module documentation](self).
+pub(super) struct IndexWriter {
+    gate: Gate,
+    seq: Mutex<Sequencer>,
+    snapshot: RwLock<Option<WriterSnapshot>>,
+    /// The `_source` store. The published view reads through a pin of it.
+    source: RwLock<SourceStore>,
+    /// Revisions of the published documents; the layers answer first for the
+    /// others.
+    history: RwLock<WriteHistory>,
+    frozen: Mutex<FrozenQueue>,
+    frozen_changed: Condvar,
+    /// Next sequence number and live documents, unpublished writes included.
+    next_seq_no: AtomicU64,
+    live_count: AtomicU32,
+    /// Writes acknowledged so far.
+    acknowledged: AtomicU64,
+    flush_budget: AtomicU64,
+    /// Set with a forced flush budget: a write that fills a generation returns
+    /// once it is published. Keeps forced layouts deterministic.
+    publish_inline: AtomicBool,
+}
+
+impl std::fmt::Debug for IndexWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IndexWriter")
+            .field("next_seq_no", &self.next_seq_no)
+            .field("live_count", &self.live_count)
+            .finish_non_exhaustive()
+    }
+}
+
+impl IndexWriter {
+    pub(super) fn new(
+        source: SourceStore,
+        history: WriteHistory,
+        live_count: u32,
+        flush_budget: Option<u64>,
+    ) -> Self {
+        Self {
+            gate: Gate::default(),
+            seq: Mutex::default(),
+            snapshot: RwLock::default(),
+            source: RwLock::new(source),
+            next_seq_no: AtomicU64::new(history.next_seq_no),
+            history: RwLock::new(history),
+            frozen: Mutex::default(),
+            frozen_changed: Condvar::new(),
+            live_count: AtomicU32::new(live_count),
+            acknowledged: AtomicU64::new(0),
+            flush_budget: AtomicU64::new(flush_budget.unwrap_or(NO_BUDGET)),
+            publish_inline: AtomicBool::new(false),
+        }
+    }
+
+    pub(super) fn next_seq_no(&self) -> u64 {
+        self.next_seq_no.load(Ordering::Acquire)
+    }
+
+    pub(super) fn live_count(&self) -> u32 {
+        self.live_count.load(Ordering::Acquire)
+    }
+
+    pub(super) fn acknowledged(&self) -> u64 {
+        self.acknowledged.load(Ordering::Acquire)
+    }
+
+    pub(super) fn force_flush_budget(&self, budget: Option<u64>) {
+        self.publish_inline.store(true, Ordering::Relaxed);
+        self.flush_budget
+            .store(budget.unwrap_or(NO_BUDGET), Ordering::Relaxed);
+    }
+
+    /// Test hook: rotate at a forced budget through the background lane, as
+    /// production does.
+    #[cfg(test)]
+    pub(super) fn publish_in_background(&self) {
+        self.publish_inline.store(false, Ordering::Relaxed);
+    }
+
+    pub(super) fn source(&self) -> RwLockReadGuard<'_, SourceStore> {
+        self.source.read().expect(POISONED)
+    }
+
+    pub(super) fn source_mut(&self) -> RwLockWriteGuard<'_, SourceStore> {
+        self.source.write().expect(POISONED)
+    }
+
+    pub(super) fn history(&self) -> RwLockReadGuard<'_, WriteHistory> {
+        self.history.read().expect(POISONED)
+    }
+
+    pub(super) fn history_mut(&self) -> RwLockWriteGuard<'_, WriteHistory> {
+        self.history.write().expect(POISONED)
+    }
+
+    fn lock_seq(&self) -> MutexGuard<'_, Sequencer> {
+        self.seq.lock().expect(POISONED)
+    }
+
+    fn lock_frozen(&self) -> MutexGuard<'_, FrozenQueue> {
+        let queue = self.frozen.lock().expect(POISONED);
+        assert!(!queue.failed, "a generation of this index was lost");
+        queue
+    }
+
+    /// Bytes of the generation being written.
+    pub(super) fn pending_bytes(&self) -> u64 {
+        let seq = self.lock_seq();
+        seq.active
+            .as_ref()
+            .map_or(0, |active| active.slots.memory_bytes())
+    }
+
+    /// `None` when the index was deleted.
+    fn enter(self: &Arc<Self>) -> Option<SharedGate> {
+        let started = Instant::now();
+        let mut state = self.gate.lock();
+        while state.exclusive || state.waiting > 0 {
+            state = self.gate.wait(state);
+        }
+        if state.closed {
+            return None;
+        }
+        state.shared += 1;
+        drop(state);
+        GATE_WAITS.record(started.elapsed());
+        Some(SharedGate(Arc::clone(self)))
+    }
+
+    fn enter_exclusive(self: &Arc<Self>) -> ExclusiveGate {
+        let mut state = self.gate.lock();
+        state.waiting += 1;
+        while state.exclusive || state.shared > 0 {
+            state = self.gate.wait(state);
+        }
+        state.waiting -= 1;
+        state.exclusive = true;
+        ExclusiveGate(Arc::clone(self))
+    }
+
+    /// The index is gone: batches that still hold this writer look it up
+    /// again. The caller holds the gate exclusively.
+    pub(super) fn close(&self) {
+        self.gate.lock().closed = true;
+    }
+
+    /// Start a generation on top of the published view. `false` when the view
+    /// still reads its id maps from disk.
+    fn activate(&self, seq: &mut Sequencer, data: &InMemoryIndex) -> bool {
+        if seq.active.is_some() {
+            return true;
+        }
+        if data.dense.disk.is_some() || data.index.prefix_postings_on_disk() {
+            return false;
+        }
+        let generation = data.generation_ordinal;
+        self.lock_frozen().published_below = generation;
+        let active = Active {
+            mapping: Arc::clone(&data.mapping),
+            tracker: Arc::new(doc_values::OwnedKindTracker::new(&data.mapping)),
+            base: Arc::new(data.id_base()),
+            generation,
+            builder: IdLayerBuilder::new(generation, data.next_doc_id),
+            ops: Vec::new(),
+            slots: Arc::new(GenerationSlots::new()),
+            next_seq_no: data.published_next_seq_no,
+            live_count: data.live_count,
+        };
+        self.set_snapshot(Some(active.snapshot()));
+        seq.active = Some(active);
+        true
+    }
+
+    fn set_snapshot(&self, snapshot: Option<WriterSnapshot>) {
+        *self.snapshot.write().expect(POISONED) = snapshot;
+    }
+
+    /// Forget the sequencer state. Nothing may be pending, and the caller
+    /// must hold the gate exclusively.
+    fn deactivate(&self) {
+        let mut seq = self.lock_seq();
+        debug_assert!(seq
+            .active
+            .as_ref()
+            .is_none_or(|active| active.ops.is_empty()));
+        seq.active = None;
+        self.set_snapshot(None);
+    }
+
+    /// Close the generation being written, if it holds anything, and queue it.
+    /// Returns the generation below which everything sequenced so far is.
+    fn freeze(&self, seq: &mut Sequencer) -> u64 {
+        let Some(active) = &mut seq.active else {
+            return 0;
+        };
+        if active.ops.is_empty() {
+            return active.generation;
+        }
+        let generation = active.generation;
+        active.generation += 1;
+        let next = IdLayerBuilder::new(active.generation, active.builder.next_doc_id());
+        let layer = Arc::new(std::mem::replace(&mut active.builder, next).freeze());
+        let mut layers = active.base.layers.clone();
+        layers.push(Arc::clone(&layer));
+        active.base = Arc::new(IdBase {
+            forward: active.base.forward.clone(),
+            folded_below: active.base.folded_below,
+            layers,
+        });
+        let frozen = FrozenWrites {
+            layer,
+            ops: std::mem::take(&mut active.ops),
+            slots: std::mem::replace(&mut active.slots, Arc::new(GenerationSlots::new())),
+            next_seq_no: active.next_seq_no,
+            live_count: active.live_count,
+        };
+        self.set_snapshot(Some(active.snapshot()));
+        self.lock_frozen().entries.push_back(FrozenEntry {
+            generation,
+            state: FrozenState::Pending(frozen),
+        });
+        self.frozen_changed.notify_all();
+        generation + 1
+    }
+
+    /// Install the base a publish left behind, below the generations that are
+    /// still queued.
+    fn rebase(&self, mut base: IdBase, published_below: u64) {
+        let mut seq = self.lock_seq();
+        let Some(active) = &mut seq.active else {
+            return;
+        };
+        base.layers.extend(
+            active
+                .base
+                .layers
+                .iter()
+                .filter(|layer| layer.generation >= published_below)
+                .cloned(),
+        );
+        active.base = Arc::new(base);
+        self.set_snapshot(Some(active.snapshot()));
+    }
+
+    /// Advance the published history by the operations of one generation, in
+    /// sequence order. The layer of the generation answers for them until it
+    /// is folded, so no reader sees the history halfway.
+    fn replay(&self, ops: Vec<HistoryOp>) {
+        let started = Instant::now();
+        for slice in ops.chunks(REPLAY_SLICE) {
+            let mut history = self.history_mut();
+            for op in slice {
+                let replayed = history.replay_op(op);
+                if replayed != op.revision {
+                    metrics::counter!("surch_history_replay_mismatch_total").increment(1);
+                    debug_assert_eq!(
+                        replayed, op.revision,
+                        "history replay diverged from sequencing decision"
+                    );
+                }
+            }
+        }
+        PUBLISH_REPLAYS.record(started.elapsed());
+    }
+}
+
+/// Seal `frozen` once its last batch is inserted. Holds no lock.
+fn seal(frozen: FrozenWrites, (disk_enabled, p2_integrity_max_bytes): (bool, u64)) -> SealedWrites {
+    let FrozenWrites {
+        layer,
+        ops,
+        slots,
+        next_seq_no,
+        live_count,
+    } = frozen;
+    let (slots, value_kinds) = slots.take_complete();
+    let started = Instant::now();
+    let segment = seal_generation(FrozenGeneration {
+        slots,
+        doc_base: layer.doc_base,
+        doc_end: layer.doc_end,
+        intra_tombstones: layer
+            .tombstones
+            .iter()
+            .copied()
+            .filter(|&target| layer.covers(target))
+            .collect(),
+        disk_enabled,
+        p2_integrity_max_bytes,
+    });
+    PUBLISH_SEALS.record(started.elapsed());
+    SealedWrites {
+        layer,
+        ops,
+        segment,
+        value_kinds,
+        next_seq_no,
+        live_count,
+    }
+}
+
+/// The published layers once `newest` joins them: how many of `published` stay
+/// as they are, and the layer that replaces the rest. Small neighbours are
+/// merged when they are tiny or their sizes are close, so each id is copied a
+/// logarithmic number of times and a lookup crosses few layers, however many
+/// publishes reads trigger. The first `pinned` layers stay as they are.
+pub(super) fn compact_layers(
+    published: &[Arc<IdLayer>],
+    pinned: usize,
+    newest: &Arc<IdLayer>,
+) -> (usize, Arc<IdLayer>) {
+    let mut kept = published.len();
+    let mut ids = newest.forward.len();
+    while kept > pinned {
+        let previous = published[kept - 1].forward.len();
+        let total = previous + ids;
+        if total > TINY_LAYER_IDS && (previous > 2 * ids || total > id_layers::MAX_ABSORBED_IDS) {
+            break;
+        }
+        ids = total;
+        kept -= 1;
+    }
+    let mut merging = published[kept..].iter().chain(std::iter::once(newest));
+    let first = merging.next().expect("the newest layer at least");
+    if kept == published.len() {
+        return (kept, Arc::clone(first));
+    }
+    let mut merged = IdLayer::clone(first);
+    for layer in merging {
+        merged.absorb(IdLayer::clone(layer));
+    }
+    (kept, Arc::new(merged))
+}
+
+// --- Write batches --------------------------------------------------------
+
+/// One operation of a batch on one index.
+pub(super) struct WriteItem {
+    /// Rank of the operation in the request.
+    position: usize,
+    id: String,
+    action: WriteAction,
+    condition: Option<ConditionalWrite>,
+}
+
+enum WriteAction {
+    Index(Value),
+    Create(Value),
+    /// Its id is a candidate until it is sequenced.
+    CreateWithGeneratedId(Value),
+    Update(DocumentUpdate),
+    Delete,
+}
+
+impl WriteItem {
+    fn source(&self) -> Option<&Value> {
+        match &self.action {
+            WriteAction::Index(source)
+            | WriteAction::Create(source)
+            | WriteAction::CreateWithGeneratedId(source) => Some(source),
+            WriteAction::Update(_) | WriteAction::Delete => None,
+        }
+    }
+}
+
+/// What a batch does to one index, in body order.
+#[derive(Default)]
+struct IndexBatch {
+    auto_create: bool,
+    items: Vec<WriteItem>,
+}
+
+/// A chunk prepared off the sequencer.
+struct PreparedChunk {
+    snapshot: WriterSnapshot,
+    /// Each `_id` against the snapshot.
+    resolved: Vec<Resolved>,
+    /// `_source` handles of the folded documents the chunk updates.
+    dense_blobs: HashMap<u32, SourceBlob>,
+    /// `None` when the chunk has to be sequenced under the current mapping: a
+    /// partial update, a field to map, or a document whose analysis failed.
+    documents: Option<PreparedDocuments>,
+}
+
+struct PreparedDocuments {
+    /// Documents named by their rank in the chunk.
+    batch: AnalyzedBatch,
+    /// `None` for a delete.
+    writes: Vec<Option<PreparedWrite>>,
+}
+
+struct PreparedWrite {
+    kinds: Vec<u8>,
+    serialized: Vec<u8>,
+}
+
+/// A chunk that has its doc ids and sequence numbers, not inserted yet.
+struct SequencedChunk {
+    ticket: Ticket,
+    doc_base: u32,
+    doc_end: u32,
+    /// Doc id of each item; [`NOT_INSERTED`] when it wrote no document or a
+    /// later item superseded it.
+    doc_ids: Vec<u32>,
+    /// Union of the value kinds of the prepared documents that were written.
+    kinds: Vec<u8>,
+    /// Documents to analyse, when they were not prepared.
+    sources: Vec<(u32, Value)>,
+    mapping: Arc<IndexMapping>,
+    tracker: Arc<doc_values::OwnedKindTracker>,
+    mapping_changed: bool,
+    /// Whether the chunk changed a document.
+    touched: bool,
+}
+
+/// The two leaf locks of a sequencer hold, taken when first needed and given
+/// back before anything else is locked.
+struct Leaves<'a> {
+    writer: &'a IndexWriter,
+    history: Option<RwLockReadGuard<'a, WriteHistory>>,
+    source: Option<RwLockWriteGuard<'a, SourceStore>>,
+}
+
+impl<'a> Leaves<'a> {
+    fn new(writer: &'a IndexWriter) -> Self {
+        Self {
+            writer,
+            history: None,
+            source: None,
+        }
+    }
+
+    fn history(&mut self) -> &WriteHistory {
+        let writer = self.writer;
+        self.history.get_or_insert_with(|| writer.history())
+    }
+
+    fn source(&mut self) -> &mut SourceStore {
+        let writer = self.writer;
+        self.source.get_or_insert_with(|| writer.source_mut())
+    }
+
+    fn release(&mut self) {
+        self.history = None;
+        self.source = None;
+    }
+}
+
+fn prepare_documents(snapshot: &WriterSnapshot, items: &[WriteItem]) -> Option<PreparedDocuments> {
+    let known = |source: &Value| {
+        source
+            .as_object()
+            .is_none_or(|object| object.keys().all(|field| snapshot.mapping.has_field(field)))
+    };
+    // Checked first: an unknown field is mapped under the sequencer, in the
+    // order of the documents that introduce them.
+    if items.iter().any(|item| match &item.action {
+        WriteAction::Update(_) => true,
+        _ => !item.source().is_none_or(known),
+    }) {
+        return None;
+    }
+    let mapping = &snapshot.mapping;
+    let prepared = map_items(items, |item| {
+        let Some(source) = item.source() else {
+            return Some(None);
+        };
+        let fields = indexed_fields_for_document(source, mapping);
+        let analyzed = surch_index::document_index::analyze_document(&fields, mapping).ok()?;
+        let kinds = snapshot.tracker.classify_bits(source);
+        let serialized =
+            serde_json::to_vec(source).expect("a validated _source serialises to JSON");
+        Some(Some((analyzed, PreparedWrite { kinds, serialized })))
+    });
+    let mut documents = Vec::with_capacity(items.len());
+    let mut writes = Vec::with_capacity(items.len());
+    for (rank, prepared) in (0..).zip(prepared) {
+        writes.push(prepared?.map(|(document, write)| {
+            documents.push((rank, document));
+            write
+        }));
+    }
+    Some(PreparedDocuments {
+        batch: AnalyzedBatch::new(documents),
+        writes,
+    })
+}
+
+/// Analyse documents that could not be prepared, or were refused. One that
+/// still fails stays retrievable, and is counted as unindexed.
+fn analyze_sources<'a>(
+    sources: impl IntoIterator<Item = (u32, &'a Value)>,
+    mapping: &IndexMapping,
+) -> AnalyzedBatch {
+    let sources: Vec<(u32, &Value)> = sources.into_iter().collect();
+    let analyzed = map_items(&sources, |&(rank, source)| {
+        let fields = indexed_fields_for_document(source, mapping);
+        let document = surch_index::document_index::analyze_document(&fields, mapping);
+        (rank, document)
+    });
+    AnalyzedBatch::new(analyzed.into_iter().filter_map(|(rank, document)| {
+        document
+            .inspect_err(|error| {
+                tracing::warn!(%error, "document stays retrievable but unindexed");
+                metrics::counter!("surch_unindexed_docs_total").increment(1);
+            })
+            .ok()
+            .map(|document| (rank, document))
+    }))
+}
+
+impl IndexWriter {
+    /// Step 2: the whole chunk in one sequencer hold. `dense_blob` reads the
+    /// published view.
+    #[allow(clippy::too_many_arguments)]
+    fn sequence(
+        &self,
+        active: &mut Active,
+        index: &str,
+        items: &mut [WriteItem],
+        prepared: &PreparedChunk,
+        reserved: Option<&HashSet<String>>,
+        generate_id: &mut dyn FnMut() -> String,
+        dense_blob: &dyn Fn(u32) -> Option<SourceBlob>,
+        results: &mut [Option<DocumentWriteResult>],
+    ) -> SequencedChunk {
+        let mode = source_write_mode();
+        let mut leaves = Leaves::new(self);
+        let doc_base = active.builder.next_doc_id();
+        // Rank of the item that minted each doc id of the chunk.
+        let mut minted_by: Vec<u32> = Vec::with_capacity(items.len());
+        let mut doc_ids = vec![NOT_INSERTED; items.len()];
+        let mut kinds: Vec<u8> = Vec::new();
+        let mut sources = Vec::new();
+        let mut mapping_changed = false;
+        let mut touched = false;
+        let ticket = Ticket::new(&active.slots);
+
+        for (rank, item) in items.iter_mut().enumerate() {
+            let now = write_history::now_ms();
+            let covers_below = prepared.snapshot.covers_below;
+            let mut resolved =
+                active.lookup(&item.id, Some((&prepared.resolved[rank], covers_below)));
+            if let WriteAction::CreateWithGeneratedId(_) = item.action {
+                // The id is final once it is recorded, in this same hold.
+                while resolved.live().is_some()
+                    || reserved.is_some_and(|reserved| reserved.contains(&item.id))
+                {
+                    item.id = generate_id();
+                    resolved = active.lookup(&item.id, None);
+                }
+            }
+            let id = item.id.as_str();
+            let existing = resolved.live();
+            let mut answer = |result: Result<(DocumentWriteOutcome, DocumentRevision), _>| {
+                let (index, id) = (index.to_owned(), id.to_owned());
+                results[item.position] = Some(match result {
+                    Ok((outcome, revision)) => DocumentWriteResult::Applied {
+                        index,
+                        id,
+                        outcome,
+                        revision,
+                    },
+                    Err(error) => DocumentWriteResult::Failed { index, id, error },
+                });
+            };
+
+            let update = matches!(item.action, WriteAction::Update(_));
+            if let Some(required) = item.condition {
+                let current = existing.map(|doc_id| active.revision(leaves.history(), doc_id));
+                // `_update` reads the document before it writes, so a missing
+                // target keeps its own `document_missing_exception` (or its
+                // upsert) below; every other write compares here, and a
+                // missing document is then the conflict's current state.
+                if (!update || current.is_some()) && !required.is_satisfied_by(current) {
+                    answer(Err(DocumentWriteError::SequenceConflict {
+                        required,
+                        current,
+                    }));
+                    continue;
+                }
+            }
+
+            // The document to write, unless it was prepared.
+            let mut source = None;
+            match &mut item.action {
+                WriteAction::Delete => {
+                    let revision = active.delete(leaves.history(), id, &resolved, now);
+                    let outcome = match existing {
+                        Some(doc_id) => {
+                            touched = true;
+                            if let Some(local) = doc_id.checked_sub(doc_base) {
+                                doc_ids[minted_by[local as usize] as usize] = NOT_INSERTED;
+                            }
+                            DocumentWriteOutcome::Deleted
+                        }
+                        None => DocumentWriteOutcome::NotFound,
+                    };
+                    answer(Ok((outcome, revision)));
+                    continue;
+                }
+                WriteAction::Create(_) | WriteAction::CreateWithGeneratedId(_)
+                    if existing.is_some() =>
+                {
+                    let doc_id = existing.expect("matched above");
+                    let version = active.revision(leaves.history(), doc_id).version;
+                    answer(Err(DocumentWriteError::VersionConflict { version }));
+                    continue;
+                }
+                WriteAction::Index(value)
+                | WriteAction::Create(value)
+                | WriteAction::CreateWithGeneratedId(value) => {
+                    if prepared.documents.is_none() {
+                        source = Some(std::mem::take(value));
+                    }
+                }
+                WriteAction::Update(change) => {
+                    let detect_noop = change.detect_noop;
+                    let patch = std::mem::take(&mut change.doc);
+                    if let Some(doc_id) = existing {
+                        let blob = active
+                            .blob(doc_id)
+                            .or_else(|| prepared.dense_blobs.get(&doc_id).cloned())
+                            .or_else(|| {
+                                leaves.release();
+                                dense_blob(doc_id)
+                            })
+                            .expect("a live document has a source");
+                        let Value::Object(mut merged) = parse_source_blob(&blob, leaves.source())
+                        else {
+                            unreachable!("document sources are JSON objects");
+                        };
+                        let changed = merge_document_fields(&mut merged, patch);
+                        if detect_noop && !changed {
+                            let revision = active.revision(leaves.history(), doc_id);
+                            answer(Ok((DocumentWriteOutcome::Noop, revision)));
+                            continue;
+                        }
+                        source = Some(Value::Object(merged));
+                    } else if let Some(upsert) = change.upsert.take() {
+                        source = Some(Value::Object(upsert));
+                    } else {
+                        answer(Err(DocumentWriteError::DocumentMissing));
+                        continue;
+                    }
+                }
+            }
+
+            let blob = match &source {
+                Some(source) => {
+                    let unknown = source.as_object().is_some_and(|object| {
+                        object.keys().any(|field| !active.mapping.has_field(field))
+                    });
+                    if unknown {
+                        Arc::make_mut(&mut active.mapping).ensure_fields(source);
+                        mapping_changed = true;
+                    }
+                    let serialized =
+                        serde_json::to_vec(source).expect("a validated _source serialises to JSON");
+                    store_source_bytes(leaves.source(), &serialized, mode)
+                }
+                None => {
+                    let write = prepared
+                        .documents
+                        .as_ref()
+                        .and_then(|documents| documents.writes[rank].as_ref())
+                        .expect("a write operation has a prepared payload");
+                    if kinds.is_empty() {
+                        kinds.clone_from(&write.kinds);
+                    } else {
+                        for (all, bits) in kinds.iter_mut().zip(&write.kinds) {
+                            *all |= bits;
+                        }
+                    }
+                    store_source_bytes(leaves.source(), &write.serialized, mode)
+                }
+            };
+            let (doc_id, revision) = active.upsert(leaves.history(), id, &resolved, blob, now);
+            touched = true;
+            debug_assert_eq!((doc_id - doc_base) as usize, minted_by.len());
+            minted_by.push(rank as u32);
+            doc_ids[rank] = doc_id;
+            if let Some(source) = source {
+                sources.push((rank as u32, source));
+            }
+            let outcome = match existing {
+                Some(old) => {
+                    if let Some(local) = old.checked_sub(doc_base) {
+                        doc_ids[minted_by[local as usize] as usize] = NOT_INSERTED;
+                    }
+                    DocumentWriteOutcome::Updated
+                }
+                None => DocumentWriteOutcome::Created,
+            };
+            answer(Ok((outcome, revision)));
+        }
+        drop(leaves);
+
+        if mapping_changed {
+            active.tracker = Arc::new(doc_values::OwnedKindTracker::new(&active.mapping));
+            self.set_snapshot(Some(active.snapshot()));
+        }
+        self.live_count.store(active.live_count, Ordering::Release);
+        self.next_seq_no
+            .store(active.next_seq_no, Ordering::Release);
+        SequencedChunk {
+            ticket,
+            doc_base,
+            doc_end: active.builder.next_doc_id(),
+            doc_ids,
+            kinds,
+            sources,
+            mapping: Arc::clone(&active.mapping),
+            tracker: Arc::clone(&active.tracker),
+            mapping_changed,
+            touched,
+        }
+    }
+}
+
+/// Step 3: make the sequenced documents searchable by the next publish.
+/// Returns the bytes of their generation.
+fn insert(items: &[WriteItem], prepared: Option<PreparedDocuments>, chunk: SequencedChunk) -> u64 {
+    let SequencedChunk {
+        ticket,
+        doc_base,
+        doc_end,
+        doc_ids,
+        mut kinds,
+        sources,
+        mapping,
+        tracker,
+        ..
+    } = chunk;
+    let slots = &ticket.0;
+    if doc_end == doc_base {
+        return slots.memory_bytes();
+    }
+    let inserted = |rank: u32| doc_ids[rank as usize] != NOT_INSERTED;
+    // The kinds cover every document written, superseded ones included.
+    for (_, source) in &sources {
+        let bits = tracker.classify_bits(source);
+        if kinds.is_empty() {
+            kinds = bits;
+        } else {
+            for (all, bits) in kinds.iter_mut().zip(bits) {
+                *all |= bits;
+            }
+        }
+    }
+    let live = |sources: &'_ [(u32, Value)]| -> AnalyzedBatch {
+        analyze_sources(
+            sources
+                .iter()
+                .filter(|(rank, _)| inserted(*rank))
+                .map(|(rank, source)| (*rank, source)),
+            &mapping,
+        )
+    };
+    let mut batch = match prepared {
+        Some(prepared) => {
+            let refused = prepared
+                .batch
+                .rejected()
+                .iter()
+                .any(|&(rank, _)| inserted(rank));
+            #[cfg(test)]
+            let refused = refused || take_forced_insert_failure(&doc_ids);
+            if refused {
+                // Nothing reached a slot yet: derive the whole chunk again, so
+                // that each document is inserted at most once.
+                tracing::warn!("generation insert refused a document; analysing its batch again");
+                analyze_sources(
+                    (0..)
+                        .zip(items)
+                        .filter(|&(rank, _)| inserted(rank))
+                        .filter_map(|(rank, item)| Some((rank, item.source()?))),
+                    &mapping,
+                )
+            } else {
+                prepared.batch
+            }
+        }
+        None => live(&sources),
+    };
+    if !WriteInFlight::fans_out() {
+        batch.merge_on_this_thread();
+    }
+    {
+        let mut lease = slots.lease();
+        if let Err(error) =
+            lease
+                .slot
+                .insert_analyzed(doc_base, doc_end - doc_base, &mut batch, &doc_ids)
+        {
+            tracing::warn!(%error, "documents stay retrievable but unindexed");
+            metrics::counter!("surch_unindexed_docs_total").increment(error.rejected.len() as u64);
+        }
+    }
+    if !kinds.is_empty() {
+        tracker.merge_bits(&mut slots.lock().value_kinds, &kinds);
+    }
+    slots.memory_bytes()
+}
+
+/// How the chunks of a request were sequenced, for the tests that pin which
+/// path a batch takes.
+#[derive(Default)]
+struct BatchPaths {
+    under_sequencer: bool,
+}
+
+impl AppState {
+    pub(super) fn apply_document_write_batch(
+        &self,
+        operations: Vec<(DocumentWriteOperation, Option<ConditionalWrite>)>,
+        mut generate_id: impl FnMut() -> String,
+    ) -> Vec<DocumentWriteResult> {
+        if operations.is_empty() {
+            return Vec::new();
+        }
+        let _in_flight = WriteInFlight::enter();
+        // Reserve explicit IDs even when their actions occur later in the
+        // batch. Later requests can still address a generated ID as any
+        // document ID.
+        let mut explicit_ids = HashMap::<String, HashSet<String>>::new();
+        let has_generated_ids = operations.iter().any(|(operation, _)| {
+            matches!(
+                operation,
+                DocumentWriteOperation::CreateWithGeneratedId { .. }
+            )
+        });
+        if has_generated_ids {
+            for (operation, _) in &operations {
+                match operation {
+                    DocumentWriteOperation::Index { index, id, .. }
+                    | DocumentWriteOperation::Create { index, id, .. }
+                    | DocumentWriteOperation::Update { index, id, .. }
+                    | DocumentWriteOperation::Delete { index, id } => {
+                        explicit_ids
+                            .entry(index.clone())
+                            .or_default()
+                            .insert(id.clone());
+                    }
+                    DocumentWriteOperation::CreateWithGeneratedId { .. } => {}
+                }
+            }
+        }
+        let mut results: Vec<Option<DocumentWriteResult>> =
+            operations.iter().map(|_| None).collect();
+        let mut batches: BTreeMap<String, IndexBatch> = BTreeMap::new();
+        for (position, (operation, condition)) in operations.into_iter().enumerate() {
+            let (index, id, action) = match operation {
+                DocumentWriteOperation::Index { index, id, source } => {
+                    (index, id, WriteAction::Index(source))
+                }
+                DocumentWriteOperation::Create { index, id, source } => {
+                    (index, id, WriteAction::Create(source))
+                }
+                DocumentWriteOperation::CreateWithGeneratedId { index, source } => (
+                    index,
+                    generate_id(),
+                    WriteAction::CreateWithGeneratedId(source),
+                ),
+                DocumentWriteOperation::Update { index, id, change } => {
+                    (index, id, WriteAction::Update(change))
+                }
+                DocumentWriteOperation::Delete { index, id } => (index, id, WriteAction::Delete),
+            };
+            let item = WriteItem {
+                position,
+                id,
+                // Elasticsearch auto-creates the target of an index, create or
+                // update write, never of a delete: `TransportUpdateAction`
+                // creates a missing index before it reads the document, so an
+                // update without an `upsert` still leaves the index behind
+                // when it then fails with `document_missing_exception`.
+                action,
+                condition,
+            };
+            if !batches.contains_key(&index) {
+                batches.insert(index.clone(), IndexBatch::default());
+            }
+            let batch = batches.get_mut(&index).expect("inserted above");
+            batch.auto_create |= !matches!(item.action, WriteAction::Delete);
+            batch.items.push(item);
+        }
+
+        // Elasticsearch creates the batch's write targets before dispatching
+        // items. A delete alone cannot create an index, but a delete preceding
+        // an index/create (or an upserting update) in that same index gets a
+        // shard sequence.
+        for (index, batch) in &batches {
+            if batch.auto_create {
+                self.create_index_for_write(index);
+            }
+        }
+        let mut paths = BatchPaths::default();
+        for (index, batch) in &mut batches {
+            let reserved = explicit_ids.get(index);
+            let mut touched = false;
+            for chunk in chunks(&mut batch.items) {
+                touched |= self.write_chunk(
+                    index,
+                    batch.auto_create,
+                    chunk,
+                    reserved,
+                    &mut generate_id,
+                    &mut results,
+                    &mut paths,
+                );
+            }
+            if touched {
+                // Lot 1.6: no `refresh_memory_gauges` between bulk chunks, the
+                // accounting walks the term dictionary. The gauges are
+                // refreshed at the next `/_surch/stats` query, the next
+                // `_refresh`, or any single-doc PUT/DELETE.
+                self.invalidate_search_cache(index);
+            }
+        }
+        #[cfg(test)]
+        {
+            let counter = if paths.under_sequencer {
+                &BULK_IN_LOCK_FALLBACKS
+            } else {
+                &BULK_PARALLEL_PREPARE_COMMITS
+            };
+            counter.with(|count| count.set(count.get() + 1));
+        }
+        results
+            .into_iter()
+            .map(|result| result.expect("every operation is answered"))
+            .collect()
+    }
+
+    fn create_index_for_write(&self, index: &str) {
+        if self.index_exists(index) {
+            return;
+        }
+        create_index_if_missing(
+            &mut self.catalog_write(),
+            index,
+            IndexMapping::default(),
+            Value::Object(Default::default()),
+            BTreeMap::new(),
+        );
+    }
+
+    pub(super) fn writer_of(&self, index: &str) -> Option<Arc<IndexWriter>> {
+        let store = self
+            .store
+            .read()
+            .expect("in-memory API state lock should not be poisoned");
+        let data = store.indices.get(index)?;
+        Some(Arc::clone(&data.writer))
+    }
+
+    /// Run `read` on the published view `writer` publishes to, if it is still
+    /// the one of `index`.
+    fn with_view<R>(
+        &self,
+        index: &str,
+        writer: &Arc<IndexWriter>,
+        read: impl FnOnce(&InMemoryIndex) -> R,
+    ) -> Option<R> {
+        let store = self
+            .store
+            .read()
+            .expect("in-memory API state lock should not be poisoned");
+        let data = store.indices.get(index)?;
+        Arc::ptr_eq(&data.writer, writer).then(|| read(data))
+    }
+
+    /// The sequencer of `index`, ready to write. `None` when the index has to
+    /// be looked up again: deleted, replaced, or its id maps were on disk.
+    fn active_sequencer<'a>(
+        &self,
+        index: &str,
+        writer: &'a Arc<IndexWriter>,
+    ) -> Option<MutexGuard<'a, Sequencer>> {
+        let mut seq = writer.lock_seq();
+        if seq.active.is_none()
+            && self.with_view(index, writer, |data| writer.activate(&mut seq, data)) != Some(true)
+        {
+            drop(seq);
+            self.bring_id_maps_to_heap(index);
+            return None;
+        }
+        Some(seq)
+    }
+
+    /// Step 1. `None` when the index has to be looked up again.
+    fn prepare_chunk(
+        &self,
+        index: &str,
+        writer: &Arc<IndexWriter>,
+        items: &[WriteItem],
+        attempt: usize,
+    ) -> Option<PreparedChunk> {
+        let snapshot = writer.snapshot.read().expect(POISONED).clone();
+        let snapshot = match snapshot {
+            Some(snapshot) => snapshot,
+            None => {
+                let _gate = writer.enter()?;
+                let seq = self.active_sequencer(index, writer)?;
+                seq.active.as_ref()?.snapshot()
+            }
+        };
+        let resolved = map_items(items, |item| snapshot.base.resolve(&item.id));
+        let updated: Vec<u32> = items
+            .iter()
+            .zip(&resolved)
+            .filter_map(|(item, resolved)| match (&item.action, resolved) {
+                (WriteAction::Update(_), Resolved::Dense(doc_id)) => *doc_id,
+                _ => None,
+            })
+            .collect();
+        let dense_blobs = if updated.is_empty() {
+            HashMap::new()
+        } else {
+            self.with_view(index, writer, |data| {
+                let blobs = updated.into_iter();
+                blobs
+                    .filter_map(|doc_id| Some((doc_id, data.dense_blob(doc_id)?)))
+                    .collect()
+            })?
+        };
+        let documents = (attempt < PREPARE_ATTEMPTS)
+            .then(|| prepare_documents(&snapshot, items))
+            .flatten();
+        Some(PreparedChunk {
+            snapshot,
+            resolved,
+            dense_blobs,
+            documents,
+        })
+    }
+
+    /// Write one chunk. Returns whether it changed a document.
+    #[allow(clippy::too_many_arguments)]
+    fn write_chunk(
+        &self,
+        index: &str,
+        auto_create: bool,
+        items: &mut [WriteItem],
+        reserved: Option<&HashSet<String>>,
+        generate_id: &mut dyn FnMut() -> String,
+        results: &mut [Option<DocumentWriteResult>],
+        paths: &mut BatchPaths,
+    ) -> bool {
+        let mut attempt = 0;
+        loop {
+            let Some(writer) = self.writer_of(index) else {
+                if auto_create {
+                    self.create_index_for_write(index);
+                    continue;
+                }
+                for item in items {
+                    results[item.position] = Some(DocumentWriteResult::Failed {
+                        index: index.to_owned(),
+                        id: item.id.clone(),
+                        error: DocumentWriteError::IndexMissing,
+                    });
+                }
+                return false;
+            };
+            let Some(mut prepared) = self.prepare_chunk(index, &writer, items, attempt) else {
+                continue;
+            };
+            #[cfg(test)]
+            if prepared.documents.is_some() {
+                if let Some(hook) = &self.before_bulk_commit {
+                    hook();
+                }
+            }
+
+            let Some(gate) = writer.enter() else {
+                continue;
+            };
+            let Some(mut seq) = self.active_sequencer(index, &writer) else {
+                continue;
+            };
+            let hold = Instant::now();
+            let active = seq.active.as_mut().expect("activated above");
+            if prepared.documents.is_some()
+                && !Arc::ptr_eq(&active.mapping, &prepared.snapshot.mapping)
+            {
+                attempt += 1;
+                continue;
+            }
+            paths.under_sequencer |= prepared.documents.is_none();
+            let sequenced = writer.sequence(
+                active,
+                index,
+                items,
+                &prepared,
+                reserved,
+                generate_id,
+                &|doc_id| {
+                    self.with_view(index, &writer, |data| data.dense_blob(doc_id))
+                        .flatten()
+                },
+                results,
+            );
+            drop(seq);
+            SEQUENCER_HOLDS.record(hold.elapsed());
+
+            if sequenced.mapping_changed {
+                self.publish_mapping(index, &writer);
+            }
+            let touched = sequenced.touched;
+            let bytes = insert(items, prepared.documents.take(), sequenced);
+            writer.acknowledged.fetch_add(1, Ordering::Release);
+            drop(gate);
+            self.rotate_if_full(index, &writer, bytes);
+            return touched;
+        }
+    }
+
+    /// Show the mapping the sequencer extended, before the write that
+    /// extended it is acknowledged. The sequencer only ever adds fields, and
+    /// the latest mapping is read under the store lock: a slower writer cannot
+    /// bring an older one back.
+    fn publish_mapping(&self, index: &str, writer: &Arc<IndexWriter>) {
+        let mut store = self.publish_lock();
+        if let Some(data) = store.indices.get_mut(index) {
+            if Arc::ptr_eq(&data.writer, writer) {
+                let snapshot = writer.snapshot.read().expect(POISONED);
+                if let Some(snapshot) = snapshot.as_ref() {
+                    data.mapping = Arc::clone(&snapshot.mapping);
+                }
+            }
+        }
+    }
+
+    /// The store lock for a change readers must see at once.
+    fn publish_lock(&self) -> StoreWrite<'_> {
+        StoreWrite {
+            store: self
+                .store
+                .write()
+                .expect("in-memory API state lock should not be poisoned"),
+            table: &self.scroll_table,
+        }
+    }
+
+    /// Step 4: once the generation holds the flush budget, freeze it and let
+    /// the lane seal it. `bytes` is the size the caller's batch left it at.
+    fn rotate_if_full(&self, index: &str, writer: &Arc<IndexWriter>, bytes: u64) {
+        let budget = writer.flush_budget.load(Ordering::Relaxed);
+        if budget == NO_BUDGET || bytes < budget {
+            return;
+        }
+        let through = loop {
+            {
+                let mut seq = writer.lock_seq();
+                let full = seq
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| active.slots.memory_bytes() >= budget);
+                if !full {
+                    break None;
+                }
+                if writer.lock_frozen().entries.len() < MAX_FROZEN {
+                    break Some(writer.freeze(&mut seq));
+                }
+            }
+            // The queue is full: help until it is not.
+            let relieved = |queue: &FrozenQueue| queue.entries.len() < MAX_FROZEN;
+            self.log_deferred(index, self.drain_until(index, writer, relieved));
+        };
+        if writer.publish_inline.load(Ordering::Relaxed) {
+            // Also waits for a generation another write just rotated.
+            let through = through.unwrap_or_else(|| {
+                let queue = writer.lock_frozen();
+                queue.published_below + queue.entries.len() as u64
+            });
+            self.log_deferred(index, self.drain_through(index, writer, through));
+        } else if through.is_some() {
+            self.start_lane(index, writer);
+        }
+    }
+
+    /// The segments are installed and the state is consistent whatever the
+    /// merge or the fold did: report the failure apart from the writes.
+    fn log_deferred(&self, index: &str, result: Result<(), RefreshError>) {
+        if let Err(error) = result {
+            tracing::warn!(%index, %error, "bulk compaction deferred");
+        }
+    }
+
+    /// Seal and publish in the background until nothing is queued.
+    fn start_lane(&self, index: &str, writer: &Arc<IndexWriter>) {
+        if std::mem::replace(&mut writer.lock_frozen().lane_running, true) {
+            return;
+        }
+        let (state, name, lane) = (self.clone(), index.to_owned(), Arc::clone(writer));
+        let run = move || loop {
+            let empty = |queue: &FrozenQueue| queue.entries.is_empty();
+            state.log_deferred(&name, state.drain_until(&name, &lane, empty));
+            let mut queue = lane.lock_frozen();
+            if queue.entries.is_empty() {
+                queue.lane_running = false;
+                return;
+            }
+        };
+        let spawned = std::thread::Builder::new()
+            .name("surch-seal".to_owned())
+            .spawn(run);
+        if let Err(error) = spawned {
+            // Writers seal for themselves once the queue is full.
+            tracing::warn!(%error, "no thread to seal in the background");
+            writer.lock_frozen().lane_running = false;
+        }
+    }
+
+    fn drain_through(
+        &self,
+        index: &str,
+        writer: &Arc<IndexWriter>,
+        generation: u64,
+    ) -> Result<(), RefreshError> {
+        self.drain_until(index, writer, |queue| queue.published_below >= generation)
+    }
+
+    /// Seal and publish frozen generations, along with whoever else does,
+    /// until `done`. Returns the first merge or fold failure of the publishes
+    /// this call performed. The caller holds neither a lock nor a ticket.
+    fn drain_until(
+        &self,
+        index: &str,
+        writer: &Arc<IndexWriter>,
+        done: impl Fn(&FrozenQueue) -> bool,
+    ) -> Result<(), RefreshError> {
+        let mut outcome = Ok(());
+        let mut queue = writer.lock_frozen();
+        while !done(&queue) {
+            let Some(step) = queue.take_step() else {
+                queue = writer.frozen_changed.wait(queue).expect(POISONED);
+                assert!(!queue.failed, "a generation of this index was lost");
+                continue;
+            };
+            drop(queue);
+            let guard = StepGuard(writer);
+            match step {
+                Step::Seal(generation, frozen) => {
+                    #[cfg(test)]
+                    self.pause_point(PausePoint::BeforeSeal);
+                    let params =
+                        self.with_view(index, writer, |data| data.index.generation_seal_params());
+                    // An index deleted meanwhile: the result is dropped.
+                    let sealed = seal(frozen, params.unwrap_or((false, 0)));
+                    queue = writer.lock_frozen();
+                    let entry = queue
+                        .entries
+                        .iter_mut()
+                        .find(|entry| entry.generation == generation)
+                        .expect("a busy generation stays queued");
+                    entry.state = FrozenState::Sealed(sealed);
+                }
+                Step::Publish(generation, sealed) => {
+                    #[cfg(test)]
+                    self.pause_point(PausePoint::BeforePublish);
+                    let published = self.publish_sealed(index, writer, sealed);
+                    queue = writer.lock_frozen();
+                    queue.entries.pop_front();
+                    queue.published_below = generation + 1;
+                    outcome = outcome.and(published);
+                }
+            }
+            drop(guard);
+            writer.frozen_changed.notify_all();
+        }
+        outcome
+    }
+
+    /// Install one sealed generation: the only store-lock section of a write.
+    /// The new version of a document and the death of the previous one become
+    /// visible in it together.
+    fn publish_sealed(
+        &self,
+        index: &str,
+        writer: &Arc<IndexWriter>,
+        mut sealed: SealedWrites,
+    ) -> Result<(), RefreshError> {
+        writer.replay(std::mem::take(&mut sealed.ops));
+        // Only a publish or an exclusive operation changes the layers, and the
+        // queue lets one publish run at a time.
+        let Some((layers, pinned)) = self.with_view(index, writer, |data| {
+            let pinned = data.pinned_layers.load(Ordering::Relaxed);
+            (data.published_layers.clone(), pinned)
+        }) else {
+            return Ok(());
+        };
+        let compacted = compact_layers(&layers, pinned, &sealed.layer);
+        let mut store = self.publish_lock();
+        let hold = Instant::now();
+        let Some(data) = store
+            .indices
+            .get_mut(index)
+            .filter(|data| Arc::ptr_eq(&data.writer, writer))
+        else {
+            return Ok(());
+        };
+        let result = data
+            .install_generation(sealed, compacted)
+            .and_then(|()| data.maybe_densify_by_budget());
+        let (base, published_below) = (data.id_base(), data.generation_ordinal);
+        drop(store);
+        let held = hold.elapsed();
+        PUBLISH_HOLDS.record(held);
+        WRITE_LOCK_HOLDS.record(held);
+        PUBLICATIONS.fetch_add(1, Ordering::Relaxed);
+        PUBLICATIONS_NS.fetch_add(held.as_nanos() as u64, Ordering::Relaxed);
+        writer.rebase(base, published_below);
+        result
+    }
+
+    /// Publish every write sequenced before the call.
+    pub(super) fn publish_pending(&self, index: &str) -> Result<(), RefreshError> {
+        let Some(writer) = self.writer_of(index) else {
+            return Ok(());
+        };
+        if self.with_view(index, &writer, InMemoryIndex::generation_is_empty) != Some(false) {
+            return Ok(());
+        }
+        let through = writer.freeze(&mut writer.lock_seq());
+        self.drain_through(index, &writer, through)
+    }
+
+    /// The store lock for an administrative operation on `indices`: no write
+    /// is in progress on them, none is pending, and none starts until the
+    /// guard is dropped. A merge that fails while draining stays armed in the
+    /// index, whose next refresh or commit reports it.
+    pub(super) fn admin_write<'a>(
+        &self,
+        indices: impl IntoIterator<Item = &'a str>,
+    ) -> AdminWrite<'_> {
+        let indices: BTreeSet<&str> = indices.into_iter().collect();
+        // Most of the work, while writes still go on.
+        for index in &indices {
+            self.log_deferred(index, self.publish_pending(index));
+        }
+        let catalog = self.catalog.lock().expect("catalog lock");
+        let mut gates = Vec::with_capacity(indices.len());
+        for index in indices {
+            let Some(writer) = self.writer_of(index) else {
+                continue;
+            };
+            gates.push(writer.enter_exclusive());
+            self.log_deferred(index, self.publish_pending(index));
+            writer.deactivate();
+        }
+        let store = self.publish_lock();
+        drop(catalog);
+        AdminWrite {
+            store,
+            _gates: gates,
+        }
+    }
+}
+
+/// See [`AppState::admin_write`]. The store is released before the gates.
+pub(super) struct AdminWrite<'a> {
+    store: StoreWrite<'a>,
+    _gates: Vec<ExclusiveGate>,
+}
+
+impl std::ops::Deref for AdminWrite<'_> {
+    type Target = MemoryStore;
+    fn deref(&self) -> &MemoryStore {
+        &self.store
+    }
+}
+
+impl std::ops::DerefMut for AdminWrite<'_> {
+    fn deref_mut(&mut self) -> &mut MemoryStore {
+        &mut self.store
+    }
+}
+
+/// `items` cut into the chunks one sequencer hold covers.
+fn chunks(items: &mut [WriteItem]) -> impl Iterator<Item = &mut [WriteItem]> {
+    items.chunks_mut(CHUNK_MAX_DOCS)
+}
+
+// --- Realtime reads -------------------------------------------------------
+
+/// A document as the last sequenced write left it.
+pub(super) struct RealtimeDocument {
+    pub(super) source: Value,
+    pub(super) revision: DocumentRevision,
+}
+
+impl IndexWriter {
+    /// The live document of each `_id`, with its revision, and its `_source`
+    /// handle unless the published dense base holds it. `None` when nothing is
+    /// pending: the published view answers.
+    #[allow(clippy::type_complexity)]
+    fn lookup_live(
+        &self,
+        ids: &[&str],
+    ) -> Option<Vec<Option<(u32, DocumentRevision, Option<SourceBlob>)>>> {
+        let seq = self.lock_seq();
+        let active = seq.active.as_ref()?;
+        let history = self.history();
+        let found = ids.iter().map(|id| {
+            let doc_id = active.lookup(id, None).live()?;
+            Some((
+                doc_id,
+                active.revision(&history, doc_id),
+                active.blob(doc_id),
+            ))
+        });
+        Some(found.collect())
+    }
+}
+
+impl AppState {
+    /// The current document of each `_id`, unpublished writes included. `None`
+    /// for an unknown index.
+    pub(super) fn realtime_documents(
+        &self,
+        index: &str,
+        ids: &[&str],
+    ) -> Option<Vec<Option<RealtimeDocument>>> {
+        loop {
+            let writer = {
+                let store = self
+                    .store
+                    .read()
+                    .expect("in-memory API state lock should not be poisoned");
+                let data = store.indices.get(index)?;
+                if data.generation_is_empty() {
+                    let documents = ids.iter().map(|id| data.published_document(id)).collect();
+                    // The history runs ahead of the view while a later
+                    // generation is being published: only trust it if there
+                    // is still none.
+                    if data.generation_is_empty() {
+                        return Some(documents);
+                    }
+                }
+                Arc::clone(&data.writer)
+            };
+            let Some(found) = writer.lookup_live(ids) else {
+                continue;
+            };
+            // The dense slot of a document dies with it. If that happened
+            // since the lookup, look the `_id` up again.
+            let found = self.with_view(index, &writer, |data| {
+                let complete = found.into_iter().map(|found| match found {
+                    Some((doc_id, revision, None)) => {
+                        let blob = data.dense_blob(doc_id)?;
+                        Some(Some((blob, revision)))
+                    }
+                    Some((_, revision, Some(blob))) => Some(Some((blob, revision))),
+                    None => Some(None),
+                });
+                complete.collect::<Option<Vec<_>>>()
+            });
+            let Some(Some(found)) = found else {
+                continue;
+            };
+            let source = writer.source();
+            let documents = found.into_iter().map(|found| {
+                found.map(|(blob, revision)| RealtimeDocument {
+                    source: parse_source_blob(&blob, &source),
+                    revision,
+                })
+            });
+            return Some(documents.collect());
+        }
+    }
+}
+
+// --- An index nobody else writes to ----------------------------------------
+
+impl InMemoryIndex {
+    /// Publish the pending writes in place, for the caller that owns the index
+    /// or holds its gate exclusively. The latter drained the queue first, so
+    /// nothing is left to do and the sequencer is not touched.
+    pub(super) fn publish_pending(&mut self) -> Result<(), RefreshError> {
+        if self.generation_is_empty() {
+            return Ok(());
+        }
+        let writer = Arc::clone(&self.writer);
+        writer.freeze(&mut writer.lock_seq());
+        let mut outcome = Ok(());
+        loop {
+            let Some(entry) = writer.lock_frozen().entries.pop_front() else {
+                break;
+            };
+            let FrozenState::Pending(frozen) = entry.state else {
+                unreachable!("no other thread seals this index");
+            };
+            let mut sealed = seal(frozen, self.index.generation_seal_params());
+            writer.replay(std::mem::take(&mut sealed.ops));
+            let pinned = *self.pinned_layers.get_mut();
+            let compacted = compact_layers(&self.published_layers, pinned, &sealed.layer);
+            outcome = outcome.and(self.install_generation(sealed, compacted));
+        }
+        writer.lock_frozen().published_below = self.generation_ordinal;
+        writer.rebase(self.id_base(), self.generation_ordinal);
+        outcome
+    }
+}
+
+/// Serial writes to an index of its own, for the differential tests of the id
+/// maps. Counters of the view follow the writer; lookups are realtime.
+#[cfg(test)]
+impl InMemoryIndex {
+    fn with_active<R>(&mut self, write: impl FnOnce(&IndexWriter, &mut Active) -> R) -> R {
+        let writer = Arc::clone(&self.writer);
+        let mut seq = writer.lock_seq();
+        if let Some(active) = &mut seq.active {
+            // The tests also publish and fold the view directly.
+            if active.ops.is_empty() {
+                active.base = Arc::new(self.id_base());
+            }
+        }
+        assert!(writer.activate(&mut seq, self));
+        let active = seq.active.as_mut().expect("just activated");
+        let result = write(&writer, active);
+        self.next_doc_id = active.builder.next_doc_id();
+        self.live_count = active.live_count;
+        writer
+            .next_seq_no
+            .store(active.next_seq_no, Ordering::Release);
+        writer
+            .live_count
+            .store(active.live_count, Ordering::Release);
+        self.terms_finalized = false;
+        result
+    }
+
+    pub(super) fn upsert_document_deferred(
+        &mut self,
+        id: &str,
+        source: &Value,
+        existing: Option<u32>,
+    ) -> (u32, DocumentRevision) {
+        self.with_active(|writer, active| {
+            Arc::make_mut(&mut active.mapping).ensure_fields(source);
+            let resolved = active.lookup(id, None);
+            assert_eq!(resolved.live(), existing);
+            let serialized = serde_json::to_vec(source).expect("a JSON source");
+            let blob =
+                store_source_bytes(&mut writer.source_mut(), &serialized, source_write_mode());
+            active.upsert(
+                &writer.history(),
+                id,
+                &resolved,
+                blob,
+                write_history::now_ms(),
+            )
+        })
+    }
+
+    pub(super) fn delete_document_deferred(&mut self, id: &str, doc_id: u32) {
+        self.with_active(|writer, active| {
+            let resolved = active.lookup(id, None);
+            assert_eq!(resolved.live(), Some(doc_id));
+            active.delete(&writer.history(), id, &resolved, write_history::now_ms());
+        });
+    }
+
+    /// Write one document, searchable at the next publish.
+    pub(super) fn upsert_document(&mut self, id: &str, source: Value) {
+        let existing = self.resolve_uid(id);
+        let (doc_id, _) = self.upsert_document_deferred(id, &source, existing);
+        self.with_active(|_, active| {
+            let mut batch = analyze_sources([(0, &source)], &active.mapping);
+            let mut lease = active.slots.lease();
+            lease
+                .slot
+                .insert_analyzed(doc_id, 1, &mut batch, &[doc_id])
+                .expect("an indexable document");
+        });
+        self.mapping = self.with_active(|_, active| Arc::clone(&active.mapping));
+    }
+
+    /// Run `read` on the id maps with the pending generation on top.
+    pub(super) fn realtime<R>(
+        &self,
+        read: impl FnOnce(id_layers::LayeredIdMap<'_, DenseIdMaps>) -> R,
+    ) -> R {
+        let seq = self.writer.lock_seq();
+        let current = seq.active.as_ref().map(|active| &active.builder);
+        let mut dead = id_layers::DeadBits::clone(&self.dead);
+        if let Some(builder) = current {
+            dead.extend_from_slice(builder.tombstones());
+        }
+        read(id_layers::LayeredIdMap {
+            dense: &self.dense,
+            layers: &self.published_layers,
+            current,
+            dead: &dead,
+        })
+    }
+
+    pub(super) fn resolve_uid(&self, id: &str) -> Option<u32> {
+        self.realtime(|ids| ids.resolve_uid(id))
+    }
+
+    pub(super) fn realtime_uid_for_doc_id(&self, doc_id: u32) -> Option<String> {
+        self.realtime(|ids| ids.uid_for_doc_id(doc_id).map(|uid| uid.into_owned()))
+    }
+
+    pub(super) fn realtime_blob_for_doc_id(&self, doc_id: u32) -> Option<SourceBlob> {
+        self.realtime(|ids| ids.blob_for_doc_id(doc_id))
+    }
+
+    pub(super) fn realtime_is_live_document(&self, doc_id: u32) -> bool {
+        self.realtime(|ids| ids.is_live_document(doc_id))
+    }
+
+    pub(super) fn realtime_live_doc_ids(&self) -> Vec<u32> {
+        self.realtime(|ids| ids.live_doc_ids(self.next_doc_id).collect())
+    }
+}
+
+// --- Test hooks -----------------------------------------------------------
+
+/// Where a test can hold the thread that seals and publishes.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PausePoint {
+    BeforeSeal,
+    BeforePublish,
+}
+
+#[cfg(test)]
+impl AppState {
+    fn pause_point(&self, point: PausePoint) {
+        if let Some(hook) = &self.on_pause_point {
+            hook(point);
+        }
+    }
+}

@@ -69,7 +69,7 @@ pub const MAX_ABSORBED_IDS: usize = 1 << 16;
 /// its own current layer through [`IdLayerBuilder`] and freezes it into an
 /// `IdLayer` at rotation; lookups only ever see frozen layers plus the
 /// writer's current builder.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct IdLayer {
     /// Generation ordinal (monotonic per index).
     pub generation: u64,
@@ -278,6 +278,18 @@ impl IdLayerBuilder {
     pub fn uid(&self, doc_id: u32) -> Option<&Arc<str>> {
         let local = doc_id.checked_sub(self.doc_base)?;
         self.reverse.get(local as usize)?.as_ref()
+    }
+
+    /// Doc ids this builder killed so far.
+    #[cfg(test)]
+    pub(super) fn tombstones(&self) -> &[u32] {
+        &self.tombstones
+    }
+
+    /// The `_source` handle of a live document this builder minted.
+    pub fn blob(&self, doc_id: u32) -> Option<&SourceBlob> {
+        let local = doc_id.checked_sub(self.doc_base)?;
+        self.documents.get(local as usize)?.as_ref()
     }
 
     /// The last state recorded for `id` in this builder, if written here.
@@ -1083,8 +1095,8 @@ mod tests {
 
         // Check every doc_id in 0..=next_doc_id (including out-of-bounds).
         for doc_id in 0..=next_doc_id {
-            let u_overlay = overlay.uid_for_doc_id(doc_id);
-            let u_oracle = oracle.uid_for_doc_id(doc_id);
+            let u_overlay = overlay.realtime_uid_for_doc_id(doc_id);
+            let u_oracle = oracle.realtime_uid_for_doc_id(doc_id);
             let u_layered = layered.uid_for_doc_id(doc_id);
             assert_eq!(
                 u_layered.as_deref(),
@@ -1097,8 +1109,8 @@ mod tests {
                 "{context}: uid_for_doc_id({doc_id}) layered vs oracle"
             );
 
-            let b_overlay = overlay.blob_for_doc_id(doc_id);
-            let b_oracle = oracle.blob_for_doc_id(doc_id);
+            let b_overlay = overlay.realtime_blob_for_doc_id(doc_id);
+            let b_oracle = oracle.realtime_blob_for_doc_id(doc_id);
             let b_layered = layered.blob_for_doc_id(doc_id);
             assert_eq!(
                 blob_key(&b_layered),
@@ -1113,19 +1125,19 @@ mod tests {
 
             assert_eq!(
                 layered.is_live_document(doc_id),
-                overlay.is_live_document(doc_id),
+                overlay.realtime_is_live_document(doc_id),
                 "{context}: is_live_document({doc_id}) layered vs overlay"
             );
             assert_eq!(
                 layered.is_live_document(doc_id),
-                oracle.is_live_document(doc_id),
+                oracle.realtime_is_live_document(doc_id),
                 "{context}: is_live_document({doc_id}) layered vs oracle"
             );
         }
 
         let live_layered: Vec<u32> = layered.live_doc_ids(next_doc_id).collect();
-        let live_overlay: Vec<u32> = overlay.live_doc_ids().collect();
-        let live_oracle: Vec<u32> = oracle.live_doc_ids().collect();
+        let live_overlay: Vec<u32> = overlay.realtime_live_doc_ids();
+        let live_oracle: Vec<u32> = oracle.realtime_live_doc_ids();
         assert_eq!(
             live_layered, live_overlay,
             "{context}: live_doc_ids layered vs overlay"
@@ -1193,7 +1205,7 @@ mod tests {
                 let (oracle_doc_id, _) = oracle.upsert_document_deferred(&id, &doc, e_oracle);
                 assert_eq!(doc_id, oracle_doc_id);
                 let blob = overlay
-                    .blob_for_doc_id(doc_id)
+                    .realtime_blob_for_doc_id(doc_id)
                     .expect("just-inserted blob exists");
                 let minted = current.record_upsert(&id, blob, e_layered);
                 assert_eq!(minted, doc_id, "step {step}: minted doc_id mismatch");
@@ -1465,7 +1477,7 @@ mod tests {
             if rng.below(100) < 65 {
                 let doc = json!({ "v": 1000 + step as u64 });
                 let (doc_id, _) = live_idx.upsert_document_deferred(&id, &doc, e_live);
-                let blob = live_idx.blob_for_doc_id(doc_id).expect("blob");
+                let blob = live_idx.realtime_blob_for_doc_id(doc_id).expect("blob");
                 assert_eq!(current.record_upsert(&id, blob, e_layered), doc_id);
             } else {
                 if let Some(d) = e_live {

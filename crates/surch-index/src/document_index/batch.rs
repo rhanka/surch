@@ -66,6 +66,8 @@ pub struct AnalyzedBatch {
     /// value is interned (S-eq).
     values: BTreeMap<String, Vec<(u32, String)>>,
     entries: usize,
+    /// See [`Self::merge_on_this_thread`].
+    serial: bool,
 }
 
 /// The slot state a batch is merged into.
@@ -128,6 +130,13 @@ impl AnalyzedBatch {
         runs.chain(batch.prefixes.values_mut())
             .for_each(FieldTerms::sort);
         batch
+    }
+
+    /// Merge the batch without the pool, whatever its size: when several
+    /// writers insert at once, each in its own slot, they already keep the
+    /// cores busy and would only queue behind one another in the pool.
+    pub fn merge_on_this_thread(&mut self) {
+        self.serial = true;
     }
 
     /// Positions of the documents that can be inserted, ascending.
@@ -212,7 +221,7 @@ impl AnalyzedBatch {
         );
 
         let run = |merge: &mut FieldMerge<'_>| merge.run(doc_ids, block_base);
-        let added_bytes: u64 = if self.entries < PARALLEL_MIN_ENTRIES {
+        let added_bytes: u64 = if self.serial || self.entries < PARALLEL_MIN_ENTRIES {
             merges.iter_mut().map(run).sum()
         } else {
             in_lock_pool(|| merges.par_iter_mut().with_max_len(1).map(run).sum())
