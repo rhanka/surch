@@ -42,6 +42,17 @@ const LATE_PUBLISH: Duration = Duration::from_secs(1);
 /// policy changed.
 const WAIT_SLICE: Duration = Duration::from_millis(100);
 
+/// How long nobody writes to an index before it is idle. Tests decide for
+/// themselves.
+const IDLE_AFTER: Option<Duration> = if cfg!(test) {
+    None
+} else {
+    Some(Duration::from_secs(5))
+};
+
+/// How often the ticker looks for idle indices, while one may become so.
+const IDLE_LOOK: Duration = Duration::from_secs(1);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RefreshPolicy {
     /// A read publishes what is pending.
@@ -155,7 +166,7 @@ impl RefreshState {
 }
 
 /// Milliseconds of a monotonic clock, since its first use.
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
@@ -277,8 +288,24 @@ impl AppState {
             indices.any(|data| data.writer.refresh.due_at().is_some())
         };
         if periodic {
-            ticker::watch(self);
+            ticker::watch(self, Duration::ZERO);
         }
+    }
+
+    /// Have the ticker look for idle indices: one is written to.
+    pub(super) fn watch_idleness(&self) {
+        if IDLE_AFTER.is_some() {
+            ticker::watch(self, IDLE_LOOK);
+        }
+    }
+
+    /// One pass of the ticker. Returns the milliseconds until the next one,
+    /// `None` when nothing calls for it.
+    fn look_after_indices(&self) -> Option<u64> {
+        let refresh = self.refresh_due_indices();
+        let watched = IDLE_AFTER.is_some_and(|idle| self.release_idle_indices(idle));
+        let look = watched.then_some(IDLE_LOOK.as_millis() as u64);
+        refresh.into_iter().chain(look).min()
     }
 
     /// Start publishing every index whose interval elapsed. Returns the
@@ -322,57 +349,15 @@ impl AppState {
     }
 }
 
-/// The one thread of the process that publishes periodically.
+/// The one thread of the process that publishes periodically, and finds the
+/// indices that became idle.
 mod ticker {
     use super::*;
+    use crate::state::closing::WeakState;
 
-    /// An [`AppState`] the ticker does not keep alive.
     struct Watched {
-        store: Weak<RwLock<MemoryStore>>,
-        search_cache: Weak<RwLock<BTreeMap<String, IndexSearchCache>>>,
-        catalog: Weak<std::sync::Mutex<()>>,
-        search_executor: Weak<OnceLock<crate::search_executor::SearchExecutor>>,
-        scroll_table: Weak<ScrollTable>,
-        elastic_product_compat: bool,
-        bounded_search: bool,
-        phase_metrics: bool,
+        state: WeakState,
         due_at: u64,
-    }
-
-    impl Watched {
-        fn new(state: &AppState) -> Self {
-            Self {
-                store: Arc::downgrade(&state.store),
-                search_cache: Arc::downgrade(&state.search_cache),
-                catalog: Arc::downgrade(&state.catalog),
-                search_executor: Arc::downgrade(&state.search_executor),
-                scroll_table: Arc::downgrade(&state.scroll_table),
-                elastic_product_compat: state.elastic_product_compat,
-                bounded_search: state.bounded_search,
-                phase_metrics: state.phase_metrics,
-                due_at: 0,
-            }
-        }
-
-        /// Names every field, so that a new one is not forgotten here.
-        fn upgrade(&self) -> Option<AppState> {
-            Some(AppState {
-                store: self.store.upgrade()?,
-                search_cache: self.search_cache.upgrade()?,
-                catalog: self.catalog.upgrade()?,
-                search_executor: self.search_executor.upgrade()?,
-                scroll_table: self.scroll_table.upgrade()?,
-                elastic_product_compat: self.elastic_product_compat,
-                bounded_search: self.bounded_search,
-                phase_metrics: self.phase_metrics,
-                #[cfg(test)]
-                before_cache_put: None,
-                #[cfg(test)]
-                before_bulk_commit: None,
-                #[cfg(test)]
-                on_pause_point: None,
-            })
-        }
     }
 
     #[derive(Default)]
@@ -383,7 +368,9 @@ mod ticker {
 
     static TICKER: OnceLock<Ticker> = OnceLock::new();
 
-    pub(super) fn watch(state: &AppState) {
+    /// Look at `state` `within` that time.
+    pub(super) fn watch(state: &AppState, within: Duration) {
+        let due_at = now_ms().saturating_add(within.as_millis() as u64);
         let mut start = false;
         let ticker = TICKER.get_or_init(|| {
             start = true;
@@ -392,9 +379,12 @@ mod ticker {
         {
             let mut watched = ticker.lock();
             let store = Arc::as_ptr(&state.store);
-            match watched.iter_mut().find(|w| w.store.as_ptr() == store) {
-                Some(known) => known.due_at = 0,
-                None => watched.push(Watched::new(state)),
+            match watched.iter_mut().find(|w| w.state.store.as_ptr() == store) {
+                Some(known) => known.due_at = known.due_at.min(due_at),
+                None => watched.push(Watched {
+                    state: WeakState::new(state).without_hooks(),
+                    due_at,
+                }),
             }
         }
         ticker.changed.notify_all();
@@ -420,17 +410,20 @@ mod ticker {
             let mut watched = self.lock();
             loop {
                 let now = now_ms();
-                watched.retain(|watched| watched.store.strong_count() > 0);
+                watched.retain(|watched| watched.state.store.strong_count() > 0);
                 let due = watched.iter_mut().find(|watched| watched.due_at <= now);
                 if let Some(due) = due {
                     // Looked at again after the pass, or when a setting
                     // changes.
                     due.due_at = u64::MAX;
-                    let (state, store) = (due.upgrade(), due.store.clone());
+                    let weak = due.state.clone();
                     drop(watched);
-                    let next = state.and_then(|state| state.refresh_due_indices());
+                    let state = weak.enter(&Weak::new());
+                    let next = state.and_then(|state| state.look_after_indices());
                     watched = self.lock();
-                    let known = watched.iter_mut().find(|w| w.store.ptr_eq(&store));
+                    let known = watched
+                        .iter_mut()
+                        .find(|w| w.state.store.ptr_eq(&weak.store));
                     if let (Some(known), Some(next)) = (known, next) {
                         known.due_at = known.due_at.min(now_ms().saturating_add(next.max(1)));
                     }

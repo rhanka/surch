@@ -38,6 +38,7 @@ use std::sync::Arc;
 use rayon::prelude::*;
 
 use super::batch::{index_build_pool, AnalyzedBatch, BatchTarget, NOT_INSERTED};
+use super::integrity_budget::IntegrityShare;
 use super::prefix_layers::{PrefixJoin, PrefixLayer};
 use super::{
     AnalyzedDocument, DocumentIndex, DocumentIndexError, FieldLengthStats, LiveDocsBitset,
@@ -699,6 +700,18 @@ impl DocumentIndex {
         )
     }
 
+    /// [`Self::generation_seal_params`] for a generation sealed while merges
+    /// go on: it reserves its share of the integrity budget, to be held until
+    /// the generation is installed.
+    pub fn reserve_seal(&self, slots: &[SlotBuilder]) -> (bool, IntegrityShare) {
+        let active = self.segments.len().saturating_sub(1);
+        let needed = PostingsBuilder::integrity_bound(slots.iter().map(|slot| &slot.postings));
+        (
+            self.resolved_postings_disk_enabled(),
+            self.reserve_integrity(active..self.segments.len(), needed),
+        )
+    }
+
     /// Lot M2 publish support: the flush budget a generation rotates at
     /// (summed slot-builder bytes), resolved exactly like
     /// [`Self::maybe_flush_by_budget`] resolves it.
@@ -999,9 +1012,7 @@ mod tests {
         index: &DocumentIndex,
         tag: &str,
     ) -> (Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>) {
-        let dir = std::env::temp_dir().join(format!("surch-t-seal-{}-{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp persist dir");
+        let dir = crate::test_scratch::Scratch::new(tag);
         let cache = SegmentPersistCache::default();
         let mut next_id = 1u64;
         let (persisted, _) = index
@@ -1018,8 +1029,92 @@ mod tests {
             .subfields
             .as_ref()
             .map(|p| std::fs::read(dir.join(&p.name)).expect("read .sub"));
-        let _ = std::fs::remove_dir_all(&dir);
         (seg, pst, sub)
+    }
+
+    /// Lot M6: a batch whose documents are partly replaced is the batch of the
+    /// new documents, whatever the replaced ones held.
+    #[test]
+    fn replaced_documents_leave_no_trace_in_a_batch() {
+        for (kind, mapping, make) in [
+            ("flat", test_mapping(), make_corpus as CorpusMaker),
+            ("multi", subfield_mapping(), make_multi_valued_corpus),
+        ] {
+            let mut rng = Rng(0x4E91_ACED);
+            for round in 0..40 {
+                let count = 1 + rng.below(40) as u32;
+                let old = make(&mut rng, 0, count, &mapping).analyzed;
+                let new = make(&mut rng, 0, count, &mapping).analyzed;
+                // A replaced document may also have nothing left to say.
+                let replaced: Vec<u32> = (0..count).filter(|_| rng.below(3) == 0).collect();
+                let lost: Vec<u32> = replaced
+                    .iter()
+                    .copied()
+                    .filter(|_| rng.below(5) == 0)
+                    .collect();
+                let is_new = |doc: u32| replaced.contains(&doc) && !lost.contains(&doc);
+                let newer = new.into_iter().filter(|(doc, _)| is_new(*doc));
+                let newer: Vec<_> = newer.collect();
+                let mut expected: BTreeMap<u32, _> = old.iter().cloned().collect();
+                expected.retain(|doc, _| !replaced.contains(doc));
+                expected.extend(newer.iter().cloned());
+
+                let mut batch = AnalyzedBatch::new(old);
+                batch.replace_documents(&replaced, AnalyzedBatch::new(newer));
+                let doc_ids: Vec<u32> = (0..count)
+                    .map(|doc| match rng.below(6) {
+                        0 => super::super::batch::NOT_INSERTED,
+                        _ => doc,
+                    })
+                    .collect();
+                let sealed = [batch, AnalyzedBatch::new(expected)].map(|mut batch| {
+                    let mut slot = SlotBuilder::new();
+                    slot.insert_analyzed(0, count, &mut batch, &doc_ids)
+                        .expect("insert_analyzed");
+                    let bytes = slot.memory_bytes();
+                    let sealed = seal_generation(FrozenGeneration {
+                        slots: vec![slot],
+                        doc_base: 0,
+                        doc_end: count,
+                        intra_tombstones: Vec::new(),
+                        disk_enabled: false,
+                        p2_integrity_max_bytes: 0,
+                    });
+                    (bytes, sealed.expect("documents were minted"))
+                });
+                let [(bytes, replaced), (expected_bytes, expected)] = sealed;
+                let context = format!("{kind} round {round}");
+                assert_eq!(bytes, expected_bytes, "{context}");
+                assert_eq!(
+                    decode_dictionary(&replaced.segment.terms),
+                    decode_dictionary(&expected.segment.terms),
+                    "{context}"
+                );
+                assert_eq!(
+                    replaced.segment.field_stats, expected.segment.field_stats,
+                    "{context}"
+                );
+                assert_eq!(
+                    replaced.segment.live_docs.bits, expected.segment.live_docs.bits,
+                    "{context}"
+                );
+                let columns = |sealed: &SealedGeneration| {
+                    let columns = sealed.segment.subfield_values.iter();
+                    let columns = columns.map(|(path, column)| {
+                        let column =
+                            column.materialized(sealed.segment.subfield_segment.as_deref());
+                        (path.clone(), column.dict.clone(), column.codes.clone())
+                    });
+                    columns.collect::<Vec<_>>()
+                };
+                assert_eq!(columns(&replaced), columns(&expected), "{context}");
+                assert_eq!(
+                    prefix_map_sorted(&replaced.prefix_layer),
+                    prefix_map_sorted(&expected.prefix_layer),
+                    "{context}"
+                );
+            }
+        }
     }
 
     /// T-seal (M1, `.design-review.md` §5 / `.design-fable.md` §6.1): S-eq.

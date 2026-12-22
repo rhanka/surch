@@ -334,7 +334,7 @@ fn apply_document_write(
                     | DocumentWriteOutcome::Updated
                     | DocumentWriteOutcome::Deleted
             ) {
-                crate::stats::refresh_memory_gauges(state, &index);
+                state.note_stale_gauges(&index);
             }
             let status =
                 StatusCode::from_u16(outcome.status()).expect("valid document write status");

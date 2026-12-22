@@ -290,239 +290,13 @@ impl LiveDocsBitset {
     }
 }
 
-/// Plan segments **S5c** (`docs/paper/design-segments-pic-borne-2026-07-05.md`
-/// §S5c, following the S5a/S5b template — see `crate::postings`'s
-/// `postings_segment` module doc for the shared rationale): append-only,
-/// `pread`-addressed tempfile backing every disk-spilled [`SubfieldColumn`]
-/// of ONE sealed [`Segment`]. A single file is shared by every sub-field
-/// path that segment declares (a handful of `.raw`/`.norm` columns per
-/// index in practice), never one file per column.
-///
-/// SAFE positional I/O only (`FileExt::write_all_at`/`read_exact_at` — no
-/// `mmap`, no `posix_fallocate`), keeping `#![forbid(unsafe_code)]` intact.
-/// Writes are BATCHED PER COLUMN ([`SubfieldColumn::spill`], ONE `append()`
-/// per path — a handful of calls per segment seal, never per document):
-/// the historical `C0` attempt (commit `af94e52`, reverted the same day)
-/// instead called `append` once per VALUE from `merge_analyzed` — 5.46 M+
-/// syscalls on the deces 1.36 M corpus, -43 % indexation throughput. That
-/// regression is structurally impossible here: nothing calls `append` from
-/// the write path (`merge_analyzed`/`SubfieldColumn::set`) — only
-/// [`Segment::seal_subfield_columns`], once a column is fully built and
-/// about to become read-only.
-#[cfg(unix)]
-mod subfield_segment {
-    use std::{
-        fs::{File, OpenOptions},
-        os::unix::fs::FileExt,
-        path::PathBuf,
-        sync::atomic::{AtomicU64, Ordering},
-    };
-
-    /// Logical pre-extension chunk for the segment file, in bytes — same
-    /// safe `set_len` (ftruncate) pre-extension idiom as
-    /// `postings::postings_segment`, NOT `posix_fallocate` (`unsafe`).
-    const EXTEND_CHUNK: u64 = 64 * 1024 * 1024;
-
-    /// Unique tempfile name, same scheme as `postings::postings_segment`
-    /// (pid + a process-global sequence + wall-clock nanos), distinct
-    /// filename prefix so the two segment kinds never collide on disk.
-    fn next_temp_path() -> PathBuf {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        crate::postings::spill_dir().join(format!("surch-subfields-{pid}-{seq}-{nanos}.dat"))
-    }
-
-    /// Append-only, `pread`-addressed sub-field segment — see the module
-    /// doc above for the on-disk layout and the batching contract.
-    #[derive(Debug)]
-    pub(crate) struct SubfieldSegment {
-        file: File,
-        next_offset: u64,
-        extended_len: u64,
-        path: PathBuf,
-        /// MVP L6: `true` once reopened from the data directory — the file
-        /// then belongs to the index manifest and `Drop` must not unlink it.
-        persistent: bool,
-    }
-
-    impl SubfieldSegment {
-        /// MVP L6 (`docs/ops/persistence.md`): reopen a sealed sub-field
-        /// file from the data directory, read-only, addressing exactly its
-        /// first `len` bytes (the manifest-verified length).
-        pub(crate) fn open_persisted(path: &std::path::Path, len: u64) -> std::io::Result<Self> {
-            let file = OpenOptions::new().read(true).open(path)?;
-            let found = file.metadata()?.len();
-            if found < len {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    format!("{}: {found} bytes, manifest expects {len}", path.display()),
-                ));
-            }
-            Ok(Self {
-                file,
-                next_offset: len,
-                extended_len: found,
-                path: path.to_path_buf(),
-                persistent: true,
-            })
-        }
-
-        /// MVP L6: the file backing this segment.
-        pub(crate) fn backing_path(&self) -> Option<&std::path::Path> {
-            Some(&self.path)
-        }
-
-        /// MVP L6: drop the `set_len` pre-extension before the file is
-        /// linked into the data directory (sealed: never appended again,
-        /// reads are bounded by the descriptors).
-        pub(crate) fn trim_to_written(&self) -> std::io::Result<()> {
-            if self.file.metadata()?.len() < self.next_offset {
-                return Err(std::io::ErrorKind::UnexpectedEof.into());
-            }
-            if self.persistent {
-                return Ok(());
-            }
-            self.file.set_len(self.next_offset)
-        }
-
-        /// Best-effort constructor: NEVER panics — a SHADOW/best-effort
-        /// feature must not be able to crash indexation. Returns `None` on
-        /// any I/O failure (unwritable `TMPDIR`, `ENOSPC`, permissions…):
-        /// the caller then keeps every column fully resident, exactly as
-        /// if this feature did not exist.
-        pub(crate) fn try_new() -> Option<Self> {
-            let path = next_temp_path();
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&path)
-                .ok()?;
-            Some(Self {
-                file,
-                next_offset: 0,
-                extended_len: 0,
-                path,
-                persistent: false,
-            })
-        }
-
-        /// Pre-extend the file's logical length past `write_end` in
-        /// `EXTEND_CHUNK` steps via the safe `File::set_len`. Failure is
-        /// non-fatal: the next write falls back to ordinary per-write
-        /// extension (slower, still correct).
-        fn ensure_capacity(&mut self, write_end: u64) {
-            if write_end <= self.extended_len {
-                return;
-            }
-            let mut new_len = self.extended_len;
-            while new_len < write_end {
-                new_len = new_len.saturating_add(EXTEND_CHUNK);
-            }
-            if self.file.set_len(new_len).is_ok() {
-                self.extended_len = new_len;
-            }
-        }
-
-        /// Append `bytes` as ONE positional write, returning the
-        /// segment-absolute byte offset the payload now starts at, or
-        /// `None` if the write failed. Callers batch a whole column's
-        /// `dict`+`codes` payload into one `Vec<u8>` before calling this
-        /// (see [`SubfieldColumn::spill`]) — never one write per value.
-        pub(crate) fn append(&mut self, bytes: &[u8]) -> Option<u64> {
-            let offset = self.next_offset;
-            self.ensure_capacity(offset.saturating_add(bytes.len() as u64));
-            self.file.write_all_at(bytes, offset).ok()?;
-            self.next_offset = offset.saturating_add(bytes.len() as u64);
-            Some(offset)
-        }
-
-        /// Read `length` bytes at `offset` via `pread`. Returns `None` on
-        /// any I/O failure instead of panicking (best-effort read, see
-        /// [`SubfieldColumn::materialized`]).
-        pub(crate) fn read(&self, offset: u64, length: u32) -> Option<Vec<u8>> {
-            if offset.checked_add(u64::from(length))? > self.next_offset {
-                return None;
-            }
-            let mut buf = vec![0u8; length as usize];
-            self.file.read_exact_at(&mut buf, offset).ok()?;
-            Some(buf)
-        }
-
-        /// Total bytes appended so far — feeds the disk-footprint gauge
-        /// (`surch_index_disk_subfield_values_bytes`, mirrors
-        /// `postings::TermDictionary::postings_segment_bytes`).
-        pub(crate) fn bytes_written(&self) -> u64 {
-            self.next_offset
-        }
-    }
-
-    impl Drop for SubfieldSegment {
-        fn drop(&mut self) {
-            if !self.persistent {
-                let _ = std::fs::remove_file(&self.path);
-            }
-        }
-    }
-}
-
-/// Non-Unix fallback (Windows / unusual dev hosts): the same API backed by
-/// an in-RAM buffer — mirrors `postings::postings_segment`'s fallback so
-/// the crate keeps building on non-Linux dev hosts.
-#[cfg(not(unix))]
-mod subfield_segment {
-    #[derive(Debug, Default)]
-    pub(crate) struct SubfieldSegment {
-        buf: Vec<u8>,
-    }
-
-    impl SubfieldSegment {
-        pub(crate) fn try_new() -> Option<Self> {
-            Some(Self::default())
-        }
-
-        pub(crate) fn open_persisted(path: &std::path::Path, len: u64) -> std::io::Result<Self> {
-            let mut buf = std::fs::read(path)?;
-            buf.truncate(len as usize);
-            Ok(Self { buf })
-        }
-
-        pub(crate) fn backing_path(&self) -> Option<&std::path::Path> {
-            None
-        }
-
-        pub(crate) fn trim_to_written(&self) -> std::io::Result<()> {
-            Ok(())
-        }
-
-        pub(crate) fn append(&mut self, bytes: &[u8]) -> Option<u64> {
-            let offset = self.buf.len() as u64;
-            self.buf.extend_from_slice(bytes);
-            Some(offset)
-        }
-
-        pub(crate) fn read(&self, offset: u64, length: u32) -> Option<Vec<u8>> {
-            let start = usize::try_from(offset).ok()?;
-            let end = start.checked_add(length as usize)?;
-            self.buf.get(start..end).map(<[u8]>::to_vec)
-        }
-
-        pub(crate) fn bytes_written(&self) -> u64 {
-            self.buf.len() as u64
-        }
-    }
-}
-
-use subfield_segment::SubfieldSegment;
+/// The spilled sub-field columns of one sealed [`Segment`], in one append per
+/// column (never one per value: that cost 43 % of the indexing throughput).
+use crate::spill::SpillFile as SubfieldSegment;
 
 pub mod batch;
 pub mod generation;
+pub mod integrity_budget;
 pub mod merge_lane;
 mod persist;
 pub mod prefix_layers;
@@ -708,6 +482,8 @@ pub struct DocumentIndex {
     /// include it so a delete-only batch — which touches no term dictionary
     /// and no segment count — still invalidates the snapshot.
     pub(super) tombstone_epoch: u64,
+    /// What the builds in progress may add to the resident integrity proofs.
+    integrity_ledger: Arc<integrity_budget::IntegrityLedger>,
     #[cfg(test)]
     p2_integrity_max_bytes_override: Option<u64>,
 }
@@ -1337,6 +1113,7 @@ impl Default for DocumentIndex {
             pending_tombstones: Arc::default(),
             has_tombstones: false,
             tombstone_epoch: 0,
+            integrity_ledger: Arc::default(),
             #[cfg(test)]
             p2_integrity_max_bytes_override: None,
         }
@@ -1487,11 +1264,8 @@ impl Segment {
                 .subfield_values
                 .values()
                 .any(|column| column.disk.is_none() && !column.dict.is_empty());
-        let mut store = if needs_spill {
-            SubfieldSegment::try_new()
-        } else {
-            None
-        };
+        // A column the disk refuses stays resident.
+        let mut store = needs_spill.then(|| SubfieldSegment::for_merge("subfields"));
         let mut any_spilled = false;
         for column in self.subfield_values.values_mut() {
             column.finalize();
@@ -1502,7 +1276,7 @@ impl Segment {
             }
         }
         if any_spilled {
-            self.subfield_segment = store.map(Arc::new);
+            self.subfield_segment = store.map(SubfieldSegment::sealed);
         }
     }
 }
@@ -1691,7 +1465,7 @@ fn count_whole_dict_read() {
 /// strictly distinct from an invalid code.
 struct SelectiveSubfieldColumn<'c> {
     column: &'c SubfieldColumn,
-    store: Option<&'c subfield_segment::SubfieldSegment>,
+    store: Option<&'c SubfieldSegment>,
     field_path: String,
     whole_dict: bool,
     whole_dict_loaded: Option<Vec<Box<str>>>,
@@ -1703,7 +1477,7 @@ struct SelectiveSubfieldColumn<'c> {
 impl<'c> SelectiveSubfieldColumn<'c> {
     fn new(
         column: &'c SubfieldColumn,
-        store: Option<&'c subfield_segment::SubfieldSegment>,
+        store: Option<&'c SubfieldSegment>,
         field_path: &str,
         matched_in_segment: usize,
     ) -> Self {
@@ -2026,7 +1800,7 @@ impl SubfieldColumn {
     /// On an `append` failure the column ALSO stays resident: best-effort,
     /// matches `postings::persist_or_keep_term_directory`'s contract — a
     /// disk-back feature must never lose data or panic.
-    fn spill(&mut self, store: &mut subfield_segment::SubfieldSegment) -> bool {
+    fn spill(&mut self, store: &mut SubfieldSegment) -> bool {
         if self.disk.is_some() || self.dict.is_empty() {
             return false;
         }
@@ -2108,10 +1882,7 @@ impl SubfieldColumn {
     /// crate. `store` is `None` when the owning segment's file failed to
     /// open or disk-back is off, in which case a spilled column cannot
     /// legitimately exist in practice.
-    fn materialized(
-        &self,
-        store: Option<&subfield_segment::SubfieldSegment>,
-    ) -> Cow<'_, SubfieldColumn> {
+    fn materialized(&self, store: Option<&SubfieldSegment>) -> Cow<'_, SubfieldColumn> {
         self.materialized_result(store, "")
             .unwrap_or_else(|_| Cow::Owned(SubfieldColumn::default()))
     }
@@ -2122,7 +1893,7 @@ impl SubfieldColumn {
     /// never a silently emptied column. A resident column never fails.
     fn materialized_result(
         &self,
-        store: Option<&subfield_segment::SubfieldSegment>,
+        store: Option<&SubfieldSegment>,
         field_path: &str,
     ) -> std::result::Result<Cow<'_, SubfieldColumn>, SubfieldColumnReadError> {
         let Some(disk) = self.disk else {
@@ -2145,10 +1916,7 @@ impl SubfieldColumn {
     /// column (never spilled) returns a cheap clone of `self.dict`
     /// (already in RAM, no I/O). `None` on any I/O/decode failure — same
     /// failure contract as `read_spilled_dict`. The merge propagates it.
-    fn dict_only(
-        &self,
-        store: Option<&subfield_segment::SubfieldSegment>,
-    ) -> Option<Vec<Box<str>>> {
+    fn dict_only(&self, store: Option<&SubfieldSegment>) -> Option<Vec<Box<str>>> {
         let Some(disk) = self.disk else {
             return Some(self.dict.clone());
         };
@@ -2161,7 +1929,7 @@ impl SubfieldColumn {
     /// — used by the streamed merge's codes pass. A resident column
     /// returns a cheap clone of `self.codes`. `None` on any I/O/decode
     /// failure (same rationale as `dict_only`).
-    fn codes_only(&self, store: Option<&subfield_segment::SubfieldSegment>) -> Option<Vec<u32>> {
+    fn codes_only(&self, store: Option<&SubfieldSegment>) -> Option<Vec<u32>> {
         let Some(disk) = self.disk else {
             return Some(self.codes.clone());
         };
@@ -2173,7 +1941,7 @@ impl SubfieldColumn {
     /// `pread` entirely. Returns `None` on any I/O or decode failure.
     fn read_spilled_dict(
         disk: SubfieldColumnDisk,
-        store: &subfield_segment::SubfieldSegment,
+        store: &SubfieldSegment,
     ) -> Option<Vec<Box<str>>> {
         count_whole_dict_read();
         let offsets_len = u32::try_from((u64::from(disk.dict_len) + 1).saturating_mul(4)).ok()?;
@@ -2199,10 +1967,7 @@ impl SubfieldColumn {
     /// Decode a spilled column's CODES region only — factored out of
     /// [`Self::read_spilled`] so [`Self::codes_only`] can skip the dict
     /// `pread`s entirely. Returns `None` on any I/O or decode failure.
-    fn read_spilled_codes(
-        disk: SubfieldColumnDisk,
-        store: &subfield_segment::SubfieldSegment,
-    ) -> Option<Vec<u32>> {
+    fn read_spilled_codes(disk: SubfieldColumnDisk, store: &SubfieldSegment) -> Option<Vec<u32>> {
         let codes_bytes = store.read(disk.codes_base, disk.codes_len.checked_mul(4)?)?;
         let mut codes = Vec::with_capacity(disk.codes_len as usize);
         for chunk in codes_bytes.as_chunks::<4>().0 {
@@ -2223,7 +1988,7 @@ impl SubfieldColumn {
     /// outside the dict bytes, invalid UTF-8).
     fn read_spilled_dict_entry(
         disk: SubfieldColumnDisk,
-        store: &subfield_segment::SubfieldSegment,
+        store: &SubfieldSegment,
         code: u32,
     ) -> Option<Box<str>> {
         let offsets = store.read(
@@ -2243,10 +2008,7 @@ impl SubfieldColumn {
         String::from_utf8(bytes).ok().map(String::into_boxed_str)
     }
 
-    fn read_spilled(
-        disk: SubfieldColumnDisk,
-        store: &subfield_segment::SubfieldSegment,
-    ) -> Option<SubfieldColumn> {
+    fn read_spilled(disk: SubfieldColumnDisk, store: &SubfieldSegment) -> Option<SubfieldColumn> {
         count_whole_column_read();
         let dict = Self::read_spilled_dict(disk, store)?;
         let codes = Self::read_spilled_codes(disk, store)?;
@@ -2564,7 +2326,8 @@ impl DocumentIndex {
 
     /// Réserve au segment reconstruit la part encore libre du plafond P3
     /// global. Les segments remplacés sont exclus : leurs digests tombent au
-    /// moment où le nouveau dictionnaire atomique prend leur place.
+    /// moment où le nouveau dictionnaire atomique prend leur place. Ce que les
+    /// constructions en cours ont réservé n'est plus libre.
     fn p2_integrity_budget_excluding(&self, excluded: std::ops::Range<usize>) -> u64 {
         let used = self
             .segments
@@ -2573,7 +2336,9 @@ impl DocumentIndex {
             .filter(|(index, _)| !excluded.contains(index))
             .map(|(_, segment)| segment.terms.p2_integrity_metrics().integrity_bytes)
             .fold(0u64, u64::saturating_add);
-        self.p2_integrity_max_bytes().saturating_sub(used)
+        self.p2_integrity_max_bytes()
+            .saturating_sub(used)
+            .saturating_sub(self.integrity_ledger.reserved())
     }
 
     #[cfg(test)]
@@ -5857,11 +5622,7 @@ fn merge_subfield_values(
         paths.extend(segment.subfield_values.keys().map(String::as_str));
     }
 
-    let mut store = if disk_enabled {
-        SubfieldSegment::try_new()
-    } else {
-        None
-    };
+    let mut store = disk_enabled.then(|| SubfieldSegment::for_merge("subfields"));
 
     let mut merged = BTreeMap::new();
     for path in paths {
@@ -5876,7 +5637,10 @@ fn merge_subfield_values(
         merged.insert(path.to_string(), column);
     }
     let any_spilled = merged.values().any(|column| column.disk.is_some());
-    Ok((merged, store.filter(|_| any_spilled).map(Arc::new)))
+    Ok((
+        merged,
+        store.filter(|_| any_spilled).map(SubfieldSegment::sealed),
+    ))
 }
 
 fn look_at(cancel: &AtomicBool) -> MergeResult<()> {
@@ -5972,7 +5736,7 @@ fn merge_subfield_column_resident(
 fn merge_subfield_column_streamed(
     run: &[Arc<Segment>],
     path: &str,
-    store: &mut subfield_segment::SubfieldSegment,
+    store: &mut SubfieldSegment,
     cancel: &AtomicBool,
 ) -> MergeResult<SubfieldColumn> {
     // Pass 1: union dict + per-source remap tables.
@@ -6058,7 +5822,7 @@ fn merge_subfield_column_streamed(
 /// I/O failure.
 fn write_subfield_dict_header(
     dict: &[Box<str>],
-    store: &mut subfield_segment::SubfieldSegment,
+    store: &mut SubfieldSegment,
 ) -> Option<(u64, u64, u32)> {
     let max_u32 = u32::MAX as usize;
     let dict_total_bytes: usize = dict.iter().map(|value| value.len()).sum();
@@ -6122,7 +5886,7 @@ fn translate_source_codes(source_codes: &[u32], doc_count: u32, remap: &[u32]) -
 /// chunk starts at (the FIRST call's return value becomes the merged
 /// column's `codes_base`; later calls land contiguously right after,
 /// since `store.append` is a monotonic writer).
-fn append_codes_chunk(codes: &[u32], store: &mut subfield_segment::SubfieldSegment) -> Option<u64> {
+fn append_codes_chunk(codes: &[u32], store: &mut SubfieldSegment) -> Option<u64> {
     let max_u32 = u32::MAX as usize;
     if codes.len() > max_u32 / 4 {
         return None;
@@ -8225,7 +7989,7 @@ mod tests {
              to actually exercise dict_only/codes_only's pread paths"
         );
 
-        let mut store = SubfieldSegment::try_new().expect("tempfile for the merged column");
+        let mut store = SubfieldSegment::for_merge("subfields");
         let [go_on, cancelled] = [false, true].map(AtomicBool::new);
         let streamed = merge_subfield_column_streamed(run, "NOM.raw", &mut store, &go_on)
             .expect("streaming must succeed under normal (non-failing) I/O");
@@ -8658,6 +8422,7 @@ mod tests {
 
     #[test]
     fn bounded_subfield_reader_errors_on_a_truncated_spilled_column() {
+        let _own_files = crate::spill::own_files::OwnFiles::new();
         let mapping = nom_multi_field_mapping();
         let mut index = DocumentIndex::new();
         index.set_flush_budget_bytes_override(None);
@@ -8678,7 +8443,7 @@ mod tests {
         let path = segment
             .subfield_segment
             .as_ref()
-            .and_then(|store| store.backing_path())
+            .and_then(|store| store.test_path())
             .expect("spilled segment backing path")
             .to_path_buf();
         std::fs::OpenOptions::new()
@@ -8791,6 +8556,7 @@ mod tests {
     /// value — while a genuine `ABSENT` entry still reads as missing.
     #[test]
     fn selective_readers_error_on_an_out_of_range_dictionary_code() {
+        let _own_files = crate::spill::own_files::OwnFiles::new();
         let mapping = nom_multi_field_mapping();
         let build = |disk_enabled: bool| {
             let mut index = DocumentIndex::new();
@@ -8860,7 +8626,7 @@ mod tests {
             let path = segment
                 .subfield_segment
                 .as_ref()
-                .and_then(|store| store.backing_path())
+                .and_then(|store| store.test_path())
                 .expect("spilled segment backing path")
                 .to_path_buf();
             (disk.codes_base, path)

@@ -11,10 +11,13 @@
 use std::sync::OnceLock;
 
 use axum::{
+    extract::State,
     http::{header, StatusCode},
     response::{IntoResponse, Response},
 };
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
+
+use crate::state::AppState;
 
 /// Content-Type expected by Prometheus for the text exposition format.
 const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4";
@@ -61,7 +64,14 @@ fn handle() -> &'static PrometheusHandle {
 /// format. The `Content-Type` header is exactly the value a Prometheus
 /// scraper expects (`text/plain; version=0.0.4`) so the endpoint is
 /// usable as a drop-in scrape target.
-pub async fn prometheus_handler() -> Response {
+///
+/// The memory gauges of the indices written to one document at a time are
+/// computed here, off the async threads, and not by those writes.
+pub async fn prometheus_handler(State(state): State<AppState>) -> Response {
+    let gauges = tokio::task::spawn_blocking(move || state.refresh_stale_gauges());
+    if let Err(error) = gauges.await {
+        tracing::error!(%error, "could not compute the memory gauges");
+    }
     // Les jauges runtime sont rafraîchies hors du chemin de requête avec un
     // cache borné. Les métriques succès/âge rendent visible une valeur en
     // cache ou un échec : elles ne constituent pas une preuve de fraîcheur

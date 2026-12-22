@@ -14,8 +14,10 @@
 
 use surch_index::document_index::SyncedSegments;
 
+use super::background::{Class, Progress};
 use super::commit::{SourceChunk, SOURCE_HASH_BYTES};
 use super::index_writer::IndexWriter;
+use super::merge_lane::TryTurn;
 use super::*;
 
 /// Data files smaller than this are left to the commits.
@@ -70,19 +72,37 @@ impl SyncedSource {
 }
 
 impl AppState {
-    /// Have the thread of the index make durable what the last publish or
+    /// Have a background thread make durable what the last publish or
     /// merge left. Not during a commit: it does so itself, and both would write
     /// and hash the same files. It calls this again when it is done.
     pub(super) fn start_syncs(&self, index: &str, writer: &Arc<IndexWriter>) {
         if !writer.commits.is_taken() && self.sync_due(index, writer) {
-            self.start_thread(
-                "surch-sync",
+            self.start_work(
+                Class::Disk,
                 index,
                 writer,
                 |writer| &writer.syncs,
-                |state, index, writer| state.run_syncs(index, writer, MIN_SEGMENT_BYTES),
+                Self::sync_step,
             );
         }
+    }
+
+    /// The next piece to make durable, on a background thread.
+    fn sync_step(
+        &self,
+        index: &str,
+        writer: &Arc<IndexWriter>,
+        class: Class,
+    ) -> Result<Progress, RefreshError> {
+        let _turn = match writer.syncs.try_turn() {
+            TryTurn::Taken(turn) => turn,
+            TryTurn::Busy => return Ok(Progress::Blocked),
+            TryTurn::Held => return Ok(Progress::Done),
+        };
+        Ok(match self.sync_once(index, writer, MIN_SEGMENT_BYTES)? {
+            true => Progress::More(class),
+            false => Progress::Done,
+        })
     }
 
     fn sync_due(&self, index: &str, writer: &Arc<IndexWriter>) -> bool {
@@ -127,6 +147,7 @@ impl AppState {
 
     /// Make durable, on this thread, every segment of `min_bytes` or more and
     /// every full piece of `_source`.
+    #[cfg(test)]
     pub(super) fn run_syncs(
         &self,
         index: &str,
@@ -134,22 +155,36 @@ impl AppState {
         min_bytes: u64,
     ) -> Result<(), RefreshError> {
         while let Some(_turn) = writer.syncs.turn(true) {
-            let Some(committed) = self.committed_source(index, writer) else {
-                break;
-            };
-            let started = Instant::now();
-            let source = self.sync_source_piece(writer, committed)?;
-            let segment = self.plan_segment_sync(index, writer, min_bytes);
-            if let Some(segment) = &segment {
-                let files = segment.run(&writer.sync_faults)?;
-                writer.synced().segments.insert(segment, files);
-            }
-            if !source && segment.is_none() {
+            if !self.sync_once(index, writer, min_bytes)? {
                 break;
             }
-            SYNCS.record(started.elapsed());
         }
         Ok(())
+    }
+
+    /// Make one more piece durable. `false` when none is left. The caller holds
+    /// the turn of the lane.
+    fn sync_once(
+        &self,
+        index: &str,
+        writer: &Arc<IndexWriter>,
+        min_bytes: u64,
+    ) -> Result<bool, RefreshError> {
+        let Some(committed) = self.committed_source(index, writer) else {
+            return Ok(false);
+        };
+        let started = Instant::now();
+        let source = self.sync_source_piece(writer, committed)?;
+        let segment = self.plan_segment_sync(index, writer, min_bytes);
+        if let Some(segment) = &segment {
+            let files = segment.run(&writer.sync_faults)?;
+            writer.synced().segments.insert(segment, files);
+        }
+        if !source && segment.is_none() {
+            return Ok(false);
+        }
+        SYNCS.record(started.elapsed());
+        Ok(true)
     }
 
     /// `false` when the next piece is not full yet.
@@ -165,8 +200,7 @@ impl AppState {
             return Ok(false);
         }
         source.wait_written();
-        let faults = &writer.sync_faults;
-        faults.sync(source.path(), || source.sync_written())?;
+        source.sync_written(&writer.sync_faults)?;
         let hash = hash_file_range(source.path(), start, end)?;
         let piece = SyncedPiece { start, end, hash };
         writer.synced().source.0.push(piece);

@@ -737,6 +737,7 @@ fn maxscore_decline_reuses_materialized_frequencies() {
 #[cfg(unix)]
 #[test]
 fn scoring_rejects_a_corrupt_df_in_a_segment_without_candidates() {
+    let _own_files = surch_index::postings::OwnFiles::new();
     use std::os::unix::fs::FileExt;
 
     let dir = disk_fixture_dir();
@@ -1058,6 +1059,7 @@ fn term_at_a_time_scoring_releases_all_disk_cursors_on_fallback() {
 #[cfg(unix)]
 #[test]
 fn malformed_scoring_block_returns_a_search_shard_error() {
+    let _own_files = surch_index::postings::OwnFiles::new();
     use std::os::unix::fs::FileExt;
     use surch_codec::postings_block::{block_directory, encode_postings_blocked};
 

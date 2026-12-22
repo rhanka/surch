@@ -78,15 +78,25 @@ mod source_segment {
         sync::{Arc, Condvar, Mutex, MutexGuard},
     };
 
-    /// Pre-allocation initiale du segment `source.dat`, en octets.
-    /// 64 MiB couvre confortablement plusieurs dizaines de milliers de
-    /// docs deces avant qu'un `posix_fallocate` supplementaire ne soit
-    /// necessaire ; l'append boucle re-fallocate par chunks de 64 MiB
-    /// chaque fois que `next_offset + bytes.len() > fallocated_len` (cf.
-    /// `SourceStore::ensure_capacity`). Choix justifie : sur deces
-    /// 1.36 M docs × ~300 oct/doc serialise = ~400 MiB, soit ~7
-    /// arrondis de 64 MiB ; sur SciFact 5 k docs = un seul.
-    const FALLOCATE_CHUNK: i64 = 64 * 1024 * 1024;
+    use surch_store::persist::{PersistError, SyncFaults};
+
+    /// Lot M6: a growth reserves whole pieces of this size, and at most
+    /// [`LARGEST_STEP`] past the bytes that need it.
+    const RESERVED_PIECE: u64 = 64 << 10;
+    const LARGEST_STEP: u64 = 64 << 20;
+
+    /// The size to reserve for a file that must hold `end` bytes. Nothing is
+    /// reserved for an index that holds nothing; then each growth about doubles
+    /// the file, so that a small index holds little disk and a bulk load grows
+    /// its file rarely: it is the extension of the file at every write that
+    /// costs, not its size.
+    fn reservation(end: u64) -> u64 {
+        (end + end.min(LARGEST_STEP)).next_multiple_of(RESERVED_PIECE)
+    }
+
+    /// Stands for a growth in progress in [`ReservedWrites`]: past every
+    /// offset.
+    const GROWTH: u64 = u64::MAX;
 
     /// `mmap M1` — segment `_source` append-only file-backed, indexe par
     /// `doc_id` interne. `idx[doc_id] = Some((offset, length))` pour
@@ -95,15 +105,20 @@ mod source_segment {
     /// share `Arc<File>` sans verrou applicatif.
     #[derive(Debug)]
     pub(super) struct SourceSegment {
-        file: Arc<File>,
+        /// Opened by the first caller that needs room: an index can then be
+        /// made, and refuse its writes, without a file descriptor left.
+        file: Option<Arc<File>>,
         next_offset: u64,
-        /// Taille deja `posix_fallocate`-ee, en octets. On
-        /// re-fallocate par chunks de 64 MiB chaque fois que la
-        /// prochaine ecriture deborderait. Le but est d'eviter
-        /// l'extension ext4 *par bloc 4 KiB* a chaque `pwrite`,
-        /// remplacee par une extension *par bunch de 64 MiB*. Sur
-        /// deces : 7 fallocate au lieu de 1.36 M extensions.
-        fallocated_len: i64,
+        /// Taille deja `posix_fallocate`-ee, en octets. Le but est
+        /// d'eviter l'extension ext4 *par bloc 4 KiB* a chaque `pwrite`.
+        /// Sur un disque plein, une ecriture sous cette taille a sa place.
+        allocated: u64,
+        /// Test hook: the size past which the disk is full.
+        #[cfg(test)]
+        pub(super) disk_limit: Arc<std::sync::atomic::AtomicU64>,
+        /// Test hook: every `fsync` fails.
+        #[cfg(test)]
+        pub(super) refuse_sync: Arc<std::sync::atomic::AtomicBool>,
         /// Plus grosse taille `next_offset` jamais atteinte depuis la
         /// creation du segment. Pas reset par `reset()` — sert a la
         /// gauge `surch_index_disk_segment_peak_bytes` (axe #19) pour
@@ -127,36 +142,51 @@ mod source_segment {
             // filesystem as the index directories, so persisting links the
             // file instead of copying it).
             let path = surch_index::postings::spill_dir().join(format!("surch-source-{id}.dat"));
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&path)
-                .expect("failed to create surch source store tempfile");
-            let mut store = Self {
-                file: Arc::new(file),
+            Self {
+                file: None,
                 next_offset: 0,
-                fallocated_len: 0,
+                allocated: 0,
+                #[cfg(test)]
+                disk_limit: Arc::new(u64::MAX.into()),
+                #[cfg(test)]
+                refuse_sync: Arc::default(),
                 peak_offset: 0,
                 reserved: Arc::default(),
                 path,
                 persistent: false,
-            };
-            store.fallocated_len = FALLOCATE_CHUNK;
-            fallocate(&store.file, FALLOCATE_CHUNK);
-            store
+            }
         }
     }
 
     impl SourceSegment {
+        /// Create the file, unless it is there. It never empties one: bytes
+        /// have a place only in a file, and the new one must not exist.
+        pub(super) fn open(&mut self) -> std::io::Result<()> {
+            if self.file.is_none() {
+                let mut options = OpenOptions::new();
+                options.read(true).write(true).create_new(true);
+                self.file = Some(Arc::new(options.open(&self.path)?));
+            }
+            Ok(())
+        }
+
+        /// The file. A segment without one holds no byte.
+        fn file(&self) -> std::io::Result<&Arc<File>> {
+            let missing = || std::io::Error::from(std::io::ErrorKind::NotFound);
+            self.file.as_ref().ok_or_else(missing)
+        }
+
         // The scroll only reads the append-only prefix. The writer retains
         // sole responsibility for unlinking its path.
         pub(super) fn pin(&self) -> Self {
             Self {
                 file: self.file.clone(),
                 next_offset: self.next_offset,
-                fallocated_len: self.fallocated_len,
+                allocated: self.allocated,
+                #[cfg(test)]
+                disk_limit: self.disk_limit.clone(),
+                #[cfg(test)]
+                refuse_sync: self.refuse_sync.clone(),
                 peak_offset: self.peak_offset,
                 reserved: self.reserved.clone(),
                 path: self.path.clone(),
@@ -178,9 +208,13 @@ mod source_segment {
             }
             file.set_len(len)?;
             Ok(Self {
-                file: Arc::new(file),
+                file: Some(Arc::new(file)),
                 next_offset: len,
-                fallocated_len: len as i64,
+                allocated: len,
+                #[cfg(test)]
+                disk_limit: Arc::new(u64::MAX.into()),
+                #[cfg(test)]
+                refuse_sync: Arc::default(),
                 peak_offset: len,
                 reserved: Arc::default(),
                 path: path.to_path_buf(),
@@ -192,22 +226,24 @@ mod source_segment {
             &self.path
         }
 
-        /// MVP L6: shrink the file to the written bytes, dropping the
-        /// `posix_fallocate` reserve. The next append re-reserves a fresh
-        /// chunk. While writes are in progress the reserve stays: more of them
-        /// are about to use it.
-        pub(super) fn trim(&mut self) {
-            let reserve = self.fallocated_len > self.next_offset as i64;
-            if !reserve || !self.reserved.lock().is_empty() {
+        /// MVP L6: shrink the file to the written bytes and the `needed`
+        /// ones to come, dropping the rest of the `posix_fallocate` reserve.
+        /// While writes are in progress the reserve stays: more of them are
+        /// about to use it.
+        pub(super) fn trim(&mut self, needed: u64) {
+            let kept = self.next_offset.saturating_add(needed);
+            if self.allocated <= kept || !self.reserved.lock().is_empty() {
                 return;
             }
-            let written = |file: &File| Ok(file.metadata()?.len() >= self.next_offset);
-            match written(&self.file).and_then(|written: bool| match written {
-                true => self.file.set_len(self.next_offset),
-                // `sync` reports it.
-                false => Ok(()),
-            }) {
-                Ok(()) => self.fallocated_len = self.next_offset as i64,
+            let trimmed = self.file().and_then(|file| {
+                match file.metadata()?.len() >= self.next_offset {
+                    true => file.set_len(kept),
+                    // `sync` reports it.
+                    false => Ok(()),
+                }
+            });
+            match trimmed {
+                Ok(()) => self.allocated = kept,
                 Err(error) => tracing::warn!(
                     target: "surch_api::source_store",
                     %error,
@@ -229,86 +265,158 @@ mod source_segment {
         }
 
         /// MVP L6: `fsync` the file, so a committed manifest only ever points
-        /// at durable bytes.
-        pub(super) fn sync(&self) -> std::io::Result<()> {
-            if self.file.metadata()?.len() < self.next_offset {
-                return Err(std::io::ErrorKind::UnexpectedEof.into());
-            }
-            self.file.sync_all()
+        /// at durable bytes. `faults` remembers a failed `fsync`, and no other
+        /// error.
+        pub(super) fn sync(&self, faults: &SyncFaults) -> Result<(), PersistError> {
+            let file = self.whole_file();
+            let file = file.map_err(|error| PersistError::io(&self.path, error))?;
+            faults.note(&self.path, self.fsync(|| file.sync_all()))
         }
 
         /// Send what was written so far to the disk, ahead of [`Self::sync`].
-        pub(super) fn sync_written(&self) -> std::io::Result<()> {
-            self.file.sync_data()
+        pub(super) fn sync_written(&self, faults: &SyncFaults) -> Result<(), PersistError> {
+            let file = self.file();
+            let file = file.map_err(|error| PersistError::io(&self.path, error))?;
+            faults.sync(&self.path, || self.fsync(|| file.sync_data()))
         }
 
+        fn whole_file(&self) -> std::io::Result<&Arc<File>> {
+            let file = self.file()?;
+            match file.metadata()?.len() < self.next_offset {
+                true => Err(std::io::ErrorKind::UnexpectedEof.into()),
+                false => Ok(file),
+            }
+        }
+
+        fn fsync(&self, sync: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
+            #[cfg(test)]
+            if self.refuse_sync.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(std::io::Error::other("no space"));
+            }
+            sync()
+        }
+
+        /// Bytes of the file that are on the disk, written or reserved.
         #[cfg(test)]
-        fn fallocate(&mut self, extra: i64) {
-            self.fallocated_len = self.fallocated_len.saturating_add(extra);
-            fallocate(&self.file, self.fallocated_len);
+        pub(super) fn disk_bytes(&self) -> u64 {
+            use std::os::unix::fs::MetadataExt;
+            let file = self.file.as_ref();
+            file.map_or(0, |file| file.metadata().expect("metadata").blocks() * 512)
+        }
+
+        /// Make sure the next `length` bytes have room on the disk. On an
+        /// error nothing changed: what is stored stays readable, and the
+        /// caller must not store more.
+        pub(super) fn ensure(&mut self, length: u64) -> std::io::Result<()> {
+            let end = self.next_offset.saturating_add(length);
+            if end <= self.allocated {
+                return Ok(());
+            }
+            self.open()?;
+            let file = self.file()?;
+            let grown = self.growth(file, reservation(end)).run().or_else(|_| {
+                // Nearly full: take what is needed and nothing more.
+                self.growth(file, end).run()
+            });
+            self.allocated = self.allocated.max(grown?);
+            Ok(())
+        }
+
+        fn growth(&self, file: &Arc<File>, to: u64) -> Growth {
+            Growth {
+                file: Arc::clone(file),
+                #[cfg(test)]
+                disk_limit: self.disk_limit.clone(),
+                from: self.next_offset,
+                to,
+                reserved: None,
+            }
+        }
+
+        /// The growth to make before [`Self::ensure`] has to: that one holds
+        /// up the other writers, this one runs without holding the store.
+        /// `None` while the room left is comfortable, or another caller makes
+        /// it.
+        pub(super) fn plan_growth(&self, length: u64) -> Option<Growth> {
+            let end = self.next_offset.saturating_add(length);
+            if self.allocated >= end + end.min(LARGEST_STEP) / 2 {
+                return None;
+            }
+            // The first write opens the file.
+            let file = self.file.as_ref()?;
+            let mut reserved = self.reserved.lock();
+            if reserved.contains(&GROWTH) {
+                return None;
+            }
+            reserved.push(GROWTH);
+            let mut growth = self.growth(file, reservation(end));
+            growth.reserved = Some(Arc::clone(&self.reserved));
+            Some(growth)
+        }
+
+        /// A planned growth reached the size `to`.
+        pub(super) fn grown(&mut self, to: u64) {
+            self.allocated = self.allocated.max(to);
         }
 
         /// Append `bytes` au segment, retourne `(offset, length)` pour
         /// stocker dans le `BTreeMap<Arc<str>, SourceBlob>`.
-        pub(super) fn append(&mut self, bytes: &[u8]) -> (u64, u32) {
-            let (offset, grow_to) = self.advance(bytes.len());
-            write_at(&self.file, bytes, offset, grow_to);
-            (offset, bytes.len() as u32)
+        pub(super) fn append(&mut self, bytes: &[u8]) -> std::io::Result<(u64, u32)> {
+            self.ensure(bytes.len() as u64)?;
+            self.file()?.write_all_at(bytes, self.next_offset)?;
+            Ok((self.advance(bytes.len()), bytes.len() as u32))
         }
 
         /// Lot M3: give `bytes` their place in the segment, to be written by
-        /// [`ReservedWrite::run`] without holding the store: growing the file
-        /// or writing to it can wait for the disk.
-        pub(super) fn reserve(&mut self, bytes: Vec<u8>) -> (u64, ReservedWrite) {
-            let (offset, grow_to) = self.advance(bytes.len());
+        /// [`ReservedWrite::run`] without holding the store: writing can wait
+        /// for the disk. Fails if nobody made room for them.
+        pub(super) fn reserve(&mut self, bytes: Vec<u8>) -> std::io::Result<(u64, ReservedWrite)> {
+            let file = Arc::clone(self.file()?);
+            let offset = self.advance(bytes.len());
             self.reserved.lock().push(offset);
             let write = ReservedWrite {
-                file: Arc::clone(&self.file),
+                file,
                 reserved: Arc::clone(&self.reserved),
+                #[cfg(test)]
+                disk_limit: self.disk_limit.clone(),
                 bytes,
                 offset,
-                grow_to,
             };
-            (offset, write)
+            Ok((offset, write))
         }
 
-        /// The offset of the next `length` bytes, and the size the file must
-        /// be allocated to first, if it has to grow.
-        fn advance(&mut self, length: usize) -> (u64, Option<i64>) {
+        /// The offset of the next `length` bytes.
+        fn advance(&mut self, length: usize) -> u64 {
             let offset = self.next_offset;
             self.next_offset = offset.saturating_add(length as u64);
             self.peak_offset = self.peak_offset.max(self.next_offset);
-            let missing = self.next_offset as i64 - self.fallocated_len;
-            if missing <= 0 {
-                return (offset, None);
-            }
-            let chunks = (missing + FALLOCATE_CHUNK - 1) / FALLOCATE_CHUNK;
-            self.fallocated_len += chunks * FALLOCATE_CHUNK;
-            (offset, Some(self.fallocated_len))
+            offset
         }
 
         /// Read `length` bytes at `offset` via `pread`. Concurrent-safe
         /// (no lock applicatif), share `Arc<File>` entre threads.
         pub(super) fn read(&self, offset: u64, length: u32) -> Vec<u8> {
             let mut buf = vec![0u8; length as usize];
-            self.file
-                .read_exact_at(&mut buf, offset)
+            self.file()
+                .and_then(|file| file.read_exact_at(&mut buf, offset))
                 .expect("source store segment file should accept positional read");
             buf
         }
 
-        /// Reset le segment a vide : truncate le fichier a 0, re-fallocate
-        /// le chunk initial. Appele par `compact_after_refresh` une
+        /// Reset le segment a vide : truncate le fichier a 0. Appele par `compact_after_refresh` une
         /// fois que TOUS les `SourceBlob::OnDisk` ont ete migres en
         /// `Compressed` — les bytes du segment sont alors orphelins
         /// (plus reference par aucun slot `documents`).
         #[cfg(test)]
         pub(super) fn reset(&mut self) {
-            if Arc::strong_count(&self.file) > 1 {
+            let Some(file) = &self.file else {
+                return;
+            };
+            if Arc::strong_count(file) > 1 {
                 *self = Self::default();
                 return;
             }
-            if let Err(err) = self.file.set_len(0) {
+            if let Err(err) = file.set_len(0) {
                 tracing::warn!(
                     target: "surch_api::source_store",
                     ?err,
@@ -317,8 +425,7 @@ mod source_segment {
                 return;
             }
             self.next_offset = 0;
-            self.fallocated_len = 0;
-            self.fallocate(FALLOCATE_CHUNK);
+            self.allocated = 0;
         }
 
         /// Taille on-disk effective du segment (bytes ecrits, hors
@@ -346,6 +453,15 @@ mod source_segment {
     }
 
     impl ReservedWrites {
+        fn remove(&self, offset: u64) {
+            let mut offsets = self.lock();
+            if let Some(at) = offsets.iter().position(|&known| known == offset) {
+                offsets.swap_remove(at);
+            }
+            drop(offsets);
+            self.done.notify_all();
+        }
+
         /// A list of numbers, valid whatever its last holder was doing.
         fn lock(&self) -> MutexGuard<'_, Vec<u64>> {
             self.offsets
@@ -358,53 +474,93 @@ mod source_segment {
     pub(super) struct ReservedWrite {
         file: Arc<File>,
         reserved: Arc<ReservedWrites>,
+        #[cfg(test)]
+        disk_limit: Arc<std::sync::atomic::AtomicU64>,
         bytes: Vec<u8>,
         offset: u64,
-        grow_to: Option<i64>,
     }
 
     impl ReservedWrite {
-        pub(super) fn run(self) {
-            write_at(&self.file, &self.bytes, self.offset, self.grow_to);
+        pub(super) fn run(self) -> std::io::Result<()> {
+            #[cfg(test)]
+            check_limit(&self.disk_limit, self.offset + self.bytes.len() as u64)?;
+            self.file.write_all_at(&self.bytes, self.offset)
         }
     }
 
     impl Drop for ReservedWrite {
         fn drop(&mut self) {
-            let mut offsets = self.reserved.lock();
-            if let Some(at) = offsets.iter().position(|&offset| offset == self.offset) {
-                offsets.swap_remove(at);
+            self.reserved.remove(self.offset);
+        }
+    }
+
+    /// Room to reserve on the disk for bytes that are not written yet.
+    pub(super) struct Growth {
+        file: Arc<File>,
+        #[cfg(test)]
+        disk_limit: Arc<std::sync::atomic::AtomicU64>,
+        from: u64,
+        to: u64,
+        /// Holds [`GROWTH`] until the growth is dropped.
+        reserved: Option<Arc<ReservedWrites>>,
+    }
+
+    impl Growth {
+        /// Returns the size reached.
+        pub(super) fn run(&self) -> std::io::Result<u64> {
+            #[cfg(test)]
+            check_limit(&self.disk_limit, self.to)?;
+            fallocate(&self.file, self.from, self.to)?;
+            Ok(self.to)
+        }
+    }
+
+    impl Drop for Growth {
+        fn drop(&mut self) {
+            if let Some(reserved) = &self.reserved {
+                reserved.remove(GROWTH);
             }
-            drop(offsets);
-            self.reserved.done.notify_all();
         }
     }
 
-    fn write_at(file: &File, bytes: &[u8], offset: u64, grow_to: Option<i64>) {
-        if let Some(length) = grow_to {
-            fallocate(file, length);
+    #[cfg(test)]
+    fn check_limit(limit: &std::sync::atomic::AtomicU64, end: u64) -> std::io::Result<()> {
+        match end > limit.load(std::sync::atomic::Ordering::Relaxed) {
+            true => Err(std::io::Error::from_raw_os_error(libc::ENOSPC)),
+            false => Ok(()),
         }
-        file.write_all_at(bytes, offset)
-            .expect("source store segment file should accept positional write");
     }
 
-    /// `posix_fallocate(fd, 0, new_len)` via l'appel direct
-    /// `libc::posix_fallocate`. Pas d'erreur fatale si le syscall echoue
-    /// (ENOSPC, EINVAL) — on log seulement, le fichier garde sa taille
-    /// courante et chaque `pwrite` retombera sur l'extension ext4 classique.
+    /// `posix_fallocate` of the bytes `from..to`, which are not written yet.
+    /// A file system that cannot do it is no error: each write then extends the
+    /// file. A full disk is then seen by the write of a block, after its
+    /// documents were acknowledged: they stay in memory and commits fail.
     #[allow(unsafe_code)]
-    fn fallocate(file: &File, new_len: i64) {
-        // SAFETY: `file.as_raw_fd()` est valide pendant la vie de `file` ;
-        // `posix_fallocate` ne touche pas les bytes (zero-fill mais a la
-        // longueur, pas du contenu) ; les arguments sont des entiers positifs.
-        let ret = unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, new_len) };
-        if ret != 0 {
-            tracing::warn!(
-                target: "surch_api::source_store",
-                errno = ret,
-                new_len,
-                "posix_fallocate failed; falling back to per-pwrite ext4 expansion (mmap M1.1 timeout risk)"
-            );
+    fn fallocate(file: &File, from: u64, to: u64) -> std::io::Result<()> {
+        let out_of_range = |_| std::io::Error::from(std::io::ErrorKind::FileTooLarge);
+        let start = i64::try_from(from).map_err(out_of_range)?;
+        let length = i64::try_from(to - from).map_err(out_of_range)?;
+        loop {
+            // SAFETY: `file.as_raw_fd()` est valide pendant la vie de `file` ;
+            // `posix_fallocate` ne touche pas les bytes (zero-fill mais a la
+            // longueur, pas du contenu) ; les arguments sont des entiers positifs.
+            let errno = unsafe { libc::posix_fallocate(file.as_raw_fd(), start, length) };
+            return match errno {
+                0 => Ok(()),
+                libc::EINVAL | libc::EOPNOTSUPP => {
+                    static WARNED: std::sync::Once = std::sync::Once::new();
+                    WARNED.call_once(|| {
+                        tracing::warn!(
+                            errno,
+                            "this file system reserves no disk space: when it is full, \
+                             acknowledged documents may be impossible to commit"
+                        );
+                    });
+                    Ok(())
+                }
+                libc::EINTR => continue,
+                errno => Err(std::io::Error::from_raw_os_error(errno)),
+            };
         }
     }
 
@@ -423,10 +579,22 @@ mod source_segment {
 /// posix_fallocate`.
 #[cfg(not(target_os = "linux"))]
 mod source_segment {
+    use surch_store::persist::{PersistError, SyncFaults};
+
     pub(super) struct ReservedWrite;
 
     impl ReservedWrite {
-        pub(super) fn run(self) {}
+        pub(super) fn run(self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    pub(super) struct Growth;
+
+    impl Growth {
+        pub(super) fn run(&self) -> std::io::Result<u64> {
+            Ok(0)
+        }
     }
 
     #[derive(Debug, Default)]
@@ -453,29 +621,48 @@ mod source_segment {
             std::path::Path::new("")
         }
 
-        pub(super) fn trim(&mut self) {}
-
-        pub(super) fn wait_written(&self) {}
-
-        pub(super) fn sync_written(&self) -> std::io::Result<()> {
+        pub(super) fn open(&mut self) -> std::io::Result<()> {
             Ok(())
         }
 
-        pub(super) fn sync(&self) -> std::io::Result<()> {
-            Err(std::io::Error::new(
+        pub(super) fn trim(&mut self, _needed: u64) {}
+
+        pub(super) fn ensure(&mut self, _length: u64) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        pub(super) fn plan_growth(&self, _length: u64) -> Option<Growth> {
+            None
+        }
+
+        pub(super) fn grown(&mut self, _to: u64) {}
+
+        pub(super) fn wait_written(&self) {}
+
+        pub(super) fn sync_written(&self, _faults: &SyncFaults) -> Result<(), PersistError> {
+            Ok(())
+        }
+
+        pub(super) fn sync(&self, _faults: &SyncFaults) -> Result<(), PersistError> {
+            let error = std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "SURCH_DATA_DIR requires Linux",
-            ))
+            );
+            Err(PersistError::io(self.path(), error))
         }
 
-        pub(super) fn append(&mut self, bytes: &[u8]) -> (u64, u32) {
+        pub(super) fn append(&mut self, bytes: &[u8]) -> std::io::Result<(u64, u32)> {
+            Ok((self.push(bytes), bytes.len() as u32))
+        }
+
+        pub(super) fn reserve(&mut self, bytes: Vec<u8>) -> std::io::Result<(u64, ReservedWrite)> {
+            Ok((self.push(&bytes), ReservedWrite))
+        }
+
+        fn push(&mut self, bytes: &[u8]) -> u64 {
             let offset = self.buf.len() as u64;
             std::sync::Arc::make_mut(&mut self.buf).extend_from_slice(bytes);
-            (offset, bytes.len() as u32)
-        }
-
-        pub(super) fn reserve(&mut self, bytes: Vec<u8>) -> (u64, ReservedWrite) {
-            (self.append(&bytes).0, ReservedWrite)
+            offset
         }
 
         pub(super) fn read(&self, offset: u64, length: u32) -> Vec<u8> {
@@ -729,6 +916,10 @@ struct SourceStore {
     /// adressable IMMEDIATEMENT, avant meme que le bloc soit compresse et
     /// ecrit — c'est ce qui evite toute reprise de slot apres coup.
     pending: Vec<u8>,
+    /// Raw bytes of `full` and `pending` that have no place in the file yet.
+    /// A document is only accepted if the disk has room for them all, so that
+    /// no block of accepted documents finds the disk full.
+    unplaced: u64,
     epoch: u64,
 }
 
@@ -739,6 +930,7 @@ impl Default for SourceStore {
             blocks: BlockDirectory::default(),
             full: Default::default(),
             pending: Vec::new(),
+            unplaced: 0,
             epoch: next_source_store_epoch(),
         }
     }
@@ -771,6 +963,7 @@ impl SourceStore {
             blocks: self.blocks.clone(),
             full: self.full.clone(),
             pending: self.pending.clone(),
+            unplaced: self.unplaced,
             epoch: self.epoch,
         }
     }
@@ -782,6 +975,7 @@ impl SourceStore {
             blocks: self.blocks.clone(),
             full: Default::default(),
             pending: Vec::new(),
+            unplaced: 0,
             epoch: self.epoch,
         }
     }
@@ -795,14 +989,30 @@ impl SourceStore {
             blocks: BlockDirectory::from_entries(&blocks),
             full: Default::default(),
             pending: Vec::new(),
+            unplaced: 0,
             epoch: next_source_store_epoch(),
         })
     }
 
     /// Append d'octets OPAQUES (codecs `raw` / zstd par-doc). Inchange
     /// depuis `mmap M1`.
-    fn append(&mut self, bytes: &[u8]) -> (u64, u32) {
+    fn append(&mut self, bytes: &[u8]) -> std::io::Result<(u64, u32)> {
         self.segment.append(bytes)
+    }
+
+    /// Room `raw` more bytes take in the file with those that wait for
+    /// their place, at most: zstd adds little to what it cannot compress.
+    fn room_for(&self, raw: u64) -> u64 {
+        match self.unplaced + raw {
+            0 => 0,
+            raw => raw + raw / 64 + 1024,
+        }
+    }
+
+    /// Give back the disk space reserved past what is stored.
+    fn trim(&mut self) {
+        let needed = self.room_for(0);
+        self.segment.trim(needed);
     }
 
     /// `pread` d'octets OPAQUES (codecs `raw` / zstd par-doc).
@@ -817,6 +1027,7 @@ impl SourceStore {
         self.full.clear();
         self.pending.clear();
         self.pending.shrink_to_fit();
+        self.unplaced = 0;
         // Nouvelle epoque : les `block_id` repartent de 0 sur un contenu
         // DIFFERENT, toute entree de cache portant l'ancienne epoque
         // devient donc inatteignable (et non « fausse »).
@@ -842,8 +1053,12 @@ impl SourceStore {
     /// strictement MOINS de syscalls et de contextes zstd que le chemin
     /// par-document qu'il remplace.
     ///
-    /// A full block is left to [`Self::claim_full_blocks`].
-    fn append_block_doc_deferred(&mut self, raw: &[u8]) -> u64 {
+    /// A full block is left to [`Self::claim_full_blocks`]. Refuses a document
+    /// its disk has no room for.
+    fn append_block_doc_deferred(&mut self, raw: &[u8]) -> std::io::Result<u64> {
+        let room = self.room_for(raw.len() as u64);
+        self.segment.ensure(room)?;
+        self.unplaced += raw.len() as u64;
         let block_id = (self.blocks.len() + self.full.len()) as u64;
         let intra_offset = self.pending.len() as u32;
         let locator = pack_block_locator(block_id, intra_offset);
@@ -851,17 +1066,17 @@ impl SourceStore {
         if self.pending.len() >= SOURCE_BLOCK_TARGET_BYTES {
             self.close_pending_block();
         }
-        locator
+        Ok(locator)
     }
 
     /// Scelle le bloc en cours : compression zstd + UN `pwrite` + une
     /// entree de repertoire. No-op si le tampon est vide (donc idempotent,
     /// et appelable a chaque `densify` sans condition).
-    fn flush_pending_block(&mut self) {
+    fn flush_pending_block(&mut self) -> std::io::Result<()> {
         if !self.pending.is_empty() {
             self.close_pending_block();
         }
-        self.seal_full_blocks();
+        self.seal_full_blocks()
     }
 
     fn close_pending_block(&mut self) {
@@ -873,8 +1088,9 @@ impl SourceStore {
         });
     }
 
-    /// Compress and write every full block, claimed or not.
-    fn seal_full_blocks(&mut self) {
+    /// Compress and write every full block, claimed or not. On an error they
+    /// all stay in memory, for the next attempt.
+    fn seal_full_blocks(&mut self) -> std::io::Result<()> {
         let first = self.blocks.len() as u64;
         let raw = (first..).zip(&self.full).filter_map(|(id, block)| {
             let FullBlock::Raw { raw, .. } = block else {
@@ -884,12 +1100,27 @@ impl SourceStore {
         });
         let raw: Vec<_> = raw.collect();
         if raw.is_empty() {
-            return;
+            return Ok(());
         }
         let sealed = SealedBlocks::compress(raw);
-        let (offset, write) = self.segment.reserve(sealed.bytes);
-        write.run();
+        self.segment.ensure(sealed.bytes.len() as u64)?;
+        let (offset, write) = self.segment.reserve(sealed.bytes)?;
+        write.run()?;
         self.install_blocks(offset, sealed.blocks);
+        Ok(())
+    }
+
+    /// The write of claimed blocks failed: somebody else may try.
+    fn release_blocks(&mut self, blocks: &[(u64, u32)]) {
+        let first = self.blocks.len() as u64;
+        for &(id, _) in blocks {
+            let at = id.checked_sub(first);
+            if let Some(FullBlock::Raw { claimed, .. }) =
+                at.and_then(|at| self.full.get_mut(at as usize))
+            {
+                *claimed = false;
+            }
+        }
     }
 
     /// The full blocks nobody compresses yet. The caller compresses and
@@ -915,7 +1146,8 @@ impl SourceStore {
         for (id, length) in blocks {
             let at = id.checked_sub(self.blocks.len() as u64);
             if let Some(block) = at.and_then(|at| self.full.get_mut(at as usize)) {
-                if matches!(block, FullBlock::Raw { .. }) {
+                if let FullBlock::Raw { raw, .. } = block {
+                    self.unplaced -= raw.len() as u64;
                     *block = FullBlock::Sealed(pack_block_dir_entry(offset, length));
                 }
             }
@@ -1185,21 +1417,21 @@ fn store_source_bytes(
     serialized: &[u8],
     mode: SourceWriteMode,
 ) -> SourceBlob {
-    let blob = store_source_deferred(store, serialized, mode);
-    store.seal_full_blocks();
+    let blob = store_source_deferred(store, serialized, mode).expect("room for a document");
+    store.seal_full_blocks().expect("a written block");
     blob
 }
 
 /// [`store_source_bytes`], but a block it fills is left for
-/// [`SourceStore::claim_full_blocks`].
+/// [`SourceStore::claim_full_blocks`]. On an error nothing is stored.
 fn store_source_deferred(
     store: &mut SourceStore,
     serialized: &[u8],
     mode: SourceWriteMode,
-) -> SourceBlob {
-    match mode {
+) -> std::io::Result<SourceBlob> {
+    Ok(match mode {
         SourceWriteMode::Raw => {
-            let (offset, length) = store.append(serialized);
+            let (offset, length) = store.append(serialized)?;
             SourceBlob::OnDisk {
                 offset,
                 length,
@@ -1208,7 +1440,7 @@ fn store_source_deferred(
         }
         SourceWriteMode::ZstdPerDoc => {
             let compressed = SourceBlob::encode_zstd(serialized);
-            let (offset, length) = store.append(&compressed);
+            let (offset, length) = store.append(&compressed)?;
             SourceBlob::OnDisk {
                 offset,
                 length,
@@ -1216,14 +1448,14 @@ fn store_source_deferred(
             }
         }
         SourceWriteMode::ZstdBlock => {
-            let locator = store.append_block_doc_deferred(serialized);
+            let locator = store.append_block_doc_deferred(serialized)?;
             SourceBlob::OnDisk {
                 offset: locator,
                 length: serialized.len() as u32,
                 codec: SOURCE_CODEC_BLOCK,
             }
         }
-    }
+    })
 }
 
 /// Flag `SURCH_SOURCE_FETCH_PARALLEL` : lu UNE FOIS par process, comme
@@ -1845,6 +2077,10 @@ mod write_history;
 pub(crate) use write_history::set_test_now_ms;
 pub use write_history::DocumentRevision;
 use write_history::WriteHistory;
+#[path = "state_background.rs"]
+mod background;
+#[path = "state_closing.rs"]
+mod closing;
 #[path = "state_commit.rs"]
 mod commit;
 pub(crate) use commit::IdMapsKey;
@@ -1861,6 +2097,8 @@ mod merge_lane;
 mod refresh_policy;
 #[path = "state_sync_lane.rs"]
 mod sync_lane;
+#[path = "state_write_buffers.rs"]
+mod write_buffers;
 pub(crate) use refresh_policy::{AwaitedWrites, RefreshPolicy, REFRESH_INTERVAL};
 
 use crate::persist::{
@@ -1874,7 +2112,7 @@ use crate::stats::{
 };
 use crate::topn::TopN;
 use surch_store::persist::{
-    fsync_dir, full_verification_enabled, hash_file_range, link_or_copy, open_framed_file,
+    fsync_open_dir, full_verification_enabled, hash_file_range, link_or_copy, open_framed_file,
     write_framed_file, FramedReader, FramedWriter, PersistError, SyncFaults,
 };
 
@@ -2085,6 +2323,9 @@ static WRITE_LOCK_HOLDS: HoldStats = HoldStats::new();
 /// sequencer.
 static GATE_WAITS: HoldStats = HoldStats::new();
 static SEQUENCER_HOLDS: HoldStats = HoldStats::new();
+/// Partial updates done under the sequencer though their batch was prepared:
+/// their document was replaced meanwhile, or by an earlier item of the batch.
+static UPDATES_REDONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Every publish section, entry to exit under the store write lock: install,
 /// merges, and the densify that may follow.
 static PUBLISH_HOLDS: HoldStats = HoldStats::new();
@@ -2215,6 +2456,9 @@ pub struct BulkPerfCounters {
     pub gate_waits: HoldSnapshot,
     /// Sequencer holds, one per chunk of a batch.
     pub sequencer_holds: HoldSnapshot,
+    /// Partial updates done under the sequencer though their batch was
+    /// prepared.
+    pub updates_redone: u64,
     /// Publish sections, entry to exit under the store write lock. Seals and
     /// history replays run before them, off that lock.
     pub publish_holds: HoldSnapshot,
@@ -2255,6 +2499,8 @@ pub(crate) struct IndexGaugeSnapshot {
 /// Shared in-memory API state used by API handlers.
 #[derive(Clone)]
 pub struct AppState {
+    /// See [`closing`]. First, to be dropped first.
+    ownership: closing::Ownership,
     #[cfg(test)]
     pub(crate) before_cache_put: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
@@ -2273,6 +2519,10 @@ pub struct AppState {
     /// is emitted. Carried by the state rather than read from a process
     /// global so a test can run both modes in parallel.
     phase_metrics: bool,
+    /// The threads that seal, merge and fold.
+    background: Arc<background::Background>,
+    /// See [`write_buffers`].
+    indexing_budget: u64,
     /// Server-side state backing `_search?scroll=…` and
     /// `POST /_search/scroll`. Shared across handlers.
     pub scroll_table: Arc<ScrollTable>,
@@ -2281,6 +2531,7 @@ pub struct AppState {
 impl Default for AppState {
     fn default() -> Self {
         Self {
+            ownership: closing::Ownership::new(),
             store: Arc::default(),
             catalog: Arc::default(),
             search_cache: Arc::default(),
@@ -2293,6 +2544,8 @@ impl Default for AppState {
             search_executor: Arc::default(),
             bounded_search: false,
             phase_metrics: phase_metrics_enabled(),
+            background: background::Background::shared(),
+            indexing_budget: write_buffers::indexing_budget(),
             elastic_product_compat: crate::elastic_product_compat_enabled(),
             scroll_table: Arc::default(),
         }
@@ -2692,7 +2945,11 @@ impl DenseIdMaps {
 /// file by `pread` instead of decoding them into the heap. `1` = on; any
 /// other value or no variable = off (the historical heap decode).
 /// Read at each reopen (not a hot path).
-fn idmap_disk_enabled() -> bool {
+///
+/// A file of at most [`SMALL_TABLES`] bytes is decoded all the same: read by
+/// `pread`, it would stay open, and a server may hold thousands of small
+/// indices.
+fn idmap_disk_enabled(bytes: u64) -> bool {
     if !cfg!(unix) {
         return false;
     }
@@ -2701,18 +2958,23 @@ fn idmap_disk_enabled() -> bool {
         2 => return true,
         _ => {}
     }
-    std::env::var("SURCH_IDMAP_DISK")
-        .ok()
-        .is_some_and(|value| value.trim() == "1")
+    bytes > SMALL_TABLES
+        && std::env::var("SURCH_IDMAP_DISK")
+            .ok()
+            .is_some_and(|value| value.trim() == "1")
 }
+
+/// Up to this size, the tables of a reopened index are read into the heap.
+const SMALL_TABLES: u64 = 256 << 10;
 
 /// `0` = follow `SURCH_IDMAP_DISK`, `1` = off, `2` = on.
 static IDMAP_DISK_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Memory lot M3: whether a reopened index leaves its `index_prefixes`
 /// postings in its meta file and reads them per query (`SURCH_PREFIX_DISK=1`)
-/// instead of decoding them into the heap. Read at each reopen.
-fn prefix_disk_enabled() -> bool {
+/// instead of decoding them into the heap. Read at each reopen; small files as
+/// in [`idmap_disk_enabled`].
+fn prefix_disk_enabled(bytes: u64) -> bool {
     if !cfg!(unix) {
         return false;
     }
@@ -2721,9 +2983,10 @@ fn prefix_disk_enabled() -> bool {
         2 => return true,
         _ => {}
     }
-    std::env::var("SURCH_PREFIX_DISK")
-        .ok()
-        .is_some_and(|value| value.trim() == "1")
+    bytes > SMALL_TABLES
+        && std::env::var("SURCH_PREFIX_DISK")
+            .ok()
+            .is_some_and(|value| value.trim() == "1")
 }
 
 /// `0` = follow `SURCH_PREFIX_DISK`, `1` = off, `2` = on.
@@ -3271,6 +3534,7 @@ mod source_block_store_tests {
             for i in from..from + 500 {
                 let payload = doc(i);
                 let blob = store_source_deferred(store, &payload, SourceWriteMode::ZstdBlock);
+                let blob = blob.expect("room for a document");
                 written.push((blob, payload));
             }
             written.clone()
@@ -3291,8 +3555,8 @@ mod source_block_store_tests {
 
         let write = |store: &mut SourceStore, claimed| {
             let sealed = SealedBlocks::compress(claimed);
-            let (offset, write) = store.segment.reserve(sealed.bytes);
-            write.run();
+            let (offset, write) = store.segment.reserve(sealed.bytes).expect("room");
+            write.run().expect("a written block");
             store.install_blocks(offset, sealed.blocks);
         };
         write(&mut store, second);
@@ -3301,13 +3565,13 @@ mod source_block_store_tests {
         check(&partial, &seen, "second half written");
 
         // A flush seals what is still claimed; the late install is ignored.
-        store.flush_pending_block();
+        store.flush_pending_block().unwrap();
         let blocks = store.blocks.to_vec();
         assert_eq!(store.unwritten_blocks(), 0);
         write(&mut store, first);
         assert_eq!(store.blocks.to_vec(), blocks);
         let all = fill(&mut store, 1_000);
-        store.flush_pending_block();
+        store.flush_pending_block().unwrap();
         check(&store, &all, "everything written");
         check(&raw, &seen, "pinned before the writes");
         check(&partial, &seen, "pinned between the writes");
@@ -3326,9 +3590,9 @@ mod source_block_store_tests {
             let payload = doc(i);
             written.push((write(&mut store, &payload, mode), payload));
         }
-        store.flush_pending_block();
-        store.segment.trim();
-        store.segment.sync().expect("fsync");
+        store.flush_pending_block().unwrap();
+        store.trim();
+        store.segment.sync(&Default::default()).expect("fsync");
         let len = store.bytes_written();
         let persisted = store.segment.path().with_extension("persisted");
         std::fs::hard_link(store.segment.path(), &persisted).expect("link");
@@ -3340,7 +3604,7 @@ mod source_block_store_tests {
             assert_reads_back(&reopened, blob, payload, &format!("doc {i}"));
         }
         let extra = write(&mut reopened, &doc(9_999), SourceWriteMode::ZstdBlock);
-        reopened.flush_pending_block();
+        reopened.flush_pending_block().unwrap();
         assert_reads_back(&reopened, &extra, &doc(9_999), "append after reopen");
         assert!(reopened.bytes_written() > len);
         drop(reopened);
@@ -3411,7 +3675,7 @@ mod source_block_store_tests {
         // Bloc PARTIEL en queue, DETERMINISTE : on scelle tout ce qui
         // precede puis on ecrit un unique document — le tampon ne peut
         // alors ni etre vide ni avoir declenche un scellement.
-        store.flush_pending_block();
+        store.flush_pending_block().unwrap();
         let tail = doc(999_999);
         let blob_tail = write(&mut store, &tail, SourceWriteMode::ZstdBlock);
         assert!(
@@ -3544,8 +3808,8 @@ mod source_block_store_tests {
             .iter()
             .map(|p| write(&mut store, p, SourceWriteMode::ZstdBlock))
             .collect();
-        store.flush_pending_block();
-        store.flush_pending_block(); // idempotent : ne cree pas un bloc vide
+        store.flush_pending_block().unwrap();
+        store.flush_pending_block().unwrap(); // idempotent : ne cree pas un bloc vide
         assert_eq!(store.blocks.len(), 1);
         assert!(store.pending.is_empty());
         assert!(store.bytes_written() > 0);
@@ -4547,7 +4811,7 @@ impl InMemoryIndex {
         // (`surch_index_disk_segment_bytes`) resteraient a 0 alors que les
         // documents existent. Idempotent et O(bloc courant) : sans effet
         // quand le tampon est vide, donc pose AVANT le retour anticipe.
-        self.writer.source_mut().flush_pending_block();
+        self.writer.flush_pending_source()?;
         if self.published_layers.is_empty() && self.dead.is_empty() {
             return Ok(());
         }
@@ -6649,6 +6913,11 @@ pub enum DocumentWriteError {
     },
     DocumentMissing,
     IndexMissing,
+    /// The `_source` could not be stored, usually on a full disk. Nothing of
+    /// the write was applied.
+    Storage {
+        reason: String,
+    },
 }
 
 impl DocumentWriteError {
@@ -6689,6 +6958,11 @@ impl DocumentWriteError {
                 "index_not_found_exception",
                 404,
                 format!("no such index [{index}]"),
+            ),
+            Self::Storage { reason } => (
+                "i_o_exception",
+                500,
+                format!("[{id}]: could not store the document: {reason}"),
             ),
         }
     }
@@ -7445,6 +7719,7 @@ impl AppState {
             write_lock_holds: WRITE_LOCK_HOLDS.snapshot(),
             gate_waits: GATE_WAITS.snapshot(),
             sequencer_holds: SEQUENCER_HOLDS.snapshot(),
+            updates_redone: UPDATES_REDONE.load(Relaxed),
             publish_holds: PUBLISH_HOLDS.snapshot(),
             publish_seals: PUBLISH_SEALS.snapshot(),
             publish_replays: PUBLISH_REPLAYS.snapshot(),
@@ -7469,6 +7744,7 @@ impl AppState {
         REBUILD_INDEX_NS.store(0, Relaxed);
         PUBLICATIONS.store(0, Relaxed);
         PUBLICATIONS_NS.store(0, Relaxed);
+        UPDATES_REDONE.store(0, Relaxed);
         DENSIFY_FIRINGS.store(0, Relaxed);
         DENSIFY_NS.store(0, Relaxed);
         for stats in [
@@ -7552,6 +7828,29 @@ impl AppState {
     pub fn ensure_terms_ready(&self, index: &str) {
         if !self.reads_published_only(index) {
             self.publish_now(index);
+        }
+    }
+
+    /// The memory gauges of `index` miss a write: whoever reads them next has
+    /// them computed.
+    pub(crate) fn note_stale_gauges(&self, index: &str) {
+        if let Some(writer) = self.writer_of(index) {
+            writer.gauges.note();
+        }
+    }
+
+    /// Compute the memory gauges that miss a write. Reads every document of the
+    /// indices concerned.
+    pub(crate) fn refresh_stale_gauges(&self) {
+        for index in self.index_names() {
+            let Some(writer) = self.writer_of(&index) else {
+                continue;
+            };
+            if writer.gauges.take() {
+                let started = Instant::now();
+                refresh_memory_gauges(self, &index);
+                writer.gauges.computed_in(started.elapsed());
+            }
         }
     }
 
@@ -10669,7 +10968,7 @@ impl InMemoryIndex {
         // Memory lot M3: under `SURCH_PREFIX_DISK=1` the prefix postings stay
         // in this meta file, read per query.
         let meta_path = dir.join(&manifest.meta.name);
-        let prefix_file = prefix_disk_enabled().then_some(meta_path.as_path());
+        let prefix_file = prefix_disk_enabled(meta.remaining()).then_some(meta_path.as_path());
         let (document_index, segment_cache) =
             DocumentIndex::open_persisted_with(dir, &manifest.segments, &mut meta, prefix_file)?;
         let value_kinds = if has_kinds {
@@ -10708,7 +11007,7 @@ impl InMemoryIndex {
                 _ => offset.saturating_add(u64::from(length)) <= manifest.source_len,
             },
         };
-        let decoded = if idmap_disk_enabled() {
+        let decoded = if idmap_disk_enabled(ids.remaining()) {
             decode_id_maps_on_disk(&mut ids, &ids_path, next_doc_id, &slot_in_bounds)?
         } else {
             decode_id_maps_in_heap(&mut ids, next_doc_id, &slot_in_bounds)?
@@ -11303,14 +11602,17 @@ impl AppState {
             #[cfg(test)]
             crash_at("intent");
             let opened = (|| {
+                let parent = staging.parent().expect("staging parent");
+                let parent_dir =
+                    std::fs::File::open(parent).map_err(|error| PersistError::io(parent, error))?;
                 std::fs::rename(&staging, &final_dir)
                     .map_err(|error| PersistError::io(&final_dir, error))?;
                 #[cfg(test)]
                 crash_at("renamed");
                 #[cfg(test)]
                 publication_tests::probe(self);
-                fsync_dir(&data_dir.indices_dir())?;
-                fsync_dir(staging.parent().expect("staging parent"))?;
+                data_dir.sync_indices()?;
+                fsync_open_dir(parent, &parent_dir)?;
                 #[cfg(test)]
                 crash_at("synced");
                 #[cfg(test)]
@@ -12294,7 +12596,7 @@ mod write_store_for_tests {
 
     #[test]
     fn scroll_append_persists_both_prefix_layers_and_dense_chunks() {
-        let dir = std::env::temp_dir().join(format!("scroll-append-{}", uuid::Uuid::new_v4()));
+        let dir = crate::test_scratch::Scratch::new("scroll-append");
         {
             let app = AppState::open_with_data_dir(&dir).unwrap();
             let mut mapping = IndexMapping::new();
@@ -12392,7 +12694,8 @@ mod write_store_for_tests {
 
     #[test]
     fn failed_merge_blocks_refresh_snapshot_and_idle_commit() {
-        let dir = std::env::temp_dir().join(format!("surch-merge-{}", std::process::id()));
+        let _own_files = surch_index::postings::OwnFiles::new();
+        let dir = crate::test_scratch::Scratch::new("merge");
         let scratch = dir.join("scratch");
         std::fs::create_dir_all(&scratch).unwrap();
         let app = AppState::open_with_data_dir(&dir).unwrap();
@@ -12470,15 +12773,7 @@ mod write_store_for_tests {
 
     #[test]
     fn a_refused_write_releases_the_lock_and_keeps_the_disk_postings() {
-        let dir = std::env::temp_dir().join(format!(
-            "surch-write-store-for-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_scratch::Scratch::new("write-store-for");
         let mapping = IndexMapping::from_properties_value(&json!({
             "BIRTH": {"type": "text", "index_prefixes": {"min_chars": 4, "max_chars": 6}}
         }))
@@ -12566,7 +12861,7 @@ mod publication_tests {
 
     #[test]
     fn searches_can_read_during_publication_io() {
-        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let root = crate::test_scratch::Scratch::new("publication");
         let app = AppState::open_with_data_dir(&root).unwrap();
         app.create_index("old", None, json!({}), Default::default());
         PROBE.set(true);
@@ -12589,11 +12884,14 @@ mod publication_tests {
     }
 
     fn crash_and_reopen(test: &str, step: &str, verify: impl FnOnce(&AppState)) {
-        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let root = crate::test_scratch::Scratch::new("publication");
+        // The child stops without cleaning up after itself.
+        let spill = crate::test_scratch::Scratch::new("publication-spill");
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &format!("state::publication_tests::{test}")])
             .env("SURCH_TEST_CRASH_AT", step)
-            .env("SURCH_TEST_DATA_DIR", &root)
+            .env("SURCH_TEST_DATA_DIR", root.as_path())
+            .env("TMPDIR", spill.as_path())
             .status()
             .unwrap();
         assert_eq!(status.code(), Some(86), "{step}");
@@ -13193,8 +13491,8 @@ mod publication_tests {
 
         // Persist the upsert-densified id maps (with stale CSR spans and zeroed slots)
         // and verify disk-backed IdMapRegions decode + accessors + to_heap()!
-        let ids_path =
-            std::env::temp_dir().join(format!("surch-idmap-upsert-{}.ids", std::process::id()));
+        let ids_dir = crate::test_scratch::Scratch::new("idmap-upsert");
+        let ids_path = ids_dir.join("upsert.ids");
         oracle_idx
             .finalize_terms_for_refresh()
             .expect("oracle finalize");
@@ -13263,7 +13561,6 @@ mod publication_tests {
         let disk = decoded.maps.disk.as_ref().expect("disk regions");
         let (_, _, _, heap_docs) = disk.to_heap().expect("to_heap with stale CSR spans");
         assert_eq!(heap_docs.len(), upsert_idx.next_doc_id as usize);
-        let _ = std::fs::remove_file(&ids_path);
     }
 
     #[test]
@@ -13383,7 +13680,7 @@ mod publication_tests {
             "unknown field must trigger in-lock fallback"
         );
 
-        // `_update` -> whole-batch in-lock fallback.
+        // `_update` -> prepared as the others, on the document it found.
         let _ = state.apply_document_writes(vec![DocumentWriteOperation::Update {
             index: "route-idx".to_owned(),
             id: "1".to_owned(),
@@ -13398,10 +13695,11 @@ mod publication_tests {
             },
         }]);
         assert_eq!(
-            BULK_IN_LOCK_FALLBACKS.with(|c| c.get()),
-            fb0 + 2,
-            "_update batch must trigger in-lock fallback"
+            BULK_PARALLEL_PREPARE_COMMITS.with(|c| c.get()),
+            fast0 + 2,
+            "_update batch must use parallel prepare path"
         );
+        assert_eq!(BULK_IN_LOCK_FALLBACKS.with(|c| c.get()), fb0 + 1);
 
         assert_eq!(state.count("route-idx"), 4);
     }

@@ -41,6 +41,7 @@ use crate::postings::{
     decode_term_dictionary, encode_term_dictionary, postings_file_for_persist, PostingsReadError,
 };
 use crate::roaring::RoaringDocSet;
+use crate::spill::Stored;
 
 /// Version of the `SEGM` framed file (and of the `.pst`/`.sub` layouts it
 /// addresses). Bump on any incompatible change: an older or newer file then
@@ -172,11 +173,14 @@ impl SegmentSync {
     pub fn run(&self, faults: &SyncFaults) -> Result<SyncedFiles> {
         let mut digests = [None; 2];
         for (digest, file) in digests.iter_mut().zip(self.0.data_files(Path::new(""))?) {
-            if let Some((path, len)) = file {
+            // The commit writes the bytes that have no file.
+            if let Some(Stored::File { path, len }) = file {
+                // Before the sync, and not as a part of it: no descriptor left
+                // for this file does not mean that the disk lost data.
                 let file =
-                    std::fs::File::open(&path).map_err(|error| PersistError::io(&path, error))?;
-                faults.sync(&path, || file.sync_all())?;
-                *digest = Some((len, hash_file_range(&path, 0, len)?));
+                    std::fs::File::open(path).map_err(|error| PersistError::io(path, error))?;
+                faults.sync(path, || file.sync_all())?;
+                *digest = Some((len, hash_file_range(path, 0, len)?));
             }
         }
         Ok(SyncedFiles(digests))
@@ -190,26 +194,14 @@ impl Segment {
         self.terms.postings_segment_bytes() + subfields.map_or(0, |store| store.bytes_written())
     }
 
-    /// The postings and the sub-field files of a sealed segment, trimmed to
-    /// what was written, each with its length.
-    fn data_files(&self, dir: &Path) -> Result<[Option<(PathBuf, u64)>; 2]> {
+    /// The postings and the sub-field columns of a sealed segment.
+    fn data_files(&self, dir: &Path) -> Result<[Option<Stored<'_>>; 2]> {
         let postings = postings_file_for_persist(&self.terms)
             .map_err(|source| PersistError::io(dir, source))?;
         let subfields = match self.subfield_segment.as_ref() {
             Some(store) => {
-                let Some(path) = store.backing_path() else {
-                    return Err(PersistError::io(
-                        dir,
-                        std::io::Error::new(
-                            std::io::ErrorKind::Unsupported,
-                            "sub-field segment has no backing file on this platform",
-                        ),
-                    ));
-                };
-                store
-                    .trim_to_written()
-                    .map_err(|source| PersistError::io(path, source))?;
-                Some((path.to_path_buf(), store.bytes_written()))
+                let stored = store.stored();
+                Some(stored.map_err(|source| PersistError::io(dir, source))?)
             }
             None if self
                 .subfield_values
@@ -227,37 +219,64 @@ impl Segment {
     }
 }
 
-/// Link the data files of `segment` into `dir`, under names made from `id`.
+/// Link, or write, the data files of `segment` into `dir`, under names made from `id`.
 fn link_data_files(
     dir: &Path,
     id: u64,
     segment: &Arc<Segment>,
     synced: &SyncedSegments,
+    faults: &SyncFaults,
 ) -> Result<(Option<PersistedFile>, Option<PersistedFile>)> {
     let digests = synced.get(segment).copied().unwrap_or_default();
     let [postings, subfields] = segment.data_files(dir)?;
     Ok((
-        link_data_file(dir, format!("seg-{id:08}.pst"), postings, digests[0])?,
-        link_data_file(dir, format!("seg-{id:08}.sub"), subfields, digests[1])?,
+        link_data_file(
+            dir,
+            format!("seg-{id:08}.pst"),
+            postings,
+            digests[0],
+            faults,
+        )?,
+        link_data_file(
+            dir,
+            format!("seg-{id:08}.sub"),
+            subfields,
+            digests[1],
+            faults,
+        )?,
     ))
 }
 
 fn link_data_file(
     dir: &Path,
     name: String,
-    source: Option<(PathBuf, u64)>,
+    source: Option<Stored<'_>>,
     digest: Option<DataDigest>,
+    faults: &SyncFaults,
 ) -> Result<Option<PersistedFile>> {
-    let Some((path, len)) = source else {
-        return Ok(None);
-    };
     let target = dir.join(&name);
-    let linked = link_or_copy(&path, &target)?;
+    let (path, len) = match source {
+        None => return Ok(None),
+        Some(Stored::File { path, len }) => (path, len),
+        Some(Stored::Bytes(bytes)) => {
+            write_synced(&target, &bytes).map_err(|source| PersistError::io(&target, source))?;
+            let (len, hash) = (bytes.len() as u64, *blake3::hash(&bytes).as_bytes());
+            return Ok(Some(PersistedFile { name, len, hash }));
+        }
+    };
+    let linked = link_or_copy(path, &target, faults)?;
     let hash = match digest {
         Some((hashed, hash)) if linked && hashed == len => hash,
         _ => hash_file_range(&target, 0, len)?,
     };
     Ok(Some(PersistedFile { name, len, hash }))
+}
+
+fn write_synced(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::File::create(target)?;
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
 fn encode_segment(
@@ -390,7 +409,7 @@ fn decode_segment(dir: &Path, persisted: &PersistedSegment) -> Result<Segment> {
         (None, 0) => None,
         (Some(file), len) if file.len == len => {
             let path = dir.join(&file.name);
-            let store = SubfieldSegment::open_persisted(&path, len)
+            let store = SubfieldSegment::open_persisted(&path, len, "subfields")
                 .map_err(|source| PersistError::io(&path, source))?;
             Some(Arc::new(store))
         }
@@ -468,7 +487,8 @@ impl DocumentIndex {
         next_file_id: &mut u64,
         dirty: &[usize],
     ) -> Result<(Vec<PersistedSegment>, SegmentPersistCache)> {
-        self.persist_segments_synced(dir, cache, &SyncedSegments::default(), next_file_id, dirty)
+        let (synced, faults) = Default::default();
+        self.persist_segments_synced(dir, cache, &synced, &faults, next_file_id, dirty)
     }
 
     /// Like [`Self::persist_segments_dirty`], without reading again the data
@@ -477,12 +497,14 @@ impl DocumentIndex {
     ///
     /// The deaths still in the overlay are written in the `.seg` files as if
     /// they had been folded, and nothing changes in memory. A segment that only
-    /// lost documents since `cache` keeps its data files.
+    /// lost documents since `cache` keeps its data files. `faults` remembers a
+    /// failed `fsync` of a file the segments go on using.
     pub fn persist_segments_synced(
         &self,
         dir: &Path,
         cache: &SegmentPersistCache,
         synced: &SyncedSegments,
+        faults: &SyncFaults,
         next_file_id: &mut u64,
         dirty: &[usize],
     ) -> Result<(Vec<PersistedSegment>, SegmentPersistCache)> {
@@ -514,7 +536,7 @@ impl DocumentIndex {
                     Some((_, persisted)) => {
                         (persisted.postings.clone(), persisted.subfields.clone())
                     }
-                    None => link_data_files(dir, id, segment, synced)?,
+                    None => link_data_files(dir, id, segment, synced, faults)?,
                 };
                 let meta = write_framed_file(
                     dir,
@@ -1242,17 +1264,8 @@ mod tests {
 
     const STATE_KIND: [u8; 4] = *b"TIDX";
 
-    fn scratch(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "surch-l6-index-{tag}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn scratch(tag: &str) -> crate::test_scratch::Scratch {
+        crate::test_scratch::Scratch::new(tag)
     }
 
     fn mapping() -> IndexMapping {
@@ -1436,6 +1449,7 @@ mod tests {
             let original = snapshot();
             // Committed files are hard links. Give only the merge reader a
             // damaged copy, so the test itself never edits the generation.
+            let _own_files = crate::spill::own_files::OwnFiles::new();
             let mut copy = fixture(resident);
             let source = Arc::make_mut(&mut copy.segments[1]);
             match fault {
@@ -1444,7 +1458,7 @@ mod tests {
                         .subfield_segment
                         .as_ref()
                         .unwrap()
-                        .backing_path()
+                        .test_path()
                         .unwrap();
                     let disk = source.subfield_values["NOM.raw"].disk.unwrap();
                     let mut bytes = std::fs::read(path).unwrap();
@@ -1627,6 +1641,7 @@ mod tests {
 
         #[test]
         fn short_spills_cannot_be_zero_extended_at_publication() {
+            let _own_files = crate::spill::own_files::OwnFiles::new();
             for subfield in [false, true] {
                 let dir = scratch("short-spill");
                 let index = fixture(false);
@@ -1636,14 +1651,14 @@ mod tests {
                         .subfield_segment
                         .as_ref()
                         .unwrap()
-                        .backing_path()
+                        .test_path()
                         .unwrap()
                         .to_owned()
                 } else {
-                    postings_file_for_persist(&segment.terms)
-                        .unwrap()
-                        .unwrap()
-                        .0
+                    match postings_file_for_persist(&segment.terms).unwrap().unwrap() {
+                        Stored::File { path, .. } => path.to_owned(),
+                        Stored::Bytes(_) => panic!("a file of its own"),
+                    }
                 };
                 std::fs::write(&path, []).unwrap();
                 assert!(index

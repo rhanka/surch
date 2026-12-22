@@ -384,7 +384,7 @@ async fn msearch_returns_item_rejections_inside_a_successful_envelope() {
         );
     }
 
-    let response = crate::metrics::prometheus_handler().await;
+    let response = crate::metrics::prometheus_handler(axum::extract::State(state)).await;
     let metrics = to_bytes(response.into_body(), usize::MAX).await.unwrap();
     let metrics = std::str::from_utf8(&metrics).unwrap();
     for outcome in ["admitted", "rejected"] {

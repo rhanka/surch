@@ -16,6 +16,7 @@
 #![cfg(unix)]
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use axum::{
     body::{to_bytes, Body},
@@ -24,6 +25,7 @@ use axum::{
 };
 use serde_json::{json, Value};
 use surch_api::{app_router_with_state, state::AppState, AppRouterState};
+use tokio::sync::Semaphore;
 use tower::ServiceExt;
 
 const DOCS: usize = 3_000;
@@ -91,6 +93,12 @@ impl Call {
             body: lines,
             ndjson: true,
         }
+    }
+
+    /// Whether it goes through the search queue.
+    fn is_search(&self) -> bool {
+        let searches = ["/_search", "/_count", "/_msearch"];
+        searches.iter().any(|path| self.path.contains(path))
     }
 }
 
@@ -162,6 +170,27 @@ async fn must(router: &Router, call: Call) {
 async fn record(router: &Router, calls: &[Call]) -> Vec<(u16, Vec<u8>)> {
     let mut out = Vec::with_capacity(calls.len());
     for call in calls {
+        out.push(send(router, call).await);
+    }
+    out
+}
+
+/// Searches several readers may send at once: the queue holds two requests per
+/// core, and may refuse more.
+const SEARCHES_AT_ONCE: usize = 2;
+
+/// [`record`] beside other readers, which take turns to search.
+async fn record_in_turn(
+    router: &Router,
+    calls: &[Call],
+    searches: &Semaphore,
+) -> Vec<(u16, Vec<u8>)> {
+    let mut out = Vec::with_capacity(calls.len());
+    for call in calls {
+        let _turn = match call.is_search() {
+            true => Some(searches.acquire().await.expect("an open semaphore")),
+            false => None,
+        };
         out.push(send(router, call).await);
     }
     out
@@ -486,14 +515,16 @@ async fn id_maps_on_disk_answer_fail_and_write_like_the_heap() {
     assert!(disk_app.index_id_maps_on_disk("big"));
 
     // Concurrent reads while the first write brings the maps to the heap.
+    let searches = Arc::new(Semaphore::new(SEARCHES_AT_ONCE));
     let mut readers = Vec::new();
     for _ in 0..6 {
         let router = disk_router.clone();
         let reads = reads.clone();
+        let searches = Arc::clone(&searches);
         readers.push(tokio::spawn(async move {
             let mut out = Vec::new();
             for _ in 0..4 {
-                out.push(record(&router, &reads).await);
+                out.push(record_in_turn(&router, &reads, &searches).await);
                 tokio::task::yield_now().await;
             }
             out
@@ -737,9 +768,10 @@ async fn id_maps_on_disk_answer_fail_and_write_like_the_heap() {
     for _ in 0..8 {
         let router = router.clone();
         let prefix_calls = prefix_calls.clone();
-        readers.push(tokio::spawn(
-            async move { record(&router, &prefix_calls).await },
-        ));
+        let searches = Arc::clone(&searches);
+        readers.push(tokio::spawn(async move {
+            record_in_turn(&router, &prefix_calls, &searches).await
+        }));
     }
     for reader in readers {
         let answers = reader.await.expect("reader task");

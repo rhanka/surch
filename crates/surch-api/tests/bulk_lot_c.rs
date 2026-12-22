@@ -11,6 +11,7 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::{
     body::{to_bytes, Body},
@@ -337,4 +338,10 @@ async fn stress_30_writers_200_bulks_plus_4_searchers() {
         }
     }
     assert_eq!(checked.len(), WRITERS * 5);
+
+    // The process ends with this test: background work in progress would leave
+    // its files behind.
+    assert!(state.wait_for_lanes("lotc-stress", Duration::from_secs(60)));
+    let (status, _) = send(&router, Method::DELETE, "/lotc-stress", String::new()).await;
+    assert_eq!(status, StatusCode::OK);
 }

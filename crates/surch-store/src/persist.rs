@@ -104,6 +104,12 @@ pub fn fsync_dir(dir: &Path) -> Result<()> {
     sync_directory(dir).map_err(|source| PersistError::io(dir, source))
 }
 
+/// [`fsync_dir`] through `handle`, an open handle of `dir`: it needs no file
+/// descriptor.
+pub fn fsync_open_dir(dir: &Path, handle: &File) -> Result<()> {
+    directory_sync_result(dir, handle.sync_all()).map_err(|source| PersistError::io(dir, source))
+}
+
 /// Sync the directory entry changes, preserving raw I/O errors for repository callers.
 pub fn sync_directory(dir: &Path) -> io::Result<()> {
     let handle = File::open(dir)?;
@@ -144,23 +150,24 @@ pub fn tmp_path_for(dir: &Path, final_name: &str) -> PathBuf {
 /// the spill directory lives under the data directory) or copy it when the
 /// link is refused (`EXDEV`, unsupported filesystem), then `fsync` `dst`.
 /// The caller `fsync`s the destination directory once per batch. Returns
-/// whether `dst` is a link.
-pub fn link_or_copy(src: &Path, dst: &Path) -> Result<bool> {
+/// whether `dst` is a link. A link shares the bytes of `src`, which stays in
+/// use: `faults` remembers a failed `fsync`.
+pub fn link_or_copy(src: &Path, dst: &Path, faults: &SyncFaults) -> Result<bool> {
     let linked = fs::hard_link(src, dst).is_ok();
     if !linked {
         fs::copy(src, dst).map_err(|source| PersistError::io(dst, source))?;
     }
-    File::open(dst)
-        .and_then(|handle| handle.sync_all())
-        .map_err(|source| PersistError::io(dst, source))?;
+    let handle = File::open(dst).map_err(|source| PersistError::io(dst, source))?;
+    faults.note(dst, handle.sync_all())?;
     Ok(linked)
 }
 
-/// Remembers that the disk refused data a background thread sent it.
+/// Remembers that the disk refused data of files that go on being used.
 ///
 /// The system reports a failed write-back once, to the handles open at that
-/// time. An `fsync` through a later handle may then succeed although the data is
-/// lost, so nothing may be committed on the word of one.
+/// time, and may drop the data. A later `fsync` may then succeed although the
+/// data is lost, so nothing may be committed on the word of one. A file that is
+/// written again as a whole after a failure does not need it.
 #[derive(Debug, Default)]
 pub struct SyncFaults {
     fault: std::sync::OnceLock<String>,
@@ -179,7 +186,13 @@ impl SyncFaults {
     /// outcome.
     pub fn sync(&self, path: &Path, sync: impl FnOnce() -> std::io::Result<()>) -> Result<()> {
         let _syncing = self.syncing();
-        sync().map_err(|source| {
+        self.note(path, sync())
+    }
+
+    /// Take note of the outcome of an `fsync` of `path` by a commit. Nothing
+    /// else belongs in it: a file that cannot be opened lost no data.
+    pub fn note(&self, path: &Path, synced: std::io::Result<()>) -> Result<()> {
+        synced.map_err(|source| {
             let _ = self.fault.set(format!("{}: {source}", path.display()));
             PersistError::io(path, source)
         })
@@ -729,13 +742,16 @@ pub fn atomic_replace_framed(
     fill: impl FnOnce(&mut FramedWriter) -> Result<()>,
 ) -> Result<u64> {
     let tmp = tmp_path_for(dir, name);
+    let target = dir.join(name);
     let result = (|| {
+        // Before the rename: what fails for want of a file descriptor must
+        // leave the previous file in place.
+        let directory = File::open(dir).map_err(|source| PersistError::io(&target, source))?;
         let mut writer = FramedWriter::create(&tmp, kind, version)?;
         fill(&mut writer)?;
         let (len, _) = writer.finish()?;
-        let target = dir.join(name);
         fs::rename(&tmp, &target).map_err(|source| PersistError::io(&target, source))?;
-        fsync_dir(dir)?;
+        fsync_open_dir(dir, &directory)?;
         Ok(len)
     })();
     if result.is_err() {
@@ -793,6 +809,21 @@ pub fn open_framed_file(
 mod tests {
     use super::*;
 
+    /// `/dev/null` takes a copy and refuses its `fsync`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_failed_fsync_of_a_linked_file_is_remembered() {
+        let source = tmp_path_for(&std::env::temp_dir(), "surch-link");
+        fs::write(&source, b"bytes").unwrap();
+        let faults = SyncFaults::default();
+        let missing = source.join("not-a-directory");
+        assert!(link_or_copy(&source, &missing, &faults).is_err());
+        faults.check(&source).expect("no data was lost");
+        assert!(link_or_copy(&source, Path::new("/dev/null"), &faults).is_err());
+        assert!(faults.check(&source).is_err());
+        fs::remove_file(&source).unwrap();
+    }
+
     #[test]
     fn directory_sync_only_tolerates_einval() {
         let check =
@@ -803,17 +834,8 @@ mod tests {
         }
     }
 
-    fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "surch-persist-unit-{tag}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    fn scratch(tag: &str) -> crate::test_scratch::Scratch {
+        crate::test_scratch::Scratch::new(tag)
     }
 
     fn write_sample(dir: &Path) -> u64 {
