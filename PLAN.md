@@ -103,7 +103,8 @@ replay. E1 owns open-load qualification.
   gates at 10 M not measured yet (M5 checklist).
   M6 (partial updates prepared off the sequencer, shared background threads,
   one memory budget, disk reserved as needed) built on `ingest-m6-opus`: gates
-  not measured on the VM yet (M6 checklist).
+  not measured on the VM yet; memory of idle indices not shown to be within its
+  gate (M6 checklist).
 
 <details>
 <summary>Earlier performance evidence</summary>
