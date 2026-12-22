@@ -1,6 +1,6 @@
 import { json } from '@sveltejs/kit';
-import { parseEngineId, parseQueryId, runBanQuery } from '$lib/server/engines';
-import { toDemoErrorResponse } from '$lib/server/demoErrors';
+import { parseEngineId, parseQueryId, runBanQuery } from '#lib/server/engines.ts';
+import { toDemoErrorResponse } from '#lib/server/demoErrors.ts';
 import type { RequestHandler } from './$types';
 
 export const POST: RequestHandler = async ({ request, fetch }) => {

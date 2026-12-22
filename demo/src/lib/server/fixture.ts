@@ -1,6 +1,6 @@
 import manifest from './fixtures/ban_tiny.json';
 import ndjson from './fixtures/ban_tiny.ndjson?raw';
-import type { BanDocument, BanFixture, FixtureOperation } from '$lib/types';
+import type { BanDocument, BanFixture, FixtureOperation } from '#lib/types.ts';
 
 export function getBanTinyFixture(): BanFixture {
   const documents = parseBulkDocuments(ndjson);
