@@ -484,7 +484,8 @@ mod source_segment {
 
     /// `posix_fallocate` of the bytes `from..to`, which are not written yet.
     /// A file system that cannot do it is no error: each write then extends the
-    /// file.
+    /// file. A full disk is then seen by the write of a block, after its
+    /// documents were acknowledged: they stay in memory and commits fail.
     #[allow(unsafe_code)]
     fn fallocate(file: &File, from: u64, to: u64) -> std::io::Result<()> {
         let out_of_range = |_| std::io::Error::from(std::io::ErrorKind::FileTooLarge);
@@ -496,7 +497,18 @@ mod source_segment {
             // longueur, pas du contenu) ; les arguments sont des entiers positifs.
             let errno = unsafe { libc::posix_fallocate(file.as_raw_fd(), start, length) };
             return match errno {
-                0 | libc::EINVAL | libc::EOPNOTSUPP => Ok(()),
+                0 => Ok(()),
+                libc::EINVAL | libc::EOPNOTSUPP => {
+                    static WARNED: std::sync::Once = std::sync::Once::new();
+                    WARNED.call_once(|| {
+                        tracing::warn!(
+                            errno,
+                            "this file system reserves no disk space: when it is full, \
+                             acknowledged documents may be impossible to commit"
+                        );
+                    });
+                    Ok(())
+                }
                 libc::EINTR => continue,
                 errno => Err(std::io::Error::from_raw_os_error(errno)),
             };

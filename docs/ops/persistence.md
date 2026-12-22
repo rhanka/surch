@@ -401,7 +401,12 @@ file: nothing for an empty index, 64 KiB pieces for a small one, at most 64 MiB
 past what a large one holds. The unused end is given back when the index is
 idle and at each commit. When the disk is full, a write that has no room fails
 with a 500 `i_o_exception` and changes nothing; the documents acknowledged
-before it stay, and so does the last commit.
+before it stay, and so does the last commit. On a file system that cannot
+reserve (`posix_fallocate` answers `EINVAL` or `EOPNOTSUPP`; one warning in the
+log), the full disk is only seen when a block is written: the documents of that
+block were acknowledged, they stay readable in memory, and commits fail until
+there is room. In both cases a block whose write failed is written again further
+on, and leaves a hole of its size in `source.dat`, never read.
 
 Replay: `ROOT=<scratch dir> scripts/bench/l6-persistence-200k.sh
 <release surch-api binary> <mapping.json>` (bash + awk only; `ROOT` is

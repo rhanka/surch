@@ -2222,6 +2222,15 @@ fn chunks_are_bounded_in_documents_and_bytes() {
     assert_eq!(lengths(huge.clone()), [1, 1, 2, 1]);
     let update = |id: &str| update_op(id, json!({"body": "a".repeat(third)}), None);
     assert_eq!(lengths(vec![update("a"), update("b"), update("c")]), [2, 1]);
+    let updates = |count| vec![update_op("a", json!({"tag": "red"}), None); count];
+    let bound = CHUNK_MAX_UPDATES;
+    assert_eq!(lengths(updates(2 * bound + 1)), [bound, bound, 1]);
+    let mixed = [
+        vec![delete_op("a"); 500],
+        updates(bound),
+        vec![delete_op("a"); 500],
+    ];
+    assert_eq!(lengths(mixed.concat()), [1_024, 104]);
 
     let app = new_app();
     let results = app.apply_document_writes(huge);
