@@ -557,7 +557,7 @@ fn assert_postings_counts(state: &AppState) {
             let cost = reader.candidate_term_cost(field, term).unwrap();
             // Pre-merge BM25/cost df includes tombstoned docs (ES/Lucene rule),
             // so cost is exact when clean and >= live decoded length when tombstoned.
-            if reader.index_covers_live_documents() {
+            if reader.index_covers_live_documents() && !reader.has_tombstones() {
                 assert_eq!(cost, len, "{field}={term}");
             } else {
                 assert!(cost >= len, "{field}={term}: cost {cost} < live {len}");

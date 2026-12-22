@@ -292,34 +292,32 @@ Design authority: `.design-review.md` (merged design = `.design-fable.md` skelet
 - [x] Fix pass after the reviews of the first M2 build:
   - Seal parity: `merge_subfield_values` merges by dictionary, every entry interned in order. T-seal covers a multi-valued `name` with a real `name.raw`, several blocks, persisted bytes equal to the serial seal.
   - T-hist runs on the production `SequencerView` / `IdLayer`, with a delete and a recreate on either side of a publish.
-  - Doc-value aggregations are not served from doc values while a generation is unpublished.
-  - A refused document leaves nothing in the slot and does not stop its batch; it is retried alone, each document inserted at most once.
+  - Aggregations are not served from doc values while a generation is unpublished. Published dead documents no longer disable them: the walks skip them, only the counts taken from document frequencies decline. Compared with the `_source` path over published and unpublished overwrites and deletes.
+  - A batch with a refused document is analyzed again from `_source` as a whole before anything reaches the slot: each document is inserted at most once and the sub-field dictionaries keep the doc-id order.
   - Merge-on-publish respects `SURCH_MERGE_MAX_DOCS`; only the segment fan-out limit overrides it, one adjacent pair at a time. Behind larger segments the collapse waits for the merge fan-in.
-  - `index_field_has_values` publishes the pending generation before it answers.
+  - `index_field_has_values` reads the pending slot and the published statistics under one guard and does not publish.
   - Corruption fixed, present since `cda116c` (M2 build): after a reopen, a scroll fold or a densify, the next commit could write prefix postings out of order, and the index then refused to open. Regression test: `prefixes_written_after_a_reopen_survive_the_next_one`.
-  - Ingestion: batches are grouped by field outside the lock (`document_index/batch.rs`) and merged field by field under it; dictionary fields are encoded in parallel at the seal, with the same bytes.
-- [ ] Written, not compiled nor tested yet (`surch-api` part of the review follow-up; the build host stayed under the 50 GB disk floor):
-  - a batch with a refused document is analyzed again from `_source` as a whole before anything reaches the slot, so that the sub-field dictionaries keep the doc-id order;
-  - `index_field_has_values` reads the pending slot and the published statistics under one guard instead of publishing first;
-  - doc-value aggregations stay available with published dead documents (G1 below), compared with the `_source` path over published and unpublished overwrites and deletes.
-- [ ] Verification of the fix pass: `cargo test -p surch-index` PASS. On `c7338d7`, `surch-api` lib and `m2_generations` PASS. NOT RUN: the other `surch-api` test targets, workspace clippy, the final release `bulk_bench`.
-- [ ] Gate (`bulk_bench`, production env): NOT MET. A/B by the conductor on the shared 32-core host (load 37–75), 1 M docs, dataprep, one run per cell, Lot C against a binary built around `c7338d7`; exact counts:
+  - Ingestion: batches are grouped by field outside the lock (`document_index/batch.rs`) and merged field by field under it; dictionary fields are encoded in parallel at the seal, with the same bytes. Both run on a dedicated pool of 8 threads (`in_lock_pool`).
+  - `idmap_disk`: with an unreadable id-map file, aggregations answer again byte for byte as before the fault. These are the original assertions of `d940878`; `48d171f` had replaced them by an expected 500 because dead documents forced the `_source` path.
+- [x] Verification of the fix pass (VM, Rust 1.91.1): `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test -p surch-index` and `cargo test -p surch-api` pass.
+- [ ] Gate (`bulk_bench`, production env): NOT MET on peak RSS and publish hold. PRO2-L VM, 32 vCPU, no other load, dataprep, 1 M docs, one run per cell by the conductor, exact counts; the long run on the final binary decides:
 
-  | cell | Lot C docs/s | M2 docs/s | ratio | peak RSS ratio | max hold ms (Lot C / M2) |
-  |---|---|---|---|---|---|
-  | 1 writer, 0 permille dup | 5102 | 10804 | 2.12 | 1.18 | 86559 / 1161 |
-  | 8 writers, 0 | 11567 | 39647 | 3.43 | 1.11 | 1909 / 573 |
-  | 30 writers, 0 | 10669 | 24127 | 2.26 | 1.13 | 1558 / 3108 |
-  | 1 writer, 10 | 9118 | 8734 | 0.96 | 1.11 | 2516 / 9807 |
-  | 8 writers, 10 | 9741 | 21972 | 2.26 | 1.17 | 3570 / 6317 |
-  | 30 writers, 10 | 11196 | 26381 | 2.36 | 1.17 | 1793 / 3229 |
+  | cell | Lot C docs/s | M2 docs/s | ratio | peak RSS MiB (Lot C / M2) | ratio | max hold ms (Lot C / M2) |
+  |---|---|---|---|---|---|---|
+  | 1 writer, 0 permille dup | 7279 | 10394 | 1.43 | 1515 / 1613 | 1.06 | 1105 / 489 |
+  | 8 writers, 0 | 7980 | 27882 | 3.49 | 1705 / 1931 | 1.13 | 1212 / 749 |
+  | 30 writers, 0 | 8201 | 28061 | 3.42 | 2233 / 2471 | 1.11 | 1827 / 510 |
+  | 1 writer, 10 | 7673 | 10450 | 1.36 | 1514 / 1624 | 1.07 | 983 / 476 |
+  | 8 writers, 10 | 7872 | 29253 | 3.72 | 1788 / 1894 | 1.06 | 1469 / 532 |
+  | 30 writers, 10 | 8458 | 25712 | 3.04 | 2234 / 2552 | 1.14 | 1494 / 544 |
 
-  - Throughput ≥ 0.95×: met in every cell of this run. The 0.96 of `1 writer, 10` is noisy: the M2 run took 13,768 major page faults, against 136 without duplicates.
-  - Peak RSS ≤ Lot C: NOT MET, 1.11–1.18×; G2 1.35–1.39×. `bulk_bench` uses the glibc allocator (the server uses jemalloc, `surch-api/src/main.rs:11`). At 200k docs, 8 writers, 64 MiB budget, one run each: Lot C 595 MB, M2 671 MB, M2 with `MALLOC_ARENA_MAX=4` 447 MB (at a quarter of the docs/s). Much of the M2 peak is therefore memory kept in per-thread arenas, filled by the parallel merges under the lock. Lot C with the same setting: not measured. `in_lock_pool` (8 threads) targets this; its effect is not measured.
-  - Publish hold p99 ≤ 10 ms append-only: NOT MET. A rotation seals 256 MiB inline under the lock: mean 0.42 s (w8), 0.58 s (w1), 1.79 s (w30), about 99 % of the hold; replay takes 4–9 ms. Small read-triggered publishes: mean 46 ms, p99 86 ms, of which seal 13.5 ms and inline merges 32.6 ms, before the change that makes the collapse wait for the fan-in. The seal and the merges leave the lock with M4.
-  - Publish hold on G2 ≤ 50 ms: not covered, the run triggers no publish. Lock hold p95 63–67 ms, max 247–913 ms (Lot C 352–1281 ms). Throughput 0.99× at 50 % partial updates, 1.53× at 100 %.
-  - Read-after-write ≤ 0.5× Lot C: unknown. M2 search p50 is 54.7 ms, p99 178 ms; no Lot C binary with the raw mode was built.
-- [ ] G1 memory, cause found: with one published dead document `index_covers_live_documents` declined (`surch-api/src/state.rs`), and `run_doc_values_aggregations` (`search_doc_values_aggs.rs:341`, `:374`) then read every matched `_source` at once, for each search. At 100k docs, 30 writers, 16 searchers: terms aggregation 8.34 GB (process cap) with 1 % duplicates against 2.44 GB without; a term query with 1 % duplicates 1.98 GB. The fix is in the list above, not measured.
+  - Throughput ≥ 0.95×: met in every cell.
+  - Peak RSS ≤ Lot C: NOT MET, 1.06–1.14×. Cause: `bulk_bench` runs on glibc malloc, which keeps freed memory in one arena per allocating thread, and M2 allocates slot and seal memory from many threads (`batch.rs`, `postings.rs`, both through `in_lock_pool`). With `MALLOC_ARENA_MAX=8`, 1 M docs, 8 writers, one run each: Lot C 1708 MiB, M2 1629 MiB (0.95×), docs/s 5944 against 12418. The server uses jemalloc (`surch-api/src/main.rs:11`): its peak RSS is not measured.
+  - Dedicated pool against the global rayon pool, two rounds, VM: 30 writers max hold 717 and 676 ms → 474 and 525 ms, peak RSS 2564 and 2625 MiB → 2505 and 2590 MiB, docs/s 24344 and 24677 → 26499 and 25090; 8 writers max hold 650 and 701 ms → 538 and 481 ms, peak RSS 1976 and 1931 MiB → 1860 and 1896 MiB, docs/s 27022 and 25279 → 29457 and 29046. Kept.
+  - Publish hold p99 ≤ 10 ms append-only: NOT MET. A rotation seals 256 MiB inline under the store lock (`publish_generation` in `surch-api/src/state.rs`, `seal_generation`): mean 406–562 ms, max 745 ms, about 98 % of it in the seal; replay takes 7–12 ms. The seal leaves the lock with M4. Small read-triggered publishes: mean 46 ms, p99 86 ms, measured on the workstation before the change that makes the collapse wait for the fan-in; not measured since.
+  - Publish hold on G2 ≤ 50 ms: not covered, the run triggers no publish.
+  - Read-after-write ≤ 0.5× Lot C: unknown, no Lot C binary with the raw mode was built. M2 search p50 54.7 ms, p99 178 ms on the loaded workstation.
+- [x] G1 memory: with one published dead document `index_covers_live_documents` (`surch-api/src/state.rs`) declined, and `run_doc_values_aggregations` (`search_doc_values_aggs.rs:341`, `:374`) then read every matched `_source` at once, for each search. 500k docs, 30 writers, 16 searchers, one run each on the VM: peak RSS 45.5 GiB before the fix (`c7338d7`), 6.2 GiB after; wall 129 s against 33 s; search p99 1908 ms against 6 ms. Max publish hold stays at 1.6 s, with a seal of 85 ms at most: the rest is the inline merge and the replay, not broken down.
 
 ### Full-scale run commands (32-core host, disk budget < 25 GB)
 
