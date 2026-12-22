@@ -28,6 +28,15 @@
 #                     "nom_prenoms" pour réutiliser TEL QUEL le probe_names.tsv de fair-ab.sh 1a
 #                     (colonnes nom\tprenoms, ordre inverse).
 #   FIELD_NOM/FIELD_PRENOMS : clés ES interrogées (défaut NOM/PRENOMS, schéma matchID réel).
+#   REQUEST_TIMEOUT_S : timeout curl par requête en secondes (défaut 30). Une
+#                     requête qui dépasse est avortée par curl (rc 28) et
+#                     comptée comme timeout dans l'accounting de la phase.
+#
+# Fail closed (B1) : chaque phase comptabilise offered (= rate×duration),
+# completed (HTTP 2xx) et errors (HTTP non-2xx, rc curl, timeouts). Le
+# rapport complet est toujours écrit, mais le script sort en non-zéro si
+# errors > 0 ou completed != offered sur une phase. Un bulk en
+# `"errors":true` sort aussi en échec avant toute phase mesurée.
 set -u
 export LC_ALL=C   # décimales en point, pas virgule (LC_NUMERIC locale casse awk/sleep sinon, cf fair-ab.sh)
 LABEL="${1:?label}"
@@ -43,7 +52,12 @@ FAIRAB_PORT="${FAIRAB_PORT:-9200}"
 NAMES_ORDER="${NAMES_ORDER:-prenoms_nom}"
 FIELD_NOM="${FIELD_NOM:-NOM}"
 FIELD_PRENOMS="${FIELD_PRENOMS:-PRENOMS}"
+REQUEST_TIMEOUT_S="${REQUEST_TIMEOUT_S:-30}"
+case "$REQUEST_TIMEOUT_S" in
+  ''|*[!0-9]*|0) echo "artillery-replay: REQUEST_TIMEOUT_S must be a positive integer (got '$REQUEST_TIMEOUT_S')" >&2; exit 1 ;;
+esac
 LAT_DIR=$(mktemp -d)
+export LAT_DIR REQUEST_TIMEOUT_S
 trap 'rm -rf "$LAT_DIR"' EXIT
 
 dt_ms() { awk -v a="$1" -v b="$2" 'BEGIN { printf "%.1f\n", (b-a)*1000 }'; }
@@ -84,13 +98,21 @@ else
   bulk_resp=$(curl -fsS -X POST "$URL/_bulk" -H 'Content-Type: application/x-ndjson' --data-binary "@$DATASET")
   t1=$(date +%s.%N)
   bulk_ms=$(dt_ms "$t0" "$t1")
+  if ! jq -e '.errors == false' >/dev/null <<<"$bulk_resp"; then
+    echo "artillery-replay: bulk ingest reported item errors — run invalid" >&2
+    exit 1
+  fi
   bulk_took=$(jq -r '.took // 0' <<<"$bulk_resp")
   curl -fsS -X POST "$URL/$INDEX/_refresh" >/dev/null
 fi
 
 # One request: pick a random line from $NAMES, build a body, time it.
+# Success (HTTP 2xx) appends the latency to $LAT_DIR/<label>.txt; any
+# failure appends "<curl_rc> <http_code>" to $LAT_DIR/<label>.err so the
+# phase accounting can count it (curl rc 28 = --max-time timeout).
 single_request() {
   local idx="$1"
+  local label="${2:?label}"
   local line
   line=$(awk -v n="$idx" 'NR==n' "$NAMES")
   local col1 col2 prenoms nom
@@ -107,16 +129,31 @@ single_request() {
   else
     body=$(printf '{"query":{"bool":{"must":[{"match":{"%s":"%s"}},{"match":{"%s":"%s"}}]}},"size":10,"track_total_hits":true}' "$FIELD_PRENOMS" "$prenoms" "$FIELD_NOM" "$nom")
   fi
-  local t0 t1
+  local t0 t1 code rc
   t0=$(date +%s.%N)
-  curl -fsS -X POST "$URL/$INDEX/_search" -H 'Content-Type: application/json' --data "$body" >/dev/null
+  code=$(curl -sS --max-time "$REQUEST_TIMEOUT_S" -o /dev/null -w '%{http_code}' -X POST "$URL/$INDEX/_search" -H 'Content-Type: application/json' --data "$body" 2>/dev/null) && rc=0 || rc=$?
   t1=$(date +%s.%N)
-  dt_ms "$t0" "$t1"
+  case "$code" in
+    2[0-9][0-9])
+      if [ "$rc" -eq 0 ]; then
+        dt_ms "$t0" "$t1" >> "$LAT_DIR/$label.txt"
+        return 0
+      fi
+      ;;
+  esac
+  printf '%s %s\n' "$rc" "${code:-000}" >> "$LAT_DIR/$label.err"
 }
 export -f single_request dt_ms
 export URL INDEX NAMES NAMES_ORDER FIELD_NOM FIELD_PRENOMS
 
-# Drive a phase at <rate> RPS for <duration> seconds.
+# Drive a phase at <rate> RPS for <duration> seconds (open load: requests
+# are offered at the target instant regardless of completions).
+# Accounting globals PHASE_OFFERED / PHASE_COMPLETED / PHASE_ERRORS /
+# PHASE_TIMEOUTS accumulate across phases for the final verdict.
+PHASE_OFFERED=0
+PHASE_COMPLETED=0
+PHASE_ERRORS=0
+PHASE_TIMEOUTS=0
 phase() {
   local rate=$1
   local duration=$2
@@ -124,6 +161,9 @@ phase() {
   local interval
   interval=$(awk -v r="$rate" 'BEGIN { printf "%.4f", 1/r }')
   local lat_file="$LAT_DIR/$label.txt"
+  local err_file="$LAT_DIR/$label.err"
+  : > "$lat_file"
+  : > "$err_file"
   local total=$((rate * duration))
   local start=$(date +%s.%N)
   for i in $(seq 1 "$total"); do
@@ -132,10 +172,22 @@ phase() {
     local now=$(date +%s.%N)
     local wait=$(awk -v t="$target" -v n="$now" 'BEGIN { printf "%.4f", (t>n)?(t-n):0 }')
     awk -v w="$wait" 'BEGIN { if (w>0) system("sleep "w) }'
-    # Run async, capture latency
-    ( single_request "$idx" >> "$lat_file" ) &
+    # Run async; single_request records its own latency or error.
+    ( single_request "$idx" "$label" ) &
   done
   wait
+  local completed errors timeouts
+  completed=$(wc -l < "$lat_file")
+  errors=$(wc -l < "$err_file")
+  timeouts=$(awk '$1==28 { c++ } END { print c+0 }' "$err_file")
+  PHASE_OFFERED=$((PHASE_OFFERED + total))
+  PHASE_COMPLETED=$((PHASE_COMPLETED + completed))
+  PHASE_ERRORS=$((PHASE_ERRORS + errors))
+  PHASE_TIMEOUTS=$((PHASE_TIMEOUTS + timeouts))
+  echo "$label accounting: offered=$total completed=$completed errors=$errors timeouts=$timeouts"
+  if [ "$errors" -gt 0 ] || [ "$completed" -ne "$total" ]; then
+    echo "artillery-replay: phase $label INVALID (offered=$total completed=$completed errors=$errors timeouts=$timeouts)" >&2
+  fi
 }
 
 {
@@ -161,3 +213,12 @@ phase() {
     fi
   done
 } >>"$OUT" 2>&1
+
+# Verdict (B1): the report above is complete either way, but a run with
+# any offered request unaccounted for, any HTTP/curl error, or any
+# timeout is invalid and must fail the caller.
+if [ "$PHASE_ERRORS" -ne 0 ] || [ "$PHASE_COMPLETED" -ne "$PHASE_OFFERED" ]; then
+  echo "artillery-replay: INVALID run (offered=$PHASE_OFFERED completed=$PHASE_COMPLETED errors=$PHASE_ERRORS timeouts=$PHASE_TIMEOUTS) — see $OUT" >&2
+  exit 1
+fi
+echo "artillery-replay: valid run (offered=$PHASE_OFFERED completed=$PHASE_COMPLETED errors=0 timeouts=0)" >&2
