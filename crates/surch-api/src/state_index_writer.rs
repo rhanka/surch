@@ -89,6 +89,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Condvar, MutexGuard, RwLockReadGuard, RwLockWriteGuard};
 
 use super::background::{Class, Job};
+use super::closing::WeakState;
 use super::commit::{CommitLock, CommitTurn};
 use super::fold_lane::ForwardTiers;
 use super::id_layers::{IdEntry, IdLayer, IdLayerBuilder};
@@ -1047,11 +1048,16 @@ impl IndexWriter {
     /// again. The caller holds the gate exclusively.
     pub(super) fn close(&self) {
         self.gate.lock().closed = true;
+        self.cancel_lanes();
+        self.refresh.notify_published();
+    }
+
+    /// Ask the merges and folds in progress to give up.
+    pub(super) fn cancel_lanes(&self) {
         let merges = [&self.merges, &self.small_merges];
         for lane in merges.into_iter().chain([&self.folds, &self.tier_merges]) {
             lane.cancel();
         }
-        self.refresh.notify_published();
     }
 
     /// The generation below which everything sequenced so far is.
@@ -2442,9 +2448,20 @@ impl AppState {
     }
 
     fn submit_lane(&self, index: &str, writer: &Arc<IndexWriter>) {
-        let (state, index, writer) = (self.clone(), index.to_owned(), Arc::clone(writer));
-        let job = Box::new(move || state.run_lane(&index, &writer));
+        let job = self.lane_job(index, writer);
         self.background.submit(Class::Short, job);
+    }
+
+    fn lane_job(&self, index: &str, writer: &Arc<IndexWriter>) -> Job {
+        let (state, index) = (WeakState::new(self), index.to_owned());
+        let writer = Arc::downgrade(writer);
+        Box::new(move || {
+            if let Some(state) = state.enter(&writer) {
+                if let Some(writer) = writer.upgrade() {
+                    state.run_lane(&index, &writer);
+                }
+            }
+        })
     }
 
     /// Seal the oldest generation and publish it, on a background thread, then
@@ -2458,9 +2475,10 @@ impl AppState {
                     return;
                 };
                 if let FrozenState::Pending(frozen) = &front.state {
-                    let (state, index) = (self.clone(), index.to_owned());
-                    let lane = Arc::clone(writer);
-                    if frozen.slots.park(move || state.submit_lane(&index, &lane)) {
+                    let background = Arc::clone(&self.background);
+                    let lane = self.lane_job(index, writer);
+                    let submit = move || background.submit(Class::Short, lane);
+                    if frozen.slots.park(submit) {
                         return;
                     }
                 }

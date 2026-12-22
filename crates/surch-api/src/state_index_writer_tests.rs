@@ -1540,17 +1540,10 @@ impl DataRoot {
         Self(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()))
     }
 
-    /// Waits for a lane thread that still holds the previous state, and with
-    /// it the lock of the directory.
+    /// The state that had the directory before gave it back when it was
+    /// dropped, whatever was in progress.
     fn open(&self) -> AppState {
-        let started = Instant::now();
-        loop {
-            match AppState::open_with_data_dir(&self.0) {
-                Ok(app) => return app,
-                Err(error) if started.elapsed() > Duration::from_secs(20) => panic!("{error:?}"),
-                Err(_) => std::thread::sleep(Duration::from_millis(5)),
-            }
-        }
+        AppState::open_with_data_dir(&self.0).unwrap()
     }
 }
 
