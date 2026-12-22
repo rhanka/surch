@@ -25,6 +25,9 @@ use std::sync::mpsc;
 use std::time::Duration;
 use surch_index::document_index::merge_lane::{MergePlan, MergeScope, MergedRun};
 
+#[path = "state_shared_work_tests.rs"]
+mod shared_work;
+
 const DOCS: &str = "docs";
 const WORDS: [&str; 6] = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"];
 const TAGS: [&str; 4] = ["red", "green", "blue", "grey"];
@@ -1809,8 +1812,7 @@ fn delete_index_between_prepare_and_sequence() {
     }
 }
 
-/// The same for a partial update, which is not prepared: the writer of the
-/// deleted index refuses it.
+/// The same for a partial update: the writer of the deleted index refuses it.
 #[test]
 fn writer_of_a_deleted_index_refuses_an_update() {
     let app = new_app();
@@ -1940,6 +1942,12 @@ fn concurrent_tests_with_compressed_source() {
         "t_pause_old_version_sealed_and_unpublished",
         "t_stress_thirty_writers_with_commits",
         "t_stress_thirty_writers_with_searches_scrolls_and_refreshes",
+        "shared_work::a_full_disk_refuses_writes_and_loses_none",
+        "shared_work::an_idle_index_holds_nothing",
+        "shared_work::letting_go_races_writes",
+        "shared_work::small_indices_reserve_little_disk",
+        "shared_work::t_stress_updates_only",
+        "shared_work::updates_race_every_other_write",
     ];
     let module = module_path!().split_once("::").expect("a module path").1;
     let output = std::process::Command::new(std::env::current_exe().unwrap())
