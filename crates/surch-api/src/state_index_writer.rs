@@ -122,7 +122,7 @@ const CHUNK_MAX_BYTES: usize = 2 << 20;
 /// writer replaces between their preparation and that hold are done again under
 /// it, and the more documents the chunks of the others hold, the more there
 /// are.
-const CHUNK_MAX_UPDATES: usize = 128;
+const CHUNK_MAX_UPDATES: usize = 64;
 
 /// Id layers are merged whatever their sizes up to this many ids.
 const TINY_LAYER_IDS: usize = 4096;
