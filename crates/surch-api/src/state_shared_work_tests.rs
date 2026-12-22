@@ -439,7 +439,7 @@ fn delete_and_recreate_with_queued_jobs() {
     let hold = |class| {
         let (open, opened) = mpsc::channel::<()>();
         app.background
-            .submit(class, Box::new(move || drop(opened.recv())));
+            .submit(class, Box::new(move || while opened.recv().is_ok() {}));
         open
     };
     let held = [Class::Short, Class::Long, Class::Disk].map(hold);

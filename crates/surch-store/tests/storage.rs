@@ -1,7 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use surch_store::{
     index_store::{IndexStore, IndexStoreConfig, IndexStoreError},

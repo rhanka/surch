@@ -1452,7 +1452,7 @@ mod tests {
     #[test]
     fn fs_repository_get_missing_returns_not_found() {
         let dir = tempdir();
-        let repo = FsRepository::new(dir).unwrap();
+        let repo = FsRepository::new(dir.clone()).unwrap();
         match repo.get_object("missing") {
             Err(RepositoryError::NotFound { key }) => assert_eq!(key, "missing"),
             other => panic!("expected NotFound, got {other:?}"),
@@ -1462,7 +1462,7 @@ mod tests {
     #[test]
     fn fs_repository_list_objects_under_prefix() {
         let dir = tempdir();
-        let repo = FsRepository::new(dir).unwrap();
+        let repo = FsRepository::new(dir.clone()).unwrap();
         repo.put_object("snap-a.dat", Bytes::from_static(b"a"))
             .unwrap();
         repo.put_object("snap-b.dat", Bytes::from_static(b"b"))
@@ -1481,7 +1481,7 @@ mod tests {
     #[test]
     fn fs_repository_compare_and_set_succeeds_when_absent() {
         let dir = tempdir();
-        let repo = FsRepository::new(dir).unwrap();
+        let repo = FsRepository::new(dir.clone()).unwrap();
         let etag = repo
             .compare_and_set("index-0", None, Bytes::from_static(b"first"))
             .unwrap();
@@ -1491,7 +1491,7 @@ mod tests {
     #[test]
     fn fs_repository_compare_and_set_conflicts_when_etag_stale() {
         let dir = tempdir();
-        let repo = FsRepository::new(dir).unwrap();
+        let repo = FsRepository::new(dir.clone()).unwrap();
         let etag = repo
             .compare_and_set("index-0", None, Bytes::from_static(b"first"))
             .unwrap();
@@ -1511,7 +1511,7 @@ mod tests {
     #[test]
     fn fs_repository_delete_then_get_missing() {
         let dir = tempdir();
-        let repo = FsRepository::new(dir).unwrap();
+        let repo = FsRepository::new(dir.clone()).unwrap();
         repo.put_object("snap-1.dat", Bytes::from_static(b"x"))
             .unwrap();
         repo.delete_object("snap-1.dat").unwrap();
@@ -1556,7 +1556,7 @@ mod tests {
     #[test]
     fn fs_readonly_is_reported_and_echoed() {
         let dir = tempdir();
-        let repo = FsRepository::new(dir).unwrap().with_readonly(true);
+        let repo = FsRepository::new(dir.clone()).unwrap().with_readonly(true);
         assert!(repo.readonly());
         assert_eq!(repo.settings()["readonly"], serde_json::json!("true"));
     }
@@ -1688,7 +1688,7 @@ mod tests {
     #[test]
     fn fs_repository_rejects_path_traversal_keys() {
         let dir = tempdir();
-        let repo = FsRepository::new(dir).unwrap();
+        let repo = FsRepository::new(dir.clone()).unwrap();
         assert!(matches!(
             repo.put_object("../escape", Bytes::from_static(b"x")),
             Err(RepositoryError::InvalidConfig(_))

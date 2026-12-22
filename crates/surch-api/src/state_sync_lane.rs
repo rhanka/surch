@@ -147,6 +147,7 @@ impl AppState {
 
     /// Make durable, on this thread, every segment of `min_bytes` or more and
     /// every full piece of `_source`.
+    #[cfg(test)]
     pub(super) fn run_syncs(
         &self,
         index: &str,

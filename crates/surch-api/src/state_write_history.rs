@@ -950,8 +950,7 @@ mod tests {
             .encode(&mut writer, now_ms())
             .expect("encode write history");
         writer.finish().expect("finish write history frame");
-        let bytes = std::fs::read(&path).expect("read encoded write history frame");
-        bytes
+        std::fs::read(&path).expect("read encoded write history frame")
     }
 
     fn round_trip_decode(bytes: &[u8], next_doc_id: u32, tag: &str) -> WriteHistory {
