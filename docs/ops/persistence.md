@@ -220,9 +220,11 @@ of one index take turns, so two generations are never written at once.
 Files are written in parallel within steps 1-3; each step below that
 starts after them waits for all of them.
 
-1. `source.dat`: in-progress D1 block sealed, file trimmed to its
-   written length and `fsync`ed; reachable as `<index>/source.dat`
-   (hard link on first commit, same inode afterwards).
+1. `source.dat`: in-progress D1 block sealed, then the space reserved past
+   the last write given back (best effort: skipped while other writes still
+   have a place reserved in the file). The step that hashes the new range
+   then `fsync`s the file; reachable as `<index>/source.dat` (hard link on
+   first commit, same inode afterwards).
    Bytes past the committed length belong to later writes; blocks that
    already had their place in the file when the length was taken are
    waited for, since the hash covers them.
@@ -245,6 +247,17 @@ hashed by a background thread before any commit needs them. Nothing names
 them until a manifest does, and step 1-2 `fsync`s the same files again: the
 thread only makes that short. A commit that fails never lets another one
 use its file names.
+
+**When one of these background `fsync`s fails, the index refuses every
+commit until the process restarts**: `_refresh`, settings and mapping
+changes and snapshots fail with `the disk refused data written since the
+last commit`, followed by the file and the error. The system reports a
+failed write-back only once, so the `fsync` of a later commit could succeed
+on data that is lost. Before step 4 a commit waits for the background
+`fsync` in progress, and none starts until step 5 is over, so a failure
+never falls between the check and the commit point. The index goes on
+serving, unpersisted writes included; a restart reopens the last commit, and
+what was written since must be sent again. Fix the disk first.
 
 Argument: before step 5 completes, `MANIFEST` is the previous generation
 and still names only files that existed and were durable when it was

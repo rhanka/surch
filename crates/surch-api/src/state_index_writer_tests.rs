@@ -1268,6 +1268,37 @@ fn a_fold_given_up_releases_its_layers() {
     assert_changed_after_every_fold(&app);
 }
 
+/// Two folds in progress. Every plan starts at the oldest layer, so once one is
+/// installed the other is refused: it needs no pin any more.
+#[test]
+fn a_fold_installed_rules_the_others_out() {
+    use crate::state::fold_lane::Effort;
+    let never = AtomicBool::new(false);
+    for newest_first in [false, true] {
+        let app = new_app();
+        let mut plans = ["over", "gone"].map(|id| {
+            app.apply_document_writes(vec![old_version(id)]);
+            publish_only(&app);
+            let plan = app.store.read().unwrap().indices[DOCS].plan_fold();
+            plan.expect("a layer to fold")
+        });
+        assert_eq!(id_maps(&app), (0, 2));
+        if newest_first {
+            plans.reverse();
+        }
+        let folded = plans
+            .each_ref()
+            .map(|plan| plan.build(&never, Effort::Commit).unwrap());
+        let mut store = app.store.write().unwrap();
+        let data = store.indices.get_mut(DOCS).unwrap();
+        let plans = plans.iter().zip(folded);
+        let installed: Vec<_> = plans
+            .map(|(plan, folded)| data.install_fold(plan, folded))
+            .collect();
+        assert_eq!(installed, [true, false], "{newest_first}");
+    }
+}
+
 /// The old versions are in the forward maps the lane is merging. They die, and
 /// two come back, before the merge is installed.
 #[test]
@@ -2984,10 +3015,10 @@ fn a_failed_background_sync_fails_the_commits() {
     let committed = observe(&app);
     change_old_versions(&app);
     let writer = app.writer_of(DOCS).unwrap();
-    let refused = Err(std::io::Error::other("no space"));
+    let refused = || Err(std::io::Error::other("no space"));
     let noted = writer
         .sync_faults
-        .note(std::path::Path::new("spill"), refused);
+        .sync(std::path::Path::new("spill"), refused);
     assert!(noted.is_err());
     for _ in 0..2 {
         let error = app.refresh_index(DOCS).unwrap_err();
@@ -3000,4 +3031,124 @@ fn a_failed_background_sync_fails_the_commits() {
     assert!(app.pin_index_for_snapshot(DOCS).is_err());
     drop((writer, app));
     assert_eq!(observe(&root.open()), committed);
+}
+
+/// The same, by an `fsync` that is still running when the files of the commit
+/// are written: the commit waits for its outcome, and no manifest names them.
+#[test]
+fn a_background_sync_that_fails_last_fails_the_commit() {
+    let root = DataRoot::new();
+    let (app, pause) = pause_app(root.open(), PausePoint::CommitManifest);
+    app.apply_document_writes(OLD_IDS.map(old_version).to_vec());
+    let before = manifest(&root).generation;
+    let refresh = std::thread::spawn({
+        let app = app.clone();
+        move || app.refresh_index(DOCS)
+    });
+    pause.reached.recv().unwrap();
+    let (start, started) = mpsc::channel();
+    let (fail, failing) = mpsc::channel();
+    let writer = app.writer_of(DOCS).unwrap();
+    let sync = std::thread::spawn(move || {
+        writer.sync_faults.sync(std::path::Path::new("spill"), || {
+            start.send(()).unwrap();
+            failing.recv().unwrap();
+            Err(std::io::Error::other("no space"))
+        })
+    });
+    started.recv().unwrap();
+    pause.resume.send(()).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!refresh.is_finished(), "did not wait");
+    fail.send(()).unwrap();
+    assert!(sync.join().unwrap().is_err());
+    let refreshed = refresh.join().unwrap();
+    assert!(
+        matches!(refreshed, Err(RefreshError::Persist(_))),
+        "{refreshed:?}"
+    );
+    assert_eq!(manifest(&root).generation, before);
+    assert!(app.refresh_index(DOCS).is_err());
+}
+
+/// A commit that owns the index takes `synced` under the store lock. The lane
+/// must not wait for the store with it in hand.
+#[test]
+fn the_sync_lane_waits_for_the_store_holding_nothing() {
+    let root = DataRoot::new();
+    let app = root.open();
+    create_docs(&app);
+    let writer = app.writer_of(DOCS).unwrap();
+    let store = app.store.write().unwrap();
+    let plan = std::thread::spawn({
+        let (app, writer) = (app.clone(), Arc::clone(&writer));
+        move || app.plan_segment_sync(DOCS, &writer, 0).is_some()
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!plan.is_finished(), "did not wait for the store");
+    let free = writer.synced.try_lock().is_ok();
+    drop(store);
+    assert!(free, "held while waiting for the store");
+    assert!(!plan.join().unwrap());
+}
+
+/// The sync lane has work all along, and threads look for more as every publish
+/// does. Whoever owns the index commits it all the same.
+#[test]
+fn whoever_owns_the_index_commits_beside_the_sync_lane() {
+    const ROUNDS: usize = 20;
+    const OPERATIONS: [&str; 4] = ["settings", "mapping", "create", "snapshot"];
+    let root = DataRoot::new();
+    let app = root.open();
+    create_docs(&app);
+    app.set_postings_disk_enabled(DOCS, true);
+    let done = Arc::new(AtomicBool::new(false));
+    let background = |work: fn(&AppState, &Arc<IndexWriter>)| {
+        let (app, done) = (app.clone(), Arc::clone(&done));
+        std::thread::spawn(move || {
+            while !done.load(Ordering::Relaxed) {
+                work(&app, &app.writer_of(DOCS).unwrap());
+            }
+        })
+    };
+    let lanes = [
+        background(|app, writer| app.run_syncs(DOCS, writer, 0).unwrap()),
+        background(|app, writer| drop(app.plan_segment_sync(DOCS, writer, 0))),
+    ];
+    let (finish, finished) = mpsc::channel();
+    let owner = std::thread::spawn({
+        let app = app.clone();
+        move || {
+            for at in 0..ROUNDS * OPERATIONS.len() {
+                app.apply_document_writes(numbered(at * 20..at * 20 + 20));
+                publish_only(&app);
+                let operation = OPERATIONS[at % OPERATIONS.len()];
+                match operation {
+                    "settings" => set_refresh_interval(&app, json!("1h")),
+                    "mapping" => {
+                        let field = FieldMapping::new(FieldType::Keyword, None);
+                        let fields = [(format!("late{at}"), field)];
+                        app.merge_field_mappings(DOCS, &fields).unwrap();
+                    }
+                    "create" => create_docs(&app),
+                    _ => drop(app.pin_index_for_snapshot(DOCS).unwrap()),
+                }
+                finish.send(operation).unwrap();
+            }
+        }
+    });
+    for at in 0..ROUNDS * OPERATIONS.len() {
+        let expected = OPERATIONS[at % OPERATIONS.len()];
+        let operation = finished.recv_timeout(Duration::from_secs(60));
+        assert_eq!(operation, Ok(expected), "operation {at} is stuck");
+    }
+    done.store(true, Ordering::Relaxed);
+    owner.join().unwrap();
+    lanes.into_iter().for_each(|lane| lane.join().unwrap());
+    app.refresh_index(DOCS).unwrap();
+    assert_no_orphans(&root);
+    let last = observe(&app);
+    assert_eq!(last.count as usize, 20 * ROUNDS * OPERATIONS.len());
+    drop(app);
+    assert_eq!(observe(&root.open()), last);
 }

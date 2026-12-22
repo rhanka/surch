@@ -333,6 +333,9 @@ mod ticker {
         catalog: Weak<std::sync::Mutex<()>>,
         search_executor: Weak<OnceLock<crate::search_executor::SearchExecutor>>,
         scroll_table: Weak<ScrollTable>,
+        elastic_product_compat: bool,
+        bounded_search: bool,
+        phase_metrics: bool,
         due_at: u64,
     }
 
@@ -344,10 +347,14 @@ mod ticker {
                 catalog: Arc::downgrade(&state.catalog),
                 search_executor: Arc::downgrade(&state.search_executor),
                 scroll_table: Arc::downgrade(&state.scroll_table),
+                elastic_product_compat: state.elastic_product_compat,
+                bounded_search: state.bounded_search,
+                phase_metrics: state.phase_metrics,
                 due_at: 0,
             }
         }
 
+        /// Names every field, so that a new one is not forgotten here.
         fn upgrade(&self) -> Option<AppState> {
             Some(AppState {
                 store: self.store.upgrade()?,
@@ -355,7 +362,15 @@ mod ticker {
                 catalog: self.catalog.upgrade()?,
                 search_executor: self.search_executor.upgrade()?,
                 scroll_table: self.scroll_table.upgrade()?,
-                ..AppState::default()
+                elastic_product_compat: self.elastic_product_compat,
+                bounded_search: self.bounded_search,
+                phase_metrics: self.phase_metrics,
+                #[cfg(test)]
+                before_cache_put: None,
+                #[cfg(test)]
+                before_bulk_commit: None,
+                #[cfg(test)]
+                on_pause_point: None,
             })
         }
     }
