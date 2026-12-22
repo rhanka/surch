@@ -163,6 +163,26 @@ impl LiveDocsBitset {
             .is_some_and(|w| w & (1u64 << (idx % 64)) != 0)
     }
 
+    /// Marked doc_ids in `[from, to)`, ascending.
+    pub(super) fn iter_range(&self, from: u32, to: u32) -> impl Iterator<Item = u32> + '_ {
+        let words = (from as usize / 64)..(to as usize).div_ceil(64).min(self.bits.len());
+        words.flat_map(move |word| {
+            let base = word as u32 * 64;
+            let mut bits = self.bits[word];
+            if base < from {
+                bits &= u64::MAX << (from - base);
+            }
+            if to - base < 64 {
+                bits &= (1 << (to - base)) - 1;
+            }
+            std::iter::from_fn(move || {
+                let bit = (bits != 0).then(|| bits.trailing_zeros())?;
+                bits &= bits - 1;
+                Some(base + bit)
+            })
+        })
+    }
+
     /// Number of live doc_ids (population count), O(1).
     pub(super) fn count(&self) -> usize {
         self.count
@@ -511,7 +531,8 @@ mod range_ordinal;
 mod range_ordinal_tests;
 mod segment_list;
 pub use persist::{
-    set_prefix_cache_override, PersistedSegment, SegmentPersistCache, SEGMENT_FORMAT_VERSION,
+    set_prefix_cache_override, PersistedSegment, SegmentPersistCache, SegmentSync, SyncedSegments,
+    SEGMENT_FORMAT_VERSION,
 };
 use range_ordinal::OrdinalSlot;
 pub use range_ordinal::{RangeOrdinalBounds, RangeOrdinalMap};
@@ -3427,24 +3448,10 @@ impl DocumentIndex {
         !self.pending_tombstones.is_empty()
     }
 
-    /// Folds `pending_tombstones` into each affected segment's `live_docs`
-    /// bitset and returns the segment indices whose `.seg` file must be
-    /// rewritten by [`Self::persist_segments_dirty`].
-    ///
-    /// For any segment referenced by a scroll reader or a `Weak` inside
-    /// `SegmentPersistCache`, `Arc::make_mut` forks a new `Arc<Segment>`
-    /// (preserving the old snapshot and missing the cache naturally). The
-    /// returned index list additionally guarantees a cache bypass even if a
-    /// segment was uniquely owned and mutated in place.
-    pub fn fold_pending_tombstones(&mut self) -> Vec<usize> {
-        if self.pending_tombstones.is_empty() {
-            return Vec::new();
-        }
-        let pending = std::mem::take(&mut self.pending_tombstones);
-        let dead: Vec<u32> = pending.iter().collect();
+    /// The GLOBAL doc_ids each segment covers: the first one, and the end.
+    pub(super) fn segment_bounds(&self) -> Vec<(u32, u32)> {
         let seg_count = self.segments.len();
-        let bounds: Vec<(u32, u32)> = self
-            .segments
+        self.segments
             .iter()
             .enumerate()
             .map(|(seg_idx, segment)| {
@@ -3460,7 +3467,25 @@ impl DocumentIndex {
                 };
                 (lo, hi)
             })
-            .collect();
+            .collect()
+    }
+
+    /// Folds `pending_tombstones` into each affected segment's `live_docs`
+    /// bitset and returns the segment indices whose `.seg` file must be
+    /// rewritten by [`Self::persist_segments_dirty`].
+    ///
+    /// For any segment referenced by a scroll reader or a `Weak` inside
+    /// `SegmentPersistCache`, `Arc::make_mut` forks a new `Arc<Segment>`
+    /// (preserving the old snapshot and missing the cache naturally). The
+    /// returned index list additionally guarantees a cache bypass even if a
+    /// segment was uniquely owned and mutated in place.
+    pub fn fold_pending_tombstones(&mut self) -> Vec<usize> {
+        if self.pending_tombstones.is_empty() {
+            return Vec::new();
+        }
+        let pending = std::mem::take(&mut self.pending_tombstones);
+        let dead: Vec<u32> = pending.iter().collect();
+        let bounds = self.segment_bounds();
         let mut dirty = Vec::new();
         let mut cursor = 0usize;
         for (seg_idx, segment) in self.segments.iter_mut().enumerate() {

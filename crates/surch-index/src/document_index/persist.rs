@@ -21,13 +21,16 @@
 //! already on disk (and the held `Weak` keeps the old allocation from being
 //! reused by another segment).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
+use rayon::prelude::*;
+
 use surch_store::persist::{
     hash_file_range, link_or_copy, open_framed_file, write_framed_file, FramedReader, FramedWriter,
-    PersistError, PersistedFile, Result,
+    PersistError, PersistedFile, Result, SyncFaults,
 };
 
 use super::{
@@ -108,17 +111,18 @@ impl PersistedSegment {
 }
 
 /// Which `Arc<Segment>` generations are already on disk — see the module doc.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct SegmentPersistCache {
-    entries: Vec<(Weak<Segment>, PersistedSegment)>,
+    /// With the number of live documents that was written.
+    entries: Vec<(Weak<Segment>, usize, PersistedSegment)>,
 }
 
 impl SegmentPersistCache {
-    fn lookup(&self, segment: &Arc<Segment>) -> Option<&PersistedSegment> {
+    fn lookup(&self, segment: &Arc<Segment>) -> Option<(usize, &PersistedSegment)> {
         self.entries
             .iter()
-            .find(|(weak, _)| std::ptr::eq(weak.as_ptr(), Arc::as_ptr(segment)))
-            .map(|(_, persisted)| persisted)
+            .find(|(weak, ..)| std::ptr::eq(weak.as_ptr(), Arc::as_ptr(segment)))
+            .map(|(_, live, persisted)| (*live, persisted))
     }
 
     /// Number of segments this cache tracks (diagnostics / tests).
@@ -131,25 +135,140 @@ impl SegmentPersistCache {
     }
 }
 
+/// Hash of the first bytes of a data file, and how many.
+type DataDigest = (u64, [u8; 32]);
+
+/// Segments whose data files were made durable and hashed ahead of the commit
+/// that will name them, which then only links them. They are known by the same
+/// `Weak` handles as in [`SegmentPersistCache`].
+#[derive(Clone, Debug, Default)]
+pub struct SyncedSegments {
+    entries: Vec<(Weak<Segment>, [Option<DataDigest>; 2])>,
+}
+
+impl SyncedSegments {
+    fn get(&self, segment: &Arc<Segment>) -> Option<&[Option<DataDigest>; 2]> {
+        self.entries
+            .iter()
+            .find(|(weak, _)| std::ptr::eq(weak.as_ptr(), Arc::as_ptr(segment)))
+            .map(|(_, digests)| digests)
+    }
+
+    /// Add what `sync` did, and forget the segments that are gone.
+    pub fn insert(&mut self, sync: &SegmentSync, digests: SyncedFiles) {
+        self.entries.retain(|(weak, _)| weak.strong_count() > 0);
+        self.entries.push((Arc::downgrade(&sync.0), digests.0));
+    }
+}
+
+/// A sealed segment to make durable ahead of a commit.
+pub struct SegmentSync(Arc<Segment>);
+
+/// See [`SegmentSync::run`].
+pub struct SyncedFiles([Option<DataDigest>; 2]);
+
+impl SegmentSync {
+    /// Write the data files of the segment to the disk, and hash them.
+    pub fn run(&self, faults: &SyncFaults) -> Result<SyncedFiles> {
+        let mut digests = [None; 2];
+        for (digest, file) in digests.iter_mut().zip(self.0.data_files(Path::new(""))?) {
+            if let Some((path, len)) = file {
+                let file =
+                    std::fs::File::open(&path).map_err(|error| PersistError::io(&path, error))?;
+                faults.sync(&path, || file.sync_all())?;
+                *digest = Some((len, hash_file_range(&path, 0, len)?));
+            }
+        }
+        Ok(SyncedFiles(digests))
+    }
+}
+
+impl Segment {
+    /// Bytes of the data files.
+    fn data_bytes(&self) -> u64 {
+        let subfields = self.subfield_segment.as_ref();
+        self.terms.postings_segment_bytes() + subfields.map_or(0, |store| store.bytes_written())
+    }
+
+    /// The postings and the sub-field files of a sealed segment, trimmed to
+    /// what was written, each with its length.
+    fn data_files(&self, dir: &Path) -> Result<[Option<(PathBuf, u64)>; 2]> {
+        let postings = postings_file_for_persist(&self.terms)
+            .map_err(|source| PersistError::io(dir, source))?;
+        let subfields = match self.subfield_segment.as_ref() {
+            Some(store) => {
+                let Some(path) = store.backing_path() else {
+                    return Err(PersistError::io(
+                        dir,
+                        std::io::Error::new(
+                            std::io::ErrorKind::Unsupported,
+                            "sub-field segment has no backing file on this platform",
+                        ),
+                    ));
+                };
+                store
+                    .trim_to_written()
+                    .map_err(|source| PersistError::io(path, source))?;
+                Some((path.to_path_buf(), store.bytes_written()))
+            }
+            None if self
+                .subfield_values
+                .values()
+                .any(|column| column.disk.is_some()) =>
+            {
+                return Err(PersistError::corrupt(
+                    dir,
+                    "spilled columns have no segment",
+                ));
+            }
+            None => None,
+        };
+        Ok([postings, subfields])
+    }
+}
+
+/// Link the data files of `segment` into `dir`, under names made from `id`.
+fn link_data_files(
+    dir: &Path,
+    id: u64,
+    segment: &Arc<Segment>,
+    synced: &SyncedSegments,
+) -> Result<(Option<PersistedFile>, Option<PersistedFile>)> {
+    let digests = synced.get(segment).copied().unwrap_or_default();
+    let [postings, subfields] = segment.data_files(dir)?;
+    Ok((
+        link_data_file(dir, format!("seg-{id:08}.pst"), postings, digests[0])?,
+        link_data_file(dir, format!("seg-{id:08}.sub"), subfields, digests[1])?,
+    ))
+}
+
 fn link_data_file(
     dir: &Path,
     name: String,
-    source: Option<(std::path::PathBuf, u64)>,
+    source: Option<(PathBuf, u64)>,
+    digest: Option<DataDigest>,
 ) -> Result<Option<PersistedFile>> {
     let Some((path, len)) = source else {
         return Ok(None);
     };
     let target = dir.join(&name);
-    link_or_copy(&path, &target)?;
-    let hash = hash_file_range(&target, 0, len)?;
+    let linked = link_or_copy(&path, &target)?;
+    let hash = match digest {
+        Some((hashed, hash)) if linked && hashed == len => hash,
+        _ => hash_file_range(&target, 0, len)?,
+    };
     Ok(Some(PersistedFile { name, len, hash }))
 }
 
-fn encode_segment(segment: &Segment, out: &mut FramedWriter) -> Result<()> {
+fn encode_segment(
+    segment: &Segment,
+    live_docs: &LiveDocsBitset,
+    out: &mut FramedWriter,
+) -> Result<()> {
     out.put_u32(segment.doc_base)?;
     out.put_u32(segment.doc_count)?;
-    out.put_u64s(&segment.live_docs.bits)?;
-    out.put_u64(segment.live_docs.count as u64)?;
+    out.put_u64s(&live_docs.bits)?;
+    out.put_u64(live_docs.count as u64)?;
 
     out.put_u64(segment.field_stats.len() as u64)?;
     for (name, stats) in &segment.field_stats {
@@ -349,79 +468,115 @@ impl DocumentIndex {
         next_file_id: &mut u64,
         dirty: &[usize],
     ) -> Result<(Vec<PersistedSegment>, SegmentPersistCache)> {
+        self.persist_segments_synced(dir, cache, &SyncedSegments::default(), next_file_id, dirty)
+    }
+
+    /// Like [`Self::persist_segments_dirty`], without reading again the data
+    /// files in `synced`. The segments are written in parallel, on the thread
+    /// pool of the caller.
+    ///
+    /// The deaths still in the overlay are written in the `.seg` files as if
+    /// they had been folded, and nothing changes in memory. A segment that only
+    /// lost documents since `cache` keeps its data files.
+    pub fn persist_segments_synced(
+        &self,
+        dir: &Path,
+        cache: &SegmentPersistCache,
+        synced: &SyncedSegments,
+        next_file_id: &mut u64,
+        dirty: &[usize],
+    ) -> Result<(Vec<PersistedSegment>, SegmentPersistCache)> {
         if self.merge_pending() || self.terms_dirty {
             return Err(PersistError::corrupt(
                 dir,
                 "cannot publish an unsealed index or an aborted merge",
             ));
         }
-        let mut persisted = Vec::with_capacity(self.segments.len());
-        let mut next_cache = SegmentPersistCache::default();
-        for (seg_idx, segment) in self.segments.iter().enumerate() {
-            let cached = if dirty.contains(&seg_idx) {
-                None
-            } else {
-                cache.lookup(segment)
-            };
-            let entry = match cached {
-                Some(existing) => existing.clone(),
-                None => {
-                    let id = *next_file_id;
-                    *next_file_id += 1;
-                    let postings_source = postings_file_for_persist(&segment.terms)
-                        .map_err(|source| PersistError::io(dir, source))?;
-                    let postings =
-                        link_data_file(dir, format!("seg-{id:08}.pst"), postings_source)?;
-                    let subfield_source = match segment.subfield_segment.as_ref() {
-                        Some(store) => {
-                            let Some(path) = store.backing_path() else {
-                                return Err(PersistError::io(
-                                    dir,
-                                    std::io::Error::new(
-                                        std::io::ErrorKind::Unsupported,
-                                        "sub-field segment has no backing file on this platform",
-                                    ),
-                                ));
-                            };
-                            store
-                                .trim_to_written()
-                                .map_err(|source| PersistError::io(path, source))?;
-                            Some((path.to_path_buf(), store.bytes_written()))
-                        }
-                        None if segment
-                            .subfield_values
-                            .values()
-                            .any(|column| column.disk.is_some()) =>
-                        {
-                            return Err(PersistError::corrupt(
-                                dir,
-                                "spilled columns have no segment",
-                            ));
-                        }
-                        None => None,
-                    };
-                    let subfields =
-                        link_data_file(dir, format!("seg-{id:08}.sub"), subfield_source)?;
-                    let meta = write_framed_file(
-                        dir,
-                        &format!("seg-{id:08}.seg"),
-                        SEGMENT_KIND,
-                        SEGMENT_FORMAT_VERSION,
-                        |out| encode_segment(segment, out),
-                    )?;
-                    PersistedSegment {
-                        meta,
-                        postings,
-                        subfields,
-                    }
-                }
-            };
-            next_cache
-                .entries
-                .push((Arc::downgrade(segment), entry.clone()));
-            persisted.push(entry);
+        let bounds = self.segment_bounds();
+        let mut to_write = Vec::with_capacity(self.segments.len());
+        for (at, segment) in self.segments.iter().enumerate() {
+            let live_docs = self.live_docs_to_persist(segment, bounds[at]);
+            let live = live_docs.count();
+            let known = cache.lookup(segment).filter(|_| !dirty.contains(&at));
+            let unchanged = known.is_some_and(|(known, _)| known == live);
+            to_write.push((segment, live_docs, live, known, *next_file_id));
+            // Taken whatever happens to the files: a name is never used twice.
+            *next_file_id += u64::from(!unchanged);
         }
-        Ok((persisted, next_cache))
+        let entries = to_write
+            .into_par_iter()
+            .with_max_len(1)
+            .map(|(segment, live_docs, live, known, id)| {
+                if let Some((_, persisted)) = known.filter(|(known, _)| *known == live) {
+                    return Ok((live, persisted.clone()));
+                }
+                let (postings, subfields) = match known {
+                    Some((_, persisted)) => {
+                        (persisted.postings.clone(), persisted.subfields.clone())
+                    }
+                    None => link_data_files(dir, id, segment, synced)?,
+                };
+                let meta = write_framed_file(
+                    dir,
+                    &format!("seg-{id:08}.seg"),
+                    SEGMENT_KIND,
+                    SEGMENT_FORMAT_VERSION,
+                    |out| encode_segment(segment, &live_docs, out),
+                )?;
+                let persisted = PersistedSegment {
+                    meta,
+                    postings,
+                    subfields,
+                };
+                Ok((live, persisted))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let next_cache = SegmentPersistCache {
+            entries: self
+                .segments
+                .iter()
+                .zip(&entries)
+                .map(|(segment, (live, persisted))| {
+                    (Arc::downgrade(segment), *live, persisted.clone())
+                })
+                .collect(),
+        };
+        let persisted = entries.into_iter().map(|(_, persisted)| persisted);
+        Ok((persisted.collect(), next_cache))
+    }
+
+    /// The live documents of `segment`, which covers the documents of
+    /// `bounds`, without those whose death is still in the overlay.
+    fn live_docs_to_persist<'a>(
+        &self,
+        segment: &'a Segment,
+        (from, to): (u32, u32),
+    ) -> Cow<'a, LiveDocsBitset> {
+        let mut live_docs = Cow::Borrowed(&segment.live_docs);
+        for dead in self.pending_tombstones.iter_range(from, to) {
+            if live_docs.contains(dead - from) {
+                live_docs.to_mut().remove(dead - from);
+            }
+        }
+        live_docs
+    }
+
+    /// The oldest segment with `min_bytes` of data files that are neither in
+    /// `cache` nor in `synced`.
+    pub fn plan_segment_sync(
+        &self,
+        cache: Option<&SegmentPersistCache>,
+        synced: &SyncedSegments,
+        min_bytes: u64,
+    ) -> Option<SegmentSync> {
+        let known = |segment: &Arc<Segment>| {
+            synced.get(segment).is_some()
+                || cache.is_some_and(|cache| cache.lookup(segment).is_some())
+        };
+        let mut segments = self.segments.iter();
+        let segment =
+            segments.find(|segment| segment.data_bytes() >= min_bytes.max(1) && !known(segment))?;
+        Some(SegmentSync(Arc::clone(segment)))
     }
 
     /// MVP L6: index-wide resident state that does not belong to a segment
@@ -576,9 +731,11 @@ impl DocumentIndex {
                     ));
                 }
             }
-            cache
-                .entries
-                .push((Arc::downgrade(&segment), persisted.clone()));
+            cache.entries.push((
+                Arc::downgrade(&segment),
+                segment.live_docs.count(),
+                persisted.clone(),
+            ));
             loaded.push(segment);
         }
         // A pre-fork single segment has no stamped doc_count. Preserve

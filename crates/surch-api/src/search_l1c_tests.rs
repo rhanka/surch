@@ -56,6 +56,16 @@ use surch_index::document_index::{
 
 const DECES_INDEX_REAL: &str =
     include_str!("../../../tests/matchid_compat/deces/mapping_real.json");
+
+/// The definition without its `refresh_interval`: these tests are about the
+/// default visibility, where a search publishes the writes that precede it.
+fn definition_refreshed_on_read() -> String {
+    let mut definition: Value = serde_json::from_str(DECES_INDEX_REAL).expect("json");
+    let index = definition["settings"]["index"].as_object_mut();
+    let removed = index.expect("index settings").remove("refresh_interval");
+    assert!(removed.is_some(), "the definition sets an interval");
+    definition.to_string()
+}
 pub(super) const INDEX: &str = "deces";
 
 #[derive(Clone, Copy, Debug)]
@@ -176,7 +186,7 @@ pub(super) async fn build(
         &router,
         Method::PUT,
         &format!("/{INDEX}"),
-        DECES_INDEX_REAL.to_owned(),
+        definition_refreshed_on_read(),
     )
     .await;
     assert_eq!(created["acknowledged"], true, "PUT /{INDEX}: {created}");
@@ -1389,7 +1399,7 @@ async fn value_kinds_survive_a_restart_from_the_data_directory() {
             &router,
             Method::PUT,
             &format!("/{INDEX}"),
-            DECES_INDEX_REAL.to_owned(),
+            definition_refreshed_on_read(),
         )
         .await;
         let mut ndjson = String::new();

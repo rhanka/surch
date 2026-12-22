@@ -99,6 +99,8 @@ replay. E1 owns open-load qualification.
 - [ ] Concurrent `_bulk` ingestion plan: [plan/bulk-ingestion.md](plan/bulk-ingestion.md) (design: [docs/design/bulk-concurrency.md](docs/design/bulk-concurrency.md)); Lot 1 built on branch `bulk-lot1`, pending review/merge.
   Concurrent writers: M0 to M4b built on `ingest-m4-opus`, review and merge pending;
   84 199 docs/s over HTTP at 10 M docs, 0 lost (M4 checklist of the plan).
+  M5 (refresh policies, commits beside the writes) built on `ingest-m5-opus`:
+  gates at 10 M not measured yet (M5 checklist).
 
 <details>
 <summary>Earlier performance evidence</summary>
