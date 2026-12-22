@@ -19,7 +19,7 @@ use surch_types::execution::Stage;
 /// ventilation du codec sans dépendre directement de `surch-codec`.
 pub use surch_codec::postings_block::BlockedEncodeStats;
 
-use crate::document_index::batch::in_lock_pool;
+use crate::document_index::batch::index_build_pool;
 use crate::document_index::MergeError;
 use crate::fuzzy::FuzzyTermHit;
 use crate::roaring::RoaringDocSet;
@@ -1632,30 +1632,8 @@ impl PostingsBuilder {
     }
 
     /// Number of distinct `(field, term)` entries currently in this builder.
-    /// Used by the M0 ingest spike to measure term-key duplication across slots.
-    #[doc(hidden)]
-    pub fn term_count(&self) -> usize {
+    fn term_count(&self) -> usize {
         self.fields.values().map(BTreeMap::len).sum()
-    }
-
-    /// K-way union of `builders` into a single [`TermDictionary`] using the
-    /// production `build_with_disk_flag` path (sort + dedup + FST + optional
-    /// disk segment). Returns `(dictionary, unique_terms, sum_slot_terms)`.
-    /// Used only by the M0 ingest spike (S2/S3/S6).
-    #[doc(hidden)]
-    pub fn merge_and_build_for_spike(
-        builders: Vec<Self>,
-        disk_enabled: bool,
-    ) -> (TermDictionary, usize, usize) {
-        let sum_slot_terms: usize = builders.iter().map(Self::term_count).sum();
-        let mut iter = builders.into_iter();
-        let mut merged = iter.next().unwrap_or_default();
-        for other in iter {
-            merged.merge_from(other);
-        }
-        let unique_terms = merged.term_count();
-        let dict = merged.build_with_disk_flag(disk_enabled);
-        (dict, unique_terms, sum_slot_terms)
     }
 
     /// Union `other` into `self`: concatenate the posting vectors of every
@@ -1832,7 +1810,7 @@ impl PostingsBuilder {
             }
         }
         let fields: Vec<_> = parts.into_iter().collect();
-        let encoded: Vec<(String, EncodedField)> = in_lock_pool(|| {
+        let encoded: Vec<(String, EncodedField)> = index_build_pool(|| {
             fields
                 .into_par_iter()
                 .with_max_len(1)
