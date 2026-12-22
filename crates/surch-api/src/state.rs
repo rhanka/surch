@@ -6896,6 +6896,10 @@ impl AppState {
             self.publish_pending(name)
                 .map_err(|_| crate::OpenSearchError::internal_server_error())?;
         }
+        self.pin_published_view(indices)
+    }
+
+    fn pin_published_view(&self, indices: &[String]) -> Result<Self, crate::OpenSearchError> {
         let store = self.store.read().expect("state lock");
         let mut snapshot = MemoryStore::default();
         for name in indices {
