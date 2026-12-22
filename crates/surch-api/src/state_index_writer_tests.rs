@@ -1975,16 +1975,13 @@ fn concurrent_tests_with_compressed_source() {
         "shared_work::updates_race_every_other_write",
     ];
     let module = module_path!().split_once("::").expect("a module path").1;
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-    child
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
         .arg("--exact")
         .args(tests.map(|test| format!("{module}::{test}")))
         .env("SURCH_SOURCE_COMPRESS", "1")
         .env_remove("SURCH_SOURCE_COMPRESS_MODE")
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let child = crate::test_scratch::spawn(&mut child);
-    let output = child.wait_with_output().unwrap();
+        .output()
+        .unwrap();
     let text = String::from_utf8_lossy(&output.stdout);
     let ran = format!("test result: ok. {} passed", tests.len());
     assert!(output.status.success() && text.contains(&ran), "{text}");

@@ -108,7 +108,7 @@ pub struct DataDir {
     /// can end without a file descriptor left.
     root_dir: File,
     indices: File,
-    _lock: File,
+    lock: File,
     /// The aliases last written, when nothing failed since.
     written_aliases: Mutex<Option<Aliases>>,
     recovery_required: AtomicBool,
@@ -125,6 +125,17 @@ pub(crate) enum CatalogChange {
 fn is_out_of_files(error: &PersistError) -> bool {
     matches!(error, PersistError::Io { source, .. }
         if matches!(source.raw_os_error(), Some(23 | 24)))
+}
+
+impl Drop for DataDir {
+    /// Closing the file is not enough: between its fork and its exec, a child
+    /// process holds a copy of it, and with it the lock.
+    fn drop(&mut self) {
+        if let Err(error) = self.lock.unlock() {
+            tracing::warn!(root = %self.root.display(), %error,
+                "the data directory stays locked until its file is closed");
+        }
+    }
 }
 
 impl DataDir {
@@ -145,8 +156,6 @@ impl DataDir {
             .truncate(false)
             .open(&lock_path)
             .map_err(|source| PersistError::io(&lock_path, source))?;
-        #[cfg(test)]
-        let _no_process_starts = crate::test_scratch::no_process_starts();
         lock.try_lock().map_err(|error| {
             PersistError::io(
                 &lock_path,
@@ -161,7 +170,7 @@ impl DataDir {
             root: root.to_path_buf(),
             root_dir: directory(root.to_path_buf())?,
             indices: directory(root.join(INDICES_DIR))?,
-            _lock: lock,
+            lock,
             written_aliases: Mutex::default(),
             recovery_required: AtomicBool::new(false),
         })
@@ -1115,7 +1124,7 @@ mod tests {
             scope.spawn(|| {
                 while !stop.load(Ordering::Relaxed) {
                     let mut child = std::process::Command::new("true");
-                    crate::test_scratch::spawn(&mut child).wait().unwrap();
+                    child.spawn().unwrap().wait().unwrap();
                 }
             });
             let root = crate::test_scratch::Scratch::new("reopen-race");
