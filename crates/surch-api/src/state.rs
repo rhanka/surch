@@ -13,6 +13,7 @@ use rayon::prelude::*;
 use serde_json::Value;
 use surch_index::{
     document_index::{
+        batch::{AnalyzedBatch, NOT_INSERTED},
         DocumentIndex, MergeError, SegmentPostingsAdvance, SegmentPostingsCursor,
         SegmentedPostings, SegmentedPostingsError,
     },
@@ -1625,9 +1626,8 @@ mod write_history;
 pub(crate) use write_history::set_test_now_ms;
 pub use write_history::DocumentRevision;
 use write_history::WriteHistory;
-/// M1.3 layered id map library (IdLayer / LayeredIdMap / dead bits).
-/// NOT wired into any write or read path yet; M4b will drive the
-/// forward side through the `DenseForward` seam.
+/// Layered id maps (`IdLayer` / `LayeredIdMap` / dead bits). The tiered
+/// forward FST they carry is not used before M4b, hence `dead_code`.
 #[allow(dead_code)]
 #[path = "state_id_layers.rs"]
 mod id_layers;
@@ -1939,38 +1939,39 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Test hook: pull the document armed in [`FAIL_MERGE_PREANALYZED_AT_DOC_ID`]
-/// out of the batch, as if the slot had refused it, and disarm the hook.
+/// Test hook: hold back the document armed in
+/// [`FAIL_MERGE_PREANALYZED_AT_DOC_ID`], as if the slot had refused it, and
+/// disarm the hook.
 #[cfg(test)]
-fn take_forced_insert_failure(
-    mut documents: Vec<(u32, surch_index::document_index::AnalyzedDocument)>,
-) -> (
-    Vec<(u32, surch_index::document_index::AnalyzedDocument)>,
-    Option<u32>,
-) {
-    let refused = FAIL_MERGE_PREANALYZED_AT_DOC_ID
-        .with(|cell| cell.get())
-        .filter(|armed| documents.iter().any(|(doc_id, _)| doc_id == armed));
-    if let Some(armed) = refused {
-        FAIL_MERGE_PREANALYZED_AT_DOC_ID.with(|cell| cell.set(None));
-        documents.retain(|(doc_id, _)| *doc_id != armed);
-    }
-    (documents, refused)
+fn take_forced_insert_failure(doc_ids: &mut [u32]) -> Option<u32> {
+    let armed = FAIL_MERGE_PREANALYZED_AT_DOC_ID.with(|cell| cell.get())?;
+    let slot = doc_ids.iter_mut().find(|doc_id| **doc_id == armed)?;
+    *slot = NOT_INSERTED;
+    FAIL_MERGE_PREANALYZED_AT_DOC_ID.with(|cell| cell.set(None));
+    Some(armed)
 }
 
+fn touch(touched: &mut BTreeSet<String>, index: &str) {
+    if !touched.contains(index) {
+        touched.insert(index.to_owned());
+    }
+}
+
+/// A batch prepared outside the write lock. The commit only borrows it: what
+/// the index does not keep is freed once the lock is released.
 struct PreparedWriteBatch {
     mappings: BTreeMap<String, Arc<IndexMapping>>,
     trackers: BTreeMap<String, doc_values::OwnedKindTracker>,
-    ops: Vec<PreparedBatchOp>,
+    /// Per index, its documents grouped by field; a document is named by the
+    /// position of its operation.
+    documents: BTreeMap<String, AnalyzedBatch>,
+    /// `None` for a delete.
+    writes: Vec<Option<PreparedWrite>>,
 }
 
-enum PreparedBatchOp {
-    Delete,
-    Write {
-        analyzed: surch_index::document_index::AnalyzedDocument,
-        kinds: Vec<u8>,
-        serialized: Vec<u8>,
-    },
+struct PreparedWrite {
+    kinds: Vec<u8>,
+    serialized: Vec<u8>,
 }
 
 /// Snapshot of the durations of one kind of write-lock hold.
@@ -4060,9 +4061,10 @@ impl InMemoryIndex {
                 existed: false,
             },
         };
+        let shared_id = self.current.builder.uid(doc_id).expect("just recorded");
         self.current.ops.push(write_history::HistoryOp {
             kind,
-            id: id.to_owned(),
+            id: Arc::clone(shared_id),
             revision,
             now,
         });
@@ -4101,7 +4103,7 @@ impl InMemoryIndex {
         );
         self.current.ops.push(write_history::HistoryOp {
             kind: write_history::HistoryOpKind::Delete { doc_id: existing },
-            id: id.to_owned(),
+            id: Arc::from(id),
             revision,
             now,
         });
@@ -4397,7 +4399,7 @@ impl InMemoryIndex {
             .collect::<Vec<_>>();
         drop(tracker);
         self.value_kinds = value_kinds.into();
-        self.insert_into_generation(documents);
+        self.insert_documents(documents);
         self.finish_generation_batch()
     }
 
@@ -4428,60 +4430,60 @@ impl InMemoryIndex {
                 }
             }
         }
-        self.insert_into_generation(analyzed);
+        self.insert_documents(analyzed);
         self.finish_generation_batch()
     }
 
-    /// Bulk Lot C: incremental append consuming documents already extracted
-    /// and analyzed outside the write lock under the matching
-    /// `Arc<IndexMapping>` snapshot. Lot M2: inserts into the
-    /// generation slot instead of the published index, then checks
-    /// the rotation and densify budgets once per batch.
-    fn append_preanalyzed_to_index(
+    /// Bulk Lot C: incremental append of documents already extracted, analyzed
+    /// and grouped by field outside the write lock, under the matching
+    /// `Arc<IndexMapping>` snapshot. `doc_ids` gives the doc id minted for
+    /// each position of the batch ([`NOT_INSERTED`]: failed or superseded).
+    fn append_analyzed_batch(
         &mut self,
-        documents: Vec<(u32, surch_index::document_index::AnalyzedDocument)>,
+        batch: &mut AnalyzedBatch,
+        doc_ids: &mut [u32],
         value_kinds: Option<doc_values::FieldValueKinds>,
     ) -> Result<(), RefreshError> {
-        if documents.is_empty() {
-            return Ok(());
-        }
         self.scroll_generation = Arc::default();
         if let Some(value_kinds) = value_kinds {
             self.value_kinds = value_kinds.into();
         }
-        self.insert_into_generation(documents);
+        self.insert_into_generation(batch, doc_ids);
         self.finish_generation_batch()
     }
 
-    /// Lot M2: insert one sequenced batch (ascending doc ids) into the
-    /// unpublished generation's slot builder. Failure handling follows
-    /// `.design-fable.md` §2.7: the slot inserts every document it accepts
-    /// exactly once and hands back the ones it refused untouched; only those
-    /// are retried, re-derived from `_source`. A document that still fails
-    /// stays live in the id maps (hence retrievable and counted) and is
-    /// logged and counted as unindexed.
-    fn insert_into_generation(
+    /// Insert documents analyzed under the lock, ascending by doc id.
+    fn insert_documents(
         &mut self,
         documents: Vec<(u32, surch_index::document_index::AnalyzedDocument)>,
     ) {
-        let Some(&(first, _)) = documents.first() else {
-            return;
-        };
-        debug_assert!(
-            documents.windows(2).all(|pair| pair[0].0 < pair[1].0),
-            "generation inserts must be in ascending doc_id order"
-        );
-        // The batch's range covers every id minted since the previous one:
-        // the ids it does not insert were superseded inside their batch.
-        let base = first.min(self.current.inserted_to);
-        let end = self.current.builder.next_doc_id();
-        self.current.inserted_to = end;
+        let (mut doc_ids, documents): (Vec<u32>, Vec<_>) = documents.into_iter().unzip();
+        let mut batch = AnalyzedBatch::new((0..).zip(documents));
+        self.insert_into_generation(&mut batch, &mut doc_ids);
+    }
+
+    /// Lot M2: insert one sequenced batch into the unpublished generation's
+    /// slot builder. Failure handling follows `.design-fable.md` §2.7: the
+    /// slot inserts every document it accepts exactly once and names the ones
+    /// it refused; only those are retried, re-derived from `_source`. A
+    /// document that still fails stays live in the id maps (hence retrievable
+    /// and counted) and is logged and counted as unindexed.
+    fn insert_into_generation(&mut self, batch: &mut AnalyzedBatch, doc_ids: &mut [u32]) {
         #[cfg(test)]
-        let (documents, refused) = take_forced_insert_failure(documents);
+        let refused = take_forced_insert_failure(doc_ids);
         #[cfg(not(test))]
         let refused: Option<u32> = None;
+        // The batch's range covers every id minted since the previous one:
+        // the ids it does not insert were superseded inside their batch.
+        let base = self.current.inserted_to;
+        let end = self.current.builder.next_doc_id();
+        self.current.inserted_to = end;
         let mut retry: Vec<u32> = refused.into_iter().collect();
-        if let Err(error) = self.current.slot.insert_batch(base, end - base, documents) {
+        if let Err(error) = self
+            .current
+            .slot
+            .insert_analyzed(base, end - base, batch, doc_ids)
+        {
             tracing::warn!(%error, "generation insert refused documents; retrying them from _source");
             retry.extend(error.rejected.iter().map(|(doc_id, _)| *doc_id));
         }
@@ -4630,7 +4632,15 @@ impl InMemoryIndex {
         drop(ops);
         PUBLISH_REPLAYS.record(replay_started.elapsed());
 
-        self.published_layers.push(Arc::new(layer));
+        // A layer a scroll pinned is shared, hence left as it is.
+        match self.published_layers.last_mut().and_then(Arc::get_mut) {
+            Some(last)
+                if last.forward.len() + layer.forward.len() <= id_layers::MAX_ABSORBED_IDS =>
+            {
+                last.absorb(layer);
+            }
+            _ => self.published_layers.push(Arc::new(layer)),
+        }
         self.scroll_generation = Arc::default();
         let merge_started = Instant::now();
         let merge_result = Arc::make_mut(&mut self.index).merge_on_publish();
@@ -6389,6 +6399,9 @@ pub(crate) struct ScoringPostingsSnapshot {
     source_epoch: u64,
     terms_build_count: u64,
     segment_count: usize,
+    /// Writes sequenced but not published: they already show in the realtime
+    /// liveness bits, not yet in the postings.
+    pending_ops: usize,
     /// Monotonic dead-doc-id epoch: a delete-only batch changes no term
     /// dictionary and no segment count, but must still invalidate any
     /// snapshot taken before it (Lot B review P1-1).
@@ -6474,6 +6487,7 @@ impl<'a> IndexReader<'a> {
                 source_epoch: self.data.source_store.epoch,
                 terms_build_count: self.data.index.terms_build_count(),
                 segment_count: self.data.index.segment_count(),
+                pending_ops: self.data.current.ops.len(),
                 tombstone_epoch: self.data.index.tombstone_epoch(),
             }
         })
@@ -8310,7 +8324,7 @@ impl AppState {
         // Any `_update`, missing index, unknown field, analysis error, or live
         // mapping Arc change falls back whole-batch to the sequential in-lock
         // path below.
-        let prepared_batch =
+        let mut prepared_batch =
             self.try_prepare_batch(&operations, written.keys().map(String::as_str));
 
         #[cfg(test)]
@@ -8320,10 +8334,14 @@ impl AppState {
             }
         }
 
+        // Sources the prepared commit is done with: freeing thousands of JSON
+        // nodes waits for the lock to be released, like `prepared_batch`.
+        let mut discarded = Vec::with_capacity(operations.len());
+
         let mut store = self.write_store_for(written.keys().map(String::as_str));
         let lock_started = Instant::now();
 
-        let (touched, results) = match prepared_batch {
+        let (touched, results) = match &mut prepared_batch {
             Some(prepared_batch)
                 if prepared_batch.mappings.iter().all(|(index, snapshot)| {
                     store
@@ -8340,6 +8358,7 @@ impl AppState {
                     prepared_batch,
                     explicit_ids,
                     &mut generate_id,
+                    &mut discarded,
                 )
             }
             _ => {
@@ -8356,20 +8375,14 @@ impl AppState {
         };
         drop(store);
         WRITE_LOCK_HOLDS.record(lock_started.elapsed());
+        drop((prepared_batch, discarded));
         for index in &touched {
             self.invalidate_search_cache(index);
             // Lot 1.6: skip `refresh_memory_gauges` between bulk
-            // chunks. Calling it here would force the FST to
-            // materialize after every `_bulk` POST (because the
-            // postings accounting walks the dictionary), which is
-            // exactly the per-chunk rebuild cost this lot is meant
-            // to eliminate. The gauges are refreshed at the next
-            // `/_surch/stats` query, the next `_refresh`, or any
-            // single-doc PUT/DELETE — all of which call
-            // `ensure_terms_ready` and then re-snapshot accurate
-            // numbers. The bench scenario (21 `_bulk` POSTs followed
-            // by one `_refresh`) sees one materialize total instead
-            // of 21.
+            // chunks: the accounting walks the term dictionary. The
+            // gauges are refreshed at the next `/_surch/stats` query,
+            // the next `_refresh`, or any single-doc PUT/DELETE.
+            // None of these publishes the pending generation for them.
         }
 
         results
@@ -8428,7 +8441,8 @@ impl AppState {
             .iter()
             .map(|(index, mapping)| (index.clone(), doc_values::OwnedKindTracker::new(mapping)))
             .collect();
-        let ops = operations
+        // Outer `None`: whole-batch fallback; inner `None`: a delete.
+        let prepared = operations
             .par_iter()
             .map(|(operation, _)| {
                 let (index, source) = match operation {
@@ -8438,7 +8452,7 @@ impl AppState {
                         (index, source)
                     }
                     DocumentWriteOperation::Delete { .. } => {
-                        return Some(PreparedBatchOp::Delete);
+                        return Some(None);
                     }
                     DocumentWriteOperation::Update { .. } => return None,
                 };
@@ -8450,43 +8464,72 @@ impl AppState {
                 let kinds = tracker.classify_bits(source);
                 let serialized =
                     serde_json::to_vec(source).expect("a validated _source serialises to JSON");
-                Some(PreparedBatchOp::Write {
-                    analyzed,
-                    kinds,
-                    serialized,
-                })
+                Some(Some((index, analyzed, PreparedWrite { kinds, serialized })))
             })
             .collect::<Option<Vec<_>>>()?;
+        let mut analyzed: BTreeMap<&str, Vec<_>> = BTreeMap::new();
+        let mut writes = Vec::with_capacity(prepared.len());
+        for (position, prepared) in (0..).zip(prepared) {
+            writes.push(prepared.map(|(index, document, write)| {
+                let documents = analyzed.entry(index.as_str()).or_default();
+                documents.push((position, document));
+                write
+            }));
+        }
+        let documents = analyzed
+            .into_iter()
+            .map(|(index, documents)| (index.to_owned(), AnalyzedBatch::new(documents)))
+            .collect();
 
         Some(PreparedWriteBatch {
             mappings,
             trackers,
-            ops,
+            documents,
+            writes,
         })
     }
 
     fn commit_prepared_batch(
         store: &mut StoreWrite<'_>,
         operations: Vec<(DocumentWriteOperation, Option<ConditionalWrite>)>,
-        prepared_batch: PreparedWriteBatch,
+        prepared_batch: &mut PreparedWriteBatch,
         explicit_ids: HashMap<String, HashSet<String>>,
         generate_id: &mut impl FnMut() -> String,
+        discarded: &mut Vec<Value>,
     ) -> (BTreeSet<String>, Vec<DocumentWriteResult>) {
-        struct PendingIndexDocs {
-            documents: Vec<(u32, surch_index::document_index::AnalyzedDocument, Vec<u8>)>,
-            minted: HashSet<u32>,
-            superseded: HashSet<u32>,
+        /// What the batch wrote to one index.
+        #[derive(Default)]
+        struct Written {
+            /// Doc ids minted by the batch, ascending, each with the position
+            /// of its operation.
+            minted: Vec<(u32, usize)>,
+            /// Union of the value kinds of every document written, the ones a
+            /// later operation superseded included, matching
+            /// `apply_document_write_batch_in_lock` which classifies at
+            /// upsert time.
+            kinds: Vec<u8>,
+        }
+        impl Written {
+            /// The operation that minted `doc_id`, if it is in this batch.
+            fn position_of(&self, doc_id: u32) -> Option<usize> {
+                let found = self.minted.binary_search_by_key(&doc_id, |minted| minted.0);
+                found.ok().map(|at| self.minted[at].1)
+            }
         }
         let mut touched = BTreeSet::new();
-        let mut pending_per_index: BTreeMap<String, PendingIndexDocs> = BTreeMap::new();
+        let mut written_per_index: BTreeMap<String, Written> = BTreeMap::new();
+        // Doc id of every operation; [`NOT_INSERTED`] when it failed or a
+        // later one of the batch superseded it.
+        let mut doc_ids = vec![NOT_INSERTED; operations.len()];
         let mut results = Vec::with_capacity(operations.len());
         let PreparedWriteBatch {
             mappings: _,
             trackers,
-            ops,
+            documents,
+            writes,
         } = prepared_batch;
 
-        for ((operation, condition), prepared_op) in operations.into_iter().zip(ops) {
+        for (position, (operation, condition)) in operations.into_iter().enumerate() {
             let operation = match operation {
                 DocumentWriteOperation::CreateWithGeneratedId { index, source } => {
                     let existing = store.indices.get(&index);
@@ -8505,8 +8548,11 @@ impl AppState {
             };
             let create = matches!(operation, DocumentWriteOperation::Create { .. });
             let (index, id) = match operation {
-                DocumentWriteOperation::Index { index, id, .. }
-                | DocumentWriteOperation::Create { index, id, .. } => (index, id),
+                DocumentWriteOperation::Index { index, id, source }
+                | DocumentWriteOperation::Create { index, id, source } => {
+                    discarded.push(source);
+                    (index, id)
+                }
                 DocumentWriteOperation::Delete { index, id } => {
                     let Some(data) = store.indices.get_mut(&index) else {
                         results.push(DocumentWriteResult::Failed {
@@ -8533,16 +8579,12 @@ impl AppState {
                     }
                     let revision = data.sequence_delete(&id, existing);
                     let outcome = if let Some(doc_id) = existing {
-                        touched.insert(index.clone());
-                        let pending = pending_per_index.entry(index.clone()).or_insert_with(|| {
-                            PendingIndexDocs {
-                                documents: Vec::new(),
-                                minted: HashSet::new(),
-                                superseded: HashSet::new(),
-                            }
-                        });
-                        if pending.minted.remove(&doc_id) {
-                            pending.superseded.insert(doc_id);
+                        touch(&mut touched, &index);
+                        let superseded = written_per_index
+                            .get(&index)
+                            .and_then(|written| written.position_of(doc_id));
+                        if let Some(superseded) = superseded {
+                            doc_ids[superseded] = NOT_INSERTED;
                         }
                         DocumentWriteOutcome::Deleted
                     } else {
@@ -8561,14 +8603,9 @@ impl AppState {
                     unreachable!("prepared batches contain only index/create/delete")
                 }
             };
-            let PreparedBatchOp::Write {
-                analyzed,
-                kinds,
-                serialized,
-            } = prepared_op
-            else {
-                unreachable!("write operation paired with prepared write payload")
-            };
+            let PreparedWrite { kinds, serialized } = writes[position]
+                .as_ref()
+                .expect("a write operation has a prepared payload");
             let Some(data) = store.indices.get_mut(&index) else {
                 results.push(DocumentWriteResult::Failed {
                     index,
@@ -8602,26 +8639,29 @@ impl AppState {
                 continue;
             }
             let (doc_id, revision) =
-                data.upsert_document_deferred_serialized(&id, &serialized, existing);
-            touched.insert(index.clone());
-            let pending =
-                pending_per_index
-                    .entry(index.clone())
-                    .or_insert_with(|| PendingIndexDocs {
-                        documents: Vec::new(),
-                        minted: HashSet::new(),
-                        superseded: HashSet::new(),
-                    });
+                data.upsert_document_deferred_serialized(&id, serialized, existing);
+            touch(&mut touched, &index);
+            if !written_per_index.contains_key(&index) {
+                written_per_index.insert(index.clone(), Written::default());
+            }
+            let written = written_per_index.get_mut(&index).expect("inserted above");
             let outcome = if let Some(old_doc_id) = existing {
-                if pending.minted.remove(&old_doc_id) {
-                    pending.superseded.insert(old_doc_id);
+                if let Some(superseded) = written.position_of(old_doc_id) {
+                    doc_ids[superseded] = NOT_INSERTED;
                 }
                 DocumentWriteOutcome::Updated
             } else {
                 DocumentWriteOutcome::Created
             };
-            pending.documents.push((doc_id, analyzed, kinds));
-            pending.minted.insert(doc_id);
+            doc_ids[position] = doc_id;
+            written.minted.push((doc_id, position));
+            if written.kinds.is_empty() {
+                written.kinds.clone_from(kinds);
+            } else {
+                for (all, bits) in written.kinds.iter_mut().zip(kinds) {
+                    *all |= bits;
+                }
+            }
             results.push(DocumentWriteResult::Applied {
                 index,
                 id,
@@ -8630,42 +8670,29 @@ impl AppState {
             });
         }
 
-        for index in &touched {
-            if let Some(data) = store.indices.get_mut(index) {
-                if let Some(mut pending) = pending_per_index.remove(index) {
-                    // Lot M2: tombstones against pre-batch documents were
-                    // recorded in the id layer at sequencing time and are
-                    // applied to the published index at publish.
-                    // Merge value-kind bits for every write in the batch
-                    // (including intra-batch superseded docs) before retaining
-                    // survivors, matching `apply_document_write_batch_in_lock`
-                    // which classifies at upsert time.
-                    let value_kinds = trackers.get(index).and_then(|tracker| {
-                        if tracker.is_empty() {
-                            return None;
-                        }
-                        let mut vk = (*data.value_kinds).clone();
-                        for (_, _, kinds) in &pending.documents {
-                            tracker.merge_bits(&mut vk, kinds);
-                        }
-                        Some(vk)
-                    });
-                    if !pending.superseded.is_empty() {
-                        pending
-                            .documents
-                            .retain(|(doc_id, _, _)| !pending.superseded.contains(doc_id));
-                    }
-                    if !pending.documents.is_empty() {
-                        let docs = pending
-                            .documents
-                            .into_iter()
-                            .map(|(doc_id, analyzed, _)| (doc_id, analyzed))
-                            .collect();
-                        if let Err(error) = data.append_preanalyzed_to_index(docs, value_kinds) {
-                            tracing::warn!(%index, %error, "bulk compaction deferred");
-                        }
-                    }
-                }
+        // Lot M2: tombstones against pre-batch documents were recorded in the
+        // id layer at sequencing time and are applied to the published index
+        // at publish.
+        for (index, written) in written_per_index {
+            let (Some(data), Some(batch)) =
+                (store.indices.get_mut(&index), documents.get_mut(&index))
+            else {
+                continue;
+            };
+            let live = |&(_, position): &(u32, usize)| doc_ids[position] != NOT_INSERTED;
+            if !written.minted.iter().any(live) {
+                continue;
+            }
+            let value_kinds = trackers
+                .get(&index)
+                .filter(|tracker| !tracker.is_empty())
+                .map(|tracker| {
+                    let mut value_kinds = (*data.value_kinds).clone();
+                    tracker.merge_bits(&mut value_kinds, &written.kinds);
+                    value_kinds
+                });
+            if let Err(error) = data.append_analyzed_batch(batch, &mut doc_ids, value_kinds) {
+                tracing::warn!(%index, %error, "bulk compaction deferred");
             }
         }
 

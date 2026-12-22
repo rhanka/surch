@@ -497,6 +497,7 @@ mod subfield_segment {
 
 use subfield_segment::SubfieldSegment;
 
+pub mod batch;
 pub mod generation;
 mod persist;
 mod range_ordinal;
