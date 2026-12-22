@@ -162,20 +162,39 @@ pub fn link_or_copy(src: &Path, dst: &Path) -> Result<bool> {
 /// time. An `fsync` through a later handle may then succeed although the data is
 /// lost, so nothing may be committed on the word of one.
 #[derive(Debug, Default)]
-pub struct SyncFaults(std::sync::OnceLock<String>);
+pub struct SyncFaults {
+    fault: std::sync::OnceLock<String>,
+    /// Held from the start of a background `fsync` until its outcome is noted.
+    syncing: std::sync::Mutex<()>,
+}
 
 impl SyncFaults {
-    /// Take note of the outcome of an `fsync` of `path`.
-    pub fn note(&self, path: &Path, synced: std::io::Result<()>) -> Result<()> {
-        synced.map_err(|source| {
-            let _ = self.0.set(format!("{}: {source}", path.display()));
+    fn syncing(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.syncing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Run `sync`, a background `fsync` of `path`, and take note of its
+    /// outcome.
+    pub fn sync(&self, path: &Path, sync: impl FnOnce() -> std::io::Result<()>) -> Result<()> {
+        let _syncing = self.syncing();
+        sync().map_err(|source| {
+            let _ = self.fault.set(format!("{}: {source}", path.display()));
             PersistError::io(path, source)
         })
     }
 
+    /// [`Self::check`], once the background `fsync` in progress is over. None
+    /// starts while the guard lives.
+    pub fn settle(&self, dir: &Path) -> Result<std::sync::MutexGuard<'_, ()>> {
+        let syncing = self.syncing();
+        self.check(dir).map(|()| syncing)
+    }
+
     /// Fails for good once an `fsync` did.
     pub fn check(&self, dir: &Path) -> Result<()> {
-        match self.0.get() {
+        match self.fault.get() {
             None => Ok(()),
             Some(fault) => Err(PersistError::corrupt(
                 dir,

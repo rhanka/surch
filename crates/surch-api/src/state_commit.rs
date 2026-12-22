@@ -19,12 +19,11 @@
 //!
 //! Two commits of an index never overlap, nor does a commit with an operation
 //! that owns the index (a delete, a mapping change, a restore): all of them
-//! take the [`CommitTurn`] of the index first. Lock order: a commit turn comes
-//! before everything else; the publish lock of a writer before the store and
-//! its history.
+//! take the [`CommitTurn`] of the index first. The lock order is the one of
+//! [`super::index_writer`].
 
 use std::sync::atomic::AtomicBool;
-use std::sync::Condvar;
+use std::sync::{Condvar, MutexGuard};
 
 use super::fold_lane::{Effort, FoldPlan, Folded, ForwardTier, TierPlan};
 use super::id_layers::{DeadBits, IdLayer};
@@ -59,20 +58,34 @@ pub(super) fn pool() -> &'static rayon::ThreadPool {
 
 // --- Turns ------------------------------------------------------------------
 
-/// Whether somebody commits or owns the index.
+/// Whether somebody commits or owns the index, and who comes next.
 #[derive(Default)]
 pub(super) struct CommitLock {
-    taken: Mutex<bool>,
-    freed: Condvar,
+    tickets: Mutex<Tickets>,
+    called: Condvar,
+}
+
+/// Turns are given in the order they were asked for: a stream of `_refresh`
+/// does not keep a delete waiting.
+#[derive(Default)]
+struct Tickets {
+    next: u64,
+    /// The ticket that has the turn, or `next`.
+    serving: u64,
 }
 
 impl CommitLock {
-    /// Whether somebody has the turn now. It may change at once.
-    pub(super) fn is_taken(&self) -> bool {
-        *self
-            .taken
+    /// Two counters, valid whatever their last holder was doing.
+    fn lock(&self) -> MutexGuard<'_, Tickets> {
+        self.tickets
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether somebody has the turn now. It may change at once.
+    pub(super) fn is_taken(&self) -> bool {
+        let tickets = self.lock();
+        tickets.serving != tickets.next
     }
 }
 
@@ -82,18 +95,16 @@ pub(super) struct CommitTurn(Arc<IndexWriter>);
 impl CommitTurn {
     pub(super) fn wait(writer: Arc<IndexWriter>) -> Self {
         let lock = &writer.commits;
-        let mut taken = lock
-            .taken
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while *taken {
-            taken = lock
-                .freed
-                .wait(taken)
+        let mut tickets = lock.lock();
+        let ticket = tickets.next;
+        tickets.next += 1;
+        while tickets.serving != ticket {
+            tickets = lock
+                .called
+                .wait(tickets)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
-        *taken = true;
-        drop(taken);
+        drop(tickets);
         Self(writer)
     }
 
@@ -105,11 +116,8 @@ impl CommitTurn {
 impl Drop for CommitTurn {
     fn drop(&mut self) {
         let lock = &self.0.commits;
-        *lock
-            .taken
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
-        lock.freed.notify_one();
+        lock.lock().serving += 1;
+        lock.called.notify_all();
     }
 }
 
@@ -537,8 +545,8 @@ fn write_generation(
         dirty_segments,
     } = writing;
     let dir = &state.dir;
-    // Before anything is written for nothing, and again before the manifest:
-    // the background thread may fail meanwhile.
+    // Before anything is written for nothing. Looked at again before the
+    // manifest: the background thread may fail meanwhile.
     faults.check(dir)?;
     let known_ids = match (&state.ids, view.id_maps_key()) {
         (Some((Some(known), file)), Some(key)) if *known == key => Some(file.clone()),
@@ -591,7 +599,8 @@ fn write_generation(
     let (segments, segment_cache) = segments?;
     let (ids, meta) = (ids?, meta?);
     reached(Written::Files);
-    faults.check(dir)?;
+    // Until the manifest is there, so that no failure falls in between.
+    let no_sync = faults.settle(dir)?;
 
     let step = Instant::now();
     fsync_dir(dir)?;
@@ -607,6 +616,7 @@ fn write_generation(
         source_chunks: source_chunks.clone(),
     };
     manifest.write(dir)?;
+    drop(no_sync);
     reached(Written::Manifest);
     // Best-effort cleanup of the previous generation's files.
     if let Err(error) = manifest.collect_garbage(dir) {
@@ -674,6 +684,7 @@ impl InMemoryIndex {
             Vec::new()
         };
         let mut view = CommitView::of(self);
+        let synced = self.writer.synced().clone();
         let committed = {
             let history = self.writer.history();
             write_generation(
@@ -682,7 +693,7 @@ impl InMemoryIndex {
                     name,
                     history: &history,
                     source: &source,
-                    synced: &self.writer.synced().clone(),
+                    synced: &synced,
                     faults: &self.writer.sync_faults,
                     state,
                     dirty_segments: &dirty_segments,
@@ -963,5 +974,38 @@ impl AppState {
             Some(data_dir) if !data_dir.has_written(&store.aliases) => store.persist_aliases(),
             _ => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whoever asks for the turn last gets it last, even when it asks while
+    /// the turn changes hands.
+    #[test]
+    fn commit_turns_are_first_come_first_served() {
+        let app = AppState::default();
+        app.create_index("docs", None, serde_json::json!({}), BTreeMap::new());
+        let writer = app.writer_of("docs").unwrap();
+        let turn = CommitTurn::wait(Arc::clone(&writer));
+        let (served, order) = std::sync::mpsc::channel();
+        for n in 0..8 {
+            let (served, waiting) = (served.clone(), Arc::clone(&writer));
+            std::thread::spawn(move || {
+                let _turn = CommitTurn::wait(waiting);
+                served.send(n).unwrap();
+            });
+            while writer.commits.lock().next < n + 2 {
+                std::thread::yield_now();
+            }
+        }
+        assert!(order.try_recv().is_err());
+        drop(turn);
+        let last = CommitTurn::wait(Arc::clone(&writer));
+        assert_eq!(order.try_iter().collect::<Vec<u64>>(), Vec::from_iter(0..8));
+        assert!(writer.commits.is_taken());
+        drop(last);
+        assert!(!writer.commits.is_taken());
     }
 }

@@ -628,6 +628,8 @@ impl InMemoryIndex {
         self.published_layers.drain(..count);
         let pinned = self.pinned_layers.get_mut();
         *pinned = pinned.saturating_sub(count);
+        // Every plan starts at the oldest layer: the others that are left can
+        // no longer be installed, and have nothing to keep apart.
         self.fold_pin = FoldPin::default();
         self.folded_below = plan.layers[count - 1].generation + 1;
         self.dense_epoch += 1;
