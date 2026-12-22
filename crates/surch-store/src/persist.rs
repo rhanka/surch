@@ -104,6 +104,12 @@ pub fn fsync_dir(dir: &Path) -> Result<()> {
     sync_directory(dir).map_err(|source| PersistError::io(dir, source))
 }
 
+/// [`fsync_dir`] through `handle`, an open handle of `dir`: it needs no file
+/// descriptor.
+pub fn fsync_open_dir(dir: &Path, handle: &File) -> Result<()> {
+    directory_sync_result(dir, handle.sync_all()).map_err(|source| PersistError::io(dir, source))
+}
+
 /// Sync the directory entry changes, preserving raw I/O errors for repository callers.
 pub fn sync_directory(dir: &Path) -> io::Result<()> {
     let handle = File::open(dir)?;
@@ -729,13 +735,16 @@ pub fn atomic_replace_framed(
     fill: impl FnOnce(&mut FramedWriter) -> Result<()>,
 ) -> Result<u64> {
     let tmp = tmp_path_for(dir, name);
+    let target = dir.join(name);
     let result = (|| {
+        // Before the rename: what fails for want of a file descriptor must
+        // leave the previous file in place.
+        let directory = File::open(dir).map_err(|source| PersistError::io(&target, source))?;
         let mut writer = FramedWriter::create(&tmp, kind, version)?;
         fill(&mut writer)?;
         let (len, _) = writer.finish()?;
-        let target = dir.join(name);
         fs::rename(&tmp, &target).map_err(|source| PersistError::io(&target, source))?;
-        fsync_dir(dir)?;
+        fsync_open_dir(dir, &directory)?;
         Ok(len)
     })();
     if result.is_err() {

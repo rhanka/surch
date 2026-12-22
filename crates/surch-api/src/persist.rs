@@ -20,8 +20,8 @@ use surch_index::mapping::{
     AnalysisSettings, AnalyzerName, FieldMapping, FieldPrefixes, FieldType, IndexMapping,
 };
 use surch_store::persist::{
-    atomic_replace_framed, fsync_dir, is_tmp_name, FramedReader, FramedWriter, PersistError,
-    PersistedFile, Result,
+    atomic_replace_framed, fsync_dir, fsync_open_dir, is_tmp_name, FramedReader, FramedWriter,
+    PersistError, PersistedFile, Result,
 };
 
 /// Version of every framed file written by this module (`MANI`, `META`,
@@ -104,6 +104,10 @@ pub const DATA_DIR_ENV: &str = "SURCH_DATA_DIR";
 #[derive(Debug)]
 pub struct DataDir {
     root: PathBuf,
+    /// Kept open, like the next one, so that a catalog change that has started
+    /// can end without a file descriptor left.
+    root_dir: File,
+    indices: File,
     _lock: File,
     /// The aliases last written, when nothing failed since.
     written_aliases: Mutex<Option<Aliases>>,
@@ -114,6 +118,13 @@ pub struct DataDir {
 pub(crate) enum CatalogChange {
     Restore(String),
     Delete(Vec<String>),
+}
+
+/// EMFILE or ENFILE: a file could not be opened. [`atomic_replace_framed`] opens
+/// all it needs before its rename, so it has then changed nothing.
+fn is_out_of_files(error: &PersistError) -> bool {
+    matches!(error, PersistError::Io { source, .. }
+        if matches!(source.raw_os_error(), Some(23 | 24)))
 }
 
 impl DataDir {
@@ -145,8 +156,11 @@ impl DataDir {
                 ),
             )
         })?;
+        let directory = |dir: PathBuf| File::open(&dir).map_err(|e| PersistError::io(dir, e));
         Ok(Self {
             root: root.to_path_buf(),
+            root_dir: directory(root.to_path_buf())?,
+            indices: directory(root.join(INDICES_DIR))?,
             _lock: lock,
             written_aliases: Mutex::default(),
             recovery_required: AtomicBool::new(false),
@@ -180,6 +194,15 @@ impl DataDir {
             .join(format!("{tag}-{}-{nanos}-{seq}", std::process::id()));
         fs::create_dir_all(&dir).map_err(|source| PersistError::io(&dir, source))?;
         Ok(dir)
+    }
+
+    fn sync_root(&self) -> Result<()> {
+        fsync_open_dir(&self.root, &self.root_dir)
+    }
+
+    /// Make the entries of [`Self::indices_dir`] durable.
+    pub(crate) fn sync_indices(&self) -> Result<()> {
+        fsync_open_dir(&self.indices_dir(), &self.indices)
     }
 
     pub(crate) fn indices_dir(&self) -> PathBuf {
@@ -217,8 +240,8 @@ impl DataDir {
                 let _ = fs::remove_file(entry.path());
             }
         }
-        fsync_dir(&indices)?;
-        fsync_dir(&self.root)
+        self.sync_indices()?;
+        self.sync_root()
     }
 
     /// Index directories present on disk (committed or not).
@@ -252,10 +275,16 @@ impl DataDir {
             .indices_dir()
             .join(format!("{DELETED_PREFIX}{}", uuid::Uuid::new_v4()));
         fs::rename(&dir, &graveyard).map_err(|source| PersistError::io(&dir, source))?;
-        fsync_dir(&self.indices_dir())?;
+        self.sync_indices()?;
         #[cfg(test)]
         crate::state::crash_at("graveyard");
-        fs::remove_dir_all(&graveyard).map_err(|source| PersistError::io(&graveyard, source))
+        // The index is gone: this only gives its disk space back, and needs
+        // file descriptors. The next start does it if it fails.
+        if let Err(error) = fs::remove_dir_all(&graveyard) {
+            tracing::warn!(path = %graveyard.display(), %error,
+                "the files of a deleted index stay until the next start");
+        }
+        Ok(())
     }
 
     // A failed directory sync after rename has an ambiguous outcome.
@@ -284,7 +313,12 @@ impl DataDir {
             out.put_str(&id)?;
             out.put_str(&serde_json::to_string(change).expect("catalog names serialize"))
         })
-        .inspect_err(|e| self.require_recovery(e))?;
+        .inspect_err(|e| {
+            // Without a file descriptor nothing was renamed: see there.
+            if !is_out_of_files(e) {
+                self.require_recovery(e);
+            }
+        })?;
         Ok(id)
     }
 
@@ -302,7 +336,7 @@ impl DataDir {
             }
             let path = self.root.join(PENDING);
             fs::remove_file(&path).map_err(|e| PersistError::io(path, e))?;
-            fsync_dir(&self.root)
+            self.sync_root()
         })();
         result.inspect_err(|e| self.require_recovery(e))
     }
@@ -368,8 +402,10 @@ impl DataDir {
             },
         )
         .inspect_err(|e| {
-            // atomic_replace_framed reports the parent for a post-rename fsync error.
-            if matches!(e, PersistError::Io { path, .. } if path == &self.root) {
+            // atomic_replace_framed reports the parent for a post-rename fsync
+            // error, and opens it before the rename.
+            let in_root = matches!(e, PersistError::Io { path, .. } if path == &self.root);
+            if in_root && !is_out_of_files(e) {
                 self.require_recovery(e);
             }
         })?;

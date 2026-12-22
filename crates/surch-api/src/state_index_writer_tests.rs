@@ -1429,6 +1429,7 @@ fn small_segments_collapse_behind_a_long_merge() {
 /// go on, no commit succeeds until a retry does.
 #[test]
 fn a_failed_background_merge_keeps_its_inputs_and_blocks_commits() {
+    let _own_files = surch_index::postings::OwnFiles::new();
     let dir = DataRoot::new();
     let (app, pause) = pause_app(dir.open(), PausePoint::MergeBuild);
     app.set_postings_disk_enabled(DOCS, true);

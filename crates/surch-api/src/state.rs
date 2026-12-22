@@ -103,7 +103,9 @@ mod source_segment {
     /// share `Arc<File>` sans verrou applicatif.
     #[derive(Debug)]
     pub(super) struct SourceSegment {
-        file: Arc<File>,
+        /// Opened by the first caller that needs room: an index can then be
+        /// made, and refuse its writes, without a file descriptor left.
+        file: Option<Arc<File>>,
         next_offset: u64,
         /// Taille deja `posix_fallocate`-ee, en octets. Le but est
         /// d'eviter l'extension ext4 *par bloc 4 KiB* a chaque `pwrite`.
@@ -135,15 +137,8 @@ mod source_segment {
             // filesystem as the index directories, so persisting links the
             // file instead of copying it).
             let path = surch_index::postings::spill_dir().join(format!("surch-source-{id}.dat"));
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&path)
-                .expect("failed to create surch source store tempfile");
             Self {
-                file: Arc::new(file),
+                file: None,
                 next_offset: 0,
                 allocated: 0,
                 #[cfg(test)]
@@ -157,6 +152,22 @@ mod source_segment {
     }
 
     impl SourceSegment {
+        /// Create the file, unless it is there.
+        pub(super) fn open(&mut self) -> std::io::Result<()> {
+            if self.file.is_none() {
+                let mut options = OpenOptions::new();
+                options.read(true).write(true).create(true).truncate(true);
+                self.file = Some(Arc::new(options.open(&self.path)?));
+            }
+            Ok(())
+        }
+
+        /// The file. A segment without one holds no byte.
+        fn file(&self) -> std::io::Result<&Arc<File>> {
+            let missing = || std::io::Error::from(std::io::ErrorKind::NotFound);
+            self.file.as_ref().ok_or_else(missing)
+        }
+
         // The scroll only reads the append-only prefix. The writer retains
         // sole responsibility for unlinking its path.
         pub(super) fn pin(&self) -> Self {
@@ -187,7 +198,7 @@ mod source_segment {
             }
             file.set_len(len)?;
             Ok(Self {
-                file: Arc::new(file),
+                file: Some(Arc::new(file)),
                 next_offset: len,
                 allocated: len,
                 #[cfg(test)]
@@ -212,9 +223,9 @@ mod source_segment {
             if self.allocated <= kept || !self.reserved.lock().is_empty() {
                 return;
             }
-            let trimmed = self.file.metadata().and_then(|metadata| {
-                match metadata.len() >= self.next_offset {
-                    true => self.file.set_len(kept),
+            let trimmed = self.file().and_then(|file| {
+                match file.metadata()?.len() >= self.next_offset {
+                    true => file.set_len(kept),
                     // `sync` reports it.
                     false => Ok(()),
                 }
@@ -244,22 +255,24 @@ mod source_segment {
         /// MVP L6: `fsync` the file, so a committed manifest only ever points
         /// at durable bytes.
         pub(super) fn sync(&self) -> std::io::Result<()> {
-            if self.file.metadata()?.len() < self.next_offset {
+            let file = self.file()?;
+            if file.metadata()?.len() < self.next_offset {
                 return Err(std::io::ErrorKind::UnexpectedEof.into());
             }
-            self.file.sync_all()
+            file.sync_all()
         }
 
         /// Send what was written so far to the disk, ahead of [`Self::sync`].
         pub(super) fn sync_written(&self) -> std::io::Result<()> {
-            self.file.sync_data()
+            self.file()?.sync_data()
         }
 
         /// Bytes of the file that are on the disk, written or reserved.
         #[cfg(test)]
         pub(super) fn disk_bytes(&self) -> u64 {
             use std::os::unix::fs::MetadataExt;
-            self.file.metadata().expect("metadata").blocks() * 512
+            let file = self.file.as_ref();
+            file.map_or(0, |file| file.metadata().expect("metadata").blocks() * 512)
         }
 
         /// Make sure the next `length` bytes have room on the disk. On an
@@ -270,18 +283,19 @@ mod source_segment {
             if end <= self.allocated {
                 return Ok(());
             }
-            let growth = self.growth(reservation(end));
-            let grown = growth.run().or_else(|_| {
+            self.open()?;
+            let file = self.file()?;
+            let grown = self.growth(file, reservation(end)).run().or_else(|_| {
                 // Nearly full: take what is needed and nothing more.
-                self.growth(end).run()
+                self.growth(file, end).run()
             });
             self.allocated = self.allocated.max(grown?);
             Ok(())
         }
 
-        fn growth(&self, to: u64) -> Growth {
+        fn growth(&self, file: &Arc<File>, to: u64) -> Growth {
             Growth {
-                file: Arc::clone(&self.file),
+                file: Arc::clone(file),
                 #[cfg(test)]
                 disk_limit: self.disk_limit.clone(),
                 from: self.next_offset,
@@ -299,12 +313,14 @@ mod source_segment {
             if self.allocated >= end + end.min(LARGEST_STEP) / 2 {
                 return None;
             }
+            // The first write opens the file.
+            let file = self.file.as_ref()?;
             let mut reserved = self.reserved.lock();
             if reserved.contains(&GROWTH) {
                 return None;
             }
             reserved.push(GROWTH);
-            let mut growth = self.growth(reservation(end));
+            let mut growth = self.growth(file, reservation(end));
             growth.reserved = Some(Arc::clone(&self.reserved));
             Some(growth)
         }
@@ -318,7 +334,7 @@ mod source_segment {
         /// stocker dans le `BTreeMap<Arc<str>, SourceBlob>`.
         pub(super) fn append(&mut self, bytes: &[u8]) -> std::io::Result<(u64, u32)> {
             self.ensure(bytes.len() as u64)?;
-            self.file.write_all_at(bytes, self.next_offset)?;
+            self.file()?.write_all_at(bytes, self.next_offset)?;
             Ok((self.advance(bytes.len()), bytes.len() as u32))
         }
 
@@ -329,7 +345,7 @@ mod source_segment {
             let offset = self.advance(bytes.len());
             self.reserved.lock().push(offset);
             let write = ReservedWrite {
-                file: Arc::clone(&self.file),
+                file: self.file.clone(),
                 reserved: Arc::clone(&self.reserved),
                 #[cfg(test)]
                 disk_limit: self.disk_limit.clone(),
@@ -351,8 +367,8 @@ mod source_segment {
         /// (no lock applicatif), share `Arc<File>` entre threads.
         pub(super) fn read(&self, offset: u64, length: u32) -> Vec<u8> {
             let mut buf = vec![0u8; length as usize];
-            self.file
-                .read_exact_at(&mut buf, offset)
+            self.file()
+                .and_then(|file| file.read_exact_at(&mut buf, offset))
                 .expect("source store segment file should accept positional read");
             buf
         }
@@ -363,11 +379,14 @@ mod source_segment {
         /// (plus reference par aucun slot `documents`).
         #[cfg(test)]
         pub(super) fn reset(&mut self) {
-            if Arc::strong_count(&self.file) > 1 {
+            let Some(file) = &self.file else {
+                return;
+            };
+            if Arc::strong_count(file) > 1 {
                 *self = Self::default();
                 return;
             }
-            if let Err(err) = self.file.set_len(0) {
+            if let Err(err) = file.set_len(0) {
                 tracing::warn!(
                     target: "surch_api::source_store",
                     ?err,
@@ -423,7 +442,8 @@ mod source_segment {
 
     /// Bytes that have their place in the segment and are not written yet.
     pub(super) struct ReservedWrite {
-        file: Arc<File>,
+        /// `None` if nobody made room for the bytes: writing them fails.
+        file: Option<Arc<File>>,
         reserved: Arc<ReservedWrites>,
         #[cfg(test)]
         disk_limit: Arc<std::sync::atomic::AtomicU64>,
@@ -435,7 +455,9 @@ mod source_segment {
         pub(super) fn run(self) -> std::io::Result<()> {
             #[cfg(test)]
             check_limit(&self.disk_limit, self.offset + self.bytes.len() as u64)?;
-            self.file.write_all_at(&self.bytes, self.offset)
+            let missing = std::io::ErrorKind::NotFound;
+            let file = self.file.as_ref().ok_or(missing)?;
+            file.write_all_at(&self.bytes, self.offset)
         }
     }
 
@@ -568,6 +590,10 @@ mod source_segment {
 
         pub(super) fn path(&self) -> &std::path::Path {
             std::path::Path::new("")
+        }
+
+        pub(super) fn open(&mut self) -> std::io::Result<()> {
+            Ok(())
         }
 
         pub(super) fn trim(&mut self, _needed: u64) {}
@@ -2056,8 +2082,8 @@ use crate::stats::{
 };
 use crate::topn::TopN;
 use surch_store::persist::{
-    fsync_dir, full_verification_enabled, hash_file_range, link_or_copy, open_framed_file,
-    write_framed_file, FramedReader, FramedWriter, PersistError, SyncFaults,
+    fsync_dir, fsync_open_dir, full_verification_enabled, hash_file_range, link_or_copy,
+    open_framed_file, write_framed_file, FramedReader, FramedWriter, PersistError, SyncFaults,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2889,7 +2915,11 @@ impl DenseIdMaps {
 /// file by `pread` instead of decoding them into the heap. `1` = on; any
 /// other value or no variable = off (the historical heap decode).
 /// Read at each reopen (not a hot path).
-fn idmap_disk_enabled() -> bool {
+///
+/// A file of at most [`SMALL_TABLES`] bytes is decoded all the same: read by
+/// `pread`, it would stay open, and a server may hold thousands of small
+/// indices.
+fn idmap_disk_enabled(bytes: u64) -> bool {
     if !cfg!(unix) {
         return false;
     }
@@ -2898,18 +2928,23 @@ fn idmap_disk_enabled() -> bool {
         2 => return true,
         _ => {}
     }
-    std::env::var("SURCH_IDMAP_DISK")
-        .ok()
-        .is_some_and(|value| value.trim() == "1")
+    bytes > SMALL_TABLES
+        && std::env::var("SURCH_IDMAP_DISK")
+            .ok()
+            .is_some_and(|value| value.trim() == "1")
 }
+
+/// Up to this size, the tables of a reopened index are read into the heap.
+const SMALL_TABLES: u64 = 256 << 10;
 
 /// `0` = follow `SURCH_IDMAP_DISK`, `1` = off, `2` = on.
 static IDMAP_DISK_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Memory lot M3: whether a reopened index leaves its `index_prefixes`
 /// postings in its meta file and reads them per query (`SURCH_PREFIX_DISK=1`)
-/// instead of decoding them into the heap. Read at each reopen.
-fn prefix_disk_enabled() -> bool {
+/// instead of decoding them into the heap. Read at each reopen; small files as
+/// in [`idmap_disk_enabled`].
+fn prefix_disk_enabled(bytes: u64) -> bool {
     if !cfg!(unix) {
         return false;
     }
@@ -2918,9 +2953,10 @@ fn prefix_disk_enabled() -> bool {
         2 => return true,
         _ => {}
     }
-    std::env::var("SURCH_PREFIX_DISK")
-        .ok()
-        .is_some_and(|value| value.trim() == "1")
+    bytes > SMALL_TABLES
+        && std::env::var("SURCH_PREFIX_DISK")
+            .ok()
+            .is_some_and(|value| value.trim() == "1")
 }
 
 /// `0` = follow `SURCH_PREFIX_DISK`, `1` = off, `2` = on.
@@ -10902,7 +10938,7 @@ impl InMemoryIndex {
         // Memory lot M3: under `SURCH_PREFIX_DISK=1` the prefix postings stay
         // in this meta file, read per query.
         let meta_path = dir.join(&manifest.meta.name);
-        let prefix_file = prefix_disk_enabled().then_some(meta_path.as_path());
+        let prefix_file = prefix_disk_enabled(meta.remaining()).then_some(meta_path.as_path());
         let (document_index, segment_cache) =
             DocumentIndex::open_persisted_with(dir, &manifest.segments, &mut meta, prefix_file)?;
         let value_kinds = if has_kinds {
@@ -10941,7 +10977,7 @@ impl InMemoryIndex {
                 _ => offset.saturating_add(u64::from(length)) <= manifest.source_len,
             },
         };
-        let decoded = if idmap_disk_enabled() {
+        let decoded = if idmap_disk_enabled(ids.remaining()) {
             decode_id_maps_on_disk(&mut ids, &ids_path, next_doc_id, &slot_in_bounds)?
         } else {
             decode_id_maps_in_heap(&mut ids, next_doc_id, &slot_in_bounds)?
@@ -11536,14 +11572,17 @@ impl AppState {
             #[cfg(test)]
             crash_at("intent");
             let opened = (|| {
+                let parent = staging.parent().expect("staging parent");
+                let parent_dir =
+                    std::fs::File::open(parent).map_err(|error| PersistError::io(parent, error))?;
                 std::fs::rename(&staging, &final_dir)
                     .map_err(|error| PersistError::io(&final_dir, error))?;
                 #[cfg(test)]
                 crash_at("renamed");
                 #[cfg(test)]
                 publication_tests::probe(self);
-                fsync_dir(&data_dir.indices_dir())?;
-                fsync_dir(staging.parent().expect("staging parent"))?;
+                data_dir.sync_indices()?;
+                fsync_open_dir(parent, &parent_dir)?;
                 #[cfg(test)]
                 crash_at("synced");
                 #[cfg(test)]
@@ -12625,6 +12664,7 @@ mod write_store_for_tests {
 
     #[test]
     fn failed_merge_blocks_refresh_snapshot_and_idle_commit() {
+        let _own_files = surch_index::postings::OwnFiles::new();
         let dir = crate::test_scratch::Scratch::new("merge");
         let scratch = dir.join("scratch");
         std::fs::create_dir_all(&scratch).unwrap();
