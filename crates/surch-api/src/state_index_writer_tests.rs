@@ -3044,6 +3044,40 @@ fn a_failed_background_sync_fails_the_commits() {
     assert_eq!(observe(&root.open()), committed);
 }
 
+/// The same for the `fsync` of a commit: the next one could succeed although
+/// the system dropped the bytes. A file that is not there is no such failure.
+#[test]
+fn a_failed_commit_sync_fails_the_later_commits() {
+    let root = DataRoot::new();
+    let app = root.open();
+    create_docs(&app);
+    app.apply_document_writes(OLD_IDS.map(old_version).to_vec());
+    app.refresh_index(DOCS).unwrap();
+    let committed = observe(&app);
+    change_old_versions(&app);
+    let writer = app.writer_of(DOCS).unwrap();
+
+    let missing = SourceSegment::default();
+    assert!(missing.sync(&writer.sync_faults).is_err());
+    assert!(missing.sync_written(&writer.sync_faults).is_err());
+    writer.sync_faults.check(&root.0).expect("no data was lost");
+
+    let refuse = Arc::clone(&writer.source().segment.refuse_sync);
+    refuse.store(true, Ordering::Relaxed);
+    assert!(app.refresh_index(DOCS).is_err());
+    refuse.store(false, Ordering::Relaxed);
+    for _ in 0..2 {
+        let error = app.refresh_index(DOCS).unwrap_err();
+        let RefreshError::Persist(error) = error else {
+            panic!("{error:?}");
+        };
+        assert!(error.to_string().contains("no space"), "{error}");
+        assert_changed_published(&app);
+    }
+    drop((writer, app));
+    assert_eq!(observe(&root.open()), committed);
+}
+
 /// The same, by an `fsync` that is still running when the files of the commit
 /// are written: the commit waits for its outcome, and no manifest names them.
 #[test]

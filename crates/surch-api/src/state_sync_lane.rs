@@ -200,8 +200,7 @@ impl AppState {
             return Ok(false);
         }
         source.wait_written();
-        let faults = &writer.sync_faults;
-        faults.sync(source.path(), || source.sync_written())?;
+        source.sync_written(&writer.sync_faults)?;
         let hash = hash_file_range(source.path(), start, end)?;
         let piece = SyncedPiece { start, end, hash };
         writer.synced().source.0.push(piece);

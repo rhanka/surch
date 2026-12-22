@@ -54,6 +54,9 @@ SIGKILL, a grace period timeout or a crash can still lose acknowledged
 writes since the last commit. Use an explicit successful `_refresh`
 where durability is required before shutdown.
 
+What happens when the process has no file descriptor left:
+[file-descriptors.md](file-descriptors.md).
+
 ## On-disk layout
 
 ```
@@ -254,12 +257,15 @@ them until a manifest does, and step 1-2 `fsync`s the same files again: the
 thread only makes that short. A commit that fails never lets another one
 use its file names.
 
-**When one of these background `fsync`s fails, the index refuses every
+**When one of these background `fsync`s fails, or the `fsync` by a commit of
+`_source` or of the data files of a segment, the index refuses every
 commit until the process restarts**: `_refresh`, settings and mapping
 changes and snapshots fail with `the disk refused data written since the
 last commit`, followed by the file and the error. The system reports a
 failed write-back only once, so the `fsync` of a later commit could succeed
-on data that is lost. Before step 4 a commit waits for the background
+on data that is lost. The other files of a commit are written again as a
+whole by the next one, so their failed `fsync` fails that commit only, and a
+file that cannot be opened is not a failed `fsync`. Before step 4 a commit waits for the background
 `fsync` in progress, and none starts until step 5 is over, so a failure
 never falls between the check and the commit point. The index goes on
 serving, unpersisted writes included; a restart reopens the last commit, and

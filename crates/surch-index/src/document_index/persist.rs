@@ -225,12 +225,25 @@ fn link_data_files(
     id: u64,
     segment: &Arc<Segment>,
     synced: &SyncedSegments,
+    faults: &SyncFaults,
 ) -> Result<(Option<PersistedFile>, Option<PersistedFile>)> {
     let digests = synced.get(segment).copied().unwrap_or_default();
     let [postings, subfields] = segment.data_files(dir)?;
     Ok((
-        link_data_file(dir, format!("seg-{id:08}.pst"), postings, digests[0])?,
-        link_data_file(dir, format!("seg-{id:08}.sub"), subfields, digests[1])?,
+        link_data_file(
+            dir,
+            format!("seg-{id:08}.pst"),
+            postings,
+            digests[0],
+            faults,
+        )?,
+        link_data_file(
+            dir,
+            format!("seg-{id:08}.sub"),
+            subfields,
+            digests[1],
+            faults,
+        )?,
     ))
 }
 
@@ -239,6 +252,7 @@ fn link_data_file(
     name: String,
     source: Option<Stored<'_>>,
     digest: Option<DataDigest>,
+    faults: &SyncFaults,
 ) -> Result<Option<PersistedFile>> {
     let target = dir.join(&name);
     let (path, len) = match source {
@@ -250,7 +264,7 @@ fn link_data_file(
             return Ok(Some(PersistedFile { name, len, hash }));
         }
     };
-    let linked = link_or_copy(path, &target)?;
+    let linked = link_or_copy(path, &target, faults)?;
     let hash = match digest {
         Some((hashed, hash)) if linked && hashed == len => hash,
         _ => hash_file_range(&target, 0, len)?,
@@ -473,7 +487,8 @@ impl DocumentIndex {
         next_file_id: &mut u64,
         dirty: &[usize],
     ) -> Result<(Vec<PersistedSegment>, SegmentPersistCache)> {
-        self.persist_segments_synced(dir, cache, &SyncedSegments::default(), next_file_id, dirty)
+        let (synced, faults) = Default::default();
+        self.persist_segments_synced(dir, cache, &synced, &faults, next_file_id, dirty)
     }
 
     /// Like [`Self::persist_segments_dirty`], without reading again the data
@@ -482,12 +497,14 @@ impl DocumentIndex {
     ///
     /// The deaths still in the overlay are written in the `.seg` files as if
     /// they had been folded, and nothing changes in memory. A segment that only
-    /// lost documents since `cache` keeps its data files.
+    /// lost documents since `cache` keeps its data files. `faults` remembers a
+    /// failed `fsync` of a file the segments go on using.
     pub fn persist_segments_synced(
         &self,
         dir: &Path,
         cache: &SegmentPersistCache,
         synced: &SyncedSegments,
+        faults: &SyncFaults,
         next_file_id: &mut u64,
         dirty: &[usize],
     ) -> Result<(Vec<PersistedSegment>, SegmentPersistCache)> {
@@ -519,7 +536,7 @@ impl DocumentIndex {
                     Some((_, persisted)) => {
                         (persisted.postings.clone(), persisted.subfields.clone())
                     }
-                    None => link_data_files(dir, id, segment, synced)?,
+                    None => link_data_files(dir, id, segment, synced, faults)?,
                 };
                 let meta = write_framed_file(
                     dir,
