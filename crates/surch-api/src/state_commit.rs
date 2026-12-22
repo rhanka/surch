@@ -126,7 +126,7 @@ impl Drop for CommitTurn {
 impl IndexWriter {
     /// A pin of the `_source` store that holds every document sequenced so
     /// far in its file, and nothing in memory. Writes go on behind it.
-    fn settle_source(&self) -> SourceStore {
+    fn settle_source(&self) -> Result<SourceStore, PersistError> {
         let sequenced = {
             let mut source = self.source_mut();
             if !source.pending.is_empty() {
@@ -134,27 +134,87 @@ impl IndexWriter {
             }
             source.blocks.len() + source.full.len()
         };
-        self.write_full_blocks();
+        self.write_full_blocks()?;
         // The other blocks are on their way: the batch that filled one writes
         // it right after it was sequenced.
         let deadline = Instant::now() + SOURCE_BLOCKS_WAIT;
         while self.source().blocks.len() < sequenced {
             if Instant::now() >= deadline {
-                self.source_mut().seal_full_blocks();
+                let sealed = self.source_mut().seal_full_blocks();
+                sealed.map_err(|error| self.source_error(error))?;
                 break;
             }
             std::thread::sleep(Duration::from_micros(200));
         }
         let settled = {
             let mut source = self.source_mut();
-            source.segment.trim();
+            source.trim();
             source.pin_sealed()
         };
         // Later blocks may have their place before the end of the pin and not
         // be written yet. No document of the pin is in them, but the hash of
         // the file covers them.
         settled.segment.wait_written();
-        settled
+        Ok(settled)
+    }
+
+    /// Have a file for a commit to name, even when it holds no document.
+    fn open_source(&self) -> Result<(), PersistError> {
+        let opened = self.source_mut().segment.open();
+        opened.map_err(|error| self.source_error(error))
+    }
+
+    fn source_error(&self, error: std::io::Error) -> PersistError {
+        PersistError::io(self.source().segment.path(), error)
+    }
+
+    /// Write the `_source` block in progress, however small.
+    pub(super) fn flush_pending_source(&self) -> Result<(), PersistError> {
+        let flushed = self.source_mut().flush_pending_block();
+        flushed.map_err(|error| self.source_error(error))
+    }
+
+    /// Compress and write the `_source` blocks this batch filled. It holds
+    /// the gate, so an exclusive operation finds every full block written.
+    /// After an error they stay in memory, readable, and the next batch or
+    /// commit writes them.
+    pub(super) fn write_full_blocks(&self) -> Result<(), PersistError> {
+        let claimed = self.source_mut().claim_full_blocks();
+        if claimed.is_empty() {
+            return Ok(());
+        }
+        let sealed = SealedBlocks::compress(claimed);
+        let reserved = self.source_mut().segment.reserve(sealed.bytes);
+        let written = reserved.and_then(|(offset, write)| write.run().map(|()| offset));
+        let mut source = self.source_mut();
+        let installed = match written {
+            Ok(offset) => {
+                source.install_blocks(offset, sealed.blocks);
+                Ok(())
+            }
+            Err(error) => {
+                source.release_blocks(&sealed.blocks);
+                Err(error)
+            }
+        };
+        drop(source);
+        installed.map_err(|error| self.source_error(error))
+    }
+
+    /// Reserve room on the disk for about `bytes` more of `_source`, while
+    /// other writers go on. If it fails, the writes that need the room find out
+    /// and report it.
+    pub(super) fn grow_source(&self, bytes: u64) {
+        let growth = {
+            let source = self.source();
+            source.segment.plan_growth(source.room_for(bytes))
+        };
+        if let Some(growth) = growth {
+            match growth.run() {
+                Ok(size) => self.source_mut().segment.grown(size),
+                Err(error) => tracing::warn!(%error, "no room to reserve for the _source"),
+            }
+        }
     }
 }
 
@@ -164,6 +224,7 @@ impl IndexWriter {
 fn write_source(
     source: &SourceStore,
     synced: &SyncedSource,
+    faults: &SyncFaults,
     state: &IndexPersistState,
 ) -> Result<(u64, Vec<SourceChunk>), PersistError> {
     let target = state.dir.join(SOURCE_NAME);
@@ -182,11 +243,8 @@ fn write_source(
         return Ok((to, chunks));
     }
     let live = source.segment.path();
-    source
-        .segment
-        .sync()
-        .map_err(|error| PersistError::io(live, error))?;
-    let same_file = sync_source_file(live, &target, from, to)?;
+    source.segment.sync(faults)?;
+    let same_file = sync_source_file(live, &target, from, to, faults)?;
     if same_file {
         chunks.extend(synced.between(from, to));
     }
@@ -212,12 +270,13 @@ fn sync_source_file(
     target: &std::path::Path,
     from: u64,
     to: u64,
+    faults: &SyncFaults,
 ) -> Result<bool, PersistError> {
     if !target
         .try_exists()
         .map_err(|error| PersistError::io(target, error))?
     {
-        return link_or_copy(live, target);
+        return link_or_copy(live, target, faults);
     }
     #[cfg(unix)]
     {
@@ -499,6 +558,7 @@ fn write_generation(
     // Before anything is written for nothing. Looked at again before the
     // manifest: the background thread may fail meanwhile.
     faults.check(dir)?;
+    let directory = std::fs::File::open(dir).map_err(|error| PersistError::io(dir, error))?;
     let known_ids = match (&state.ids, view.id_maps_key()) {
         (Some((Some(known), file)), Some(key)) if *known == key => Some(file.clone()),
         _ => None,
@@ -512,7 +572,8 @@ fn write_generation(
     let (ids_name, meta_name) = (state.file_name("ids"), state.file_name("meta"));
     let meta_version = crate::persist::meta_write_version();
 
-    let write_source = || CommitStep::Source.time(|| write_source(source, &synced.source, state));
+    let write_source =
+        || CommitStep::Source.time(|| write_source(source, &synced.source, faults, state));
     let write_segments = || {
         CommitStep::Segments.time(|| {
             let mut next = segments_from;
@@ -520,6 +581,7 @@ fn write_generation(
                 dir,
                 &state.segment_cache,
                 &synced.segments,
+                faults,
                 &mut next,
                 dirty_segments,
             )
@@ -554,7 +616,7 @@ fn write_generation(
     let no_sync = faults.settle(dir)?;
 
     let step = Instant::now();
-    fsync_dir(dir)?;
+    fsync_open_dir(dir, &directory)?;
     // Commit point.
     let manifest = IndexManifest {
         name: name.to_owned(),
@@ -589,7 +651,7 @@ fn write_generation(
 fn fresh_state(data_dir: &DataDir, name: &str) -> Result<IndexPersistState, PersistError> {
     let dir = data_dir.index_dir(name);
     std::fs::create_dir_all(&dir).map_err(|error| PersistError::io(&dir, error))?;
-    fsync_dir(&data_dir.indices_dir())?;
+    data_dir.sync_indices()?;
     Ok(IndexPersistState::fresh(dir))
 }
 
@@ -617,7 +679,8 @@ impl InMemoryIndex {
         if pending {
             self.finalize_terms_for_refresh().map_err(corrupt)?;
         }
-        let source = self.writer.settle_source();
+        self.writer.open_source()?;
+        let source = self.writer.settle_source()?;
         self.source_store = source.pin();
         if self.persist.is_none() {
             self.persist = Some(fresh_state(data_dir, name)?);
@@ -762,8 +825,11 @@ impl AppState {
         let Some(pinned) = self.pin_for_commit(index, writer)? else {
             return Ok(());
         };
+        if pinned.data_dir.is_some() {
+            writer.open_source()?;
+        }
         // After the pin, so that every document of the view is in it.
-        let source = writer.settle_source();
+        let source = writer.settle_source()?;
         let Pinned {
             mut view,
             history,

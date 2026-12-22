@@ -25,6 +25,9 @@ use std::sync::mpsc;
 use std::time::Duration;
 use surch_index::document_index::merge_lane::{MergePlan, MergeScope, MergedRun};
 
+#[path = "state_shared_work_tests.rs"]
+mod shared_work;
+
 const DOCS: &str = "docs";
 const WORDS: [&str; 6] = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"];
 const TAGS: [&str; 4] = ["red", "green", "blue", "grey"];
@@ -1426,6 +1429,7 @@ fn small_segments_collapse_behind_a_long_merge() {
 /// go on, no commit succeeds until a retry does.
 #[test]
 fn a_failed_background_merge_keeps_its_inputs_and_blocks_commits() {
+    let _own_files = surch_index::postings::OwnFiles::new();
     let dir = DataRoot::new();
     let (app, pause) = pause_app(dir.open(), PausePoint::MergeBuild);
     app.set_postings_disk_enabled(DOCS, true);
@@ -1537,17 +1541,10 @@ impl DataRoot {
         Self(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()))
     }
 
-    /// Waits for a lane thread that still holds the previous state, and with
-    /// it the lock of the directory.
+    /// The state that had the directory before gave it back when it was
+    /// dropped, whatever was in progress.
     fn open(&self) -> AppState {
-        let started = Instant::now();
-        loop {
-            match AppState::open_with_data_dir(&self.0) {
-                Ok(app) => return app,
-                Err(error) if started.elapsed() > Duration::from_secs(20) => panic!("{error:?}"),
-                Err(_) => std::thread::sleep(Duration::from_millis(5)),
-            }
-        }
+        AppState::open_with_data_dir(&self.0).unwrap()
     }
 }
 
@@ -1840,8 +1837,7 @@ fn delete_index_between_prepare_and_sequence() {
     }
 }
 
-/// The same for a partial update, which is not prepared: the writer of the
-/// deleted index refuses it.
+/// The same for a partial update: the writer of the deleted index refuses it.
 #[test]
 fn writer_of_a_deleted_index_refuses_an_update() {
     let app = new_app();
@@ -1971,6 +1967,12 @@ fn concurrent_tests_with_compressed_source() {
         "t_pause_old_version_sealed_and_unpublished",
         "t_stress_thirty_writers_with_commits",
         "t_stress_thirty_writers_with_searches_scrolls_and_refreshes",
+        "shared_work::a_full_disk_refuses_writes_and_loses_none",
+        "shared_work::an_idle_index_holds_nothing",
+        "shared_work::letting_go_races_writes",
+        "shared_work::small_indices_reserve_little_disk",
+        "shared_work::t_stress_updates_only",
+        "shared_work::updates_race_every_other_write",
     ];
     let module = module_path!().split_once("::").expect("a module path").1;
     let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -2214,6 +2216,15 @@ fn chunks_are_bounded_in_documents_and_bytes() {
     assert_eq!(lengths(huge.clone()), [1, 1, 2, 1]);
     let update = |id: &str| update_op(id, json!({"body": "a".repeat(third)}), None);
     assert_eq!(lengths(vec![update("a"), update("b"), update("c")]), [2, 1]);
+    let updates = |count| vec![update_op("a", json!({"tag": "red"}), None); count];
+    let bound = CHUNK_MAX_UPDATES;
+    assert_eq!(lengths(updates(2 * bound + 1)), [bound, bound, 1]);
+    let mixed = [
+        vec![delete_op("a"); 500],
+        updates(bound),
+        vec![delete_op("a"); 500],
+    ];
+    assert_eq!(lengths(mixed.concat()), [1_024, bound - 24]);
 
     let app = new_app();
     let results = app.apply_document_writes(huge);
@@ -3029,6 +3040,40 @@ fn a_failed_background_sync_fails_the_commits() {
         assert_changed_published(&app);
     }
     assert!(app.pin_index_for_snapshot(DOCS).is_err());
+    drop((writer, app));
+    assert_eq!(observe(&root.open()), committed);
+}
+
+/// The same for the `fsync` of a commit: the next one could succeed although
+/// the system dropped the bytes. A file that is not there is no such failure.
+#[test]
+fn a_failed_commit_sync_fails_the_later_commits() {
+    let root = DataRoot::new();
+    let app = root.open();
+    create_docs(&app);
+    app.apply_document_writes(OLD_IDS.map(old_version).to_vec());
+    app.refresh_index(DOCS).unwrap();
+    let committed = observe(&app);
+    change_old_versions(&app);
+    let writer = app.writer_of(DOCS).unwrap();
+
+    let missing = SourceSegment::default();
+    assert!(missing.sync(&writer.sync_faults).is_err());
+    assert!(missing.sync_written(&writer.sync_faults).is_err());
+    writer.sync_faults.check(&root.0).expect("no data was lost");
+
+    let refuse = Arc::clone(&writer.source().segment.refuse_sync);
+    refuse.store(true, Ordering::Relaxed);
+    assert!(app.refresh_index(DOCS).is_err());
+    refuse.store(false, Ordering::Relaxed);
+    for _ in 0..2 {
+        let error = app.refresh_index(DOCS).unwrap_err();
+        let RefreshError::Persist(error) = error else {
+            panic!("{error:?}");
+        };
+        assert!(error.to_string().contains("no space"), "{error}");
+        assert_changed_published(&app);
+    }
     drop((writer, app));
     assert_eq!(observe(&root.open()), committed);
 }

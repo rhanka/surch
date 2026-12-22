@@ -42,6 +42,8 @@ pub mod snapshot_es;
 pub mod state;
 pub mod stats;
 pub mod telemetry;
+#[cfg(test)]
+mod test_scratch;
 mod topn;
 pub mod write_validation;
 

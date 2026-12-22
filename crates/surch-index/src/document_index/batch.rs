@@ -10,7 +10,7 @@
 //! Documents are named by their position in the batch until insertion, because
 //! doc ids are only minted under the lock.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::OnceLock;
 
 use rayon::prelude::*;
@@ -140,6 +140,63 @@ impl AnalyzedBatch {
         batch
     }
 
+    /// Forget what the batch says of the documents at `positions` and take
+    /// what `newer` says of them. It holds no other document.
+    pub fn replace_documents(&mut self, positions: &[u32], newer: Self) {
+        let replaced: HashSet<u32> = positions.iter().copied().collect();
+        debug_assert!(newer
+            .positions()
+            .all(|position| replaced.contains(&position)));
+        let kept = |position: u32| !replaced.contains(&position);
+        if self.positions().any(|position| !kept(position)) {
+            self.docs.retain(|&position| kept(position));
+            self.rejected.retain(|&(position, _)| kept(position));
+            self.retain_entries(kept);
+        }
+        self.docs.extend(newer.docs);
+        self.docs.sort_unstable();
+        self.rejected.extend(newer.rejected);
+        self.entries += newer.entries;
+        for (runs, others) in [
+            (&mut self.postings, newer.postings),
+            (&mut self.prefixes, newer.prefixes),
+        ] {
+            for (field, other) in others {
+                group(runs, field).absorb(other);
+            }
+        }
+        // Stable sorts: the entries of one document keep their order.
+        for (field, other) in newer.lengths {
+            let run = group(&mut self.lengths, field);
+            run.extend(other);
+            run.sort_by_key(|&(position, ..)| position);
+        }
+        for (path, other) in newer.values {
+            let run = group(&mut self.values, path);
+            run.extend(other);
+            run.sort_by_key(|&(position, _)| position);
+        }
+    }
+
+    /// Drop the entries of the documents `keep` refuses, with the fields,
+    /// terms and values only they carry.
+    fn retain_entries(&mut self, keep: impl Fn(u32) -> bool) {
+        for runs in [&mut self.postings, &mut self.prefixes] {
+            runs.retain(|_, run| {
+                run.retain(&keep);
+                !run.is_empty()
+            });
+        }
+        self.lengths.retain(|_, run| {
+            run.retain(|&(position, ..)| keep(position));
+            !run.is_empty()
+        });
+        self.values.retain(|_, run| {
+            run.retain(|&(position, _)| keep(position));
+            !run.is_empty()
+        });
+    }
+
     /// Merge the batch without the pool, whatever its size: when several
     /// writers insert at once, each in its own slot, they already keep the
     /// cores busy and would only queue behind one another in the pool.
@@ -177,20 +234,7 @@ impl AnalyzedBatch {
         if !everything {
             // A field, term or value only dead documents carry must leave no
             // empty entry behind.
-            for runs in [&mut self.postings, &mut self.prefixes] {
-                runs.retain(|_, run| {
-                    run.retain(inserted);
-                    !run.is_empty()
-                });
-            }
-            self.lengths.retain(|_, run| {
-                run.retain(|&(position, ..)| inserted(position));
-                !run.is_empty()
-            });
-            self.values.retain(|_, run| {
-                run.retain(|&(position, _)| inserted(position));
-                !run.is_empty()
-            });
+            self.retain_entries(inserted);
         }
         let BatchTarget {
             postings,

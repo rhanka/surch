@@ -1,7 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use surch_store::{
     index_store::{IndexStore, IndexStoreConfig, IndexStoreError},
@@ -9,15 +8,48 @@ use surch_store::{
     wal::{WalOperation, WalRecord, WriteAheadLog},
 };
 
-fn unique_temp_dir(prefix: &str) -> PathBuf {
-    let mut root = std::env::temp_dir();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock is monotonic enough for test IDs")
-        .as_nanos();
-    root.push(format!("{prefix}-{nanos}-{}", std::process::id()));
-    fs::create_dir_all(&root).expect("create temp dir");
-    root
+/// A directory of a test, removed when it goes out of scope, whether the test
+/// passed or not.
+struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    fn new(tag: &str) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nanos = std::time::UNIX_EPOCH
+            .elapsed()
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        let name = format!(
+            "surch-test-{tag}-{}-{nanos}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let dir = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&dir).expect("scratch directory");
+        Self(dir)
+    }
+}
+
+impl std::ops::Deref for Scratch {
+    type Target = std::path::PathBuf;
+    fn deref(&self) -> &std::path::PathBuf {
+        &self.0
+    }
+}
+
+impl AsRef<std::path::Path> for Scratch {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn unique_temp_dir(tag: &str) -> Scratch {
+    Scratch::new(tag)
 }
 
 fn remove_dir(path: &PathBuf) {

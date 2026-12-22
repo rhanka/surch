@@ -20,6 +20,10 @@ Surch exposes three classes of operational signals.
     static_configs:
       - targets: ["surch.your-cluster:7700"]
   ```
+- Since lot M6 the memory gauges of an index written with single-document
+  requests are computed by the scrape, which reads every document of the index,
+  at most a twentieth of the time. If a scrape of a large index times out, raise
+  `scrape_timeout`: its metrics are missing for that scrape, not wrong.
 
 ## 2. Structured logs (live, stderr)
 
