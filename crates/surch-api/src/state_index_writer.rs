@@ -2258,6 +2258,7 @@ impl AppState {
             self.log_deferred(index, self.publish_pending(index));
         }
         let catalog = self.catalog.lock().expect("catalog lock");
+        let blocked = Instant::now();
         let mut gates = Vec::with_capacity(indices.len());
         let mut drained = Vec::new();
         for index in indices {
@@ -2283,6 +2284,7 @@ impl AppState {
         let store = self.publish_lock();
         drop(catalog);
         AdminWrite {
+            commits: commits.then_some(blocked),
             store,
             _gates: gates,
             _holds: Vec::new(),
@@ -2292,7 +2294,7 @@ impl AppState {
     /// [`Self::admin_write`] for an operation that commits `index`. What it
     /// waits for, it waits for before writes are held up.
     pub(super) fn commit_write(&self, index: &str) -> AdminWrite<'_> {
-        let hold = self.settle_for_commit(index);
+        let hold = CommitStep::Settle.time(|| self.settle_for_commit(index));
         let mut write = self.exclusive_write([index], true);
         write._holds.extend(hold);
         write
@@ -2301,9 +2303,19 @@ impl AppState {
 
 /// See [`AppState::admin_write`]. The store is released before the gates.
 pub(super) struct AdminWrite<'a> {
+    /// Since when a commit keeps the writes of its indices out.
+    commits: Option<Instant>,
     store: StoreWrite<'a>,
     _gates: Vec<ExclusiveGate>,
     _holds: Vec<Hold>,
+}
+
+impl Drop for AdminWrite<'_> {
+    fn drop(&mut self) {
+        if let Some(since) = self.commits {
+            CommitStep::Blocked.record(since.elapsed());
+        }
+    }
 }
 
 impl std::ops::Deref for AdminWrite<'_> {
