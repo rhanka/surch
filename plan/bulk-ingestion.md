@@ -536,6 +536,99 @@ Known limits:
 - A commit that owns its index may wait, under the store lock, for one background `fsync` more.
 - A commit still rewrites the id maps of the whole index when they changed: a time that grows with the index, now outside every lock.
 
+### M6 checklist (`ingest-m6-opus` — generic write paths)
+
+- [x] Optimistic partial updates (`crates/surch-api/src/state_index_writer.rs`): the document is read, merged, analysed and serialised before the sequencer, and applied only if the `_id` still resolves to the document it was read from. Every write gives the `_id` a new internal id, never used again, so a delete followed by the same document is seen too. Otherwise the update is done again under the sequencer, as before, with no extra attempt of its own. An update that follows another write of its `_id` in the same chunk is always done there. `retry_on_conflict` keeps its meaning. A sequencer hold covers 64 updates at most.
+- [x] Single-document writes: measured first. The rebuild that made them slow went away in M3. What was left is the memory gauges, computed again after each `PUT` and `DELETE` by reading every document of the index: they are now computed when Prometheus asks for them, and at most a twentieth of the time.
+- [x] Shared background threads (`state_background.rs`): seals, folds, merges and syncs of all the indices run on a few threads, in three classes (short, long, disk). One piece of work per turn, first come first served. A job that cannot go on leaves its thread, and whoever is in its way submits it again. Closes review P2-2 of M3 and P2-8 of M4.
+- [x] One memory budget for the writes that are not published (`state_write_buffers.rs`, `SURCH_INDEXING_BUFFER_BYTES`, 1 GiB): past it the largest open generations are closed first, no write is rejected. An index nobody writes to for 5 s publishes, then drops its writer state.
+- [x] Integrity budget shared by the builds in progress (`integrity_budget.rs`). Closes review P2-7 of M4.
+- [x] Disk reserved for `_source`. **Defect found in M6, present on `main` and in every lot before it: each index reserved 64 MiB with `posix_fallocate` as soon as it was created or written to.** A G4 run with 1 000 indices filled the disk of the workstation. An index now reserves nothing at first, then pieces of 64 KiB, then at most 64 MiB past what it holds; the unused end is given back when it is idle and at each commit. A write that finds the disk full fails with a 500 `i_o_exception` and changes nothing.
+- [x] The tests remove their temporary directories, also when they fail.
+- [x] No change of the on-disk format, no new dependency, no new `unsafe`, no 429.
+- [x] Tests added (`crates/surch-api/src/state_shared_work_tests.rs`, `generation.rs`, `integrity_budget.rs`): updates racing every other write against the serial order, conditions included; chains of updates in one batch; T-stress of updates only, 30 writers on 100 ids; 24 indices sealed, folded and merged by one thread of each class; a job that waits holds no thread; deletion and creation again with jobs queued; a tiny memory budget; an idle index lets everything go, also while it is written to; disk blocks of 200 small indices; a disk that fills up; concurrent builds within the integrity cap.
+- [x] Existing tests changed, no assertion removed or weakened:
+  - `bulk_lot_c_paths_dispatch_expected_fast_and_fallback_routes`: an `_update` now takes the prepared path.
+  - The tests that read the Prometheus page pass it the state, whose gauges it computes.
+  - The tests of the source store follow its functions, which may now fail; the helpers that made temporary directories return a guard.
+- [x] Independent review (NO-GO on one P1, no P0, six P2s), each finding checked in the code:
+  - P1-1, confirmed and fixed: the last batch inserted into a frozen generation ran its seal and its publish itself, in a `Drop`, with the gate held, instead of queueing them. The test of that case now checks which thread seals.
+  - P2-1, confirmed and fixed: a panic in the work of a lane forgot what had come up meanwhile. Test added.
+  - P2-2, done: the hold that finds the documents of the updates is added to the hold that applies them, so the figure is the total of a chunk, not its longest single hold.
+  - P2-4, done: one warning when the file system cannot reserve disk space.
+  - P2-3, P2-5 and P2-6: under the known limits, no code.
+- [x] Second and third reviews (GO, no P0 or P1): the fixes above, then the closing of a state. Two comments added; a test and a counter corrected.
+- [x] **Defect found by the CI of the pull request, older than M6: the lane threads held a copy of the state, and with it the lock of its data directory, after the last handle was dropped.** Reopening the directory at once could fail ("already in use"); a helper of the unit tests retried for that reason since M3. Jobs, parked seals and the thread of the refreshes now hold weak references (`state_closing.rs`). Dropping the last handle starts no more work, cancels merges and folds, and waits for the pieces in progress, 60 s at most. The retry of the helper is gone. Tests: 40 rounds of drop and reopen with seals, folds and merges due; a drop that waits for a paused seal.
+- [x] P1-1, P2-1 and the defect of the lock, put back together, fail the four tests written for them.
+- [x] Verification (workstation, Rust 1.91.1, final code): `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` pass. `surch-api` 1 005 passed, 6 ignored; `surch-index` 268; `surch-store` 53; `surch-demo` 75; 0 failed, no temporary file left. `surch-api` was run in parts, for lack of disk space. The tests of the crates M6 does not touch were not run.
+- [x] The same `surch-api` and `surch-index` suites on two cores with two test threads: 1 003 and 268 passed, **2 failed**, both with a 429 of the search queue, which has two places per core: `id_maps_on_disk_answer_fail_and_write_like_the_heap` (older than M5) and `wait_for_answers_at_the_next_periodic_publish` (M5) send more searches at once than it takes. They pass there with a larger `SURCH_SEARCH_QUEUE_CAPACITY`. Not changed here: they may fail on any machine with few cores.
+
+Workstation, shared disk, short runs of a second or a few: trends only. Lot C, `bulk_bench-m5opus` and M6 back to back, final code, `--scale smoke`:
+
+| scenario | Lot C | M5 | M6 | M6 / Lot C |
+|---|---|---|---|---|
+| G2, 50 % partial updates, ops/s | 24 445 | 39 890 | 54 963 | 2.25 |
+| G2, 100 % | 20 853 | 44 809 | 53 866 | 2.58 |
+| G2, 50 %, bulk p99 | 137 ms | 60 ms | 46 ms | 0.34 |
+| G2, 100 %, bulk p99 | 157 ms | 60 ms | 42 ms | 0.26 |
+| G3, docs/s | 46 868 | 104 899 | 111 362 | 2.38 |
+| G3, bulk p99 | 63 ms | 29 ms | 24 ms | 0.38 |
+| G5, server ids over explicit ids | 0.94 | 1.01 | 1.08 | |
+| G6, ops/s | 485 | 116 723 | 108 601 | 224 |
+| G6, `PUT` p99 | 58 ms | 0.25 ms | 0.29 ms | 0.005 |
+| G6, `DELETE` p99 | 52 ms | 0.18 ms | 0.12 ms | 0.002 |
+
+One run each: an earlier series gave G2 at 1.84 and 1.63 times Lot C, with chunks of 1 024 updates, and G3 at 2.09.
+
+Throughput mode, 300 000 documents, 16 writers, batches of 1 000, three interleaved pairs: median 97 220 docs/s for M5, 97 525 for M6, ratio 1.00. Lot C: 25 330, one run.
+
+G2 with 30 writers, 50 000 ids and 200 000 operations, by the number of updates a chunk may hold. The first three rows come from a binary built before the review fixes, which counts one of the two holds of a chunk; the last one counts both:
+
+| updates per chunk | 50 %: ops/s | sequencer p99 | redone | 100 %: ops/s | sequencer p99 | redone |
+|---|---|---|---|---|---|---|
+| 1 024, two runs | 70 097, 76 643 | 13.6, 15.7 ms | 13 % | 61 099, 56 929 | 18.9, 37.7 ms | 24 % |
+| 256, two runs | 72 824, 70 725 | 14.7, 16.8 ms | 13 % | 68 898, 50 583 | 10.5, 11.5 ms | 13 % |
+| 128, two runs | 77 606, 70 914 | 10.5, 9.4 ms | 7 % | 76 474, 52 620 | 8.4, 7.3 ms | 7 % |
+| 64, final code, two runs | 79 262, 84 790 | 7.9, 8.4 ms | 3 % | 83 575, 83 380 | 7.3, 6.8 ms | 4 % |
+
+The part redone is of the updates. Lot C was not run in this shape: its binary has no option for the number of ids.
+
+G4, 4 writers, 50 documents a batch:
+
+| | Lot C, 20 indices | M5, 20 | M6, 20 | M6, 200 | M6, 1 000 |
+|---|---|---|---|---|---|
+| docs/s | 19 857 | 15 522 | 26 695 | 33 187 | 32 680 |
+| memory per index after the load | 2 006 KiB | 2 119 KiB | 2 143 KiB | 1 705 KiB | 1 669 KiB |
+| the same after 15 s idle | not measured | not measured | 5 745 KiB | 2 237 KiB | 1 893 KiB |
+| threads before, after | 9, 18 | 9, 30 | 9, 31 | 9, 31 | 9, 31 |
+| disk in use, idle | not measured | not measured | 4.0 MB | 40 MB | 200 MB |
+
+The process takes 70 to 230 MB more once the indices are idle, that is after they published: **memory goes up there, not down. The cause is unverified** (what the allocator keeps after the seals is a guess). Lot C could not be run with more indices: it reserves 64 MiB of disk for each.
+
+Gates, to be measured on the VM:
+
+- [ ] G2 at 2x Lot C or more, 30 writers: 2.25 and 2.58 in the short runs with fewer writers. Unverified at size.
+- [ ] G3 at 2x Lot C or more, 30 writers: 2.38, the same reserve.
+- [ ] G2 and G3, p99 under 5 s: 0.3 s at most here. Unverified at size.
+- [ ] Sequencer hold p99 at 8 ms or less on partial updates: **not settled**, 6.8 to 8.4 ms with 30 writers on 8 cores, one run of four above.
+- [ ] G5 at 0.95x or more: 1.08, one short run.
+- [ ] G6, p99 at Lot C or less, and well above 195 ops/s: met by a wide margin in the short runs.
+- [ ] G4, memory per idle index within 64 KiB of Lot C: **not shown**. With 20 indices M6 is 137 KiB above right after the load, and far above once idle; with 1 000 it is below what Lot C takes with 20, which is not the same test.
+- [ ] G4, threads: 31 with 20, 200 or 1 000 indices. To confirm on 32 cores.
+- [ ] No loss of throughput against M5: 1.00. Unverified at 10 M.
+
+Known limits:
+
+- Updates of a small set of hot ids are often done again under the sequencer: up to 6 022 of 10 000 on 2 000 ids, before chunks were cut to 64 updates.
+- The memory budget counts postings only, not columns, id maps nor history. Past it, each batch looks at every index once (review P2-5): to measure with many indices and a small budget.
+- With `refresh_interval: -1` an idle index keeps its pending writes in memory.
+- A block of `_source` whose write failed is written again further on, and leaves a hole in `source.dat` that nothing reads (review P2-3).
+- A scrape of Prometheus computes the memory gauges and reads every document of the indices written since (review P2-6): on a large index it may time out.
+- Dropping the last handle of a state may block its thread for the length of a seal or of an `fsync`.
+- Creating the file of an index still panics when the disk has no inode left.
+- A seal still reserves 64 MiB for each spill file of its postings, for as long as it lasts.
+- An index whose merge waits for a long thread, behind the long merges of others, piles up small segments meanwhile.
+
 ### Full-scale run commands (32-core host, disk budget < 25 GB)
 
 Release build (keep `$PWD/target/release/ingest_spike` and `$PWD/target/release/bulk_bench`):
