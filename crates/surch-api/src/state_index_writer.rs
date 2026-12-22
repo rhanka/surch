@@ -70,10 +70,16 @@ const POISONED: &str = "index writer lock should not be poisoned";
 fn writer_slots() -> usize {
     static SLOTS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *SLOTS.get_or_init(|| {
-        writer_slots_from(
+        let slots = writer_slots_from(
             std::env::var("SURCH_WRITER_SLOTS").ok().as_deref(),
             std::thread::available_parallelism().map_or(1, usize::from),
-        )
+        );
+        // The unit tests need a second slot, however small the machine.
+        if cfg!(test) {
+            slots.max(2)
+        } else {
+            slots
+        }
     })
 }
 
