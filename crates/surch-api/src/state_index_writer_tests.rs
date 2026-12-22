@@ -1158,6 +1158,74 @@ fn delete_index_racing_writes() {
     assert_eq!(observe(&root.open()), refreshed);
 }
 
+/// The index is deleted, and maybe created again, between the preparation of a
+/// batch and its sequencing: the batch goes to the index that is there, never
+/// to the writer of the deleted one.
+#[test]
+fn delete_index_between_prepare_and_sequence() {
+    for recreate in [false, true] {
+        let mut app = new_app();
+        app.apply_document_writes(vec![old_version("gone")]);
+        let old = app.writer_of(DOCS).unwrap();
+        let (other, once) = (app.clone(), AtomicBool::new(false));
+        app.before_bulk_commit = Some(Arc::new(move || {
+            if !once.swap(true, Ordering::Relaxed) {
+                other.delete_index(DOCS);
+                if recreate {
+                    create_docs(&other);
+                }
+            }
+        }));
+        let results = app.apply_document_writes(vec![new_version("over"), delete_op("gone")]);
+        let outcomes = results.iter().map(|result| match result {
+            DocumentWriteResult::Applied {
+                outcome, revision, ..
+            } => (*outcome, revision.seq_no),
+            DocumentWriteResult::Failed { .. } => panic!("{result:?}"),
+        });
+        // Numbered from zero, in an index that never held `gone`.
+        assert_eq!(
+            outcomes.collect::<Vec<_>>(),
+            [
+                (DocumentWriteOutcome::Created, 0),
+                (DocumentWriteOutcome::NotFound, 1)
+            ]
+        );
+        assert!(!Arc::ptr_eq(&old, &app.writer_of(DOCS).unwrap()));
+        assert_eq!(app.count(DOCS), 1);
+        assert!(app.get_document(DOCS, "over").is_some());
+        let over = BTreeSet::from(["over".to_owned()]);
+        assert_eq!(hits(&app, json!({"match_all": {}})), over);
+        app.refresh_index(DOCS).unwrap();
+        assert_eq!(hits(&app, json!({"term": {"body": "bravo"}})), over);
+    }
+}
+
+/// The same for a partial update, which is not prepared: the writer of the
+/// deleted index refuses it.
+#[test]
+fn writer_of_a_deleted_index_refuses_an_update() {
+    let app = new_app();
+    app.apply_document_writes(vec![old_version("gone")]);
+    let old = app.writer_of(DOCS).unwrap();
+    let source = json!({"body": "bravo", "tag": "blue"});
+    let update = update_op("gone", source.clone(), Some(source));
+    let mut batch = Batch::of(&app, vec![update]);
+    app.delete_index(DOCS);
+    create_docs(&app);
+    let sequenced = app.sequence_chunk(
+        DOCS,
+        &old,
+        &mut batch.items,
+        &batch.prepared,
+        None,
+        &mut || unreachable!("no generated id"),
+        &mut batch.results,
+    );
+    assert!(matches!(sequenced, Err(Unsequenced::StaleIndex)));
+    assert_eq!(app.count(DOCS), 0);
+}
+
 // --- T-stress -------------------------------------------------------------
 
 /// Every write to one `_id`, whichever thread made it.

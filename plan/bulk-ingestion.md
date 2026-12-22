@@ -337,13 +337,13 @@ Design authority: `.design-review.md` (merged design = `.design-fable.md` skelet
   - Fault injection: six faults seeded in the writer (stale id resolution, lost old or intra-generation tombstones, seal that does not wait for its batches, rebase that drops a pending layer, stale mapping accepted) each fail at least one of these tests. Two were first missed; the live counts are now compared at every cut.
   - Tests adapted to the new access paths, assertions unchanged: the id-map oracles read the pending generation through `realtime_*`; `bulk_lot_c_value_kinds_parity_on_intra_batch_kind_change` publishes before it reads the published kinds.
 - [x] Verification (workstation, Rust 1.91.1): `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` pass; `cargo test -p surch-index` 262 passed, 0 failed; `cargo test -p surch-api` 933 passed, 0 failed, 6 ignored.
-- [x] Verification of the review fixes (VM, Rust 1.91.1): fmt check and workspace clippy `-D warnings` pass; `cargo test -p surch-index` 262 passed, 0 failed; `cargo test -p surch-api` 943 passed, 0 failed, 6 ignored. Throughput was not measured again after the fixes.
+- [x] Verification of the review fixes (VM, Rust 1.91.1): fmt check and workspace clippy `-D warnings` pass; `cargo test -p surch-index` 262 passed, 0 failed; `cargo test -p surch-api` 945 passed, 0 failed, 6 ignored. Throughput was not measured again after the fixes.
 - [x] Independent review (NO-GO on one P0), findings checked in the code and all confirmed:
   - P0-1: creating an index that exists persisted it under the bare store lock, and could take a generation from the seal lane (lost generation, unusable index) or deadlock sequencer against store. Index creation now goes through the admin drain; the direct publish refuses a generation it does not own (`RefreshError::Busy`) and leaves it queued. Regression tests hold the lane before the seal and before the publish, then check count, GET, search and reopen.
   - P2-1: the module header gives the order the code follows, with the two leaves held together and the one `store -> seq` exception.
   - P2-3: generations of one index are sealed and installed strictly in turn, so a seal reads the integrity budget its predecessor left.
   - P2-4: chunks are bounded in bytes too.
-  - P2-5: deletion and creation of the index under racing writes; crash image and refresh with a seal in flight; stress with a data directory; T-pause (a) runs on any machine; the concurrent tests run again with compressed `_source` in a child process.
+  - P2-5: deletion and creation of the index under racing writes; deletion between the preparation of a batch and its sequencing; crash image and refresh with a seal in flight; stress with a data directory; T-pause (a) runs on any machine; the concurrent tests run again with compressed `_source` in a child process.
 - [ ] Gates on the dedicated 32-vCPU VM, 30 writers unless stated, run by the conductor on `1182126` (same code as `5303d14`, before the fixes of the review):
 
   | cell | docs/s | other |
