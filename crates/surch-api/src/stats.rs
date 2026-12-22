@@ -38,33 +38,22 @@ use crate::state::AppState;
 /// by the number of physical indices in the cluster; there is no
 /// per-document or per-query cardinality blow-up.
 pub fn refresh_memory_gauges(state: &AppState, index: &str) {
-    let usage = state.index_memory_usage(index).unwrap_or_default();
-    let doc_count = state.index_doc_count(index).unwrap_or(0);
-    let (state_docs_overhead, state_id_maps) =
-        state.index_state_memory_bytes(index).unwrap_or((0, 0));
-    let disk_segment_bytes = state.index_disk_segment_bytes(index).unwrap_or(0);
-    let disk_segment_peak_bytes = state.index_disk_segment_peak_bytes(index).unwrap_or(0);
-    let disk_postings_bytes = state.index_disk_postings_bytes(index).unwrap_or(0);
-    let disk_postings_skipped_terms = state.index_disk_postings_skipped_terms(index).unwrap_or(0);
-    let disk_subfield_values_bytes = state.index_disk_subfield_values_bytes(index).unwrap_or(0);
-    let postings_codec_stats = state.index_postings_codec_stats(index).unwrap_or_default();
-    let p2_integrity_metrics = state.index_p2_integrity_metrics(index).unwrap_or_default();
-    let segment_count = state.index_segment_count(index);
+    let snap = state.index_gauge_snapshot(index).unwrap_or_default();
     set_gauges(
         index,
-        doc_count,
-        &usage,
-        state_docs_overhead,
-        state_id_maps,
-        disk_segment_bytes,
-        disk_segment_peak_bytes,
-        disk_postings_bytes,
-        disk_postings_skipped_terms,
-        disk_subfield_values_bytes,
-        postings_codec_stats,
-        segment_count,
+        snap.doc_count,
+        &snap.usage,
+        snap.state_docs_overhead,
+        snap.state_id_maps,
+        snap.disk_segment_bytes,
+        snap.disk_segment_peak_bytes,
+        snap.disk_postings_bytes,
+        snap.disk_postings_skipped_terms,
+        snap.disk_subfield_values_bytes,
+        snap.postings_codec_stats,
+        snap.segment_count,
     );
-    set_p2_integrity_gauges(index, p2_integrity_metrics);
+    set_p2_integrity_gauges(index, snap.p2_integrity_metrics);
     refresh_runtime_memory_gauges();
 }
 

@@ -95,6 +95,7 @@ const COMMUNES: &[(&str, &str, &str, &str)] = &[
 enum BenchMode {
     #[default]
     Throughput,
+    Raw,
     G1,
     G2,
     G3,
@@ -207,6 +208,7 @@ fn parse_args() -> Config {
                 i += 1;
                 cfg.mode = match args[i].to_ascii_lowercase().as_str() {
                     "throughput" | "default" => BenchMode::Throughput,
+                    "raw" | "read-after-write" => BenchMode::Raw,
                     "g1" => BenchMode::G1,
                     "g2" => BenchMode::G2,
                     "g3" => BenchMode::G3,
@@ -216,7 +218,7 @@ fn parse_args() -> Config {
                     "http-timeout" | "timeout" => BenchMode::HttpTimeout,
                     "all" => BenchMode::All,
                     other => panic!(
-                        "unknown --mode value: {other} (expected throughput|g1|g2|g3|g4|g5|g6|http-timeout|all)"
+                        "unknown --mode value: {other} (expected throughput|raw|g1|g2|g3|g4|g5|g6|http-timeout|all)"
                     ),
                 };
             }
@@ -250,7 +252,7 @@ fn parse_args() -> Config {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: bulk_bench [--mode throughput|g1|g2|g3|g4|g5|g6|http-timeout|all] [--scale smoke|full] [--docs N] [--dup-docs N] [--batch-size B] [--writers 1,8,30] [--dup-pct 0,10 | --dup-permille 0,10] [--data-dir PATH] [--mapping real|dataprep] [--searchers S] [--indices M] [--clients C] [--timeout-ms MS] [--max-tries K]"
+                    "Usage: bulk_bench [--mode throughput|raw|g1|g2|g3|g4|g5|g6|http-timeout|all] [--scale smoke|full] [--docs N] [--dup-docs N] [--batch-size B] [--writers 1,8,30] [--dup-pct 0,10 | --dup-permille 0,10] [--data-dir PATH] [--mapping real|dataprep] [--searchers S] [--indices M] [--clients C] [--timeout-ms MS] [--max-tries K]"
                 );
                 std::process::exit(0);
             }
@@ -400,6 +402,7 @@ const REPORTED_ENV_VARS: &[&str] = &[
     "SURCH_SOURCE_COMPRESS",
     "SURCH_DENSIFY_BUDGET_DOCS",
     "SURCH_FLUSH_BUDGET_BYTES",
+    "SURCH_MERGE_FLOOR_DOCS",
     "SURCH_MERGE_MAX_DOCS",
     "SURCH_MERGE_FANIN",
 ];
@@ -622,9 +625,13 @@ async fn run_scenario(
         counters.publishes,
         counters.flush_firings,
         counters.densify_firings,
-        counters.write_lock_hold_percentile_ns(0.50) as f64 / 1_000_000.0,
-        counters.write_lock_hold_percentile_ns(0.95) as f64 / 1_000_000.0,
-        counters.write_lock_hold_max_ns as f64 / 1_000_000.0,
+        counters.write_lock_holds.percentile_ns(0.50) as f64 / 1_000_000.0,
+        counters.write_lock_holds.percentile_ns(0.95) as f64 / 1_000_000.0,
+        counters.write_lock_holds.max_ns as f64 / 1_000_000.0,
+    );
+    println!(
+        "  publish ({scenario_label}): {}",
+        publish_report(&counters)
     );
     if retry_ratio_str != "-" {
         println!("  retry/fresh p50 ({scenario_label}): {retry_ratio_str}");
@@ -641,6 +648,32 @@ async fn run_scenario(
             dir_size_bytes(dir)
         );
     }
+}
+
+/// Every publish section of a run, entry to exit, then the parts it is made
+/// of (milliseconds).
+fn publish_report(counters: &surch_api::state::BulkPerfCounters) -> serde_json::Value {
+    let mut report = serde_json::Map::new();
+    for (name, holds) in [
+        ("hold", &counters.publish_holds),
+        ("seal", &counters.publish_seals),
+        ("replay", &counters.publish_replays),
+        ("merge", &counters.publish_merges),
+        ("densify", &counters.publish_densifies),
+    ] {
+        let ms = |ns: u64| (ns as f64 / 1_000.0).round() / 1_000.0;
+        report.insert(
+            name.to_owned(),
+            serde_json::json!({
+                "n": holds.count,
+                "mean": ms(holds.sum_ns.checked_div(holds.count).unwrap_or(0)),
+                "p50": ms(holds.percentile_ns(0.50)),
+                "p99": ms(holds.percentile_ns(0.99)),
+                "max": ms(holds.max_ns),
+            }),
+        );
+    }
+    report.into()
 }
 
 async fn open_bench_state(
@@ -900,7 +933,8 @@ async fn run_g1(cfg: &Config) {
             "search_p99_ms": percentile_ms(&search_lats, 0.99),
             "search_max_ms": percentile_ms(&search_lats, 1.0),
             "stats_polls": stats_polls,
-            "lkp95_ms": counters.write_lock_hold_percentile_ns(0.95) as f64 / 1_000_000.0,
+            "lkp95_ms": counters.write_lock_holds.percentile_ns(0.95) as f64 / 1_000_000.0,
+            "publish": publish_report(&counters),
             "wall_s": wall_s,
             "cpu_s": cpu_s,
             "peak_rss_kib": read_proc_status_u64("VmHWM:"),
@@ -1000,9 +1034,9 @@ async fn run_g2(cfg: &Config) {
         let wall_s = started.elapsed().as_secs_f64();
         let cpu_s = (process_cpu_s() - cpu_before).max(0.0);
         all_lats.sort_unstable();
-        let counters = AppState::bulk_perf_counters();
         let count = state.count(INDEX_NAME);
         assert_eq!(count, id_set_size as u64, "G2 exact _count mismatch");
+        let counters = AppState::bulk_perf_counters();
 
         println!(
             "{}",
@@ -1018,9 +1052,12 @@ async fn run_g2(cfg: &Config) {
                 "p95_ms": percentile_ms(&all_lats, 0.95),
                 "p99_ms": percentile_ms(&all_lats, 0.99),
                 "max_ms": percentile_ms(&all_lats, 1.0),
-                "lkp50_ms": counters.write_lock_hold_percentile_ns(0.50) as f64 / 1_000_000.0,
-                "lkp95_ms": counters.write_lock_hold_percentile_ns(0.95) as f64 / 1_000_000.0,
-                "lkmax_ms": counters.write_lock_hold_max_ns as f64 / 1_000_000.0,
+                "lkp50_ms": counters.write_lock_holds.percentile_ns(0.50) as f64 / 1_000_000.0,
+                "lkp95_ms": counters.write_lock_holds.percentile_ns(0.95) as f64 / 1_000_000.0,
+                "lkmax_ms": counters.write_lock_holds.max_ns as f64 / 1_000_000.0,
+                "publish": publish_report(&counters),
+                "flsh": counters.flush_firings,
+                "dnsf": counters.densify_firings,
                 "rebld": counters.rebuild_index_calls,
                 "wall_s": wall_s,
                 "cpu_s": cpu_s,
@@ -1642,10 +1679,181 @@ async fn run_http_timeout(cfg: &Config) {
     }
 }
 
+/// Read-after-write probe (M2 gate): seed an index (1 M docs full / 20 k smoke),
+/// then run cycles of bulk 500 + immediate search, measuring read-after-write
+/// search latency (which triggers delta publish) and publish-hold duration.
+async fn run_raw(cfg: &Config) {
+    let (seed_docs, cycles) = match cfg.scale {
+        ScaleChoice::Smoke => (20_000usize, 10usize),
+        ScaleChoice::Full => (cfg.docs.max(1_000_000), 20usize),
+    };
+    let (state, dir) =
+        open_bench_state(cfg.data_dir.as_deref(), "raw", INDEX_NAME, cfg.mapping).await;
+
+    let seed_started = Instant::now();
+    let (seed_batches, expected_seed) = build_batches(seed_docs, cfg.batch_size, 0, cfg.mapping);
+    for b in seed_batches {
+        let resp = bulk_state_handler(State(state.clone()), RawQuery(None), b)
+            .await
+            .into_response();
+        assert!(
+            resp.status().is_success(),
+            "raw seed bulk failed: {}",
+            resp.status()
+        );
+    }
+    let seed_wall_s = seed_started.elapsed().as_secs_f64();
+
+    let t_ref = Instant::now();
+    state
+        .refresh_index(INDEX_NAME)
+        .expect("refresh after raw seed");
+    let seed_refresh_ms = t_ref.elapsed().as_secs_f64() * 1_000.0;
+
+    // Pre-build the delta 500-doc batches so generation time is outside the probe loop.
+    let mut rng = Rng(0x5241_5700_0001);
+    let mut probe_batches = Vec::with_capacity(cycles);
+    let mut probe_uids = Vec::with_capacity(cycles);
+    for cycle in 0..cycles {
+        let mut body = String::with_capacity(cfg.batch_size * 520);
+        let mut last_uid = String::new();
+        for local in 0..cfg.batch_size {
+            let seq = seed_docs + cycle * cfg.batch_size + local;
+            let uid = format!("raw-{cycle:04}-{local:04}");
+            body.push_str(&format!(
+                "{{\"index\":{{\"_index\":\"{INDEX_NAME}\",\"_id\":\"{uid}\"}}}}\n"
+            ));
+            body.push_str(&build_doc_json(seq, &uid, &mut rng, cfg.mapping));
+            body.push('\n');
+            last_uid = uid;
+        }
+        probe_batches.push(body);
+        probe_uids.push(last_uid);
+    }
+
+    let match_query = serde_json::json!({
+        "query": { "match": { "NOM": "MARTIN" } },
+        "size": 10
+    })
+    .to_string();
+
+    AppState::reset_bulk_perf_counters();
+    let mut bulk_lats = Vec::with_capacity(cycles);
+    let mut raw_search_lats = Vec::with_capacity(cycles);
+    let mut warm_search_lats = Vec::with_capacity(cycles);
+
+    for (batch, check_uid) in probe_batches.into_iter().zip(probe_uids.into_iter()) {
+        let t_bulk = Instant::now();
+        let resp = bulk_state_handler(State(state.clone()), RawQuery(None), batch)
+            .await
+            .into_response();
+        assert!(
+            resp.status().is_success(),
+            "raw probe bulk failed: {}",
+            resp.status()
+        );
+        bulk_lats.push(t_bulk.elapsed().as_nanos() as u64);
+
+        let t_raw = Instant::now();
+        let search_resp = surch_api::search::search_handler(
+            State(state.clone()),
+            Path(INDEX_NAME.to_owned()),
+            axum::extract::Query(std::collections::HashMap::new()),
+            match_query.clone(),
+        )
+        .await
+        .into_response();
+        assert!(
+            search_resp.status().is_success(),
+            "raw probe search failed: {}",
+            search_resp.status()
+        );
+        raw_search_lats.push(t_raw.elapsed().as_nanos() as u64);
+
+        let uid_query = serde_json::json!({
+            "query": { "term": { "UID": check_uid } },
+            "size": 1
+        })
+        .to_string();
+        let t_warm = Instant::now();
+        let check_resp = surch_api::search::search_handler(
+            State(state.clone()),
+            Path(INDEX_NAME.to_owned()),
+            axum::extract::Query(std::collections::HashMap::new()),
+            uid_query,
+        )
+        .await
+        .into_response();
+        assert!(check_resp.status().is_success());
+        warm_search_lats.push(t_warm.elapsed().as_nanos() as u64);
+        let bytes = axum::body::to_bytes(check_resp.into_body(), 1024 * 1024)
+            .await
+            .expect("read check search body");
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).expect("json check body");
+        let hits = parsed["hits"]["hits"]
+            .as_array()
+            .map(|a| a.len())
+            .unwrap_or(0);
+        assert_eq!(
+            hits, 1,
+            "read-after-write search missed just-indexed uid {check_uid}"
+        );
+    }
+
+    bulk_lats.sort_unstable();
+    raw_search_lats.sort_unstable();
+    warm_search_lats.sort_unstable();
+    let counters = AppState::bulk_perf_counters();
+    let expected_total = (expected_seed + cycles * cfg.batch_size) as u64;
+    let count = state.count(INDEX_NAME);
+    assert_eq!(count, expected_total, "raw exact _count mismatch");
+
+    println!(
+        "{}",
+        serde_json::json!({
+            "mode": "raw",
+            "scale": match cfg.scale { ScaleChoice::Smoke => "smoke", ScaleChoice::Full => "full" },
+            "seed_docs": seed_docs,
+            "batch_size": cfg.batch_size,
+            "cycles": cycles,
+            "seed_wall_s": seed_wall_s,
+            "seed_refresh_ms": seed_refresh_ms,
+            "bulk_p50_ms": percentile_ms(&bulk_lats, 0.50),
+            "bulk_p95_ms": percentile_ms(&bulk_lats, 0.95),
+            "bulk_p99_ms": percentile_ms(&bulk_lats, 0.99),
+            "bulk_max_ms": percentile_ms(&bulk_lats, 1.0),
+            "search_raw_p50_ms": percentile_ms(&raw_search_lats, 0.50),
+            "search_raw_p95_ms": percentile_ms(&raw_search_lats, 0.95),
+            "search_raw_p99_ms": percentile_ms(&raw_search_lats, 0.99),
+            "search_raw_max_ms": percentile_ms(&raw_search_lats, 1.0),
+            "search_warm_p50_ms": percentile_ms(&warm_search_lats, 0.50),
+            "search_warm_p99_ms": percentile_ms(&warm_search_lats, 0.99),
+            "publishes": counters.publishes,
+            "publishes_mean_ms": if counters.publishes > 0 {
+                counters.publishes_ns as f64 / counters.publishes as f64 / 1_000_000.0
+            } else {
+                0.0
+            },
+            "publish": publish_report(&counters),
+            "segment_count": state.index_segment_count(INDEX_NAME),
+            "peak_rss_kib": read_proc_status_u64("VmHWM:"),
+            "count": count,
+        })
+    );
+    drop(state);
+    if let Some(d) = dir {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
 #[tokio::main(flavor = "multi_thread")]
 async fn main() {
     let cfg = parse_args();
     match cfg.mode {
+        BenchMode::Raw => {
+            run_raw(&cfg).await;
+            return;
+        }
         BenchMode::G1 => {
             run_g1(&cfg).await;
             return;

@@ -5,10 +5,8 @@
 //! explicit published mode for tombstoning ([`TombstoneMode`]), and the
 //! publish-time segment install ([`DocumentIndex::install_sealed_segment`]).
 //!
-//! **Nothing in this module is wired into the write or read path yet.**
-//! Production behaviour is bit-identical: no existing code calls these
-//! functions. They are the library the M2/M3 lots install behind the
-//! publish step.
+//! Lot M2 routes every publish of the serial engine through this module;
+//! M3 adds the concurrent writer slots on top of the same seal.
 //!
 //! Design contracts implemented here:
 //!
@@ -38,8 +36,8 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use super::{
-    AnalyzedDocument, DocumentIndex, FieldLengthStats, LiveDocsBitset, PrefixMap, Result, Segment,
-    SubfieldColumn,
+    AnalyzedDocument, DocumentIndex, DocumentIndexError, FieldLengthStats, LiveDocsBitset,
+    PrefixMap, Segment, SubfieldColumn,
 };
 use crate::postings::PostingsBuilder;
 
@@ -84,6 +82,11 @@ impl ColumnBlock {
     /// accounting check in `.design-fable.md` §2.7).
     pub fn live_doc_count(&self) -> usize {
         self.live_docs.count()
+    }
+
+    /// Whether `doc_id` falls inside this block's range.
+    fn covers(&self, doc_id: u32) -> bool {
+        doc_id >= self.doc_base && doc_id - self.doc_base < self.doc_count
     }
 
     /// Record one document's eager columns into this block. `doc_id` must
@@ -153,14 +156,52 @@ impl SlotBuilder {
     /// Insert one sequenced batch covering `[doc_base, doc_base + doc_count)`.
     /// `docs` must contain surviving documents in ascending `doc_id` order
     /// within that range (intra-batch superseded documents may be omitted).
+    ///
+    /// A batch that starts exactly where the slot's last [`ColumnBlock`] ends
+    /// extends that block, so a slot fed contiguous ranges keeps ONE block
+    /// built by the same column writes as the serial seal. Any other batch
+    /// opens its own block: the ids in between may still come from elsewhere,
+    /// and blocks must not overlap. A caller that knows them to be dead passes
+    /// a range that includes them.
+    ///
+    /// Each document is validated before its first mutation: a rejected
+    /// document leaves no trace in the slot, every other document of the
+    /// batch is inserted exactly once, and the rejected ids are returned so
+    /// the caller retries only those.
     pub fn insert_batch(
         &mut self,
         doc_base: u32,
         doc_count: u32,
         docs: Vec<(u32, AnalyzedDocument)>,
-    ) -> Result<()> {
-        let mut block = ColumnBlock::new(doc_base, doc_count);
+    ) -> std::result::Result<(), RejectedDocuments> {
+        let extends_last = self
+            .blocks
+            .last()
+            .is_some_and(|last| last.doc_base.saturating_add(last.doc_count) == doc_base);
+        // A single re-inserted document (the caller's retry of a rejected
+        // one) goes back into the block that already covers its id.
+        let block_idx = if extends_last {
+            let last = self.blocks.len() - 1;
+            let block = &mut self.blocks[last];
+            block.doc_count = doc_base + doc_count - block.doc_base;
+            last
+        } else if let Some(covering) = self
+            .blocks
+            .iter()
+            .rposition(|block| doc_count == 1 && block.covers(doc_base))
+        {
+            covering
+        } else {
+            self.blocks.push(ColumnBlock::new(doc_base, doc_count));
+            self.blocks.len() - 1
+        };
+
+        let mut rejected = Vec::new();
         for (doc_id, document) in docs {
+            if let Err(error) = PostingsBuilder::validate(&document.postings) {
+                rejected.push((doc_id, error.into()));
+                continue;
+            }
             for (field, prefix) in document.prefixes {
                 self.prefixes
                     .entry(field)
@@ -169,28 +210,52 @@ impl SlotBuilder {
                     .or_default()
                     .insert(doc_id);
             }
-            for (field, term, positions) in document.postings {
-                // An empty term (empty keyword value) is not indexed; skipping
-                // it here keeps one odd value from aborting the merge of the
-                // rest of the batch, exactly like `merge_analyzed`.
-                if term.is_empty() {
-                    continue;
-                }
-                self.postings.add(field, term, doc_id, positions)?;
-            }
-            block.record_document(doc_id, document.field_lengths, document.subfield_values);
+            self.postings.add_validated(doc_id, document.postings);
+            self.blocks[block_idx].record_document(
+                doc_id,
+                document.field_lengths,
+                document.subfield_values,
+            );
         }
-        if block.live_doc_count() > 0 {
-            self.blocks.push(block);
+        if self.blocks[block_idx].live_doc_count() == 0 {
+            self.blocks.remove(block_idx);
         }
-        Ok(())
+        if rejected.is_empty() {
+            Ok(())
+        } else {
+            Err(RejectedDocuments { rejected })
+        }
     }
 
     /// Convenience wrapper for inserting a single document (a batch of 1).
-    pub fn insert_one(&mut self, doc_id: u32, document: AnalyzedDocument) -> Result<()> {
+    pub fn insert_one(
+        &mut self,
+        doc_id: u32,
+        document: AnalyzedDocument,
+    ) -> std::result::Result<(), RejectedDocuments> {
         self.insert_batch(doc_id, 1, vec![(doc_id, document)])
     }
 }
+
+/// Documents [`SlotBuilder::insert_batch`] refused, each with its reason.
+/// None of them left anything in the slot; every other document of the batch
+/// was inserted.
+#[derive(Debug)]
+pub struct RejectedDocuments {
+    pub rejected: Vec<(u32, DocumentIndexError)>,
+}
+
+impl std::fmt::Display for RejectedDocuments {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} document(s) rejected", self.rejected.len())?;
+        if let Some((doc_id, error)) = self.rejected.first() {
+            write!(f, ", first doc_id {doc_id}: {error}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for RejectedDocuments {}
 
 /// The seal inputs: the generation's slot builders, its doc-id range, the
 /// tombstone targets that fall INSIDE the range, and the pinned build
@@ -293,10 +358,14 @@ pub fn seal_generation(frozen: FrozenGeneration) -> Option<SealedGeneration> {
         p2_integrity_max_bytes,
     } = frozen;
 
-    let mut postings = PostingsBuilder::new();
-    let mut prefix_layer: PrefixMap = BTreeMap::new();
-    let mut all_blocks: Vec<ColumnBlock> = Vec::new();
-
+    // The first slot's builders are moved, not re-inserted: with one slot
+    // (the serial engine) the union is free.
+    let mut slots = slots.into_iter();
+    let SlotBuilder {
+        mut postings,
+        prefixes: mut prefix_layer,
+        blocks: mut all_blocks,
+    } = slots.next().unwrap_or_default();
     for slot in slots {
         postings.merge_from(slot.postings);
         merge_prefixes(&mut prefix_layer, slot.prefixes);
@@ -307,11 +376,19 @@ pub fn seal_generation(frozen: FrozenGeneration) -> Option<SealedGeneration> {
     // and dense column writes follow exact ascending `doc_id` order (S-eq).
     all_blocks.sort_unstable_by_key(ColumnBlock::doc_base);
 
-    let mut field_stats: BTreeMap<String, FieldLengthStats> = BTreeMap::new();
-    let mut subfield_values: BTreeMap<String, SubfieldColumn> = BTreeMap::new();
-    let mut live_docs = LiveDocsBitset::default();
+    let mut blocks = all_blocks.into_iter().peekable();
+    // A block starting at the generation's base is already in the segment's
+    // local coordinates: it seeds the columns, later blocks merge into it.
+    let ColumnBlock {
+        mut field_stats,
+        mut subfield_values,
+        mut live_docs,
+        ..
+    } = blocks
+        .next_if(|block| block.doc_base == doc_base)
+        .unwrap_or_default();
 
-    for block in all_blocks {
+    for block in blocks {
         let block_offset = block
             .doc_base
             .checked_sub(doc_base)
@@ -389,9 +466,15 @@ fn merge_field_stats(
 }
 
 /// Concatenate one block's sub-field columns at
-/// `block_offset = block.doc_base - gen.doc_base`. Blocks are processed in
-/// ascending `doc_base` order, so write-time interning rebuilds the exact
-/// `dict` and `codes` the serial seal produces.
+/// `block_offset = block.doc_base - gen.doc_base`.
+///
+/// The merge goes by DICTIONARY: every entry of the block's `dict` is
+/// interned in order, then codes are written through the resulting remap.
+/// Interning only code-referenced values would drop the entries a
+/// multi-valued sub-field leaves behind (the serial seal interns every value
+/// of the document, the last one wins the code) and permute the dictionary.
+/// Blocks arrive in ascending `doc_base` order, so concatenating their
+/// dictionaries yields the serial first-seen order.
 fn merge_subfield_values(
     target: &mut BTreeMap<String, SubfieldColumn>,
     other: BTreeMap<String, SubfieldColumn>,
@@ -399,12 +482,21 @@ fn merge_subfield_values(
 ) {
     for (path, column) in other {
         let entry = target.entry(path).or_default();
+        let remap: Vec<u32> = column
+            .dict
+            .into_iter()
+            .map(|value| entry.intern(value.into_string()))
+            .collect();
+        let offset = block_offset as usize;
+        if entry.codes.len() < offset + column.codes.len() {
+            entry
+                .codes
+                .resize(offset + column.codes.len(), SubfieldColumn::ABSENT);
+        }
         for (local_id, &code) in column.codes.iter().enumerate() {
-            if code == SubfieldColumn::ABSENT {
-                continue;
+            if code != SubfieldColumn::ABSENT {
+                entry.codes[offset + local_id] = remap[code as usize];
             }
-            let value = column.dict[code as usize].to_string();
-            entry.set(block_offset + local_id as u32, value);
         }
     }
 }
@@ -641,6 +733,11 @@ impl DocumentIndex {
         // disables the floor collapse too, exactly as it disables the
         // tiered cascade below.
         let merging_enabled = self.resolved_merge_fanin() >= 2;
+        // `SURCH_MERGE_MAX_DOCS` bounds the transient of EVERY merge: a cap
+        // configured below the floor also caps the floor collapse.
+        let max_run_docs = self
+            .resolved_merge_max_docs()
+            .map_or(floor_docs, |cap| cap.min(floor_docs));
         let mut merged_ranges: Vec<(u32, u32)> = Vec::new();
         if floor_docs > 0 && merging_enabled && self.merge_retry.is_none() {
             loop {
@@ -655,7 +752,7 @@ impl DocumentIndex {
                     if docs == 0 || (docs >= floor_docs && start < end) {
                         break;
                     }
-                    if total + docs > floor_docs {
+                    if total + docs > max_run_docs {
                         break;
                     }
                     total += docs;
@@ -770,6 +867,50 @@ mod tests {
         Corpus { docs, analyzed }
     }
 
+    /// `name` is a text field with a REAL `name.raw` keyword sub-field.
+    fn subfield_mapping() -> IndexMapping {
+        let mut subfields = BTreeMap::new();
+        subfields.insert(
+            "raw".to_owned(),
+            FieldMapping::new(FieldType::Keyword, None),
+        );
+        let mut mapping = IndexMapping::new();
+        mapping.set_field_mapping(
+            "name",
+            FieldMapping::new(FieldType::Text, None).with_subfields(subfields),
+        );
+        mapping.set_field_mapping("city", FieldMapping::new(FieldType::Keyword, None));
+        mapping
+    }
+
+    /// Corpus for [`subfield_mapping`]: `name` carries 0 to 3 values, so the
+    /// serial column interns values no code ends up referencing, and some doc
+    /// ids are holes (documents superseded inside their batch).
+    fn make_multi_valued_corpus(
+        rng: &mut Rng,
+        doc_base: u32,
+        doc_count: u32,
+        mapping: &IndexMapping,
+    ) -> Corpus {
+        let mut docs = Vec::new();
+        let mut analyzed = Vec::new();
+        for doc_id in doc_base..doc_base + doc_count {
+            // The last id stays so the serial range ends where the seal does.
+            if rng.below(6) == 0 && doc_id + 1 != doc_base + doc_count {
+                continue;
+            }
+            let mut fields = vec![("city".to_string(), "PARIS".to_string())];
+            for _ in 0..rng.below(4) {
+                fields.push(("name".to_string(), format!("N{}", rng.below(90))));
+            }
+            let document =
+                crate::document_index::analyze_document(&fields, mapping).expect("analyze doc");
+            docs.push((doc_id, fields));
+            analyzed.push((doc_id, document));
+        }
+        Corpus { docs, analyzed }
+    }
+
     /// Decode every `(field, term)` posting list of a dictionary into a
     /// comparable form: `(field, term, doc_ids, freqs)`. Works for both
     /// RAM-resident and disk-backed dictionaries.
@@ -849,14 +990,28 @@ mod tests {
     /// identically on both sides.
     #[test]
     fn t_seal_generation_equals_serial_seal() {
-        let mapping = test_mapping();
+        assert_seal_parity("flat", &test_mapping(), make_corpus);
+    }
+
+    /// T-seal with multi-valued fields over a real sub-field: the serial
+    /// column keeps dictionary entries that no document's code references, and
+    /// the multi-block seal must keep the same ones in the same order.
+    #[test]
+    fn t_seal_multi_valued_subfield_equals_serial_seal() {
+        assert_seal_parity("multi", &subfield_mapping(), make_multi_valued_corpus);
+    }
+
+    type CorpusMaker = fn(&mut Rng, u32, u32, &IndexMapping) -> Corpus;
+
+    fn assert_seal_parity(kind: &str, mapping: &IndexMapping, make: CorpusMaker) {
+        let mut multi_block_seals = 0usize;
         let p2_budget = crate::postings::P2_INTEGRITY_MAX_BYTES;
 
         for &disk_enabled in &[false, true] {
             let mut rng = Rng(0x5EA1_0000 + u64::from(disk_enabled));
             for round in 0..8 {
                 let doc_count = 40 + rng.below(160) as u32;
-                let corpus = make_corpus(&mut rng, 0, doc_count, &mapping);
+                let corpus = make(&mut rng, 0, doc_count, mapping);
 
                 // Serial engine: add_document in doc-id order, then serial seal
                 // with disk flag pinned per index.
@@ -867,7 +1022,7 @@ mod tests {
                 serial.set_flush_budget_bytes_override(None);
                 for (doc_id, fields) in &corpus.docs {
                     serial
-                        .add_document_with_mapping(*doc_id, fields.clone(), &mapping)
+                        .add_document_with_mapping(*doc_id, fields.clone(), mapping)
                         .expect("serial add_document");
                 }
                 serial
@@ -883,7 +1038,8 @@ mod tests {
                     let len = (1 + rng.below(25) as usize).min(corpus.analyzed.len() - cursor);
                     let base = corpus.analyzed[cursor].0;
                     let slice = corpus.analyzed[cursor..cursor + len].to_vec();
-                    batches.push((base, len as u32, slice));
+                    let count = slice[len - 1].0 - base + 1;
+                    batches.push((base, count, slice));
                     cursor += len;
                 }
                 // Fisher-Yates shuffle of batch arrival order across slots.
@@ -902,7 +1058,9 @@ mod tests {
                         .expect("slot insert_batch");
                 }
                 let accounted: usize = slots.iter().map(SlotBuilder::block_live_count).sum();
-                assert_eq!(accounted, doc_count as usize);
+                assert_eq!(accounted, corpus.docs.len());
+                let blocks: usize = slots.iter().map(|slot| slot.blocks.len()).sum();
+                multi_block_seals += usize::from(blocks > 1);
 
                 // Random intra-generation tombstones.
                 let mut tombstones: Vec<u32> =
@@ -996,11 +1154,11 @@ mod tests {
                 sealed_index.install_sealed_segment(&sealed);
                 let (s_seg, s_pst, s_sub) = persist_single_segment_bytes(
                     &serial,
-                    &format!("serial-{disk_enabled}-{round}"),
+                    &format!("{kind}-serial-{disk_enabled}-{round}"),
                 );
                 let (g_seg, g_pst, g_sub) = persist_single_segment_bytes(
                     &sealed_index,
-                    &format!("sealed-{disk_enabled}-{round}"),
+                    &format!("{kind}-sealed-{disk_enabled}-{round}"),
                 );
                 assert_eq!(
                     s_seg, g_seg,
@@ -1016,6 +1174,131 @@ mod tests {
                 );
             }
         }
+        assert!(
+            multi_block_seals > 0,
+            "{kind}: no round exercised the multi-block seal"
+        );
+    }
+
+    /// The smallest case of the above: `name: ["A", "B"]` interns `A` and
+    /// `B` serially although only `B` is the stored value. The two documents
+    /// sit in two slots, so the seal goes through the block merge.
+    #[test]
+    fn seal_keeps_dictionary_entries_no_document_references() {
+        let mapping = subfield_mapping();
+        let corpus: Vec<Vec<(String, String)>> = vec![
+            vec![("name".into(), "Z".into())],
+            vec![("name".into(), "A".into()), ("name".into(), "B".into())],
+        ];
+        let mut serial = DocumentIndex::new();
+        serial.set_postings_disk_enabled(true);
+        serial.set_flush_budget_bytes_override(None);
+        let mut slots = vec![SlotBuilder::new(), SlotBuilder::new()];
+        for (doc_id, fields) in corpus.iter().enumerate() {
+            serial
+                .add_document_with_mapping(doc_id as u32, fields.clone(), &mapping)
+                .expect("serial add");
+            slots[1 - doc_id]
+                .insert_one(
+                    doc_id as u32,
+                    crate::document_index::analyze_document(fields, &mapping).expect("analyze"),
+                )
+                .expect("slot insert");
+        }
+        serial
+            .materialize_terms_and_finalize_postings()
+            .expect("serial seal");
+        Arc::make_mut(&mut serial.segments[0]).doc_count = 2;
+        let sealed = seal_generation(FrozenGeneration {
+            slots,
+            doc_base: 0,
+            doc_end: 2,
+            intra_tombstones: Vec::new(),
+            disk_enabled: true,
+            p2_integrity_max_bytes: crate::postings::P2_INTEGRITY_MAX_BYTES,
+        })
+        .expect("seal");
+        let column = sealed.segment.subfield_values["name.raw"]
+            .materialized(sealed.segment.subfield_segment.as_deref())
+            .into_owned();
+        let dict: Vec<&str> = column.dict.iter().map(AsRef::as_ref).collect();
+        assert_eq!(dict, ["Z", "A", "B"]);
+        assert_eq!(column.codes, [0, 2]);
+
+        let mut sealed_index = DocumentIndex::new();
+        sealed_index.set_postings_disk_enabled(true);
+        sealed_index.install_sealed_segment(&sealed);
+        assert_eq!(
+            persist_single_segment_bytes(&serial, "orphan-serial"),
+            persist_single_segment_bytes(&sealed_index, "orphan-sealed"),
+            "persisted bytes diverged"
+        );
+    }
+
+    /// Contiguous batches share one block, a small hole does not split it, a
+    /// large one does.
+    #[test]
+    fn contiguous_batches_coalesce_into_one_block() {
+        let mapping = test_mapping();
+        let mut rng = Rng(0xC0A1);
+        let mut slot = SlotBuilder::new();
+        let mut insert = |slot: &mut SlotBuilder, base: u32| {
+            let corpus = make_corpus(&mut rng, base, 4, &mapping);
+            slot.insert_batch(base, 4, corpus.analyzed).expect("insert");
+        };
+        insert(&mut slot, 10);
+        insert(&mut slot, 14);
+        assert_eq!(slot.blocks.len(), 1);
+        assert_eq!(slot.blocks[0].doc_base(), 10);
+        assert_eq!(slot.blocks[0].doc_count(), 8);
+        insert(&mut slot, 20);
+        assert_eq!(slot.blocks.len(), 2, "a gap may belong to another slot");
+        insert(&mut slot, 0);
+        assert_eq!(slot.blocks.len(), 3, "an earlier batch opens its own block");
+        assert_eq!(slot.block_live_count(), 16);
+    }
+
+    /// A refused document leaves nothing behind and does not stop its batch;
+    /// re-inserting it alone gives the same slot as an accepted batch, each
+    /// posting present once.
+    #[test]
+    fn a_refused_document_is_retried_without_duplicating_its_batch() {
+        let mapping = test_mapping();
+        let corpus = make_corpus(&mut Rng(0xFA11), 0, 6, &mapping);
+        let mut broken = corpus.analyzed.clone();
+        broken[3]
+            .1
+            .postings
+            .push((" ".to_owned(), "term".to_owned(), vec![0]));
+        let mut slot = SlotBuilder::new();
+        let error = slot.insert_batch(0, 6, broken).expect_err("one refusal");
+        assert_eq!(error.rejected.len(), 1);
+        assert_eq!(error.rejected[0].0, 3);
+        assert_eq!(slot.block_live_count(), 5);
+        slot.insert_one(3, corpus.analyzed[3].1.clone())
+            .expect("retry");
+        assert_eq!(slot.blocks.len(), 1, "the retry returns to its own block");
+        assert_eq!(slot.block_live_count(), 6);
+
+        let mut clean = SlotBuilder::new();
+        clean.insert_batch(0, 6, corpus.analyzed).expect("clean");
+        // Byte accounting counts every pushed posting: equal estimates mean
+        // no posting was pushed twice.
+        assert_eq!(slot.memory_bytes(), clean.memory_bytes());
+        assert_eq!(slot.blocks[0].field_stats, clean.blocks[0].field_stats);
+        let seal = |slot: SlotBuilder| {
+            let sealed = seal_generation(FrozenGeneration {
+                slots: vec![slot],
+                doc_base: 0,
+                doc_end: 6,
+                intra_tombstones: Vec::new(),
+                disk_enabled: false,
+                p2_integrity_max_bytes: crate::postings::P2_INTEGRITY_MAX_BYTES,
+            })
+            .expect("seal");
+            decode_dictionary(&sealed.segment.terms)
+        };
+        assert_eq!(seal(slot), seal(clean));
     }
 
     /// T-seal multi-generation with non-zero `doc_base`, superseded holes, and
@@ -1370,6 +1653,16 @@ mod tests {
         assert_eq!(merged.segments[0].doc_base, 0);
         assert_eq!(merged.segments[0].doc_count, 9);
         assert_eq!(merged.doc_ids().len(), 9, "live docs preserved by collapse");
+
+        // A merge cap below the floor bounds the collapse too: no merged
+        // segment may exceed it (3-doc generations, cap 6).
+        let mut capped = DocumentIndex::new();
+        capped.set_merge_floor_docs_override(4096);
+        capped.set_merge_max_docs_override(Some(6));
+        publish_generations(&mut capped, &mapping, p2);
+        capped.merge_on_publish().expect("merge-on-publish capped");
+        let counts: Vec<u32> = capped.segments.iter().map(|s| s.doc_count).collect();
+        assert_eq!(counts, [3, 6, 0]);
 
         // Floor disabled: merge-on-publish is the pre-M2 cascade only —
         // 3 segments stay below fan-in 8, so nothing merges.

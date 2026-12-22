@@ -1840,18 +1840,96 @@ static ID_MAP_MATERIALIZATIONS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 // Track A bulk-ingestion §4 counters: relaxed atomics only, zero cost when unread.
-const WRITE_LOCK_HIST_BUCKETS: usize = 36;
+/// Buckets per power of two: a percentile read off the histogram is at most
+/// 1/8 above the true value.
+const HOLD_SUB_BUCKETS: usize = 8;
+const HOLD_BUCKETS: usize = 40 * HOLD_SUB_BUCKETS;
+
+/// Durations of one kind of write-lock hold.
+struct HoldStats {
+    count: std::sync::atomic::AtomicU64,
+    sum_ns: std::sync::atomic::AtomicU64,
+    max_ns: std::sync::atomic::AtomicU64,
+    hist: [std::sync::atomic::AtomicU64; HOLD_BUCKETS],
+}
+
+impl HoldStats {
+    const fn new() -> Self {
+        Self {
+            count: std::sync::atomic::AtomicU64::new(0),
+            sum_ns: std::sync::atomic::AtomicU64::new(0),
+            max_ns: std::sync::atomic::AtomicU64::new(0),
+            hist: [const { std::sync::atomic::AtomicU64::new(0) }; HOLD_BUCKETS],
+        }
+    }
+
+    fn record(&self, elapsed: std::time::Duration) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let ns = elapsed.as_nanos() as u64;
+        self.count.fetch_add(1, Relaxed);
+        self.sum_ns.fetch_add(ns, Relaxed);
+        self.max_ns.fetch_max(ns, Relaxed);
+        self.hist[hold_bucket(ns)].fetch_add(1, Relaxed);
+    }
+
+    fn snapshot(&self) -> HoldSnapshot {
+        use std::sync::atomic::Ordering::Relaxed;
+        HoldSnapshot {
+            count: self.count.load(Relaxed),
+            sum_ns: self.sum_ns.load(Relaxed),
+            max_ns: self.max_ns.load(Relaxed),
+            hist: std::array::from_fn(|bucket| self.hist[bucket].load(Relaxed)),
+        }
+    }
+
+    fn reset(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.count.store(0, Relaxed);
+        self.sum_ns.store(0, Relaxed);
+        self.max_ns.store(0, Relaxed);
+        for bucket in &self.hist {
+            bucket.store(0, Relaxed);
+        }
+    }
+}
+
+/// Histogram bucket of a duration: its power of two, then the next three
+/// bits of its mantissa.
+fn hold_bucket(ns: u64) -> usize {
+    if ns < HOLD_SUB_BUCKETS as u64 {
+        return ns as usize;
+    }
+    let exponent = 63 - ns.leading_zeros() as usize;
+    let sub = (ns >> (exponent - 3)) as usize & (HOLD_SUB_BUCKETS - 1);
+    ((exponent - 2) * HOLD_SUB_BUCKETS + sub).min(HOLD_BUCKETS - 1)
+}
+
+/// Smallest duration above every value of `bucket`.
+fn hold_bucket_end(bucket: usize) -> u64 {
+    if bucket < HOLD_SUB_BUCKETS {
+        return bucket as u64 + 1;
+    }
+    let exponent = bucket / HOLD_SUB_BUCKETS + 2;
+    let sub = (bucket % HOLD_SUB_BUCKETS) as u64;
+    (HOLD_SUB_BUCKETS as u64 + sub + 1) << (exponent - 3)
+}
+
 static REBUILD_INDEX_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REBUILD_INDEX_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PUBLICATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PUBLICATIONS_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DENSIFY_FIRINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DENSIFY_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static WRITE_LOCK_HOLDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static WRITE_LOCK_HOLD_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static WRITE_LOCK_HOLD_MAX_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static WRITE_LOCK_HOLD_HIST: [std::sync::atomic::AtomicU64; WRITE_LOCK_HIST_BUCKETS] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; WRITE_LOCK_HIST_BUCKETS];
+static WRITE_LOCK_HOLDS: HoldStats = HoldStats::new();
+/// Lot M2: every publish section, entry to exit under the store write lock.
+/// A rotation counts its seal, install, history replay, merges and the
+/// densify that follows in the same section.
+static PUBLISH_HOLDS: HoldStats = HoldStats::new();
+/// The parts of those sections, each also timed on its own.
+static PUBLISH_SEALS: HoldStats = HoldStats::new();
+static PUBLISH_REPLAYS: HoldStats = HoldStats::new();
+static PUBLISH_MERGES: HoldStats = HoldStats::new();
+static PUBLISH_DENSIFIES: HoldStats = HoldStats::new();
 
 #[cfg(test)]
 thread_local! {
@@ -1859,6 +1937,25 @@ thread_local! {
     static BULK_IN_LOCK_FALLBACKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static FAIL_MERGE_PREANALYZED_AT_DOC_ID: std::cell::Cell<Option<u32>> =
         const { std::cell::Cell::new(None) };
+}
+
+/// Test hook: pull the document armed in [`FAIL_MERGE_PREANALYZED_AT_DOC_ID`]
+/// out of the batch, as if the slot had refused it, and disarm the hook.
+#[cfg(test)]
+fn take_forced_insert_failure(
+    mut documents: Vec<(u32, surch_index::document_index::AnalyzedDocument)>,
+) -> (
+    Vec<(u32, surch_index::document_index::AnalyzedDocument)>,
+    Option<u32>,
+) {
+    let refused = FAIL_MERGE_PREANALYZED_AT_DOC_ID
+        .with(|cell| cell.get())
+        .filter(|armed| documents.iter().any(|(doc_id, _)| doc_id == armed));
+    if let Some(armed) = refused {
+        FAIL_MERGE_PREANALYZED_AT_DOC_ID.with(|cell| cell.set(None));
+        documents.retain(|(doc_id, _)| *doc_id != armed);
+    }
+    (documents, refused)
 }
 
 struct PreparedWriteBatch {
@@ -1876,21 +1973,43 @@ enum PreparedBatchOp {
     },
 }
 
-fn record_write_lock_hold(elapsed_ns: u64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    WRITE_LOCK_HOLDS.fetch_add(1, Relaxed);
-    WRITE_LOCK_HOLD_NS.fetch_add(elapsed_ns, Relaxed);
-    WRITE_LOCK_HOLD_MAX_NS.fetch_max(elapsed_ns, Relaxed);
-    let bucket = if elapsed_ns == 0 {
-        0
-    } else {
-        (63 - elapsed_ns.leading_zeros() as usize).min(WRITE_LOCK_HIST_BUCKETS - 1)
-    };
-    WRITE_LOCK_HOLD_HIST[bucket].fetch_add(1, Relaxed);
+/// Snapshot of the durations of one kind of write-lock hold.
+#[derive(Clone, Copy, Debug)]
+pub struct HoldSnapshot {
+    pub count: u64,
+    pub sum_ns: u64,
+    pub max_ns: u64,
+    hist: [u64; HOLD_BUCKETS],
+}
+
+impl Default for HoldSnapshot {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            sum_ns: 0,
+            max_ns: 0,
+            hist: [0; HOLD_BUCKETS],
+        }
+    }
+}
+
+impl HoldSnapshot {
+    /// Percentile (ns), at most 1/8 above the true value.
+    pub fn percentile_ns(&self, pct: f64) -> u64 {
+        let target = ((self.count as f64) * pct).ceil() as u64;
+        let mut seen = 0u64;
+        for (bucket, &count) in self.hist.iter().enumerate() {
+            seen += count;
+            if count > 0 && seen >= target {
+                return hold_bucket_end(bucket).min(self.max_ns);
+            }
+        }
+        self.max_ns
+    }
 }
 
 /// Snapshot of process-wide bulk-ingestion instrumentation counters.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct BulkPerfCounters {
     pub rebuild_index_calls: u64,
     pub rebuild_index_ns: u64,
@@ -1900,47 +2019,30 @@ pub struct BulkPerfCounters {
     pub flush_ns: u64,
     pub densify_firings: u64,
     pub densify_ns: u64,
-    pub write_lock_holds: u64,
-    pub write_lock_hold_ns: u64,
-    pub write_lock_hold_max_ns: u64,
-    pub write_lock_hold_hist: [u64; WRITE_LOCK_HIST_BUCKETS],
+    pub write_lock_holds: HoldSnapshot,
+    /// Publish sections, entry to exit, everything they run included.
+    pub publish_holds: HoldSnapshot,
+    pub publish_seals: HoldSnapshot,
+    pub publish_replays: HoldSnapshot,
+    pub publish_merges: HoldSnapshot,
+    pub publish_densifies: HoldSnapshot,
 }
 
-impl Default for BulkPerfCounters {
-    fn default() -> Self {
-        Self {
-            rebuild_index_calls: 0,
-            rebuild_index_ns: 0,
-            publishes: 0,
-            publishes_ns: 0,
-            flush_firings: 0,
-            flush_ns: 0,
-            densify_firings: 0,
-            densify_ns: 0,
-            write_lock_holds: 0,
-            write_lock_hold_ns: 0,
-            write_lock_hold_max_ns: 0,
-            write_lock_hold_hist: [0u64; WRITE_LOCK_HIST_BUCKETS],
-        }
-    }
-}
-
-impl BulkPerfCounters {
-    /// Approximate percentile upper bound (ns) from the log2 histogram.
-    pub fn write_lock_hold_percentile_ns(&self, pct: f64) -> u64 {
-        if self.write_lock_holds == 0 {
-            return 0;
-        }
-        let target = ((self.write_lock_holds as f64) * pct).ceil() as u64;
-        let mut seen = 0u64;
-        for (bucket, &count) in self.write_lock_hold_hist.iter().enumerate() {
-            seen += count;
-            if seen >= target {
-                return (1u64 << (bucket + 1)).min(self.write_lock_hold_max_ns);
-            }
-        }
-        self.write_lock_hold_max_ns
-    }
+/// One consistent reading of the metrics [`refresh_memory_gauges`] sets.
+#[derive(Default)]
+pub(crate) struct IndexGaugeSnapshot {
+    pub(crate) usage: MemoryUsage,
+    pub(crate) doc_count: u64,
+    pub(crate) state_docs_overhead: u64,
+    pub(crate) state_id_maps: u64,
+    pub(crate) disk_segment_bytes: u64,
+    pub(crate) disk_segment_peak_bytes: u64,
+    pub(crate) disk_postings_bytes: u64,
+    pub(crate) disk_postings_skipped_terms: u64,
+    pub(crate) disk_subfield_values_bytes: u64,
+    pub(crate) postings_codec_stats: BlockedEncodeStats,
+    pub(crate) p2_integrity_metrics: surch_index::postings::P2IntegrityMetrics,
+    pub(crate) segment_count: usize,
 }
 
 /// Shared in-memory API state used by API handlers.
@@ -3309,6 +3411,9 @@ struct PendingGeneration {
     builder: id_layers::IdLayerBuilder,
     slot: surch_index::document_index::generation::SlotBuilder,
     ops: Vec<write_history::HistoryOp>,
+    /// Every doc id below this one was already handed to the slot, or died
+    /// before it could be.
+    inserted_to: u32,
 }
 
 impl PendingGeneration {
@@ -3317,6 +3422,7 @@ impl PendingGeneration {
             builder: id_layers::IdLayerBuilder::new(generation, doc_base),
             slot: surch_index::document_index::generation::SlotBuilder::new(),
             ops: Vec::new(),
+            inserted_to: doc_base,
         }
     }
 }
@@ -4175,7 +4281,11 @@ impl InMemoryIndex {
                 }
                 let base = analyzed.first().expect("non-empty chunk").0;
                 let count = analyzed.last().expect("non-empty chunk").0 - base + 1;
-                let _ = slot.insert_batch(base, count, std::mem::take(analyzed));
+                if let Err(error) = slot.insert_batch(base, count, std::mem::take(analyzed)) {
+                    tracing::warn!(%error, "rebuild insert refused documents; they stay retrievable but unindexed");
+                    metrics::counter!("surch_unindexed_docs_total")
+                        .increment(error.rejected.len() as u64);
+                }
             };
             for (doc_id, fields) in documents {
                 match surch_index::document_index::analyze_document(&fields, &self.mapping) {
@@ -4344,64 +4454,61 @@ impl InMemoryIndex {
     }
 
     /// Lot M2: insert one sequenced batch (ascending doc ids) into the
-    /// unpublished generation's slot builder, as one column block
-    /// covering `[first, last]`. Failure handling follows
-    /// `.design-fable.md` §2.7: a failed batch insert retries per
-    /// document re-derived from `_source` against the slot builder;
-    /// a document that still fails stays live in the id maps (hence
-    /// retrievable and counted) and is counted, never published short
-    /// of an explicit error trail.
+    /// unpublished generation's slot builder. Failure handling follows
+    /// `.design-fable.md` §2.7: the slot inserts every document it accepts
+    /// exactly once and hands back the ones it refused untouched; only those
+    /// are retried, re-derived from `_source`. A document that still fails
+    /// stays live in the id maps (hence retrievable and counted) and is
+    /// logged and counted as unindexed.
     fn insert_into_generation(
         &mut self,
         documents: Vec<(u32, surch_index::document_index::AnalyzedDocument)>,
     ) {
-        if documents.is_empty() {
+        let Some(&(first, _)) = documents.first() else {
             return;
-        }
+        };
         debug_assert!(
             documents.windows(2).all(|pair| pair[0].0 < pair[1].0),
             "generation inserts must be in ascending doc_id order"
         );
-        let doc_ids: Vec<u32> = documents.iter().map(|(doc_id, _)| *doc_id).collect();
-        let base = doc_ids[0];
-        let count = doc_ids[doc_ids.len() - 1] - base + 1;
+        // The batch's range covers every id minted since the previous one:
+        // the ids it does not insert were superseded inside their batch.
+        let base = first.min(self.current.inserted_to);
+        let end = self.current.builder.next_doc_id();
+        self.current.inserted_to = end;
         #[cfg(test)]
-        let forced_failure = doc_ids.iter().any(|&doc_id| {
-            FAIL_MERGE_PREANALYZED_AT_DOC_ID.with(|cell| {
-                if cell.get() == Some(doc_id) {
-                    cell.set(None);
-                    true
-                } else {
-                    false
-                }
-            })
-        });
+        let (documents, refused) = take_forced_insert_failure(documents);
         #[cfg(not(test))]
-        let forced_failure = false;
-        let batch_result = if forced_failure {
-            Err(surch_index::document_index::DocumentIndexError::DuplicateDocId { doc_id: base })
-        } else {
-            self.current.slot.insert_batch(base, count, documents)
-        };
-        if let Err(error) = batch_result {
-            tracing::warn!(%error, "generation batch insert failed; retrying per document from _source");
-            for doc_id in doc_ids {
-                let Some(blob) = self.blob_for_doc_id(doc_id) else {
-                    tracing::warn!(
-                        doc_id,
-                        "missing stored _source for generation insert fallback"
-                    );
-                    metrics::counter!("surch_unindexed_docs_total").increment(1);
-                    continue;
+        let refused: Option<u32> = None;
+        let mut retry: Vec<u32> = refused.into_iter().collect();
+        if let Err(error) = self.current.slot.insert_batch(base, end - base, documents) {
+            tracing::warn!(%error, "generation insert refused documents; retrying them from _source");
+            retry.extend(error.rejected.iter().map(|(doc_id, _)| *doc_id));
+        }
+        for doc_id in retry {
+            let Some(blob) = self.blob_for_doc_id(doc_id) else {
+                tracing::warn!(
+                    doc_id,
+                    "missing stored _source for generation insert fallback"
+                );
+                metrics::counter!("surch_unindexed_docs_total").increment(1);
+                continue;
+            };
+            let parsed = parse_source_blob(&blob, &self.source_store);
+            let fields = indexed_fields_for_document(&parsed, &self.mapping);
+            let failure =
+                match surch_index::document_index::analyze_document(&fields, &self.mapping) {
+                    Ok(document) => self
+                        .current
+                        .slot
+                        .insert_one(doc_id, document)
+                        .err()
+                        .map(|error| error.to_string()),
+                    Err(error) => Some(error.to_string()),
                 };
-                let parsed = parse_source_blob(&blob, &self.source_store);
-                let fields = indexed_fields_for_document(&parsed, &self.mapping);
-                let retry = surch_index::document_index::analyze_document(&fields, &self.mapping)
-                    .and_then(|document| self.current.slot.insert_one(doc_id, document));
-                if let Err(doc_error) = retry {
-                    tracing::warn!(doc_id, error = %doc_error, "per-doc generation insert fallback failed");
-                    metrics::counter!("surch_unindexed_docs_total").increment(1);
-                }
+            if let Some(error) = failure {
+                tracing::warn!(doc_id, %error, "per-doc generation insert fallback failed");
+                metrics::counter!("surch_unindexed_docs_total").increment(1);
             }
         }
     }
@@ -4412,8 +4519,22 @@ impl InMemoryIndex {
     /// `finish_append` + `maybe_flush_by_budget` pairing — the
     /// published index is never touched by inserts, only by publish.
     fn finish_generation_batch(&mut self) -> Result<(), RefreshError> {
-        self.maybe_rotate_by_budget()?;
-        self.maybe_densify_by_budget()
+        self.timed_publish(|data| {
+            data.maybe_rotate_by_budget()?;
+            data.maybe_densify_by_budget()
+        })
+    }
+
+    /// Run a publish section and record how long it held the write lock,
+    /// from entry to exit, when it published or densified anything.
+    fn timed_publish<T>(&mut self, section: impl FnOnce(&mut Self) -> T) -> T {
+        let started = Instant::now();
+        let before = (self.generation_ordinal, self.dense.doc_count());
+        let result = section(self);
+        if before != (self.generation_ordinal, self.dense.doc_count()) {
+            PUBLISH_HOLDS.record(started.elapsed());
+        }
+        result
     }
 
     /// Lot M2 rotation: once the generation slot reaches the flush
@@ -4450,7 +4571,9 @@ impl InMemoryIndex {
             PendingGeneration::new(next_ordinal, self.next_doc_id),
         );
         self.generation_ordinal = next_ordinal;
-        let PendingGeneration { builder, slot, ops } = generation;
+        let PendingGeneration {
+            builder, slot, ops, ..
+        } = generation;
         let doc_base = builder.doc_base();
         let doc_end = builder.next_doc_id();
         let layer = builder.freeze();
@@ -4492,6 +4615,8 @@ impl InMemoryIndex {
             );
         }
 
+        PUBLISH_SEALS.record(publish_started.elapsed());
+        let replay_started = Instant::now();
         for op in &ops {
             let replayed = self.write_history.replay_op(op);
             if replayed != op.revision {
@@ -4503,10 +4628,13 @@ impl InMemoryIndex {
             }
         }
         drop(ops);
+        PUBLISH_REPLAYS.record(replay_started.elapsed());
 
         self.published_layers.push(Arc::new(layer));
         self.scroll_generation = Arc::default();
+        let merge_started = Instant::now();
         let merge_result = Arc::make_mut(&mut self.index).merge_on_publish();
+        PUBLISH_MERGES.record(merge_started.elapsed());
         self.index.note_generation_sealed(publish_started.elapsed());
         // The segment is installed and history replayed — the state is
         // consistent whatever the merge did — but a failed merge arms
@@ -4614,8 +4742,10 @@ impl InMemoryIndex {
         // history replay), then fold every published id layer into
         // the dense base. The published index is clean throughout —
         // there is no builder left to materialize or drop.
-        self.publish_generation()?;
-        self.densify()?;
+        self.timed_publish(|data| {
+            data.publish_generation()?;
+            data.densify()
+        })?;
         // A `_refresh` also runs the merge policy over the published
         // layout (the old seal path merged at refresh time too), so a
         // faulted sealed segment fails the refresh here — fail-closed
@@ -4689,7 +4819,10 @@ impl InMemoryIndex {
     /// l'algorithme EXISTANT (from-scratch, correct et inchange pour ce
     /// cas).
     fn densify(&mut self) -> Result<(), RefreshError> {
-        self.try_densify().inspect_err(|error| {
+        let started = Instant::now();
+        let result = self.try_densify();
+        PUBLISH_DENSIFIES.record(started.elapsed());
+        result.inspect_err(|error| {
             metrics::counter!("surch_merge_aborted_total", "reason" => "id_maps").increment(1);
             tracing::error!(%error, "id map merge aborted, retaining previous maps");
         })
@@ -6645,8 +6778,15 @@ impl<'a> IndexReader<'a> {
     /// whitespace-only term (`PostingsError::EmptyTerm`), leaving the
     /// following documents of the batch out of the index while their
     /// `_source` stays readable. Doc values must not be read then.
+    ///
+    /// Lot M2: an unpublished generation makes the answer no, whatever the
+    /// counts say. An unpublished overwrite leaves both counts equal while the
+    /// published dictionary still counts the superseded document (its
+    /// tombstone is installed at publish). Readers publish before taking the
+    /// read guard, but a write can land in between.
     pub(crate) fn index_covers_live_documents(&self) -> bool {
-        self.data.index.live_doc_count() == self.data.live_count as usize
+        self.data.generation_is_empty()
+            && self.data.index.live_doc_count() == self.data.live_count as usize
             && !self.data.index.has_tombstones()
     }
 
@@ -7212,7 +7352,7 @@ impl AppState {
                     .indices
                     .get_mut(name)
                     .ok_or_else(|| crate::OpenSearchError::index_not_found(name))?;
-                data.publish_generation()
+                data.timed_publish(InMemoryIndex::publish_generation)
                     .map_err(|_| crate::OpenSearchError::internal_server_error())?;
                 snapshot
                     .indices
@@ -7530,6 +7670,20 @@ impl AppState {
         }
     }
 
+    /// Lot M2 test/ops hook: pin `index`'s merge-on-publish floor (the
+    /// largest doc count a trailing run of small segments is collapsed into
+    /// at publish) independently of `SURCH_MERGE_FLOOR_DOCS`. No-op if
+    /// `index` does not exist.
+    pub fn set_merge_floor_docs_override(&self, index: &str, floor_docs: u64) {
+        let mut store = self
+            .store
+            .write()
+            .expect("in-memory API state lock should not be poisoned");
+        if let Some(data) = store.indices.get_mut(index) {
+            Arc::make_mut(&mut data.index).set_merge_floor_docs_override(floor_docs);
+        }
+    }
+
     /// C1 fix (design doc §C1) test/ops hook: pin `index`'s id-maps
     /// densify-by-budget threshold independently of the process-wide
     /// `SURCH_DENSIFY_BUDGET_DOCS` env var (same
@@ -7772,13 +7926,6 @@ impl AppState {
     pub fn bulk_perf_counters() -> BulkPerfCounters {
         use std::sync::atomic::Ordering::Relaxed;
         let (flush_firings, flush_ns) = DocumentIndex::flush_stats();
-        let mut write_lock_hold_hist = [0u64; WRITE_LOCK_HIST_BUCKETS];
-        for (dst, src) in write_lock_hold_hist
-            .iter_mut()
-            .zip(WRITE_LOCK_HOLD_HIST.iter())
-        {
-            *dst = src.load(Relaxed);
-        }
         BulkPerfCounters {
             rebuild_index_calls: REBUILD_INDEX_CALLS.load(Relaxed),
             rebuild_index_ns: REBUILD_INDEX_NS.load(Relaxed),
@@ -7788,10 +7935,12 @@ impl AppState {
             flush_ns,
             densify_firings: DENSIFY_FIRINGS.load(Relaxed),
             densify_ns: DENSIFY_NS.load(Relaxed),
-            write_lock_holds: WRITE_LOCK_HOLDS.load(Relaxed),
-            write_lock_hold_ns: WRITE_LOCK_HOLD_NS.load(Relaxed),
-            write_lock_hold_max_ns: WRITE_LOCK_HOLD_MAX_NS.load(Relaxed),
-            write_lock_hold_hist,
+            write_lock_holds: WRITE_LOCK_HOLDS.snapshot(),
+            publish_holds: PUBLISH_HOLDS.snapshot(),
+            publish_seals: PUBLISH_SEALS.snapshot(),
+            publish_replays: PUBLISH_REPLAYS.snapshot(),
+            publish_merges: PUBLISH_MERGES.snapshot(),
+            publish_densifies: PUBLISH_DENSIFIES.snapshot(),
         }
     }
 
@@ -7804,11 +7953,15 @@ impl AppState {
         PUBLICATIONS_NS.store(0, Relaxed);
         DENSIFY_FIRINGS.store(0, Relaxed);
         DENSIFY_NS.store(0, Relaxed);
-        WRITE_LOCK_HOLDS.store(0, Relaxed);
-        WRITE_LOCK_HOLD_NS.store(0, Relaxed);
-        WRITE_LOCK_HOLD_MAX_NS.store(0, Relaxed);
-        for bucket in &WRITE_LOCK_HOLD_HIST {
-            bucket.store(0, Relaxed);
+        for stats in [
+            &WRITE_LOCK_HOLDS,
+            &PUBLISH_HOLDS,
+            &PUBLISH_SEALS,
+            &PUBLISH_REPLAYS,
+            &PUBLISH_MERGES,
+            &PUBLISH_DENSIFIES,
+        ] {
+            stats.reset();
         }
         DocumentIndex::reset_flush_stats();
     }
@@ -7890,7 +8043,7 @@ impl AppState {
         if let Some(data) = store.indices.get_mut(index) {
             if !data.generation_is_empty() {
                 let publish_started = Instant::now();
-                if let Err(error) = data.publish_generation() {
+                if let Err(error) = data.timed_publish(InMemoryIndex::publish_generation) {
                     // Publish is seal+install+replay (infallible in
                     // practice) followed by best-effort merges; a
                     // failure is logged and deferred, never turned
@@ -8202,7 +8355,7 @@ impl AppState {
             }
         };
         drop(store);
-        record_write_lock_hold(lock_started.elapsed().as_nanos() as u64);
+        WRITE_LOCK_HOLDS.record(lock_started.elapsed());
         for index in &touched {
             self.invalidate_search_cache(index);
             // Lot 1.6: skip `refresh_memory_gauges` between bulk
@@ -11392,7 +11545,39 @@ impl AppState {
             .store
             .read()
             .expect("in-memory API state lock should not be poisoned");
+        store.indices.get(index).map(Self::memory_usage_of)
+    }
+
+    /// Everything [`refresh_memory_gauges`] publishes for `index`, read under
+    /// one read lock. Lot M2: it never publishes the pending generation, whose
+    /// postings count as builder bytes: refreshing gauges after a single
+    /// document write must not cost a segment. `None` for an unknown index.
+    pub(crate) fn index_gauge_snapshot(&self, index: &str) -> Option<IndexGaugeSnapshot> {
+        let store = self
+            .store
+            .read()
+            .expect("in-memory API state lock should not be poisoned");
         let data = store.indices.get(index)?;
+        let mut usage = Self::memory_usage_of(data);
+        usage.postings_builder_bytes += data.current.slot.memory_bytes();
+        let (state_docs_overhead, state_id_maps) = Self::state_memory_bytes_of(data);
+        Some(IndexGaugeSnapshot {
+            usage,
+            doc_count: u64::from(data.live_count),
+            state_docs_overhead,
+            state_id_maps,
+            disk_segment_bytes: data.source_store.bytes_written(),
+            disk_segment_peak_bytes: data.source_store.peak_bytes_written(),
+            disk_postings_bytes: data.index.postings_segment_bytes(),
+            disk_postings_skipped_terms: data.index.postings_segment_skipped_terms(),
+            disk_subfield_values_bytes: data.index.subfield_segment_bytes(),
+            postings_codec_stats: data.index.postings_codec_stats(),
+            p2_integrity_metrics: data.index.postings_p2_integrity_metrics(),
+            segment_count: data.index.data_segment_count(),
+        })
+    }
+
+    fn memory_usage_of(data: &InMemoryIndex) -> MemoryUsage {
         let mut usage = document_index_memory_usage(&data.index);
         // Each stored payload is counted once regardless of the
         // outstanding `Arc` strong count: the gauge tracks the
@@ -11419,7 +11604,7 @@ impl AppState {
             .filter_map(|doc_id| data.blob_for_doc_id(doc_id))
             .map(|blob| blob.payload_len() as u64)
             .sum();
-        Some(usage)
+        usage
     }
 
     /// API-side state overhead for `index` — the bytes NOT already counted by
@@ -11462,7 +11647,10 @@ impl AppState {
             .store
             .read()
             .expect("in-memory API state lock should not be poisoned");
-        let data = store.indices.get(index)?;
+        store.indices.get(index).map(Self::state_memory_bytes_of)
+    }
+
+    fn state_memory_bytes_of(data: &InMemoryIndex) -> (u64, u64) {
         // Overhead approximatif par entree `HashMap` (hashbrown : 1 octet
         // de controle + slack de bucket) — meme ordre de grandeur que
         // l'ancien `BTREE_NODE_OVERHEAD`, reutilise ici pour les 4
@@ -11534,7 +11722,7 @@ impl AppState {
             .saturating_add(forward_dirty_bytes)
             .saturating_add(reverse_dirty_bytes)
             .saturating_add(deleted_since_dense_bytes);
-        Some((documents_overhead, id_maps))
+        (documents_overhead, id_maps)
     }
 
     /// P1 mmap M1 + axe disque #19 : taille on-disk effective du segment
@@ -11673,6 +11861,10 @@ impl AppState {
     /// (its field statistics count a document), the analogue of ES's
     /// `PointValues.getMinPackedValue != null` for a `date` field.
     pub fn index_field_has_values(&self, index: &str, field: &str) -> bool {
+        // Lot M2: the statistics of the pending generation are not in the
+        // published index yet, and the request validation that asks runs
+        // before the search publishes.
+        self.ensure_terms_ready(index);
         let store = self
             .store
             .read()
@@ -14013,6 +14205,70 @@ mod publication_tests {
             );
             assert_eq!(app.documents_for_term("docs", "name", "fresh"), ["fresh"]);
         });
+    }
+
+    /// A reader that finds an unpublished overwrite (it published, then the
+    /// write landed before its read guard) must not trust the published term
+    /// frequencies: they still count the superseded document, although both
+    /// live counts are equal.
+    #[test]
+    fn unpublished_overwrite_disables_the_doc_value_frequencies() {
+        let app = AppState::default();
+        app.index_document("docs", "a", json!({"city": "paris"}));
+        app.index_document("docs", "b", json!({"city": "lyon"}));
+        app.refresh_index("docs").unwrap();
+        let covers = |app: &AppState| {
+            let store = app.store.read().unwrap();
+            let data = &store.indices["docs"];
+            let counts_agree = data.index.live_doc_count() == data.live_count as usize;
+            let reader = IndexReader {
+                index: "docs",
+                data,
+                bounded_search: app.bounded_search,
+            };
+            (counts_agree, reader.index_covers_live_documents())
+        };
+        assert_eq!(covers(&app), (true, true));
+        app.apply_document_writes(vec![DocumentWriteOperation::Index {
+            index: "docs".into(),
+            id: "a".into(),
+            source: json!({"city": "lille"}),
+        }]);
+        assert!(!app.store.read().unwrap().indices["docs"].generation_is_empty());
+        assert_eq!(covers(&app), (true, false));
+    }
+
+    /// The request validation asks for a field's values before the search
+    /// publishes: a field whose first values are pending has values.
+    #[test]
+    fn field_has_values_sees_the_pending_generation() {
+        let app = AppState::default();
+        app.index_document("docs", "a", json!({"name": "dupont"}));
+        app.refresh_index("docs").unwrap();
+        app.apply_document_writes(vec![DocumentWriteOperation::Index {
+            index: "docs".into(),
+            id: "b".into(),
+            source: json!({"city": "lille"}),
+        }]);
+        assert!(app.index_field_has_values("docs", "city"));
+        assert!(!app.index_field_has_values("docs", "other"));
+    }
+
+    /// Refreshing the gauges reads the pending generation without publishing
+    /// it.
+    #[test]
+    fn gauge_snapshot_does_not_publish_the_pending_generation() {
+        let app = AppState::default();
+        app.index_document("docs", "a", json!({"name": "dupont"}));
+        refresh_memory_gauges(&app, "docs");
+        let snapshot = app.index_gauge_snapshot("docs").unwrap();
+        assert_eq!(snapshot.doc_count, 1);
+        assert!(snapshot.usage.postings_builder_bytes > 0);
+        assert!(!app.store.read().unwrap().indices["docs"].generation_is_empty());
+        assert_eq!(app.documents_for_term("docs", "name", "dupont"), ["a"]);
+        let snapshot = app.index_gauge_snapshot("docs").unwrap();
+        assert_eq!(snapshot.usage.postings_builder_bytes, 0);
+        assert!(app.index_gauge_snapshot("missing").is_none());
     }
 
     /// T-crash (M2, `.design-review.md` §5): a crash with an unpublished
