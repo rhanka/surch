@@ -156,6 +156,38 @@ pub fn link_or_copy(src: &Path, dst: &Path) -> Result<bool> {
     Ok(linked)
 }
 
+/// Remembers that the disk refused data a background thread sent it.
+///
+/// The system reports a failed write-back once, to the handles open at that
+/// time. An `fsync` through a later handle may then succeed although the data is
+/// lost, so nothing may be committed on the word of one.
+#[derive(Debug, Default)]
+pub struct SyncFaults(std::sync::OnceLock<String>);
+
+impl SyncFaults {
+    /// Take note of the outcome of an `fsync` of `path`.
+    pub fn note(&self, path: &Path, synced: std::io::Result<()>) -> Result<()> {
+        synced.map_err(|source| {
+            let _ = self.0.set(format!("{}: {source}", path.display()));
+            PersistError::io(path, source)
+        })
+    }
+
+    /// Fails for good once an `fsync` did.
+    pub fn check(&self, dir: &Path) -> Result<()> {
+        match self.0.get() {
+            None => Ok(()),
+            Some(fault) => Err(PersistError::corrupt(
+                dir,
+                format!(
+                    "the disk refused data written since the last commit ({fault}); \
+                     a restart reopens that commit"
+                ),
+            )),
+        }
+    }
+}
+
 /// blake3 of `path[start..end)`. Fails with [`PersistError::LengthMismatch`]
 /// when the file is shorter than `end`.
 pub fn hash_file_range(path: &Path, start: u64, end: u64) -> Result<[u8; 32]> {

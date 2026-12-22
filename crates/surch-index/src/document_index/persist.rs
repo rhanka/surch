@@ -30,7 +30,7 @@ use rayon::prelude::*;
 
 use surch_store::persist::{
     hash_file_range, link_or_copy, open_framed_file, write_framed_file, FramedReader, FramedWriter,
-    PersistError, PersistedFile, Result,
+    PersistError, PersistedFile, Result, SyncFaults,
 };
 
 use super::{
@@ -169,13 +169,13 @@ pub struct SyncedFiles([Option<DataDigest>; 2]);
 
 impl SegmentSync {
     /// Write the data files of the segment to the disk, and hash them.
-    pub fn run(&self) -> Result<SyncedFiles> {
+    pub fn run(&self, faults: &SyncFaults) -> Result<SyncedFiles> {
         let mut digests = [None; 2];
         for (digest, file) in digests.iter_mut().zip(self.0.data_files(Path::new(""))?) {
             if let Some((path, len)) = file {
-                std::fs::File::open(&path)
-                    .and_then(|file| file.sync_all())
-                    .map_err(|error| PersistError::io(&path, error))?;
+                let file =
+                    std::fs::File::open(&path).map_err(|error| PersistError::io(&path, error))?;
+                faults.note(&path, file.sync_all())?;
                 *digest = Some((len, hash_file_range(&path, 0, len)?));
             }
         }
