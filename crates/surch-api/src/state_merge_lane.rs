@@ -7,10 +7,11 @@
 //! unless so many segments wait to be merged that the writer which just filled
 //! a generation gives the merges a moment ([`MAX_BACK_PRESSURE`]).
 //!
-//! One merge runs at a time per index. Whoever holds the [`Turn`] of the
-//! [`Lane`] runs it: usually a thread started when a publish leaves something
-//! to merge, and gone when nothing is left; or a reader, for the few
-//! milliseconds that keep a small index in one segment.
+//! One merge runs at a time per index, and one more of small segments behind a
+//! long one. Whoever holds the [`Turn`] of the [`Lane`] runs it: usually a
+//! thread of [`super::background`], from the publish that leaves something to
+//! merge until nothing is left; or a reader, for the few milliseconds that keep
+//! a small index in one segment.
 //!
 //! A commit waits for the merge in progress up to [`commit_wait`], then asks it
 //! to give up; it is planned again after the commit. The same merge is not
@@ -21,6 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, MutexGuard};
 use std::time::Duration;
 
+use super::background::{Class, Job, Progress};
 use super::index_writer::IndexWriter;
 use super::*;
 use surch_index::document_index::merge_lane::{MergePlan, MergeScope, ReplacedRun};
@@ -31,8 +33,8 @@ const MAX_BACK_PRESSURE: Duration = Duration::from_secs(1);
 /// Commits in a row that may interrupt the merges of an index.
 const MAX_CANCELS: u32 = 3;
 
-/// Merges up to this many documents take milliseconds: a reader waits for them
-/// and they need no permit.
+/// Merges up to this many documents take milliseconds: a reader waits for
+/// them.
 const SMALL_MERGE_DOCS: u64 = 4_096;
 
 /// Pause of the test hooks between two looks at the lanes.
@@ -66,10 +68,14 @@ struct LaneState {
     busy: bool,
     /// Documents of the merge in progress, once they are known.
     docs: Option<std::ops::Range<u32>>,
-    /// The background thread is running.
+    /// The lane has a background job, wherever it is.
     running: bool,
-    /// More work came up since that thread last looked.
+    /// A thread runs it now.
+    working: bool,
+    /// More work came up since it last looked.
     again: bool,
+    /// Submits the job again: it found the turn taken.
+    parked: Option<Job>,
     /// Commits in progress: nothing starts.
     held: usize,
     /// A commit interrupted work, or kept some from starting.
@@ -90,13 +96,26 @@ pub(super) struct Turn<'a>(&'a Lane);
 
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
-        {
+        let parked = {
             let mut state = self.0.lock();
             state.busy = false;
             state.docs = None;
-        }
+            state.parked.take()
+        };
         self.0.changed.notify_all();
+        if let Some(submit) = parked {
+            submit();
+        }
     }
+}
+
+/// A [`Turn`] for somebody who does not wait.
+pub(super) enum TryTurn<'a> {
+    Taken(Turn<'a>),
+    /// Somebody else has it.
+    Busy,
+    /// A commit holds the lane. The work is planned again after it.
+    Held,
 }
 
 /// Nothing starts in the lane of an index while a commit holds it. What it
@@ -172,6 +191,31 @@ impl Lane {
         }
     }
 
+    /// Take the turn if it is free.
+    pub(super) fn try_turn(&self) -> TryTurn<'_> {
+        let mut state = self.lock();
+        if state.held > 0 {
+            state.missed = true;
+            return TryTurn::Held;
+        }
+        if state.busy {
+            return TryTurn::Busy;
+        }
+        state.busy = true;
+        self.cancel.store(false, Ordering::Relaxed);
+        TryTurn::Taken(Turn(self))
+    }
+
+    /// Leave `submit` to whoever has the turn, to be called when it is free.
+    /// `false` if it is free by now.
+    pub(super) fn park(&self, submit: Job) -> bool {
+        let mut state = self.lock();
+        if state.busy {
+            state.parked = Some(submit);
+        }
+        state.busy
+    }
+
     /// Wait until no commit holds the lane.
     fn wait_released(&self) {
         let mut state = self.lock();
@@ -223,22 +267,30 @@ impl Lane {
         self.cancel.store(true, Ordering::Relaxed);
     }
 
-    /// Claim the background thread. `false` when it runs already: it will look
+    /// Claim the background job. `false` when there is one already: it will look
     /// again before it stops.
-    pub(super) fn claim_thread(&self) -> bool {
+    pub(super) fn claim_work(&self) -> bool {
         let mut state = self.lock();
         state.again = true;
         !std::mem::replace(&mut state.running, true)
     }
 
-    /// The background thread is about to look for work.
-    pub(super) fn thread_looks(&self) {
-        self.lock().again = false;
+    /// The background job is about to look for work.
+    pub(super) fn work_starts(&self) {
+        let mut state = self.lock();
+        state.again = false;
+        state.working = true;
     }
 
-    /// The background thread found nothing left. `false` when something came
-    /// up in the meantime.
-    pub(super) fn thread_stops(&self) -> bool {
+    /// The background job left its thread, and is not over.
+    pub(super) fn work_pauses(&self) {
+        self.lock().working = false;
+        self.changed.notify_all();
+    }
+
+    /// The background job found nothing left. `false` when something came up in
+    /// the meantime.
+    pub(super) fn work_stops(&self) -> bool {
         let mut state = self.lock();
         if state.again && state.held == 0 {
             return false;
@@ -250,14 +302,14 @@ impl Lane {
     }
 
     /// Hold the lane for a commit: wait for what is in progress until
-    /// `deadline`, then interrupt it. A build looks at the flag for each term
+    /// `deadline`, but not for a job that waits for a thread, then interrupt it. A build looks at the flag for each term
     /// and for each source of a column, but not while it completes the
     /// dictionary of a field, nor during one read or write. It gets another
     /// [`commit_wait`] to stop; then the commit goes on beside it, as past
     /// [`MAX_CANCELS`].
     fn hold(&self, deadline: Instant) {
         let mut state = self.lock();
-        while (state.busy || state.running) && Instant::now() < deadline {
+        while (state.busy || state.working) && Instant::now() < deadline {
             state = self.wait_until(state, deadline);
         }
         state.held += 1;
@@ -275,51 +327,6 @@ impl Lane {
     #[cfg(test)]
     pub(super) fn exhaust_cancels(&self) {
         self.lock().cancelled = MAX_CANCELS;
-    }
-}
-
-/// Long merges, of segments or of forward maps, running in the process, bounded
-/// so that many indices do not all merge at once.
-#[derive(Default)]
-struct Permits {
-    used: Mutex<usize>,
-    released: Condvar,
-}
-
-/// The right to run one of them.
-pub(super) struct Permit;
-
-static PERMITS: Permits = Permits {
-    used: Mutex::new(0),
-    released: Condvar::new(),
-};
-
-impl Permit {
-    /// `None` once `cancel` is set.
-    pub(super) fn acquire(cancel: &AtomicBool) -> Option<Self> {
-        let cores = std::thread::available_parallelism().map_or(1, usize::from);
-        let limit = (cores / 8).clamp(1, 4);
-        let mut used = PERMITS.used.lock().expect(POISONED);
-        while *used >= limit {
-            if cancel.load(Ordering::Relaxed) {
-                return None;
-            }
-            let look_again = Duration::from_millis(50);
-            let woken = PERMITS.released.wait_timeout(used, look_again);
-            used = woken.expect(POISONED).0;
-        }
-        *used += 1;
-        Some(Self)
-    }
-}
-
-impl Drop for Permit {
-    fn drop(&mut self) {
-        *PERMITS
-            .used
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) -= 1;
-        PERMITS.released.notify_one();
     }
 }
 
@@ -369,6 +376,72 @@ impl AppState {
         }
     }
 
+    /// The next merge that is due, on a background thread.
+    fn merge_step(
+        &self,
+        index: &str,
+        writer: &Arc<IndexWriter>,
+        class: Class,
+    ) -> Result<Progress, RefreshError> {
+        let turn = match writer.merges.try_turn() {
+            TryTurn::Taken(turn) => turn,
+            TryTurn::Busy => return Ok(Progress::Blocked),
+            TryTurn::Held => return Ok(Progress::Done),
+        };
+        if self.merge_prefixes(index, writer) {
+            return Ok(Progress::More(Class::Short));
+        }
+        let planned = self.with_view(index, writer, |data| {
+            let plan = data.index.plan_merge(MergeScope::All);
+            (plan, data.index.merge_pending())
+        });
+        let Some((planned, pending)) = planned else {
+            return Ok(Progress::Done);
+        };
+        let Some(plan) = planned? else {
+            if pending {
+                // The small merges waited for the one that failed.
+                self.settle_merge_retry(index, writer);
+                return Ok(Progress::More(Class::Short));
+            }
+            return Ok(Progress::Done);
+        };
+        if plan.docs() > SMALL_MERGE_DOCS && class != Class::Long {
+            return Ok(Progress::More(Class::Long));
+        }
+        Ok(match self.run_merge(index, writer, plan, &turn)? {
+            Merged::Done | Merged::Refused => Progress::More(Class::Short),
+            Merged::Cancelled => Progress::Done,
+        })
+    }
+
+    /// The next merge of small segments behind a long one, on a background
+    /// thread.
+    fn small_merge_step(
+        &self,
+        index: &str,
+        writer: &Arc<IndexWriter>,
+        _: Class,
+    ) -> Result<Progress, RefreshError> {
+        // Without a long merge, the other lane does it.
+        let Some(end) = writer.merges.large_end() else {
+            return Ok(Progress::Done);
+        };
+        let turn = match writer.small_merges.try_turn() {
+            TryTurn::Taken(turn) => turn,
+            TryTurn::Busy => return Ok(Progress::Blocked),
+            TryTurn::Held => return Ok(Progress::Done),
+        };
+        let plan = self.with_view(index, writer, |data| data.index.plan_small_merge_from(end));
+        let Some(plan) = plan.transpose()?.flatten() else {
+            return Ok(Progress::Done);
+        };
+        Ok(match self.run_merge(index, writer, plan, &turn)? {
+            Merged::Done | Merged::Refused => Progress::More(Class::Short),
+            Merged::Cancelled => Progress::Done,
+        })
+    }
+
     /// Collapse the small segments behind a long merge that ends at document
     /// `end`, which would otherwise let one segment pile up per publish. The
     /// two merges take disjoint runs, and an install finds its run by its
@@ -412,7 +485,7 @@ impl AppState {
     fn settle_merge_retry(&self, index: &str, writer: &Arc<IndexWriter>) {
         let mut store = self.publish_lock();
         if let Some(data) = writer.view_mut(&mut store, index) {
-            if matches!(data.index.plan_merge(MergeScope::All), Ok(None)) {
+            if matches!(data.index.merge_due(MergeScope::All), Ok(false)) {
                 Arc::make_mut(&mut data.index).merges_settled();
             }
         }
@@ -428,10 +501,6 @@ impl AppState {
         let lane = turn.0;
         lane.lock().docs = Some(plan.doc_range());
         lane.changed.notify_all();
-        let _permit = match plan.docs() > SMALL_MERGE_DOCS {
-            true => Permit::acquire(lane.cancel_flag()),
-            false => None,
-        };
         #[cfg(test)]
         self.pause_point(index_writer::PausePoint::MergeBuild);
         let started = Instant::now();
@@ -479,23 +548,32 @@ impl AppState {
         Ok(Merged::Done)
     }
 
-    /// Have the background thread merge whatever the last publish left to
-    /// merge. Returns whether something is due.
+    /// Have a background thread merge whatever the last publish left to merge.
+    /// Returns whether something is due.
     pub(super) fn start_merges(&self, index: &str, writer: &Arc<IndexWriter>) -> bool {
         let due = self.with_view(index, writer, |data| {
-            let due = match data.index.plan_merge(MergeScope::All) {
-                Ok(plan) => plan.is_some() || data.index.merge_pending(),
+            let due = match data.index.merge_due(MergeScope::All) {
+                Ok(due) => due || data.index.merge_pending(),
                 Err(_) => false,
             };
             due || data.index.plan_prefix_merge().is_some()
         });
         if due == Some(true) {
-            self.start_thread(
-                "surch-merge",
+            if writer.merges.large_end().is_some() {
+                self.start_work(
+                    Class::Short,
+                    index,
+                    writer,
+                    |writer| &writer.small_merges,
+                    Self::small_merge_step,
+                );
+            }
+            self.start_work(
+                Class::Short,
                 index,
                 writer,
                 |writer| &writer.merges,
-                |state, index, writer| state.run_merges(index, writer, MergeScope::All),
+                Self::merge_step,
             );
         }
         due == Some(true)

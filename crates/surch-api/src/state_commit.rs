@@ -118,7 +118,7 @@ impl Drop for CommitTurn {
 impl IndexWriter {
     /// A pin of the `_source` store that holds every document sequenced so
     /// far in its file, and nothing in memory. Writes go on behind it.
-    fn settle_source(&self) -> SourceStore {
+    fn settle_source(&self) -> Result<SourceStore, PersistError> {
         let sequenced = {
             let mut source = self.source_mut();
             if !source.pending.is_empty() {
@@ -126,27 +126,76 @@ impl IndexWriter {
             }
             source.blocks.len() + source.full.len()
         };
-        self.write_full_blocks();
+        self.write_full_blocks()?;
         // The other blocks are on their way: the batch that filled one writes
         // it right after it was sequenced.
         let deadline = Instant::now() + SOURCE_BLOCKS_WAIT;
         while self.source().blocks.len() < sequenced {
             if Instant::now() >= deadline {
-                self.source_mut().seal_full_blocks();
+                let sealed = self.source_mut().seal_full_blocks();
+                sealed.map_err(|error| self.source_error(error))?;
                 break;
             }
             std::thread::sleep(Duration::from_micros(200));
         }
         let settled = {
             let mut source = self.source_mut();
-            source.segment.trim();
+            source.trim();
             source.pin_sealed()
         };
         // Later blocks may have their place before the end of the pin and not
         // be written yet. No document of the pin is in them, but the hash of
         // the file covers them.
         settled.segment.wait_written();
-        settled
+        Ok(settled)
+    }
+
+    fn source_error(&self, error: std::io::Error) -> PersistError {
+        PersistError::io(self.source().segment.path(), error)
+    }
+
+    /// Write the `_source` block in progress, however small.
+    pub(super) fn flush_pending_source(&self) -> Result<(), PersistError> {
+        let flushed = self.source_mut().flush_pending_block();
+        flushed.map_err(|error| self.source_error(error))
+    }
+
+    /// Compress and write the `_source` blocks this batch filled. It holds
+    /// the gate, so an exclusive operation finds every full block written.
+    /// After an error they stay in memory, readable, and the next batch or
+    /// commit writes them.
+    pub(super) fn write_full_blocks(&self) -> Result<(), PersistError> {
+        let claimed = self.source_mut().claim_full_blocks();
+        if claimed.is_empty() {
+            return Ok(());
+        }
+        let sealed = SealedBlocks::compress(claimed);
+        let (offset, write) = self.source_mut().segment.reserve(sealed.bytes);
+        let written = write.run();
+        let mut source = self.source_mut();
+        if written.is_ok() {
+            source.install_blocks(offset, sealed.blocks);
+        } else {
+            source.release_blocks(&sealed.blocks);
+        }
+        drop(source);
+        written.map_err(|error| self.source_error(error))
+    }
+
+    /// Reserve room on the disk for about `bytes` more of `_source`, while
+    /// other writers go on. If it fails, the writes that need the room find out
+    /// and report it.
+    pub(super) fn grow_source(&self, bytes: u64) {
+        let growth = {
+            let source = self.source();
+            source.segment.plan_growth(source.room_for(bytes))
+        };
+        if let Some(growth) = growth {
+            match growth.run() {
+                Ok(size) => self.source_mut().segment.grown(size),
+                Err(error) => tracing::warn!(%error, "no room to reserve for the _source"),
+            }
+        }
     }
 }
 
@@ -607,7 +656,7 @@ impl InMemoryIndex {
         if pending {
             self.finalize_terms_for_refresh().map_err(corrupt)?;
         }
-        let source = self.writer.settle_source();
+        let source = self.writer.settle_source()?;
         self.source_store = source.pin();
         if self.persist.is_none() {
             self.persist = Some(fresh_state(data_dir, name)?);
@@ -752,7 +801,7 @@ impl AppState {
             return Ok(());
         };
         // After the pin, so that every document of the view is in it.
-        let source = writer.settle_source();
+        let source = writer.settle_source()?;
         let Pinned {
             mut view,
             history,

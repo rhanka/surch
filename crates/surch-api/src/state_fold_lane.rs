@@ -31,9 +31,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use surch_index::document_index::prefix_layers::{stack_run_due, MAX_STACK_LAYERS};
 
+use super::background::{Class, Progress};
 use super::id_layers::{DeadBits, IdEntry, IdLayer};
 use super::index_writer::IndexWriter;
-use super::merge_lane::{Lane, Permit, LOOK_AGAIN};
+use super::merge_lane::{TryTurn, LOOK_AGAIN};
 use super::*;
 
 #[path = "state_tier_build.rs"]
@@ -675,9 +676,6 @@ impl InMemoryIndex {
 
 // --- Lanes ------------------------------------------------------------------
 
-/// Work of one lane, until nothing is left of it.
-type LaneWork = fn(&AppState, &str, &Arc<IndexWriter>) -> Result<(), RefreshError>;
-
 impl AppState {
     /// Fold the published layers while they reach the budget, or whatever
     /// there is of them, once. Waits for the fold in progress.
@@ -688,32 +686,62 @@ impl AppState {
         all: bool,
     ) -> Result<(), RefreshError> {
         while let Some(_turn) = writer.folds.turn(true) {
-            let plan = self.with_view(index, writer, |data| {
-                (all || data.fold_due()).then(|| data.plan_fold()).flatten()
-            });
-            let Some(plan) = plan.flatten() else {
-                break;
-            };
-            let started = Instant::now();
-            let effort = match all {
-                true => Effort::Commit,
-                false => Effort::Background,
-            };
-            let folded = plan.build(writer.folds.cancel_flag(), effort);
-            let folded = folded.inspect_err(id_maps_failed)?;
-            #[cfg(test)]
-            self.pause_point(index_writer::PausePoint::FoldInstall);
-            FOLD_BUILDS.record(started.elapsed());
-            self.install_ids(index, writer, |data| data.install_fold(&plan, folded));
-            DENSIFY_FIRINGS.fetch_add(1, Ordering::Relaxed);
-            let elapsed = started.elapsed().as_nanos() as u64;
-            DENSIFY_NS.fetch_add(elapsed, Ordering::Relaxed);
-            self.merge_tiers(index, writer, TierScope::Small, writer.folds.cancel_flag())?;
-            if all {
+            if !self.fold_once(index, writer, all)? || all {
                 break;
             }
         }
         Ok(())
+    }
+
+    /// The next fold that is due, on a background thread.
+    fn fold_step(
+        &self,
+        index: &str,
+        writer: &Arc<IndexWriter>,
+        _: Class,
+    ) -> Result<Progress, RefreshError> {
+        let folded = match writer.folds.try_turn() {
+            TryTurn::Taken(_turn) => self.fold_once(index, writer, false)?,
+            TryTurn::Busy => return Ok(Progress::Blocked),
+            TryTurn::Held => false,
+        };
+        self.start_tier_merges(index, writer);
+        Ok(match folded {
+            true => Progress::More(Class::Short),
+            false => Progress::Done,
+        })
+    }
+
+    /// Fold once, if it is due or for a commit. `false` when there was nothing
+    /// to fold. The caller holds the turn of the lane.
+    fn fold_once(
+        &self,
+        index: &str,
+        writer: &Arc<IndexWriter>,
+        all: bool,
+    ) -> Result<bool, RefreshError> {
+        let plan = self.with_view(index, writer, |data| {
+            (all || data.fold_due()).then(|| data.plan_fold()).flatten()
+        });
+        let Some(plan) = plan.flatten() else {
+            return Ok(false);
+        };
+        let started = Instant::now();
+        let effort = match all {
+            true => Effort::Commit,
+            false => Effort::Background,
+        };
+        let folded = plan.build(writer.folds.cancel_flag(), effort);
+        let folded = folded.inspect_err(id_maps_failed)?;
+        #[cfg(test)]
+        self.pause_point(index_writer::PausePoint::FoldInstall);
+        FOLD_BUILDS.record(started.elapsed());
+        self.install_ids(index, writer, |data| data.install_fold(&plan, folded));
+        DENSIFY_FIRINGS.fetch_add(1, Ordering::Relaxed);
+        let elapsed = started.elapsed().as_nanos() as u64;
+        DENSIFY_NS.fetch_add(elapsed, Ordering::Relaxed);
+        self.merge_tiers(index, writer, TierScope::Small, writer.folds.cancel_flag())?;
+        Ok(true)
     }
 
     /// Merge the tiers of `scope`. `false` when there was nothing to merge.
@@ -766,46 +794,59 @@ impl AppState {
         }
     }
 
-    fn run_tier_merges(&self, index: &str, writer: &Arc<IndexWriter>) -> Result<(), RefreshError> {
-        while let Some(_turn) = writer.tier_merges.turn(true) {
-            let cancel = writer.tier_merges.cancel_flag();
-            let _permit = Permit::acquire(cancel);
-            match self.merge_tiers(index, writer, TierScope::Large, cancel) {
-                Ok(true) => {}
-                Ok(false) | Err(RefreshError::Merge(MergeError::Cancelled)) => break,
-                Err(error) => return Err(error),
-            }
+    /// The next merge of large forward maps, on a background thread.
+    fn tier_merge_step(
+        &self,
+        index: &str,
+        writer: &Arc<IndexWriter>,
+        class: Class,
+    ) -> Result<Progress, RefreshError> {
+        let _turn = match writer.tier_merges.try_turn() {
+            TryTurn::Taken(turn) => turn,
+            TryTurn::Busy => return Ok(Progress::Blocked),
+            TryTurn::Held => return Ok(Progress::Done),
+        };
+        let cancel = writer.tier_merges.cancel_flag();
+        match self.merge_tiers(index, writer, TierScope::Large, cancel) {
+            Ok(true) => Ok(Progress::More(class)),
+            Ok(false) | Err(RefreshError::Merge(MergeError::Cancelled)) => Ok(Progress::Done),
+            Err(error) => Err(error),
         }
-        Ok(())
     }
 
     /// Have the background threads fold and merge whatever the last publish
     /// left to do. Returns whether something is due.
     pub(super) fn start_folds(&self, index: &str, writer: &Arc<IndexWriter>) -> bool {
-        let due = self.with_view(index, writer, |data| {
-            let tiers = data.dense.forward.plan(TierScope::Large).is_some();
-            (data.fold_due() && data.dense.disk.is_none(), tiers)
+        let folds = self.with_view(index, writer, |data| {
+            data.fold_due() && data.dense.disk.is_none()
         });
-        let (folds, tiers) = due.unwrap_or_default();
+        let folds = folds == Some(true);
         if folds {
-            let work: LaneWork = |state, index, writer| {
-                state.run_folds(index, writer, false)?;
-                state.start_folds(index, writer);
-                Ok(())
-            };
-            self.start_thread("surch-fold", index, writer, |writer| &writer.folds, work);
+            self.start_work(
+                Class::Short,
+                index,
+                writer,
+                |writer| &writer.folds,
+                Self::fold_step,
+            );
         }
-        if tiers {
-            let work: LaneWork = Self::run_tier_merges;
-            self.start_thread(
-                "surch-ids",
+        self.start_tier_merges(index, writer) || folds
+    }
+
+    fn start_tier_merges(&self, index: &str, writer: &Arc<IndexWriter>) -> bool {
+        let due = self.with_view(index, writer, |data| {
+            data.dense.forward.plan(TierScope::Large).is_some()
+        });
+        if due == Some(true) {
+            self.start_work(
+                Class::Long,
                 index,
                 writer,
                 |writer| &writer.tier_merges,
-                work,
+                Self::tier_merge_step,
             );
         }
-        folds || tiers
+        due == Some(true)
     }
 
     /// Folds after a publish this thread waited for. The lanes do them, except
@@ -857,42 +898,6 @@ impl AppState {
         self.with_view(index, writer, InMemoryIndex::folds_lag) == Some(true)
     }
 
-    /// Run `work` on the thread of `lane`, unless it runs already: it then
-    /// looks for work again before it stops.
-    pub(super) fn start_thread(
-        &self,
-        name: &str,
-        index: &str,
-        writer: &Arc<IndexWriter>,
-        lane: fn(&IndexWriter) -> &Lane,
-        work: LaneWork,
-    ) {
-        if !lane(writer).claim_thread() {
-            return;
-        }
-        let (state, index, held) = (self.clone(), index.to_owned(), Arc::clone(writer));
-        let run = move || loop {
-            lane(&held).thread_looks();
-            let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                state.log_deferred(&index, work(&state, &index, &held));
-            }));
-            if done.is_err() {
-                // Nothing was installed: the index stays as it is.
-                tracing::error!(%index, "background work on an index panicked");
-                lane(&held).thread_looks();
-            }
-            if lane(&held).thread_stops() {
-                return;
-            }
-        };
-        let spawned = std::thread::Builder::new().name(name.to_owned()).spawn(run);
-        if let Err(error) = spawned {
-            tracing::warn!(%error, name, "no thread for background work");
-            lane(writer).thread_looks();
-            lane(writer).thread_stops();
-        }
-    }
-
     /// Test and bench hook: wait until no background work of `index` runs or
     /// is due. `false` past `timeout`, or once a merge failed and waits for its
     /// retry.
@@ -911,6 +916,7 @@ impl AppState {
                 &writer.folds,
                 &writer.tier_merges,
                 &writer.merges,
+                &writer.small_merges,
                 &writer.syncs,
             ];
             let idle = lanes.iter().all(|lane| lane.is_idle());

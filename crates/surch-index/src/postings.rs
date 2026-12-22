@@ -271,6 +271,20 @@ fn p2_digest_count(data_len: usize) -> Option<usize> {
     full_pages.checked_add(partial_page)
 }
 
+/// Upper bound of the resident proofs of a dictionary of at most `fields`
+/// fields, `terms` terms and `blocks` posting blocks, all fields together.
+pub(crate) fn p2_integrity_bound(fields: u64, terms: u64, blocks: u64) -> u64 {
+    // Each field has two regions, each of which may end on a partial page.
+    let pages = |entries: u64, length: u64| entries.saturating_mul(length) / P2_INTEGRITY_PAGE_LEN;
+    let digests = pages(terms, TERM_ENTRY_ENCODED_LEN)
+        .saturating_add(pages(blocks, BLOCK_DIR_ENTRY_ENCODED_LEN))
+        .saturating_add(fields.saturating_mul(4));
+    let regions = fields.saturating_mul(2 * std::mem::size_of::<P2VerifiedRegion>() as u64);
+    digests
+        .saturating_mul(P2_INTEGRITY_DIGEST_LEN)
+        .saturating_add(regions)
+}
+
 fn p2_digest_page(
     kind: P2RegionKind,
     field_ordinal: u32,
@@ -1143,6 +1157,47 @@ impl FieldTerms {
         *self = kept;
     }
 
+    /// Merge the terms of `other`, which names other documents. Both are
+    /// sorted.
+    pub(crate) fn absorb(&mut self, other: Self) {
+        let left = std::mem::take(self);
+        self.postings
+            .reserve_exact(left.postings.len() + other.postings.len());
+        let (mut left_start, mut other_start) = (0, 0);
+        let mut left_terms = left.terms.into_iter().peekable();
+        let mut other_terms = other.terms.into_iter().peekable();
+        loop {
+            let order = match (left_terms.peek(), other_terms.peek()) {
+                (None, None) => break,
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (Some(left), Some(other)) => left.0.cmp(&other.0),
+            };
+            let start = self.postings.len();
+            let mut term = None;
+            if order.is_le() {
+                let (name, end) = left_terms.next().expect("peeked");
+                self.postings
+                    .extend_from_slice(&left.postings[left_start..end]);
+                left_start = end;
+                term = Some(name);
+            }
+            if order.is_ge() {
+                let (name, end) = other_terms.next().expect("peeked");
+                self.postings
+                    .extend_from_slice(&other.postings[other_start..end]);
+                other_start = end;
+                term = Some(name);
+            }
+            if order.is_eq() {
+                // Stable: the postings of one document keep their order.
+                self.postings[start..].sort_by_key(|posting| posting.doc_id);
+            }
+            let term = term.expect("one side had a term");
+            self.terms.push((term, self.postings.len()));
+        }
+    }
+
     /// Visit every term in order with its postings, moving the terms out.
     pub(crate) fn for_each_term(&mut self, mut visit: impl FnMut(String, &[Posting])) {
         let mut start = 0;
@@ -1562,6 +1617,18 @@ impl PostingsBuilder {
     /// [`Self::add`] so budget checks run in O(1).
     pub fn memory_bytes(&self) -> u64 {
         self.memory_bytes
+    }
+
+    /// Upper bound of the resident proofs of a dictionary built from
+    /// `builders`, see [`p2_integrity_bound`].
+    pub(crate) fn integrity_bound<'a>(builders: impl Iterator<Item = &'a Self>) -> u64 {
+        let (mut fields, mut terms, mut postings) = (0, 0, 0);
+        for builder in builders {
+            fields += builder.fields.len() as u64;
+            terms += builder.term_count() as u64;
+            postings += builder.memory_bytes / POSTING_SIZE_BYTES;
+        }
+        p2_integrity_bound(fields, terms, terms + postings / BLOCK_SIZE as u64)
     }
 
     /// Number of distinct `(field, term)` entries currently in this builder.

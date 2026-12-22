@@ -930,15 +930,8 @@ mod tests {
         assert_ne!(encode_index_dir_name("a%2Fb"), encode_index_dir_name("a/b"));
     }
 
-    fn scratch_dir(tag: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock after epoch")
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("surch-meta-{tag}-{}-{nanos}", std::process::id()));
-        fs::create_dir_all(&dir).expect("scratch dir");
-        dir
+    fn scratch_dir(tag: &str) -> crate::test_scratch::Scratch {
+        crate::test_scratch::Scratch::new(tag)
     }
 
     fn meta_version_on_disk(root: &Path, index: &str) -> u32 {

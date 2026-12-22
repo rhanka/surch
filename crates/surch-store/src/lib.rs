@@ -8,6 +8,8 @@ pub mod index_store;
 pub mod lock;
 pub mod persist;
 pub mod segment_store;
+#[cfg(test)]
+mod test_scratch;
 pub mod wal;
 
 /// Short crate purpose used by workspace smoke tests.

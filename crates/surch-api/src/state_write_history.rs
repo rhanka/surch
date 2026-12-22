@@ -897,8 +897,8 @@ mod tests {
 
             // Periodically validate framed encode/decode round-trip.
             if step % 125 == 0 {
-                let path = std::env::temp_dir()
-                    .join(format!("surch-wh-oracle-{}-{step}.bin", std::process::id()));
+                let dir = crate::test_scratch::Scratch::new("history");
+                let path = dir.join("history.bin");
                 let mut writer =
                     FramedWriter::create(&path, *b"WHIS", 1).expect("create write history frame");
                 history
@@ -910,7 +910,6 @@ mod tests {
                 let decoded =
                     WriteHistory::decode(&mut reader, next_doc_id).expect("decode write history");
                 reader.finish().expect("finish reading write history frame");
-                let _ = std::fs::remove_file(&path);
                 assert_eq!(decoded.next_seq_no, oracle_seq);
                 for (k, &(doc_id, expected)) in &oracle_live {
                     assert_eq!(
@@ -943,8 +942,8 @@ mod tests {
     }
 
     fn encode_framed_bytes(history: &WriteHistory, tag: &str) -> Vec<u8> {
-        let path =
-            std::env::temp_dir().join(format!("surch-t-hist-{}-{tag}.bin", std::process::id()));
+        let dir = crate::test_scratch::Scratch::new(tag);
+        let path = dir.join("history.bin");
         let mut writer =
             FramedWriter::create(&path, *b"WHIS", 1).expect("create write history frame");
         history
@@ -952,18 +951,16 @@ mod tests {
             .expect("encode write history");
         writer.finish().expect("finish write history frame");
         let bytes = std::fs::read(&path).expect("read encoded write history frame");
-        let _ = std::fs::remove_file(&path);
         bytes
     }
 
     fn round_trip_decode(bytes: &[u8], next_doc_id: u32, tag: &str) -> WriteHistory {
-        let path =
-            std::env::temp_dir().join(format!("surch-t-hist-dec-{}-{tag}.bin", std::process::id()));
+        let dir = crate::test_scratch::Scratch::new(tag);
+        let path = dir.join("history.bin");
         std::fs::write(&path, bytes).expect("write frame for decode");
         let mut reader = FramedReader::open(&path, *b"WHIS", 1).expect("open write history frame");
         let decoded = WriteHistory::decode(&mut reader, next_doc_id).expect("decode write history");
         reader.finish().expect("finish reading write history frame");
-        let _ = std::fs::remove_file(&path);
         decoded
     }
 
