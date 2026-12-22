@@ -431,8 +431,13 @@ fn a_panic_forgets_no_work() {
     let app = app_with_threads([1, 1, 1]);
     create_docs(&app);
     let writer = app.writer_of(DOCS).unwrap();
-    let lane = |writer: &IndexWriter| &writer.tier_merges;
-    app.start_work(Class::Short, DOCS, &writer, lane, step);
+    app.start_work(
+        Class::Short,
+        DOCS,
+        &writer,
+        |writer| &writer.tier_merges,
+        step,
+    );
     wait_until("the lane looks again", || RUNS.load(Ordering::Relaxed) == 2);
 }
 
