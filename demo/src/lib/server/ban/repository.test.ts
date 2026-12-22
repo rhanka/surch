@@ -3,7 +3,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
-import type { BanDocument } from '$lib/types';
+import type { BanDocument } from '#lib/types.ts';
 import { MAX_BAN_SUGGESTIONS } from './schema';
 import { createBanRepository, createInMemoryBanRepository } from './repository';
 
