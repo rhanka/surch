@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use surch_store::persist::{FramedReader, FramedWriter, PersistError};
@@ -41,7 +42,8 @@ pub(super) enum HistoryOpKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct HistoryOp {
     pub(super) kind: HistoryOpKind,
-    pub(super) id: String,
+    /// Shared with the id layer of the generation.
+    pub(super) id: Arc<str>,
     pub(super) revision: DocumentRevision,
     pub(super) now: u64,
 }
@@ -443,7 +445,7 @@ impl WriteHistory {
                 new_doc_id,
             } => self.record_overwrite_at(&op.id, old_doc_id, new_doc_id, op.now),
             HistoryOpKind::Delete { doc_id } => {
-                self.record_delete_at(op.id.clone(), doc_id, op.now)
+                self.record_delete_at(op.id.to_string(), doc_id, op.now)
             }
         }
     }
@@ -643,8 +645,6 @@ pub(super) fn now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::super::id_layers::{IdLayer, IdLayerBuilder};
     use super::super::{SequencerView, SourceBlob, SOURCE_CODEC_RAW};
     use super::*;
@@ -1090,7 +1090,7 @@ mod tests {
                                     old_doc_id,
                                     new_doc_id,
                                 },
-                                id,
+                                id: id.into(),
                                 revision,
                                 now,
                             }
@@ -1118,7 +1118,7 @@ mod tests {
                                     doc_id,
                                     existed: false,
                                 },
-                                id,
+                                id: id.into(),
                                 revision,
                                 now,
                             }
@@ -1131,7 +1131,7 @@ mod tests {
                     next_seq_no += 1;
                     HistoryOp {
                         kind: HistoryOpKind::Delete { doc_id: existing },
-                        id,
+                        id: id.into(),
                         revision,
                         now,
                     }
@@ -1216,7 +1216,9 @@ mod tests {
                     old_doc_id,
                     new_doc_id,
                 } => monolithic.record_overwrite(&op.id, old_doc_id, new_doc_id),
-                HistoryOpKind::Delete { doc_id } => monolithic.record_delete(op.id.clone(), doc_id),
+                HistoryOpKind::Delete { doc_id } => {
+                    monolithic.record_delete(op.id.to_string(), doc_id)
+                }
             };
             assert_eq!(
                 expected, op.revision,
@@ -1233,13 +1235,13 @@ mod tests {
 
             match op.kind {
                 HistoryOpKind::Upsert { doc_id, .. } => {
-                    pub_live.insert(op.id.clone(), doc_id);
+                    pub_live.insert(op.id.to_string(), doc_id);
                 }
                 HistoryOpKind::Overwrite { new_doc_id, .. } => {
-                    pub_live.insert(op.id.clone(), new_doc_id);
+                    pub_live.insert(op.id.to_string(), new_doc_id);
                 }
                 HistoryOpKind::Delete { .. } => {
-                    pub_live.remove(&op.id);
+                    pub_live.remove(&*op.id);
                 }
             }
         }

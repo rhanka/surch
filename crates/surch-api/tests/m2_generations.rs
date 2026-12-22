@@ -1008,6 +1008,7 @@ fn m2_small_index_merge_on_publish_and_large_tail_delta_publish() {
             })
             .collect();
         app.apply_document_writes(ops);
+        app.ensure_terms_ready(INDEX);
         assert_eq!(app.count(INDEX), ((wave + 1) * 10) as u64);
         assert_eq!(
             app.index_segment_count(INDEX),
@@ -1032,6 +1033,7 @@ fn m2_small_index_merge_on_publish_and_large_tail_delta_publish() {
         })
         .collect();
     app.apply_document_writes(large_ops);
+    app.ensure_terms_ready(INDEX);
     assert_eq!(app.count(INDEX), 150);
     assert_eq!(app.index_segment_count(INDEX), 2);
 
@@ -1043,6 +1045,7 @@ fn m2_small_index_merge_on_publish_and_large_tail_delta_publish() {
         })
         .collect();
     app.apply_document_writes(delta_ops);
+    app.ensure_terms_ready(INDEX);
     assert_eq!(app.count(INDEX), 155);
     assert_eq!(app.index_segment_count(INDEX), 3);
     assert_eq!(app.documents_for_term(INDEX, "name", "robert").len(), 5);
@@ -1091,6 +1094,8 @@ fn delete_then_recreate_across_a_publish_continues_the_revision() {
                 Between::Densify => app.refresh_index(INDEX).expect("refresh"),
                 Between::Reopen => {
                     app.refresh_index(INDEX).expect("commit");
+                    // The data directory is locked by its one open state.
+                    *app = AppState::default();
                     *app = AppState::open_with_data_dir(dir.path()).expect("reopen");
                 }
             };
@@ -1172,4 +1177,36 @@ async fn terms_aggregation_after_an_overwrite_drops_the_old_value() {
     assert_eq!(buckets().await, expected(&[("lyon", 1), ("nantes", 2)]));
     write(&app, INDEX, "c", None);
     assert_eq!(buckets().await, expected(&[("nantes", 2)]));
+}
+
+/// Prefix postings brought back by a reopen precede the ones published after
+/// it: the next commit writes them in ascending doc-id order, so the index
+/// opens again and finds both.
+#[tokio::test]
+async fn prefixes_written_after_a_reopen_survive_the_next_one() {
+    const INDEX: &str = "prefix-reopen";
+    for prefix_disk in [false, true] {
+        let _mode = DiskOverrideGuard::set(prefix_disk, false);
+        let dir = TempTestDir::new("prefix-reopen");
+        let mut expected = BTreeSet::new();
+        for round in 0..4 {
+            let app = AppState::open_with_data_dir(dir.path()).expect("open");
+            if round == 0 {
+                app.create_index(INDEX, Some(test_mapping()), json!({}), BTreeMap::new());
+            }
+            for id in [format!("{round}-a"), format!("{round}-b")] {
+                write(&app, INDEX, &id, Some(json!({"name": "dupont"})));
+                app.ensure_terms_ready(INDEX);
+                expected.insert(id);
+            }
+            app.refresh_index(INDEX).expect("commit");
+            let router = app_router_with_state(AppRouterState {
+                app,
+                ..Default::default()
+            });
+            let query = json!({"query": {"prefix": {"name": "dup"}}, "size": 100});
+            let found = hit_ids(&search_json(&router, INDEX, query).await);
+            assert_eq!(found, expected, "prefix_disk={prefix_disk} round {round}");
+        }
+    }
 }

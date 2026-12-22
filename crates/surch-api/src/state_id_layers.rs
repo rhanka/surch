@@ -1,24 +1,22 @@
-//! M1 foundations for the concurrent-writer architecture (lot M1 of
+//! Layered id maps of the generation-based write path (lots M1/M2 of
 //! `.design-review.md` §5, skeleton `.design-fable.md` §2.3): the layered
 //! id map (`IdLayer`), the layered lookup chain over a dense base
 //! (`LayeredIdMap`), the global `dead` doc-id bitset (`DeadBits`), and the
 //! M4b tiered forward-FST dense backend (`ForwardFstTier` /
 //! `LayeredDenseIdMaps`).
 //!
-//! **Nothing in this module is wired into the write or read path yet.**
-//! Production behaviour is bit-identical: `InMemoryIndex` keeps its four
-//! overlays (`forward_dirty` / `reverse_dirty` / `documents_dirty` /
-//! `deleted_since_dense`) and no existing code calls these types. They are
-//! the library M2 installs in place of the overlays and the shape M4b
-//! (layered forward FST, mandatory after the M0/S5 failure at 29 M ids)
-//! builds on: the dense base is behind the [`DenseForward`] trait so the
-//! tiered FST stack replaces the monolithic `fst::Map` without changing the
-//! layer logic or incurring `O(N)` per-tranche rebuilds.
+//! `InMemoryIndex` reads and writes its ids through the layers, over the
+//! monolithic [`DenseIdMaps`]. The tiered forward FST is not used yet: it is
+//! the shape M4b (mandatory after the M0/S5 failure at 29 M ids) builds on.
+//! The dense base is behind the [`DenseForward`] trait so that the tiered FST
+//! stack can replace the monolithic `fst::Map` without changing the layer
+//! logic or incurring `O(N)` per-tranche rebuilds.
 //!
 //! Design contracts implemented here (`.design-fable.md` §2.3,
 //! `.design-review.md` §4/§5):
 //!
-//! - One immutable layer per generation. Every operation on an `_id` writes
+//! - One layer per generation, or per run of small adjacent generations
+//!   ([`IdLayer::absorb`]). Every operation on an `_id` writes
 //!   an entry for it in the current layer (an overwrite writes `Live(new)`,
 //!   a delete writes `Deleted { version, expires_at }`); within a layer the
 //!   entry is replaced in place, so a layer holds the last state of the
@@ -61,6 +59,11 @@ pub enum IdEntry {
     /// (`.design-fable.md` §2.3/§2.5).
     Deleted { version: u64, expires_at: u64 },
 }
+
+/// Ids a layer may hold after absorbing the next generation. It bounds the
+/// absorption itself; the layers an `_id` lookup visits between two densifies
+/// are then a few dozen at most, however many publishes reads trigger.
+pub const MAX_ABSORBED_IDS: usize = 1 << 16;
 
 /// One generation's id-map layer. Immutable once frozen: the writer mutates
 /// its own current layer through [`IdLayerBuilder`] and freezes it into an
@@ -127,6 +130,23 @@ impl IdLayer {
     /// Whether `doc_id` has a live `_source` handle in this layer without cloning.
     pub fn has_blob(&self, doc_id: u32) -> bool {
         self.blob(doc_id).is_some()
+    }
+
+    /// Extend this layer with the generation that follows it, in time
+    /// proportional to that generation: lookups then answer what they did
+    /// with the two layers stacked.
+    pub fn absorb(&mut self, newer: IdLayer) {
+        debug_assert_eq!(self.doc_end, newer.doc_base);
+        self.generation = newer.generation;
+        self.doc_end = newer.doc_end;
+        self.forward.extend(newer.forward);
+        self.reverse.extend(newer.reverse);
+        self.documents.extend(newer.documents);
+        self.revisions.extend(newer.revisions);
+        self.tombstones.extend(newer.tombstones);
+        self.tombstones.sort();
+        self.tombstones.dedup();
+        self.live_delta += newer.live_delta;
     }
 
     /// The revision decided for `doc_id` when this generation minted it.
@@ -252,6 +272,12 @@ impl IdLayerBuilder {
             self.revisions.resize(local + 1, None);
         }
         self.revisions[local] = Some(revision);
+    }
+
+    /// The shared `_id` of a live document this builder minted.
+    pub fn uid(&self, doc_id: u32) -> Option<&Arc<str>> {
+        let local = doc_id.checked_sub(self.doc_base)?;
+        self.reverse.get(local as usize)?.as_ref()
     }
 
     /// The last state recorded for `id` in this builder, if written here.

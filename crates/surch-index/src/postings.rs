@@ -5,6 +5,7 @@ use std::sync::{
 };
 
 use fst::{IntoStreamer, Map, MapBuilder, Streamer};
+use rayon::prelude::*;
 use surch_codec::postings_block::{
     block_directory, decode_block, decode_postings_blocked, decode_postings_blocked_while,
     encode_postings_blocked, encode_postings_blocked_with_directory, visit_postings_blocks_while,
@@ -1085,6 +1086,428 @@ pub struct PostingsBuilder {
     memory_bytes: u64,
 }
 
+/// The terms one field gets from one write batch, each with its postings.
+/// Postings name documents by their position in the batch: doc ids are only
+/// known once the batch is sequenced.
+#[derive(Default)]
+pub(crate) struct FieldTerms {
+    /// Collected entries, until [`Self::sort`].
+    unsorted: Vec<(String, Posting)>,
+    /// Ascending terms, each with the end of its postings in `postings`.
+    terms: Vec<(String, usize)>,
+    postings: Vec<Posting>,
+}
+
+impl FieldTerms {
+    pub(crate) fn push(&mut self, term: String, position: u32, freq: u32) {
+        self.unsorted.push((term, Posting::new(position, freq)));
+    }
+
+    /// Group the collected entries by ascending term. The sort is stable:
+    /// a term's postings keep the order they were pushed in.
+    pub(crate) fn sort(&mut self) {
+        let mut unsorted = std::mem::take(&mut self.unsorted);
+        unsorted.sort_by(|left, right| left.0.cmp(&right.0));
+        self.postings.reserve_exact(unsorted.len());
+        for (term, posting) in unsorted {
+            self.push_sorted(term, posting);
+        }
+    }
+
+    fn push_sorted(&mut self, term: String, posting: Posting) {
+        self.postings.push(posting);
+        let end = self.postings.len();
+        match self.terms.last_mut() {
+            Some(last) if last.0 == term => last.1 = end,
+            _ => self.terms.push((term, end)),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.postings.is_empty()
+    }
+
+    /// Keep the postings of the documents `keep` accepts, and the terms that
+    /// still have one.
+    pub(crate) fn retain(&mut self, keep: impl Fn(u32) -> bool) {
+        let mut kept = Self::default();
+        self.for_each_term(|term, postings| {
+            let start = kept.postings.len();
+            kept.postings
+                .extend(postings.iter().filter(|posting| keep(posting.doc_id)));
+            if kept.postings.len() > start {
+                kept.terms.push((term, kept.postings.len()));
+            }
+        });
+        *self = kept;
+    }
+
+    /// Visit every term in order with its postings, moving the terms out.
+    pub(crate) fn for_each_term(&mut self, mut visit: impl FnMut(String, &[Posting])) {
+        let mut start = 0;
+        for (term, end) in &mut self.terms {
+            visit(std::mem::take(term), &self.postings[start..*end]);
+            start = *end;
+        }
+    }
+
+    /// Append every posting to the builder's `terms`, `doc_ids` giving the
+    /// doc id of each position. Returns the heap bytes added, counted like
+    /// [`PostingsBuilder::memory_bytes`].
+    pub(crate) fn merge_into(
+        &mut self,
+        terms: &mut BTreeMap<String, Vec<Posting>>,
+        doc_ids: &[u32],
+    ) -> u64 {
+        let mut added_bytes: u64 = 0;
+        self.for_each_term(|term, postings| {
+            let term_len = term.len() as u64;
+            let target = terms.entry(term).or_insert_with(|| {
+                added_bytes += INNER_KV_BYTES + term_len;
+                Vec::new()
+            });
+            let before = target.capacity();
+            target.extend(
+                postings
+                    .iter()
+                    .map(|posting| Posting::new(doc_ids[posting.doc_id as usize], posting.freq)),
+            );
+            added_bytes += (target.capacity() - before) as u64 * POSTING_SIZE_BYTES;
+        });
+        added_bytes
+    }
+}
+
+/// One field of a dictionary build, encoded: everything
+/// [`PostingsBuilder::build_with_disk_flag`] computes from the field's terms
+/// before touching the segment file shared by the fields.
+/// `segment_descriptors` are relative to `field_payload`.
+struct EncodedField {
+    builder: MapBuilder<Vec<u8>>,
+    freqs_flat: Vec<u32>,
+    doc_ids_flat: Vec<u32>,
+    postings_counts: Vec<u32>,
+    block_metas_flat: Vec<BlockMeta>,
+    offsets: Vec<u32>,
+    block_offsets: Vec<u32>,
+    roaring: Vec<(u32, RoaringDocSet)>,
+    segment_descriptors: Vec<(u64, u32)>,
+    field_payload: Vec<u8>,
+    block_directory_flat: Vec<BlockDirEntry>,
+    block_dir_offsets: Vec<u32>,
+    skipped_terms: u64,
+    stats: BlockedEncodeStats,
+}
+
+impl EncodedField {
+    fn new(field: &str, mut terms: BTreeMap<String, Vec<Posting>>, disk_enabled: bool) -> Self {
+        // Sort each posting list by ascending doc_id (the query engine
+        // relies on this to do single-pass conjunctions and unions), then
+        // merge same-doc_id runs into a single Lucene-shaped posting: see
+        // `dedup_merge_postings` below for why a run can exist at all
+        // (multi-valued source fields) and what "merge" means here.
+        for postings in terms.values_mut() {
+            postings.sort_by_key(|posting| posting.doc_id);
+            dedup_merge_postings(postings);
+        }
+        let mut skipped_terms: u64 = 0;
+        let mut stats = BlockedEncodeStats::default();
+        // `BTreeMap` already yields keys in lexicographic order, so
+        // we can feed `MapBuilder` directly without an extra sort.
+        //
+        // The `expect` calls below cannot fire in practice: the
+        // in-memory `MapBuilder` writes to a `Vec<u8>` so I/O can
+        // never fail, and we feed it strictly increasing keys by
+        // construction. If they ever do fire it means we passed
+        // the input invariant, which is a programmer bug.
+        let mut builder = MapBuilder::memory();
+
+        // --- Pass 1 (Lot C Phase 1 — flatten `FieldPostings`) -------
+        // Read-only pass over `terms` (nothing is moved out yet) to
+        // size the flat buffers EXACTLY: Σdf for `doc_ids_flat` /
+        // `freqs_flat`, Σblocks for `block_metas_flat`, and the
+        // term count for the CSR offset tables (`T + 1` entries).
+        // Exact sizing means `Vec::with_capacity` never triggers a
+        // geometric-growth reallocation below, so the final
+        // `into_boxed_slice()` is a plain, slack-free conversion.
+        let term_count = terms.len();
+        let total_postings: usize = terms.values().map(Vec::len).sum();
+        let total_blocks: usize = terms
+            .values()
+            .map(|postings| postings.len().div_ceil(BLOCK_SIZE))
+            .sum();
+
+        // Lot C `C1b` sous-pas 2: when `disk_enabled`, these three
+        // channels are NEVER populated below (the per-term loop takes
+        // the disk-mode branch instead) — sizing their capacity to 0
+        // rather than `total_postings`/`total_blocks` avoids paying
+        // for an allocation that would otherwise sit empty for the
+        // dictionary's whole life. `disk_enabled == false` reserves
+        // the EXACT SAME capacity as before this sous-pas.
+        let mut freqs_flat: Vec<u32> =
+            Vec::with_capacity(if disk_enabled { 0 } else { total_postings });
+        let mut doc_ids_flat: Vec<u32> =
+            Vec::with_capacity(if disk_enabled { 0 } else { total_postings });
+        // Compteur redondant par terme pour les lectures RAM vérifiées :
+        // il ne dérive pas des bornes CSR et détecte donc une borne de
+        // fin tronquée qui resterait autrement dans le même bloc.
+        let mut postings_counts: Vec<u32> =
+            Vec::with_capacity(if disk_enabled { 0 } else { term_count });
+        let mut block_metas_flat: Vec<BlockMeta> =
+            Vec::with_capacity(if disk_enabled { 0 } else { total_blocks });
+        let mut offsets: Vec<u32> = Vec::with_capacity(term_count + 1);
+        // Plan segments S5b: `block_offsets` is DEAD in disk mode — its
+        // only readers (`lookup_block_metas`/`lookup_with_block_metas`)
+        // index `block_metas_flat`, which stays empty under
+        // `disk_enabled`, and every `surch-api` call site branches on
+        // `postings_disk_backed()` before reaching them. It is not
+        // built at all in disk mode (neither resident nor spilled) —
+        // the disk read path's block addressing lives in the
+        // block-directory channel below instead. `disk_enabled ==
+        // false` keeps the exact historical shape (`T + 1` entries).
+        let mut block_offsets: Vec<u32> =
+            Vec::with_capacity(if disk_enabled { 0 } else { term_count + 1 });
+        // Sparse side table: only terms with df > TERM_ROARING_THRESHOLD
+        // get an entry, so there is no useful exact size to precompute;
+        // `shrink_to_fit()` right before insertion below removes the
+        // geometric-growth slack instead.
+        let mut roaring: Vec<(u32, RoaringDocSet)> = Vec::new();
+        offsets.push(0);
+        if !disk_enabled {
+            block_offsets.push(0);
+        }
+
+        // Lot C `C1a-batché`: per-term `(offset, len)` descriptor into
+        // the shared `postings_segment`, index-aligned with `offsets`
+        // (`T` entries, one per term — NOT a CSR table, each entry
+        // stands alone). `field_payload` accumulates every term's
+        // `encode_postings_blocked` bytes for THIS field; it is
+        // flushed to the segment with a SINGLE `append()` once the
+        // field is done (see below the loop) — batched by field, not
+        // by term, per the C0 lesson (5.46 M single-term writes cost
+        // -43 % indexation throughput; a few dozen field-sized writes
+        // do not).
+        let mut segment_descriptors: Vec<(u64, u32)> = Vec::with_capacity(term_count);
+        let mut field_payload: Vec<u8> = Vec::with_capacity(total_postings * 3);
+
+        // Lot C `C1b` sous-pas 2: persisted per-block directory —
+        // built ONLY when `disk_enabled` (see
+        // `FieldPostings::block_directory`'s doc comment). Left as an
+        // untouched, unallocated `Vec::new()` when the flag is off:
+        // `into_boxed_slice()` on it allocates nothing.
+        let mut block_directory_flat: Vec<BlockDirEntry> = Vec::new();
+        let mut block_dir_offsets: Vec<u32> =
+            Vec::with_capacity(if disk_enabled { term_count + 1 } else { 0 });
+        if disk_enabled {
+            block_dir_offsets.push(0);
+        }
+
+        // --- Pass 2: fill, draining `terms` term-by-term ------------
+        // Transitory-peak mitigation (risk #1 of the flattening): a
+        // naive "collect everything into Vec<Vec<_>>, then flatten"
+        // would briefly hold BOTH the fully-populated builder map AND
+        // the fully-populated flat buffers in RAM at once — doubling
+        // the peak for the duration of the flatten. Instead,
+        // `terms.into_iter()` DRAINS the per-field
+        // `BTreeMap<String, Vec<Posting>>` one entry at a time: each
+        // term's source `Vec<Posting>` is moved into `term_postings`
+        // below and only ever BORROWED afterwards (into `doc_ids_flat`
+        // then `freqs_flat`) — it is dropped at the end of the loop
+        // body (the `for` pattern owns it), which frees that source
+        // Vec's heap allocation as soon as its bytes have been copied
+        // into the flat buffers. RAM therefore grows monotonically
+        // toward `total_postings`, it never double-peaks.
+        for (idx, (term, term_postings)) in terms.into_iter().enumerate() {
+            builder
+                .insert(term.as_bytes(), idx as u64)
+                .expect("fst::MapBuilder accepts lex-sorted keys");
+
+            if disk_enabled {
+                // Lot C `C1b` sous-pas 2: disk-backed path. Encode
+                // straight from `term_postings` (owned, transient —
+                // dropped at the end of this loop iteration) instead of
+                // slicing `doc_ids_flat`/`freqs_flat`, which stay EMPTY
+                // for the whole field: the disk segment + the persisted
+                // directory built below are the sole source of truth for
+                // this term's postings, RAM is freed. Mirrors the
+                // flag-off branch's CSR bookkeeping (`offsets`,
+                // `roaring`, `segment_descriptors`) exactly, just
+                // sourced differently — `block_offsets` is deliberately
+                // NOT maintained here (dead in disk mode, see its init
+                // above; plan segments S5b).
+                let term_doc_ids: Vec<u32> =
+                    term_postings.iter().map(|posting| posting.doc_id).collect();
+                let term_freqs: Vec<u32> =
+                    term_postings.iter().map(|posting| posting.freq).collect();
+
+                // MVP M1: no roaring side table in disk mode. Its only
+                // readers (`conjunction_hits`, `fused_conjunction_scores`
+                // in surch-api) branch on `postings_disk_backed()` to
+                // their disk variants first, which never read it: at
+                // 28.9 M it was ~699 MB of resident memory never read.
+
+                offsets.push(offsets.last().copied().unwrap_or(0) + term_doc_ids.len() as u32);
+
+                match encode_postings_blocked_with_directory(&term_doc_ids, &term_freqs) {
+                    Ok(encoded) => {
+                        let block_payload = encoded.payload;
+                        // SHADOW validation, disk-mode counterpart of the
+                        // flag-off branch's post-loop
+                        // `validate_field_segment_round_trip` (which
+                        // cannot run here: `doc_ids_flat`/`freqs_flat`
+                        // stay empty under disk mode, so there is nothing
+                        // in RAM to compare the pread'd bytes against).
+                        // Checked here instead, against the transient
+                        // `term_doc_ids`/`term_freqs` this iteration
+                        // owns, before they are dropped. Compiled out in
+                        // release builds like every other `debug_assert!`
+                        // in this file.
+                        debug_assert!(
+                        decode_postings_blocked(&block_payload, term_doc_ids.len())
+                            .is_ok_and(|(decoded_ids, decoded_freqs)| {
+                                decoded_ids == term_doc_ids && decoded_freqs == term_freqs
+                            }),
+                        "disk-mode blocked encode round-trip mismatch for field {field:?} term {term:?}"
+                    );
+                        let payload_offset = field_payload.len() as u64;
+                        // Lot C `C1b` sous-pas 2: persist the per-block
+                        // directory computed once here (build time), so a
+                        // query-time `disk_cursor` never re-preads +
+                        // re-decodes the whole term payload just to find
+                        // block boundaries (sous-pas 1's ad hoc fallback).
+                        // D2 : le répertoire vient désormais de
+                        // l'encodeur lui-même, qui connaît déjà les
+                        // frontières de blocs et leur `max_doc_id` — le
+                        // décodage intégral que `block_directory`
+                        // imposait à CHAQUE terme disparaît.
+                        stats.merge(encoded.stats);
+                        block_directory_flat.extend(encoded.directory);
+                        field_payload.extend_from_slice(&block_payload);
+                        segment_descriptors.push((payload_offset, block_payload.len() as u32));
+                    }
+                    Err(_) => {
+                        segment_descriptors.push((0, 0));
+                        skipped_terms += 1;
+                    }
+                }
+                block_dir_offsets.push(block_directory_flat.len() as u32);
+            } else {
+                postings_counts.push(term_postings.len() as u32);
+                // Per-block stats are computed once here, against the
+                // ascending-doc_id postings, then read back in O(1) by
+                // `maxscore_match` instead of being recomputed at every
+                // query.
+                block_metas_flat.extend(build_block_metas(&term_postings));
+                debug_assert!(
+                    block_metas_flat.len() <= u32::MAX as usize,
+                    "block_metas_flat offset overflowed u32 — switch block_offsets to u64 \
+                 (only relevant well past matchID's 1.36M-doc scale)"
+                );
+                block_offsets.push(block_metas_flat.len() as u32);
+
+                // Compact doc_id channel for the conjunction leapfrog (same
+                // ascending order as `term_postings`, so index-aligned with
+                // the `freqs_flat` slice pushed below).
+                let doc_ids_start = doc_ids_flat.len();
+                doc_ids_flat.extend(term_postings.iter().map(|posting| posting.doc_id));
+
+                // A1: precompute a roaring/hybrid bitmap for high-`df` terms so
+                // the conjunction of two common terms ANDs word-parallel bitmaps
+                // instead of walking O(df_rare) scalar-ly. Below the threshold
+                // the galloping leapfrog already wins, so we skip the RAM. We
+                // iterate `idx` in strictly increasing order (the drained
+                // `BTreeMap` yields terms in FST order), so appending here
+                // keeps `roaring` sorted by term idx for free — `lookup`
+                // below can `binary_search` it directly.
+                if term_postings.len() > TERM_ROARING_THRESHOLD {
+                    roaring.push((
+                        idx as u32,
+                        RoaringDocSet::from_sorted(&doc_ids_flat[doc_ids_start..]),
+                    ));
+                }
+
+                // SoA freq channel (Lot C Phase 1 levier 5), index-aligned
+                // with `doc_ids_flat` via the same `offsets` CSR table —
+                // this is the last use of the source `Vec<Posting>` the
+                // drained `BTreeMap` entry owned (only borrowed here, via
+                // `.iter()`), so it drops and frees its heap allocation at
+                // the end of this loop iteration (see the transitory-peak
+                // mitigation note above). Eliminates the `doc_id`
+                // duplication the historical AoS `postings_flat:
+                // Box<[Posting]>` carried (`doc_id` was already stored in
+                // `doc_ids_flat` above).
+                let freqs_start = freqs_flat.len();
+                freqs_flat.extend(term_postings.iter().map(|posting| posting.freq));
+                debug_assert!(
+                    freqs_flat.len() <= u32::MAX as usize,
+                    "freqs_flat offset overflowed u32 — switch offsets to u64 \
+                 (only relevant well past matchID's 1.36M-doc scale)"
+                );
+                offsets.push(freqs_flat.len() as u32);
+
+                // Lot C `C1a-batché`: encode this term's postings as
+                // self-contained FoR blocks and accumulate into the
+                // FIELD-wide payload buffer — NOT written to disk yet
+                // (see the single `postings_segment.append()` after this
+                // loop). `term_postings` is now GUARANTEED strictly
+                // ascending by `doc_id` at this point: the sort at the
+                // top of `build()` plus `dedup_merge_postings` right
+                // after it (Correction fix) sort AND merge every
+                // same-doc_id run into one posting, matching
+                // `encode_postings_blocked`'s strictly-increasing
+                // contract exactly. Same-doc_id runs used to come from a
+                // source `Value::Array` field exploded into several
+                // same-doc_id `(field, value)` pairs upstream
+                // (`indexed_fields_for_document` in surch-api), each
+                // `add`-ed separately — `dedup_merge_postings` is what
+                // now collapses them. The `NotMonotonic` branch below is
+                // kept as defense-in-depth for any other bug that could
+                // still produce non-monotonic doc_ids; best-effort here
+                // means such a term just gets NO disk coverage (sentinel
+                // descriptor) instead of crashing the whole `_refresh` —
+                // RAM (`doc_ids_flat`/`freqs_flat`) already holds every
+                // posting regardless of encode success, so nothing is
+                // lost, only the SHADOW segment's coverage of this one
+                // term.
+                match encode_postings_blocked_with_directory(
+                    &doc_ids_flat[doc_ids_start..],
+                    &freqs_flat[freqs_start..],
+                ) {
+                    Ok(encoded) => {
+                        let payload_offset = field_payload.len() as u64;
+                        stats.merge(encoded.stats);
+                        field_payload.extend_from_slice(&encoded.payload);
+                        segment_descriptors.push((payload_offset, encoded.payload.len() as u32));
+                    }
+                    Err(_) => {
+                        // Sentinel: no disk coverage for this term.
+                        segment_descriptors.push((0, 0));
+                        skipped_terms += 1;
+                    }
+                }
+            }
+        }
+        roaring.shrink_to_fit();
+        debug_assert_eq!(segment_descriptors.len(), term_count);
+        Self {
+            builder,
+            freqs_flat,
+            doc_ids_flat,
+            postings_counts,
+            block_metas_flat,
+            offsets,
+            block_offsets,
+            roaring,
+            segment_descriptors,
+            field_payload,
+            block_directory_flat,
+            block_dir_offsets,
+            skipped_terms,
+            stats,
+        }
+    }
+}
+
 impl PartialEq for PostingsBuilder {
     fn eq(&self, other: &Self) -> bool {
         self.fields == other.fields
@@ -1234,7 +1657,7 @@ impl PostingsBuilder {
 
     /// Whether every non-empty term of `postings` can be added: the checks
     /// [`Self::add`] makes, runnable before any mutation. Empty terms are
-    /// not errors here, [`Self::add_validated`] skips them.
+    /// not errors here: they are skipped, not indexed.
     pub(crate) fn validate(postings: &[(String, String, Vec<u32>)]) -> Result<()> {
         let blank_field = |(field, term, _): &(String, String, Vec<u32>)| {
             !term.is_empty() && field.trim().is_empty()
@@ -1245,53 +1668,19 @@ impl PostingsBuilder {
         Ok(())
     }
 
-    /// Add every posting of one document that passed [`Self::validate`].
-    /// Same result as one [`Self::add`] per non-empty term, but the field
-    /// map is looked up once per run of equal field names: the analyser
-    /// emits a document's terms field by field.
-    pub(crate) fn add_validated(&mut self, doc_id: u32, postings: Vec<(String, String, Vec<u32>)>) {
-        let mut added_bytes: u64 = 0;
-        let mut postings = postings.into_iter().peekable();
-        while let Some((field, term, positions)) = postings.next() {
-            // An empty term (empty keyword value) is not indexed; skipping it
-            // keeps one odd value from losing the rest of the document.
-            if term.is_empty() {
-                continue;
-            }
-            if !self.fields.contains_key(&field) {
-                added_bytes += OUTER_KV_BYTES + field.len() as u64;
-                self.fields.insert(field.clone(), BTreeMap::new());
-            }
-            let terms = self.fields.get_mut(&field).expect("inserted above");
-            added_bytes += Self::push_posting(terms, term, doc_id, &positions);
-            while let Some((_, term, positions)) = postings.next_if(|next| next.0 == field) {
-                if !term.is_empty() {
-                    added_bytes += Self::push_posting(terms, term, doc_id, &positions);
-                }
-            }
-        }
-        self.memory_bytes = self.memory_bytes.saturating_add(added_bytes);
+    /// The dictionaries of the fields seen so far.
+    pub(crate) fn fields_mut(&mut self) -> &mut BTreeMap<String, BTreeMap<String, Vec<Posting>>> {
+        &mut self.fields
     }
 
-    /// Push one posting and return the heap bytes it added.
-    fn push_posting(
-        terms: &mut BTreeMap<String, Vec<Posting>>,
-        term: String,
-        doc_id: u32,
-        positions: &[u32],
-    ) -> u64 {
-        let term_len = term.len() as u64;
-        let mut added_bytes: u64 = 0;
-        let postings = terms.entry(term).or_insert_with(|| {
-            added_bytes = INNER_KV_BYTES + term_len;
-            Vec::new()
-        });
-        let cap_before = postings.capacity();
-        postings.push(Posting::new(
-            doc_id,
-            Posting::freq_from_positions(positions),
-        ));
-        added_bytes + (postings.capacity() - cap_before) as u64 * POSTING_SIZE_BYTES
+    /// Count `bytes` a caller added through [`Self::fields_mut`].
+    pub(crate) fn add_memory_bytes(&mut self, bytes: u64) {
+        self.memory_bytes = self.memory_bytes.saturating_add(bytes);
+    }
+
+    /// Heap bytes of the map entry of a new field.
+    pub(crate) fn field_entry_bytes(field: &str) -> u64 {
+        OUTER_KV_BYTES + field.len() as u64
     }
 
     /// Build the [`TermDictionary`], reading the process-wide
@@ -1326,21 +1715,25 @@ impl PostingsBuilder {
     /// index. Un budget épuisé conserve le déclin P2 explicite : il ne rend
     /// jamais une attestation partielle utilisable par le lecteur à sauts.
     pub(crate) fn build_with_disk_flag_and_p2_integrity_limit(
-        mut self,
+        self,
         disk_enabled: bool,
         p2_integrity_max_bytes: u64,
     ) -> TermDictionary {
-        // Sort each posting list by ascending doc_id (the query engine
-        // relies on this to do single-pass conjunctions and unions), then
-        // merge same-doc_id runs into a single Lucene-shaped posting: see
-        // `dedup_merge_postings` below for why a run can exist at all
-        // (multi-valued source fields) and what "merge" means here.
-        for terms in self.fields.values_mut() {
-            for postings in terms.values_mut() {
-                postings.sort_by_key(|posting| posting.doc_id);
-                dedup_merge_postings(postings);
-            }
-        }
+        // Encoding a field depends on that field alone, so the fields are
+        // encoded on the rayon pool; everything written to the shared
+        // segment is then appended below in field order, which makes the
+        // dictionary independent of the scheduling.
+        let encoded: Vec<(String, EncodedField)> = self
+            .fields
+            .into_iter()
+            .collect::<Vec<_>>()
+            .into_par_iter()
+            .with_max_len(1)
+            .map(|(field, terms)| {
+                let encoded = EncodedField::new(&field, terms, disk_enabled);
+                (field, encoded)
+            })
+            .collect();
 
         // Lot C `C1a-batché`: ONE segment for the WHOLE build (not one per
         // field — the field is only the write-BATCH unit, see the module
@@ -1362,285 +1755,25 @@ impl PostingsBuilder {
 
         let mut fields: BTreeMap<String, FieldPostings> = BTreeMap::new();
         let mut p2_integrity = P2IntegrityBuilder::with_max_bytes(p2_integrity_max_bytes);
-        for (field_ordinal, (field, terms)) in self.fields.into_iter().enumerate() {
-            // `BTreeMap` already yields keys in lexicographic order, so
-            // we can feed `MapBuilder` directly without an extra sort.
-            //
-            // The `expect` calls below cannot fire in practice: the
-            // in-memory `MapBuilder` writes to a `Vec<u8>` so I/O can
-            // never fail, and we feed it strictly increasing keys by
-            // construction. If they ever do fire it means we passed
-            // the input invariant, which is a programmer bug.
-            let mut builder = MapBuilder::memory();
-
-            // --- Pass 1 (Lot C Phase 1 — flatten `FieldPostings`) -------
-            // Read-only pass over `terms` (nothing is moved out yet) to
-            // size the flat buffers EXACTLY: Σdf for `doc_ids_flat` /
-            // `freqs_flat`, Σblocks for `block_metas_flat`, and the
-            // term count for the CSR offset tables (`T + 1` entries).
-            // Exact sizing means `Vec::with_capacity` never triggers a
-            // geometric-growth reallocation below, so the final
-            // `into_boxed_slice()` is a plain, slack-free conversion.
-            let term_count = terms.len();
-            let total_postings: usize = terms.values().map(Vec::len).sum();
-            let total_blocks: usize = terms
-                .values()
-                .map(|postings| postings.len().div_ceil(BLOCK_SIZE))
-                .sum();
-
-            // Lot C `C1b` sous-pas 2: when `disk_enabled`, these three
-            // channels are NEVER populated below (the per-term loop takes
-            // the disk-mode branch instead) — sizing their capacity to 0
-            // rather than `total_postings`/`total_blocks` avoids paying
-            // for an allocation that would otherwise sit empty for the
-            // dictionary's whole life. `disk_enabled == false` reserves
-            // the EXACT SAME capacity as before this sous-pas.
-            let mut freqs_flat: Vec<u32> =
-                Vec::with_capacity(if disk_enabled { 0 } else { total_postings });
-            let mut doc_ids_flat: Vec<u32> =
-                Vec::with_capacity(if disk_enabled { 0 } else { total_postings });
-            // Compteur redondant par terme pour les lectures RAM vérifiées :
-            // il ne dérive pas des bornes CSR et détecte donc une borne de
-            // fin tronquée qui resterait autrement dans le même bloc.
-            let mut postings_counts: Vec<u32> =
-                Vec::with_capacity(if disk_enabled { 0 } else { term_count });
-            let mut block_metas_flat: Vec<BlockMeta> =
-                Vec::with_capacity(if disk_enabled { 0 } else { total_blocks });
-            let mut offsets: Vec<u32> = Vec::with_capacity(term_count + 1);
-            // Plan segments S5b: `block_offsets` is DEAD in disk mode — its
-            // only readers (`lookup_block_metas`/`lookup_with_block_metas`)
-            // index `block_metas_flat`, which stays empty under
-            // `disk_enabled`, and every `surch-api` call site branches on
-            // `postings_disk_backed()` before reaching them. It is not
-            // built at all in disk mode (neither resident nor spilled) —
-            // the disk read path's block addressing lives in the
-            // block-directory channel below instead. `disk_enabled ==
-            // false` keeps the exact historical shape (`T + 1` entries).
-            let mut block_offsets: Vec<u32> =
-                Vec::with_capacity(if disk_enabled { 0 } else { term_count + 1 });
-            // Sparse side table: only terms with df > TERM_ROARING_THRESHOLD
-            // get an entry, so there is no useful exact size to precompute;
-            // `shrink_to_fit()` right before insertion below removes the
-            // geometric-growth slack instead.
-            let mut roaring: Vec<(u32, RoaringDocSet)> = Vec::new();
-            offsets.push(0);
-            if !disk_enabled {
-                block_offsets.push(0);
-            }
-
-            // Lot C `C1a-batché`: per-term `(offset, len)` descriptor into
-            // the shared `postings_segment`, index-aligned with `offsets`
-            // (`T` entries, one per term — NOT a CSR table, each entry
-            // stands alone). `field_payload` accumulates every term's
-            // `encode_postings_blocked` bytes for THIS field; it is
-            // flushed to the segment with a SINGLE `append()` once the
-            // field is done (see below the loop) — batched by field, not
-            // by term, per the C0 lesson (5.46 M single-term writes cost
-            // -43 % indexation throughput; a few dozen field-sized writes
-            // do not).
-            let mut segment_descriptors: Vec<(u64, u32)> = Vec::with_capacity(term_count);
-            let mut field_payload: Vec<u8> = Vec::with_capacity(total_postings * 3);
-
-            // Lot C `C1b` sous-pas 2: persisted per-block directory —
-            // built ONLY when `disk_enabled` (see
-            // `FieldPostings::block_directory`'s doc comment). Left as an
-            // untouched, unallocated `Vec::new()` when the flag is off:
-            // `into_boxed_slice()` on it allocates nothing.
-            let mut block_directory_flat: Vec<BlockDirEntry> = Vec::new();
-            let mut block_dir_offsets: Vec<u32> =
-                Vec::with_capacity(if disk_enabled { term_count + 1 } else { 0 });
-            if disk_enabled {
-                block_dir_offsets.push(0);
-            }
-
-            // --- Pass 2: fill, draining `terms` term-by-term ------------
-            // Transitory-peak mitigation (risk #1 of the flattening): a
-            // naive "collect everything into Vec<Vec<_>>, then flatten"
-            // would briefly hold BOTH the fully-populated builder map AND
-            // the fully-populated flat buffers in RAM at once — doubling
-            // the peak for the duration of the flatten. Instead,
-            // `terms.into_iter()` DRAINS the per-field
-            // `BTreeMap<String, Vec<Posting>>` one entry at a time: each
-            // term's source `Vec<Posting>` is moved into `term_postings`
-            // below and only ever BORROWED afterwards (into `doc_ids_flat`
-            // then `freqs_flat`) — it is dropped at the end of the loop
-            // body (the `for` pattern owns it), which frees that source
-            // Vec's heap allocation as soon as its bytes have been copied
-            // into the flat buffers. RAM therefore grows monotonically
-            // toward `total_postings`, it never double-peaks.
-            for (idx, (term, term_postings)) in terms.into_iter().enumerate() {
-                builder
-                    .insert(term.as_bytes(), idx as u64)
-                    .expect("fst::MapBuilder accepts lex-sorted keys");
-
-                if disk_enabled {
-                    // Lot C `C1b` sous-pas 2: disk-backed path. Encode
-                    // straight from `term_postings` (owned, transient —
-                    // dropped at the end of this loop iteration) instead of
-                    // slicing `doc_ids_flat`/`freqs_flat`, which stay EMPTY
-                    // for the whole field: the disk segment + the persisted
-                    // directory built below are the sole source of truth for
-                    // this term's postings, RAM is freed. Mirrors the
-                    // flag-off branch's CSR bookkeeping (`offsets`,
-                    // `roaring`, `segment_descriptors`) exactly, just
-                    // sourced differently — `block_offsets` is deliberately
-                    // NOT maintained here (dead in disk mode, see its init
-                    // above; plan segments S5b).
-                    let term_doc_ids: Vec<u32> =
-                        term_postings.iter().map(|posting| posting.doc_id).collect();
-                    let term_freqs: Vec<u32> =
-                        term_postings.iter().map(|posting| posting.freq).collect();
-
-                    // MVP M1: no roaring side table in disk mode. Its only
-                    // readers (`conjunction_hits`, `fused_conjunction_scores`
-                    // in surch-api) branch on `postings_disk_backed()` to
-                    // their disk variants first, which never read it: at
-                    // 28.9 M it was ~699 MB of resident memory never read.
-
-                    offsets.push(offsets.last().copied().unwrap_or(0) + term_doc_ids.len() as u32);
-
-                    match encode_postings_blocked_with_directory(&term_doc_ids, &term_freqs) {
-                        Ok(encoded) => {
-                            let block_payload = encoded.payload;
-                            // SHADOW validation, disk-mode counterpart of the
-                            // flag-off branch's post-loop
-                            // `validate_field_segment_round_trip` (which
-                            // cannot run here: `doc_ids_flat`/`freqs_flat`
-                            // stay empty under disk mode, so there is nothing
-                            // in RAM to compare the pread'd bytes against).
-                            // Checked here instead, against the transient
-                            // `term_doc_ids`/`term_freqs` this iteration
-                            // owns, before they are dropped. Compiled out in
-                            // release builds like every other `debug_assert!`
-                            // in this file.
-                            debug_assert!(
-                            decode_postings_blocked(&block_payload, term_doc_ids.len())
-                                .is_ok_and(|(decoded_ids, decoded_freqs)| {
-                                    decoded_ids == term_doc_ids && decoded_freqs == term_freqs
-                                }),
-                            "disk-mode blocked encode round-trip mismatch for field {field:?} term {term:?}"
-                        );
-                            let payload_offset = field_payload.len() as u64;
-                            // Lot C `C1b` sous-pas 2: persist the per-block
-                            // directory computed once here (build time), so a
-                            // query-time `disk_cursor` never re-preads +
-                            // re-decodes the whole term payload just to find
-                            // block boundaries (sous-pas 1's ad hoc fallback).
-                            // D2 : le répertoire vient désormais de
-                            // l'encodeur lui-même, qui connaît déjà les
-                            // frontières de blocs et leur `max_doc_id` — le
-                            // décodage intégral que `block_directory`
-                            // imposait à CHAQUE terme disparaît.
-                            codec_stats.merge(encoded.stats);
-                            block_directory_flat.extend(encoded.directory);
-                            field_payload.extend_from_slice(&block_payload);
-                            segment_descriptors.push((payload_offset, block_payload.len() as u32));
-                        }
-                        Err(_) => {
-                            segment_descriptors.push((0, 0));
-                            postings_skipped_terms += 1;
-                        }
-                    }
-                    block_dir_offsets.push(block_directory_flat.len() as u32);
-                } else {
-                    postings_counts.push(term_postings.len() as u32);
-                    // Per-block stats are computed once here, against the
-                    // ascending-doc_id postings, then read back in O(1) by
-                    // `maxscore_match` instead of being recomputed at every
-                    // query.
-                    block_metas_flat.extend(build_block_metas(&term_postings));
-                    debug_assert!(
-                        block_metas_flat.len() <= u32::MAX as usize,
-                        "block_metas_flat offset overflowed u32 — switch block_offsets to u64 \
-                     (only relevant well past matchID's 1.36M-doc scale)"
-                    );
-                    block_offsets.push(block_metas_flat.len() as u32);
-
-                    // Compact doc_id channel for the conjunction leapfrog (same
-                    // ascending order as `term_postings`, so index-aligned with
-                    // the `freqs_flat` slice pushed below).
-                    let doc_ids_start = doc_ids_flat.len();
-                    doc_ids_flat.extend(term_postings.iter().map(|posting| posting.doc_id));
-
-                    // A1: precompute a roaring/hybrid bitmap for high-`df` terms so
-                    // the conjunction of two common terms ANDs word-parallel bitmaps
-                    // instead of walking O(df_rare) scalar-ly. Below the threshold
-                    // the galloping leapfrog already wins, so we skip the RAM. We
-                    // iterate `idx` in strictly increasing order (the drained
-                    // `BTreeMap` yields terms in FST order), so appending here
-                    // keeps `roaring` sorted by term idx for free — `lookup`
-                    // below can `binary_search` it directly.
-                    if term_postings.len() > TERM_ROARING_THRESHOLD {
-                        roaring.push((
-                            idx as u32,
-                            RoaringDocSet::from_sorted(&doc_ids_flat[doc_ids_start..]),
-                        ));
-                    }
-
-                    // SoA freq channel (Lot C Phase 1 levier 5), index-aligned
-                    // with `doc_ids_flat` via the same `offsets` CSR table —
-                    // this is the last use of the source `Vec<Posting>` the
-                    // drained `BTreeMap` entry owned (only borrowed here, via
-                    // `.iter()`), so it drops and frees its heap allocation at
-                    // the end of this loop iteration (see the transitory-peak
-                    // mitigation note above). Eliminates the `doc_id`
-                    // duplication the historical AoS `postings_flat:
-                    // Box<[Posting]>` carried (`doc_id` was already stored in
-                    // `doc_ids_flat` above).
-                    let freqs_start = freqs_flat.len();
-                    freqs_flat.extend(term_postings.iter().map(|posting| posting.freq));
-                    debug_assert!(
-                        freqs_flat.len() <= u32::MAX as usize,
-                        "freqs_flat offset overflowed u32 — switch offsets to u64 \
-                     (only relevant well past matchID's 1.36M-doc scale)"
-                    );
-                    offsets.push(freqs_flat.len() as u32);
-
-                    // Lot C `C1a-batché`: encode this term's postings as
-                    // self-contained FoR blocks and accumulate into the
-                    // FIELD-wide payload buffer — NOT written to disk yet
-                    // (see the single `postings_segment.append()` after this
-                    // loop). `term_postings` is now GUARANTEED strictly
-                    // ascending by `doc_id` at this point: the sort at the
-                    // top of `build()` plus `dedup_merge_postings` right
-                    // after it (Correction fix) sort AND merge every
-                    // same-doc_id run into one posting, matching
-                    // `encode_postings_blocked`'s strictly-increasing
-                    // contract exactly. Same-doc_id runs used to come from a
-                    // source `Value::Array` field exploded into several
-                    // same-doc_id `(field, value)` pairs upstream
-                    // (`indexed_fields_for_document` in surch-api), each
-                    // `add`-ed separately — `dedup_merge_postings` is what
-                    // now collapses them. The `NotMonotonic` branch below is
-                    // kept as defense-in-depth for any other bug that could
-                    // still produce non-monotonic doc_ids; best-effort here
-                    // means such a term just gets NO disk coverage (sentinel
-                    // descriptor) instead of crashing the whole `_refresh` —
-                    // RAM (`doc_ids_flat`/`freqs_flat`) already holds every
-                    // posting regardless of encode success, so nothing is
-                    // lost, only the SHADOW segment's coverage of this one
-                    // term.
-                    match encode_postings_blocked_with_directory(
-                        &doc_ids_flat[doc_ids_start..],
-                        &freqs_flat[freqs_start..],
-                    ) {
-                        Ok(encoded) => {
-                            let payload_offset = field_payload.len() as u64;
-                            codec_stats.merge(encoded.stats);
-                            field_payload.extend_from_slice(&encoded.payload);
-                            segment_descriptors
-                                .push((payload_offset, encoded.payload.len() as u32));
-                        }
-                        Err(_) => {
-                            // Sentinel: no disk coverage for this term.
-                            segment_descriptors.push((0, 0));
-                            postings_skipped_terms += 1;
-                        }
-                    }
-                }
-            }
-            roaring.shrink_to_fit();
-            debug_assert_eq!(segment_descriptors.len(), term_count);
+        for (field_ordinal, (field, encoded)) in encoded.into_iter().enumerate() {
+            let EncodedField {
+                builder,
+                freqs_flat,
+                doc_ids_flat,
+                postings_counts,
+                block_metas_flat,
+                offsets,
+                block_offsets,
+                roaring,
+                mut segment_descriptors,
+                field_payload,
+                block_directory_flat,
+                block_dir_offsets,
+                skipped_terms,
+                stats,
+            } = encoded;
+            postings_skipped_terms += skipped_terms;
+            codec_stats.merge(stats);
 
             // Lot C `C1a-batché`: ONE `append()` for the WHOLE field —
             // this is the batching contract (see the module doc on
