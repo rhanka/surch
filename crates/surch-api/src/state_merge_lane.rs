@@ -302,11 +302,11 @@ impl Lane {
     }
 
     /// Hold the lane for a commit: wait for what is in progress until
-    /// `deadline`, but not for a job that waits for a thread, then interrupt it. A build looks at the flag for each term
-    /// and for each source of a column, but not while it completes the
-    /// dictionary of a field, nor during one read or write. It gets another
-    /// [`commit_wait`] to stop; then the commit goes on beside it, as past
-    /// [`MAX_CANCELS`].
+    /// `deadline`, but not for a job that waits for a thread, then interrupt
+    /// it. A build looks at the flag for each term and for each source of a
+    /// column, but not while it completes the dictionary of a field, nor during
+    /// one read or write. It gets another [`commit_wait`] to stop; then the
+    /// commit goes on beside it, as past [`MAX_CANCELS`].
     fn hold(&self, deadline: Instant) {
         let mut state = self.lock();
         while (state.busy || state.working) && Instant::now() < deadline {
