@@ -41,8 +41,10 @@ use surch_index::document_index::generation::{
 
 /// Generations that may be frozen and not yet published. Past it a writer
 /// that fills the current generation helps sealing before it goes on: this is
-/// the only back-pressure on writes, and it never rejects one.
-const MAX_FROZEN: usize = 2;
+/// the only back-pressure on writes, and it never rejects one. A seal takes
+/// less time than filling the next generation, and each more in the queue
+/// would hold another flush budget of memory.
+const MAX_FROZEN: usize = 1;
 
 /// Documents and `_source` bytes one sequencer hold may cover. A larger bulk
 /// is sequenced in several holds.
