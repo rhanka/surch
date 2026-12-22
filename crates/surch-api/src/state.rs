@@ -78,6 +78,8 @@ mod source_segment {
         sync::{Arc, Condvar, Mutex, MutexGuard},
     };
 
+    use surch_store::persist::{PersistError, SyncFaults};
+
     /// Lot M6: a growth reserves whole pieces of this size, and at most
     /// [`LARGEST_STEP`] past the bytes that need it.
     const RESERVED_PIECE: u64 = 64 << 10;
@@ -114,6 +116,9 @@ mod source_segment {
         /// Test hook: the size past which the disk is full.
         #[cfg(test)]
         pub(super) disk_limit: Arc<std::sync::atomic::AtomicU64>,
+        /// Test hook: every `fsync` fails.
+        #[cfg(test)]
+        pub(super) refuse_sync: Arc<std::sync::atomic::AtomicBool>,
         /// Plus grosse taille `next_offset` jamais atteinte depuis la
         /// creation du segment. Pas reset par `reset()` — sert a la
         /// gauge `surch_index_disk_segment_peak_bytes` (axe #19) pour
@@ -143,6 +148,8 @@ mod source_segment {
                 allocated: 0,
                 #[cfg(test)]
                 disk_limit: Arc::new(u64::MAX.into()),
+                #[cfg(test)]
+                refuse_sync: Arc::default(),
                 peak_offset: 0,
                 reserved: Arc::default(),
                 path,
@@ -152,11 +159,12 @@ mod source_segment {
     }
 
     impl SourceSegment {
-        /// Create the file, unless it is there.
+        /// Create the file, unless it is there. It never empties one: bytes
+        /// have a place only in a file, and the new one must not exist.
         pub(super) fn open(&mut self) -> std::io::Result<()> {
             if self.file.is_none() {
                 let mut options = OpenOptions::new();
-                options.read(true).write(true).create(true).truncate(true);
+                options.read(true).write(true).create_new(true);
                 self.file = Some(Arc::new(options.open(&self.path)?));
             }
             Ok(())
@@ -177,6 +185,8 @@ mod source_segment {
                 allocated: self.allocated,
                 #[cfg(test)]
                 disk_limit: self.disk_limit.clone(),
+                #[cfg(test)]
+                refuse_sync: self.refuse_sync.clone(),
                 peak_offset: self.peak_offset,
                 reserved: self.reserved.clone(),
                 path: self.path.clone(),
@@ -203,6 +213,8 @@ mod source_segment {
                 allocated: len,
                 #[cfg(test)]
                 disk_limit: Arc::new(u64::MAX.into()),
+                #[cfg(test)]
+                refuse_sync: Arc::default(),
                 peak_offset: len,
                 reserved: Arc::default(),
                 path: path.to_path_buf(),
@@ -253,18 +265,35 @@ mod source_segment {
         }
 
         /// MVP L6: `fsync` the file, so a committed manifest only ever points
-        /// at durable bytes.
-        pub(super) fn sync(&self) -> std::io::Result<()> {
-            let file = self.file()?;
-            if file.metadata()?.len() < self.next_offset {
-                return Err(std::io::ErrorKind::UnexpectedEof.into());
-            }
-            file.sync_all()
+        /// at durable bytes. `faults` remembers a failed `fsync`, and no other
+        /// error.
+        pub(super) fn sync(&self, faults: &SyncFaults) -> Result<(), PersistError> {
+            let file = self.whole_file();
+            let file = file.map_err(|error| PersistError::io(&self.path, error))?;
+            faults.note(&self.path, self.fsync(|| file.sync_all()))
         }
 
         /// Send what was written so far to the disk, ahead of [`Self::sync`].
-        pub(super) fn sync_written(&self) -> std::io::Result<()> {
-            self.file()?.sync_data()
+        pub(super) fn sync_written(&self, faults: &SyncFaults) -> Result<(), PersistError> {
+            let file = self.file();
+            let file = file.map_err(|error| PersistError::io(&self.path, error))?;
+            faults.sync(&self.path, || self.fsync(|| file.sync_data()))
+        }
+
+        fn whole_file(&self) -> std::io::Result<&Arc<File>> {
+            let file = self.file()?;
+            match file.metadata()?.len() < self.next_offset {
+                true => Err(std::io::ErrorKind::UnexpectedEof.into()),
+                false => Ok(file),
+            }
+        }
+
+        fn fsync(&self, sync: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
+            #[cfg(test)]
+            if self.refuse_sync.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(std::io::Error::other("no space"));
+            }
+            sync()
         }
 
         /// Bytes of the file that are on the disk, written or reserved.
@@ -340,19 +369,20 @@ mod source_segment {
 
         /// Lot M3: give `bytes` their place in the segment, to be written by
         /// [`ReservedWrite::run`] without holding the store: writing can wait
-        /// for the disk.
-        pub(super) fn reserve(&mut self, bytes: Vec<u8>) -> (u64, ReservedWrite) {
+        /// for the disk. Fails if nobody made room for them.
+        pub(super) fn reserve(&mut self, bytes: Vec<u8>) -> std::io::Result<(u64, ReservedWrite)> {
+            let file = Arc::clone(self.file()?);
             let offset = self.advance(bytes.len());
             self.reserved.lock().push(offset);
             let write = ReservedWrite {
-                file: self.file.clone(),
+                file,
                 reserved: Arc::clone(&self.reserved),
                 #[cfg(test)]
                 disk_limit: self.disk_limit.clone(),
                 bytes,
                 offset,
             };
-            (offset, write)
+            Ok((offset, write))
         }
 
         /// The offset of the next `length` bytes.
@@ -442,8 +472,7 @@ mod source_segment {
 
     /// Bytes that have their place in the segment and are not written yet.
     pub(super) struct ReservedWrite {
-        /// `None` if nobody made room for the bytes: writing them fails.
-        file: Option<Arc<File>>,
+        file: Arc<File>,
         reserved: Arc<ReservedWrites>,
         #[cfg(test)]
         disk_limit: Arc<std::sync::atomic::AtomicU64>,
@@ -455,9 +484,7 @@ mod source_segment {
         pub(super) fn run(self) -> std::io::Result<()> {
             #[cfg(test)]
             check_limit(&self.disk_limit, self.offset + self.bytes.len() as u64)?;
-            let missing = std::io::ErrorKind::NotFound;
-            let file = self.file.as_ref().ok_or(missing)?;
-            file.write_all_at(&self.bytes, self.offset)
+            self.file.write_all_at(&self.bytes, self.offset)
         }
     }
 
@@ -552,6 +579,8 @@ mod source_segment {
 /// posix_fallocate`.
 #[cfg(not(target_os = "linux"))]
 mod source_segment {
+    use surch_store::persist::{PersistError, SyncFaults};
+
     pub(super) struct ReservedWrite;
 
     impl ReservedWrite {
@@ -610,23 +639,24 @@ mod source_segment {
 
         pub(super) fn wait_written(&self) {}
 
-        pub(super) fn sync_written(&self) -> std::io::Result<()> {
+        pub(super) fn sync_written(&self, _faults: &SyncFaults) -> Result<(), PersistError> {
             Ok(())
         }
 
-        pub(super) fn sync(&self) -> std::io::Result<()> {
-            Err(std::io::Error::new(
+        pub(super) fn sync(&self, _faults: &SyncFaults) -> Result<(), PersistError> {
+            let error = std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "SURCH_DATA_DIR requires Linux",
-            ))
+            );
+            Err(PersistError::io(self.path(), error))
         }
 
         pub(super) fn append(&mut self, bytes: &[u8]) -> std::io::Result<(u64, u32)> {
             Ok((self.push(bytes), bytes.len() as u32))
         }
 
-        pub(super) fn reserve(&mut self, bytes: Vec<u8>) -> (u64, ReservedWrite) {
-            (self.push(&bytes), ReservedWrite)
+        pub(super) fn reserve(&mut self, bytes: Vec<u8>) -> std::io::Result<(u64, ReservedWrite)> {
+            Ok((self.push(&bytes), ReservedWrite))
         }
 
         fn push(&mut self, bytes: &[u8]) -> u64 {
@@ -1074,7 +1104,7 @@ impl SourceStore {
         }
         let sealed = SealedBlocks::compress(raw);
         self.segment.ensure(sealed.bytes.len() as u64)?;
-        let (offset, write) = self.segment.reserve(sealed.bytes);
+        let (offset, write) = self.segment.reserve(sealed.bytes)?;
         write.run()?;
         self.install_blocks(offset, sealed.blocks);
         Ok(())
@@ -2082,8 +2112,8 @@ use crate::stats::{
 };
 use crate::topn::TopN;
 use surch_store::persist::{
-    fsync_dir, fsync_open_dir, full_verification_enabled, hash_file_range, link_or_copy,
-    open_framed_file, write_framed_file, FramedReader, FramedWriter, PersistError, SyncFaults,
+    fsync_open_dir, full_verification_enabled, hash_file_range, link_or_copy, open_framed_file,
+    write_framed_file, FramedReader, FramedWriter, PersistError, SyncFaults,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3525,7 +3555,7 @@ mod source_block_store_tests {
 
         let write = |store: &mut SourceStore, claimed| {
             let sealed = SealedBlocks::compress(claimed);
-            let (offset, write) = store.segment.reserve(sealed.bytes);
+            let (offset, write) = store.segment.reserve(sealed.bytes).expect("room");
             write.run().expect("a written block");
             store.install_blocks(offset, sealed.blocks);
         };
@@ -3562,7 +3592,7 @@ mod source_block_store_tests {
         }
         store.flush_pending_block().unwrap();
         store.trim();
-        store.segment.sync().expect("fsync");
+        store.segment.sync(&Default::default()).expect("fsync");
         let len = store.bytes_written();
         let persisted = store.segment.path().with_extension("persisted");
         std::fs::hard_link(store.segment.path(), &persisted).expect("link");

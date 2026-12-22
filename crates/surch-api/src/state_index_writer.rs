@@ -829,7 +829,7 @@ pub(super) struct IndexWriter {
     /// Data made durable ahead of the commits.
     pub(super) syncs: Lane,
     synced: Mutex<SyncedData>,
-    /// What `syncs` could not make durable.
+    /// What `syncs`, or a commit, could not make durable.
     pub(super) sync_faults: SyncFaults,
 }
 
