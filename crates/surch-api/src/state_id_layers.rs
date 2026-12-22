@@ -1,19 +1,10 @@
 //! Layered id maps of the generation-based write path (lots M1/M2 of
 //! `.design-review.md` §5, skeleton `.design-fable.md` §2.3): the layered
-//! id map (`IdLayer`), the layered lookup chain over a dense base
-//! (`LayeredIdMap`), the global `dead` doc-id bitset (`DeadBits`), and the
-//! M4b tiered forward-FST dense backend (`ForwardFstTier` /
-//! `LayeredDenseIdMaps`).
+//! id map (`IdLayer`), the lookup chain over the dense base
+//! (`LayeredIdMap`) and the global `dead` doc-id bitset (`DeadBits`). Folds
+//! of the layers into the dense base are in [`super::fold_lane`].
 //!
-//! `InMemoryIndex` reads and writes its ids through the layers, over the
-//! monolithic [`DenseIdMaps`]. The tiered forward FST is not used yet: it is
-//! the shape M4b (mandatory after the M0/S5 failure at 29 M ids) builds on.
-//! The dense base is behind the [`DenseForward`] trait so that the tiered FST
-//! stack can replace the monolithic `fst::Map` without changing the layer
-//! logic or incurring `O(N)` per-tranche rebuilds.
-//!
-//! Design contracts implemented here (`.design-fable.md` §2.3,
-//! `.design-review.md` §4/§5):
+//! Design contracts implemented here:
 //!
 //! - One layer per generation, or per run of small adjacent generations
 //!   ([`IdLayer::absorb`]). Every operation on an `_id` writes
@@ -23,31 +14,22 @@
 //!   `_id` in its generation. Newest-first lookup therefore returns the last
 //!   state overall, and an `_id` absent from every layer has not been
 //!   written since the dense base, so the base answer is current.
-//! - Doc-id keyed helpers check `dead` FIRST (the position
-//!   `deleted_since_dense` has today), then locate the layer by doc range
-//!   (O(log L) binary search over `doc_end`) or the dense chunks.
+//! - Doc-id keyed helpers check `dead` FIRST, then locate the layer by doc
+//!   range (O(log L) binary search over `doc_end`) or the dense chunks.
 //! - `dead` is independent of the index overlay on purpose: overlay bits
-//!   are cleared by merges, id-map liveness is cleared by densify/commit,
-//!   and an unindexed document must stay live in the id map. Bits are set at
+//!   are cleared by merges, id-map liveness is cleared by commits, and an
+//!   unindexed document must stay live in the id map. Bits are set at
 //!   publish for every tombstone target of the generation; `dead` is
 //!   grow-only between commits (1 bit per minted doc id: ~3.7 MB at 29.4 M)
 //!   and reset at commit only after all layers are folded and dead dense
 //!   slots have been zeroed with chunk COW (review amendment 5).
-//! - Folding layers `..k` into a [`ForwardFstTier`] + [`IdChunk`] is
-//!   `O(folded log folded)` with zero touch of older tiers or chunks;
-//!   compacting adjacent tiers streams through `fst::map::OpBuilder::union`
-//!   keeping the newest tier's `doc_id` and dropping dead entries, with
-//!   carry-over deletes remaining masked by `dead` at lookup time.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use fst::map::OpBuilder;
-use fst::{Map, MapBuilder, Streamer};
-
 use super::write_history::DocumentRevision;
-use super::{pack_source_blob, unpack_document_slot, DenseIdMaps, IdChunk, SourceBlob};
+use super::{DenseIdMaps, SourceBlob};
 
 /// The last state of one `_id` inside one generation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -336,59 +318,7 @@ impl IdLayerBuilder {
     }
 }
 
-/// The dense base of the layered lookup: today the monolithic
-/// [`DenseIdMaps`], tomorrow the M4b [`LayeredDenseIdMaps`] tiered
-/// forward-FST stack. Lookups go newest-layer-first and fall through to the
-/// base only on a miss everywhere above.
-pub trait DenseForward {
-    /// `doc_id` for `uid` in the dense base, without regard to pending
-    /// `dead` bits (the caller filters through `dead`).
-    fn forward_get(&self, uid: &str) -> Option<u32>;
-    /// UID for `doc_id` in the dense base; `None` for a hole or out of range.
-    fn uid(&self, doc_id: u32) -> Option<Cow<'_, str>>;
-    /// `_source` handle for `doc_id` in the dense base; `None` for a hole or
-    /// out of range.
-    fn blob(&self, doc_id: u32) -> Option<SourceBlob>;
-    /// Whether `doc_id` has a non-hole uid (avoids I/O on disk-backed maps).
-    fn has_uid(&self, doc_id: u32) -> bool {
-        self.uid(doc_id).is_some()
-    }
-    /// Whether `doc_id` has a non-hole `_source` handle (avoids I/O on
-    /// disk-backed maps).
-    fn has_blob(&self, doc_id: u32) -> bool {
-        self.blob(doc_id).is_some()
-    }
-    /// Number of doc ids the dense base covers (live or holes).
-    fn doc_count(&self) -> u32;
-}
-
-impl DenseForward for DenseIdMaps {
-    fn forward_get(&self, uid: &str) -> Option<u32> {
-        self.forward_get(uid)
-    }
-
-    fn uid(&self, doc_id: u32) -> Option<Cow<'_, str>> {
-        self.uid(doc_id)
-    }
-
-    fn blob(&self, doc_id: u32) -> Option<SourceBlob> {
-        self.blob(doc_id)
-    }
-
-    fn has_uid(&self, doc_id: u32) -> bool {
-        self.has_uid(doc_id)
-    }
-
-    fn has_blob(&self, doc_id: u32) -> bool {
-        self.has_blob(doc_id)
-    }
-
-    fn doc_count(&self) -> u32 {
-        self.doc_count()
-    }
-}
-
-/// The global dead doc-id bitset: replaces `deleted_since_dense`. Bits are
+/// The global dead doc-id bitset. Bits are
 /// set at publish for every tombstone target of the generation; grow-only
 /// between commits (1 bit per minted doc id: ~3.7 MB at 29.4 M docs) and
 /// reset at commit only after all layers are folded and dead dense slots
@@ -401,10 +331,6 @@ pub struct DeadBits {
 }
 
 impl DeadBits {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Mark `doc_id` dead. Idempotent.
     pub fn insert(&mut self, doc_id: u32) {
         let idx = doc_id as usize;
@@ -436,48 +362,13 @@ impl DeadBits {
             .is_some_and(|w| w & (1u64 << (idx % 64)) != 0)
     }
 
-    /// Number of dead doc ids, O(1).
+    #[cfg(test)]
     pub fn count(&self) -> usize {
         self.count
     }
 
     pub fn is_empty(&self) -> bool {
         self.count == 0
-    }
-
-    /// Reset at commit, after all layers are folded and the dense slots of
-    /// dead documents have been zeroed.
-    pub fn clear(&mut self) {
-        self.bits.clear();
-        self.count = 0;
-    }
-
-    /// Forget every dead doc id below `boundary` (lot M2 densify: the
-    /// folded dense slots encode those deaths as holes, so the bits have
-    /// done their work). Bits at or above `boundary` — tombstones of the
-    /// still-current generation — survive. Word storage is shrunk from
-    /// the front only logically: fully-below words are zeroed in place
-    /// (doc ids are absolute indices, so no shifting is possible or
-    /// needed), keeping the clear O(words below boundary).
-    pub fn clear_below(&mut self, boundary: u32) {
-        if boundary == 0 || self.bits.is_empty() {
-            return;
-        }
-        let full_words = (boundary as usize) / 64;
-        let mut cleared = 0usize;
-        for word in self.bits.iter_mut().take(full_words) {
-            cleared += word.count_ones() as usize;
-            *word = 0;
-        }
-        let rem = (boundary as usize) % 64;
-        if rem > 0 {
-            if let Some(word) = self.bits.get_mut(full_words) {
-                let mask = (1u64 << rem) - 1;
-                cleared += (*word & mask).count_ones() as usize;
-                *word &= !mask;
-            }
-        }
-        self.count -= cleared.min(self.count);
     }
 
     /// Number of backing `u64` words allocated (memory accounting).
@@ -498,9 +389,9 @@ impl DeadBits {
 /// first, non-overlapping ascending `[doc_base, doc_end)`), with the
 /// writer's current layer as the newest entry. Lookups go newest-first; the
 /// first hit wins.
-pub struct LayeredIdMap<'a, D: DenseForward> {
-    /// The dense base (today [`DenseIdMaps`], tomorrow [`LayeredDenseIdMaps`]).
-    pub dense: &'a D,
+pub(super) struct LayeredIdMap<'a> {
+    /// The dense base.
+    pub dense: &'a DenseIdMaps,
     /// Frozen layers, OLDEST first; lookups scan newest first for `_id` and
     /// binary search by `doc_end` for `doc_id`.
     pub layers: &'a [Arc<IdLayer>],
@@ -511,7 +402,7 @@ pub struct LayeredIdMap<'a, D: DenseForward> {
     pub dead: &'a DeadBits,
 }
 
-impl<'a, D: DenseForward> LayeredIdMap<'a, D> {
+impl<'a> LayeredIdMap<'a> {
     /// Locate the unique frozen layer covering `doc_id` in `O(log L)`.
     /// Using `doc_end <= doc_id` automatically skips empty deletes-only
     /// layers (`doc_base == doc_end`).
@@ -624,12 +515,14 @@ impl<'a, D: DenseForward> LayeredIdMap<'a, D> {
 
     /// Live doc ids in ascending order (`0..next_doc_id`, holes skipped) —
     /// the insertion-order contract of `InMemoryIndex::live_doc_ids`.
+    #[cfg(test)]
     pub fn live_doc_ids(&self, next_doc_id: u32) -> impl Iterator<Item = u32> + '_ {
         (0..next_doc_id).filter(move |&doc_id| self.is_live_document(doc_id))
     }
 
     /// The live count: `dense_live` plus every layer's delta (`+1` per fresh
     /// insert, `-1` per delete of a live document, `0` per overwrite).
+    #[cfg(test)]
     pub fn live_count(&self, dense_live: u64) -> u64 {
         let layer_delta: i64 = self
             .layers
@@ -641,390 +534,13 @@ impl<'a, D: DenseForward> LayeredIdMap<'a, D> {
     }
 }
 
-/// One immutable forward-FST tier covering a contiguous doc-id span
-/// `[doc_base, doc_end)` (M4b layered forward FST, `.design-review.md` §5).
-///
-/// Built strictly from the folded `IdLayer`s in `O(folded log folded)`
-/// without rebuilding older tiers. Lookups scan tiers newest-first.
-#[derive(Debug)]
-pub struct ForwardFstTier {
-    pub doc_base: u32,
-    pub doc_end: u32,
-    map: Option<Map<Vec<u8>>>,
-}
-
-impl ForwardFstTier {
-    /// Look up `uid` in this tier's immutable FST.
-    pub fn get(&self, uid: &str) -> Option<u32> {
-        self.map
-            .as_ref()?
-            .get(uid.as_bytes())
-            .map(|value| value as u32)
-    }
-
-    /// Raw FST map, if this tier has any surviving entries.
-    pub fn map(&self) -> Option<&Map<Vec<u8>>> {
-        self.map.as_ref()
-    }
-}
-
-/// Result of folding a prefix of frozen [`IdLayer`]s into one
-/// [`ForwardFstTier`] and one [`IdChunk`].
-///
-/// Even when the folded prefix is deletes-only (`doc_base == doc_end`, so
-/// `tier` and `chunk` are `None`), `live_delta` still carries the negative
-/// live-count adjustment to fold into `dense_live`.
-#[derive(Debug)]
-pub struct FoldedTier {
-    pub tier: Option<Arc<ForwardFstTier>>,
-    pub chunk: Option<Arc<IdChunk>>,
-    pub live_delta: i64,
-}
-
-/// Fold a contiguous prefix of frozen layers (oldest-first) into one
-/// immutable [`ForwardFstTier`] and one [`IdChunk`] in
-/// `O(folded_docs log folded_docs)` — never touching older tiers or chunks.
-///
-/// Any doc id marked in `dead` (or tombstoned by a later layer inside
-/// `layers`) becomes a hole (`slot == 0`, empty reverse span) and is omitted
-/// from the new forward FST.
-pub fn fold_layers_into_tier(layers: &[Arc<IdLayer>], dead: &DeadBits) -> FoldedTier {
-    if layers.is_empty() {
-        return FoldedTier {
-            tier: None,
-            chunk: None,
-            live_delta: 0,
-        };
-    }
-    let doc_base = layers.first().expect("non-empty").doc_base;
-    let doc_end = layers.last().expect("non-empty").doc_end;
-    let live_delta: i64 = layers.iter().map(|l| l.live_delta).sum();
-    if doc_end <= doc_base {
-        return FoldedTier {
-            tier: None,
-            chunk: None,
-            live_delta,
-        };
-    }
-
-    // Also include any tombstones inside `layers` targeting `[doc_base, doc_end)`
-    // in case a caller folds layers before installing their tombstones into `dead`.
-    let mut local_dead = DeadBits::new();
-    for layer in layers {
-        for &t in &layer.tombstones {
-            if t >= doc_base && t < doc_end && !dead.contains(t) {
-                local_dead.insert(t);
-            }
-        }
-    }
-
-    let span = (doc_end - doc_base) as usize;
-    let mut documents: Vec<u64> = Vec::with_capacity(span);
-    let mut reverse_uids: Vec<u8> = Vec::new();
-    let mut reverse_offsets: Vec<u32> = Vec::with_capacity(span + 1);
-    reverse_offsets.push(0);
-    let mut forward_entries: Vec<(Arc<str>, u32)> = Vec::new();
-
-    let mut layer_idx = 0usize;
-    for doc_id in doc_base..doc_end {
-        while layer_idx < layers.len() && layers[layer_idx].doc_end <= doc_id {
-            layer_idx += 1;
-        }
-        let is_dead = dead.contains(doc_id) || local_dead.contains(doc_id);
-        let layer = layers.get(layer_idx);
-        if !is_dead {
-            if let Some(layer) = layer.filter(|l| l.covers(doc_id)) {
-                if let (Some(uid), Some(blob)) = (layer.uid(doc_id), layer.blob(doc_id)) {
-                    documents.push(pack_source_blob(blob));
-                    reverse_uids.extend_from_slice(uid.as_bytes());
-                    reverse_offsets.push(reverse_uids.len() as u32);
-                    forward_entries.push((Arc::clone(uid), doc_id));
-                    continue;
-                }
-            }
-        }
-        documents.push(0);
-        reverse_offsets.push(reverse_uids.len() as u32);
-    }
-
-    forward_entries.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-    debug_assert!(
-        forward_entries
-            .windows(2)
-            .all(|pair| pair[0].0.as_bytes() < pair[1].0.as_bytes()),
-        "folded tier must have unique uids after filtering intra-range tombstones"
-    );
-
-    let map = if forward_entries.is_empty() {
-        None
-    } else {
-        let mut builder = MapBuilder::memory();
-        for (uid, doc_id) in &forward_entries {
-            builder
-                .insert(uid.as_bytes(), u64::from(*doc_id))
-                .expect("sorted unique uids insert cleanly into fst::MapBuilder");
-        }
-        let bytes = builder
-            .into_inner()
-            .expect("fst::MapBuilder memory writer never fails");
-        Some(Map::new(bytes).expect("valid fst::Map bytes"))
-    };
-
-    FoldedTier {
-        tier: Some(Arc::new(ForwardFstTier {
-            doc_base,
-            doc_end,
-            map,
-        })),
-        chunk: Some(Arc::new(IdChunk {
-            start: doc_base,
-            reverse_uids,
-            reverse_offsets,
-            documents,
-        })),
-        live_delta,
-    }
-}
-
-/// Streaming K-way compaction of an adjacent run of [`ForwardFstTier`]s
-/// (oldest-first) into one tier (M4b background tier compaction).
-///
-/// For each key present in one or more tiers, keeps the entry from the
-/// **newest** tier (highest index) and drops it if `is_live(doc_id)` is
-/// `false` (i.e. dead in `dead` or zeroed at a prior commit). Any delete
-/// arriving concurrently after the snapshot is taken stays masked by `dead`
-/// at lookup time (carry-over delete safety).
-pub fn compact_forward_tiers(
-    tiers: &[Arc<ForwardFstTier>],
-    is_live: impl Fn(u32) -> bool,
-) -> Arc<ForwardFstTier> {
-    assert!(!tiers.is_empty(), "compact_forward_tiers requires ≥ 1 tier");
-    let doc_base = tiers.first().expect("non-empty").doc_base;
-    let doc_end = tiers.last().expect("non-empty").doc_end;
-
-    let maps: Vec<&Map<Vec<u8>>> = tiers.iter().filter_map(|t| t.map.as_ref()).collect();
-    if maps.is_empty() {
-        return Arc::new(ForwardFstTier {
-            doc_base,
-            doc_end,
-            map: None,
-        });
-    }
-
-    let mut op = OpBuilder::new();
-    for map in &maps {
-        op = op.add(map.stream());
-    }
-    let mut union = op.union();
-    let mut builder = MapBuilder::memory();
-    let mut emitted = false;
-    while let Some((key, indexed_values)) = union.next() {
-        let newest = indexed_values
-            .iter()
-            .max_by_key(|iv| iv.index)
-            .expect("union yields at least one value");
-        let doc_id = newest.value as u32;
-        if is_live(doc_id) {
-            builder
-                .insert(key, u64::from(doc_id))
-                .expect("union stream yields strictly ascending keys");
-            emitted = true;
-        }
-    }
-
-    let map = if emitted {
-        let bytes = builder
-            .into_inner()
-            .expect("fst::MapBuilder memory writer never fails");
-        Some(Map::new(bytes).expect("valid compacted fst::Map bytes"))
-    } else {
-        None
-    };
-
-    Arc::new(ForwardFstTier {
-        doc_base,
-        doc_end,
-        map,
-    })
-}
-
-/// M4b dense id-map backend: a stack of immutable [`ForwardFstTier`]s
-/// (oldest-first) paired with reverse + `_source` [`IdChunk`]s.
-///
-/// Implements [`DenseForward`] so [`LayeredIdMap`] works identically over
-/// either monolithic [`DenseIdMaps`] (M2) or tiered [`LayeredDenseIdMaps`]
-/// (M4b).
-#[derive(Debug, Default, Clone)]
-pub struct LayeredDenseIdMaps {
-    tiers: Vec<Arc<ForwardFstTier>>,
-    chunks: Vec<Arc<IdChunk>>,
-}
-
-impl LayeredDenseIdMaps {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn tier_count(&self) -> usize {
-        self.tiers.len()
-    }
-
-    pub fn tiers(&self) -> &[Arc<ForwardFstTier>] {
-        &self.tiers
-    }
-
-    pub fn chunks(&self) -> &[Arc<IdChunk>] {
-        &self.chunks
-    }
-
-    /// Install a newly folded [`FoldedTier`] (appended in ascending doc-id
-    /// order).
-    pub fn install_folded(&mut self, folded: FoldedTier) {
-        if let Some(tier) = folded.tier {
-            debug_assert!(
-                self.tiers
-                    .last()
-                    .is_none_or(|prev| prev.doc_end == tier.doc_base),
-                "folded tiers must tile ascending doc-id ranges"
-            );
-            self.tiers.push(tier);
-        }
-        if let Some(chunk) = folded.chunk {
-            debug_assert!(
-                self.chunks
-                    .last()
-                    .is_none_or(|prev| { prev.start + prev.documents.len() as u32 == chunk.start }),
-                "folded chunks must tile ascending doc-id ranges"
-            );
-            self.chunks.push(chunk);
-        }
-    }
-
-    /// Replace an adjacent run of tiers `start..end` with their compacted
-    /// [`ForwardFstTier`].
-    pub fn replace_tiers(&mut self, start: usize, end: usize, compacted: Arc<ForwardFstTier>) {
-        debug_assert!(start < end && end <= self.tiers.len());
-        debug_assert_eq!(self.tiers[start].doc_base, compacted.doc_base);
-        debug_assert_eq!(self.tiers[end - 1].doc_end, compacted.doc_end);
-        self.tiers.splice(start..end, std::iter::once(compacted));
-    }
-
-    /// Zero the packed `_source` slot for every dead doc id in `dead`,
-    /// cloning only the specific [`IdChunk`]s shared with a pinned scroll
-    /// reader (`Arc::make_mut` COW, `.design-review.md` §4 amendment 5).
-    ///
-    /// Call at commit ONLY after every [`IdLayer`] has been folded into
-    /// `self` so that clearing `dead` afterwards cannot resurrect an entry
-    /// sitting in an unfolded immutable layer.
-    pub fn zero_dead_slots(&mut self, dead: &DeadBits) {
-        if dead.is_empty() || self.chunks.is_empty() {
-            return;
-        }
-        let mut ci = 0usize;
-        let doc_count = self.doc_count();
-        for doc_id in dead.iter() {
-            if doc_id >= doc_count {
-                break;
-            }
-            while ci + 1 < self.chunks.len() && self.chunks[ci + 1].start <= doc_id {
-                ci += 1;
-            }
-            let local = (doc_id - self.chunks[ci].start) as usize;
-            if self.chunks[ci].documents.get(local).copied().unwrap_or(0) != 0 {
-                let chunk = Arc::make_mut(&mut self.chunks[ci]);
-                chunk.documents[local] = 0;
-            }
-        }
-    }
-
-    fn locate_chunk(&self, doc_id: u32) -> Option<(&IdChunk, usize)> {
-        if self.chunks.is_empty() {
-            return None;
-        }
-        let idx = self
-            .chunks
-            .partition_point(|chunk| chunk.start <= doc_id)
-            .checked_sub(1)?;
-        let chunk = &self.chunks[idx];
-        let local = (doc_id - chunk.start) as usize;
-        if local < chunk.documents.len() {
-            Some((chunk, local))
-        } else {
-            None
-        }
-    }
-}
-
-impl DenseForward for LayeredDenseIdMaps {
-    fn forward_get(&self, uid: &str) -> Option<u32> {
-        // Newest-first across immutable FST tiers. Stop at the FIRST tier
-        // containing `uid`: if its slot was already zeroed at a prior commit
-        // (after which `dead` was cleared), any older tier's entry for `uid`
-        // is strictly older and also dead, so return `None` immediately.
-        for tier in self.tiers.iter().rev() {
-            if let Some(doc_id) = tier.get(uid) {
-                return if self.has_blob(doc_id) {
-                    Some(doc_id)
-                } else {
-                    None
-                };
-            }
-        }
-        None
-    }
-
-    fn uid(&self, doc_id: u32) -> Option<Cow<'_, str>> {
-        let (chunk, idx) = self.locate_chunk(doc_id)?;
-        // Require a non-zeroed packed slot (same guard as `DenseIdMaps::uid`).
-        unpack_document_slot(*chunk.documents.get(idx)?)?;
-        let start = *chunk.reverse_offsets.get(idx)?;
-        let end = *chunk.reverse_offsets.get(idx + 1)?;
-        if start == end {
-            return None;
-        }
-        std::str::from_utf8(&chunk.reverse_uids[start as usize..end as usize])
-            .ok()
-            .map(Cow::Borrowed)
-    }
-
-    fn blob(&self, doc_id: u32) -> Option<SourceBlob> {
-        let (chunk, idx) = self.locate_chunk(doc_id)?;
-        let (offset, length, codec) = unpack_document_slot(*chunk.documents.get(idx)?)?;
-        Some(SourceBlob::OnDisk {
-            offset,
-            length,
-            codec,
-        })
-    }
-
-    fn has_uid(&self, doc_id: u32) -> bool {
-        self.uid(doc_id).is_some()
-    }
-
-    fn has_blob(&self, doc_id: u32) -> bool {
-        let Some((chunk, idx)) = self.locate_chunk(doc_id) else {
-            return false;
-        };
-        chunk
-            .documents
-            .get(idx)
-            .is_some_and(|&slot| unpack_document_slot(slot).is_some())
-    }
-
-    fn doc_count(&self) -> u32 {
-        self.chunks
-            .last()
-            .map_or(0, |chunk| chunk.start + chunk.documents.len() as u32)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::*;
     use crate::state::write_history::DELETE_RETENTION_MS;
-    use crate::state::{InMemoryIndex, IndexMapping};
+    use crate::state::{IdChunk, InMemoryIndex, IndexMapping};
 
     fn blob_key(blob: &Option<SourceBlob>) -> Option<(u64, u32, u8)> {
         blob.as_ref().map(|b| match b {
@@ -1053,10 +569,10 @@ mod tests {
         }
     }
 
-    fn assert_full_equivalence<D: DenseForward>(
+    fn assert_full_equivalence(
         overlay: &InMemoryIndex,
         oracle: &InMemoryIndex,
-        layered: &LayeredIdMap<'_, D>,
+        layered: &LayeredIdMap<'_>,
         dense_live: u64,
         key_space: usize,
         context: &str,
@@ -1153,10 +669,16 @@ mod tests {
         );
     }
 
+    /// The live count once `folded` are in the dense base.
+    fn with_deltas(dense_live: u64, folded: &[Arc<IdLayer>]) -> u64 {
+        let delta: i64 = folded.iter().map(|layer| layer.live_delta).sum();
+        (dense_live as i64 + delta) as u64
+    }
+
     /// T-lvm (M1, `.design-review.md` §5 / `.design-fable.md` §6.1):
-    /// Layered id map (`IdLayer` + `LayeredIdMap` + `DeadBits` + M4b
-    /// `LayeredDenseIdMaps`) must match both the current overlays
-    /// (`InMemoryIndex::densify`) and the `densify_full` oracle across random
+    /// Layered id map (`IdLayer` + `LayeredIdMap` + `DeadBits` + the M4b folds
+    /// and forward tiers of `fold_lane`) must match both the current overlays
+    /// (`InMemoryIndex::densify`) and the one-shot oracle across random
     /// write / freeze / partial-fold / tier-compaction (with carry-over
     /// deletes) / COW-slot-zeroing-at-commit sequences.
     #[test]
@@ -1167,9 +689,10 @@ mod tests {
         let mut overlay = InMemoryIndex::new(IndexMapping::default(), json!({}));
         let mut oracle = InMemoryIndex::new(IndexMapping::default(), json!({}));
 
-        let mut dense = LayeredDenseIdMaps::new();
-        let mut layers: Vec<Arc<IdLayer>> = Vec::new();
-        let mut dead = DeadBits::new();
+        // The published view under test: only its id maps are used.
+        let mut sut = InMemoryIndex::new(IndexMapping::default(), json!({}));
+        let never = std::sync::atomic::AtomicBool::new(false);
+        let (mut most_tiers, mut partial_folds, mut tier_merges) = (0, 0, 0);
         let mut dense_live: u64 = 0;
         let mut gen_ordinal: u64 = 0;
         let mut current = IdLayerBuilder::new(gen_ordinal, 0);
@@ -1182,10 +705,10 @@ mod tests {
             // Real-time `resolve_uid` must agree on every step, even before freeze.
             let (e_overlay, e_oracle, e_layered) = {
                 let view = LayeredIdMap {
-                    dense: &dense,
-                    layers: &layers,
+                    dense: &sut.dense,
+                    layers: &sut.published_layers,
                     current: Some(&current),
-                    dead: &dead,
+                    dead: &sut.dead,
                 };
                 (
                     overlay.resolve_uid(&id),
@@ -1231,19 +754,19 @@ mod tests {
                 continue;
             }
             let frozen = Arc::new(current.freeze());
-            dead.extend_from_slice(&frozen.tombstones);
+            Arc::make_mut(&mut sut.dead).extend_from_slice(&frozen.tombstones);
             let next_doc_id = frozen.doc_end;
-            layers.push(frozen);
+            sut.published_layers.push(frozen);
             gen_ordinal += 1;
             current = IdLayerBuilder::new(gen_ordinal, next_doc_id);
 
             // Compare all three at every freeze/publish point.
             {
                 let view = LayeredIdMap {
-                    dense: &dense,
-                    layers: &layers,
+                    dense: &sut.dense,
+                    layers: &sut.published_layers,
                     current: Some(&current),
-                    dead: &dead,
+                    dead: &sut.dead,
                 };
                 assert_full_equivalence(
                     &overlay,
@@ -1256,13 +779,23 @@ mod tests {
             }
 
             // Occasionally trigger a partial fold of oldest `1..=layers.len()` layers
-            // into a new M4b ForwardFstTier + IdChunk (leaving newer layers unfolded).
-            if !layers.is_empty() && rng.below(3) == 0 {
-                let fold_count = 1 + (rng.below(layers.len() as u64) as usize);
-                let folded = fold_layers_into_tier(&layers[..fold_count], &dead);
-                dense_live = (dense_live as i64 + folded.live_delta) as u64;
-                dense.install_folded(folded);
-                layers.drain(..fold_count);
+            // into a new tier and chunk (leaving newer layers unfolded, as those
+            // published during a fold).
+            if !sut.published_layers.is_empty() && rng.below(3) == 0 {
+                let layers = sut.published_layers.len();
+                let fold_count = 1 + (rng.below(layers as u64) as usize);
+                let newer = sut.published_layers.split_off(fold_count);
+                partial_folds += usize::from(!newer.is_empty());
+                dense_live = with_deltas(dense_live, &sut.published_layers);
+                let plan = sut.plan_fold().expect("a layer to fold");
+                sut.published_layers.extend(newer);
+                let folded = plan.build(&never).expect("consistent layers");
+                assert!(sut.install_fold(&plan, folded));
+                assert_eq!(sut.published_layers.len(), layers - fold_count);
+                // The layers are gone: the same fold is refused.
+                let again = plan.build(&never).unwrap();
+                assert!(!sut.install_fold(&plan, again));
+                most_tiers = most_tiers.max(sut.dense.forward.count());
 
                 // Also densify overlay & oracle periodically.
                 // Lot M2: both sides now publish + fold through the same
@@ -1278,10 +811,10 @@ mod tests {
                 }
 
                 let view = LayeredIdMap {
-                    dense: &dense,
-                    layers: &layers,
+                    dense: &sut.dense,
+                    layers: &sut.published_layers,
                     current: Some(&current),
-                    dead: &dead,
+                    dead: &sut.dead,
                 };
                 assert_full_equivalence(
                     &overlay,
@@ -1295,26 +828,22 @@ mod tests {
 
             // Occasionally compact an adjacent run of tiers with an interleaved
             // carry-over delete arriving between compaction snapshot and install!
-            if dense.tier_count() >= 2 && rng.below(4) == 0 {
-                let tlen = dense.tier_count();
+            if sut.dense.forward.count() >= 2 && rng.below(4) == 0 {
+                let tlen = sut.dense.forward.count();
                 let start = rng.below((tlen - 1) as u64) as usize;
                 let end = start + 2 + rng.below((tlen - start - 1) as u64) as usize;
-                let snap_tiers = dense.tiers()[start..end].to_vec();
-                let snap_dead = dead.clone();
-                let dense_snap = dense.clone();
-                let compacted = compact_forward_tiers(&snap_tiers, |doc_id| {
-                    !snap_dead.contains(doc_id) && dense_snap.has_blob(doc_id)
-                });
+                let plan = sut.dense.forward.plan_range(start..end);
+                let compacted = plan.build(&never).expect("ordered tiers");
 
-                // Interleave a carry-over delete targeting a doc inside `snap_tiers`
+                // Interleave a carry-over delete targeting a doc of these tiers
                 // BEFORE installing the compacted tier (T-pause carry-over check).
                 let co_id = format!("k{}", rng.below(key_space as u64));
                 let co_existing = {
                     let view = LayeredIdMap {
-                        dense: &dense,
-                        layers: &layers,
+                        dense: &sut.dense,
+                        layers: &sut.published_layers,
                         current: Some(&current),
-                        dead: &dead,
+                        dead: &sut.dead,
                     };
                     view.resolve_uid(&co_id)
                 };
@@ -1329,21 +858,22 @@ mod tests {
                         2_000_000 + step as u64,
                     );
                     let co_frozen = Arc::new(current.freeze());
-                    dead.extend_from_slice(&co_frozen.tombstones);
+                    Arc::make_mut(&mut sut.dead).extend_from_slice(&co_frozen.tombstones);
                     let next_id = co_frozen.doc_end;
-                    layers.push(co_frozen);
+                    sut.published_layers.push(co_frozen);
                     gen_ordinal += 1;
                     current = IdLayerBuilder::new(gen_ordinal, next_id);
                 }
 
                 // Install the compacted tier built from the PRE-delete snapshot.
-                dense.replace_tiers(start, end, compacted);
+                assert!(sut.install_tiers(&plan, compacted));
+                tier_merges += 1;
 
                 let view = LayeredIdMap {
-                    dense: &dense,
-                    layers: &layers,
+                    dense: &sut.dense,
+                    layers: &sut.published_layers,
                     current: Some(&current),
-                    dead: &dead,
+                    dead: &sut.dead,
                 };
                 assert_full_equivalence(
                     &overlay,
@@ -1360,35 +890,34 @@ mod tests {
             // verify the pinned scroll chunks were NOT mutated, and verify 0
             // resurrections even with `dead.is_empty()`!
             if rng.below(15) == 0 {
-                if !layers.is_empty() {
-                    let folded = fold_layers_into_tier(&layers, &dead);
-                    dense_live = (dense_live as i64 + folded.live_delta) as u64;
-                    dense.install_folded(folded);
-                    layers.clear();
+                dense_live = with_deltas(dense_live, &sut.published_layers);
+                if let Some(plan) = sut.plan_fold() {
+                    let folded = plan.build(&never).expect("consistent layers");
+                    assert!(sut.install_fold(&plan, folded));
+                    assert!(sut.published_layers.is_empty());
                 }
 
                 // Pin every chunk like a live scroll reader and snapshot its slots.
-                let scroll_chunks: Vec<Arc<IdChunk>> = dense.chunks().to_vec();
+                let scroll_chunks: Vec<Arc<IdChunk>> = sut.dense.filled_chunks();
                 let scroll_slots_before: Vec<Vec<u64>> =
                     scroll_chunks.iter().map(|c| c.documents.clone()).collect();
 
-                dense.zero_dead_slots(&dead);
-                dead.clear();
-                assert!(dead.is_empty());
+                Arc::make_mut(&mut sut.dense).empty_dead_slots(&sut.dead);
+                sut.dead = Arc::default();
 
                 // Amendment 5: COW chunk zeroing must never mutate a scroll-pinned chunk.
                 for (chunk, before) in scroll_chunks.iter().zip(&scroll_slots_before) {
                     assert_eq!(
                         chunk.documents, *before,
-                        "step {step}: zero_dead_slots mutated a scroll-pinned IdChunk!"
+                        "step {step}: empty_dead_slots mutated a scroll-pinned IdChunk!"
                     );
                 }
 
                 let view = LayeredIdMap {
-                    dense: &dense,
-                    layers: &layers,
+                    dense: &sut.dense,
+                    layers: &sut.published_layers,
                     current: Some(&current),
-                    dead: &dead,
+                    dead: &sut.dead,
                 };
                 assert_full_equivalence(
                     &overlay,
@@ -1396,20 +925,20 @@ mod tests {
                     &view,
                     dense_live,
                     key_space,
-                    &format!("step {step} after commit zero_dead_slots + dead.clear()"),
+                    &format!("step {step} after commit"),
                 );
             }
         }
 
         // Final drain + equivalence check.
         let frozen = Arc::new(current.freeze());
-        dead.extend_from_slice(&frozen.tombstones);
-        layers.push(frozen);
+        Arc::make_mut(&mut sut.dead).extend_from_slice(&frozen.tombstones);
+        sut.published_layers.push(frozen);
         let view = LayeredIdMap {
-            dense: &dense,
-            layers: &layers,
+            dense: &sut.dense,
+            layers: &sut.published_layers,
             current: None,
-            dead: &dead,
+            dead: &sut.dead,
         };
         assert_full_equivalence(
             &overlay,
@@ -1419,10 +948,11 @@ mod tests {
             key_space,
             "final published state",
         );
+        assert!(most_tiers >= 4 && partial_folds >= 5 && tier_merges >= 5);
     }
 
-    /// Verify [`LayeredIdMap`] works identically over the existing monolithic
-    /// [`DenseIdMaps`] via [`DenseForward`] (the M2 seam before M4b).
+    /// The layers stacked by hand over a dense base match an index that keeps
+    /// folding its own.
     #[test]
     fn t_lvm_dense_id_maps_backend_matches_overlays() {
         let mut rng = Rng(0xD3A5_E000_0042);
@@ -1456,7 +986,7 @@ mod tests {
         // Now apply 400 more ops across frozen layers + current builder on top
         // of the immutable `DenseIdMaps` snapshot, comparing against `live_idx`.
         let mut layers: Vec<Arc<IdLayer>> = Vec::new();
-        let mut dead = DeadBits::new();
+        let mut dead = DeadBits::default();
         let mut gen = 1u64;
         let mut current = IdLayerBuilder::new(gen, base_idx.next_doc_id);
 
@@ -1517,8 +1047,8 @@ mod tests {
     /// idempotency, and out-of-range queries.
     #[test]
     fn t_lvm_deletes_only_layers_and_binary_search_edges() {
-        let dense = LayeredDenseIdMaps::new();
-        let mut dead = DeadBits::new();
+        let dense = DenseIdMaps::default();
+        let mut dead = DeadBits::default();
 
         // Layer 0: deletes-only at doc_base 0 (missing key).
         let mut b0 = IdLayerBuilder::new(0, 0);

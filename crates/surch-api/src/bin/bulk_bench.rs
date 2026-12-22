@@ -665,6 +665,9 @@ fn publish_report(counters: &surch_api::state::BulkPerfCounters) -> serde_json::
         ("merge_build", &counters.merge_builds),
         ("merge_install", &counters.merge_installs),
         ("densify", &counters.publish_densifies),
+        ("fold_build", &counters.fold_builds),
+        ("fold_install", &counters.fold_installs),
+        ("tier_merge", &counters.tier_merges),
     ] {
         let ms = |ns: u64| (ns as f64 / 1_000.0).round() / 1_000.0;
         report.insert(

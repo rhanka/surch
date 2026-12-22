@@ -7,7 +7,12 @@
 //!   version is in another slot, frozen and unsealed, sealed and unpublished.
 //! - **T-pause (d)**: the same while the segment that holds the previous
 //!   version is being merged (lot M4).
+//! - **T-pause (e)**: the same while the id layer that holds it is being
+//!   folded (lot M4b).
+//! - A merge that fails in the background, a crash with lanes in flight.
 //! - **T-stress**: thirty writer threads, searches, scrolls and refreshes.
+//! - **Chaos**: the same with budgets so small that every lane always works,
+//!   and snapshots; then exact scores, and a reopen.
 //! - Mapping evolution, and retries of a batch that did or did not finish.
 
 use super::*;
@@ -586,7 +591,7 @@ impl Schedule {
             Step::Publish(generation, _) => Some(generation + 1),
             Step::Seal(..) => None,
         };
-        self.app.run_step(DOCS, &self.writer, step).unwrap();
+        self.app.run_step(DOCS, &self.writer, step);
         match published {
             Some(through) => {
                 let expected = self.cuts.remove(&through).expect("a recorded cut");
@@ -778,6 +783,10 @@ struct Pause {
 }
 
 fn paused_app(at: PausePoint) -> (AppState, Pause) {
+    paused(at, AppState::default())
+}
+
+fn paused(at: PausePoint, app: AppState) -> (AppState, Pause) {
     let (reach, reached) = mpsc::channel();
     let (resume, resumed) = mpsc::channel();
     let once = Mutex::new(Some((reach, resumed)));
@@ -792,7 +801,7 @@ fn paused_app(at: PausePoint) -> (AppState, Pause) {
     };
     let app = AppState {
         on_pause_point: Some(Arc::new(hook)),
-        ..AppState::default()
+        ..app
     };
     create_docs(&app);
     (app, Pause { reached, resume })
@@ -1020,6 +1029,300 @@ fn a_rebuild_refuses_the_merge_it_overtakes() {
     assert_changed_after_every_fold(&app);
 }
 
+/// Forward maps and published id layers.
+fn id_maps(app: &AppState) -> (usize, usize) {
+    let (tiers, layers, _) = app.id_map_shape(DOCS).unwrap();
+    (tiers, layers)
+}
+
+/// T-pause (e): the old versions are in the layer being folded. They die once
+/// their slots and their forward map are built.
+#[test]
+fn t_pause_old_version_in_a_folding_layer() {
+    for commit in [false, true] {
+        let (app, pause) = paused_app(PausePoint::FoldInstall);
+        let writer = app.writer_of(DOCS).unwrap();
+        app.apply_document_writes(OLD_IDS.map(old_version).to_vec());
+        publish_only(&app);
+        std::thread::scope(|scope| {
+            let fold = scope.spawn(|| match commit {
+                true => app.refresh_index(DOCS),
+                false => app.run_folds(DOCS, &writer, true),
+            });
+            pause.reached.recv().unwrap();
+            assert_eq!(id_maps(&app), (0, 1));
+            let scroll = published_view(&app);
+            let pinned = observe_hits(&scroll);
+
+            change_old_versions(&app);
+            assert_changed_realtime(&app);
+            publish_only(&app);
+            assert_eq!(id_maps(&app), (0, 2), "the pinned layer stays apart");
+            assert_changed_published(&app);
+
+            pause.resume.send(()).unwrap();
+            fold.join().unwrap().unwrap();
+            let after = if commit { (1, 0) } else { (1, 1) };
+            assert_eq!(id_maps(&app), after);
+            assert_changed_published(&app);
+            assert_eq!(observe_hits(&scroll), pinned);
+
+            // The deletes reach a tier of their own, then none.
+            app.run_folds(DOCS, &writer, true).unwrap();
+            assert_changed_published(&app);
+            assert_changed_after_every_fold(&app);
+            assert_eq!(id_maps(&app), (1, 0));
+            assert_eq!(observe_hits(&scroll), pinned);
+        });
+    }
+}
+
+/// A fold overtaken by an operation that folds everything itself is dropped,
+/// and the writer does not go back to the base it would have left.
+#[test]
+fn a_rebuild_refuses_the_fold_it_overtakes() {
+    let (app, pause) = paused_app(PausePoint::FoldInstall);
+    let writer = app.writer_of(DOCS).unwrap();
+    app.apply_document_writes(OLD_IDS.map(old_version).to_vec());
+    publish_only(&app);
+    std::thread::scope(|scope| {
+        let fold = scope.spawn(|| app.run_folds(DOCS, &writer, true));
+        pause.reached.recv().unwrap();
+        let field = FieldMapping::new(FieldType::Keyword, None);
+        app.merge_field_mappings(DOCS, &[("late".to_owned(), field)])
+            .unwrap();
+        change_old_versions(&app);
+        pause.resume.send(()).unwrap();
+        fold.join().unwrap().unwrap();
+    });
+    assert_changed_realtime(&app);
+    assert_changed_after_every_fold(&app);
+}
+
+/// Folds that each leave a forward map: the lane keeps their number low, and
+/// every `_id` resolves to its last state, through the published view and
+/// through the writer.
+#[test]
+fn forward_maps_merge_in_the_background() {
+    const ROUNDS: usize = 60;
+    const IDS: usize = 90;
+    let app = new_app();
+    app.set_densify_budget_docs_override(DOCS, Some(1));
+    let mut live = BTreeMap::new();
+    for round in 0..ROUNDS {
+        let mut writes = Vec::new();
+        for n in 0..IDS {
+            // One id in three comes back every round, dead or alive.
+            let id = match n % 3 {
+                0 => format!("shared{n}"),
+                _ => format!("own{round}x{n}"),
+            };
+            if n % 3 == 0 && (n + round) % 5 == 0 {
+                writes.push(delete_op(&id));
+                live.remove(&id);
+            } else {
+                writes.push(index_op(
+                    &id,
+                    json!({"body": "alpha", "tag": "red", "n": round}),
+                ));
+                live.insert(id, round);
+            }
+        }
+        app.apply_document_writes(writes);
+        app.ensure_terms_ready(DOCS);
+        assert_eq!(id_maps(&app).1, 0, "folded by the publish");
+    }
+    assert!(app.wait_for_lanes(DOCS, MERGES_END));
+    let (tiers, _) = id_maps(&app);
+    assert!((2..=16).contains(&tiers), "{tiers} forward maps");
+    let check = |app: &AppState| {
+        assert_eq!(app.count(DOCS), live.len() as u64);
+        for n in (0..IDS).step_by(3) {
+            let id = format!("shared{n}");
+            let found = app
+                .get_document(DOCS, &id)
+                .map(|source| source["n"].clone());
+            assert_eq!(found, live.get(&id).map(|round| json!(round)), "{id}");
+        }
+        assert_eq!(app.get_document(DOCS, "own0x1").unwrap()["n"], 0);
+        assert_eq!(app.get_document(DOCS, "own0x0"), None);
+    };
+    check(&app);
+    // With a write pending, the writer answers from its own base.
+    app.apply_document_writes(vec![index_op("shared0", json!({"body": "alpha", "n": 0}))]);
+    app.apply_document_writes(vec![match live.get("shared0") {
+        Some(round) => index_op(
+            "shared0",
+            json!({"body": "alpha", "tag": "red", "n": round}),
+        ),
+        None => delete_op("shared0"),
+    }]);
+    check(&app);
+    app.refresh_index(DOCS).unwrap();
+    check(&app);
+}
+
+/// Publishes go on, and leave few segments, behind a merge that takes long.
+#[test]
+fn small_segments_collapse_behind_a_long_merge() {
+    let (app, pause) = paused_app(PausePoint::MergeBuild);
+    app.set_merge_fanin_override(DOCS, 2);
+    for half in 0..2 {
+        let writes = (0..3_000).map(|n| index_op(&format!("{half}x{n}"), json!({"tag": "red"})));
+        app.apply_document_writes(writes.collect());
+        publish_only(&app);
+    }
+    pause.reached.recv().unwrap();
+    for n in 0..60 {
+        app.apply_document_writes(vec![index_op(&format!("small{n}"), json!({"tag": "blue"}))]);
+        assert_eq!(hits(&app, json!({"term": {"tag": "blue"}})).len(), n + 1);
+        assert!(segments(&app) <= 4, "{} segments", segments(&app));
+    }
+    pause.resume.send(()).unwrap();
+    assert!(app.wait_for_merges(DOCS, MERGES_END));
+    assert_eq!(app.count(DOCS), 6_060);
+    assert_eq!(hits(&app, json!({"term": {"tag": "blue"}})).len(), 60);
+    assert_eq!(tag_counts(&app)["red"], 6_000);
+}
+
+struct TestDir(std::path::PathBuf);
+
+impl TestDir {
+    fn new(name: &str) -> Self {
+        let name = format!("surch-{name}-{}", uuid::Uuid::new_v4());
+        let path = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn open(&self) -> AppState {
+        AppState::open_with_data_dir(&self.0).unwrap()
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A merge fails on the background lane: its inputs stay, searches and writes
+/// go on, no commit succeeds until a retry does.
+#[test]
+fn a_failed_background_merge_keeps_its_inputs_and_blocks_commits() {
+    let dir = TestDir::new("merge-failure");
+    let (app, pause) = paused(PausePoint::MergeBuild, dir.open());
+    app.set_postings_disk_enabled(DOCS, true);
+    app.refresh_index(DOCS).unwrap();
+    let manifest = dir.0.join(format!("indices/i-{DOCS}/MANIFEST"));
+    let committed = std::fs::read(&manifest).unwrap();
+    for ids in OLD_IDS.chunks(2) {
+        app.apply_document_writes(ids.iter().copied().map(old_version).collect());
+        publish_only(&app);
+    }
+    pause.reached.recv().unwrap();
+    // The spill file of the first segment, by another name.
+    let spill = {
+        let scratch = dir.0.join("scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let store = app.store.read().unwrap();
+        let index = &store.indices[DOCS].index;
+        let persisted = index.persist_segments(&scratch, &Default::default(), &mut 1);
+        let (entries, _) = persisted.unwrap();
+        let mut spills = entries.iter().filter_map(|entry| entry.postings.as_ref());
+        scratch.join(&spills.next().expect("postings on disk").name)
+    };
+    let intact = std::fs::read(&spill).unwrap();
+    std::fs::write(&spill, []).unwrap();
+    pause.resume.send(()).unwrap();
+    assert!(app.wait_for_merges(DOCS, MERGES_END));
+    assert_eq!(segments(&app), 2, "the inputs stay");
+
+    assert!(matches!(
+        app.refresh_index(DOCS),
+        Err(RefreshError::Merge(MergeError::Postings { .. }))
+    ));
+    assert_eq!(std::fs::read(&manifest).unwrap(), committed);
+    change_old_versions(&app);
+    assert_changed_realtime(&app);
+    app.ensure_terms_ready(DOCS);
+    assert_eq!(app.count(DOCS), 3);
+
+    std::fs::write(&spill, intact).unwrap();
+    {
+        let mut store = app.publish_lock();
+        let data = store.indices.get_mut(DOCS).unwrap();
+        Arc::make_mut(&mut data.index).retry_merge_now();
+    }
+    assert_changed_after_every_fold(&app);
+    assert!(app.wait_for_merges(DOCS, MERGES_END));
+    assert_changed_published(&app);
+    drop(app);
+    assert_changed_published(&dir.open());
+}
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        match entry.file_type().unwrap().is_dir() {
+            true => copy_dir(&entry.path(), &target),
+            false => drop(std::fs::copy(entry.path(), target).unwrap()),
+        }
+    }
+}
+
+/// T-crash with a lane in flight: whatever the lane was doing, what is on disk
+/// is the last commit.
+#[test]
+fn t_crash_with_a_lane_in_flight_reopens_the_last_commit() {
+    for at in [
+        PausePoint::Seal,
+        PausePoint::Publish,
+        PausePoint::MergeBuild,
+        PausePoint::MergeInstall,
+        PausePoint::FoldInstall,
+    ] {
+        let dir = TestDir::new("crash-lane");
+        let committed = {
+            let app = dir.open();
+            create_docs(&app);
+            app.set_postings_disk_enabled(DOCS, true);
+            app.apply_document_writes(OLD_IDS.map(old_version).to_vec());
+            change_old_versions(&app);
+            app.refresh_index(DOCS).unwrap();
+            observe(&app)
+        };
+        let (app, pause) = paused(at, dir.open());
+        assert_eq!(observe(&app), committed);
+        app.set_postings_disk_enabled(DOCS, true);
+        app.set_densify_budget_docs_override(DOCS, Some(1));
+        let writer = app.writer_of(DOCS).unwrap();
+        for ids in [["over", "new"], ["gone", "back"]] {
+            let mut writes: Vec<_> = ids.map(old_version).to_vec();
+            writes.push(delete_op("kept"));
+            app.apply_document_writes(writes);
+            writer.freeze(&mut writer.lock_seq());
+            app.start_lane(DOCS, &writer);
+        }
+        pause.reached.recv().unwrap();
+        let crashed = TestDir::new("crash-lane-copy");
+        copy_dir(&dir.0, &crashed.0);
+        assert_eq!(observe(&crashed.open()), committed, "{at:?}");
+
+        // Without the crash, everything written is there after a commit.
+        pause.resume.send(()).unwrap();
+        app.refresh_index(DOCS).unwrap();
+        assert!(app.wait_for_lanes(DOCS, MERGES_END));
+        let last = observe(&app);
+        assert_eq!(app.count(DOCS), 4);
+        assert_eq!(app.get_document(DOCS, "kept"), None);
+        drop((writer, app));
+        assert_eq!(observe(&dir.open()), last, "{at:?}");
+    }
+}
+
 // --- T-stress -------------------------------------------------------------
 
 /// Every write to one `_id`, whichever thread made it.
@@ -1082,21 +1385,20 @@ fn stamp(source: &Value) -> &Value {
     source.get("stamp").unwrap_or(source)
 }
 
-/// T-stress: every acknowledged write is found, in one consistent order.
-#[test]
-fn t_stress_thirty_writers_with_searches_scrolls_and_refreshes() {
-    const WRITERS: usize = 30;
-    const BATCHES: usize = 40;
-    let app = new_app();
-    app.set_flush_budget_bytes_override(DOCS, Some(48 * 1024));
-    let writer = app.writer_of(DOCS).unwrap();
-    writer.publish_in_background();
-    let publications = PUBLICATIONS.load(Ordering::Relaxed);
+/// Writers, readers that also scroll, and a thread that refreshes, all at
+/// once. Every acknowledged write must be found, in one consistent order.
+/// Returns the live documents.
+fn stress(
+    app: &AppState,
+    (writers, batches): (usize, usize),
+    readers: u64,
+    refresh: impl Fn() + Sync,
+) -> BTreeMap<String, Value> {
     let done = AtomicBool::new(false);
     let mut history = History::new();
     std::thread::scope(|scope| {
-        for reader in 0..4 {
-            let (app, done) = (&app, &done);
+        for reader in 0..readers {
+            let done = &done;
             scope.spawn(move || {
                 let mut rng = Rng(0x5EA7_0000 + reader);
                 while !done.load(Ordering::Relaxed) {
@@ -1115,15 +1417,12 @@ fn t_stress_thirty_writers_with_searches_scrolls_and_refreshes() {
         }
         scope.spawn(|| {
             while !done.load(Ordering::Relaxed) {
-                app.refresh_index(DOCS).unwrap();
+                refresh();
                 std::thread::sleep(Duration::from_millis(15));
             }
         });
-        let writers: Vec<_> = (0..WRITERS)
-            .map(|thread| {
-                let app = &app;
-                scope.spawn(move || stress_writer(app, thread, BATCHES))
-            })
+        let writers: Vec<_> = (0..writers)
+            .map(|thread| scope.spawn(move || stress_writer(app, thread, batches)))
             .collect();
         let histories: Vec<_> = writers.into_iter().map(|writer| writer.join()).collect();
         done.store(true, Ordering::Relaxed);
@@ -1133,7 +1432,6 @@ fn t_stress_thirty_writers_with_searches_scrolls_and_refreshes() {
             }
         }
     });
-    assert!(PUBLICATIONS.load(Ordering::Relaxed) > publications + 10);
 
     let mut sequence_numbers = Vec::new();
     let mut live = BTreeMap::new();
@@ -1166,10 +1464,15 @@ fn t_stress_thirty_writers_with_searches_scrolls_and_refreshes() {
     sequence_numbers.sort_unstable();
     let gap_free: Vec<u64> = (0..sequence_numbers.len() as u64).collect();
     assert_eq!(sequence_numbers, gap_free);
+    assert_holds(app, &live);
+    live
+}
 
+/// `app` holds the documents of `live` and no other, whichever way it is asked.
+fn assert_holds(app: &AppState, live: &BTreeMap<String, Value>) {
     assert_eq!(app.count(DOCS), live.len() as u64);
     let ids: BTreeSet<String> = live.keys().cloned().collect();
-    assert_eq!(hits(&app, json!({"match_all": {}})), ids);
+    assert_eq!(hits(app, json!({"match_all": {}})), ids);
     for word in WORDS {
         let holds = |body: &Value| body.as_str().unwrap().split(' ').any(|term| term == word);
         let expected: BTreeSet<String> = live
@@ -1177,8 +1480,8 @@ fn t_stress_thirty_writers_with_searches_scrolls_and_refreshes() {
             .filter(|(_, document)| holds(&document["body"]))
             .map(|(id, _)| id.clone())
             .collect();
-        assert_eq!(hits(&app, json!({"term": {"body": word}})), expected);
-        assert_eq!(hits(&app, json!({"prefix": {"body": word[..3]}})), expected);
+        assert_eq!(hits(app, json!({"term": {"body": word}})), expected);
+        assert_eq!(hits(app, json!({"prefix": {"body": word[..3]}})), expected);
     }
     let mut tags = BTreeMap::<String, u64>::new();
     for document in live.values() {
@@ -1186,7 +1489,83 @@ fn t_stress_thirty_writers_with_searches_scrolls_and_refreshes() {
             .entry(document["tag"].as_str().unwrap().into())
             .or_default() += 1;
     }
-    assert_eq!(tag_counts(&app), tags);
+    assert_eq!(tag_counts(app), tags);
+}
+
+/// T-stress.
+#[test]
+fn t_stress_thirty_writers_with_searches_scrolls_and_refreshes() {
+    let app = new_app();
+    app.set_flush_budget_bytes_override(DOCS, Some(48 * 1024));
+    app.writer_of(DOCS).unwrap().publish_in_background();
+    let publications = PUBLICATIONS.load(Ordering::Relaxed);
+    stress(&app, (30, 40), 4, || app.refresh_index(DOCS).unwrap());
+    assert!(PUBLICATIONS.load(Ordering::Relaxed) > publications + 10);
+}
+
+/// Score of each document a query finds.
+fn scores(app: &AppState, query: Value) -> BTreeMap<String, String> {
+    let found = search(app, json!({"query": query, "size": 10_000}));
+    let hits = found["hits"]["hits"].as_array().unwrap();
+    hits.iter()
+        .map(|hit| {
+            let id = hit["_id"].as_str().unwrap().to_owned();
+            (id, hit["_score"].to_string())
+        })
+        .collect()
+}
+
+/// Chaos: sixteen writers of mixed operations and eight readers that scroll,
+/// with commits and snapshots, on budgets that keep every lane at work.
+#[test]
+fn chaos_every_lane_at_work() {
+    let dir = TestDir::new("chaos");
+    let app = dir.open();
+    create_docs(&app);
+    app.set_postings_disk_enabled(DOCS, true);
+    app.set_flush_budget_bytes_override(DOCS, Some(6 * 1024));
+    app.set_densify_budget_docs_override(DOCS, Some(40));
+    app.set_merge_fanin_override(DOCS, 3);
+    app.set_merge_floor_docs_override(DOCS, 64);
+    app.writer_of(DOCS).unwrap().publish_in_background();
+    let turns = AtomicU64::new(0);
+    let live = stress(&app, (16, 60), 8, || {
+        match turns.fetch_add(1, Ordering::Relaxed) % 4 {
+            0 => app.refresh_index(DOCS).unwrap(),
+            1 => drop(app.pin_index_for_snapshot(DOCS).unwrap()),
+            2 => app.ensure_terms_ready(DOCS),
+            _ => app.expunge_deletes(DOCS).unwrap(),
+        }
+        let (tiers, layers, _) = app.id_map_shape(DOCS).unwrap();
+        assert!(tiers <= 40 && layers <= 40, "{tiers} maps, {layers} layers");
+    });
+    assert!(turns.load(Ordering::Relaxed) >= 4);
+    assert!(app.wait_for_lanes(DOCS, MERGES_END));
+    assert_holds(&app, &live);
+
+    app.expunge_deletes(DOCS).unwrap();
+    app.refresh_index(DOCS).unwrap();
+    assert!(app.wait_for_lanes(DOCS, MERGES_END));
+    let sizes = app.store.read().unwrap().indices[DOCS]
+        .index
+        .sealed_segment_sizes();
+    let dead: u32 = sizes.iter().map(|(_, dead)| dead).sum();
+    let serial = new_app();
+    for (id, source) in &live {
+        serial.apply_document_writes(vec![index_op(id, source.clone())]);
+    }
+    let compare = |app: &AppState| {
+        for word in WORDS {
+            let query = json!({"match": {"body": word}});
+            assert_eq!(scores(app, query.clone()), scores(&serial, query), "{word}");
+        }
+    };
+    println!("{sizes:?}, {dead} dead slots without postings");
+    compare(&app);
+    drop(app);
+    let reopened = dir.open();
+    assert_holds(&reopened, &live);
+    compare(&reopened);
 }
 
 // --- Mapping evolution ----------------------------------------------------

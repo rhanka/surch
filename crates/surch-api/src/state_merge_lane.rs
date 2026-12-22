@@ -61,8 +61,8 @@ pub(super) struct Lane {
 struct LaneState {
     /// Somebody holds the turn.
     busy: bool,
-    /// Documents of the piece in progress, once it is known.
-    docs: Option<u64>,
+    /// Documents of the merge in progress, once they are known.
+    docs: Option<std::ops::Range<u32>>,
     /// The background thread is running.
     running: bool,
     /// More work came up since that thread last looked.
@@ -71,6 +71,13 @@ struct LaneState {
     held: usize,
     /// Pieces interrupted since the last one that finished.
     cancelled: u32,
+}
+
+impl LaneState {
+    fn large(&self) -> Option<u32> {
+        let docs = self.docs.as_ref()?;
+        (docs.len() as u64 > SMALL_MERGE_DOCS).then_some(docs.end)
+    }
 }
 
 /// The right to run one piece of work.
@@ -149,11 +156,44 @@ impl Lane {
                 state = self.wait(state);
                 continue;
             }
-            let large = state.docs.is_some_and(|docs| docs > SMALL_MERGE_DOCS);
-            if large || Instant::now() >= deadline {
+            if state.large().is_some() || Instant::now() >= deadline {
                 return None;
             }
             state = self.wait_until(state, deadline);
+        }
+    }
+
+    /// End of the merge in progress, if others need not wait for it.
+    fn large_end(&self) -> Option<u32> {
+        self.lock().large()
+    }
+
+    /// Whether nothing runs.
+    pub(super) fn is_idle(&self) -> bool {
+        let state = self.lock();
+        !state.busy && !state.running
+    }
+
+    /// Wait until nothing runs. `false` past `deadline`.
+    pub(super) fn wait_idle(&self, deadline: Instant) -> bool {
+        let mut state = self.lock();
+        while state.busy || state.running {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            state = self.wait_until(state, deadline);
+        }
+        true
+    }
+
+    /// Wait until `deadline` while the lane works and `lags` holds.
+    fn wait_while(&self, deadline: Instant, lags: impl Fn() -> bool) {
+        while Instant::now() < deadline && lags() {
+            let state = self.lock();
+            if !state.busy && !state.running {
+                return;
+            }
+            drop(self.wait_until(state, deadline));
         }
     }
 
@@ -211,40 +251,38 @@ impl Lane {
     }
 }
 
-/// Merges of more than [`SMALL_MERGE_DOCS`] running in the process, bounded so
-/// that many indices do not all merge at once.
+/// Long merges, of segments or of forward maps, running in the process, bounded
+/// so that many indices do not all merge at once.
 #[derive(Default)]
 struct Permits {
     used: Mutex<usize>,
     released: Condvar,
 }
 
-struct Permit;
+/// The right to run one of them.
+pub(super) struct Permit;
 
 static PERMITS: Permits = Permits {
     used: Mutex::new(0),
     released: Condvar::new(),
 };
 
-impl Permits {
+impl Permit {
     /// `None` once `cancel` is set.
-    fn acquire(&self, cancel: &AtomicBool) -> Option<Permit> {
+    pub(super) fn acquire(cancel: &AtomicBool) -> Option<Self> {
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
         let limit = (cores / 8).clamp(1, 4);
-        let mut used = self.used.lock().expect(POISONED);
+        let mut used = PERMITS.used.lock().expect(POISONED);
         while *used >= limit {
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
             let look_again = Duration::from_millis(50);
-            used = self
-                .released
-                .wait_timeout(used, look_again)
-                .expect(POISONED)
-                .0;
+            let woken = PERMITS.released.wait_timeout(used, look_again);
+            used = woken.expect(POISONED).0;
         }
         *used += 1;
-        Some(Permit)
+        Some(Self)
     }
 }
 
@@ -274,7 +312,11 @@ impl AppState {
         writer: &Arc<IndexWriter>,
         scope: MergeScope,
     ) -> Result<(), RefreshError> {
-        while let Some(turn) = writer.merges.turn(scope == MergeScope::All) {
+        let all = scope == MergeScope::All;
+        while let Some(turn) = writer.merges.turn(all) {
+            if all && self.merge_prefixes(index, writer) {
+                continue;
+            }
             let planned = self.with_view(index, writer, |data| {
                 (data.index.plan_merge(scope), data.index.merge_pending())
             });
@@ -282,8 +324,10 @@ impl AppState {
                 return Ok(());
             };
             let Some(plan) = planned? else {
-                if pending && scope == MergeScope::All {
+                if pending && all {
+                    // The small merges waited for this one.
                     self.settle_merge_retry(index, writer);
+                    continue;
                 }
                 return Ok(());
             };
@@ -291,7 +335,49 @@ impl AppState {
                 return Ok(());
             }
         }
+        match writer.merges.large_end() {
+            Some(end) if !all => self.run_small_merges_from(index, writer, end),
+            _ => Ok(()),
+        }
+    }
+
+    /// Collapse the small segments behind a long merge that ends at document
+    /// `end`, which would otherwise let one segment pile up per publish. The
+    /// two merges take disjoint runs, and an install finds its run by its
+    /// documents, so neither disturbs the other.
+    fn run_small_merges_from(
+        &self,
+        index: &str,
+        writer: &Arc<IndexWriter>,
+        end: u32,
+    ) -> Result<(), RefreshError> {
+        while let Some(turn) = writer.small_merges.turn(true) {
+            let plan = self.with_view(index, writer, |data| data.index.plan_small_merge_from(end));
+            let Some(plan) = plan.transpose()?.flatten() else {
+                break;
+            };
+            self.run_merge(index, writer, plan, &turn)?;
+        }
         Ok(())
+    }
+
+    /// Merge the prefix layers that are due. `false` when none is. The caller
+    /// holds the turn of the merges.
+    fn merge_prefixes(&self, index: &str, writer: &Arc<IndexWriter>) -> bool {
+        let plan = self.with_view(index, writer, |data| data.index.plan_prefix_merge());
+        let Some(plan) = plan.flatten() else {
+            return false;
+        };
+        let Some(merged) = plan.build(writer.merges.cancel_flag()) else {
+            return false;
+        };
+        let mut store = self.publish_lock();
+        let installed = writer.view_mut(&mut store, index).is_some_and(|data| {
+            data.scroll_generation = Arc::default();
+            Arc::make_mut(&mut data.index).install_prefix_merge(&plan, merged)
+        });
+        drop(store);
+        installed
     }
 
     /// The merge that failed is no longer due.
@@ -312,10 +398,10 @@ impl AppState {
         turn: &Turn<'_>,
     ) -> Result<Merged, RefreshError> {
         let lane = turn.0;
-        lane.lock().docs = Some(plan.docs());
+        lane.lock().docs = Some(plan.doc_range());
         lane.changed.notify_all();
         let _permit = match plan.docs() > SMALL_MERGE_DOCS {
-            true => PERMITS.acquire(lane.cancel_flag()),
+            true => Permit::acquire(lane.cancel_flag()),
             false => None,
         };
         #[cfg(test)]
@@ -365,35 +451,20 @@ impl AppState {
     /// merge.
     pub(super) fn start_merges(&self, index: &str, writer: &Arc<IndexWriter>) {
         let due = self.with_view(index, writer, |data| {
-            matches!(data.index.plan_merge(MergeScope::All), Ok(Some(_)))
+            let due = match data.index.plan_merge(MergeScope::All) {
+                Ok(plan) => plan.is_some() || data.index.merge_pending(),
+                Err(_) => false,
+            };
+            due || data.index.plan_prefix_merge().is_some()
         });
-        if due != Some(true) || !writer.merges.claim_thread() {
-            return;
-        }
-        let (state, name, lane) = (self.clone(), index.to_owned(), Arc::clone(writer));
-        let run = move || {
-            loop {
-                lane.merges.thread_looks();
-                let merged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    state.log_deferred(&name, state.run_merges(&name, &lane, MergeScope::All));
-                }));
-                if merged.is_err() {
-                    // Nothing was installed: the segments stay as they are.
-                    tracing::error!(index = %name, "a segment merge panicked");
-                    lane.merges.thread_looks();
-                }
-                if lane.merges.thread_stops() {
-                    return;
-                }
-            }
-        };
-        let spawned = std::thread::Builder::new()
-            .name("surch-merge".to_owned())
-            .spawn(run);
-        if let Err(error) = spawned {
-            tracing::warn!(%error, "no thread to merge in the background");
-            writer.merges.thread_looks();
-            writer.merges.thread_stops();
+        if due == Some(true) {
+            self.start_thread(
+                "surch-merge",
+                index,
+                writer,
+                |writer| &writer.merges,
+                |state, index, writer| state.run_merges(index, writer, MergeScope::All),
+            );
         }
     }
 
@@ -428,6 +499,7 @@ impl AppState {
         });
         if changed == Some(true) {
             self.log_deferred(index, self.settle_merges(index, &writer));
+            self.fold_for_commit(index, &writer);
         }
         let interrupted = writer.merges.hold(deadline);
         Some(Hold {
@@ -438,17 +510,16 @@ impl AppState {
         })
     }
 
-    /// Wait a bounded time while merges lag far behind the publishes.
-    pub(super) fn wait_for_lagging_merges(&self, index: &str, writer: &Arc<IndexWriter>) {
+    /// Wait a bounded time while merges or folds lag far behind the publishes.
+    pub(super) fn wait_for_lagging_lanes(&self, index: &str, writer: &Arc<IndexWriter>) {
         let deadline = Instant::now() + MAX_BACK_PRESSURE;
-        let lags = || self.with_view(index, writer, |data| data.index.merges_lag()) == Some(true);
-        while Instant::now() < deadline && lags() {
-            let state = writer.merges.lock();
-            if !state.busy && !state.running {
-                return;
-            }
-            drop(writer.merges.wait_until(state, deadline));
-        }
+        let merges_lag = |data: &InMemoryIndex| data.index.merges_lag();
+        writer.merges.wait_while(deadline, || {
+            self.with_view(index, writer, merges_lag) == Some(true)
+        });
+        writer
+            .folds
+            .wait_while(deadline, || self.folds_lag(index, writer));
     }
 
     /// Test and bench hook: wait until no merge of `index` runs or is due.
@@ -461,15 +532,11 @@ impl AppState {
         let deadline = Instant::now() + timeout;
         loop {
             self.start_merges(index, &writer);
-            let mut state = writer.merges.lock();
-            if !state.busy && !state.running {
+            if writer.merges.is_idle() {
                 return true;
             }
-            while state.busy || state.running {
-                if Instant::now() >= deadline {
-                    return false;
-                }
-                state = writer.merges.wait_until(state, deadline);
+            if !writer.merges.wait_idle(deadline) {
+                return false;
             }
         }
     }
