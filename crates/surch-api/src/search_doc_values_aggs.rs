@@ -338,7 +338,7 @@ pub(super) fn run_doc_values_aggregations(
         let Some(reader) = reader else {
             return false;
         };
-        reader.index_covers_live_documents()
+        reader.published_index_is_complete()
             && request.aggs.iter().all(|(_, spec)| {
                 agg_fields(spec)
                     .into_iter()
@@ -371,7 +371,7 @@ pub(super) fn run_doc_values_aggregations(
             let Some(reader) = reader else {
                 return Ok(None);
             };
-            if !reader.index_covers_live_documents() {
+            if !reader.published_index_is_complete() {
                 return Ok(None);
             }
             let mut sources: BTreeMap<&str, DocValuesSource> = BTreeMap::new();
@@ -452,6 +452,7 @@ pub(super) fn run_doc_values_aggregations(
             let scope = Scope {
                 matched: &matched,
                 whole_index: candidates.is_none()
+                    && reader.index_covers_live_documents()
                     && !matched.is_empty()
                     && matched.count() == reader.index_live_doc_count(),
                 walks: FieldWalks::for_request(request),
