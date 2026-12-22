@@ -24,9 +24,37 @@
 //! the whole truth, and the sequencer state is dropped; the next write
 //! rebuilds it from the view.
 //!
-//! Lock order: `catalog -> gate -> seq -> store -> {source, history}`.
-//! `source` and `history` are leaves: nothing else is requested while holding
-//! one. Neither `gate` nor `seq` is ever requested while holding `store`.
+//! Lock order. `a -> b`: `b` is requested while holding `a`. `catalog` and
+//! `store` are global, the others belong to one index.
+//!
+//! ```text
+//! catalog -> gate -> seq        several gates only under catalog, by index name
+//! catalog -> store
+//! gate    -> store
+//! seq     -> store.read         first activation; _source of a folded document
+//!                               for an update, with both leaves given back
+//! seq     -> snapshot, frozen, slots
+//! seq     -> history.read, source.write
+//!                               both held together (`Leaves`), in any order
+//! store   -> snapshot, frozen   first activation; showing an extended mapping
+//! store   -> history            reads of published revisions; commit
+//! store   -> source             pin at an install, flush at a fold or a
+//!                               commit, gauges
+//! ```
+//!
+//! - `snapshot`, `frozen`, `slots`, `history` and `source` are leaves: nothing
+//!   else is requested while holding one, except the two of `Leaves`. These
+//!   cannot form a cycle: only the holder of the sequencer takes both without
+//!   the store, every other thread holds at most one of them and waits for
+//!   nothing, or takes them for a commit, behind the exclusive gate.
+//! - `gate` is never requested while holding `seq` or `store`, nor `seq` while
+//!   holding `store`. One exception for `seq`: [`InMemoryIndex::publish_pending`],
+//!   which reaches it only for an index that no other thread writes to.
+//! - The shared side of `gate` is held through the insert of a chunk, the
+//!   exclusive side while waiting for the queue. A step of the queue is taken
+//!   under `frozen` and run without it; a seal waits for the tickets of its
+//!   generation holding no lock. The holder of a ticket waits for the leaves
+//!   and for a slot, whose holder waits for nothing.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -39,16 +67,19 @@ use surch_index::document_index::generation::{
     seal_generation, FrozenGeneration, SealedGeneration, SlotBuilder,
 };
 
-/// Generations that may be frozen and not yet published. Past it a writer
-/// that fills the current generation helps sealing before it goes on: this is
-/// the only back-pressure on writes, and it never rejects one. A seal takes
-/// less time than filling the next generation, and each more in the queue
-/// would hold another flush budget of memory.
+/// Generations that may be frozen and not yet published when a full one is
+/// rotated. Past it a writer that fills the current generation helps sealing
+/// before it goes on: this is the only back-pressure on writes, and it never
+/// rejects one. A seal takes less time than filling the next generation, and
+/// each more in the queue would hold another flush budget of memory. A read
+/// freezes what it needs whatever the queue holds, and then drains it, so the
+/// queue may hold more generations, usually far below the flush budget.
 const MAX_FROZEN: usize = 1;
 
-/// Documents and `_source` bytes one sequencer hold may cover. A larger bulk
-/// is sequenced in several holds.
+/// Documents and bytes of `_source` one sequencer hold may cover. A larger
+/// bulk is sequenced in several holds; a larger document has its own.
 const CHUNK_MAX_DOCS: usize = 1_024;
+const CHUNK_MAX_BYTES: usize = 2 << 20;
 
 /// Id layers are merged whatever their sizes up to this many ids.
 const TINY_LAYER_IDS: usize = 4096;
@@ -601,27 +632,17 @@ enum Step {
 }
 
 impl FrozenQueue {
-    /// The next piece of work nobody took: install the oldest generation, or
-    /// seal the oldest one that waits.
+    /// The next piece of work, unless a thread has it: seal, then install the
+    /// oldest generation. The next one is sealed once it is installed, because
+    /// a seal spends what the published segments leave of the integrity budget
+    /// of the index.
     fn take_step(&mut self) -> Option<Step> {
-        if let Some(front) = self.entries.front_mut() {
-            if matches!(front.state, FrozenState::Sealed(_)) {
-                let state = std::mem::replace(&mut front.state, FrozenState::Busy);
-                let FrozenState::Sealed(sealed) = state else {
-                    unreachable!("matched above");
-                };
-                return Some(Step::Publish(front.generation, sealed));
-            }
+        let front = self.entries.front_mut()?;
+        match std::mem::replace(&mut front.state, FrozenState::Busy) {
+            FrozenState::Pending(frozen) => Some(Step::Seal(front.generation, frozen)),
+            FrozenState::Sealed(sealed) => Some(Step::Publish(front.generation, sealed)),
+            FrozenState::Busy => None,
         }
-        let pending = self
-            .entries
-            .iter_mut()
-            .find(|entry| matches!(entry.state, FrozenState::Pending(_)))?;
-        let state = std::mem::replace(&mut pending.state, FrozenState::Busy);
-        let FrozenState::Pending(frozen) = state else {
-            unreachable!("matched above");
-        };
-        Some(Step::Seal(pending.generation, frozen))
     }
 }
 
@@ -1016,6 +1037,32 @@ impl WriteItem {
             | WriteAction::Create(source)
             | WriteAction::CreateWithGeneratedId(source) => Some(source),
             WriteAction::Update(_) | WriteAction::Delete => None,
+        }
+    }
+
+    /// About the size of the JSON the request brings. An update counts for its
+    /// partial document: the whole one is not read yet.
+    fn json_bytes(&self) -> usize {
+        fn object(fields: &serde_json::Map<String, Value>) -> usize {
+            let fields = fields.iter();
+            2 + fields
+                .map(|(name, value)| name.len() + 4 + json(value))
+                .sum::<usize>()
+        }
+        fn json(value: &Value) -> usize {
+            match value {
+                Value::Null | Value::Bool(_) => 5,
+                Value::Number(_) => 8,
+                Value::String(text) => text.len() + 2,
+                Value::Array(values) => 2 + values.iter().map(|v| json(v) + 1).sum::<usize>(),
+                Value::Object(fields) => object(fields),
+            }
+        }
+        match &self.action {
+            WriteAction::Update(change) => {
+                object(&change.doc) + change.upsert.as_ref().map_or(0, object)
+            }
+            _ => self.source().map_or(0, json),
         }
     }
 }
@@ -2093,8 +2140,19 @@ impl std::ops::DerefMut for AdminWrite<'_> {
 }
 
 /// `items` cut into the chunks one sequencer hold covers.
-fn chunks(items: &mut [WriteItem]) -> impl Iterator<Item = &mut [WriteItem]> {
-    items.chunks_mut(CHUNK_MAX_DOCS)
+fn chunks(mut items: &mut [WriteItem]) -> impl Iterator<Item = &mut [WriteItem]> {
+    std::iter::from_fn(move || {
+        let mut bytes = 0;
+        let fits = |item: &&WriteItem| {
+            let first = bytes == 0;
+            bytes += item.json_bytes();
+            first || bytes <= CHUNK_MAX_BYTES
+        };
+        let len = items.iter().take(CHUNK_MAX_DOCS).take_while(fits).count();
+        let (chunk, rest) = std::mem::take(&mut items).split_at_mut(len);
+        items = rest;
+        (len > 0).then_some(chunk)
+    })
 }
 
 // --- Realtime reads -------------------------------------------------------
