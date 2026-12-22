@@ -1435,14 +1435,8 @@ fn walk(dir: &Path, root: &Path, out: &mut Vec<String>) -> RepositoryResult<()> 
 mod tests {
     use super::*;
 
-    fn tempdir() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "surch-snapshot-test-{}-{}",
-            std::process::id(),
-            now_nanos()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    fn tempdir() -> crate::test_scratch::Scratch {
+        crate::test_scratch::Scratch::new("repository")
     }
 
     #[test]

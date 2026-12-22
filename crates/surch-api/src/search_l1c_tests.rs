@@ -1375,14 +1375,7 @@ async fn matchid_agg_shape_small_index_equals_the_source_path() {
 
 #[tokio::test]
 async fn value_kinds_survive_a_restart_from_the_data_directory() {
-    let root = std::env::temp_dir().join(format!(
-        "l1c-kinds-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos()
-    ));
+    let root = crate::test_scratch::Scratch::new("l1c-kinds");
     let docs = corpus(150);
     let body = agg_body(
         no_criteria(),

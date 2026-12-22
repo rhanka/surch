@@ -38,6 +38,7 @@ use std::sync::Arc;
 use rayon::prelude::*;
 
 use super::batch::{in_lock_pool, AnalyzedBatch, BatchTarget, NOT_INSERTED};
+use super::integrity_budget::IntegrityShare;
 use super::prefix_layers::{PrefixJoin, PrefixLayer};
 use super::{
     AnalyzedDocument, DocumentIndex, DocumentIndexError, FieldLengthStats, LiveDocsBitset,
@@ -699,6 +700,18 @@ impl DocumentIndex {
         )
     }
 
+    /// [`Self::generation_seal_params`] for a generation sealed while merges
+    /// go on: it reserves its share of the integrity budget, to be held until
+    /// the generation is installed.
+    pub fn reserve_seal(&self, slots: &[SlotBuilder]) -> (bool, IntegrityShare) {
+        let active = self.segments.len().saturating_sub(1);
+        let needed = PostingsBuilder::integrity_bound(slots.iter().map(|slot| &slot.postings));
+        (
+            self.resolved_postings_disk_enabled(),
+            self.reserve_integrity(active..self.segments.len(), needed),
+        )
+    }
+
     /// Lot M2 publish support: the flush budget a generation rotates at
     /// (summed slot-builder bytes), resolved exactly like
     /// [`Self::maybe_flush_by_budget`] resolves it.
@@ -999,9 +1012,7 @@ mod tests {
         index: &DocumentIndex,
         tag: &str,
     ) -> (Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>) {
-        let dir = std::env::temp_dir().join(format!("surch-t-seal-{}-{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp persist dir");
+        let dir = crate::test_scratch::Scratch::new(tag);
         let cache = SegmentPersistCache::default();
         let mut next_id = 1u64;
         let (persisted, _) = index
@@ -1018,7 +1029,6 @@ mod tests {
             .subfields
             .as_ref()
             .map(|p| std::fs::read(dir.join(&p.name)).expect("read .sub"));
-        let _ = std::fs::remove_dir_all(&dir);
         (seg, pst, sub)
     }
 

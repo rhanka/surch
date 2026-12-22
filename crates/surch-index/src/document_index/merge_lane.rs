@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::integrity_budget::IntegrityShare;
 use super::{
     merge_field_stats, merge_live_docs, merge_subfield_values, merge_term_dictionaries_filtered,
     tracing_log_segment_merge, DocumentIndex, LiveDocsBitset, MergeError, MergeResult, MergeRetry,
@@ -51,7 +52,7 @@ pub struct MergePlan {
     doc_base: u32,
     doc_end: u32,
     pending: Arc<LiveDocsBitset>,
-    p2_integrity_budget: u64,
+    integrity: IntegrityShare,
     disk_enabled: bool,
     layout_epoch: u64,
 }
@@ -114,7 +115,7 @@ impl MergePlan {
         let (terms, term_stats) = merge_term_dictionaries_filtered(
             &dictionaries,
             self.disk_enabled,
-            self.p2_integrity_budget,
+            self.integrity.max_bytes(),
             purged.then_some((
                 doc_base,
                 doc_end - doc_base,
@@ -210,7 +211,7 @@ impl DocumentIndex {
             doc_base,
             doc_end,
             pending: Arc::clone(&self.pending_tombstones),
-            p2_integrity_budget: self.p2_integrity_budget_excluding(start..end),
+            integrity: self.reserve_integrity(start..end, Segment::merged_integrity_bound(run)),
             disk_enabled: self.resolved_postings_disk_enabled(),
             layout_epoch: self.layout_epoch,
         })
@@ -219,6 +220,17 @@ impl DocumentIndex {
     /// The next merge the policy asks for, if any. The error of the last
     /// failed merge while its retry is not due.
     pub fn plan_merge(&self, scope: MergeScope) -> MergeResult<Option<MergePlan>> {
+        self.merge_run_due(scope)?
+            .map(|(start, end)| self.plan_run(start, end))
+            .transpose()
+    }
+
+    /// Whether [`Self::plan_merge`] has one to plan. Reserves nothing.
+    pub fn merge_due(&self, scope: MergeScope) -> MergeResult<bool> {
+        Ok(self.merge_run_due(scope)?.is_some())
+    }
+
+    fn merge_run_due(&self, scope: MergeScope) -> MergeResult<Option<(usize, usize)>> {
         if let Some(retry) = &self.merge_retry {
             if retry.deferred() || self.merge_fanin_due() < 2 {
                 return Err(retry.error.clone());
@@ -230,12 +242,10 @@ impl DocumentIndex {
             None => self.small_run_due(),
             Some(_) => None,
         };
-        let run = match scope {
+        Ok(match scope {
             MergeScope::Small => small,
             MergeScope::All => small.or_else(|| self.tiered_run_due()),
-        };
-        run.map(|(start, end)| self.plan_run(start, end))
-            .transpose()
+        })
     }
 
     /// The next collapse of small segments among those at or past document

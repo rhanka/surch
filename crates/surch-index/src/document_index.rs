@@ -523,6 +523,7 @@ use subfield_segment::SubfieldSegment;
 
 pub mod batch;
 pub mod generation;
+pub mod integrity_budget;
 pub mod merge_lane;
 mod persist;
 pub mod prefix_layers;
@@ -708,6 +709,8 @@ pub struct DocumentIndex {
     /// include it so a delete-only batch — which touches no term dictionary
     /// and no segment count — still invalidates the snapshot.
     pub(super) tombstone_epoch: u64,
+    /// What the builds in progress may add to the resident integrity proofs.
+    integrity_ledger: Arc<integrity_budget::IntegrityLedger>,
     #[cfg(test)]
     p2_integrity_max_bytes_override: Option<u64>,
 }
@@ -1337,6 +1340,7 @@ impl Default for DocumentIndex {
             pending_tombstones: Arc::default(),
             has_tombstones: false,
             tombstone_epoch: 0,
+            integrity_ledger: Arc::default(),
             #[cfg(test)]
             p2_integrity_max_bytes_override: None,
         }
@@ -2564,7 +2568,8 @@ impl DocumentIndex {
 
     /// Réserve au segment reconstruit la part encore libre du plafond P3
     /// global. Les segments remplacés sont exclus : leurs digests tombent au
-    /// moment où le nouveau dictionnaire atomique prend leur place.
+    /// moment où le nouveau dictionnaire atomique prend leur place. Ce que les
+    /// constructions en cours ont réservé n'est plus libre.
     fn p2_integrity_budget_excluding(&self, excluded: std::ops::Range<usize>) -> u64 {
         let used = self
             .segments
@@ -2573,7 +2578,9 @@ impl DocumentIndex {
             .filter(|(index, _)| !excluded.contains(index))
             .map(|(_, segment)| segment.terms.p2_integrity_metrics().integrity_bytes)
             .fold(0u64, u64::saturating_add);
-        self.p2_integrity_max_bytes().saturating_sub(used)
+        self.p2_integrity_max_bytes()
+            .saturating_sub(used)
+            .saturating_sub(self.integrity_ledger.reserved())
     }
 
     #[cfg(test)]
