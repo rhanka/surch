@@ -242,10 +242,10 @@ Design authority: `.design-review.md` (merged design = `.design-fable.md` skelet
 
 ### M0 checklist
 
-- [x] Minimal `#[doc(hidden)]` spike visibility hooks (`PostingsBuilder::term_count`, `PostingsBuilder::merge_and_build_for_spike`, `document_index::spike_hooks`, `state::spike_hooks`) with zero production behaviour change.
+- [x] Minimal `#[doc(hidden)]` spike visibility hooks (`PostingsBuilder::term_count`, `PostingsBuilder::merge_and_build_for_spike`, `document_index::spike_hooks`, `state::spike_hooks`) with zero production behaviour change. Removed with the spike binary.
 - [x] `bulk_bench` generic modes G1–G6 (`--mode g1|g2|g3|g4|g5|g6|all`) preserving default `--mode throughput`.
 - [x] `bulk_bench` real-HTTP client-timeout harness (`--mode http-timeout`, loopback axum server, configurable `--timeout-ms 10000` and `--max-tries 3`, retry/drop accounting, refresh + exact `_count` check on 0 loss).
-- [x] Throwaway spike binary `crates/surch-api/src/bin/ingest_spike.rs` implementing S1–S6 with `--scale smoke|full`, JSONL output (`name`, `params`, `docs_per_s`, `us_per_doc`, `wall_s`, `cpu_s`, `peak_rss_kib`), compact in-memory key generators (zero disk preload for 29 M ids).
+- [x] Throwaway spike binary `crates/surch-api/src/bin/ingest_spike.rs` implementing S1–S6 with `--scale smoke|full`, JSONL output (`name`, `params`, `docs_per_s`, `us_per_doc`, `wall_s`, `cpu_s`, `peak_rss_kib`), compact in-memory key generators (zero disk preload for 29 M ids). Removed before the merge to `main`; commit `254f226` holds it.
 - [x] Dataprep `_count` / `_refresh` finding recorded (from `.design-facts.md` addendum, verified in matchID code):
   - The dataprep never calls `_count`, `_refresh`, or `_flush` during ingestion — only `_bulk` (op `index`, explicit `_id`) plus index delete/create at start; mapping sets `refresh_interval: 30s`.
   - The bench produces the final `_count` after the recipe ends by calling `POST /deces/_refresh` (Lot C: 61.7 s, Lot B: 54.7 s vs a few seconds on ES), then `GET _count`, then `_flush` before snapshot. During ingestion it probes `_count` without refresh at most once per 60 s.
@@ -297,10 +297,10 @@ Design authority: `.design-review.md` (merged design = `.design-fable.md` skelet
   - Merge-on-publish respects `SURCH_MERGE_MAX_DOCS`; only the segment fan-out limit overrides it, one adjacent pair at a time. Behind larger segments the collapse waits for the merge fan-in.
   - `index_field_has_values` reads the pending slot and the published statistics under one guard and does not publish.
   - Corruption fixed, present since `cda116c` (M2 build): after a reopen, a scroll fold or a densify, the next commit could write prefix postings out of order, and the index then refused to open. Regression test: `prefixes_written_after_a_reopen_survive_the_next_one`.
-  - Ingestion: batches are grouped by field outside the lock (`document_index/batch.rs`) and merged field by field under it; dictionary fields are encoded in parallel at the seal, with the same bytes. Both run on a dedicated pool of 8 threads (`in_lock_pool`).
+  - Ingestion: batches are grouped by field outside the lock (`document_index/batch.rs`) and merged field by field under it; dictionary fields are encoded in parallel at the seal, with the same bytes. Both run on a dedicated pool of at most 8 threads (`index_build_pool`).
   - `idmap_disk`: with an unreadable id-map file, aggregations answer again byte for byte as before the fault. These are the original assertions of `d940878`; `48d171f` had replaced them by an expected 500 because dead documents forced the `_source` path.
 - [x] Verification of the fix pass (VM, Rust 1.91.1): `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test -p surch-index` and `cargo test -p surch-api` pass.
-- [ ] Gate (`bulk_bench`, production env): NOT MET on peak RSS and publish hold. PRO2-L VM, 32 vCPU, no other load, dataprep, 1 M docs, one run per cell by the conductor, exact counts; the long run on the final binary decides:
+- [ ] Gate (`bulk_bench`, production env): NOT MET. Peak RSS is 1.06–1.14× Lot C (gate: ≤ 1×) and a publish holds the lock 0.4–0.6 s on average (gate: p99 ≤ 10 ms). The seal leaves the lock in M3. Merging to `main` despite these two is for the owner to decide; not decided yet. PRO2-L VM, 32 vCPU, no other load, dataprep, 1 M docs, one run per cell by the conductor, exact counts; the long run on the final binary decides:
 
   | cell | Lot C docs/s | M2 docs/s | ratio | peak RSS MiB (Lot C / M2) | ratio | max hold ms (Lot C / M2) |
   |---|---|---|---|---|---|---|
@@ -312,21 +312,21 @@ Design authority: `.design-review.md` (merged design = `.design-fable.md` skelet
   | 30 writers, 10 | 8458 | 25712 | 3.04 | 2234 / 2552 | 1.14 | 1494 / 544 |
 
   - Throughput ≥ 0.95×: met in every cell.
-  - Peak RSS ≤ Lot C: NOT MET, 1.06–1.14×. Cause: `bulk_bench` runs on glibc malloc, which keeps freed memory in one arena per allocating thread, and M2 allocates slot and seal memory from many threads (`batch.rs`, `postings.rs`, both through `in_lock_pool`). With `MALLOC_ARENA_MAX=8`, 1 M docs, 8 writers, one run each: Lot C 1708 MiB, M2 1629 MiB (0.95×), docs/s 5944 against 12418. The server uses jemalloc (`surch-api/src/main.rs:11`): its peak RSS is not measured.
+  - Peak RSS ≤ Lot C: NOT MET, 1.06–1.14×. Cause: `bulk_bench` runs on glibc malloc, which keeps freed memory in one arena per allocating thread, and M2 allocates slot and seal memory from many threads (`batch.rs`, `postings.rs`, both through `index_build_pool`). With `MALLOC_ARENA_MAX=8`, 1 M docs, 8 writers, one run each: Lot C 1708 MiB, M2 1629 MiB (0.95×), docs/s 5944 against 12418. The server uses jemalloc (`surch-api/src/main.rs:11`): its peak RSS is not measured.
   - Dedicated pool against the global rayon pool, two rounds, VM: 30 writers max hold 717 and 676 ms → 474 and 525 ms, peak RSS 2564 and 2625 MiB → 2505 and 2590 MiB, docs/s 24344 and 24677 → 26499 and 25090; 8 writers max hold 650 and 701 ms → 538 and 481 ms, peak RSS 1976 and 1931 MiB → 1860 and 1896 MiB, docs/s 27022 and 25279 → 29457 and 29046. Kept.
-  - Publish hold p99 ≤ 10 ms append-only: NOT MET. A rotation seals 256 MiB inline under the store lock (`publish_generation` in `surch-api/src/state.rs`, `seal_generation`): mean 406–562 ms, max 745 ms, about 98 % of it in the seal; replay takes 7–12 ms. The seal leaves the lock with M4. Small read-triggered publishes: mean 46 ms, p99 86 ms, measured on the workstation before the change that makes the collapse wait for the fan-in; not measured since.
+  - Publish hold p99 ≤ 10 ms append-only: NOT MET. A rotation seals 256 MiB inline under the store lock (`publish_generation` in `surch-api/src/state.rs`, `seal_generation`): mean 406–562 ms, max 745 ms, about 98 % of it in the seal; replay takes 7–12 ms. The seal leaves the lock in M3 (background seal lane); merges and densify in M4. Small read-triggered publishes: mean 46 ms, p99 86 ms, measured on the workstation before the change that makes the collapse wait for the fan-in; not measured since.
   - Publish hold on G2 ≤ 50 ms: not covered, the run triggers no publish.
   - Read-after-write ≤ 0.5× Lot C: unknown, no Lot C binary with the raw mode was built. M2 search p50 54.7 ms, p99 178 ms on the loaded workstation.
 - [x] G1 memory: with one published dead document `index_covers_live_documents` (`surch-api/src/state.rs`) declined, and `run_doc_values_aggregations` (`search_doc_values_aggs.rs:341`, `:374`) then read every matched `_source` at once, for each search. 500k docs, 30 writers, 16 searchers, one run each on the VM: peak RSS 45.5 GiB before the fix (`c7338d7`), 6.2 GiB after; wall 129 s against 33 s; search p99 1908 ms against 6 ms. Max publish hold stays at 1.6 s, with a seal of 85 ms at most: the rest is the inline merge and the replay, not broken down.
 
 ### Full-scale run commands (32-core host, disk budget < 25 GB)
 
-Release build (keep `$PWD/target/release/ingest_spike` and `$PWD/target/release/bulk_bench`):
+Release build (keep `$PWD/target/release/bulk_bench`):
 
 ```bash
 mkdir -p .tmp/m0-data
 RUSTUP_TOOLCHAIN=1.91.1 CARGO_TARGET_DIR=$PWD/target TMPDIR=$PWD/.tmp \
-  cargo build --release -p surch-api --bin bulk_bench --bin ingest_spike
+  cargo build --release -p surch-api --bin bulk_bench
 ```
 
 Common production environment for all runs:
@@ -343,27 +343,7 @@ export SURCH_MERGE_FANIN=8
 export SURCH_ELASTIC_PRODUCT_COMPAT=1
 ```
 
-Spike sub-benches S1–S6 (run one sub-bench per command to isolate `VmHWM` peak RSS cleanly; S1 and S5 use in-memory compact `u64` sort buffers (~232 MB transient for 29 M ids) and zero disk; S4 writes temporary disk segments under `.tmp/m0-data/spike-tmp` (~2.1 GB for 7 M docs) and removes them on exit):
-
-```bash
-# S1: sequencer-only on 1M / 10M / 29M hash-shaped ids, 1/8/30 threads, pre_resolve false/true
-/usr/bin/time -v ./target/release/ingest_spike --scale full --sub S1 --data-dir .tmp/m0-data
-
-# S2: slot insertion scaling P in {1, 2, 4, 8}
-/usr/bin/time -v ./target/release/ingest_spike --scale full --sub S2 --data-dir .tmp/m0-data
-
-# S3: seal throughput of one 256 MiB generation from P in {1, 4, 8} builders
-/usr/bin/time -v ./target/release/ingest_spike --scale full --sub S3 --disk 1 --data-dir .tmp/m0-data
-
-# S4: merge throughput (fan-in-8 generation merge + one 7M-cap merge on one lane)
-/usr/bin/time -v ./target/release/ingest_spike --scale full --sub S4 --disk 1 --data-dir .tmp/m0-data
-
-# S5: merge_forward_fst rebuild at 29M hash ids and 29M UUID ids (wall time + extra RSS)
-/usr/bin/time -v ./target/release/ingest_spike --scale full --sub S5 --data-dir .tmp/m0-data
-
-# S6: end-to-end prepare -> sequencer -> insert -> rotate -> seal (no publish/merge)
-/usr/bin/time -v ./target/release/ingest_spike --scale full --sub S6 --disk 1 --data-dir .tmp/m0-data
-```
+Spike sub-benches S1–S6: the throwaway `ingest_spike` binary is no longer in the tree. To run them again, check out commit `254f226`, which holds it, in a separate worktree, build `--bin ingest_spike` there, and run one sub-bench per process with the environment above: `ingest_spike --scale full --sub S1 --data-dir .tmp/m0-data` (S1 to S6, with `--disk 1` for S3, S4 and S6). S4 writes about 2.1 GB of temporary segments and removes them on exit.
 
 Lot C `bulk_bench` baselines (throughput + G1–G6 + HTTP client-timeout harness; delete `.tmp/m0-data` between runs if disk is tight; total peak disk < 5 GB per command):
 
