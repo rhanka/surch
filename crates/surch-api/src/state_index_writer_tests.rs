@@ -2230,7 +2230,7 @@ fn chunks_are_bounded_in_documents_and_bytes() {
         updates(bound),
         vec![delete_op("a"); 500],
     ];
-    assert_eq!(lengths(mixed.concat()), [1_024, 104]);
+    assert_eq!(lengths(mixed.concat()), [1_024, bound - 24]);
 
     let app = new_app();
     let results = app.apply_document_writes(huge);
