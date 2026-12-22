@@ -3826,6 +3826,8 @@ struct InMemoryIndex {
     /// How many of `published_layers` a scroll has pinned. They are not merged
     /// with later ones: the scroll would keep the replaced copy in memory.
     pinned_layers: std::sync::atomic::AtomicUsize,
+    /// How many of them a fold in progress reads.
+    fold_pin: fold_lane::FoldPin,
     /// What the open scrolls read.
     scroll_pins: fold_lane::ScrollPins,
     /// In the view of a scroll: keeps what it reads as it is.
@@ -4209,6 +4211,7 @@ impl InMemoryIndex {
             dense: Arc::default(),
             published_layers: Vec::new(),
             pinned_layers: std::sync::atomic::AtomicUsize::new(0),
+            fold_pin: Default::default(),
             scroll_pins: Default::default(),
             _scroll_pin: None,
             folded_below: 0,
@@ -4374,6 +4377,7 @@ impl InMemoryIndex {
             dense: self.dense.clone(),
             published_layers: self.published_layers.clone(),
             pinned_layers: std::sync::atomic::AtomicUsize::new(0),
+            fold_pin: Default::default(),
             scroll_pins: Default::default(),
             _scroll_pin: Some(self.scroll_pins.pin(self)),
             folded_below: self.folded_below,

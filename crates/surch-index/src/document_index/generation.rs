@@ -562,9 +562,8 @@ pub(super) fn merge_prefixes(target: &mut PrefixMap, other: &PrefixMap) {
 /// production behaviour is unchanged until a lot wires the explicit mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TombstoneMode {
-    /// Current behaviour: infer the branch per segment from `Arc` strong /
-    /// weak counts (active-private → in-place `live_docs`, otherwise the
-    /// `pending_tombstones` overlay).
+    /// In place in the `live_docs` of the active segment when nobody else owns
+    /// it (`Arc::get_mut`), otherwise in the `pending_tombstones` overlay.
     Inferred,
     /// Published index: every segment is sealed and possibly scroll-shared
     /// or persisted, so every target enters the `pending_tombstones`

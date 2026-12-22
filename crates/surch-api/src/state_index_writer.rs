@@ -871,7 +871,8 @@ impl IndexWriter {
     /// again. The caller holds the gate exclusively.
     pub(super) fn close(&self) {
         self.gate.lock().closed = true;
-        for lane in [&self.merges, &self.folds, &self.tier_merges] {
+        let merges = [&self.merges, &self.small_merges];
+        for lane in merges.into_iter().chain([&self.folds, &self.tier_merges]) {
             lane.cancel();
         }
         self.refresh.notify_published();
@@ -2176,7 +2177,7 @@ impl AppState {
         // The queue lets one publish run at a time. A fold or a merge may still
         // take the layers seen here away: the install checks.
         let Some((layers, pinned, mut prefixes)) = self.with_view(index, writer, |data| {
-            let pinned = data.pinned_layers.load(Ordering::Relaxed);
+            let pinned = data.pinned_layers();
             let prefixes = sealed.plan_prefix_join(data);
             (data.published_layers.clone(), pinned, prefixes)
         }) else {
@@ -2514,7 +2515,7 @@ impl InMemoryIndex {
             };
             let mut sealed = seal(frozen, self.index.generation_seal_params());
             writer.replay(std::mem::take(&mut sealed.ops));
-            let pinned = *self.pinned_layers.get_mut();
+            let pinned = self.pinned_layers();
             let layers = join_layers(&self.published_layers, pinned, &sealed.layer);
             let mut prefixes = sealed.plan_prefix_join(self);
             sealed.build_prefix_join(&mut prefixes);
@@ -2523,7 +2524,7 @@ impl InMemoryIndex {
         writer.lock_frozen().published_below = self.generation_ordinal;
         writer.rebase(self.id_base(), self.generation_ordinal);
         writer.refresh.notify_published();
-        outcome.and(self.merge_in_place())
+        outcome.and_then(|()| self.merge_in_place())
     }
 }
 
@@ -2653,6 +2654,8 @@ pub(crate) enum PausePoint {
     MergeBuild,
     MergeInstall,
     FoldInstall,
+    /// Of a merge the background lane does.
+    TierInstall,
     /// A commit has pinned what it writes, and written nothing.
     CommitWrite,
     /// Its files are written, and no manifest names them.
