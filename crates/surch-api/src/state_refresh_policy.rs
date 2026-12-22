@@ -353,60 +353,11 @@ impl AppState {
 /// indices that became idle.
 mod ticker {
     use super::*;
+    use crate::state::closing::WeakState;
 
-    /// An [`AppState`] the ticker does not keep alive.
     struct Watched {
-        store: Weak<RwLock<MemoryStore>>,
-        search_cache: Weak<RwLock<BTreeMap<String, IndexSearchCache>>>,
-        catalog: Weak<std::sync::Mutex<()>>,
-        search_executor: Weak<OnceLock<crate::search_executor::SearchExecutor>>,
-        scroll_table: Weak<ScrollTable>,
-        background: Weak<background::Background>,
-        indexing_budget: u64,
-        elastic_product_compat: bool,
-        bounded_search: bool,
-        phase_metrics: bool,
+        state: WeakState,
         due_at: u64,
-    }
-
-    impl Watched {
-        fn new(state: &AppState) -> Self {
-            Self {
-                store: Arc::downgrade(&state.store),
-                search_cache: Arc::downgrade(&state.search_cache),
-                catalog: Arc::downgrade(&state.catalog),
-                search_executor: Arc::downgrade(&state.search_executor),
-                scroll_table: Arc::downgrade(&state.scroll_table),
-                background: Arc::downgrade(&state.background),
-                indexing_budget: state.indexing_budget,
-                elastic_product_compat: state.elastic_product_compat,
-                bounded_search: state.bounded_search,
-                phase_metrics: state.phase_metrics,
-                due_at: 0,
-            }
-        }
-
-        /// Names every field, so that a new one is not forgotten here.
-        fn upgrade(&self) -> Option<AppState> {
-            Some(AppState {
-                store: self.store.upgrade()?,
-                search_cache: self.search_cache.upgrade()?,
-                catalog: self.catalog.upgrade()?,
-                search_executor: self.search_executor.upgrade()?,
-                scroll_table: self.scroll_table.upgrade()?,
-                background: self.background.upgrade()?,
-                indexing_budget: self.indexing_budget,
-                elastic_product_compat: self.elastic_product_compat,
-                bounded_search: self.bounded_search,
-                phase_metrics: self.phase_metrics,
-                #[cfg(test)]
-                before_cache_put: None,
-                #[cfg(test)]
-                before_bulk_commit: None,
-                #[cfg(test)]
-                on_pause_point: None,
-            })
-        }
     }
 
     #[derive(Default)]
@@ -428,11 +379,11 @@ mod ticker {
         {
             let mut watched = ticker.lock();
             let store = Arc::as_ptr(&state.store);
-            match watched.iter_mut().find(|w| w.store.as_ptr() == store) {
+            match watched.iter_mut().find(|w| w.state.store.as_ptr() == store) {
                 Some(known) => known.due_at = known.due_at.min(due_at),
                 None => watched.push(Watched {
+                    state: WeakState::new(state).without_hooks(),
                     due_at,
-                    ..Watched::new(state)
                 }),
             }
         }
@@ -459,17 +410,20 @@ mod ticker {
             let mut watched = self.lock();
             loop {
                 let now = now_ms();
-                watched.retain(|watched| watched.store.strong_count() > 0);
+                watched.retain(|watched| watched.state.store.strong_count() > 0);
                 let due = watched.iter_mut().find(|watched| watched.due_at <= now);
                 if let Some(due) = due {
                     // Looked at again after the pass, or when a setting
                     // changes.
                     due.due_at = u64::MAX;
-                    let (state, store) = (due.upgrade(), due.store.clone());
+                    let weak = due.state.clone();
                     drop(watched);
+                    let state = weak.enter(&Weak::new());
                     let next = state.and_then(|state| state.look_after_indices());
                     watched = self.lock();
-                    let known = watched.iter_mut().find(|w| w.store.ptr_eq(&store));
+                    let known = watched
+                        .iter_mut()
+                        .find(|w| w.state.store.ptr_eq(&weak.store));
                     if let (Some(known), Some(next)) = (known, next) {
                         known.due_at = known.due_at.min(now_ms().saturating_add(next.max(1)));
                     }

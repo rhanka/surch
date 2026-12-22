@@ -7,6 +7,7 @@
 //!   index harms nobody.
 //! - The memory budget of unpublished writes, and idle indices.
 //! - The disk reserved by small indices, and a full disk.
+//! - Closing a state whatever its background work does.
 
 use super::*;
 use crate::state::background::{Background, Progress};
@@ -787,4 +788,88 @@ fn a_full_disk_refuses_writes_and_loses_none() {
     check(&app);
     drop((app, writer));
     check(&root.open());
+}
+
+// --- Closing ----------------------------------------------------------------
+
+/// A state is dropped while its seals, folds, merges and syncs are due, and its
+/// directory is opened again at once: nothing holds it any more, and what was
+/// committed is there.
+#[test]
+fn a_closed_state_gives_its_directory_back() {
+    let root = DataRoot::new();
+    let mut committed = 0;
+    for round in 0..40 {
+        let app = AppState {
+            background: Background::with_limits([1 + round % 2, 1, 1]),
+            ..root.open()
+        };
+        if round == 0 {
+            create_docs(&app);
+        }
+        assert_eq!(app.count(DOCS), committed, "round {round}");
+        app.set_postings_disk_enabled(DOCS, true);
+        app.set_densify_budget_docs_override(DOCS, Some(1));
+        app.set_merge_fanin_override(DOCS, 2);
+        let writer = app.writer_of(DOCS).unwrap();
+        for batch in 0..4 {
+            let first = round * 80 + batch * 20;
+            app.apply_document_writes(numbered(first..first + 20));
+            rotate(&app, DOCS);
+            if batch == round % 4 {
+                app.refresh_index(DOCS).unwrap();
+                committed += 20 * (batch as u64 + 1);
+            }
+        }
+        // Not committed: closing loses them, as it always did.
+        for batch in 0..4 {
+            let first = 1_000_000 + batch * 20;
+            app.apply_document_writes(numbered(first..first + 20));
+            rotate(&app, DOCS);
+        }
+        std::thread::sleep(Duration::from_micros(round as u64 % 8 * 500));
+        let (store, old) = (Arc::downgrade(&app.store), Arc::downgrade(&writer));
+        drop(writer);
+        drop(app);
+        assert_eq!((store.strong_count(), old.strong_count()), (0, 0));
+    }
+    // The last batches of each round went the same way, but for those a commit
+    // took: the ids of a round are its own.
+    assert_eq!(root.open().count(DOCS), committed);
+}
+
+/// The last handle waits for the piece of work in progress, and the work queued
+/// behind it never starts.
+#[test]
+fn closing_waits_for_the_work_in_progress() {
+    let root = DataRoot::new();
+    let (app, pause) = pause_app(
+        AppState {
+            background: Background::with_limits([1, 1, 1]),
+            ..root.open()
+        },
+        PausePoint::Seal,
+    );
+    app.apply_document_writes(vec![old_version("first")]);
+    rotate(&app, DOCS);
+    pause.reached.recv().unwrap();
+    create(&app, "other");
+    put(&app, "other", 0..10);
+    rotate(&app, "other");
+    let (other, background) = (app.clone(), Arc::clone(&app.background));
+    let closing = std::thread::spawn(move || drop(app));
+    // Not the last one.
+    closing.join().unwrap();
+    let writer = Arc::downgrade(&other.writer_of("other").unwrap());
+    let closing = std::thread::spawn(move || drop(other));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!closing.is_finished(), "it did not wait");
+    pause.resume.send(()).unwrap();
+    closing.join().unwrap();
+    assert_eq!(writer.strong_count(), 0);
+    assert_eq!(root.open().index_names().len(), 2);
+    // The thread goes on for the other states.
+    let (done, finished) = mpsc::channel();
+    background.submit(Class::Short, Box::new(move || done.send(()).unwrap()));
+    finished.recv_timeout(Duration::from_secs(30)).unwrap();
 }

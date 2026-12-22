@@ -19,11 +19,15 @@
 //!
 //! What a job takes for a moment, as the store lock, it still waits for.
 //!
+//! A job keeps neither the state nor the writer of its index alive: see
+//! [`super::closing`].
+//!
 //! A thread is started when a job finds none free, and ends after a while
 //! without work.
 
-use std::sync::{Condvar, MutexGuard, OnceLock};
+use std::sync::{Condvar, MutexGuard, OnceLock, Weak};
 
+use super::closing::WeakState;
 use super::index_writer::IndexWriter;
 use super::merge_lane::Lane;
 use super::*;
@@ -182,9 +186,10 @@ pub(super) type LaneWork =
 /// running, or left with who has the turn.
 #[derive(Clone)]
 struct LaneJob {
-    state: AppState,
+    background: Arc<Background>,
+    state: WeakState,
     index: String,
-    writer: Arc<IndexWriter>,
+    writer: Weak<IndexWriter>,
     lane: fn(&IndexWriter) -> &Lane,
     work: LaneWork,
     /// The class it starts in.
@@ -204,9 +209,10 @@ impl AppState {
     ) {
         if lane(writer).claim_work() {
             let job = LaneJob {
-                state: self.clone(),
+                background: Arc::clone(&self.background),
+                state: WeakState::new(self),
                 index: index.to_owned(),
-                writer: Arc::clone(writer),
+                writer: Arc::downgrade(writer),
                 lane,
                 work,
                 class,
@@ -218,14 +224,20 @@ impl AppState {
 
 impl LaneJob {
     fn submit(self, class: Class) {
-        let background = Arc::clone(&self.state.background);
+        let background = Arc::clone(&self.background);
         background.submit(class, Box::new(move || self.run(class)));
     }
 
     fn run(self, class: Class) {
-        let lane = (self.lane)(&self.writer);
+        let Some(state) = self.state.enter(&self.writer) else {
+            return;
+        };
+        let Some(writer) = self.writer.upgrade() else {
+            return;
+        };
+        let lane = (self.lane)(&writer);
         lane.work_starts();
-        let work = || (self.work)(&self.state, &self.index, &self.writer, class);
+        let work = || (self.work)(&state, &self.index, &writer, class);
         let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
         lane.work_pauses();
         match done {
@@ -238,7 +250,7 @@ impl LaneJob {
                 return;
             }
             Ok(Ok(Progress::Done)) => {}
-            Ok(Err(error)) => self.state.log_deferred(&self.index, Err(error)),
+            Ok(Err(error)) => state.log_deferred(&self.index, Err(error)),
             Err(_) => {
                 // Nothing was installed: the index stays as it is.
                 tracing::error!(index = %self.index, "background work on an index panicked");

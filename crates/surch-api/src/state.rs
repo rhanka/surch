@@ -2029,6 +2029,8 @@ pub use write_history::DocumentRevision;
 use write_history::WriteHistory;
 #[path = "state_background.rs"]
 mod background;
+#[path = "state_closing.rs"]
+mod closing;
 #[path = "state_commit.rs"]
 mod commit;
 pub(crate) use commit::IdMapsKey;
@@ -2569,6 +2571,8 @@ pub(crate) struct IndexGaugeSnapshot {
 /// Shared in-memory API state used by API handlers.
 #[derive(Clone)]
 pub struct AppState {
+    /// See [`closing`]. First, to be dropped first.
+    ownership: closing::Ownership,
     #[cfg(test)]
     pub(crate) before_cache_put: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
@@ -2599,6 +2603,7 @@ pub struct AppState {
 impl Default for AppState {
     fn default() -> Self {
         Self {
+            ownership: closing::Ownership::new(),
             store: Arc::default(),
             catalog: Arc::default(),
             search_cache: Arc::default(),
