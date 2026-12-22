@@ -33,6 +33,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Condvar, MutexGuard, RwLockReadGuard, RwLockWriteGuard};
 
 use super::id_layers::{IdEntry, IdLayer, IdLayerBuilder};
+use super::merge_lane::{Hold, Lane};
 use super::write_history::{HistoryOp, HistoryOpKind, HistoryView};
 use super::*;
 use surch_index::document_index::generation::{
@@ -657,6 +658,8 @@ pub(super) struct IndexWriter {
     /// Set with a forced flush budget: a write that fills a generation returns
     /// once it is published. Keeps forced layouts deterministic.
     publish_inline: AtomicBool,
+    /// Segment merges of the published view.
+    pub(super) merges: Lane,
 }
 
 impl std::fmt::Debug for IndexWriter {
@@ -688,6 +691,7 @@ impl IndexWriter {
             acknowledged: AtomicU64::new(0),
             flush_budget: AtomicU64::new(flush_budget.unwrap_or(NO_BUDGET)),
             publish_inline: AtomicBool::new(false),
+            merges: Lane::default(),
         }
     }
 
@@ -781,6 +785,22 @@ impl IndexWriter {
     /// again. The caller holds the gate exclusively.
     pub(super) fn close(&self) {
         self.gate.lock().closed = true;
+        self.merges.cancel();
+    }
+
+    pub(super) fn publishes_inline(&self) -> bool {
+        self.publish_inline.load(Ordering::Relaxed)
+    }
+
+    /// The published view this writer publishes to, if it is still the one of
+    /// `index`.
+    pub(super) fn view_mut<'a>(
+        self: &Arc<Self>,
+        store: &'a mut MemoryStore,
+        index: &str,
+    ) -> Option<&'a mut InMemoryIndex> {
+        let data = store.indices.get_mut(index)?;
+        Arc::ptr_eq(&data.writer, self).then_some(data)
     }
 
     /// Start a generation on top of the published view. `false` when the view
@@ -1629,7 +1649,7 @@ impl AppState {
 
     /// Run `read` on the published view `writer` publishes to, if it is still
     /// the one of `index`.
-    fn with_view<R>(
+    pub(super) fn with_view<R>(
         &self,
         index: &str,
         writer: &Arc<IndexWriter>,
@@ -1831,7 +1851,7 @@ impl AppState {
     }
 
     /// The store lock for a change readers must see at once.
-    fn publish_lock(&self) -> StoreWrite<'_> {
+    pub(super) fn publish_lock(&self) -> StoreWrite<'_> {
         StoreWrite {
             store: self
                 .store
@@ -1866,7 +1886,7 @@ impl AppState {
             let relieved = |queue: &FrozenQueue| queue.entries.len() < MAX_FROZEN;
             self.log_deferred(index, self.drain_until(index, writer, relieved));
         };
-        if writer.publish_inline.load(Ordering::Relaxed) {
+        if writer.publishes_inline() {
             // Also waits for a generation another write just rotated.
             let through = through.unwrap_or_else(|| {
                 let queue = writer.lock_frozen();
@@ -1875,12 +1895,13 @@ impl AppState {
             self.log_deferred(index, self.drain_through(index, writer, through));
         } else if through.is_some() {
             self.start_lane(index, writer);
+            self.wait_for_lagging_merges(index, writer);
         }
     }
 
     /// The segments are installed and the state is consistent whatever the
     /// merge or the fold did: report the failure apart from the writes.
-    fn log_deferred(&self, index: &str, result: Result<(), RefreshError>) {
+    pub(super) fn log_deferred(&self, index: &str, result: Result<(), RefreshError>) {
         if let Err(error) = result {
             tracing::warn!(%index, %error, "bulk compaction deferred");
         }
@@ -1941,6 +1962,10 @@ impl AppState {
             outcome = outcome.and(self.run_step(index, writer, step));
             queue = writer.lock_frozen();
         }
+        drop(queue);
+        if writer.publishes_inline() {
+            outcome = outcome.and(self.settle_merges(index, writer));
+        }
         outcome
     }
 
@@ -1955,7 +1980,7 @@ impl AppState {
         match step {
             Step::Seal(generation, frozen) => {
                 #[cfg(test)]
-                self.pause_point(PausePoint::BeforeSeal);
+                self.pause_point(PausePoint::Seal);
                 let params =
                     self.with_view(index, writer, |data| data.index.generation_seal_params());
                 // An index deleted meanwhile: the result is dropped.
@@ -1970,11 +1995,17 @@ impl AppState {
             }
             Step::Publish(generation, sealed) => {
                 #[cfg(test)]
-                self.pause_point(PausePoint::BeforePublish);
+                self.pause_point(PausePoint::Publish);
                 outcome = self.publish_sealed(index, writer, sealed);
                 let mut queue = writer.lock_frozen();
                 queue.entries.pop_front();
                 queue.published_below = generation + 1;
+                drop(queue);
+                writer.frozen_changed.notify_all();
+                if !writer.publishes_inline() {
+                    self.start_merges(index, writer);
+                }
+                return outcome;
             }
         }
         writer.frozen_changed.notify_all();
@@ -2002,16 +2033,11 @@ impl AppState {
         let compacted = compact_layers(&layers, pinned, &sealed.layer);
         let mut store = self.publish_lock();
         let hold = Instant::now();
-        let Some(data) = store
-            .indices
-            .get_mut(index)
-            .filter(|data| Arc::ptr_eq(&data.writer, writer))
-        else {
+        let Some(data) = writer.view_mut(&mut store, index) else {
             return Ok(());
         };
-        let result = data
-            .install_generation(sealed, compacted)
-            .and_then(|()| data.maybe_densify_by_budget());
+        data.install_generation(sealed, compacted);
+        let result = data.maybe_densify_by_budget();
         let (base, published_below) = (data.id_base(), data.generation_ordinal);
         drop(store);
         let held = hold.elapsed();
@@ -2032,7 +2058,8 @@ impl AppState {
             return Ok(());
         }
         let through = writer.freeze(&mut writer.lock_seq());
-        self.drain_through(index, &writer, through)
+        let published = self.drain_through(index, &writer, through);
+        published.and(self.settle_merges(index, &writer))
     }
 
     /// The store lock for an administrative operation on `indices`: no write
@@ -2063,7 +2090,17 @@ impl AppState {
         AdminWrite {
             store,
             _gates: gates,
+            _holds: Vec::new(),
         }
+    }
+
+    /// [`Self::admin_write`] for an operation that commits `index`. What it
+    /// waits for, it waits for before writes are held up.
+    pub(super) fn commit_write(&self, index: &str) -> AdminWrite<'_> {
+        let hold = self.settle_for_commit(index);
+        let mut write = self.admin_write([index]);
+        write._holds.extend(hold);
+        write
     }
 }
 
@@ -2071,6 +2108,7 @@ impl AppState {
 pub(super) struct AdminWrite<'a> {
     store: StoreWrite<'a>,
     _gates: Vec<ExclusiveGate>,
+    _holds: Vec<Hold>,
 }
 
 impl std::ops::Deref for AdminWrite<'_> {
@@ -2192,7 +2230,6 @@ impl InMemoryIndex {
         }
         let writer = Arc::clone(&self.writer);
         writer.freeze(&mut writer.lock_seq());
-        let mut outcome = Ok(());
         loop {
             let Some(entry) = writer.lock_frozen().entries.pop_front() else {
                 break;
@@ -2204,11 +2241,11 @@ impl InMemoryIndex {
             writer.replay(std::mem::take(&mut sealed.ops));
             let pinned = *self.pinned_layers.get_mut();
             let compacted = compact_layers(&self.published_layers, pinned, &sealed.layer);
-            outcome = outcome.and(self.install_generation(sealed, compacted));
+            self.install_generation(sealed, compacted);
         }
         writer.lock_frozen().published_below = self.generation_ordinal;
         writer.rebase(self.id_base(), self.generation_ordinal);
-        outcome
+        self.merge_in_place()
     }
 }
 
@@ -2332,17 +2369,19 @@ mod tests;
 
 // --- Test hooks -----------------------------------------------------------
 
-/// Where a test can hold the thread that seals and publishes.
+/// Steps a test can hold a thread before.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PausePoint {
-    BeforeSeal,
-    BeforePublish,
+    Seal,
+    Publish,
+    MergeBuild,
+    MergeInstall,
 }
 
 #[cfg(test)]
 impl AppState {
-    fn pause_point(&self, point: PausePoint) {
+    pub(super) fn pause_point(&self, point: PausePoint) {
         if let Some(hook) = &self.on_pause_point {
             hook(point);
         }

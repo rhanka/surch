@@ -2784,14 +2784,13 @@ pub(crate) fn merge_term_dictionaries(
     disk_enabled: bool,
     p2_integrity_max_bytes: u64,
 ) -> core::result::Result<TermDictionary, MergeError> {
-    let (dict, _) =
-        merge_term_dictionaries_filtered(
-            sources,
-            disk_enabled,
-            p2_integrity_max_bytes,
-            None,
-            &std::sync::atomic::AtomicBool::new(false),
-        )?;
+    let (dict, _) = merge_term_dictionaries_filtered(
+        sources,
+        disk_enabled,
+        p2_integrity_max_bytes,
+        None,
+        &std::sync::atomic::AtomicBool::new(false),
+    )?;
     Ok(dict)
 }
 

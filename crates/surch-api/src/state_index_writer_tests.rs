@@ -5,6 +5,8 @@
 //!   engine and a model.
 //! - **T-pause (a)(b)(c)**: overwrite and delete a document whose previous
 //!   version is in another slot, frozen and unsealed, sealed and unpublished.
+//! - **T-pause (d)**: the same while the segment that holds the previous
+//!   version is being merged (lot M4).
 //! - **T-stress**: thirty writer threads, searches, scrolls and refreshes.
 //! - Mapping evolution, and retries of a batch that did or did not finish.
 
@@ -12,6 +14,7 @@ use super::*;
 use serde_json::json;
 use std::sync::mpsc;
 use std::time::Duration;
+use surch_index::document_index::merge_lane::{MergePlan, MergeScope, MergedRun};
 
 const DOCS: &str = "docs";
 const WORDS: [&str; 6] = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"];
@@ -465,6 +468,8 @@ struct Schedule {
     /// What the view must answer once every generation below is published.
     cuts: BTreeMap<u64, Observed>,
     scrolls: Vec<(AppState, BTreeMap<String, BTreeSet<String>>)>,
+    /// A merge between two of its steps.
+    merge: Option<(MergePlan, Option<MergedRun>)>,
     mapped: usize,
     /// How often each kind of step ran.
     ran: BTreeMap<&'static str, usize>,
@@ -473,6 +478,10 @@ struct Schedule {
 impl Schedule {
     fn new(seed: u64) -> Self {
         let app = new_app();
+        // Merges run in the steps below, not in a thread of their own.
+        app.set_flush_budget_bytes_override(DOCS, None);
+        app.set_merge_fanin_override(DOCS, 2);
+        app.set_merge_floor_docs_override(DOCS, 4);
         Self {
             writer: app.writer_of(DOCS).unwrap(),
             app,
@@ -483,6 +492,7 @@ impl Schedule {
             lanes: [None, None],
             cuts: BTreeMap::new(),
             scrolls: Vec::new(),
+            merge: None,
             mapped: 0,
             ran: BTreeMap::new(),
         }
@@ -588,6 +598,35 @@ impl Schedule {
         }
     }
 
+    /// Plan, build or install a merge. Anything may run between two steps,
+    /// other merges included.
+    fn step_merge(&mut self) {
+        match self.merge.take() {
+            None => {
+                let store = self.app.store.read().unwrap();
+                let plan = store.indices[DOCS].index.plan_merge(MergeScope::All);
+                self.merge = plan.unwrap().map(|plan| (plan, None));
+            }
+            Some((plan, None)) => {
+                let merged = plan.build(&AtomicBool::new(false)).unwrap();
+                self.merge = Some((plan, Some(merged)));
+            }
+            Some((plan, Some(merged))) => {
+                let before = observe(&self.app);
+                let replaced = {
+                    let mut store = self.app.publish_lock();
+                    let data = store.indices.get_mut(DOCS).unwrap();
+                    Arc::make_mut(&mut data.index).install_merge(plan, merged)
+                };
+                assert_eq!(observe(&self.app), before, "a merge changed the view");
+                self.ran(match replaced {
+                    Some(_) => "merge",
+                    None => "refuse a merge",
+                });
+            }
+        }
+    }
+
     /// Whether a drain on this thread finds nothing to wait for.
     fn may_drain(&self) -> bool {
         let mut batches = self.batches.iter().flatten();
@@ -650,6 +689,9 @@ impl Schedule {
                 96..=97 => self.step_put_mapping(),
                 _ => self.step_scroll(),
             }
+            if self.rng.below(4) == 0 {
+                self.step_merge();
+            }
         }
         while self.batches.iter().any(Option::is_some) {
             for at in 0..self.batches.len() {
@@ -700,6 +742,8 @@ fn t_diff(seeds: std::ops::Range<u64>) {
         "refresh",
         "put mapping",
         "scroll",
+        "merge",
+        "refuse a merge",
     ] {
         assert!(ran.contains_key(step), "no schedule ran {step}");
     }
@@ -874,13 +918,106 @@ fn t_pause_background(at: PausePoint) {
 /// T-pause (b): the old version is in a frozen generation nobody sealed yet.
 #[test]
 fn t_pause_old_version_frozen_and_unsealed() {
-    t_pause_background(PausePoint::BeforeSeal);
+    t_pause_background(PausePoint::Seal);
 }
 
 /// T-pause (c): the old version is sealed and not published yet.
 #[test]
 fn t_pause_old_version_sealed_and_unpublished() {
-    t_pause_background(PausePoint::BeforePublish);
+    t_pause_background(PausePoint::Publish);
+}
+
+/// Publish what is pending, and nothing else: no merge runs on this thread.
+fn publish_only(app: &AppState) {
+    let writer = app.writer_of(DOCS).unwrap();
+    let through = writer.freeze(&mut writer.lock_seq());
+    app.drain_through(DOCS, &writer, through).unwrap();
+}
+
+fn segments(app: &AppState) -> usize {
+    app.index_segment_count(DOCS)
+}
+
+/// The old versions in two segments, whose merge is held at `at`.
+fn app_with_paused_merge(at: PausePoint) -> (AppState, Pause) {
+    let (app, pause) = paused_app(at);
+    for ids in OLD_IDS.chunks(2) {
+        app.apply_document_writes(ids.iter().copied().map(old_version).collect());
+        publish_only(&app);
+    }
+    pause.reached.recv().unwrap();
+    assert_eq!(segments(&app), 2);
+    (app, pause)
+}
+
+const MERGES_END: Duration = Duration::from_secs(30);
+
+/// T-pause (d): the old versions are in the segments being merged. They die
+/// before the merge is built, or before it is installed.
+#[test]
+fn t_pause_old_version_in_a_merging_run() {
+    for at in [PausePoint::MergeBuild, PausePoint::MergeInstall] {
+        let (app, pause) = app_with_paused_merge(at);
+        let scroll = published_view(&app);
+        let pinned = observe_hits(&scroll);
+
+        change_old_versions(&app);
+        assert_changed_realtime(&app);
+        publish_only(&app);
+        assert_changed_published(&app);
+
+        pause.resume.send(()).unwrap();
+        assert!(app.wait_for_merges(DOCS, MERGES_END));
+        assert_eq!(segments(&app), 1, "merged");
+        assert_changed_published(&app);
+        // The scroll still reads the segments the merge replaced.
+        assert_eq!(observe_hits(&scroll), pinned);
+
+        app.expunge_deletes(DOCS).unwrap();
+        assert_changed_published(&app);
+        assert_changed_after_every_fold(&app);
+        assert_eq!(observe_hits(&scroll), pinned);
+    }
+}
+
+/// A commit interrupts the merge it has waited for long enough, and the merge
+/// is done again afterwards. The next version of a document that died in the
+/// meantime is not lost either.
+#[test]
+fn a_commit_interrupts_a_long_merge() {
+    let (app, pause) = app_with_paused_merge(PausePoint::MergeBuild);
+    let writer = app.writer_of(DOCS).unwrap();
+    change_old_versions(&app);
+    publish_only(&app);
+    std::thread::scope(|scope| {
+        let commit = scope.spawn(|| app.refresh_index(DOCS));
+        while !writer.merges.cancel_flag().load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // The merge is still in the way: writes are not.
+        app.apply_document_writes(vec![old_version("late")]);
+        pause.resume.send(()).unwrap();
+        commit.join().unwrap().unwrap();
+    });
+    app.apply_document_writes(vec![delete_op("late")]);
+    assert!(app.wait_for_merges(DOCS, MERGES_END));
+    assert_changed_after_every_fold(&app);
+    assert_eq!(segments(&app), 1);
+}
+
+/// A merge planned before a rebuild of the index is dropped.
+#[test]
+fn a_rebuild_refuses_the_merge_it_overtakes() {
+    let (app, pause) = app_with_paused_merge(PausePoint::MergeInstall);
+    let field = FieldMapping::new(FieldType::Keyword, None);
+    app.merge_field_mappings(DOCS, &[("late".to_owned(), field)])
+        .unwrap();
+    let before = observe(&app);
+    pause.resume.send(()).unwrap();
+    assert!(app.wait_for_merges(DOCS, MERGES_END));
+    assert_eq!(observe(&app), before);
+    change_old_versions(&app);
+    assert_changed_after_every_fold(&app);
 }
 
 // --- T-stress -------------------------------------------------------------
