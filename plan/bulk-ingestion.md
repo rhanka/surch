@@ -220,5 +220,167 @@ AFTER (`bulk-lot-c`, 3 vCPU):
 
 ## Merge status
 
-- `bulk-lot-b` (based on `bulk-lot1` at `f98b38d`): pending review and merge (not pushed).
-- `bulk-lot-c` (based on `bulk-lot-b` at `36a7ea8`): review GO with P1 fixes applied; 32-core gate measured (p99 and CPU-s PASS, throughput 1.31x vs 2x target, RSS 1.12x marginal; serial `merge_preanalyzed` scopes Lot D1). Not pushed.
+- `bulk-lot-b` (based on `bulk-lot1` at `f98b38d`): merged into `main` (`25bf57c`).
+- `bulk-lot-c` (based on `bulk-lot-b` at `36a7ea8`): merged into `main` (`fb57fcd`).
+- `ingest-m0-spike` (based on `main` at `fb57fcd`): M0 spike and baseline harnesses (not pushed).
+- `ingest-m1` (based on `ingest-m0-spike` at `254f226`): M1 pure foundations complete, unwired, zero behaviour change (not pushed).
+
+## Concurrent writers (M0–M7)
+
+Design authority: `.design-review.md` (merged design = `.design-fable.md` skeleton with 6 amendments). Field facts: `.design-facts.md` (PRO2-L, 32 vCPU, Lot C sustains 6.8 k docs/s mean over 26 M docs using ~2/32 cores, 715 retried batches, 292 lost sub-chunks at 10 s timeout; ES 8.6.1 sustains 42.5 k docs/s with 0 loss).
+
+### Lot roadmap
+
+- **M0** — Spike and baselines (hard go/no-go; current branch `ingest-m0-spike`).
+- **M1** — Pure foundations (`WriteHistory` `decide`/`record_*_at`, `seal_generation`, `IdLayer`/`dead` bitset, unwired).
+- **M2** — Generations under existing lock (serial structural switch + 256 MiB flush / 1 M densify code defaults).
+- **M3** — Concurrent writers + background seal lane (per-index `IndexWriter`, LIFO slots, `SourceStore` `RwLock`, writer-assisted sealing, chunked oversized bulks).
+- **M4** — Background merge and densify lanes (+ **M4b** layered forward FST if M0/S5 exceeds 8 s at 29 M).
+- **M5** — Opt-in `index.refresh_interval` semantics (unset keeps read-triggered visibility).
+- **M6** — Generic write paths (optimistic `_update`, process-wide buffer budget, idle-writer housekeeping).
+- **M7** — PRO2-L 29.4 M acceptance + G1–G6 matrix + ES-oracle parity.
+
+### M0 checklist
+
+- [x] Minimal `#[doc(hidden)]` spike visibility hooks (`PostingsBuilder::term_count`, `PostingsBuilder::merge_and_build_for_spike`, `document_index::spike_hooks`, `state::spike_hooks`) with zero production behaviour change. Removed with the spike binary.
+- [x] `bulk_bench` generic modes G1–G6 (`--mode g1|g2|g3|g4|g5|g6|all`) preserving default `--mode throughput`.
+- [x] `bulk_bench` real-HTTP client-timeout harness (`--mode http-timeout`, loopback axum server, configurable `--timeout-ms 10000` and `--max-tries 3`, retry/drop accounting, refresh + exact `_count` check on 0 loss).
+- [x] Throwaway spike binary `crates/surch-api/src/bin/ingest_spike.rs` implementing S1–S6 with `--scale smoke|full`, JSONL output (`name`, `params`, `docs_per_s`, `us_per_doc`, `wall_s`, `cpu_s`, `peak_rss_kib`), compact in-memory key generators (zero disk preload for 29 M ids). Removed before the merge to `main`; commit `254f226` holds it.
+- [x] Dataprep `_count` / `_refresh` finding recorded (from `.design-facts.md` addendum, verified in matchID code):
+  - The dataprep never calls `_count`, `_refresh`, or `_flush` during ingestion — only `_bulk` (op `index`, explicit `_id`) plus index delete/create at start; mapping sets `refresh_interval: 30s`.
+  - The bench produces the final `_count` after the recipe ends by calling `POST /deces/_refresh` (Lot C: 61.7 s, Lot B: 54.7 s vs a few seconds on ES), then `GET _count`, then `_flush` before snapshot. During ingestion it probes `_count` without refresh at most once per 60 s.
+  - M5 input: exact `_count` after explicit `_refresh`; without refresh, ~30 s lag is acceptable; explicit `_refresh` taking ~60 s is itself a defect to fix (target: a few seconds).
+- [x] Smoke-scale verification of S1–S6, G1–G6, and `http-timeout` on the local 3-core host (numbers below are smoke only, NOT gates).
+- [ ] Run full-scale M0 matrix on the 32-core host and record Lot C baselines for every row (commands below).
+- [ ] Evaluate M0 go/no-go gates:
+  - S6 >= 51 k docs/s at 30 writers and CPU/doc within 1.10x of Lot C.
+  - S1 <= 8 us/doc at 29 M ids and 30 threads (decides whether FST pre-resolution is required in M3).
+  - S3 and S4 each >= 80 k docs/s-equivalent on one lane.
+  - S5 `merge_forward_fst` rebuild <= 8 s at 29 M hash and UUID ids (if FAIL, M4b layered forward FST becomes mandatory before M3 acceptance).
+
+### M1 checklist (`ingest-m1` — pure foundations, unwired, zero production behaviour change)
+
+- [x] `WriteHistory` split in `crates/surch-api/src/state_write_history.rs`: read-only `HistoryView` trait, pure `decide_upsert` / `decide_overwrite` / `decide_delete` (with `u32::MAX` saturation), time-explicit `record_upsert_at` / `record_overwrite_at` / `record_delete_at` (recomputing via `decide_*`), and `HistoryOp` / `replay_op`; existing `record_*` methods delegate directly with `now_ms()`.
+- [x] New unwired module `crates/surch-index/src/document_index/generation.rs` (+ `PostingsBuilder::merge_from`): per-batch `ColumnBlock`, writer-private `SlotBuilder`, pure `seal_generation` (K-way postings union + `doc_base`-sorted block concatenation + intra-generation tombstones + pinned `disk_enabled` and `p2_integrity_max_bytes`), explicit `TombstoneMode::{Inferred, Published}` (`tombstone_docs_mode`), and `DocumentIndex::install_sealed_segment` (O(1) `Arc` install + `has_tombstones` latch).
+- [x] New unwired library `crates/surch-api/src/state_id_layers.rs`: `IdEntry::{Live, Deleted { version, expires_at }}`, `IdLayer`, `IdLayerBuilder`, `DeadBits`, `DenseForward` trait (implemented for `DenseIdMaps` and `LayeredDenseIdMaps`), `LayeredIdMap` (newest-first `_id` lookup + `O(log L)` `doc_end` binary search), and M4b tiered forward-FST building blocks (`ForwardFstTier`, `LayeredDenseIdMaps`, `O(folded log folded)` `fold_layers_into_tier`, streaming `compact_forward_tiers`, and COW `zero_dead_slots`).
+- [x] Tests (hand-rolled seeded splitmix64 RNG, zero new dependencies):
+  - **T-hist** (`state::write_history::tests::t_hist_*`): lagged published `WriteHistory` + multi-generation `SequencerHistoryView` vs monolithic `record_*` (equal revisions, byte-identical framed `WriteHistory::encode` payloads at every publish cut, `WriteHistory::decode` round-trip, `existed=true` and `u32::MAX` saturation).
+  - **T-seal** (`document_index::generation::tests::t_seal_*`, `seal_generation_tiling_edges`, `tombstone_mode_published_matches_overlay_branch`, `install_sealed_segment_pushes_segment_and_prefix_layer`): shuffled multi-slot batches under both `disk_enabled = false` and `true` with pinned P2 budget, comparing decoded term dictionary, `field_stats`, `live_docs`, materialized `SubfieldColumn` `dict`+`codes`, prefix layer, persisted `.seg`/`.pst`/`.sub` bytes, non-zero `doc_base`, and `has_tombstones` latch.
+  - **T-lvm** (`state::id_layers::tests::t_lvm_*`): `LayeredIdMap` over both `LayeredDenseIdMaps` (partial folds, tier compaction with interleaved carry-over deletes, COW `zero_dead_slots` with scroll-pinned `IdChunk` + `dead.clear()`) and `DenseIdMaps` vs current overlays (`InMemoryIndex::densify`) and `densify_full` oracle at every freeze/publish/fold/compact/commit point.
+- [x] Verification (`RUSTUP_TOOLCHAIN=1.91.1`, `systemd-run --user --scope` unavailable in this environment; all other cargo guardrails applied):
+  - `cargo fmt --all -- --check`: PASS.
+  - `cargo clippy --workspace --all-targets -- -D warnings`: PASS (0 warnings).
+  - `cargo test -p surch-index -j 1`: PASS (14 suites, 254 passed, 0 failed, 0 ignored).
+  - `cargo test -p surch-api -j 1`: PASS (59 suites, 903 passed, 0 failed, 6 ignored).
+
+### M2 checklist (`ingest-m2` — generations under the existing lock, structural switch, still serial)
+
+- [x] One unpublished generation inside `InMemoryIndex` (`PendingGeneration` = `IdLayerBuilder` + `SlotBuilder` + `HistoryOp` log); merges and densify stay inline, no new lock, no visibility change (read-triggered publish on the old `ensure_terms_ready` seam).
+- [x] Layered id maps replace the four overlays (`forward_dirty`/`reverse_dirty`/`documents_dirty`/`deleted_since_dense` removed): `LayeredIdMap` over dense base + `published_layers` + current layer + `Arc<DeadBits>` (realtime tombstone bits at sequencing time, COW for scroll pins, cleared below the dense boundary at each fold).
+- [x] History replay at publish: sequencing decides via `decide_*` against the layered `SequencerView` (published history + frozen layers + current layer, `now` captured once and logged in `HistoryOp`); publish replays `record_*_at` in exact order with a mismatch counter. Published `WriteHistory` is never mutated at sequencing time.
+- [x] Published `DocumentIndex` is never dirty: writes go to the generation slot only; publish seals via `seal_generation` (disk/P2 pinned from the published index, serial-equal) and `install_sealed_segment` + trailing empty active; the builder-clone materialize path (`prepare_terms`/`install_terms` in production) is gone. Counters renamed `terms_materializations` → `publishes` (bench column `tmat` → `publ`).
+- [x] Rotation at budget: `finish_generation_batch` publishes when summed slot bytes reach the flush budget (code default 256 MiB from D0, unchanged); densify folds published layers at the 1 M-doc budget (code default from D0, unchanged).
+- [x] Merge floor + merge-on-publish: `SURCH_MERGE_FLOOR_DOCS` (code default 4096, `0` disables — the reversibility flag) counts sub-floor segments as floor-sized in tiered-run selection and collapses trailing sub-floor runs at publish (`merge_on_publish`, fan-in `< 2` disables both). `DocumentIndex::data_segment_count` and the mono fast-path gates (`postings_disk_backed`, `len == 1` readers) ignore the trailing empty active segment.
+- [x] Densify folds the published layer stack into the dense base (`fold_published_layers`: append-only tail + streaming forward-FST merge-join + chunk-COW slot zeroing), replacing `densify_append_only`/`densify_full`/`compact_after_refresh`. `_refresh` = publish + fold + merge cascade + persist (unchanged protocol; unpublished or published-unpersisted generations are lost at crash exactly like unrefreshed overlays).
+- [x] Scroll pins snapshot published layers + `dead` by COW `Arc` (pin forked at publish `Arc::make_mut`); `with_materialized_terms_reader`'s stale window is now “generation pending at guard time” with the same retry bound and fallback.
+- [x] Tests: **T-diff** (`t_diff_serial_published_state_matches_serial_engine` — generation engine vs finalize-after-every-op serial oracle over a seeded 400-op script: per-op results/revisions, realtime GETs, counts, published term hits at every cut), **T-crash** (`m2_generation_crash` — unpublished and published-unpersisted cuts lose exactly the uncommitted ops with the committed sequence counter intact; committed cut survives). T-seal/T-lvm/T-hist from M1 stay green (T-lvm oracle side now drives the layered wiring; T-seal serial side pins the mono budget override).
+- [x] Verification (`RUSTUP_TOOLCHAIN=1.91.1`; `systemd-run --user --scope` unavailable in this sandbox — no user bus — all other cargo guardrails applied):
+  - `cargo fmt --all -- --check`: PASS.
+  - `cargo clippy --workspace --all-targets -- -D warnings`: PASS (0 warnings).
+  - `cargo test -p surch-index -j 1`: PASS.
+  - `cargo test -p surch-api -j 1`: PASS.
+- [x] Fix pass after the reviews of the first M2 build:
+  - Seal parity: `merge_subfield_values` merges by dictionary, every entry interned in order. T-seal covers a multi-valued `name` with a real `name.raw`, several blocks, persisted bytes equal to the serial seal.
+  - T-hist runs on the production `SequencerView` / `IdLayer`, with a delete and a recreate on either side of a publish.
+  - Aggregations are not served from doc values while a generation is unpublished. Published dead documents no longer disable them: the walks skip them, only the counts taken from document frequencies decline. Compared with the `_source` path over published and unpublished overwrites and deletes.
+  - A batch with a refused document is analyzed again from `_source` as a whole before anything reaches the slot: each document is inserted at most once and the sub-field dictionaries keep the doc-id order.
+  - Merge-on-publish respects `SURCH_MERGE_MAX_DOCS`; only the segment fan-out limit overrides it, one adjacent pair at a time. Behind larger segments the collapse waits for the merge fan-in.
+  - `index_field_has_values` reads the pending slot and the published statistics under one guard and does not publish.
+  - Corruption fixed, present since `cda116c` (M2 build): after a reopen, a scroll fold or a densify, the next commit could write prefix postings out of order, and the index then refused to open. Regression test: `prefixes_written_after_a_reopen_survive_the_next_one`.
+  - Ingestion: batches are grouped by field outside the lock (`document_index/batch.rs`) and merged field by field under it; dictionary fields are encoded in parallel at the seal, with the same bytes. Both run on a dedicated pool of at most 8 threads (`index_build_pool`).
+  - `idmap_disk`: with an unreadable id-map file, aggregations answer again byte for byte as before the fault. These are the original assertions of `d940878`; `48d171f` had replaced them by an expected 500 because dead documents forced the `_source` path.
+- [x] Verification of the fix pass (VM, Rust 1.91.1): `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test -p surch-index` and `cargo test -p surch-api` pass.
+- [ ] Gate (`bulk_bench`, production env): NOT MET. Peak RSS is 1.06–1.14× Lot C (gate: ≤ 1×) and a publish holds the lock 0.4–0.6 s on average (gate: p99 ≤ 10 ms). The seal leaves the lock in M3. Merging to `main` despite these two is for the owner to decide; not decided yet. PRO2-L VM, 32 vCPU, no other load, dataprep, 1 M docs, one run per cell by the conductor, exact counts; the long run on the final binary decides:
+
+  | cell | Lot C docs/s | M2 docs/s | ratio | peak RSS MiB (Lot C / M2) | ratio | max hold ms (Lot C / M2) |
+  |---|---|---|---|---|---|---|
+  | 1 writer, 0 permille dup | 7279 | 10394 | 1.43 | 1515 / 1613 | 1.06 | 1105 / 489 |
+  | 8 writers, 0 | 7980 | 27882 | 3.49 | 1705 / 1931 | 1.13 | 1212 / 749 |
+  | 30 writers, 0 | 8201 | 28061 | 3.42 | 2233 / 2471 | 1.11 | 1827 / 510 |
+  | 1 writer, 10 | 7673 | 10450 | 1.36 | 1514 / 1624 | 1.07 | 983 / 476 |
+  | 8 writers, 10 | 7872 | 29253 | 3.72 | 1788 / 1894 | 1.06 | 1469 / 532 |
+  | 30 writers, 10 | 8458 | 25712 | 3.04 | 2234 / 2552 | 1.14 | 1494 / 544 |
+
+  - Throughput ≥ 0.95×: met in every cell.
+  - Peak RSS ≤ Lot C: NOT MET, 1.06–1.14×. Cause: `bulk_bench` runs on glibc malloc, which keeps freed memory in one arena per allocating thread, and M2 allocates slot and seal memory from many threads (`batch.rs`, `postings.rs`, both through `index_build_pool`). With `MALLOC_ARENA_MAX=8`, 1 M docs, 8 writers, one run each: Lot C 1708 MiB, M2 1629 MiB (0.95×), docs/s 5944 against 12418. The server uses jemalloc (`surch-api/src/main.rs:11`): its peak RSS is not measured.
+  - Dedicated pool against the global rayon pool, two rounds, VM: 30 writers max hold 717 and 676 ms → 474 and 525 ms, peak RSS 2564 and 2625 MiB → 2505 and 2590 MiB, docs/s 24344 and 24677 → 26499 and 25090; 8 writers max hold 650 and 701 ms → 538 and 481 ms, peak RSS 1976 and 1931 MiB → 1860 and 1896 MiB, docs/s 27022 and 25279 → 29457 and 29046. Kept.
+  - Publish hold p99 ≤ 10 ms append-only: NOT MET. A rotation seals 256 MiB inline under the store lock (`publish_generation` in `surch-api/src/state.rs`, `seal_generation`): mean 406–562 ms, max 745 ms, about 98 % of it in the seal; replay takes 7–12 ms. The seal leaves the lock in M3 (background seal lane); merges and densify in M4. Small read-triggered publishes: mean 46 ms, p99 86 ms, measured on the workstation before the change that makes the collapse wait for the fan-in; not measured since.
+  - Publish hold on G2 ≤ 50 ms: not covered, the run triggers no publish.
+  - Read-after-write ≤ 0.5× Lot C: unknown, no Lot C binary with the raw mode was built. M2 search p50 54.7 ms, p99 178 ms on the loaded workstation.
+- [x] G1 memory: with one published dead document `index_covers_live_documents` (`surch-api/src/state.rs`) declined, and `run_doc_values_aggregations` (`search_doc_values_aggs.rs:341`, `:374`) then read every matched `_source` at once, for each search. 500k docs, 30 writers, 16 searchers, one run each on the VM: peak RSS 45.5 GiB before the fix (`c7338d7`), 6.2 GiB after; wall 129 s against 33 s; search p99 1908 ms against 6 ms. Max publish hold stays at 1.6 s, with a seal of 85 ms at most: the rest is the inline merge and the replay, not broken down.
+
+### Full-scale run commands (32-core host, disk budget < 25 GB)
+
+Release build (keep `$PWD/target/release/bulk_bench`):
+
+```bash
+mkdir -p .tmp/m0-data
+RUSTUP_TOOLCHAIN=1.91.1 CARGO_TARGET_DIR=$PWD/target TMPDIR=$PWD/.tmp \
+  cargo build --release -p surch-api --bin bulk_bench
+```
+
+Common production environment for all runs:
+
+```bash
+export SURCH_POSTINGS_DISK=1
+export SURCH_PREFIX_DISK=1
+export SURCH_IDMAP_DISK=1
+export SURCH_SOURCE_COMPRESS=1
+export SURCH_DENSIFY_BUDGET_DOCS=1000000
+export SURCH_FLUSH_BUDGET_BYTES=268435456
+export SURCH_MERGE_MAX_DOCS=7000000
+export SURCH_MERGE_FANIN=8
+export SURCH_ELASTIC_PRODUCT_COMPAT=1
+```
+
+Spike sub-benches S1–S6: the throwaway `ingest_spike` binary is no longer in the tree. To run them again, check out commit `254f226`, which holds it, in a separate worktree, build `--bin ingest_spike` there, and run one sub-bench per process with the environment above: `ingest_spike --scale full --sub S1 --data-dir .tmp/m0-data` (S1 to S6, with `--disk 1` for S3, S4 and S6). S4 writes about 2.1 GB of temporary segments and removes them on exit.
+
+Lot C `bulk_bench` baselines (throughput + G1–G6 + HTTP client-timeout harness; delete `.tmp/m0-data` between runs if disk is tight; total peak disk < 5 GB per command):
+
+```bash
+# Throughput baseline (1/8/30 writers, 0/5/10 permille dup, 2M docs)
+/usr/bin/time -v ./target/release/bulk_bench --mode throughput --mapping dataprep \
+  --docs 2000000 --writers 1,8,30 --dup-permille 0,5,10 --data-dir .tmp/m0-data
+
+# Generic matrix G1-G6 (one process per mode for clean VmHWM)
+for mode in g1 g2 g3 g4 g5 g6; do
+  /usr/bin/time -v ./target/release/bulk_bench --mode "$mode" --scale full \
+    --mapping dataprep --data-dir .tmp/m0-data
+done
+
+# Real-HTTP client-timeout harness (10 s timeout, max_tries 3, 30 writers)
+/usr/bin/time -v ./target/release/bulk_bench --mode http-timeout --scale full \
+  --mapping dataprep --docs 2000000 --writers 30 --dup-permille 10 \
+  --timeout-ms 10000 --max-tries 3 --data-dir .tmp/m0-data
+```
+
+### M0 smoke results (3-vCPU local host — smoke only, NOT gates)
+
+Env: `SURCH_POSTINGS_DISK=1 SURCH_PREFIX_DISK=1 SURCH_IDMAP_DISK=1 SURCH_SOURCE_COMPRESS=1 SURCH_DENSIFY_BUDGET_DOCS=1000000 SURCH_FLUSH_BUDGET_BYTES=268435456 SURCH_MERGE_MAX_DOCS=7000000 SURCH_MERGE_FANIN=8 SURCH_ELASTIC_PRODUCT_COMPAT=1`. (`systemd-run --user --scope` unavailable in this environment; all other cargo guardrails applied.)
+
+- **S1** (`ops=10000`, batch 500):
+  - `10k` preload: 1t `0.278 us/doc` (no pre-res) vs `0.232 us/doc` (pre-res); 4t `0.434` vs `0.246 us/doc`.
+  - `50k` preload: 1t `0.409` vs `0.299 us/doc`; 4t `0.517` vs `0.261 us/doc` (batch hold p50 `985 us -> 321 us`).
+- **S2** (`docs=20000`, batch 500): P=1 `81,415 docs/s` (dup `1.000`), P=2 `123,747` (`1.104`), P=4 `274,926` (`1.308`), P=8 `439,506` (`1.662`).
+- **S3** (`16 MiB`, disk=1): P=1 `19,000 docs`, `68,845 docs/s` (`0.276 s`); P=4 `16,000 docs`, `296,659 docs/s` (`0.054 s`, dup `1.381`).
+- **S4** (disk=1, scaled): `fanin8_gen` `16,000 docs`, `225,854 docs/s` (`0.071 s`); `cap_7m` scaled `40,000 docs`, `278,429 docs/s` (`0.144 s`).
+- **S5** (`50k` base + `5k` tranche): `hash` `0.1348 s` (extra RSS `100 KiB`); `uuid` `0.1311 s` (extra RSS `0 KiB`).
+- **S6** (`20,000 docs`, `16 MiB` flush budget, `slots=1` on 3 vCPU): 1w `24,431 docs/s` (`44.0 CPU-s/1M`, `1.07` cores); 4w `36,199 docs/s` (`41.5 CPU-s/1M`, `1.50` cores, `seq_hold p99=1.90 ms`).
+- **G1–G6 & `http-timeout` (`--scale smoke`)**:
+  - `G1` (2w + 2s + stats, 20k): bulk `9,810 docs/s`, search `1,845 qps` (p50 `0.007 ms`, p99 `32.3 ms`, max `165.2 ms`), exact count `19,805`.
+  - `G2` (2k fixed id set, 10k ops, 4w): 50% partial `18,941 docs/s` (p99 `195.7 ms`, rebld `0`); 100% partial `19,279 docs/s` (p99 `159.3 ms`, rebld `0`).
+  - `G3` (10k seed + 10k 50% delete/index, 4w): `47,358 docs/s` (p99 `73.5 ms`, segs `1`, exact count `10,000`).
+  - `G4` (20 indices x 4 x 50 docs): `12,077 docs/s` (p99 `8.3 ms`, threads `11 -> 11`).
+  - `G5` (10k docs, 4w): explicit `29,686 docs/s` vs auto-id `27,071 docs/s` (`0.91x`).
+  - `G6` (8 clients, 1,600 ops): `282 ops/s`, PUT p50/p99 `16.0/29.4 ms`, GET `0.055/9.4 ms`, DELETE `8.7/23.3 ms`.
+  - `http-timeout` (10k docs, 4w, 10 s timeout, max_tries 3): `27,605 docs/s`, p99 `114.7 ms`, retried `0`, lost `0`, refresh `0.278 s`, exact count `9,905` (**PASS**).

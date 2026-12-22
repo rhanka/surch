@@ -111,15 +111,15 @@ impl MergeRetry {
 /// tracks the number of set bits so `live_doc_count()` stays O(1) instead
 /// of a full bitmap scan.
 #[derive(Debug, Default, Clone)]
-struct LiveDocsBitset {
-    bits: Vec<u64>,
-    count: usize,
+pub(super) struct LiveDocsBitset {
+    pub(super) bits: Vec<u64>,
+    pub(super) count: usize,
 }
 
 impl LiveDocsBitset {
     /// Marks `doc_id` live. Idempotent: inserting an already-live doc_id
     /// does not double-count it (mirrors `BTreeSet::insert`).
-    fn insert(&mut self, doc_id: u32) {
+    pub(super) fn insert(&mut self, doc_id: u32) {
         let idx = doc_id as usize;
         let word = idx / 64;
         if word >= self.bits.len() {
@@ -133,7 +133,7 @@ impl LiveDocsBitset {
     }
 
     /// Marks `doc_id` dead. Returns `true` iff it was previously live.
-    fn remove(&mut self, doc_id: u32) -> bool {
+    pub(super) fn remove(&mut self, doc_id: u32) -> bool {
         let idx = doc_id as usize;
         let word = idx / 64;
         let Some(slot) = self.bits.get_mut(word) else {
@@ -151,7 +151,7 @@ impl LiveDocsBitset {
     /// Whether `doc_id` is currently live. `doc_id`s past the highest one
     /// ever inserted are simply absent (never resized), so this is a safe
     /// bounds-checked lookup rather than a panic.
-    fn contains(&self, doc_id: u32) -> bool {
+    pub(super) fn contains(&self, doc_id: u32) -> bool {
         let idx = doc_id as usize;
         let word = idx / 64;
         self.bits
@@ -160,7 +160,7 @@ impl LiveDocsBitset {
     }
 
     /// Number of live doc_ids (population count), O(1).
-    fn count(&self) -> usize {
+    pub(super) fn count(&self) -> usize {
         self.count
     }
 
@@ -497,6 +497,8 @@ mod subfield_segment {
 
 use subfield_segment::SubfieldSegment;
 
+pub mod batch;
+pub mod generation;
 mod persist;
 mod range_ordinal;
 #[cfg(test)]
@@ -540,7 +542,7 @@ pub struct PrefixReadBack {
     from: Arc<persist::PrefixPostingsOnDisk>,
 }
 
-type PrefixMap = BTreeMap<String, BTreeMap<String, RoaringDocSet>>;
+pub(super) type PrefixMap = BTreeMap<String, BTreeMap<String, RoaringDocSet>>;
 
 /// Maximum additional sealed layers beside the original scroll reader.
 pub const MAX_SCROLL_LAYERS: usize = 16;
@@ -600,9 +602,9 @@ pub struct DocumentIndex {
     /// live-docs — prefix postings stay a plain `DocumentIndex` field,
     /// same as before this refactor (a documented, deliberately narrow
     /// scope decision — see the S1 write-up).
-    prefix_postings: Arc<PrefixMap>,
+    pub(super) prefix_postings: Arc<PrefixMap>,
     // Each frozen layer covers a disjoint interval of global doc IDs.
-    frozen_prefixes: Vec<Arc<PrefixMap>>,
+    pub(super) frozen_prefixes: Vec<Arc<PrefixMap>>,
     // First delta after the original reader. The pre-fork mono segment
     // may have no sealed doc_count, so never include it in a delta merge.
     scroll_base: Option<usize>,
@@ -627,7 +629,7 @@ pub struct DocumentIndex {
     /// `Clone` of the index keeps observing the same counter — the
     /// `bulk_router_*` test snapshots the counter pre-bulk and asserts
     /// the rebuild count stayed ~constant across many chunks.
-    terms_build_count: Arc<AtomicU64>,
+    pub(super) terms_build_count: Arc<AtomicU64>,
     /// Lot C `C1b` sous-pas 2: per-index override for the disk-backed
     /// postings read path, bypassing the process-wide
     /// [`crate::postings::postings_disk_enabled`] flag. `None`
@@ -650,7 +652,7 @@ pub struct DocumentIndex {
     /// (`next_doc_id_hint == active.doc_base`) so sealing it twice in a
     /// row (e.g. two `_refresh` calls with no write in between) does not
     /// push a useless empty segment. Reset to `0` by [`Self::clear`].
-    next_doc_id_hint: u32,
+    pub(super) next_doc_id_hint: u32,
     /// Plan segments S2: per-index override for the flush-by-budget
     /// threshold, bypassing the process-wide `SURCH_FLUSH_BUDGET_BYTES`
     /// env var — same rationale as `postings_disk_enabled_override` (a
@@ -666,6 +668,12 @@ pub struct DocumentIndex {
     /// tiered-merge doc-count cap, same rationale/pattern as
     /// `merge_fanin_override` — see [`MergeMaxDocsOverride`].
     merge_max_docs_override: MergeMaxDocsOverride,
+    /// Lot M2 merge floor (`SURCH_MERGE_FLOOR_DOCS`): segments smaller
+    /// than the floor count as floor-sized during tiered-run selection
+    /// and are collapsed by merge-on-publish, so frequent tiny
+    /// generation publishes keep small indices mono-segment. Same
+    /// override rationale as `merge_fanin_override`.
+    merge_floor_override: MergeFloorOverride,
     // A budget seal can leave no dirty builder or id overlays. Persistence
     // must still retry an aborted merge before linking any generation.
     merge_retry: Option<MergeRetry>,
@@ -673,19 +681,19 @@ pub struct DocumentIndex {
     /// scroll-shared, or previously-persisted segments (so we never
     /// `Arc::make_mut` a segment). Folded into `Segment::live_docs` on merge
     /// and persist.
-    pending_tombstones: Arc<LiveDocsBitset>,
+    pub(super) pending_tombstones: Arc<LiveDocsBitset>,
     /// Fast-path latch: `true` whenever `pending_tombstones` is non-empty or
     /// any segment has fewer live docs than its covered doc-id span (meaning
     /// postings/prefix maps may contain dead doc ids). While `false`, every
     /// reader runs its untouched pre-Lot-B fast path.
-    has_tombstones: bool,
+    pub(super) has_tombstones: bool,
     /// Monotonic epoch bumped whenever the set of dead doc ids changes: in
     /// [`Self::tombstone_docs`] when an id newly becomes dead, and on
     /// fold/merge-clear of `pending_tombstones`. Readers that snapshot
     /// postings-derived state (e.g. `surch-api`'s `ScoringPostingsSnapshot`)
     /// include it so a delete-only batch — which touches no term dictionary
     /// and no segment count — still invalidates the snapshot.
-    tombstone_epoch: u64,
+    pub(super) tombstone_epoch: u64,
     #[cfg(test)]
     p2_integrity_max_bytes_override: Option<u64>,
 }
@@ -1254,6 +1262,45 @@ fn merge_max_docs() -> Option<u64> {
     })
 }
 
+/// Lot M2: resolution mode for the merge floor. `UseEnv` (the `Default`)
+/// reads [`merge_floor_docs`]; `Forced(_)` is set via
+/// [`DocumentIndex::set_merge_floor_docs_override`].
+#[derive(Debug, Clone, Copy, Default)]
+enum MergeFloorOverride {
+    #[default]
+    UseEnv,
+    Forced(u64),
+}
+
+/// Code default for the merge floor (lot M2, `.design-review.md` §5):
+/// segments under this many docs count as floor-sized in tiered-run
+/// selection and trailing sub-floor segments collapse at publish
+/// (merge-on-publish), keeping small indices mono-segment under
+/// frequent generation publishes.
+const DEFAULT_MERGE_FLOOR_DOCS: u64 = 4096;
+
+/// Pure env-value resolution for [`merge_floor_docs`]: unset, empty, or
+/// unparseable yields [`DEFAULT_MERGE_FLOOR_DOCS`]; an explicit `"0"`
+/// disables the floor (the reversibility flag: run selection and
+/// merge-on-publish behave exactly as before lot M2).
+fn merge_floor_docs_from(value: Option<&str>) -> u64 {
+    match value
+        .map(str::trim)
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        Some(docs) => docs,
+        None => DEFAULT_MERGE_FLOOR_DOCS,
+    }
+}
+
+/// Lot M2: env-configured merge floor in docs, read ONCE per process.
+fn merge_floor_docs() -> u64 {
+    static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        merge_floor_docs_from(std::env::var("SURCH_MERGE_FLOOR_DOCS").ok().as_deref())
+    })
+}
+
 impl Default for DocumentIndex {
     fn default() -> Self {
         Self {
@@ -1270,6 +1317,7 @@ impl Default for DocumentIndex {
             flush_budget_override: FlushBudgetOverride::UseEnv,
             merge_fanin_override: MergeFaninOverride::UseEnv,
             merge_max_docs_override: MergeMaxDocsOverride::UseEnv,
+            merge_floor_override: MergeFloorOverride::UseEnv,
             merge_retry: None,
             pending_tombstones: Arc::default(),
             has_tombstones: false,
@@ -1350,35 +1398,35 @@ struct Segment {
     /// Term dictionary: FST + postings (RAM or disk-backed), sealed by
     /// the last `materialize_terms` / `materialize_terms_and_finalize_postings`.
     /// Postings inside store GLOBAL doc_ids (see the struct doc above).
-    terms: TermDictionary,
+    pub(super) terms: TermDictionary,
     /// Per-field BM25 length stats, indexed LOCALLY (`doc_id - doc_base`
     /// — see the struct doc). Unlike `terms`, updated eagerly by every
     /// `merge_analyzed` call (never deferred behind `terms_dirty`) —
     /// moving it into `Segment` does not change when it becomes visible
     /// to readers, only where it physically lives.
-    field_stats: BTreeMap<String, FieldLengthStats>,
+    pub(super) field_stats: BTreeMap<String, FieldLengthStats>,
     /// A10 (Phase 4) write-time sub-field projections, indexed LOCALLY
     /// (see [`SubfieldColumn`]'s doc comment for the full per-doc
     /// contract, and the struct doc above for the local-indexing
     /// rationale) — unchanged behaviour otherwise, only relocated from
     /// `DocumentIndex`.
-    subfield_values: BTreeMap<String, SubfieldColumn>,
+    pub(super) subfield_values: BTreeMap<String, SubfieldColumn>,
     /// Live document ids in this generation (presence bitset), indexed
     /// LOCALLY — see [`LiveDocsBitset`]'s doc comment for the encoding.
     /// Updated eagerly by `merge_analyzed`, same as `field_stats`.
-    live_docs: LiveDocsBitset,
+    pub(super) live_docs: LiveDocsBitset,
     /// Plan segments S2: the smallest GLOBAL doc_id this segment covers.
     /// Fixed once, at the moment the segment is created (either the
     /// first-ever segment, always `0`, or a freshly-pushed segment after
     /// a budget flush / `_refresh` seal, set to `DocumentIndex`'s
     /// `next_doc_id_hint` at that instant) — never mutated afterwards.
     /// Every eager column above is indexed by `global_doc_id - doc_base`.
-    doc_base: u32,
+    pub(super) doc_base: u32,
     /// Plan segments S2: number of doc_ids this SEALED segment covers
     /// (`next_doc_id_hint - doc_base` at the moment it was sealed).
     /// Meaningless (`0`) for the currently-active (not yet sealed)
     /// segment — nothing reads it until sealing sets it.
-    doc_count: u32,
+    pub(super) doc_count: u32,
     /// Plan segments S5c: shared, `pread`-addressed file backing every
     /// disk-spilled column of `subfield_values` (`None` while the column
     /// is being written, while `SURCH_POSTINGS_DISK` is off, or if no
@@ -1387,7 +1435,7 @@ struct Segment {
     /// segment, `Arc`-shared the same way `TermDictionary::postings_segment`
     /// is, dropped (and its tempfile removed) once no `Segment` still
     /// references it.
-    subfield_segment: Option<Arc<SubfieldSegment>>,
+    pub(super) subfield_segment: Option<Arc<SubfieldSegment>>,
 }
 
 impl Segment {
@@ -1417,7 +1465,7 @@ impl Segment {
     /// the historical `column.finalize()` loop: no file is even created,
     /// every column stays fully resident, bit-identical to before this
     /// feature existed.
-    fn seal_subfield_columns(&mut self, disk_enabled: bool) {
+    pub(super) fn seal_subfield_columns(&mut self, disk_enabled: bool) {
         let needs_spill = disk_enabled
             && self.subfield_segment.is_none()
             && self
@@ -1494,8 +1542,8 @@ impl Segment {
 /// [`Self::materialized`] instead.
 #[derive(Debug, Default, Clone)]
 pub struct SubfieldColumn {
-    dict: Vec<Box<str>>,
-    codes: Vec<u32>,
+    pub(super) dict: Vec<Box<str>>,
+    pub(super) codes: Vec<u32>,
     intern_index: HashMap<Box<str>, u32>,
     /// `Some(_)` once this column's `dict`+`codes` have been spilled (see
     /// [`Self::spill`]) — `None` is the flag-off default AND the state of
@@ -1833,7 +1881,7 @@ impl SubfieldColumn {
     /// resizes `doc_len_dense` with `0` — every position between the
     /// previous length and `doc_id` that has no explicit `set()` call
     /// stays `ABSENT`.
-    fn set(&mut self, doc_id: u32, value: String) {
+    pub(super) fn set(&mut self, doc_id: u32, value: String) {
         // Plan segments S5c: writing into an already-spilled column would
         // be silently INVISIBLE to reads (`materialized` ignores the
         // resident `dict`/`codes` once `disk` is `Some`). Unreachable by
@@ -2332,17 +2380,17 @@ pub struct FieldLengthStats {
     pub total_terms: u64,
     /// One byte per `doc_id`, `0` = absent, otherwise the Lucene
     /// `SmallFloat` encoded length (see [`small_float`]).
-    doc_len_dense: Vec<u8>,
+    pub(super) doc_len_dense: Vec<u8>,
     /// Smallest **reconstructed** `doc_len` (`0` = none), maintained
     /// incrementally so the WAND block-max upper bound does not re-scan
     /// the whole dense slice per query. Kept in the same domain as
     /// `doc_len(doc_id)` so the scorer can feed it directly to
     /// `Bm25TermScorer::score`.
-    min_doc_len: u64,
+    pub(super) min_doc_len: u64,
 }
 
 impl FieldLengthStats {
-    fn record_doc_len(&mut self, doc_id: u32, doc_len: u64, norms_enabled: bool) {
+    pub(super) fn record_doc_len(&mut self, doc_id: u32, doc_len: u64, norms_enabled: bool) {
         if doc_len == 0 {
             return;
         }
@@ -2557,6 +2605,22 @@ impl DocumentIndex {
         self.segments.len()
     }
 
+    /// Lot M2: number of segments holding data — the raw count minus
+    /// the trailing empty active segment the generation publish path
+    /// maintains (`doc_count == 0`, no live docs). A fresh or
+    /// never-written index still reports `1` (its sole segment).
+    pub fn data_segment_count(&self) -> usize {
+        let mut count = self.segments.len();
+        if count > 1 {
+            if let Some(last) = self.segments.last() {
+                if last.doc_count == 0 && last.live_docs.is_empty() {
+                    count -= 1;
+                }
+            }
+        }
+        count
+    }
+
     /// Plan segments S2: read-only handle on the currently active
     /// (last) segment — the immutable counterpart of [`Self::segment_mut`].
     fn active_segment(&self) -> &Segment {
@@ -2639,6 +2703,21 @@ impl DocumentIndex {
         match self.merge_max_docs_override {
             MergeMaxDocsOverride::UseEnv => merge_max_docs(),
             MergeMaxDocsOverride::Forced(max_docs) => max_docs,
+        }
+    }
+
+    /// Lot M2: pin the merge floor on ONE index instance (`0` disables
+    /// it), independently of the process-wide env var. Same rationale as
+    /// [`Self::set_merge_max_docs_override`].
+    pub fn set_merge_floor_docs_override(&mut self, floor_docs: u64) {
+        self.merge_floor_override = MergeFloorOverride::Forced(floor_docs);
+    }
+
+    /// Lot M2: the merge floor in docs this index should use right now.
+    fn resolved_merge_floor_docs(&self) -> u64 {
+        match self.merge_floor_override {
+            MergeFloorOverride::UseEnv => merge_floor_docs(),
+            MergeFloorOverride::Forced(floor_docs) => floor_docs,
         }
     }
 
@@ -2728,12 +2807,13 @@ impl DocumentIndex {
             return Ok(());
         }
         let max_docs = self.resolved_merge_max_docs();
+        let floor_docs = self.resolved_merge_floor_docs();
         // Keep only Arc handles. A later failure in a cascade also rolls
         // back the earlier splices, without cloning the postings builder.
         let mut original = None;
         let mut merged_ranges: Vec<(u32, u32)> = Vec::new();
         while let Some((start, end)) = self
-            .find_eligible_merge_run(first, fanin, max_docs)
+            .find_eligible_merge_run(first, fanin, max_docs, floor_docs)
             .or_else(|| self.scroll_overflow_run(first, max_docs))
         {
             let inputs = original.get_or_insert_with(|| self.segments.clone());
@@ -2836,6 +2916,7 @@ impl DocumentIndex {
         first: usize,
         fanin: usize,
         max_docs: Option<u64>,
+        floor_docs: u64,
     ) -> Option<(usize, usize)> {
         /// Segments inside an eligible run must stay within this ratio of
         /// the run's smallest `doc_count` — the design doc's "~10×".
@@ -2849,16 +2930,20 @@ impl DocumentIndex {
             .iter()
             .map(|s| u64::from(s.doc_count))
             .collect();
+        // Lot M2 merge floor: sub-floor segments count as floor-sized
+        // for the size-ratio test only; the `max_docs` cap below still
+        // bounds the run's ACTUAL merged doc count (its transient).
+        let effective = |docs: u64| docs.max(floor_docs);
 
         let mut best: Option<(usize, usize)> = None;
         for start in first..sizes.len() {
             let mut end = start + 1;
-            let mut run_min = sizes[start];
-            let mut run_max = sizes[start];
+            let mut run_min = effective(sizes[start]);
+            let mut run_max = effective(sizes[start]);
             let mut run_sum = sizes[start];
             while end < sizes.len() {
-                let candidate_min = run_min.min(sizes[end]);
-                let candidate_max = run_max.max(sizes[end]);
+                let candidate_min = run_min.min(effective(sizes[end]));
+                let candidate_max = run_max.max(effective(sizes[end]));
                 if candidate_max > candidate_min.saturating_mul(SIZE_RATIO) {
                     break;
                 }
@@ -3718,7 +3803,9 @@ impl DocumentIndex {
     /// budget is disabled with `SURCH_FLUSH_BUDGET_BYTES=0`) this reduces to that
     /// segment's own flag, bit-identical to before this refactor.
     pub fn postings_disk_backed(&self) -> bool {
-        self.segments.len() > 1 || self.has_tombstones || self.segment().terms.disk_backed()
+        // Lot M2: the trailing empty active segment does not count —
+        // a published mono-segment index keeps the RAM fast paths.
+        self.data_segment_count() > 1 || self.has_tombstones || self.segment().terms.disk_backed()
     }
 
     /// Lot C `C1b` sous-pas 2: block-addressed disk cursor over
@@ -3857,7 +3944,7 @@ impl DocumentIndex {
     /// them here could silently drop a term's postings. Returns `None`
     /// only when NO segment has any postings for `(field, term)`.
     pub fn decode_from_segment(&self, field: &str, term: &str) -> Option<(Vec<u32>, Vec<u32>)> {
-        let mut result = if self.segments.len() == 1 {
+        let mut result = if self.data_segment_count() == 1 {
             let segment = self.segment();
             if segment.terms.disk_backed() {
                 segment.terms.decode_from_segment(field, term)
@@ -3932,7 +4019,7 @@ impl DocumentIndex {
         term: &str,
         decoded: &mut BTreeMap<usize, DecodedTerm>,
     ) -> CheckedPostings<DecodedTerm> {
-        if self.segments.len() == 1 {
+        if self.data_segment_count() == 1 {
             if let Some(postings) = decoded.remove(&0) {
                 return Ok(Some(postings));
             }
@@ -4682,7 +4769,7 @@ impl DocumentIndex {
         lower: std::ops::Bound<&[u8]>,
         upper: std::ops::Bound<&[u8]>,
     ) -> Vec<String> {
-        if self.segments.len() == 1 {
+        if self.data_segment_count() == 1 {
             return self.segment().terms.range_terms(field, lower, upper);
         }
         let merged: BTreeSet<String> = self
@@ -4699,7 +4786,7 @@ impl DocumentIndex {
     /// the term metadata only (no postings payload read). `None` when a
     /// segment's term table cannot be read.
     pub fn term_doc_freqs(&self, field: &str) -> Option<Vec<(String, u64)>> {
-        if self.segments.len() == 1 {
+        if self.data_segment_count() == 1 {
             return self.segment().terms.term_doc_freqs(field);
         }
         let mut merged: BTreeMap<String, u64> = BTreeMap::new();
@@ -4742,7 +4829,7 @@ impl DocumentIndex {
     where
         A::State: Clone,
     {
-        if self.segments.len() == 1 {
+        if self.data_segment_count() == 1 {
             return self.segment().terms.fuzzy_terms(field, automaton);
         }
         // Fuzzy union lot: one walk of the merged dictionary of the field
@@ -5140,7 +5227,7 @@ impl DocumentIndex {
     /// column that may now be a locally-rebuilt temporary cannot outlive
     /// this call).
     pub fn subfield_value(&self, field_path: &str, doc_id: u32) -> Option<String> {
-        if self.segments.len() == 1 {
+        if self.data_segment_count() == 1 {
             let segment = self.segment();
             let column = segment.subfield_values.get(field_path)?;
             return column
@@ -6213,13 +6300,13 @@ fn tracing_log_segment_merge(
 #[derive(Debug, Clone)]
 pub struct AnalyzedDocument {
     /// Main + sub-field postings: `(field path, term, positions)`.
-    postings: Vec<(String, String, Vec<u32>)>,
+    pub(super) postings: Vec<(String, String, Vec<u32>)>,
     /// `index_prefixes` fan-out: `(field, prefix)`.
-    prefixes: Vec<(String, String)>,
+    pub(super) prefixes: Vec<(String, String)>,
     /// Sub-field stored projections: `(qualified path, stored value)`.
-    subfield_values: Vec<(String, String)>,
+    pub(super) subfield_values: Vec<(String, String)>,
     /// Per-field length stats: `(field, doc_len, norms_enabled)`.
-    field_lengths: Vec<(String, u64, bool)>,
+    pub(super) field_lengths: Vec<(String, u64, bool)>,
 }
 
 /// Analyze one document into an [`AnalyzedDocument`] without touching any shared
