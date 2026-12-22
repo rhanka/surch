@@ -1381,6 +1381,78 @@ fn t_stress(app: &AppState) {
     assert_eq!(tag_counts(app), tags);
 }
 
+// --- Bounds ---------------------------------------------------------------
+
+/// A sequencer hold is bounded in documents and in bytes, and a document over
+/// the bound is still written.
+#[test]
+fn chunks_are_bounded_in_documents_and_bytes() {
+    let lengths = |operations: Vec<DocumentWriteOperation>| {
+        let writes: Vec<Write> = operations.into_iter().map(|op| (op, None)).collect();
+        let mut items = items_of(&writes);
+        let mut position = 0;
+        let mut lengths = Vec::new();
+        for chunk in chunks(&mut items) {
+            for item in chunk.iter() {
+                assert_eq!(item.position, position);
+                position += 1;
+            }
+            lengths.push(chunk.len());
+        }
+        assert_eq!(position, writes.len());
+        lengths
+    };
+    let sized =
+        |id: usize, bytes: usize| index_op(&id.to_string(), json!({"body": "a".repeat(bytes)}));
+    let third = CHUNK_MAX_BYTES / 3;
+    assert_eq!(lengths(vec![]), [0; 0]);
+    assert_eq!(lengths(vec![delete_op("a"); 2_500]), [1_024, 1_024, 452]);
+    let small = (0..2_500).map(|n| sized(n, 10)).collect();
+    assert_eq!(lengths(small), [1_024, 1_024, 452]);
+    let large = (0..5).map(|n| sized(n, third)).collect();
+    assert_eq!(lengths(large), [2, 2, 1]);
+    let huge = [1, 2 * CHUNK_MAX_BYTES, 1, 1, 2 * CHUNK_MAX_BYTES];
+    let huge: Vec<_> = huge.iter().enumerate().map(|(n, &b)| sized(n, b)).collect();
+    assert_eq!(lengths(huge.clone()), [1, 1, 2, 1]);
+    let update = |id: &str| update_op(id, json!({"body": "a".repeat(third)}), None);
+    assert_eq!(lengths(vec![update("a"), update("b"), update("c")]), [2, 1]);
+
+    let app = new_app();
+    let results = app.apply_document_writes(huge);
+    let applied =
+        |result: &DocumentWriteResult| matches!(result, DocumentWriteResult::Applied { .. });
+    assert!(results.iter().all(applied));
+    assert_eq!(hits(&app, json!({"match_all": {}})).len(), 5);
+}
+
+/// A generation is sealed once the previous one is installed: two seals would
+/// each spend the whole integrity budget that is left.
+#[test]
+fn generations_are_sealed_one_at_a_time() {
+    let app = new_app();
+    let writer = app.writer_of(DOCS).unwrap();
+    for id in OLD_IDS {
+        app.apply_document_writes(vec![old_version(id)]);
+        writer.freeze(&mut writer.lock_seq());
+    }
+    let take = || writer.lock_frozen().take_step();
+    for generation in 0..OLD_IDS.len() as u64 {
+        let seal = take().expect("a generation to seal");
+        assert!(matches!(seal, Step::Seal(at, _) if at == generation));
+        assert!(take().is_none(), "a second seal");
+        app.run_step(DOCS, &writer, seal).unwrap();
+        let publish = take().expect("a generation to install");
+        assert!(matches!(publish, Step::Publish(at, _) if at == generation));
+        assert!(take().is_none(), "a seal before the install");
+        app.run_step(DOCS, &writer, publish).unwrap();
+    }
+    assert!(take().is_none());
+    assert_eq!(
+        hits(&published_view(&app), json!({"match_all": {}})).len(),
+        4
+    );
+}
+
 // --- Mapping evolution ----------------------------------------------------
 
 /// A field that a bulk introduces at its first document, or in its middle,
