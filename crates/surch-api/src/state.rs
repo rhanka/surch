@@ -139,7 +139,8 @@ mod source_segment {
                 path,
                 persistent: false,
             };
-            store.fallocate(FALLOCATE_CHUNK);
+            store.fallocated_len = FALLOCATE_CHUNK;
+            fallocate(&store.file, FALLOCATE_CHUNK);
             store
         }
     }
@@ -198,63 +199,47 @@ mod source_segment {
             self.file.sync_all()
         }
 
-        /// `posix_fallocate(fd, 0, fallocated_len + extra)` via
-        /// l'appel direct `libc::posix_fallocate`. Mute
-        /// `fallocated_len`. Pas d'erreur fatale si le syscall echoue
-        /// (ENOSPC, EINVAL) — on log seulement, le fichier garde sa
-        /// taille courante et chaque `pwrite` retombera sur
-        /// l'extension ext4 classique (le bug original).
-        #[allow(unsafe_code)]
+        #[cfg(test)]
         fn fallocate(&mut self, extra: i64) {
-            let new_len = self.fallocated_len.saturating_add(extra);
-            // SAFETY: `self.file.as_raw_fd()` est valide pendant la vie
-            // de `self.file` (Arc) ; `posix_fallocate` ne touche pas
-            // les bytes (zero-fill mais a la longueur, pas du
-            // contenu) ; les arguments sont des entiers positifs.
-            let ret = unsafe { libc::posix_fallocate(self.file.as_raw_fd(), 0, new_len) };
-            if ret == 0 {
-                self.fallocated_len = new_len;
-            } else {
-                tracing::warn!(
-                    target: "surch_api::source_store",
-                    errno = ret,
-                    fallocated_len = self.fallocated_len,
-                    new_len,
-                    "posix_fallocate failed; falling back to per-pwrite ext4 expansion (mmap M1.1 timeout risk)"
-                );
-            }
-        }
-
-        fn ensure_capacity(&mut self, write_end: u64) {
-            while (write_end as i64) > self.fallocated_len {
-                let before = self.fallocated_len;
-                self.fallocate(FALLOCATE_CHUNK);
-                // Si fallocate a echoue, on sort de la boucle apres
-                // un seul tour pour eviter le spin. MVP L6 : la garde
-                // compare a la valeur d'avant l'appel (et non a 0) — un
-                // `source.dat` rouvert ou tronque au commit part d'un
-                // `fallocated_len` non nul, et un FS sans `fallocate`
-                // bouclerait sinon indefiniment.
-                if self.fallocated_len == before {
-                    break;
-                }
-            }
+            self.fallocated_len = self.fallocated_len.saturating_add(extra);
+            fallocate(&self.file, self.fallocated_len);
         }
 
         /// Append `bytes` au segment, retourne `(offset, length)` pour
         /// stocker dans le `BTreeMap<Arc<str>, SourceBlob>`.
         pub(super) fn append(&mut self, bytes: &[u8]) -> (u64, u32) {
+            let (offset, grow_to) = self.advance(bytes.len());
+            write_at(&self.file, bytes, offset, grow_to);
+            (offset, bytes.len() as u32)
+        }
+
+        /// Lot M3: give `bytes` their place in the segment, to be written by
+        /// [`ReservedWrite::run`] without holding the store: growing the file
+        /// or writing to it can wait for the disk.
+        pub(super) fn reserve(&mut self, bytes: Vec<u8>) -> (u64, ReservedWrite) {
+            let (offset, grow_to) = self.advance(bytes.len());
+            let write = ReservedWrite {
+                file: Arc::clone(&self.file),
+                bytes,
+                offset,
+                grow_to,
+            };
+            (offset, write)
+        }
+
+        /// The offset of the next `length` bytes, and the size the file must
+        /// be allocated to first, if it has to grow.
+        fn advance(&mut self, length: usize) -> (u64, Option<i64>) {
             let offset = self.next_offset;
-            let length = bytes.len() as u32;
-            self.ensure_capacity(offset.saturating_add(length as u64));
-            self.file
-                .write_all_at(bytes, offset)
-                .expect("source store segment file should accept positional write");
             self.next_offset = offset.saturating_add(length as u64);
-            if self.next_offset > self.peak_offset {
-                self.peak_offset = self.next_offset;
+            self.peak_offset = self.peak_offset.max(self.next_offset);
+            let missing = self.next_offset as i64 - self.fallocated_len;
+            if missing <= 0 {
+                return (offset, None);
             }
-            (offset, length)
+            let chunks = (missing + FALLOCATE_CHUNK - 1) / FALLOCATE_CHUNK;
+            self.fallocated_len += chunks * FALLOCATE_CHUNK;
+            (offset, Some(self.fallocated_len))
         }
 
         /// Read `length` bytes at `offset` via `pread`. Concurrent-safe
@@ -308,6 +293,48 @@ mod source_segment {
         }
     }
 
+    /// Bytes that have their place in the segment and are not written yet.
+    pub(super) struct ReservedWrite {
+        file: Arc<File>,
+        bytes: Vec<u8>,
+        offset: u64,
+        grow_to: Option<i64>,
+    }
+
+    impl ReservedWrite {
+        pub(super) fn run(self) {
+            write_at(&self.file, &self.bytes, self.offset, self.grow_to);
+        }
+    }
+
+    fn write_at(file: &File, bytes: &[u8], offset: u64, grow_to: Option<i64>) {
+        if let Some(length) = grow_to {
+            fallocate(file, length);
+        }
+        file.write_all_at(bytes, offset)
+            .expect("source store segment file should accept positional write");
+    }
+
+    /// `posix_fallocate(fd, 0, new_len)` via l'appel direct
+    /// `libc::posix_fallocate`. Pas d'erreur fatale si le syscall echoue
+    /// (ENOSPC, EINVAL) — on log seulement, le fichier garde sa taille
+    /// courante et chaque `pwrite` retombera sur l'extension ext4 classique.
+    #[allow(unsafe_code)]
+    fn fallocate(file: &File, new_len: i64) {
+        // SAFETY: `file.as_raw_fd()` est valide pendant la vie de `file` ;
+        // `posix_fallocate` ne touche pas les bytes (zero-fill mais a la
+        // longueur, pas du contenu) ; les arguments sont des entiers positifs.
+        let ret = unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, new_len) };
+        if ret != 0 {
+            tracing::warn!(
+                target: "surch_api::source_store",
+                errno = ret,
+                new_len,
+                "posix_fallocate failed; falling back to per-pwrite ext4 expansion (mmap M1.1 timeout risk)"
+            );
+        }
+    }
+
     impl Drop for SourceSegment {
         fn drop(&mut self) {
             if !self.persistent {
@@ -323,6 +350,12 @@ mod source_segment {
 /// posix_fallocate`.
 #[cfg(not(target_os = "linux"))]
 mod source_segment {
+    pub(super) struct ReservedWrite;
+
+    impl ReservedWrite {
+        pub(super) fn run(self) {}
+    }
+
     #[derive(Debug, Default)]
     pub(super) struct SourceSegment {
         buf: std::sync::Arc<Vec<u8>>,
@@ -358,6 +391,10 @@ mod source_segment {
             let offset = self.buf.len() as u64;
             std::sync::Arc::make_mut(&mut self.buf).extend_from_slice(bytes);
             (offset, bytes.len() as u32)
+        }
+
+        pub(super) fn reserve(&mut self, bytes: Vec<u8>) -> (u64, ReservedWrite) {
+            (self.append(&bytes).0, ReservedWrite)
         }
 
         pub(super) fn read(&self, offset: u64, length: u32) -> Vec<u8> {
@@ -760,11 +797,18 @@ impl SourceStore {
             Some((id, Arc::clone(raw)))
         });
         let raw: Vec<_> = raw.collect();
-        self.install_blocks(SealedBlocks::compress(raw));
+        if raw.is_empty() {
+            return;
+        }
+        let sealed = SealedBlocks::compress(raw);
+        let (offset, write) = self.segment.reserve(sealed.bytes);
+        write.run();
+        self.install_blocks(offset, sealed.blocks);
     }
 
-    /// The full blocks nobody compresses yet. The caller compresses them
-    /// without holding the store, then calls [`Self::install_blocks`].
+    /// The full blocks nobody compresses yet. The caller compresses and
+    /// writes them without holding the store, then calls
+    /// [`Self::install_blocks`].
     fn claim_full_blocks(&mut self) -> Vec<(u64, Arc<Vec<u8>>)> {
         let first = self.blocks.len() as u64;
         let mut claims = Vec::new();
@@ -778,14 +822,11 @@ impl SourceStore {
         claims
     }
 
-    /// Write compressed blocks and name them in the directory, which grows in
-    /// block order. A block that another caller sealed meanwhile is skipped.
-    fn install_blocks(&mut self, sealed: SealedBlocks) {
-        if sealed.blocks.is_empty() {
-            return;
-        }
-        let (mut offset, _) = self.segment.append(&sealed.bytes);
-        for (id, length) in sealed.blocks {
+    /// Name blocks written end to end from `offset` in the directory, which
+    /// grows in block order. A block that another caller sealed meanwhile is
+    /// skipped.
+    fn install_blocks(&mut self, mut offset: u64, blocks: Vec<(u64, u32)>) {
+        for (id, length) in blocks {
             let at = id.checked_sub(self.blocks.len() as u64);
             if let Some(block) = at.and_then(|at| self.full.get_mut(at as usize)) {
                 if matches!(block, FullBlock::Raw { .. }) {
@@ -3293,7 +3334,13 @@ mod source_block_store_tests {
         let raw = store.pin();
         check(&raw, &seen, "nothing written");
 
-        store.install_blocks(SealedBlocks::compress(second));
+        let write = |store: &mut SourceStore, claimed| {
+            let sealed = SealedBlocks::compress(claimed);
+            let (offset, write) = store.segment.reserve(sealed.bytes);
+            write.run();
+            store.install_blocks(offset, sealed.blocks);
+        };
+        write(&mut store, second);
         assert_eq!(store.blocks.len(), 0, "the first blocks are missing");
         let partial = store.pin();
         check(&partial, &seen, "second half written");
@@ -3302,7 +3349,7 @@ mod source_block_store_tests {
         store.flush_pending_block();
         let blocks = store.blocks.to_vec();
         assert_eq!(store.unwritten_blocks(), 0);
-        store.install_blocks(SealedBlocks::compress(first));
+        write(&mut store, first);
         assert_eq!(store.blocks.to_vec(), blocks);
         let all = fill(&mut store, 1_000);
         store.flush_pending_block();
@@ -6576,8 +6623,17 @@ impl<'a> IndexReader<'a> {
     /// each aggregation over an index with one overwrite read every matched
     /// `_source` at once.
     pub(crate) fn index_covers_live_documents(&self) -> bool {
-        self.data.generation_is_empty()
-            && self.data.index.live_doc_count() == self.data.live_count as usize
+        self.data.generation_is_empty() && self.published_index_is_complete()
+    }
+
+    /// Lot M3: whether the published index holds exactly the published live
+    /// documents, whatever is pending. A publish changes both in one section,
+    /// so a walk of the published columns and postings then answers what the
+    /// published `_source`s would. Under a steady flow of writes something is
+    /// always pending: asking for more would make every aggregation read every
+    /// matched `_source` at once.
+    pub(crate) fn published_index_is_complete(&self) -> bool {
+        self.data.index.live_doc_count() == self.data.live_count as usize
     }
 
     #[cfg(test)]

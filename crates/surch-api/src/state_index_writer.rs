@@ -866,7 +866,9 @@ impl IndexWriter {
         let claimed = self.source_mut().claim_full_blocks();
         if !claimed.is_empty() {
             let sealed = SealedBlocks::compress(claimed);
-            self.source_mut().install_blocks(sealed);
+            let (offset, write) = self.source_mut().segment.reserve(sealed.bytes);
+            write.run();
+            self.source_mut().install_blocks(offset, sealed.blocks);
         }
     }
 
