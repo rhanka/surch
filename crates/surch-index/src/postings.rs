@@ -1200,6 +1200,29 @@ struct EncodedField {
     stats: BlockedEncodeStats,
 }
 
+/// The terms of one field, with the postings every part has for them.
+fn union_terms(mut parts: Vec<BTreeMap<String, Vec<Posting>>>) -> BTreeMap<String, Vec<Posting>> {
+    // The others are inserted into the largest one.
+    let largest = (0..parts.len()).max_by_key(|&at| parts[at].len());
+    let Some(largest) = largest else {
+        return BTreeMap::new();
+    };
+    let mut union = parts.swap_remove(largest);
+    for part in parts {
+        for (term, mut postings) in part {
+            match union.entry(term) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(postings);
+                }
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    entry.get_mut().append(&mut postings);
+                }
+            }
+        }
+    }
+    union
+}
+
 impl EncodedField {
     fn new(field: &str, mut terms: BTreeMap<String, Vec<Posting>>, disk_enabled: bool) -> Self {
         // Sort each posting list by ascending doc_id (the query engine
@@ -1720,17 +1743,34 @@ impl PostingsBuilder {
         disk_enabled: bool,
         p2_integrity_max_bytes: u64,
     ) -> TermDictionary {
-        // Encoding a field depends on that field alone, so the fields are
-        // encoded in parallel; everything written to the shared
+        Self::build_union(vec![self], disk_enabled, p2_integrity_max_bytes)
+    }
+
+    /// The dictionary of all `builders` together, which hold the postings of
+    /// disjoint sets of documents. Each list is sorted before it is encoded,
+    /// so the order of the builders does not show.
+    pub(crate) fn build_union(
+        builders: Vec<Self>,
+        disk_enabled: bool,
+        p2_integrity_max_bytes: u64,
+    ) -> TermDictionary {
+        // Merging and encoding a field depends on that field alone, so the
+        // fields are encoded in parallel; everything written to the shared
         // segment is then appended below in field order, which makes the
         // dictionary independent of the scheduling.
-        let fields: Vec<_> = self.fields.into_iter().collect();
+        let mut parts: BTreeMap<String, Vec<BTreeMap<String, Vec<Posting>>>> = BTreeMap::new();
+        for builder in builders {
+            for (field, terms) in builder.fields {
+                parts.entry(field).or_default().push(terms);
+            }
+        }
+        let fields: Vec<_> = parts.into_iter().collect();
         let encoded: Vec<(String, EncodedField)> = in_lock_pool(|| {
             fields
                 .into_par_iter()
                 .with_max_len(1)
-                .map(|(field, terms)| {
-                    let encoded = EncodedField::new(&field, terms, disk_enabled);
+                .map(|(field, parts)| {
+                    let encoded = EncodedField::new(&field, union_terms(parts), disk_enabled);
                     (field, encoded)
                 })
                 .collect()
