@@ -1464,7 +1464,8 @@ struct SequencedChunk {
     mapping_changed: bool,
     /// Whether the chunk changed a document.
     touched: bool,
-    /// Updates done under the sequencer though the chunk was prepared.
+    /// Updates done under the sequencer though the chunk was prepared: another
+    /// write, of this chunk or not, replaced their document.
     redone: u64,
 }
 

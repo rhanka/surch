@@ -2380,7 +2380,7 @@ static WRITE_LOCK_HOLDS: HoldStats = HoldStats::new();
 static GATE_WAITS: HoldStats = HoldStats::new();
 static SEQUENCER_HOLDS: HoldStats = HoldStats::new();
 /// Partial updates done under the sequencer though their batch was prepared:
-/// their document was replaced meanwhile.
+/// their document was replaced meanwhile, or by an earlier item of the batch.
 static UPDATES_REDONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Every publish section, entry to exit under the store write lock: install,
 /// merges, and the densify that may follow.
