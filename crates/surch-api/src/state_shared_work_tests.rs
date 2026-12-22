@@ -416,6 +416,7 @@ fn a_seal_that_waits_for_a_batch_holds_no_thread() {
 #[test]
 fn a_panic_forgets_no_work() {
     static RUNS: AtomicUsize = AtomicUsize::new(0);
+    static CLAIMED: AtomicBool = AtomicBool::new(false);
     fn step(
         _: &AppState,
         _: &str,
@@ -423,7 +424,8 @@ fn a_panic_forgets_no_work() {
         _: Class,
     ) -> Result<Progress, RefreshError> {
         if RUNS.fetch_add(1, Ordering::Relaxed) == 0 {
-            assert!(!writer.tier_merges.claim_work(), "the job is running");
+            // Checked below: the pool catches what fails here.
+            CLAIMED.store(writer.tier_merges.claim_work(), Ordering::Relaxed);
             panic!("on purpose");
         }
         Ok(Progress::Done)
@@ -439,6 +441,10 @@ fn a_panic_forgets_no_work() {
         step,
     );
     wait_until("the lane looks again", || RUNS.load(Ordering::Relaxed) == 2);
+    assert!(
+        !CLAIMED.load(Ordering::Relaxed),
+        "a second job of the lane was started"
+    );
 }
 
 /// The same when a reader seals the oldest generation: the next ones are

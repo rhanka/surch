@@ -2290,9 +2290,11 @@ impl AppState {
                 results,
             ) {
                 Ok(sequenced) => sequenced,
-                Err(Unsequenced::StaleIndex) => continue,
-                Err(Unsequenced::StaleMapping) => {
-                    attempt += 1;
+                Err(stale) => {
+                    if !prepared.observing.is_zero() {
+                        SEQUENCER_HOLDS.record(prepared.observing);
+                    }
+                    attempt += usize::from(matches!(stale, Unsequenced::StaleMapping));
                     continue;
                 }
             };
