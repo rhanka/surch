@@ -5,7 +5,7 @@
 //! [`AnalyzedBatch::insert_into`] merges each field's sorted run into the
 //! slot: one dictionary lookup per distinct term of the batch, in term order,
 //! instead of one per posting. Fields share no state, so a large batch merges
-//! them in parallel ([`in_lock_pool`]); the result does not depend on it.
+//! them in parallel ([`index_build_pool`]); the result does not depend on it.
 //!
 //! Documents are named by their position in the batch until insertion, because
 //! doc ids are only minted under the lock.
@@ -26,23 +26,31 @@ pub const NOT_INSERTED: u32 = u32::MAX;
 /// by the calling thread alone: waking the pool costs more than it saves.
 const PARALLEL_MIN_ENTRIES: usize = 4_096;
 
-/// Threads of [`in_lock_pool`].
-const IN_LOCK_THREADS: usize = 8;
+/// Most threads [`index_build_pool`] may have.
+const MAX_INDEX_BUILD_THREADS: usize = 8;
 
-/// Run parallel work the store write lock waits for. It has its own few
-/// threads for two reasons. The global rayon pool is busy with the batches
+/// Run the parallel work of building an index: the merge of a batch into a
+/// slot and the encoding of a dictionary. In the server the store write lock
+/// waits for both; a caller that uses a [`super::DocumentIndex`] directly
+/// encodes its dictionaries here too, without that lock. The pool has its own
+/// few threads for two reasons. The global rayon pool is busy with the batches
 /// other writers prepare, which the lock holder would queue behind while they
 /// queue behind the lock. And the memory of a slot is allocated by whoever
 /// merges into it: spread over every core, it is spread over as many allocator
 /// arenas, none of which gives back what the others could use.
-pub(crate) fn in_lock_pool<R: Send>(work: impl FnOnce() -> R + Send) -> R {
+pub(crate) fn index_build_pool<R: Send>(work: impl FnOnce() -> R + Send) -> R {
     static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     let pool = POOL.get_or_init(|| {
+        // Not the size of the pool the first caller happens to run in: this
+        // one is sized once.
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
         rayon::ThreadPoolBuilder::new()
-            .num_threads(IN_LOCK_THREADS.min(rayon::current_num_threads()))
-            .thread_name(|n| format!("surch-in-lock-{n}"))
+            .num_threads(cores.min(MAX_INDEX_BUILD_THREADS))
+            .thread_name(|n| format!("surch-index-build-{n}"))
             .build()
-            .inspect_err(|error| tracing::warn!(%error, "no in-lock pool, using the global one"))
+            .inspect_err(
+                |error| tracing::warn!(%error, "no index build pool, using the global one"),
+            )
             .ok()
     });
     match pool {
@@ -215,7 +223,7 @@ impl AnalyzedBatch {
         let added_bytes: u64 = if self.entries < PARALLEL_MIN_ENTRIES {
             merges.iter_mut().map(run).sum()
         } else {
-            in_lock_pool(|| merges.par_iter_mut().with_max_len(1).map(run).sum())
+            index_build_pool(|| merges.par_iter_mut().with_max_len(1).map(run).sum())
         };
         drop(merges);
         postings.add_memory_bytes(new_field_bytes + added_bytes);
