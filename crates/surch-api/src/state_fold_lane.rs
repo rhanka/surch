@@ -34,7 +34,7 @@ use surch_index::document_index::prefix_layers::{stack_run_due, MAX_STACK_LAYERS
 
 use super::id_layers::{DeadBits, IdEntry, IdLayer};
 use super::index_writer::IndexWriter;
-use super::merge_lane::{Lane, Permit};
+use super::merge_lane::{Lane, Permit, LOOK_AGAIN};
 use super::*;
 
 /// What a tier answers for an `_id` whose last state in it is deleted.
@@ -267,6 +267,21 @@ pub(super) struct FoldPlan {
     joined: Vec<Arc<IdChunk>>,
     /// No tier is there yet.
     oldest: bool,
+    /// Keeps publishes from merging `layers` with later ones, until the plan
+    /// is installed or dropped.
+    _pin: Arc<usize>,
+}
+
+/// How many of the oldest published layers a fold in progress reads.
+#[derive(Debug, Default)]
+pub(super) struct FoldPin(Mutex<std::sync::Weak<usize>>);
+
+impl FoldPin {
+    fn lock(&self) -> std::sync::MutexGuard<'_, std::sync::Weak<usize>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 /// What the layers of a plan become. No chunk when they minted no document, no
@@ -504,6 +519,13 @@ impl InMemoryIndex {
         budget.is_some_and(|budget| self.unfolded_docs() / LAGGING_BUDGETS >= budget)
     }
 
+    /// How many of the oldest published layers stay as they are: those a scroll
+    /// or a fold reads.
+    pub(super) fn pinned_layers(&self) -> usize {
+        let fold = self.fold_pin.lock().upgrade().map_or(0, |layers| *layers);
+        self.pinned_layers.load(Ordering::Relaxed).max(fold)
+    }
+
     /// Fold every published layer. Pins them, so that the publishes of the
     /// meantime leave them as they are.
     pub(super) fn plan_fold(&self) -> Option<FoldPlan> {
@@ -511,8 +533,8 @@ impl InMemoryIndex {
             return None;
         }
         let layers = self.published_layers.clone();
-        self.pinned_layers
-            .fetch_max(layers.len(), Ordering::Relaxed);
+        let pin = Arc::new(layers.len());
+        *self.fold_pin.lock() = Arc::downgrade(&pin);
         let docs = self.unfolded_docs() as u32;
         let joined = match docs {
             0 => Vec::new(),
@@ -523,6 +545,7 @@ impl InMemoryIndex {
             dead: Arc::clone(&self.dead),
             joined,
             oldest: self.dense.forward.count() == 0,
+            _pin: pin,
         })
     }
 
@@ -554,6 +577,7 @@ impl InMemoryIndex {
         self.published_layers.drain(..count);
         let pinned = self.pinned_layers.get_mut();
         *pinned = pinned.saturating_sub(count);
+        self.fold_pin = FoldPin::default();
         self.folded_below = plan.layers[count - 1].generation + 1;
         self.dense_epoch += 1;
         self.note_id_maps_changed();
@@ -654,6 +678,10 @@ impl AppState {
         let started = Instant::now();
         let merged = plan.build(cancel).inspect_err(id_maps_failed)?;
         TIER_MERGES.record(started.elapsed());
+        #[cfg(test)]
+        if scope == TierScope::Large {
+            self.pause_point(index_writer::PausePoint::TierInstall);
+        }
         self.install_ids(index, writer, |data| data.install_tiers(&plan, merged));
         Ok(true)
     }
@@ -694,8 +722,8 @@ impl AppState {
     }
 
     /// Have the background threads fold and merge whatever the last publish
-    /// left to do.
-    pub(super) fn start_folds(&self, index: &str, writer: &Arc<IndexWriter>) {
+    /// left to do. Returns whether something is due.
+    pub(super) fn start_folds(&self, index: &str, writer: &Arc<IndexWriter>) -> bool {
         let due = self.with_view(index, writer, |data| {
             let tiers = data.dense.forward.plan(TierScope::Large).is_some();
             (data.fold_due() && data.dense.disk.is_none(), tiers)
@@ -719,6 +747,7 @@ impl AppState {
                 work,
             );
         }
+        folds || tiers
     }
 
     /// Folds after a publish this thread waited for. The lanes do them, except
@@ -807,7 +836,8 @@ impl AppState {
     }
 
     /// Test and bench hook: wait until no background work of `index` runs or
-    /// is due. `false` past `timeout`.
+    /// is due. `false` past `timeout`, or once a merge failed and waits for its
+    /// retry.
     #[doc(hidden)]
     pub fn wait_for_lanes(&self, index: &str, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
@@ -819,14 +849,18 @@ impl AppState {
             if !self.wait_for_merges(index, left) {
                 return false;
             }
-            self.start_folds(index, &writer);
             let lanes = [&writer.folds, &writer.tier_merges, &writer.merges];
-            if lanes.iter().all(|lane| lane.is_idle()) {
+            let idle = lanes.iter().all(|lane| lane.is_idle());
+            let due = self.start_folds(index, &writer);
+            if idle && !due {
                 return true;
             }
-            if !lanes.iter().all(|lane| lane.wait_idle(deadline)) {
+            let idle = lanes.iter().all(|lane| lane.wait_idle(deadline));
+            if !idle || Instant::now() >= deadline {
                 return false;
             }
+            // A fold that fails stays due.
+            std::thread::sleep(LOOK_AGAIN);
         }
     }
 

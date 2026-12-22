@@ -35,6 +35,9 @@ const MAX_CANCELS: u32 = 3;
 /// and they need no permit.
 const SMALL_MERGE_DOCS: u64 = 4_096;
 
+/// Pause of the test hooks between two looks at the lanes.
+pub(super) const LOOK_AGAIN: Duration = Duration::from_millis(10);
+
 const POISONED: &str = "merge lane lock should not be poisoned";
 
 /// `SURCH_COMMIT_MERGE_WAIT_MS`: how long a commit waits for a merge in
@@ -69,6 +72,8 @@ struct LaneState {
     again: bool,
     /// Commits in progress: nothing starts.
     held: usize,
+    /// A commit interrupted work, or kept some from starting.
+    missed: bool,
     /// Pieces interrupted since the last one that finished.
     cancelled: u32,
 }
@@ -94,22 +99,25 @@ impl Drop for Turn<'_> {
     }
 }
 
-/// Nothing starts in the lane of an index while a commit holds it. What was
-/// interrupted is planned again when the guard is dropped, which must happen
-/// after the store and the gate are released.
+/// Nothing starts in the lane of an index while a commit holds it. What it
+/// interrupted or kept from starting is planned again when the last guard is
+/// dropped, which must happen after the store and the gate are released.
 pub(super) struct Hold {
     state: AppState,
     index: String,
     writer: Arc<IndexWriter>,
-    interrupted: bool,
 }
 
 impl Drop for Hold {
     fn drop(&mut self) {
         let lane = &self.writer.merges;
-        lane.lock().held -= 1;
+        let missed = {
+            let mut state = lane.lock();
+            state.held -= 1;
+            state.held == 0 && std::mem::take(&mut state.missed)
+        };
         lane.changed.notify_all();
-        if self.interrupted && !std::thread::panicking() {
+        if missed && !std::thread::panicking() {
             self.state.start_merges(&self.index, &self.writer);
         }
     }
@@ -145,6 +153,7 @@ impl Lane {
         let mut state = self.lock();
         loop {
             if state.held > 0 {
+                state.missed = true;
                 return None;
             }
             if !state.busy {
@@ -160,6 +169,14 @@ impl Lane {
                 return None;
             }
             state = self.wait_until(state, deadline);
+        }
+    }
+
+    /// Wait until no commit holds the lane.
+    fn wait_released(&self) {
+        let mut state = self.lock();
+        while state.held > 0 {
+            state = self.wait(state);
         }
     }
 
@@ -233,21 +250,31 @@ impl Lane {
     }
 
     /// Hold the lane for a commit: wait for what is in progress until
-    /// `deadline`, then interrupt it. Returns whether work may be left.
-    fn hold(&self, deadline: Instant) -> bool {
+    /// `deadline`, then interrupt it. A build looks at the flag for each term
+    /// and for each source of a column, but not while it completes the
+    /// dictionary of a field, nor during one read or write. It gets another
+    /// [`commit_wait`] to stop; then the commit goes on beside it, as past
+    /// [`MAX_CANCELS`].
+    fn hold(&self, deadline: Instant) {
         let mut state = self.lock();
         while (state.busy || state.running) && Instant::now() < deadline {
             state = self.wait_until(state, deadline);
         }
         state.held += 1;
-        let interrupted = state.busy || state.running;
+        state.missed |= state.busy || state.running;
         if state.busy && state.cancelled < MAX_CANCELS {
             self.cancel();
-            while state.busy {
-                state = self.wait(state);
+            let deadline = Instant::now() + commit_wait();
+            while state.busy && Instant::now() < deadline {
+                state = self.wait_until(state, deadline);
             }
         }
-        interrupted
+    }
+
+    /// Have the next commits go on beside the merge in progress.
+    #[cfg(test)]
+    pub(super) fn exhaust_cancels(&self) {
+        self.lock().cancelled = MAX_CANCELS;
     }
 }
 
@@ -298,8 +325,9 @@ impl Drop for Permit {
 
 /// What became of one planned merge.
 enum Merged {
-    /// Installed, or refused because the index moved on: look again.
     Done,
+    /// The layout it was planned on is gone: look again.
+    Refused,
     Cancelled,
 }
 
@@ -440,7 +468,10 @@ impl AppState {
         let held = hold.elapsed();
         MERGE_INSTALLS.record(held);
         WRITE_LOCK_HOLDS.record(held);
-        if replaced.is_some_and(|replaced| replaced.purged) {
+        let Some(replaced) = replaced else {
+            return Ok(Merged::Refused);
+        };
+        if replaced.purged {
             // The statistics lost the documents that were dead.
             self.invalidate_search_cache(index);
         }
@@ -448,8 +479,8 @@ impl AppState {
     }
 
     /// Have the background thread merge whatever the last publish left to
-    /// merge.
-    pub(super) fn start_merges(&self, index: &str, writer: &Arc<IndexWriter>) {
+    /// merge. Returns whether something is due.
+    pub(super) fn start_merges(&self, index: &str, writer: &Arc<IndexWriter>) -> bool {
         let due = self.with_view(index, writer, |data| {
             let due = match data.index.plan_merge(MergeScope::All) {
                 Ok(plan) => plan.is_some() || data.index.merge_pending(),
@@ -466,6 +497,7 @@ impl AppState {
                 |state, index, writer| state.run_merges(index, writer, MergeScope::All),
             );
         }
+        due == Some(true)
     }
 
     /// Merges after a publish this thread waited for: only what keeps a small
@@ -501,12 +533,11 @@ impl AppState {
             self.log_deferred(index, self.settle_merges(index, &writer));
             self.fold_for_commit(index, &writer);
         }
-        let interrupted = writer.merges.hold(deadline);
+        writer.merges.hold(deadline);
         Some(Hold {
             state: self.clone(),
             index: index.to_owned(),
             writer,
-            interrupted,
         })
     }
 
@@ -523,7 +554,7 @@ impl AppState {
     }
 
     /// Test and bench hook: wait until no merge of `index` runs or is due.
-    /// `false` past `timeout`.
+    /// `false` past `timeout`, or once a merge failed and waits for its retry.
     #[doc(hidden)]
     pub fn wait_for_merges(&self, index: &str, timeout: Duration) -> bool {
         let Some(writer) = self.writer_of(index) else {
@@ -531,18 +562,23 @@ impl AppState {
         };
         let deadline = Instant::now() + timeout;
         loop {
-            self.start_merges(index, &writer);
-            if writer.merges.is_idle() {
-                return true;
+            let idle = writer.merges.is_idle();
+            let due = self.start_merges(index, &writer);
+            if idle && !due {
+                let failed = self.with_view(index, &writer, |data| data.index.merge_pending());
+                return failed != Some(true);
             }
-            if !writer.merges.wait_idle(deadline) {
+            if !writer.merges.wait_idle(deadline) || Instant::now() >= deadline {
                 return false;
             }
+            // What is due may be unable to start: a commit holds the lane.
+            std::thread::sleep(LOOK_AGAIN);
         }
     }
 
     /// Test hook: rewrite every segment that covers a dead document without
-    /// it, after which scores only depend on the live documents.
+    /// it, after which scores only depend on the live documents. Waits for the
+    /// commits that interrupt it.
     #[doc(hidden)]
     pub fn expunge_deletes(&self, index: &str) -> Result<(), RefreshError> {
         self.publish_pending(index)?;
@@ -550,16 +586,22 @@ impl AppState {
             return Ok(());
         };
         let mut from = 0;
-        while let Some(turn) = writer.merges.turn(true) {
+        loop {
+            let Some(turn) = writer.merges.turn(true) else {
+                writer.merges.wait_released();
+                continue;
+            };
             let plan = self.with_view(index, &writer, |data| data.index.plan_expunge(from));
             let Some(plan) = plan.transpose()?.flatten() else {
-                break;
+                return Ok(());
             };
             let end = plan.doc_end();
-            if let Merged::Done = self.run_merge(index, &writer, plan, &turn)? {
-                from = end;
+            match self.run_merge(index, &writer, plan, &turn)? {
+                Merged::Done => from = end,
+                Merged::Cancelled => {}
+                // A rebuild numbers the documents anew.
+                Merged::Refused => from = 0,
             }
         }
-        Ok(())
     }
 }
