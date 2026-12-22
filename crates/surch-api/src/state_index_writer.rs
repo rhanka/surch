@@ -25,15 +25,23 @@
 //! rebuilds it from the view.
 //!
 //! Lock order. `a -> b`: `b` is requested while holding `a`. `catalog` and
-//! `store` are global, the others belong to one index.
+//! `store` are global, the others belong to one index. `commit` is a
+//! [`CommitTurn`], `turn` that of a lane.
 //!
 //! ```text
-//! catalog -> gate -> seq        several gates only under catalog, by index name
+//! commit  -> catalog -> gate -> seq
+//!                               several commits, then several gates under
+//!                               catalog, each by index name
 //! catalog -> store
 //! gate    -> store
-//! gate    -> turn of a lane     a commit folds and merges what is left
-//! turn    -> store, seq         a plan or an install, then the new base; never
-//!                               both together
+//! commit, gate -> turn          a commit folds and merges what is left
+//! commit, gate, turn -> publishing
+//!                               a commit publishes, and pins what it writes
+//! publishing -> history, store, seq
+//!                               a publish and its base; the pin of a commit;
+//!                               one at a time
+//! turn    -> store, seq, synced a plan or an install, then the new base; never
+//!                               two together
 //! seq     -> store.read         first activation; _source of a folded document
 //!                               for an update, with both leaves given back
 //! seq     -> snapshot, frozen, slots
@@ -43,19 +51,27 @@
 //! store   -> history            reads of published revisions; commit
 //! store   -> source             pin at an install, flush at a fold or a
 //!                               commit, gauges
+//! store   -> synced             a commit that owns the index; never the reverse
+//! store, history -> syncing     the same, before its manifest
 //! ```
 //!
-//! - `snapshot`, `frozen`, `slots`, `history` and `source` are leaves: nothing
-//!   else is requested while holding one, except the two of `Leaves`. These
-//!   cannot form a cycle: only the holder of the sequencer takes both without
-//!   the store, every other thread holds at most one of them and waits for
-//!   nothing, or takes them for a commit, behind the exclusive gate.
+//! - `snapshot`, `frozen`, `slots`, `history`, `source` and `synced` are
+//!   leaves: nothing else is requested while holding one, except the two of
+//!   `Leaves`. These cannot form a cycle: only the holder of the sequencer
+//!   takes both without the store, every other thread holds at most one of
+//!   them and waits for nothing. One exception: a commit that owns the index
+//!   holds `history` while it writes, and waits for `syncing`.
+//! - `syncing` is inside [`SyncFaults`]. Its holder runs one `fsync`, or
+//!   writes one manifest, and waits for nothing.
 //! - `gate` is never requested while holding `seq` or `store`, nor `seq` while
 //!   holding `store`. One exception for `seq`: [`InMemoryIndex::publish_pending`],
 //!   which reaches it only for an index that no other thread writes to.
 //! - Whoever holds the turn of a lane ([`super::merge_lane`]) never requests
-//!   `catalog` nor `gate`. The state of a lane is a leaf. Nobody holds two
-//!   turns.
+//!   `commit`, `catalog` nor `gate`. The state of a lane is a leaf. Nobody
+//!   holds two turns, but a `_refresh`: `tier_merges`, then `folds`.
+//! - A `_refresh` holds its `commit` throughout, and takes neither `catalog`
+//!   nor `gate`: it writes its files holding no other lock but the turn of
+//!   `tier_merges`.
 //! - The shared side of `gate` is held through the insert of a chunk, the
 //!   exclusive side while waiting for the queue. A step of the queue is taken
 //!   under `frozen` and run without it; a seal waits for the tickets of its
@@ -820,7 +836,8 @@ impl IndexWriter {
         self.publishing.lock().expect(POISONED)
     }
 
-    /// Taken before the store, and for a moment.
+    /// A leaf, that a commit takes under the store: hold it for a moment, and
+    /// request nothing meanwhile.
     pub(super) fn synced(&self) -> MutexGuard<'_, SyncedData> {
         self.synced.lock().expect(POISONED)
     }
