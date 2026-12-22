@@ -118,6 +118,12 @@ const MAX_FROZEN: usize = 1;
 const CHUNK_MAX_DOCS: usize = 1_024;
 const CHUNK_MAX_BYTES: usize = 2 << 20;
 
+/// Partial updates one sequencer hold may cover. Those whose document another
+/// writer replaces between their preparation and that hold are done again under
+/// it, and the more documents the chunks of the others hold, the more there
+/// are.
+const CHUNK_MAX_UPDATES: usize = 128;
+
 /// Id layers are merged whatever their sizes up to this many ids.
 const TINY_LAYER_IDS: usize = 4096;
 
@@ -269,7 +275,8 @@ struct SlotsState {
     created: usize,
     /// Batches sequenced into the generation and not yet inserted.
     tickets: usize,
-    /// Submits the seal again, once they are.
+    /// Submits the seal again, once they are. It only queues: the batch that
+    /// runs it still holds the gate.
     parked: Option<Job>,
     value_kinds: doc_values::FieldValueKinds,
 }
@@ -286,12 +293,13 @@ impl GenerationSlots {
 
     /// Leave `submit` to the last batch to be inserted. `false` when none is
     /// left. For a frozen generation: no batch is added to it.
-    fn park(&self, submit: impl FnOnce() -> Job) -> bool {
+    fn park(&self, submit: impl FnOnce() + Send + 'static) -> bool {
         let mut state = self.lock();
-        if state.tickets > 0 {
-            state.parked = Some(submit());
+        let waits = state.tickets > 0;
+        if waits {
+            state.parked = Some(Box::new(submit));
         }
-        state.tickets > 0
+        waits
     }
 
     fn lock(&self) -> MutexGuard<'_, SlotsState> {
@@ -1363,6 +1371,8 @@ struct PreparedChunk {
     /// `None` when the chunk has to be sequenced under the current mapping: a
     /// field to map, or a document whose analysis failed.
     documents: Option<PreparedDocuments>,
+    /// How long finding what the updates start from held the sequencer.
+    observing: Duration,
 }
 
 struct PreparedDocuments {
@@ -2209,9 +2219,12 @@ impl AppState {
                     .collect()
             })?
         };
+        let mut observing = Duration::ZERO;
         let documents = if attempt < PREPARE_ATTEMPTS && fields_are_mapped(&snapshot.mapping, items)
         {
-            let observed = writer.observe_updates(items, &resolved, &snapshot, &dense_blobs)?;
+            let observed;
+            (observed, observing) =
+                writer.observe_updates(items, &resolved, &snapshot, &dense_blobs)?;
             // Taken after the documents were found, so it holds them. A pin
             // keeps the sequencer from waiting for these reads.
             let source = (observed.iter().any(Option::is_some)).then(|| writer.source().pin());
@@ -2224,6 +2237,7 @@ impl AppState {
             resolved,
             dense_blobs,
             documents,
+            observing,
         })
     }
 
@@ -2333,7 +2347,7 @@ impl AppState {
             results,
         );
         drop(seq);
-        SEQUENCER_HOLDS.record(hold.elapsed());
+        SEQUENCER_HOLDS.record(prepared.observing + hold.elapsed());
         UPDATES_REDONE.fetch_add(sequenced.redone, Ordering::Relaxed);
         if sequenced.mapping_changed {
             self.publish_mapping(index, writer);
@@ -2426,13 +2440,9 @@ impl AppState {
     }
 
     fn submit_lane(&self, index: &str, writer: &Arc<IndexWriter>) {
-        self.background
-            .submit(Class::Short, self.lane_job(index, writer));
-    }
-
-    fn lane_job(&self, index: &str, writer: &Arc<IndexWriter>) -> Job {
         let (state, index, writer) = (self.clone(), index.to_owned(), Arc::clone(writer));
-        Box::new(move || state.run_lane(&index, &writer))
+        let job = Box::new(move || state.run_lane(&index, &writer));
+        self.background.submit(Class::Short, job);
     }
 
     /// Seal the oldest generation and publish it, on a background thread, then
@@ -2446,7 +2456,9 @@ impl AppState {
                     return;
                 };
                 if let FrozenState::Pending(frozen) = &front.state {
-                    if frozen.slots.park(|| self.lane_job(index, writer)) {
+                    let (state, index) = (self.clone(), index.to_owned());
+                    let lane = Arc::clone(writer);
+                    if frozen.slots.park(move || state.submit_lane(&index, &lane)) {
                         return;
                     }
                 }
@@ -2773,11 +2785,12 @@ impl std::ops::DerefMut for AdminWrite<'_> {
 /// `items` cut into the chunks one sequencer hold covers.
 fn chunks(mut items: &mut [WriteItem]) -> impl Iterator<Item = &mut [WriteItem]> {
     std::iter::from_fn(move || {
-        let mut bytes = 0;
+        let (mut bytes, mut updates) = (0, 0);
         let fits = |item: &&WriteItem| {
             let first = bytes == 0;
             bytes += item.json_bytes();
-            first || bytes <= CHUNK_MAX_BYTES
+            updates += usize::from(matches!(item.action, WriteAction::Update(_)));
+            first || (bytes <= CHUNK_MAX_BYTES && updates <= CHUNK_MAX_UPDATES)
         };
         let len = items.iter().take(CHUNK_MAX_DOCS).take_while(fits).count();
         let (chunk, rest) = std::mem::take(&mut items).split_at_mut(len);
@@ -2799,20 +2812,22 @@ impl IndexWriter {
     /// other items, and for an update the sequencer must do itself: an earlier
     /// item of the chunk writes the same document, or it was folded away
     /// meanwhile. `None` altogether when the index has to be looked up again.
+    /// Also how long that held the sequencer.
     fn observe_updates(
         &self,
         items: &[WriteItem],
         resolved: &[Resolved],
         snapshot: &WriterSnapshot,
         dense_blobs: &HashMap<u32, SourceBlob>,
-    ) -> Option<Vec<Option<Observed>>> {
+    ) -> Option<(Vec<Option<Observed>>, Duration)> {
         let is_update = |item: &WriteItem| matches!(item.action, WriteAction::Update(_));
         if !items.iter().any(is_update) {
-            return Some(items.iter().map(|_| None).collect());
+            return Some((items.iter().map(|_| None).collect(), Duration::ZERO));
         }
         let mut seen = HashSet::with_capacity(items.len());
         let first: Vec<bool> = items.iter().map(|item| seen.insert(&*item.id)).collect();
         let seq = self.lock_seq();
+        let hold = Instant::now();
         let active = seq.active.as_ref()?;
         let observed = items.iter().zip(resolved).zip(first);
         let observed = observed.map(|((item, resolved), first)| {
@@ -2830,7 +2845,9 @@ impl IndexWriter {
             };
             Some(Observed { doc_id, blob })
         });
-        Some(observed.collect())
+        let observed = observed.collect();
+        drop(seq);
+        Some((observed, hold.elapsed()))
     }
 
     /// The live document of each `_id`, with its revision, and its `_source`

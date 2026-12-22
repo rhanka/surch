@@ -147,6 +147,8 @@ struct Config {
     no_request_cache: bool,
     /// Load exactly `--docs` documents, below the floor of a full scale too.
     exact_docs: bool,
+    /// Ids of a G2 smoke run, which then follows `--docs` and `--writers`.
+    id_set: Option<usize>,
 }
 
 impl Config {
@@ -180,6 +182,7 @@ impl Default for Config {
             refresh_interval: None,
             no_request_cache: false,
             exact_docs: false,
+            id_set: None,
         }
     }
 }
@@ -288,9 +291,13 @@ fn parse_args() -> Config {
             }
             "--no-request-cache" => cfg.no_request_cache = true,
             "--exact-docs" => cfg.exact_docs = true,
+            "--id-set" => {
+                i += 1;
+                cfg.id_set = Some(args[i].parse().expect("valid --id-set"));
+            }
             "--help" | "-h" => {
                 println!(
-                    "Usage: bulk_bench [--mode throughput|raw|g1|g2|g3|g4|g5|g6|http-timeout|all] [--scale smoke|full] [--docs N] [--dup-docs N] [--batch-size B] [--writers 1,8,30] [--dup-pct 0,10 | --dup-permille 0,10] [--data-dir PATH] [--mapping real|dataprep] [--searchers S] [--indices M] [--clients C] [--timeout-ms MS] [--max-tries K] [--refresh-interval 1s] [--no-request-cache] [--exact-docs]"
+                    "Usage: bulk_bench [--mode throughput|raw|g1|g2|g3|g4|g5|g6|http-timeout|all] [--scale smoke|full] [--docs N] [--dup-docs N] [--batch-size B] [--writers 1,8,30] [--dup-pct 0,10 | --dup-permille 0,10] [--data-dir PATH] [--mapping real|dataprep] [--searchers S] [--indices M] [--clients C] [--timeout-ms MS] [--max-tries K] [--refresh-interval 1s] [--no-request-cache] [--exact-docs] [--id-set N]"
                 );
                 std::process::exit(0);
             }
@@ -1168,6 +1175,11 @@ async fn run_g1(cfg: &Config) {
 /// G2 — Update-heavy: partial `_update` and overwrites over a fixed id set (50% and 100%).
 async fn run_g2(cfg: &Config) {
     let (id_set_size, total_ops, writers) = match cfg.scale {
+        ScaleChoice::Smoke if cfg.id_set.is_some() => (
+            cfg.id_set.unwrap_or_default(),
+            cfg.docs,
+            *cfg.writers.last().unwrap_or(&30),
+        ),
         ScaleChoice::Smoke => (2_000usize, 10_000usize, 4usize),
         ScaleChoice::Full => (
             50_000usize,

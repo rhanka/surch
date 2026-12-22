@@ -242,8 +242,6 @@ impl LaneJob {
             Err(_) => {
                 // Nothing was installed: the index stays as it is.
                 tracing::error!(index = %self.index, "background work on an index panicked");
-                lane.work_starts();
-                lane.work_pauses();
             }
         }
         if !lane.work_stops() {

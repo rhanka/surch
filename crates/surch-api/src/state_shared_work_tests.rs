@@ -9,7 +9,7 @@
 //! - The disk reserved by small indices, and a full disk.
 
 use super::*;
-use crate::state::background::Background;
+use crate::state::background::{Background, Progress};
 
 /// An app of its own threads, at most `limits` by class.
 fn app_with_threads(limits: [usize; 3]) -> AppState {
@@ -375,7 +375,20 @@ fn a_busy_job_leaves_a_turn_to_the_others() {
 /// thread there is publishes the other indices meanwhile.
 #[test]
 fn a_seal_that_waits_for_a_batch_holds_no_thread() {
-    let app = app_with_threads([1, 1, 1]);
+    let sealers = Arc::new(Mutex::new(Vec::new()));
+    let hook = {
+        let sealers = Arc::clone(&sealers);
+        move |point| {
+            if point == PausePoint::Seal {
+                let name = std::thread::current().name().map(str::to_owned);
+                sealers.lock().unwrap().push(name.unwrap_or_default());
+            }
+        }
+    };
+    let app = AppState {
+        on_pause_point: Some(Arc::new(hook)),
+        ..app_with_threads([1, 1, 1])
+    };
     create_docs(&app);
     create(&app, "other");
     let mut batch = Batch::of(&app, vec![old_version("late")]);
@@ -390,12 +403,37 @@ fn a_seal_that_waits_for_a_batch_holds_no_thread() {
     }
     assert_eq!(published(&app, DOCS), 0);
     batch.insert(&app);
-    // Nobody asks: the last insert submitted the seal again.
+    // Nobody asks: the last insert submitted the seal again, and did not run it.
     wait_until("the late batch is published", || published(&app, DOCS) == 1);
+    assert_eq!(*sealers.lock().unwrap(), ["surch-short"; 4]);
     assert_eq!(
         hits(&published_view(&app), json!({"match_all": {}})).len(),
         1
     );
+}
+
+/// Work that comes up while a piece of the same lane panics is not forgotten.
+#[test]
+fn a_panic_forgets_no_work() {
+    static RUNS: AtomicUsize = AtomicUsize::new(0);
+    fn step(
+        _: &AppState,
+        _: &str,
+        writer: &Arc<IndexWriter>,
+        _: Class,
+    ) -> Result<Progress, RefreshError> {
+        if RUNS.fetch_add(1, Ordering::Relaxed) == 0 {
+            assert!(!writer.tier_merges.claim_work(), "the job is running");
+            panic!("on purpose");
+        }
+        Ok(Progress::Done)
+    }
+    let app = app_with_threads([1, 1, 1]);
+    create_docs(&app);
+    let writer = app.writer_of(DOCS).unwrap();
+    let lane = |writer: &IndexWriter| &writer.tier_merges;
+    app.start_work(Class::Short, DOCS, &writer, lane, step);
+    wait_until("the lane looks again", || RUNS.load(Ordering::Relaxed) == 2);
 }
 
 /// The same when a reader seals the oldest generation: the next ones are
