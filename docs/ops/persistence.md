@@ -186,17 +186,46 @@ for another delete.
 A commit only writes what changed: segments already on disk are
 recognised by identity and never rewritten; `ids-*.ids` is rewritten
 only when the id maps changed; `meta-*.meta` is small except for the D1
-block directory. The id-maps rewrite is O(corpus) per refresh that
-changed them — the same order as the in-memory FST merge the refresh
-already performs.
+block directory. A segment that only lost documents gets a new `.seg`
+file and keeps its `.pst` and `.sub`. The id-maps rewrite is O(corpus)
+per refresh that changed them.
+
+**What a `_refresh` answers for.** Every write acknowledged before the
+request arrived is visible to searches and durable when it answers 200.
+Writes and searches of the index go on while it commits. A write
+acknowledged during the request may or may not be in the commit; if it is
+not, the next one has it. A commit never holds a part of a document, nor a
+write without those of the same index sequenced before it: it is one
+published state of the index. When the request fails, the previous commit
+stays, whole, and the index keeps serving.
+
+**Refreshes that do not commit.** With an explicit
+`index.refresh_interval`, the periodic refresh, and the publish that
+`refresh=wait_for` waits for, make writes visible and commit nothing. A
+crash takes back what they showed since the last commit. `-1` stops the
+periodic refresh; it is no promise that nothing becomes visible: a full
+write buffer, a commit (that of an idle small index included), and a
+change of the mapping or of the settings publish too. Without the setting,
+a search sees every write acknowledged before it, as before.
 
 ## Crash safety
 
-Commit order for a new generation (under the index write lock):
+A `_refresh` writes its generation without holding the index. It first
+pins one published state: the segments, the id maps and the write history
+of the same publish, none of which ever changes again. The other commits
+(create, mapping, settings, restore, snapshot) own the index while they
+write the same files in the same order. Commits, deletes and replacements
+of one index take turns, so two generations are never written at once.
+
+Files are written in parallel within steps 1-3; each step below that
+starts after them waits for all of them.
 
 1. `source.dat`: in-progress D1 block sealed, file trimmed to its
    written length and `fsync`ed; reachable as `<index>/source.dat`
    (hard link on first commit, same inode afterwards).
+   Bytes past the committed length belong to later writes; blocks that
+   already had their place in the file when the length was taken are
+   waited for, since the hash covers them.
 2. New segment files: `.pst` / `.sub` trimmed and linked, `fsync`ed;
    `.seg` written and `fsync`ed.
 3. `ids-*.ids` (if changed) and `meta-*.meta`, `fsync`ed.
@@ -204,6 +233,18 @@ Commit order for a new generation (under the index write lock):
 5. `MANIFEST.tmp.<pid>.<nonce>` written + `fsync`, `rename` over
    `MANIFEST`, `fsync` of the directory — **the commit point**.
 6. Files no longer referenced are deleted (best effort).
+
+| Crash | On disk | After the next open |
+|---|---|---|
+| during steps 1-4 | the previous manifest, new files nobody names | the previous commit; the new files are swept, `source.dat` is cut back |
+| during step 5, before the rename is durable | either manifest, whole | the commit it names |
+| after step 5 | the new manifest, perhaps files of the previous one | the new commit; those files are swept |
+
+Large segments and full 64 MiB pieces of `source.dat` are `fsync`ed and
+hashed by a background thread before any commit needs them. Nothing names
+them until a manifest does, and step 1-2 `fsync`s the same files again: the
+thread only makes that short. A commit that fails never lets another one
+use its file names.
 
 Argument: before step 5 completes, `MANIFEST` is the previous generation
 and still names only files that existed and were durable when it was

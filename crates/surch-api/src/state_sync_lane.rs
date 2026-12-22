@@ -8,7 +8,9 @@
 //! links files that are already on the disk, and only writes what is left.
 //!
 //! Nothing here is visible or named by a manifest: losing it costs the next
-//! commit some time.
+//! commit some time. A disk that refuses the data is another matter. The
+//! system may not say so again to the commit, which then fails; see
+//! [`SyncFaults`].
 
 use surch_index::document_index::SyncedSegments;
 
@@ -86,6 +88,9 @@ impl AppState {
         let Some(committed) = self.committed_source(index, writer) else {
             return false;
         };
+        if writer.sync_faults.check(std::path::Path::new("")).is_err() {
+            return false;
+        }
         let written = writer.source().bytes_written();
         let durable = writer.synced().source.end(committed);
         written >= durable + MIN_SOURCE_BYTES
@@ -135,7 +140,7 @@ impl AppState {
             let source = self.sync_source_piece(writer, committed)?;
             let segment = self.plan_segment_sync(index, writer, min_bytes);
             if let Some(segment) = &segment {
-                let files = segment.run()?;
+                let files = segment.run(&writer.sync_faults)?;
                 writer.synced().segments.insert(segment, files);
             }
             if !source && segment.is_none() {
@@ -159,8 +164,8 @@ impl AppState {
             return Ok(false);
         }
         source.wait_written();
-        let failed = |error| PersistError::io(source.path(), error);
-        source.sync_written().map_err(failed)?;
+        let synced = source.sync_written();
+        writer.sync_faults.note(source.path(), synced)?;
         let hash = hash_file_range(source.path(), start, end)?;
         let piece = SyncedPiece { start, end, hash };
         writer.synced().source.0.push(piece);

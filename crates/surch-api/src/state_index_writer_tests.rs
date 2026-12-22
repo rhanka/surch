@@ -2970,3 +2970,34 @@ fn data_synced_ahead_is_committed_as_it_would_have_been() {
         assert_eq!(&observe(&root.open()), live);
     }
 }
+
+/// The disk refused data in the background. The commit that follows cannot
+/// learn it from its own `fsync`: it fails, and so does every later one, while
+/// the index goes on serving. A restart is back at the last commit.
+#[test]
+fn a_failed_background_sync_fails_the_commits() {
+    let root = DataRoot::new();
+    let app = root.open();
+    create_docs(&app);
+    app.apply_document_writes(OLD_IDS.map(old_version).to_vec());
+    app.refresh_index(DOCS).unwrap();
+    let committed = observe(&app);
+    change_old_versions(&app);
+    let writer = app.writer_of(DOCS).unwrap();
+    let refused = Err(std::io::Error::other("no space"));
+    let noted = writer
+        .sync_faults
+        .note(std::path::Path::new("spill"), refused);
+    assert!(noted.is_err());
+    for _ in 0..2 {
+        let error = app.refresh_index(DOCS).unwrap_err();
+        let RefreshError::Persist(error) = error else {
+            panic!("{error:?}");
+        };
+        assert!(error.to_string().contains("spill: no space"), "{error}");
+        assert_changed_published(&app);
+    }
+    assert!(app.pin_index_for_snapshot(DOCS).is_err());
+    drop((writer, app));
+    assert_eq!(observe(&root.open()), committed);
+}

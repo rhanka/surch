@@ -2003,7 +2003,7 @@ use crate::stats::{
 use crate::topn::TopN;
 use surch_store::persist::{
     fsync_dir, full_verification_enabled, hash_file_range, link_or_copy, open_framed_file,
-    write_framed_file, FramedReader, FramedWriter, PersistError,
+    write_framed_file, FramedReader, FramedWriter, PersistError, SyncFaults,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]

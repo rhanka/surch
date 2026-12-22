@@ -451,6 +451,7 @@ struct Writing<'a> {
     /// Holds every document of the view.
     source: &'a SourceStore,
     synced: &'a SyncedData,
+    faults: &'a SyncFaults,
     /// The last commit.
     state: &'a IndexPersistState,
     /// Segments whose `.seg` is written again whatever the last commit knows.
@@ -472,10 +473,14 @@ fn write_generation(
         history,
         source,
         synced,
+        faults,
         state,
         dirty_segments,
     } = writing;
     let dir = &state.dir;
+    // Before anything is written for nothing, and again before the manifest:
+    // the background thread may fail meanwhile.
+    faults.check(dir)?;
     let known_ids = match (&state.ids, view.id_maps_key()) {
         (Some((Some(known), file)), Some(key)) if *known == key => Some(file.clone()),
         _ => None,
@@ -527,6 +532,7 @@ fn write_generation(
     let (segments, segment_cache) = segments?;
     let (ids, meta) = (ids?, meta?);
     reached(Written::Files);
+    faults.check(dir)?;
 
     let step = Instant::now();
     fsync_dir(dir)?;
@@ -618,6 +624,7 @@ impl InMemoryIndex {
                     history: &history,
                     source: &source,
                     synced: &self.writer.synced().clone(),
+                    faults: &self.writer.sync_faults,
                     state,
                     dirty_segments: &dirty_segments,
                 },
@@ -767,6 +774,7 @@ impl AppState {
                 history: &history,
                 source: &source,
                 synced: &synced,
+                faults: &writer.sync_faults,
                 state: &state,
                 dirty_segments: &[],
             },
