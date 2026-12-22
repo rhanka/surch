@@ -860,6 +860,16 @@ impl IndexWriter {
         generation + 1
     }
 
+    /// Compress and write the `_source` blocks this batch filled. It holds
+    /// the gate, so an exclusive operation finds every full block written.
+    fn write_full_blocks(&self) {
+        let claimed = self.source_mut().claim_full_blocks();
+        if !claimed.is_empty() {
+            let sealed = SealedBlocks::compress(claimed);
+            self.source_mut().install_blocks(sealed);
+        }
+    }
+
     /// Install the base a publish left behind, below the generations that are
     /// still queued.
     fn rebase(&self, mut base: IdBase, published_below: u64) {
@@ -1294,7 +1304,7 @@ impl IndexWriter {
                     }
                     let serialized =
                         serde_json::to_vec(source).expect("a validated _source serialises to JSON");
-                    store_source_bytes(leaves.source(), &serialized, mode)
+                    store_source_deferred(leaves.source(), &serialized, mode)
                 }
                 None => {
                     let write = prepared
@@ -1309,7 +1319,7 @@ impl IndexWriter {
                             *all |= bits;
                         }
                     }
-                    store_source_bytes(leaves.source(), &write.serialized, mode)
+                    store_source_deferred(leaves.source(), &write.serialized, mode)
                 }
             };
             let (doc_id, revision) = active.upsert(leaves.history(), id, &resolved, blob, now);
@@ -1749,6 +1759,7 @@ impl AppState {
                 }
             };
             paths.under_sequencer |= prepared.documents.is_none();
+            writer.write_full_blocks();
             let touched = sequenced.1.touched;
             let bytes = insert_chunk(&writer, items, prepared.documents.take(), sequenced);
             self.rotate_if_full(index, &writer, bytes);

@@ -502,6 +502,85 @@ enum SourceWriteMode {
     ZstdBlock,
 }
 
+/// Directory entries of the sealed blocks, in chunks: a pinned view shares
+/// every full chunk, so growing the directory after a pin copies one chunk at
+/// most, whatever the size of the index.
+#[derive(Clone, Debug, Default)]
+struct BlockDirectory {
+    chunks: Vec<Arc<Vec<u64>>>,
+}
+
+impl BlockDirectory {
+    const CHUNK: usize = 1024;
+
+    fn from_entries(entries: &[u64]) -> Self {
+        let chunks = entries.chunks(Self::CHUNK);
+        Self {
+            chunks: chunks.map(|chunk| Arc::new(chunk.to_vec())).collect(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self.chunks.split_last() {
+            Some((last, full)) => full.len() * Self::CHUNK + last.len(),
+            None => 0,
+        }
+    }
+
+    fn get(&self, block_id: u64) -> Option<u64> {
+        let at = block_id as usize;
+        let chunk = self.chunks.get(at / Self::CHUNK)?;
+        chunk.get(at % Self::CHUNK).copied()
+    }
+
+    fn push(&mut self, entry: u64) {
+        match self.chunks.last_mut() {
+            Some(last) if last.len() < Self::CHUNK => Arc::make_mut(last).push(entry),
+            _ => self.chunks.push(Arc::new(vec![entry])),
+        }
+    }
+
+    fn to_vec(&self) -> Vec<u64> {
+        self.chunks
+            .iter()
+            .flat_map(|chunk| chunk.iter().copied())
+            .collect()
+    }
+}
+
+/// A block that reached its size and is not in the directory yet.
+#[derive(Clone, Debug)]
+enum FullBlock {
+    Raw {
+        raw: Arc<Vec<u8>>,
+        claimed: bool,
+    },
+    /// Written, behind a block that is not.
+    Sealed(u64),
+}
+
+/// Compressed blocks, laid end to end.
+struct SealedBlocks {
+    bytes: Vec<u8>,
+    /// Number and compressed length of each block.
+    blocks: Vec<(u64, u32)>,
+}
+
+impl SealedBlocks {
+    fn compress(raw: Vec<(u64, Arc<Vec<u8>>)>) -> Self {
+        let mut sealed = Self {
+            bytes: Vec::new(),
+            blocks: Vec::with_capacity(raw.len()),
+        };
+        for (id, raw) in raw {
+            let compressed = SourceBlob::encode_zstd(&raw);
+            sealed.blocks.push((id, compressed.len() as u32));
+            sealed.bytes.extend_from_slice(&compressed);
+        }
+        sealed
+    }
+}
+
 /// Store `_source` : enveloppe le segment d'octets bruts
 /// ([`SourceSegment`]) et y ajoute le format de blocs D1.
 ///
@@ -522,9 +601,13 @@ struct SourceStore {
     /// packees par [`pack_block_dir_entry`]. Append-only : une entree
     /// n'est jamais reecrite, ce qui rend un bloc scelle IMMUABLE — la
     /// condition qui autorise le cache thread-local.
-    blocks: Arc<Vec<u64>>,
+    blocks: BlockDirectory,
+    /// Lot M3: full blocks that are not in `blocks` yet, numbered from
+    /// `blocks.len()`. The sequencer leaves them here, and its batch
+    /// compresses them once it has released the sequencer.
+    full: std::collections::VecDeque<FullBlock>,
     /// Bloc en cours d'accumulation, en octets BRUTS. Son `block_id`
-    /// implicite est `blocks.len()` : un document ecrit dedans est donc
+    /// implicite est `blocks.len() + full.len()` : un document ecrit dedans est donc
     /// adressable IMMEDIATEMENT, avant meme que le bloc soit compresse et
     /// ecrit — c'est ce qui evite toute reprise de slot apres coup.
     pending: Vec<u8>,
@@ -535,7 +618,8 @@ impl Default for SourceStore {
     fn default() -> Self {
         Self {
             segment: SourceSegment::default(),
-            blocks: Arc::default(),
+            blocks: BlockDirectory::default(),
+            full: Default::default(),
             pending: Vec::new(),
             epoch: next_source_store_epoch(),
         }
@@ -567,6 +651,7 @@ impl SourceStore {
         Self {
             segment: self.segment.pin(),
             blocks: self.blocks.clone(),
+            full: self.full.clone(),
             pending: self.pending.clone(),
             epoch: self.epoch,
         }
@@ -578,7 +663,8 @@ impl SourceStore {
     fn open_persisted(path: &std::path::Path, len: u64, blocks: Vec<u64>) -> std::io::Result<Self> {
         Ok(Self {
             segment: SourceSegment::open_persisted(path, len)?,
-            blocks: Arc::new(blocks),
+            blocks: BlockDirectory::from_entries(&blocks),
+            full: Default::default(),
             pending: Vec::new(),
             epoch: next_source_store_epoch(),
         })
@@ -598,7 +684,8 @@ impl SourceStore {
     #[cfg(test)]
     fn reset(&mut self) {
         self.segment.reset();
-        self.blocks = Arc::default();
+        self.blocks = BlockDirectory::default();
+        self.full.clear();
         self.pending.clear();
         self.pending.shrink_to_fit();
         // Nouvelle epoque : les `block_id` repartent de 0 sur un contenu
@@ -626,12 +713,20 @@ impl SourceStore {
     /// strictement MOINS de syscalls et de contextes zstd que le chemin
     /// par-document qu'il remplace.
     fn append_block_doc(&mut self, raw: &[u8]) -> u64 {
-        let block_id = self.blocks.len() as u64;
+        let locator = self.append_block_doc_deferred(raw);
+        self.seal_full_blocks();
+        locator
+    }
+
+    /// [`Self::append_block_doc`] that leaves a full block to
+    /// [`Self::claim_full_blocks`].
+    fn append_block_doc_deferred(&mut self, raw: &[u8]) -> u64 {
+        let block_id = (self.blocks.len() + self.full.len()) as u64;
         let intra_offset = self.pending.len() as u32;
         let locator = pack_block_locator(block_id, intra_offset);
         self.pending.extend_from_slice(raw);
         if self.pending.len() >= SOURCE_BLOCK_TARGET_BYTES {
-            self.flush_pending_block();
+            self.close_pending_block();
         }
         locator
     }
@@ -640,15 +735,74 @@ impl SourceStore {
     /// entree de repertoire. No-op si le tampon est vide (donc idempotent,
     /// et appelable a chaque `densify` sans condition).
     fn flush_pending_block(&mut self) {
-        if self.pending.is_empty() {
+        if !self.pending.is_empty() {
+            self.close_pending_block();
+        }
+        self.seal_full_blocks();
+    }
+
+    fn close_pending_block(&mut self) {
+        let next = Vec::with_capacity(self.pending.capacity());
+        let raw = Arc::new(std::mem::replace(&mut self.pending, next));
+        self.full.push_back(FullBlock::Raw {
+            raw,
+            claimed: false,
+        });
+    }
+
+    /// Compress and write every full block, claimed or not.
+    fn seal_full_blocks(&mut self) {
+        let first = self.blocks.len() as u64;
+        let raw = (first..).zip(&self.full).filter_map(|(id, block)| {
+            let FullBlock::Raw { raw, .. } = block else {
+                return None;
+            };
+            Some((id, Arc::clone(raw)))
+        });
+        let raw: Vec<_> = raw.collect();
+        self.install_blocks(SealedBlocks::compress(raw));
+    }
+
+    /// The full blocks nobody compresses yet. The caller compresses them
+    /// without holding the store, then calls [`Self::install_blocks`].
+    fn claim_full_blocks(&mut self) -> Vec<(u64, Arc<Vec<u8>>)> {
+        let first = self.blocks.len() as u64;
+        let mut claims = Vec::new();
+        for (id, block) in (first..).zip(&mut self.full) {
+            if let FullBlock::Raw { raw, claimed } = block {
+                if !std::mem::replace(claimed, true) {
+                    claims.push((id, Arc::clone(raw)));
+                }
+            }
+        }
+        claims
+    }
+
+    /// Write compressed blocks and name them in the directory, which grows in
+    /// block order. A block that another caller sealed meanwhile is skipped.
+    fn install_blocks(&mut self, sealed: SealedBlocks) {
+        if sealed.blocks.is_empty() {
             return;
         }
-        let compressed = SourceBlob::encode_zstd(&self.pending);
-        let (file_offset, compressed_len) = self.segment.append(&compressed);
-        Arc::make_mut(&mut self.blocks).push(pack_block_dir_entry(file_offset, compressed_len));
-        // `clear()` et NON `= Vec::new()` : la capacite survit d'un bloc
-        // au suivant, donc zero re-allocation dans la boucle de bulk.
-        self.pending.clear();
+        let (mut offset, _) = self.segment.append(&sealed.bytes);
+        for (id, length) in sealed.blocks {
+            let at = id.checked_sub(self.blocks.len() as u64);
+            if let Some(block) = at.and_then(|at| self.full.get_mut(at as usize)) {
+                if matches!(block, FullBlock::Raw { .. }) {
+                    *block = FullBlock::Sealed(pack_block_dir_entry(offset, length));
+                }
+            }
+            offset += u64::from(length);
+        }
+        while let Some(&FullBlock::Sealed(entry)) = self.full.front() {
+            self.blocks.push(entry);
+            self.full.pop_front();
+        }
+    }
+
+    /// Full blocks of raw bytes held until they are written.
+    fn unwritten_blocks(&self) -> usize {
+        self.full.len()
     }
 
     /// Restitue les `raw_len` octets du document situe a `locator`.
@@ -669,26 +823,36 @@ impl SourceStore {
         let start = intra_offset as usize;
         let end = start + raw_len as usize;
 
-        // Bloc encore en cours d'accumulation : il n'est PAS sur disque,
-        // ses octets bruts sont dans `pending`.
-        if block_id == self.blocks.len() as u64 {
-            assert!(
-                end <= self.pending.len(),
-                "tranche _source [{start}..{end}) hors du bloc en cours ({} o) — contrat D1",
-                self.pending.len()
-            );
-            let bytes = self.pending[start..end].to_vec();
-            if let Some(profile) = profile {
-                profile.source_bytes += u64::from(raw_len);
+        // Bloc encore en cours d'accumulation, ou plein mais pas encore
+        // compresse : il n'est PAS sur disque, ses octets bruts sont en RAM.
+        let entry = match self.blocks.get(block_id) {
+            Some(entry) => entry,
+            None => {
+                let at = block_id as usize - self.blocks.len();
+                let raw = match self.full.get(at) {
+                    Some(&FullBlock::Sealed(entry)) => Err(entry),
+                    Some(FullBlock::Raw { raw, .. }) => Ok(raw.as_slice()),
+                    None if at == self.full.len() => Ok(self.pending.as_slice()),
+                    None => panic!(
+                        "bloc _source #{block_id} absent du repertoire ({} blocs scelles) — contrat D1",
+                        self.blocks.len()
+                    ),
+                };
+                match raw {
+                    Err(entry) => entry,
+                    Ok(raw) => {
+                        assert!(
+                            end <= raw.len(),
+                            "tranche _source [{start}..{end}) hors du bloc en cours ({} o) — contrat D1",
+                            raw.len()
+                        );
+                        if let Some(profile) = profile {
+                            profile.source_bytes += u64::from(raw_len);
+                        }
+                        return raw[start..end].to_vec();
+                    }
+                }
             }
-            return bytes;
-        }
-
-        let Some(&entry) = self.blocks.get(block_id as usize) else {
-            panic!(
-                "bloc _source #{block_id} absent du repertoire ({} blocs scelles) — contrat D1",
-                self.blocks.len()
-            );
         };
         let (file_offset, compressed_len) = unpack_block_dir_entry(entry);
 
@@ -888,7 +1052,20 @@ fn source_write_mode() -> SourceWriteMode {
 /// ou le format d'ecriture est choisi, donc le point que les tests
 /// exercent pour les TROIS modes sans dependre d'un `OnceLock` deja fige
 /// par un autre test du meme binaire.
+#[cfg(test)]
 fn store_source_bytes(
+    store: &mut SourceStore,
+    serialized: &[u8],
+    mode: SourceWriteMode,
+) -> SourceBlob {
+    let blob = store_source_deferred(store, serialized, mode);
+    store.seal_full_blocks();
+    blob
+}
+
+/// [`store_source_bytes`], but a block it fills is left for
+/// [`SourceStore::claim_full_blocks`].
+fn store_source_deferred(
     store: &mut SourceStore,
     serialized: &[u8],
     mode: SourceWriteMode,
@@ -912,7 +1089,7 @@ fn store_source_bytes(
             }
         }
         SourceWriteMode::ZstdBlock => {
-            let locator = store.append_block_doc(serialized);
+            let locator = store.append_block_doc_deferred(serialized);
             SourceBlob::OnDisk {
                 offset: locator,
                 length: serialized.len() as u32,
@@ -3043,10 +3220,10 @@ mod packed_document_slot_tests {
 #[cfg(test)]
 mod source_block_store_tests {
     use super::{
-        pack_block_locator, read_on_disk_bytes, store_source_bytes, unpack_block_locator,
-        SourceBlob, SourceStore, SourceWriteMode, SOURCE_BLOCK_CACHE_MAX_BYTES,
-        SOURCE_BLOCK_ID_MAX, SOURCE_BLOCK_INTRA_MAX, SOURCE_BLOCK_TARGET_BYTES, SOURCE_CODEC_BLOCK,
-        SOURCE_CODEC_RAW, SOURCE_CODEC_ZSTD,
+        pack_block_locator, read_on_disk_bytes, store_source_bytes, store_source_deferred,
+        unpack_block_locator, SealedBlocks, SourceBlob, SourceStore, SourceWriteMode,
+        SOURCE_BLOCK_CACHE_MAX_BYTES, SOURCE_BLOCK_ID_MAX, SOURCE_BLOCK_INTRA_MAX,
+        SOURCE_BLOCK_TARGET_BYTES, SOURCE_CODEC_BLOCK, SOURCE_CODEC_RAW, SOURCE_CODEC_ZSTD,
     };
 
     /// Ecrit `payload` dans `store` selon `mode` et rend `(blob, attendu)`.
@@ -3087,6 +3264,53 @@ mod source_block_store_tests {
     /// tag is per slot, so a mixed store is legal) reads back byte for byte
     /// from the reopened, persisted `source.dat` + block directory, and the
     /// reopened store keeps appending after the committed prefix.
+    /// Lot M3: blocks are compressed outside the lock of the store, by several
+    /// writers that finish in any order. Every document reads back at each
+    /// point, from the store and from views pinned earlier.
+    #[test]
+    fn full_blocks_sealed_out_of_order_read_back() {
+        let mut store = SourceStore::default();
+        let mut written = Vec::new();
+        let mut fill = |store: &mut SourceStore, from: usize| {
+            for i in from..from + 500 {
+                let payload = doc(i);
+                let blob = store_source_deferred(store, &payload, SourceWriteMode::ZstdBlock);
+                written.push((blob, payload));
+            }
+            written.clone()
+        };
+        let check = |store: &SourceStore, written: &[(SourceBlob, Vec<u8>)], label: &str| {
+            for (blob, payload) in written {
+                assert_reads_back(store, blob, payload, label);
+            }
+        };
+        fill(&mut store, 0);
+        let first = store.claim_full_blocks();
+        let seen = fill(&mut store, 500);
+        let second = store.claim_full_blocks();
+        assert!(first.len() > 1 && second.len() > 1);
+        assert!(store.claim_full_blocks().is_empty(), "claimed once");
+        let raw = store.pin();
+        check(&raw, &seen, "nothing written");
+
+        store.install_blocks(SealedBlocks::compress(second));
+        assert_eq!(store.blocks.len(), 0, "the first blocks are missing");
+        let partial = store.pin();
+        check(&partial, &seen, "second half written");
+
+        // A flush seals what is still claimed; the late install is ignored.
+        store.flush_pending_block();
+        let blocks = store.blocks.to_vec();
+        assert_eq!(store.unwritten_blocks(), 0);
+        store.install_blocks(SealedBlocks::compress(first));
+        assert_eq!(store.blocks.to_vec(), blocks);
+        let all = fill(&mut store, 1_000);
+        store.flush_pending_block();
+        check(&store, &all, "everything written");
+        check(&raw, &seen, "pinned before the writes");
+        check(&partial, &seen, "pinned between the writes");
+    }
+
     #[test]
     fn persisted_store_reopens_every_codec_byte_for_byte() {
         let mut store = SourceStore::default();
@@ -3105,7 +3329,7 @@ mod source_block_store_tests {
         let len = store.bytes_written();
         let persisted = store.segment.path().with_extension("persisted");
         std::fs::hard_link(store.segment.path(), &persisted).expect("link");
-        let blocks = store.blocks.as_ref().clone();
+        let blocks = store.blocks.to_vec();
         drop(store);
 
         let mut reopened = SourceStore::open_persisted(&persisted, len, blocks).expect("reopen");
@@ -3968,10 +4192,9 @@ impl InMemoryIndex {
                 + (d.uid_present.capacity() + d.slot_present.capacity()) as u64 * 8
         });
         parts.push((Arc::as_ptr(&self.dense) as usize, forward + disk));
-        parts.push((
-            Arc::as_ptr(&self.source_store.blocks) as usize,
-            self.source_store.blocks.capacity() as u64 * 8,
-        ));
+        for chunk in &self.source_store.blocks.chunks {
+            parts.push((Arc::as_ptr(chunk) as usize, chunk.capacity() as u64 * 8));
+        }
         parts.push((
             Arc::as_ptr(&self.mapping) as usize,
             if measure {
@@ -10983,7 +11206,8 @@ impl InMemoryIndex {
         put_json(out, &self.settings)?;
         out.put_u32(self.next_doc_id)?;
         out.put_u32(self.live_count)?;
-        out.put_u64s(&self.source_store.blocks)?;
+        debug_assert_eq!(self.source_store.unwritten_blocks(), 0);
+        out.put_u64s(&self.source_store.blocks.to_vec())?;
         self.index.encode_index_state(out)?;
         // MVP L1c (`META` format 3): per-field value kinds.
         out.put_u8(u8::from(self.value_kinds.is_unknown()))?;
