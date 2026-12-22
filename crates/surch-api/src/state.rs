@@ -212,12 +212,14 @@ mod source_segment {
             if self.allocated <= kept || !self.reserved.lock().is_empty() {
                 return;
             }
-            let written = |file: &File| Ok(file.metadata()?.len() >= self.next_offset);
-            match written(&self.file).and_then(|written: bool| match written {
-                true => self.file.set_len(kept),
-                // `sync` reports it.
-                false => Ok(()),
-            }) {
+            let trimmed = self.file.metadata().and_then(|metadata| {
+                match metadata.len() >= self.next_offset {
+                    true => self.file.set_len(kept),
+                    // `sync` reports it.
+                    false => Ok(()),
+                }
+            });
+            match trimmed {
                 Ok(()) => self.allocated = kept,
                 Err(error) => tracing::warn!(
                     target: "surch_api::source_store",
