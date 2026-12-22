@@ -1769,6 +1769,9 @@ mod id_layers;
 mod index_writer;
 #[path = "state_merge_lane.rs"]
 mod merge_lane;
+#[path = "state_refresh_policy.rs"]
+mod refresh_policy;
+pub(crate) use refresh_policy::{AwaitedWrites, RefreshPolicy, REFRESH_INTERVAL};
 
 /// Throwaway M0 spike hooks (`ingest_spike` binary only).
 /// Zero production behaviour change: only forwards to `SourceStore` and
@@ -4047,11 +4050,13 @@ impl Default for InMemoryIndex {
 
 impl InMemoryIndex {
     fn new(mapping: IndexMapping, settings: Value) -> Self {
-        Self {
+        let index = Self {
             mapping: mapping.into(),
             settings: settings.into(),
             ..Self::default()
-        }
+        };
+        index.follow_refresh_settings();
+        index
     }
 
     /// An index whose writer owns `source` and `history`, with nothing
@@ -5936,7 +5941,10 @@ impl<'a> IndexReader<'a> {
                 source_epoch: self.data.source_store.epoch,
                 terms_build_count: self.data.index.terms_build_count(),
                 segment_count: self.data.index.segment_count(),
-                pending_ops: self.data.pending_ops() as usize,
+                pending_ops: match self.data.reads_published_only() {
+                    true => 0,
+                    false => self.data.pending_ops() as usize,
+                },
                 tombstone_epoch: self.data.index.tombstone_epoch(),
             }
         })
@@ -6251,8 +6259,12 @@ impl<'a> IndexReader<'a> {
     /// their own ([`Self::doc_value_frequencies`]). Declining for them made
     /// each aggregation over an index with one overwrite read every matched
     /// `_source` at once.
+    ///
+    /// Under an explicit refresh policy pending writes are no race: the read
+    /// is meant to miss them.
     pub(crate) fn index_covers_live_documents(&self) -> bool {
-        self.data.generation_is_empty() && self.published_index_is_complete()
+        (self.data.reads_published_only() || self.data.generation_is_empty())
+            && self.published_index_is_complete()
     }
 
     /// Lot M3: whether the published index holds exactly the published live
@@ -6801,6 +6813,9 @@ impl AppState {
         indices: &[String],
     ) -> Result<Self, crate::OpenSearchError> {
         for name in indices {
+            if self.reads_published_only(name) {
+                continue;
+            }
             self.publish_pending(name)
                 .map_err(|_| crate::OpenSearchError::internal_server_error())?;
         }
@@ -7052,6 +7067,7 @@ impl AppState {
             return Err(error);
         }
         drop(store);
+        self.schedule_refreshes();
         // Empty index, but seed the gauges at zero so the scrape advertises
         // the index from the moment it exists rather than only after the
         // first write.
@@ -7490,7 +7506,9 @@ impl AppState {
 
     /// Publish the writes sequenced so far on the named index, if any is
     /// pending. Search entry points call this before grabbing the read lock,
-    /// so every search sees the writes acknowledged before it started. The
+    /// so every search sees the writes acknowledged before it started, unless
+    /// the index has a refresh policy ([`refresh_policy`]): then it sees the
+    /// last publish and this does nothing. The
     /// published `DocumentIndex` is never dirty: publishing seals only what
     /// was written since the last publish, off every lock, and installs it
     /// under a short one.
@@ -7499,8 +7517,8 @@ impl AppState {
     /// failed search over a consistent state. Must never be called while
     /// holding the store lock.
     pub fn ensure_terms_ready(&self, index: &str) {
-        if let Err(error) = self.publish_pending(index) {
-            tracing::warn!(%error, index, "generation publish deferred");
+        if !self.reads_published_only(index) {
+            self.publish_now(index);
         }
     }
 
@@ -7677,7 +7695,7 @@ impl AppState {
         store
             .indices
             .get(index)
-            .map_or(0, |index| u64::from(index.writer.live_count()))
+            .map_or(0, |index| u64::from(index.searchable_count()))
     }
 
     pub fn mapping(&self, index: &str) -> Option<Value> {
@@ -10187,8 +10205,10 @@ impl AppState {
         f: impl FnOnce(Option<IndexReader<'_>>) -> R,
     ) -> Option<R> {
         let acknowledged = |store: &MemoryStore| {
+            // A read that publishes nothing misses nothing either.
             let data = store.indices.get(index);
-            data.map(|data| data.writer.acknowledged())
+            data.filter(|data| !data.reads_published_only())
+                .map(|data| data.writer.acknowledged())
         };
         for _ in 0..TERMS_READY_RETRY_BOUND {
             // Takes the write lock: MUST stay outside the read guard (the
@@ -10293,7 +10313,7 @@ impl AppState {
         };
         Some(IndexGaugeSnapshot {
             usage,
-            doc_count: u64::from(data.writer.live_count()),
+            doc_count: u64::from(data.searchable_count()),
             state_docs_overhead,
             state_id_maps,
             disk_segment_bytes,
@@ -10573,7 +10593,7 @@ impl AppState {
         store
             .indices
             .get(index)
-            .map(|data| u64::from(data.writer.live_count()))
+            .map(|data| u64::from(data.searchable_count()))
     }
 
     /// Whether a document of `index` holds an indexed value for `field`
@@ -11061,6 +11081,7 @@ impl InMemoryIndex {
         index.terms_finalized = true;
         index.persist = Some(state);
         index.value_kinds = value_kinds.into();
+        index.follow_refresh_settings();
         Ok((manifest.name, index))
     }
 }
@@ -11168,6 +11189,7 @@ impl AppState {
         for name in state.index_names() {
             refresh_memory_gauges(&state, &name);
         }
+        state.schedule_refreshes();
         Ok(state)
     }
 
@@ -11384,6 +11406,13 @@ impl AppState {
             }
             return false;
         }
+        if let Some(data) = store.indices.get(index) {
+            data.follow_refresh_settings();
+        }
+        drop(store);
+        // Answers cached under one policy may miss what the other one shows.
+        self.invalidate_search_cache(index);
+        self.schedule_refreshes();
         true
     }
 
@@ -11623,6 +11652,7 @@ impl AppState {
         drop(gate);
         self.invalidate_search_cache(target);
         refresh_memory_gauges(self, target);
+        self.schedule_refreshes();
         Ok(live)
     }
 }
@@ -11797,7 +11827,23 @@ fn merge_mapping_fields(target: &mut IndexMapping, source: &IndexMapping) {
     }
 }
 
+/// Lay the settings of `source` over those of `target`. The refresh interval,
+/// which Surch acts on, must not end up in two spellings that disagree: the one
+/// of `source` replaces them.
 fn merge_settings(target: &mut Value, source: &Value) {
+    let interval = |settings: &Value| {
+        let flat = crate::snapshot_es::service::flatten_index_settings(settings).ok()?;
+        flat.get(REFRESH_INTERVAL).cloned()
+    };
+    let replaced = interval(target).and_then(|_| interval(source));
+    merge_settings_values(target, source);
+    if let Some(value) = replaced {
+        let change = BTreeMap::from([(REFRESH_INTERVAL.to_owned(), value)]);
+        crate::snapshot_es::service::apply_index_settings(target, &change, &[]);
+    }
+}
+
+fn merge_settings_values(target: &mut Value, source: &Value) {
     let (Some(target), Some(source)) = (target.as_object_mut(), source.as_object()) else {
         return;
     };
@@ -11805,7 +11851,7 @@ fn merge_settings(target: &mut Value, source: &Value) {
     for (key, value) in source {
         match (target.get_mut(key), value) {
             (Some(target_value), Value::Object(_)) if target_value.is_object() => {
-                merge_settings(target_value, value);
+                merge_settings_values(target_value, value);
             }
             _ => {
                 target.insert(key.clone(), value.clone());

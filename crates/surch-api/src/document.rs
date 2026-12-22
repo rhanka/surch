@@ -9,13 +9,14 @@ use serde_json::{json, Value};
 
 use crate::index::validate_index_name;
 use crate::write_validation::{
-    validation_error, validation_errors, WriteCondition, WriteParameters, WriteRequestKind,
-    UNASSIGNED_PRIMARY_TERM, UNASSIGNED_SEQ_NO,
+    validation_error, validation_errors, RefreshParameter, WriteCondition, WriteParameters,
+    WriteRequestKind, UNASSIGNED_PRIMARY_TERM, UNASSIGNED_SEQ_NO,
 };
 use crate::{
     state::{
-        AppState, ConditionalWrite, DocumentRevision, DocumentUpdate, DocumentWriteError,
-        DocumentWriteOperation, DocumentWriteOutcome, DocumentWriteResult, PRIMARY_TERM,
+        AppState, AwaitedWrites, ConditionalWrite, DocumentRevision, DocumentUpdate,
+        DocumentWriteError, DocumentWriteOperation, DocumentWriteOutcome, DocumentWriteResult,
+        PRIMARY_TERM,
     },
     OpenSearchError,
 };
@@ -224,9 +225,19 @@ async fn document_write(
     request: WriteRequest,
     query: Option<String>,
 ) -> Response {
-    let write = move || apply_document_write(&state, target, request, query);
+    let writer = state.clone();
+    let write = move || {
+        let mut awaited = None;
+        let response = apply_document_write(&writer, target, request, query, &mut awaited);
+        (response, awaited)
+    };
     match tokio::task::spawn_blocking(write).await {
-        Ok(response) => response,
+        Ok((response, awaited)) => {
+            if let Some(writes) = awaited {
+                state.wait_published(writes).await;
+            }
+            response
+        }
         Err(error) => {
             tracing::error!(target: "surch_api", %error, "document write task failed");
             OpenSearchError::internal_server_error().into_response()
@@ -234,11 +245,13 @@ async fn document_write(
     }
 }
 
+/// `awaited` receives the write if the answer has to wait until it is published.
 fn apply_document_write(
     state: &AppState,
     target: String,
     request: WriteRequest,
     query: Option<String>,
+    awaited: &mut Option<AwaitedWrites>,
 ) -> Response {
     if let Err(error) = validate_index_name(&target) {
         return error.into_response();
@@ -310,8 +323,10 @@ fn apply_document_write(
             outcome,
             revision,
         } => {
-            if refresh {
-                state.ensure_terms_ready(&index);
+            match refresh {
+                RefreshParameter::None => {}
+                RefreshParameter::Immediate => state.publish_now(&index),
+                RefreshParameter::WaitFor => *awaited = state.awaited_writes(&index),
             }
             if matches!(
                 outcome,

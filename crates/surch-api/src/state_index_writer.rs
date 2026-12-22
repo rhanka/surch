@@ -69,6 +69,7 @@ use std::sync::{Condvar, MutexGuard, RwLockReadGuard, RwLockWriteGuard};
 use super::fold_lane::ForwardTiers;
 use super::id_layers::{IdEntry, IdLayer, IdLayerBuilder};
 use super::merge_lane::{Hold, Lane};
+use super::refresh_policy::RefreshState;
 use super::write_history::{HistoryOp, HistoryOpKind, HistoryView};
 use super::*;
 use surch_index::document_index::generation::{
@@ -716,6 +717,8 @@ pub(super) struct IndexWriter {
     pub(super) folds: Lane,
     /// Merges of the forward maps the folds leave.
     pub(super) tier_merges: Lane,
+    /// When reads see the writes.
+    pub(super) refresh: RefreshState,
 }
 
 impl std::fmt::Debug for IndexWriter {
@@ -751,6 +754,7 @@ impl IndexWriter {
             small_merges: Lane::default(),
             folds: Lane::default(),
             tier_merges: Lane::default(),
+            refresh: RefreshState::default(),
         }
     }
 
@@ -847,6 +851,24 @@ impl IndexWriter {
         for lane in [&self.merges, &self.folds, &self.tier_merges] {
             lane.cancel();
         }
+        self.refresh.notify_published();
+    }
+
+    /// The generation below which everything sequenced so far is.
+    pub(super) fn sequenced_through(&self) -> u64 {
+        let seq = self.lock_seq();
+        let through = |active: &Active| active.generation + u64::from(!active.ops.is_empty());
+        seq.active.as_ref().map_or(0, through)
+    }
+
+    /// Whether every generation below `through` is published.
+    pub(super) fn has_published(&self, through: u64) -> bool {
+        self.lock_frozen().published_below >= through
+    }
+
+    /// Whether a frozen generation waits to be published.
+    pub(super) fn is_sealing(&self) -> bool {
+        !self.lock_frozen().entries.is_empty()
     }
 
     pub(super) fn publishes_inline(&self) -> bool {
@@ -1702,7 +1724,9 @@ impl AppState {
                     &mut paths,
                 );
             }
-            if touched {
+            // Under an explicit refresh policy the writes show nothing yet: the
+            // publish that does drops the cached answers.
+            if touched && !self.reads_published_only(index) {
                 // Lot 1.6: no `refresh_memory_gauges` between bulk chunks, the
                 // accounting walks the term dictionary. The gauges are
                 // refreshed at the next `/_surch/stats` query, the next
@@ -1736,6 +1760,7 @@ impl AppState {
             Value::Object(Default::default()),
             BTreeMap::new(),
         );
+        self.schedule_refreshes();
     }
 
     pub(super) fn writer_of(&self, index: &str) -> Option<Arc<IndexWriter>> {
@@ -1948,6 +1973,10 @@ impl AppState {
                 }
             }
         }
+        drop(store);
+        // The answers of an index with an explicit refresh policy outlive the
+        // writes, not the mapping they were computed with.
+        self.invalidate_search_cache(index);
     }
 
     /// The store lock for a change readers must see at once.
@@ -2103,6 +2132,7 @@ impl AppState {
                 queue.published_below = generation + 1;
                 drop(queue);
                 writer.frozen_changed.notify_all();
+                writer.refresh.notify_published();
                 if !writer.publishes_inline() {
                     self.start_folds(index, writer);
                     self.start_merges(index, writer);
@@ -2143,6 +2173,20 @@ impl AppState {
         PUBLICATIONS.fetch_add(1, Ordering::Relaxed);
         PUBLICATIONS_NS.fetch_add(held.as_nanos() as u64, Ordering::Relaxed);
         writer.rebase(base, published_below);
+        if writer.refresh.is_explicit() {
+            // The writes did not: nothing they changed was visible.
+            self.invalidate_search_cache(index);
+        }
+    }
+
+    /// Have the lane publish what is pending, without waiting for it.
+    pub(super) fn start_publish(&self, index: &str, writer: &Arc<IndexWriter>) {
+        if writer.publishes_inline() {
+            self.publish_now(index);
+            return;
+        }
+        writer.freeze(&mut writer.lock_seq());
+        self.start_lane(index, writer);
     }
 
     /// Publish every write sequenced before the call.
@@ -2153,9 +2197,43 @@ impl AppState {
         if self.with_view(index, &writer, InMemoryIndex::generation_is_empty) != Some(false) {
             return Ok(());
         }
-        let through = writer.freeze(&mut writer.lock_seq());
-        let published = self.drain_through(index, &writer, through);
+        let published = self.publish_through(index, &writer, writer.sequenced_through());
         published.and(self.settle_lanes(index, &writer))
+    }
+
+    /// Publish the generations below `through`, the current one included if it
+    /// is among them.
+    ///
+    /// While a generation is being sealed the current one is left open: its
+    /// seal could not start, and the reads that arrive meanwhile share it.
+    /// However many wait, one seal cycle then answers them all, instead of one
+    /// for the few writes that came between two of them.
+    fn publish_through(
+        &self,
+        index: &str,
+        writer: &Arc<IndexWriter>,
+        through: u64,
+    ) -> Result<(), RefreshError> {
+        let mut outcome = Ok(());
+        loop {
+            let idle_or_done =
+                |queue: &FrozenQueue| queue.published_below >= through || queue.entries.is_empty();
+            let drained = self.drain_until(index, writer, idle_or_done);
+            outcome = outcome.and(drained);
+            if writer.has_published(through) {
+                return outcome;
+            }
+            let mut seq = writer.lock_seq();
+            match &seq.active {
+                // An administrative operation published everything.
+                None => return outcome,
+                // Unless another thread just did.
+                Some(active) if active.generation < through => {
+                    writer.freeze(&mut seq);
+                }
+                Some(_) => {}
+            }
+        }
     }
 
     /// The store lock for an administrative operation on `indices`: no write
@@ -2386,6 +2464,7 @@ impl InMemoryIndex {
         }
         writer.lock_frozen().published_below = self.generation_ordinal;
         writer.rebase(self.id_base(), self.generation_ordinal);
+        writer.refresh.notify_published();
         outcome.and(self.merge_in_place())
     }
 }

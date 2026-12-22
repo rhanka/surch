@@ -13,11 +13,12 @@ use thiserror::Error;
 use crate::document::{parse_document_update, DocumentResponse};
 use crate::index::validate_index_name;
 use crate::state::{
-    AppState, ConditionalWrite, DocumentUpdate, DocumentWriteOperation, DocumentWriteResult,
+    AppState, AwaitedWrites, ConditionalWrite, DocumentUpdate, DocumentWriteOperation,
+    DocumentWriteResult,
 };
 use crate::write_validation::{
-    validation_error, validation_errors, WriteCondition, WriteParameters, WriteRequestKind,
-    UNASSIGNED_PRIMARY_TERM, UNASSIGNED_SEQ_NO,
+    validation_error, validation_errors, RefreshParameter, WriteCondition, WriteParameters,
+    WriteRequestKind, UNASSIGNED_PRIMARY_TERM, UNASSIGNED_SEQ_NO,
 };
 use crate::OpenSearchError;
 
@@ -153,7 +154,7 @@ pub fn build_bulk_response(
             Err(parse_error) => Err(bulk_response_item_for_parse_error(parse_error, doc_type)),
         })
         .collect();
-    let (items, errors) = apply_bulk_operations(&state, owned, false)?;
+    let (items, errors, _) = apply_bulk_operations(&state, owned, RefreshParameter::None)?;
     Ok(BulkResponse {
         took,
         errors,
@@ -247,19 +248,25 @@ async fn bulk_response(
         Ok(refresh) => refresh,
         Err(error) => return error.into_response(),
     };
+    let writer = state.clone();
     let result =
-        tokio::task::spawn_blocking(move || apply_bulk_operations(&state, operations, refresh))
+        tokio::task::spawn_blocking(move || apply_bulk_operations(&writer, operations, refresh))
             .await;
     match result {
-        Ok(Ok((items, errors))) => (
-            StatusCode::OK,
-            Json(BulkResponse {
-                took: started_at.elapsed().as_millis() as u64,
-                errors,
-                items,
-            }),
-        )
-            .into_response(),
+        Ok(Ok((items, errors, awaited))) => {
+            for writes in awaited {
+                state.wait_published(writes).await;
+            }
+            (
+                StatusCode::OK,
+                Json(BulkResponse {
+                    took: started_at.elapsed().as_millis() as u64,
+                    errors,
+                    items,
+                }),
+            )
+                .into_response()
+        }
         Ok(Err(error)) => error.into_response(),
         Err(join_error) => {
             tracing::error!(target: "surch_api", error = %join_error, "bulk blocking task failed");
@@ -271,8 +278,8 @@ async fn bulk_response(
 fn apply_bulk_operations(
     state: &AppState,
     operations: Vec<Result<BulkOperation, BulkResponseItem>>,
-    refresh: bool,
-) -> Result<(Vec<BulkResponseItem>, bool), OpenSearchError> {
+    refresh: RefreshParameter,
+) -> Result<(Vec<BulkResponseItem>, bool, Vec<AwaitedWrites>), OpenSearchError> {
     let prepared = prepare_bulk_items(state, operations)?;
     let mut items = vec![None; prepared.len()];
     let mut writes = Vec::new();
@@ -289,12 +296,17 @@ fn apply_bulk_operations(
     }
 
     let write_results = state.apply_conditional_document_writes(writes);
-    if refresh {
+    let mut awaited = Vec::new();
+    if refresh != RefreshParameter::None {
         let mut seen = std::collections::HashSet::new();
         for result in &write_results {
             if let DocumentWriteResult::Applied { index, .. } = result {
-                if seen.insert(index) {
-                    state.ensure_terms_ready(index);
+                if !seen.insert(index) {
+                    continue;
+                }
+                match refresh {
+                    RefreshParameter::WaitFor => awaited.extend(state.awaited_writes(index)),
+                    _ => state.publish_now(index),
                 }
             }
         }
@@ -313,7 +325,7 @@ fn apply_bulk_operations(
         .collect::<Vec<_>>();
     let has_error = items.iter().any(item_has_error);
 
-    Ok((items, has_error))
+    Ok((items, has_error, awaited))
 }
 
 #[derive(Clone, Copy)]

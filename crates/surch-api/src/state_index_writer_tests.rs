@@ -2262,3 +2262,202 @@ fn retry_of_a_bulk_whose_request_was_dropped() {
     assert_eq!(writer.next_seq_no(), 200);
     assert_retried(&app, 2);
 }
+
+// --- Refresh policies (lot M5) ----------------------------------------------
+
+fn set_refresh_interval(app: &AppState, interval: Value) {
+    assert!(app.update_index_settings(DOCS, |settings| {
+        *settings = json!({"index": {"refresh_interval": interval}});
+    }));
+}
+
+fn numbered(ids: std::ops::Range<usize>) -> Vec<DocumentWriteOperation> {
+    let source = |id: usize| json!({"body": WORDS[id % 6], "tag": TAGS[id % 4]});
+    ids.map(|id| index_op(&format!("n{id}"), source(id)))
+        .collect()
+}
+
+fn generations(app: &AppState) -> u64 {
+    app.store.read().unwrap().indices[DOCS].generation_ordinal
+}
+
+/// However many reads wait for the same writes, one seal cycle answers them.
+#[test]
+fn concurrent_readers_share_one_seal_cycle() {
+    let (app, pause) = paused_app(PausePoint::Seal);
+    app.writer_of(DOCS).unwrap().publish_in_background();
+    app.apply_document_writes(numbered(0..10));
+    let read = |expected: u64| {
+        let app = app.clone();
+        std::thread::spawn(move || {
+            let seen = hits(&app, json!({"match_all": {}})).len() as u64;
+            assert!(seen >= expected, "{seen} hits of {expected} acknowledged");
+        })
+    };
+    let first = read(10);
+    pause.reached.recv().unwrap();
+    // The first generation is being sealed. Each of these reads follows a
+    // write of its own.
+    let mut readers = Vec::new();
+    for reader in 0..64 {
+        app.apply_document_writes(numbered(10 + reader..11 + reader));
+        readers.push(read(11 + reader as u64));
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(generations(&app), 0);
+    pause.resume.send(()).unwrap();
+    first.join().unwrap();
+    for reader in readers {
+        reader.join().unwrap();
+    }
+    assert_eq!(generations(&app), 2, "one cycle for the 64 later reads");
+    assert_eq!(app.count(DOCS), 74);
+}
+
+/// `_count` and the hits of one state of the index agree under every policy,
+/// while documents come and go.
+#[test]
+fn counts_agree_with_hits_under_load() {
+    for interval in [Value::Null, json!("20ms"), json!("-1")] {
+        let explicit = !interval.is_null();
+        let app = new_app();
+        app.apply_document_writes(numbered(0..50));
+        set_refresh_interval(&app, interval.clone());
+        let done = Arc::new(AtomicBool::new(false));
+        let writers: Vec<_> = (0..3)
+            .map(|writer| {
+                let (app, done) = (app.clone(), Arc::clone(&done));
+                std::thread::spawn(move || {
+                    let mut at = 100 + writer * 100_000;
+                    while !done.load(Ordering::Relaxed) {
+                        app.apply_document_writes(numbered(at..at + 7));
+                        app.apply_document_writes(vec![delete_op(&format!("n{at}"))]);
+                        at += 7;
+                    }
+                })
+            })
+            .collect();
+        let started = Instant::now();
+        let mut compared = 0;
+        while started.elapsed() < Duration::from_millis(600) {
+            let before = (generations(&app), app.count(DOCS));
+            let request = json!({"size": 0, "track_total_hits": true,
+                "aggs": {"tags": {"terms": {"field": "tag", "size": 50}}}});
+            let answer = search(&app, request);
+            let total = answer["hits"]["total"]["value"].as_u64().unwrap();
+            let buckets = answer["aggregations"]["tags"]["buckets"].as_array();
+            let counted = buckets.unwrap().iter().map(|b| b["doc_count"].as_u64());
+            assert_eq!(counted.map(Option::unwrap).sum::<u64>(), total);
+            let after = (generations(&app), app.count(DOCS));
+            if explicit && before.0 == after.0 {
+                assert_eq!((before.1, after.1), (total, total), "{interval}");
+                compared += 1;
+            }
+            if interval == json!("-1") {
+                assert_eq!(total, 50, "nothing asked for a refresh");
+            }
+        }
+        done.store(true, Ordering::Relaxed);
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        assert!(!explicit || compared > 0, "{interval}: nothing compared");
+        app.refresh_index(DOCS).unwrap();
+        let live = app.count(DOCS);
+        assert_eq!(
+            live,
+            u64::from(app.writer_of(DOCS).unwrap().live_count()),
+            "{interval}"
+        );
+        assert_eq!(hits_total(&app), live);
+        observe(&app);
+    }
+}
+
+fn hits_total(app: &AppState) -> u64 {
+    let answer = search(app, json!({"size": 0, "track_total_hits": true}));
+    answer["hits"]["total"]["value"].as_u64().unwrap()
+}
+
+/// `-1` for a load, then `1s` before it ends: what was hidden appears, and the
+/// rest follows without anybody asking.
+#[test]
+fn a_load_that_turns_periodic_becomes_visible() {
+    let app = new_app();
+    // Small generations, sealed by the lane while the policy changes.
+    app.set_flush_budget_bytes_override(DOCS, Some(64 << 10));
+    app.writer_of(DOCS).unwrap().publish_in_background();
+    set_refresh_interval(&app, json!("-1"));
+    let written = Arc::new(AtomicUsize::new(0));
+    let writers: Vec<_> = (0..4)
+        .map(|writer| {
+            let (app, written) = (app.clone(), Arc::clone(&written));
+            std::thread::spawn(move || {
+                for batch in 0..100 {
+                    let at = writer * 100_000 + batch * 20;
+                    app.apply_document_writes(numbered(at..at + 20));
+                    written.fetch_add(20, Ordering::SeqCst);
+                }
+            })
+        })
+        .collect();
+    while written.load(Ordering::SeqCst) < 2_000 {
+        std::thread::yield_now();
+    }
+    let before = written.load(Ordering::SeqCst) as u64;
+    set_refresh_interval(&app, json!("1s"));
+    assert!(app.count(DOCS) >= before, "the change published them");
+    for writer in writers {
+        writer.join().unwrap();
+    }
+    let ended = Instant::now();
+    while app.count(DOCS) < 8_000 {
+        assert!(ended.elapsed() < Duration::from_secs(20), "never published");
+        assert!(hits_total(&app) <= 8_000);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(hits_total(&app), 8_000);
+    observe(&app);
+}
+
+/// The generation the manifest of `docs` commits.
+fn committed_generation(root: &DataRoot) -> u64 {
+    let dir = root
+        .0
+        .join("indices")
+        .join(crate::persist::encode_index_dir_name(DOCS));
+    let manifest = IndexManifest::decode_file(&dir.join(MANIFEST_NAME));
+    manifest.expect("a manifest").generation
+}
+
+/// A periodic refresh shows writes to searches and commits nothing: a crash
+/// takes back what no `_refresh` asked to keep. The policy survives.
+#[test]
+fn a_periodic_refresh_does_not_commit() {
+    let root = DataRoot::new();
+    {
+        let app = root.open();
+        create_docs(&app);
+        set_refresh_interval(&app, json!("20ms"));
+        app.apply_document_writes(numbered(0..10));
+        app.refresh_index(DOCS).unwrap();
+        let committed = committed_generation(&root);
+        app.apply_document_writes(numbered(10..30));
+        let started = Instant::now();
+        while app.count(DOCS) < 30 {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(committed_generation(&root), committed);
+    }
+    let app = root.open();
+    assert_eq!(app.count(DOCS), 10);
+    app.apply_document_writes(numbered(10..20));
+    assert_eq!(hits_total(&app), 10, "reopened with its policy");
+    let started = Instant::now();
+    while hits_total(&app) < 20 {
+        assert!(started.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}

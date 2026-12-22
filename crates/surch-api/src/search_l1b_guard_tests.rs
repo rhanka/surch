@@ -55,6 +55,16 @@ use crate::{
 const DECES_INDEX_REAL: &str =
     include_str!("../../../tests/matchid_compat/deces/mapping_real.json");
 
+/// The definition without its `refresh_interval`: these tests are about the
+/// default visibility, where a search publishes the writes that precede it.
+fn definition_refreshed_on_read() -> String {
+    let mut definition: Value = serde_json::from_str(DECES_INDEX_REAL).expect("json");
+    let index = definition["settings"]["index"].as_object_mut();
+    let removed = index.expect("index settings").remove("refresh_interval");
+    assert!(removed.is_some(), "the definition sets an interval");
+    definition.to_string()
+}
+
 const NOMS: &[&str] = &[
     "DUPONT", "DUPOND", "DURAND", "MARTIN", "MATRIN", "BERNARD", "PETIT", "LEROY", "MOREAU",
 ];
@@ -193,7 +203,7 @@ async fn build(layout: Layout, docs: &[(String, Value)]) -> (axum::Router, AppSt
         &router,
         Method::PUT,
         &format!("/{INDEX}"),
-        DECES_INDEX_REAL.to_owned(),
+        definition_refreshed_on_read(),
     )
     .await;
     assert_eq!(created["acknowledged"], true, "PUT /{INDEX}: {created}");

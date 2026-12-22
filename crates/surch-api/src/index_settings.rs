@@ -19,7 +19,7 @@ use serde_json::{json, Map, Value};
 use crate::{
     index::validate_index_name,
     snapshot_es::service::{apply_index_settings, flatten_index_settings},
-    state::AppState,
+    state::{AppState, RefreshPolicy},
     OpenSearchError,
 };
 
@@ -38,6 +38,19 @@ const STATIC_SETTINGS: &[&str] = &[
 
 fn is_static(key: &str) -> bool {
     STATIC_SETTINGS.contains(&key) || key.starts_with("index.analysis.")
+}
+
+/// The refresh interval is the one setting Surch acts on: refuse a value it
+/// cannot follow, as Elasticsearch does.
+pub(crate) fn validate_refresh_interval(settings: &Value) -> Result<(), OpenSearchError> {
+    match RefreshPolicy::from_settings(settings) {
+        Ok(_) => Ok(()),
+        Err(reason) => Err(OpenSearchError::new(
+            StatusCode::BAD_REQUEST,
+            "illegal_argument_exception",
+            reason,
+        )),
+    }
 }
 
 fn missing(target: &str) -> axum::response::Response {
@@ -107,6 +120,9 @@ pub async fn put_settings_handler(
                 .into_response()
         }
     };
+    if let Err(error) = validate_refresh_interval(&source) {
+        return error.into_response();
+    }
     let indices = state.resolve_index(&target);
     if indices.is_empty() {
         return missing(&target);
@@ -128,17 +144,25 @@ pub async fn put_settings_handler(
         )
         .into_response();
     }
-    for index in &indices {
-        if !state.update_index_settings(index, |settings| {
-            apply_index_settings(settings, &changes, &[]);
-        }) {
-            return OpenSearchError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "index_shard_exception",
-                format!("could not commit settings for index [{index}]"),
-            )
-            .into_response();
+    // Each index is committed: not on an I/O thread.
+    let update = move || {
+        indices.into_iter().find(|index| {
+            !state.update_index_settings(index, |settings| {
+                apply_index_settings(settings, &changes, &[]);
+            })
+        })
+    };
+    match tokio::task::spawn_blocking(update).await {
+        Ok(None) => (StatusCode::OK, Json(json!({ "acknowledged": true }))).into_response(),
+        Ok(Some(index)) => OpenSearchError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "index_shard_exception",
+            format!("could not commit settings for index [{index}]"),
+        )
+        .into_response(),
+        Err(error) => {
+            tracing::error!(target: "surch_api", %error, "settings update task failed");
+            OpenSearchError::internal_server_error().into_response()
         }
     }
-    (StatusCode::OK, Json(json!({ "acknowledged": true }))).into_response()
 }

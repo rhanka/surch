@@ -224,13 +224,21 @@ pub async fn refresh_index_handler(
         return error.into_response();
     }
 
-    if let Err(error) = state.refresh_index(&index) {
-        return OpenSearchError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "index_shard_exception",
-            error.to_string(),
-        )
-        .into_response();
+    // It seals, waits for merges and writes files: not on an I/O thread.
+    match tokio::task::spawn_blocking(move || state.refresh_index(&index)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            return OpenSearchError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "index_shard_exception",
+                error.to_string(),
+            )
+            .into_response();
+        }
+        Err(error) => {
+            tracing::error!(target: "surch_api", %error, "refresh task failed");
+            return OpenSearchError::internal_server_error().into_response();
+        }
     }
 
     (
@@ -402,6 +410,7 @@ fn parse_create_index_request(body: &str) -> Result<CreateIndexRequest, OpenSear
     }
 
     let settings = parse_create_index_settings(object.get("settings"))?;
+    crate::index_settings::validate_refresh_interval(&settings)?;
     let aliases = parse_create_index_aliases(object.get("aliases"))?;
 
     let mapping = match object.get("mappings") {

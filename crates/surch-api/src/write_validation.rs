@@ -100,15 +100,26 @@ pub struct WriteParameters {
     pub retry_on_conflict: i64,
 }
 
-/// Surch has no periodic refresh task. Both ES visibility barriers
-/// materialize pending terms synchronously before returning.
-pub(crate) fn refresh_requested(query: Option<&str>) -> Result<bool, OpenSearchError> {
-    let mut refresh = false;
+/// When a write is answered, relative to its visibility in searches. Neither
+/// barrier makes it durable: `_refresh` does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RefreshParameter {
+    /// `refresh=false`: at once.
+    None,
+    /// `refresh=true`: once it is published, which the request does.
+    Immediate,
+    /// `refresh=wait_for`: once something published it.
+    WaitFor,
+}
+
+pub(crate) fn refresh_requested(query: Option<&str>) -> Result<RefreshParameter, OpenSearchError> {
+    let mut refresh = RefreshParameter::None;
     for (name, value) in parse_query_parameters(query)? {
         if name == "refresh" {
             refresh = match value.as_str() {
-                "" | "true" | "wait_for" => true,
-                "false" => false,
+                "" | "true" => RefreshParameter::Immediate,
+                "wait_for" => RefreshParameter::WaitFor,
+                "false" => RefreshParameter::None,
                 _ => {
                     return Err(OpenSearchError::new(
                         StatusCode::BAD_REQUEST,
