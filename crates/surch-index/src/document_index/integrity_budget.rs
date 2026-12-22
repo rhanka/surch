@@ -101,3 +101,86 @@ impl Segment {
         p2_integrity_bound(fields, terms, blocks.saturating_add(terms))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+
+    use super::*;
+    use crate::document_index::generation::SlotBuilder;
+    use crate::mapping::IndexMapping;
+
+    /// Four sealed segments of many terms, built with a limit of `cap`.
+    fn four_segments(cap: u64) -> DocumentIndex {
+        let mapping = IndexMapping::default();
+        let mut index = DocumentIndex::new();
+        index.set_postings_disk_enabled(true);
+        index.set_flush_budget_bytes_override(Some(1));
+        index.set_merge_fanin_override(0);
+        index.set_p2_integrity_max_bytes_for_test(cap);
+        for segment in 0..4u32 {
+            let documents = (0..50).map(|doc| {
+                let terms: Vec<String> = (0..100)
+                    .map(|term| format!("w{}", segment * 5_000 + doc * 100 + term))
+                    .collect();
+                (segment * 50 + doc, [("body", terms.join(" "))])
+            });
+            index
+                .add_documents_with_mapping_deferred(documents, &mapping)
+                .expect("documents");
+            index.maybe_flush_by_budget().expect("a flush");
+        }
+        index
+    }
+
+    fn held(index: &DocumentIndex) -> u64 {
+        index.postings_p2_integrity_metrics().integrity_bytes
+    }
+
+    /// Two merges of disjoint runs, planned before either is installed, share
+    /// what is left with a seal planned beside them.
+    #[test]
+    fn concurrent_builds_stay_within_the_limit() {
+        let whole = held(&four_segments(u64::MAX));
+        assert!(whole > 0);
+        // Segments with all their proofs, with some, and with none.
+        for built in [u64::MAX, whole / 2, 0] {
+            for cap in [0, whole / 8, whole / 3, whole / 2, whole, 4 * whole] {
+                let mut index = four_segments(built.min(cap));
+                index.set_p2_integrity_max_bytes_for_test(cap);
+                let context = format!("built under {built}, limit {cap}");
+                let first = index.plan_run(0, 2).expect("a plan");
+                let second = index.plan_run(2, 4).expect("a plan");
+                let (_, seal) = index.reserve_seal(&[SlotBuilder::new()]);
+                assert!(seal.max_bytes() <= cap, "{context}");
+                let reserved = index.integrity_ledger.reserved();
+                assert!(held(&index) + reserved <= cap, "{context}");
+                let go = AtomicBool::new(false);
+                let merged = [&second, &first].map(|plan| plan.build(&go).expect("a merge"));
+                for (plan, merged) in [second, first].into_iter().zip(merged) {
+                    assert!(index.install_merge(plan, merged).is_some(), "{context}");
+                    assert!(held(&index) <= cap, "{context}: {}", held(&index));
+                }
+                drop(seal);
+                assert_eq!(index.integrity_ledger.reserved(), 0, "{context}");
+            }
+        }
+    }
+
+    /// A plan given up leaves its share to the next one.
+    #[test]
+    fn a_plan_given_up_reserves_nothing() {
+        let whole = held(&four_segments(u64::MAX));
+        let mut index = four_segments(0);
+        index.set_p2_integrity_max_bytes_for_test(whole);
+        let shares: Vec<u64> = (0..3)
+            .map(|_| {
+                let _given_up = index.plan_run(0, 4).expect("a plan");
+                index.integrity_ledger.reserved()
+            })
+            .collect();
+        assert!(shares[0] > 0);
+        assert_eq!(shares, [shares[0]; 3]);
+        assert_eq!(index.integrity_ledger.reserved(), 0);
+    }
+}

@@ -1032,6 +1032,91 @@ mod tests {
         (seg, pst, sub)
     }
 
+    /// Lot M6: a batch whose documents are partly replaced is the batch of the
+    /// new documents, whatever the replaced ones held.
+    #[test]
+    fn replaced_documents_leave_no_trace_in_a_batch() {
+        for (kind, mapping, make) in [
+            ("flat", test_mapping(), make_corpus as CorpusMaker),
+            ("multi", subfield_mapping(), make_multi_valued_corpus),
+        ] {
+            let mut rng = Rng(0x4E91_ACED);
+            for round in 0..40 {
+                let count = 1 + rng.below(40) as u32;
+                let old = make(&mut rng, 0, count, &mapping).analyzed;
+                let new = make(&mut rng, 0, count, &mapping).analyzed;
+                // A replaced document may also have nothing left to say.
+                let replaced: Vec<u32> = (0..count).filter(|_| rng.below(3) == 0).collect();
+                let lost: Vec<u32> = replaced
+                    .iter()
+                    .copied()
+                    .filter(|_| rng.below(5) == 0)
+                    .collect();
+                let is_new = |doc: u32| replaced.contains(&doc) && !lost.contains(&doc);
+                let newer = new.into_iter().filter(|(doc, _)| is_new(*doc));
+                let newer: Vec<_> = newer.collect();
+                let mut expected: BTreeMap<u32, _> = old.iter().cloned().collect();
+                expected.retain(|doc, _| !replaced.contains(doc));
+                expected.extend(newer.iter().cloned());
+
+                let mut batch = AnalyzedBatch::new(old);
+                batch.replace_documents(&replaced, AnalyzedBatch::new(newer));
+                let doc_ids: Vec<u32> = (0..count)
+                    .map(|doc| match rng.below(6) {
+                        0 => super::super::batch::NOT_INSERTED,
+                        _ => doc,
+                    })
+                    .collect();
+                let sealed = [batch, AnalyzedBatch::new(expected)].map(|mut batch| {
+                    let mut slot = SlotBuilder::new();
+                    slot.insert_analyzed(0, count, &mut batch, &doc_ids)
+                        .expect("insert_analyzed");
+                    let bytes = slot.memory_bytes();
+                    let sealed = seal_generation(FrozenGeneration {
+                        slots: vec![slot],
+                        doc_base: 0,
+                        doc_end: count,
+                        intra_tombstones: Vec::new(),
+                        disk_enabled: false,
+                        p2_integrity_max_bytes: 0,
+                    });
+                    (bytes, sealed.expect("documents were minted"))
+                });
+                let [(bytes, replaced), (expected_bytes, expected)] = sealed;
+                let context = format!("{kind} round {round}");
+                assert_eq!(bytes, expected_bytes, "{context}");
+                assert_eq!(
+                    decode_dictionary(&replaced.segment.terms),
+                    decode_dictionary(&expected.segment.terms),
+                    "{context}"
+                );
+                assert_eq!(
+                    replaced.segment.field_stats, expected.segment.field_stats,
+                    "{context}"
+                );
+                assert_eq!(
+                    replaced.segment.live_docs.bits, expected.segment.live_docs.bits,
+                    "{context}"
+                );
+                let columns = |sealed: &SealedGeneration| {
+                    let columns = sealed.segment.subfield_values.iter();
+                    let columns = columns.map(|(path, column)| {
+                        let column =
+                            column.materialized(sealed.segment.subfield_segment.as_deref());
+                        (path.clone(), column.dict.clone(), column.codes.clone())
+                    });
+                    columns.collect::<Vec<_>>()
+                };
+                assert_eq!(columns(&replaced), columns(&expected), "{context}");
+                assert_eq!(
+                    prefix_map_sorted(&replaced.prefix_layer),
+                    prefix_map_sorted(&expected.prefix_layer),
+                    "{context}"
+                );
+            }
+        }
+    }
+
     /// T-seal (M1, `.design-review.md` §5 / `.design-fable.md` §6.1): S-eq.
     /// `seal_generation` over P slots with shuffled per-batch [`ColumnBlock`]s
     /// must equal the serial seal — decoded term dictionary, column stats,
