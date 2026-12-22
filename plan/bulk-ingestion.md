@@ -463,6 +463,79 @@ Known limits:
 - For M6 (review P2-8): one thread per lane and per active index, not a shared lane. M3 recorded it for `surch-seal`; M4 adds `surch-merge`, `surch-fold` and `surch-ids`, so N indices written at once have up to 4N threads. Idle indices keep none. Long merges, of segments and of forward FSTs, are bounded in the process by a permit: an eighth of the cores, between 1 and 4. M6 has to bound the threads too.
 - An `_id` lookup may visit up to 16 or so forward FSTs between two commits; its cost at that depth was not measured on its own.
 
+### M5 checklist (`ingest-m5-opus` — refresh policies, and commits beside the writes)
+
+- [x] `index.refresh_interval`, when it is set (`crates/surch-api/src/state_refresh_policy.rs`): a duration or `-1`, live through `PUT _settings`, 400 for an invalid value. One process-wide thread publishes the indices that are due. `refresh=wait_for` waits for the next publish. A periodic refresh publishes and never commits. Unset: reads trigger the visibility as before.
+- [x] `_refresh` runs on `spawn_blocking`, and commits beside the writes, searches and merges of its index (`crates/surch-api/src/state_commit.rs`). It pins one published state (segments, id maps, history of the same publish), writes it with no lock, and takes the store lock only to record it. It no longer waits for a merge nor interrupts one.
+- [x] What it answers for is unchanged: every write acknowledged before the request is visible and durable. A write acknowledged meanwhile may or may not be in the commit. Contract and crash states: `docs/ops/persistence.md`.
+- [x] Less work in a commit: files written in parallel; forward FSTs built in parallel, cut by prefix and stitched (`state_tier_build.rs`); a segment that only lost documents keeps its data files; the aliases are written only when they changed.
+- [x] Work done earlier: a lane `fsync`s and hashes segments of 8 MiB or more and full 64 MiB pieces of `_source` ahead of the commits (`state_sync_lane.rs`). The commit still `fsync`s every new file it names. When a background `fsync` fails, the index refuses every commit until it is opened again: the system reports such a failure once, and the commit's own `fsync` could miss it.
+- [x] Commits, deletes, restores, mapping and settings changes of one index take turns. The other commits (create, mapping, settings, snapshot, restore) still hold the writes of their index while they write.
+- [x] No change of the on-disk format, no new dependency, no `unsafe`, no 429.
+- [x] Merge of `ingest-m4-opus` (`e223e0d`). From its second review: P2-R1 done (one pin per fold plan; see P2-2 of the review below); P2-R3 not done, the hook stays fail-closed.
+- [x] Tests added:
+  - T-vis over HTTP, for each policy (`crates/surch-api/tests/refresh_interval.rs`); 64 readers share one seal cycle; `-1` turned into `1s` during a load; `_count` against hits under each policy; a periodic refresh commits nothing.
+  - **T-crash during a refresh**: images of the disk at four steps (nothing written, files written, manifest renamed, not recorded yet), with writes, overwrites and deletes meanwhile; each reopens at the previous or at the new commit, whole. An image shows the order of the steps, not the loss of a page cache: **the loss of power is not covered**.
+  - A delete, a settings change and a creation wait for the commit; a failed commit changes nothing and reuses no file name; deletes alone keep the data files; what was synced ahead is committed with the right hashes; a failed background sync fails the commits; a refresh beside a long merge; the parallel FST against the serial one.
+- [x] Existing tests changed, no assertion removed or weakened:
+  - `a_commit_interrupts_a_long_merge` and `a_commit_goes_on_beside_a_merge` commit by creating an index that exists: a `_refresh` does not interrupt a merge any more.
+  - The fixtures of two search test files drop `refresh_interval: 30s`, which was ignored until now.
+- [x] Failures on the way, fixed: a thread of the commit read the clock again and could drop other deletes than the pin had (found with a pinned clock); it threw away the fold it had made; `persist_segments` took names it did not use; the sync lane wrote the same files as the commit in progress.
+- [x] Verification (workstation, Rust 1.91.1): `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` pass. `surch-api`: 981 passed, 0 failed, 6 ignored, final code. `surch-index`: 265 passed, `surch-store` and `matchid-replay`: 53 passed, 0 failed, on `7aa7ffd`; the commit after it only changes `surch-api`. The `surch-api` targets were run in four `cargo test` calls (two halves of the integration tests, library and binaries, doc tests), for lack of disk space.
+
+- [x] Independent review (NO-GO on one P0, no P1, eight P2s), each finding checked in the code:
+  - P0-1, confirmed and fixed: the sync lane waited for the store lock holding `synced`, which a commit that owns the index (settings, mapping, create on an existing index, snapshot pin) takes under the store lock. Both then waited for ever, and the whole server behind them. The lane now plans with a copy. No other lock is held that way in the commit, sync, fold and publish code. Tests: the plan of the lane blocked on the store holds nothing; eighty such operations beside a lane that always has work, each within a bound.
+  - P2-1, confirmed and fixed: a commit waits for the background `fsync` in progress before its last check, and none starts until its manifest is there.
+  - P2-2, rejected: installing a fold does drop the pins of the other plans, but every plan starts at the oldest published layer, which that install takes away. The others are refused with or without their pin; keeping it would only hold up the joins of the layers. Said in the code, and shown by a test.
+  - P2-4: the header of `state_index_writer.rs` gives the order the code follows. P2-5: the ticker names every field of the state it rebuilds. P2-6: commit turns are first come, first served. P2-7: `docs/ops/persistence.md` describes the refusal of commits and the trim.
+  - P2-3 and P2-8: recorded under the known limits, no code.
+  - The old P0-1 and P2-1, put back, fail the three tests written for them; the first operation beside the lane then never ends. P2-5 and P2-6 were not put back: the turns have a test of their order, the ticker has none for the two fields.
+  - Verification of these fixes (workstation, Rust 1.91.1): fmt check and workspace clippy `-D warnings` pass; `surch-api` 986 passed, 0 failed, 6 ignored; `surch-index` and `surch-store` 318 passed, 0 failed. The `surch-api` targets were run in parts. Throughput and `_refresh` times were not measured again.
+
+Workstation, 300 000 documents, shared disk: trends only. M5 against Lot C and `bulk_bench-m4final`, back to back, throughput mode, 16 writers, batches of 1 000:
+
+| dup | Lot C docs/s | M4 | M5 | M5 / Lot C | M5 / M4 |
+|---|---|---|---|---|---|
+| 0 %, run 1 | 17 507 | 86 667 | 75 457 | 4.31 | 0.87 |
+| 0 %, run 2 | 22 302 | 88 272 | 85 888 | 3.85 | 0.97 |
+| 10 % | 24 922 | 92 650 | 90 717 | 3.64 | 0.98 |
+
+Five more pairs at 0 % (medians): M4 91 994, M5 90 793, 0.99. One value ranges from 72 000 to 96 000 on the same binary. These runs were made before the last commit, which does not touch the write path.
+
+`_refresh` after 300 000 documents over HTTP. "Before" is this branch with the M4 commit and the timers of M5. Eight interleaved pairs, final code: median 1.21 s against 1.43 s; 0.66 to 1.92 s against 0.74 to 1.84 s. The seal of the last generation takes 0.53 to 0.64 s of it, and 99 MB go to the disk either way. **The gain at this size is small.** The time a commit holds the writes of its index goes from 0.6 to 7.5 s to none.
+
+Three M5 refreshes took 8.7, 70 and 90 s, all of it in `fsync`, while other builds shared the disk; one of the old binary took 7.6 s. Sixteen M5 runs watched since took at most 1.92 s. **The cause of the three is unverified.**
+
+G1, 300 000 documents, 16 writers, 16 searchers, no request cache:
+
+| policy | bulk / alone | longest search | visibility lag, worst |
+|---|---|---|---|
+| `1s`, two runs | 0.94, 0.93 | 38 ms, 34 ms | 3.4 s, 3.5 s |
+| unset, M5 | 0.98 | 3.4 s | 3.3 s |
+| unset, before | 1.03 | 3.3 s | 3.2 s |
+
+The load lasts three seconds and one seal takes 2.7 s of it: the search percentiles say nothing at this size, most searches found an empty index. A longer run with 2 writers and batches of 50 fell in the slow period of the disk: bulk / alone 0.24 with `1s`, 0.19 unset, 0.13 before; longest search 2.1 s, 4.8 s, 1.5 s.
+
+Gates, to be measured on the VM:
+
+- [ ] Default policy, no loss of throughput against M4: 0.99 on the workstation, within the noise. Unverified at 10 M.
+- [ ] `_refresh` after 10 M docs in 3 s or less, with an exact `_count`: unverified.
+- [ ] G1 with `refresh_interval`: bulk at 0.85x or more: 0.93 on the workstation at 300 000 docs, 0.24 in the slow run. Unverified at size.
+- [ ] G1, search p95 at 1.5x the idle p95 or less: unverified.
+- [ ] G1, visibility lag p99 within the interval plus a seal: 3.5 s for 1 s plus 2.7 s, one probe. Unverified at size.
+- [ ] G1, no search of several seconds: 38 ms at most in the two short runs, **2.1 s in the slow one**. Unverified at size.
+
+Known limits:
+
+- With an explicit policy, writes also become visible when a generation reaches the flush budget, at any commit (the idle commit of small indices included) and at an administrative change, even with `-1`.
+- A client that sets an interval (`mapping_real.json` and `mapping_dataprep.json` say `30s`) and counts without a `_refresh` now sees the last publish. The value was ignored before.
+- When the `fsync` of a commit itself fails, the commit fails, but a later one may succeed on the same data, as before M5.
+- One more thread per index being written, `surch-sync`: M6 has to bound it with the others.
+- Review P2-3: a `_refresh` copies the whole write history (16 bytes per rewritten document, plus its slots) while no generation can be published. The loads of the gates only append and do not show it. To measure on an index with many updates before optimising.
+- Review P2-8: the deprecated snapshot export publishes on an async worker (`crates/surch-api/src/snapshot.rs`), which may take seconds. It already read and packed the index there.
+- A commit that owns its index may wait, under the store lock, for one background `fsync` more.
+- A commit still rewrites the id maps of the whole index when they changed: a time that grows with the index, now outside every lock.
+
 ### Full-scale run commands (32-core host, disk budget < 25 GB)
 
 Release build (keep `$PWD/target/release/bulk_bench`):

@@ -8,7 +8,7 @@ use std::{
 };
 
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
-use fst::{Map, MapBuilder, Streamer};
+use fst::Map;
 use rayon::prelude::*;
 use serde_json::Value;
 use surch_index::{
@@ -75,7 +75,7 @@ mod source_segment {
         fs::{File, OpenOptions},
         os::unix::{fs::FileExt, io::AsRawFd},
         path::PathBuf,
-        sync::Arc,
+        sync::{Arc, Condvar, Mutex, MutexGuard},
     };
 
     /// Pre-allocation initiale du segment `source.dat`, en octets.
@@ -110,6 +110,8 @@ mod source_segment {
         /// que le scrape post-refresh voie la mesure pic-disque,
         /// pas le 0 post-truncate de la compaction.
         peak_offset: u64,
+        /// Writes that have their place in the file and are not done.
+        reserved: Arc<ReservedWrites>,
         path: PathBuf,
         /// MVP L6: `true` when the file is the data directory's
         /// `source.dat` (reopened at startup). The manifest owns it then:
@@ -137,6 +139,7 @@ mod source_segment {
                 next_offset: 0,
                 fallocated_len: 0,
                 peak_offset: 0,
+                reserved: Arc::default(),
                 path,
                 persistent: false,
             };
@@ -155,6 +158,7 @@ mod source_segment {
                 next_offset: self.next_offset,
                 fallocated_len: self.fallocated_len,
                 peak_offset: self.peak_offset,
+                reserved: self.reserved.clone(),
                 path: self.path.clone(),
                 persistent: true,
             }
@@ -178,6 +182,7 @@ mod source_segment {
                 next_offset: len,
                 fallocated_len: len as i64,
                 peak_offset: len,
+                reserved: Arc::default(),
                 path: path.to_path_buf(),
                 persistent: true,
             })
@@ -187,17 +192,54 @@ mod source_segment {
             &self.path
         }
 
-        /// MVP L6: shrink the file to the written bytes (dropping the
-        /// `posix_fallocate` reserve) and `fsync` it, so a committed
-        /// manifest only ever points at durable bytes. The next append
-        /// re-reserves a fresh chunk.
-        pub(super) fn trim_and_sync(&mut self) -> std::io::Result<()> {
+        /// MVP L6: shrink the file to the written bytes, dropping the
+        /// `posix_fallocate` reserve. The next append re-reserves a fresh
+        /// chunk. While writes are in progress the reserve stays: more of them
+        /// are about to use it.
+        pub(super) fn trim(&mut self) {
+            let reserve = self.fallocated_len > self.next_offset as i64;
+            if !reserve || !self.reserved.lock().is_empty() {
+                return;
+            }
+            let written = |file: &File| Ok(file.metadata()?.len() >= self.next_offset);
+            match written(&self.file).and_then(|written: bool| match written {
+                true => self.file.set_len(self.next_offset),
+                // `sync` reports it.
+                false => Ok(()),
+            }) {
+                Ok(()) => self.fallocated_len = self.next_offset as i64,
+                Err(error) => tracing::warn!(
+                    target: "surch_api::source_store",
+                    %error,
+                    "could not give the reserve of the source store back"
+                ),
+            }
+        }
+
+        /// Wait until every byte this segment covers is written.
+        pub(super) fn wait_written(&self) {
+            let mut reserved = self.reserved.lock();
+            while reserved.iter().any(|&offset| offset < self.next_offset) {
+                reserved = self
+                    .reserved
+                    .done
+                    .wait(reserved)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+
+        /// MVP L6: `fsync` the file, so a committed manifest only ever points
+        /// at durable bytes.
+        pub(super) fn sync(&self) -> std::io::Result<()> {
             if self.file.metadata()?.len() < self.next_offset {
                 return Err(std::io::ErrorKind::UnexpectedEof.into());
             }
-            self.file.set_len(self.next_offset)?;
-            self.fallocated_len = self.next_offset as i64;
             self.file.sync_all()
+        }
+
+        /// Send what was written so far to the disk, ahead of [`Self::sync`].
+        pub(super) fn sync_written(&self) -> std::io::Result<()> {
+            self.file.sync_data()
         }
 
         #[cfg(test)]
@@ -219,8 +261,10 @@ mod source_segment {
         /// or writing to it can wait for the disk.
         pub(super) fn reserve(&mut self, bytes: Vec<u8>) -> (u64, ReservedWrite) {
             let (offset, grow_to) = self.advance(bytes.len());
+            self.reserved.lock().push(offset);
             let write = ReservedWrite {
                 file: Arc::clone(&self.file),
+                reserved: Arc::clone(&self.reserved),
                 bytes,
                 offset,
                 grow_to,
@@ -294,9 +338,26 @@ mod source_segment {
         }
     }
 
+    /// Offsets of the writes in progress.
+    #[derive(Debug, Default)]
+    struct ReservedWrites {
+        offsets: Mutex<Vec<u64>>,
+        done: Condvar,
+    }
+
+    impl ReservedWrites {
+        /// A list of numbers, valid whatever its last holder was doing.
+        fn lock(&self) -> MutexGuard<'_, Vec<u64>> {
+            self.offsets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+    }
+
     /// Bytes that have their place in the segment and are not written yet.
     pub(super) struct ReservedWrite {
         file: Arc<File>,
+        reserved: Arc<ReservedWrites>,
         bytes: Vec<u8>,
         offset: u64,
         grow_to: Option<i64>,
@@ -305,6 +366,17 @@ mod source_segment {
     impl ReservedWrite {
         pub(super) fn run(self) {
             write_at(&self.file, &self.bytes, self.offset, self.grow_to);
+        }
+    }
+
+    impl Drop for ReservedWrite {
+        fn drop(&mut self) {
+            let mut offsets = self.reserved.lock();
+            if let Some(at) = offsets.iter().position(|&offset| offset == self.offset) {
+                offsets.swap_remove(at);
+            }
+            drop(offsets);
+            self.reserved.done.notify_all();
         }
     }
 
@@ -381,7 +453,15 @@ mod source_segment {
             std::path::Path::new("")
         }
 
-        pub(super) fn trim_and_sync(&mut self) -> std::io::Result<()> {
+        pub(super) fn trim(&mut self) {}
+
+        pub(super) fn wait_written(&self) {}
+
+        pub(super) fn sync_written(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        pub(super) fn sync(&self) -> std::io::Result<()> {
             Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "SURCH_DATA_DIR requires Linux",
@@ -691,6 +771,17 @@ impl SourceStore {
             blocks: self.blocks.clone(),
             full: self.full.clone(),
             pending: self.pending.clone(),
+            epoch: self.epoch,
+        }
+    }
+
+    /// [`Self::pin`], without the blocks that are not in the directory yet.
+    fn pin_sealed(&self) -> Self {
+        Self {
+            segment: self.segment.pin(),
+            blocks: self.blocks.clone(),
+            full: Default::default(),
+            pending: Vec::new(),
             epoch: self.epoch,
         }
     }
@@ -1754,6 +1845,9 @@ mod write_history;
 pub(crate) use write_history::set_test_now_ms;
 pub use write_history::DocumentRevision;
 use write_history::WriteHistory;
+#[path = "state_commit.rs"]
+mod commit;
+pub(crate) use commit::IdMapsKey;
 #[path = "state_fold_lane.rs"]
 mod fold_lane;
 /// Layered id maps (`IdLayer` / `LayeredIdMap` / dead bits).
@@ -1763,6 +1857,11 @@ mod id_layers;
 mod index_writer;
 #[path = "state_merge_lane.rs"]
 mod merge_lane;
+#[path = "state_refresh_policy.rs"]
+mod refresh_policy;
+#[path = "state_sync_lane.rs"]
+mod sync_lane;
+pub(crate) use refresh_policy::{AwaitedWrites, RefreshPolicy, REFRESH_INTERVAL};
 
 use crate::persist::{
     get_json, get_mapping, put_json, put_mapping, DataDir, IndexManifest, IndexPersistState,
@@ -1776,7 +1875,7 @@ use crate::stats::{
 use crate::topn::TopN;
 use surch_store::persist::{
     fsync_dir, full_verification_enabled, hash_file_range, link_or_copy, open_framed_file,
-    write_framed_file, FramedReader, FramedWriter, PersistError,
+    write_framed_file, FramedReader, FramedWriter, PersistError, SyncFaults,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1999,9 +2098,49 @@ static FOLD_BUILDS: HoldStats = HoldStats::new();
 static FOLD_INSTALLS: HoldStats = HoldStats::new();
 /// Merges of forward maps, off the store lock.
 static TIER_MERGES: HoldStats = HoldStats::new();
+/// Data made durable ahead of the commits, a piece at a time.
+static SYNCS: HoldStats = HoldStats::new();
 /// Segment merges: the build holds no lock, the install holds the store.
 static MERGE_BUILDS: HoldStats = HoldStats::new();
 static MERGE_INSTALLS: HoldStats = HoldStats::new();
+
+/// The steps of a commit. [`CommitStep::Blocked`] is not one of them: it is
+/// how long the commit keeps the writes of its index out.
+#[derive(Clone, Copy)]
+enum CommitStep {
+    Settle,
+    IdMaps,
+    Source,
+    Segments,
+    Ids,
+    Meta,
+    Manifest,
+    Install,
+    Total,
+    Blocked,
+}
+
+impl CommitStep {
+    const NAMES: [&'static str; 10] = [
+        "settle", "id_maps", "source", "segments", "ids", "meta", "manifest", "install", "total",
+        "blocked",
+    ];
+
+    /// Run `step`, and count the time it takes.
+    fn time<T>(self, step: impl FnOnce() -> T) -> T {
+        let started = std::time::Instant::now();
+        let result = step();
+        self.record(started.elapsed());
+        result
+    }
+
+    fn record(self, elapsed: std::time::Duration) {
+        COMMIT_STEPS[self as usize].record(elapsed);
+    }
+}
+
+static COMMIT_STEPS: [HoldStats; CommitStep::NAMES.len()] =
+    [const { HoldStats::new() }; CommitStep::NAMES.len()];
 
 #[cfg(test)]
 thread_local! {
@@ -2060,7 +2199,7 @@ impl HoldSnapshot {
 }
 
 /// Snapshot of process-wide bulk-ingestion instrumentation counters.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct BulkPerfCounters {
     pub rebuild_index_calls: u64,
     pub rebuild_index_ns: u64,
@@ -2089,6 +2228,11 @@ pub struct BulkPerfCounters {
     pub fold_builds: HoldSnapshot,
     pub fold_installs: HoldSnapshot,
     pub tier_merges: HoldSnapshot,
+    /// Pieces of data made durable ahead of the commits.
+    pub syncs: HoldSnapshot,
+    /// Steps of the commits, by name. `blocked` is the time each one kept the
+    /// writes of its index out.
+    pub commit_steps: Vec<(&'static str, HoldSnapshot)>,
 }
 
 /// One consistent reading of the metrics [`refresh_memory_gauges`] sets.
@@ -3183,7 +3327,8 @@ mod source_block_store_tests {
             written.push((write(&mut store, &payload, mode), payload));
         }
         store.flush_pending_block();
-        store.segment.trim_and_sync().expect("trim + fsync");
+        store.segment.trim();
+        store.segment.sync().expect("fsync");
         let len = store.bytes_written();
         let persisted = store.segment.path().with_extension("persisted");
         std::fs::hard_link(store.segment.path(), &persisted).expect("link");
@@ -3921,11 +4066,13 @@ impl Default for InMemoryIndex {
 
 impl InMemoryIndex {
     fn new(mapping: IndexMapping, settings: Value) -> Self {
-        Self {
+        let index = Self {
             mapping: mapping.into(),
             settings: settings.into(),
             ..Self::default()
-        }
+        };
+        index.follow_refresh_settings();
+        index
     }
 
     /// An index whose writer owns `source` and `history`, with nothing
@@ -4408,12 +4555,18 @@ impl InMemoryIndex {
         // write lock, see `AppState::bring_id_maps_to_heap`).
         Arc::make_mut(&mut self.dense).materialize()?;
         self.fold_in_place()?;
-        // Every layer is folded: the slots can now say alone what is dead.
-        if Arc::make_mut(&mut self.dense).empty_dead_slots(&self.dead) {
-            self.dense_epoch += 1;
-        }
-        self.dead = Arc::default();
+        self.empty_dead_slots();
         Ok(())
+    }
+
+    /// Every layer is folded: the slots of the dense maps can say alone what is
+    /// dead.
+    fn empty_dead_slots(&mut self) {
+        if !self.dead.is_empty() {
+            Arc::make_mut(&mut self.dense).empty_dead_slots(&self.dead);
+            self.dense_epoch += 1;
+            self.dead = Arc::default();
+        }
     }
 
     fn set_mapping(&mut self, mapping: IndexMapping) {
@@ -5812,7 +5965,10 @@ impl<'a> IndexReader<'a> {
                 source_epoch: self.data.source_store.epoch,
                 terms_build_count: self.data.index.terms_build_count(),
                 segment_count: self.data.index.segment_count(),
-                pending_ops: self.data.pending_ops() as usize,
+                pending_ops: match self.data.reads_published_only() {
+                    true => 0,
+                    false => self.data.pending_ops() as usize,
+                },
                 tombstone_epoch: self.data.index.tombstone_epoch(),
             }
         })
@@ -6127,8 +6283,12 @@ impl<'a> IndexReader<'a> {
     /// their own ([`Self::doc_value_frequencies`]). Declining for them made
     /// each aggregation over an index with one overwrite read every matched
     /// `_source` at once.
+    ///
+    /// Under an explicit refresh policy pending writes are no race: the read
+    /// is meant to miss them.
     pub(crate) fn index_covers_live_documents(&self) -> bool {
-        self.data.generation_is_empty() && self.published_index_is_complete()
+        (self.data.reads_published_only() || self.data.generation_is_empty())
+            && self.published_index_is_complete()
     }
 
     /// Lot M3: whether the published index holds exactly the published live
@@ -6677,6 +6837,9 @@ impl AppState {
         indices: &[String],
     ) -> Result<Self, crate::OpenSearchError> {
         for name in indices {
+            if self.reads_published_only(name) {
+                continue;
+            }
             self.publish_pending(name)
                 .map_err(|_| crate::OpenSearchError::internal_server_error())?;
         }
@@ -6928,6 +7091,7 @@ impl AppState {
             return Err(error);
         }
         drop(store);
+        self.schedule_refreshes();
         // Empty index, but seed the gauges at zero so the scrape advertises
         // the index from the moment it exists rather than only after the
         // first write.
@@ -7290,6 +7454,11 @@ impl AppState {
             fold_builds: FOLD_BUILDS.snapshot(),
             fold_installs: FOLD_INSTALLS.snapshot(),
             tier_merges: TIER_MERGES.snapshot(),
+            syncs: SYNCS.snapshot(),
+            commit_steps: CommitStep::NAMES
+                .into_iter()
+                .zip(COMMIT_STEPS.iter().map(HoldStats::snapshot))
+                .collect(),
         }
     }
 
@@ -7315,7 +7484,11 @@ impl AppState {
             &FOLD_BUILDS,
             &FOLD_INSTALLS,
             &TIER_MERGES,
-        ] {
+            &SYNCS,
+        ]
+        .into_iter()
+        .chain(&COMMIT_STEPS)
+        {
             stats.reset();
         }
         DocumentIndex::reset_flush_stats();
@@ -7366,7 +7539,9 @@ impl AppState {
 
     /// Publish the writes sequenced so far on the named index, if any is
     /// pending. Search entry points call this before grabbing the read lock,
-    /// so every search sees the writes acknowledged before it started. The
+    /// so every search sees the writes acknowledged before it started, unless
+    /// the index has a refresh policy ([`refresh_policy`]): then it sees the
+    /// last publish and this does nothing. The
     /// published `DocumentIndex` is never dirty: publishing seals only what
     /// was written since the last publish, off every lock, and installs it
     /// under a short one.
@@ -7375,44 +7550,9 @@ impl AppState {
     /// failed search over a consistent state. Must never be called while
     /// holding the store lock.
     pub fn ensure_terms_ready(&self, index: &str) {
-        if let Err(error) = self.publish_pending(index) {
-            tracing::warn!(%error, index, "generation publish deferred");
+        if !self.reads_published_only(index) {
+            self.publish_now(index);
         }
-    }
-
-    /// Track A `wp-a-perf-followups.md` Lot 1.5: drop the in-memory
-    /// `PostingsBuilder` snapshot on the named index so the long-text
-    /// bulk RAM overhead (~1 GiB observed on BEIR TREC-COVID) is
-    /// released once the caller stops writing. Subsequent inserts
-    /// start a new active segment.
-    pub fn refresh_index(&self, index: &str) -> Result<(), RefreshError> {
-        let mut store = self.commit_write(index);
-        if let Some(data) = store.indices.get_mut(index) {
-            data.finalize_terms_for_refresh()?;
-        }
-        // MVP L6: `_refresh` is the durability point — the sealed state
-        // just materialized becomes the new committed generation.
-        store.persist_index(index)?;
-        store.persist_aliases()?;
-        self.invalidate_search_cache(index);
-        drop(store);
-        // Match the post-bulk cache + gauge maintenance contract so a
-        // refresh that frees the builder is observable through the
-        // `surch_index_*` Prometheus gauges.
-        // Lot C Phase 1 : `finalize_terms_for_refresh` (au-dessus, sous
-        // le write-lock) vient de droper le `PostingsBuilder` — c'est
-        // le free-storm qui libère les millions de petites `Vec`
-        // par-terme. On purge les extents jemalloc AVANT de relire les
-        // gauges (`refresh_memory_gauges` ci-dessous se termine par
-        // `refresh_jemalloc_gauges()`), pour que la mesure exposée
-        // reflète le RSS post-purge plutôt que le pic transitoire.
-        // Purge hors du lock (pas besoin du store) et jamais sur le
-        // hot path de requête : uniquement ici, sur `_refresh`, un
-        // évènement rare. Voir `stats::refresh_jemalloc_purge` pour le
-        // détail de l'API jemalloc utilisée.
-        refresh_jemalloc_purge();
-        refresh_memory_gauges(self, index);
-        Ok(())
     }
 
     pub fn index_exists(&self, index: &str) -> bool {
@@ -7553,7 +7693,7 @@ impl AppState {
         store
             .indices
             .get(index)
-            .map_or(0, |index| u64::from(index.writer.live_count()))
+            .map_or(0, |index| u64::from(index.searchable_count()))
     }
 
     pub fn mapping(&self, index: &str) -> Option<Value> {
@@ -10063,8 +10203,10 @@ impl AppState {
         f: impl FnOnce(Option<IndexReader<'_>>) -> R,
     ) -> Option<R> {
         let acknowledged = |store: &MemoryStore| {
+            // A read that publishes nothing misses nothing either.
             let data = store.indices.get(index);
-            data.map(|data| data.writer.acknowledged())
+            data.filter(|data| !data.reads_published_only())
+                .map(|data| data.writer.acknowledged())
         };
         for _ in 0..TERMS_READY_RETRY_BOUND {
             // Takes the write lock: MUST stay outside the read guard (the
@@ -10169,7 +10311,7 @@ impl AppState {
         };
         Some(IndexGaugeSnapshot {
             usage,
-            doc_count: u64::from(data.writer.live_count()),
+            doc_count: u64::from(data.searchable_count()),
             state_docs_overhead,
             state_id_maps,
             disk_segment_bytes,
@@ -10449,7 +10591,7 @@ impl AppState {
         store
             .indices
             .get(index)
-            .map(|data| u64::from(data.writer.live_count()))
+            .map(|data| u64::from(data.searchable_count()))
     }
 
     /// Whether a document of `index` holds an indexed value for `field`
@@ -10489,311 +10631,7 @@ impl AppState {
 // catalog in `crate::persist`).
 // ---------------------------------------------------------------------------
 
-/// Make `live[..to)` durable as `target`: hard link (or copy) on first use;
-/// nothing when `target` already IS the live file (same inode — the usual
-/// case: spill dir under the data dir, or a reopened index); otherwise
-/// append-copy the new range `[from, to)` (spill dir on another filesystem).
-fn sync_source_file(
-    live: &std::path::Path,
-    target: &std::path::Path,
-    from: u64,
-    to: u64,
-) -> Result<(), PersistError> {
-    if !target
-        .try_exists()
-        .map_err(|error| PersistError::io(target, error))?
-    {
-        return link_or_copy(live, target);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let a = std::fs::metadata(live).map_err(|error| PersistError::io(live, error))?;
-        let b = std::fs::metadata(target).map_err(|error| PersistError::io(target, error))?;
-        if b.len() < from {
-            return Err(PersistError::corrupt(
-                target,
-                "short committed source prefix",
-            ));
-        }
-        if a.dev() == b.dev() && a.ino() == b.ino() {
-            return Ok(());
-        }
-        use std::os::unix::fs::FileExt;
-        let source = std::fs::File::open(live).map_err(|error| PersistError::io(live, error))?;
-        let sink = OpenOptions::new()
-            .write(true)
-            .open(target)
-            .map_err(|error| PersistError::io(target, error))?;
-        let mut buf = vec![0u8; 1 << 20];
-        let mut offset = from;
-        while offset < to {
-            let take = (to - offset).min(buf.len() as u64) as usize;
-            source
-                .read_exact_at(&mut buf[..take], offset)
-                .map_err(|error| PersistError::io(live, error))?;
-            sink.write_all_at(&buf[..take], offset)
-                .map_err(|error| PersistError::io(target, error))?;
-            offset += take as u64;
-        }
-        sink.set_len(to)
-            .and_then(|()| sink.sync_all())
-            .map_err(|error| PersistError::io(target, error))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (from, to);
-        Err(PersistError::io(
-            target,
-            std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "SURCH_DATA_DIR requires Unix",
-            ),
-        ))
-    }
-}
-
 impl InMemoryIndex {
-    /// MVP L6: commit the current (refreshed) state of this index as a new
-    /// generation in `data_dir`. Order (design §1 "Durabilité"): `_source`
-    /// bytes, then segment files, id maps and meta — each `fsync`ed — then
-    /// the directory, and only then the atomic manifest rename. A crash at
-    /// any point before the rename leaves the previous manifest valid; the
-    /// files written so far are unreferenced orphans removed at next open.
-    ///
-    /// Callers hold the store write lock and have just run
-    /// [`Self::finalize_terms_for_refresh`] (or the index is brand new), so
-    /// the overlays are drained and the term dictionaries materialized.
-    fn persist(&mut self, data_dir: &DataDir, name: &str) -> Result<(), PersistError> {
-        data_dir.ensure_writable()?;
-        // Writes not yet sealed (e.g. `create_index` replayed on an index
-        // with un-refreshed documents): seal them exactly as `_refresh`
-        // would, so postings, id maps and `_source` describe the same
-        // documents. A brand-new or freshly refreshed index has nothing
-        // pending and is left untouched (same in-memory state as without a
-        // data directory).
-        let pending = self.index.merge_pending()
-            || self.index.terms_dirty()
-            || self.index.has_pending_tombstones()
-            || !self.generation_is_empty()
-            || !self.published_layers.is_empty()
-            || !self.dead.is_empty();
-        if pending {
-            self.finalize_terms_for_refresh().map_err(|error| {
-                PersistError::corrupt(data_dir.index_dir(name), error.to_string())
-            })?;
-        }
-        self.writer.source_mut().flush_pending_block();
-        self.source_store = self.writer.source().pin();
-        let mut state = match self.persist.take() {
-            Some(state) => state,
-            None => {
-                let dir = data_dir.index_dir(name);
-                std::fs::create_dir_all(&dir).map_err(|error| PersistError::io(&dir, error))?;
-                fsync_dir(&data_dir.indices_dir())?;
-                IndexPersistState::fresh(dir)
-            }
-        };
-        // A commit releases the versions of the deleted documents whose
-        // retention window has passed instead of waiting for the next write.
-        self.writer.history_mut().purge_expired_deletes_at_commit();
-        let result = self.persist_generation(&mut state, name);
-        self.persist = Some(state);
-        if result.is_ok() {
-            self.committed_next_seq_no = self.published_next_seq_no;
-        }
-        result
-    }
-
-    fn persist_generation(
-        &mut self,
-        state: &mut IndexPersistState,
-        name: &str,
-    ) -> Result<(), PersistError> {
-        let dir = state.dir.clone();
-
-        // 1. `_source` store: durable bytes reachable as `<dir>/source.dat`.
-        let source_target = dir.join(SOURCE_NAME);
-        let source_len = self.source_store.bytes_written();
-        if source_len < state.source_len {
-            return Err(PersistError::corrupt(
-                &source_target,
-                "the live _source store shrank below its committed length",
-            ));
-        }
-        let mut source_chunks = state.source_chunks.clone();
-        if source_len > state.source_len
-            || !source_target
-                .try_exists()
-                .map_err(|error| PersistError::io(&source_target, error))?
-        {
-            let trimmed = self.writer.source_mut().segment.trim_and_sync();
-            trimmed.map_err(|error| PersistError::io(self.source_store.segment.path(), error))?;
-            sync_source_file(
-                self.source_store.segment.path(),
-                &source_target,
-                state.source_len,
-                source_len,
-            )?;
-            if source_len > state.source_len {
-                let hash = hash_file_range(&source_target, state.source_len, source_len)?;
-                source_chunks.push((source_len, hash));
-            }
-        }
-
-        // 2. Fold pending tombstones into segment live_docs, disarming the
-        //    SegmentPersistCache identity trap so modified `.seg` files are
-        //    always rewritten before manifest commit.
-        let dirty_segments = if self.index.has_pending_tombstones() {
-            Arc::make_mut(&mut self.index).fold_pending_tombstones()
-        } else {
-            Vec::new()
-        };
-        let (segments, segment_cache) = self.index.persist_segments_dirty(
-            &dir,
-            &state.segment_cache,
-            &mut state.next_file_id,
-            &dirty_segments,
-        )?;
-
-        // 3. Dense id maps, rewritten only when `densify` changed them.
-        let ids = match &state.ids {
-            Some((epoch, file)) if *epoch == self.dense_epoch => file.clone(),
-            _ => {
-                let file_name = state.file_name("ids");
-                write_framed_file(&dir, &file_name, IDMAP_KIND, FORMAT_VERSION, |out| {
-                    self.encode_id_maps(out)
-                })?
-            }
-        };
-
-        // 4. Mapping, settings, counters, block directory, side postings.
-        let meta_name = state.file_name("meta");
-        let meta_version = crate::persist::meta_write_version();
-        let meta = write_framed_file(&dir, &meta_name, META_KIND, meta_version, |out| {
-            self.encode_meta(out, meta_version)
-        })?;
-        fsync_dir(&dir)?;
-
-        // 5. Commit point.
-        let manifest = IndexManifest {
-            name: name.to_owned(),
-            generation: state.generation + 1,
-            next_file_id: state.next_file_id,
-            meta,
-            ids: ids.clone(),
-            segments,
-            source_len,
-            source_chunks: source_chunks.clone(),
-        };
-        manifest.write(&dir)?;
-
-        state.generation = manifest.generation;
-        state.segment_cache = segment_cache;
-        state.ids = Some((self.dense_epoch, ids));
-        state.source_len = source_len;
-        state.source_chunks = source_chunks;
-
-        // 6. Best-effort cleanup of the previous generation's files.
-        if let Err(error) = manifest.collect_garbage(&dir) {
-            tracing::warn!(target: "surch_api::persist", index = name, %error,
-                "could not remove files of a superseded generation; they are swept at next open");
-        }
-        Ok(())
-    }
-
-    fn encode_id_maps(&self, out: &mut FramedWriter) -> Result<(), PersistError> {
-        // Memory lot M4: disk-backed maps are read back for the copy (a
-        // rewrite without a write in between is rare: `densify`
-        // materializes first).
-        let read_back = match &self.dense.disk {
-            Some(disk) => Some(
-                disk.to_heap()
-                    .map_err(|error| PersistError::io(&disk.path, error))?,
-            ),
-            None => None,
-        };
-        let single = self.dense.forward.single();
-        let single = single.map_err(|error| {
-            PersistError::corrupt(std::path::Path::new("id maps"), error.to_string())
-        })?;
-        let (forward, reverse_uids, reverse_offsets, documents) = match &read_back {
-            Some((forward, uids, offsets, documents)) => (
-                forward.as_ref().map(|map| map.as_fst().as_bytes()),
-                &uids[..],
-                &offsets[..],
-                &documents[..],
-            ),
-            None => (
-                single.as_ref().map(|tier| tier.as_bytes()),
-                &self.dense.tail.reverse_uids[..],
-                &self.dense.tail.reverse_offsets[..],
-                &self.dense.tail.documents[..],
-            ),
-        };
-        match forward {
-            Some(map) => {
-                out.put_u8(1)?;
-                out.put_bytes(map)?;
-            }
-            None => out.put_u8(0)?,
-        }
-        if !self.dense.frozen.is_empty() {
-            // Preserve IDMP v1 exactly, streaming chunks in doc_id order.
-            let count = u64::from(self.dense.doc_count());
-            out.put_u64(
-                self.dense
-                    .chunks()
-                    .map(|c| c.reverse_uids.len() as u64)
-                    .sum(),
-            )?;
-            for chunk in self.dense.chunks() {
-                out.put_raw(&chunk.reverse_uids)?;
-            }
-            out.put_u64(count + 1)?;
-            out.put_u32(0)?;
-            let mut base = 0u32;
-            for chunk in self.dense.chunks() {
-                for offset in chunk.reverse_offsets.iter().skip(1) {
-                    out.put_u32(base + offset)?;
-                }
-                base += chunk.reverse_uids.len() as u32;
-            }
-            out.put_u64(count)?;
-            for chunk in self.dense.chunks() {
-                for &slot in &chunk.documents {
-                    out.put_u64(slot)?;
-                }
-            }
-            return Ok(());
-        }
-        out.put_bytes(reverse_uids)?;
-        out.put_u32s(reverse_offsets)?;
-        out.put_u64s(documents)
-    }
-
-    fn encode_meta(&self, out: &mut FramedWriter, version: u32) -> Result<(), PersistError> {
-        put_mapping(out, &self.mapping, version)?;
-        put_json(out, &self.settings)?;
-        out.put_u32(self.next_doc_id)?;
-        out.put_u32(self.live_count)?;
-        debug_assert_eq!(self.source_store.unwritten_blocks(), 0);
-        out.put_u64s(&self.source_store.blocks.to_vec())?;
-        self.index.encode_index_state(out)?;
-        // MVP L1c (`META` format 3): per-field value kinds.
-        out.put_u8(u8::from(self.value_kinds.is_unknown()))?;
-        let kinds = self.value_kinds.by_field();
-        out.put_u32(u32::try_from(kinds.len()).unwrap_or(u32::MAX))?;
-        for (field, bits) in kinds {
-            out.put_str(field)?;
-            out.put_u8(*bits)?;
-        }
-        if version >= META_FORMAT_VERSION {
-            self.writer.history().encode(out)?;
-        }
-        Ok(())
-    }
-
     /// MVP L6: reopen one committed index directory without re-analysing a
     /// single document. Fails closed on any missing/short/corrupt file or
     /// format-version mismatch; the error names the offending file.
@@ -10920,9 +10758,9 @@ impl InMemoryIndex {
         let state = IndexPersistState {
             dir: dir.to_path_buf(),
             generation: manifest.generation,
-            next_file_id: manifest.next_file_id,
+            next_file_id: Arc::new(manifest.next_file_id.into()),
             segment_cache,
-            ids: Some((0, manifest.ids.clone())),
+            ids: Some((Some((0, 0)), manifest.ids.clone())),
             source_len: manifest.source_len,
             source_chunks: manifest.source_chunks.clone(),
         };
@@ -10937,6 +10775,7 @@ impl InMemoryIndex {
         index.terms_finalized = true;
         index.persist = Some(state);
         index.value_kinds = value_kinds.into();
+        index.follow_refresh_settings();
         Ok((manifest.name, index))
     }
 }
@@ -11044,6 +10883,7 @@ impl AppState {
         for name in state.index_names() {
             refresh_memory_gauges(&state, &name);
         }
+        state.schedule_refreshes();
         Ok(state)
     }
 
@@ -11260,6 +11100,13 @@ impl AppState {
             }
             return false;
         }
+        if let Some(data) = store.indices.get(index) {
+            data.follow_refresh_settings();
+        }
+        drop(store);
+        // Answers cached under one policy may miss what the other one shows.
+        self.invalidate_search_cache(index);
+        self.schedule_refreshes();
         true
     }
 
@@ -11499,6 +11346,7 @@ impl AppState {
         drop(gate);
         self.invalidate_search_cache(target);
         refresh_memory_gauges(self, target);
+        self.schedule_refreshes();
         Ok(live)
     }
 }
@@ -11673,7 +11521,23 @@ fn merge_mapping_fields(target: &mut IndexMapping, source: &IndexMapping) {
     }
 }
 
+/// Lay the settings of `source` over those of `target`. The refresh interval,
+/// which Surch acts on, must not end up in two spellings that disagree: the one
+/// of `source` replaces them.
 fn merge_settings(target: &mut Value, source: &Value) {
+    let interval = |settings: &Value| {
+        let flat = crate::snapshot_es::service::flatten_index_settings(settings).ok()?;
+        flat.get(REFRESH_INTERVAL).cloned()
+    };
+    let replaced = interval(target).and_then(|_| interval(source));
+    merge_settings_values(target, source);
+    if let Some(value) = replaced {
+        let change = BTreeMap::from([(REFRESH_INTERVAL.to_owned(), value)]);
+        crate::snapshot_es::service::apply_index_settings(target, &change, &[]);
+    }
+}
+
+fn merge_settings_values(target: &mut Value, source: &Value) {
     let (Some(target), Some(source)) = (target.as_object_mut(), source.as_object()) else {
         return;
     };
@@ -11681,7 +11545,7 @@ fn merge_settings(target: &mut Value, source: &Value) {
     for (key, value) in source {
         match (target.get_mut(key), value) {
             (Some(target_value), Value::Object(_)) if target_value.is_object() => {
-                merge_settings(target_value, value);
+                merge_settings_values(target_value, value);
             }
             _ => {
                 target.insert(key.clone(), value.clone());

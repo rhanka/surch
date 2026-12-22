@@ -25,15 +25,23 @@
 //! rebuilds it from the view.
 //!
 //! Lock order. `a -> b`: `b` is requested while holding `a`. `catalog` and
-//! `store` are global, the others belong to one index.
+//! `store` are global, the others belong to one index. `commit` is a
+//! [`CommitTurn`], `turn` that of a lane.
 //!
 //! ```text
-//! catalog -> gate -> seq        several gates only under catalog, by index name
+//! commit  -> catalog -> gate -> seq
+//!                               several commits, then several gates under
+//!                               catalog, each by index name
 //! catalog -> store
 //! gate    -> store
-//! gate    -> turn of a lane     a commit folds and merges what is left
-//! turn    -> store, seq         a plan or an install, then the new base; never
-//!                               both together
+//! commit, gate -> turn          a commit folds and merges what is left
+//! commit, gate, turn -> publishing
+//!                               a commit publishes, and pins what it writes
+//! publishing -> history, store, seq
+//!                               a publish and its base; the pin of a commit;
+//!                               one at a time
+//! turn    -> store, seq, synced a plan or an install, then the new base; never
+//!                               two together
 //! seq     -> store.read         first activation; _source of a folded document
 //!                               for an update, with both leaves given back
 //! seq     -> snapshot, frozen, slots
@@ -43,19 +51,27 @@
 //! store   -> history            reads of published revisions; commit
 //! store   -> source             pin at an install, flush at a fold or a
 //!                               commit, gauges
+//! store   -> synced             a commit that owns the index; never the reverse
+//! store, history -> syncing     the same, before its manifest
 //! ```
 //!
-//! - `snapshot`, `frozen`, `slots`, `history` and `source` are leaves: nothing
-//!   else is requested while holding one, except the two of `Leaves`. These
-//!   cannot form a cycle: only the holder of the sequencer takes both without
-//!   the store, every other thread holds at most one of them and waits for
-//!   nothing, or takes them for a commit, behind the exclusive gate.
+//! - `snapshot`, `frozen`, `slots`, `history`, `source` and `synced` are
+//!   leaves: nothing else is requested while holding one, except the two of
+//!   `Leaves`. These cannot form a cycle: only the holder of the sequencer
+//!   takes both without the store, every other thread holds at most one of
+//!   them and waits for nothing. One exception: a commit that owns the index
+//!   holds `history` while it writes, and waits for `syncing`.
+//! - `syncing` is inside [`SyncFaults`]. Its holder runs one `fsync`, or
+//!   writes one manifest, and waits for nothing.
 //! - `gate` is never requested while holding `seq` or `store`, nor `seq` while
 //!   holding `store`. One exception for `seq`: [`InMemoryIndex::publish_pending`],
 //!   which reaches it only for an index that no other thread writes to.
 //! - Whoever holds the turn of a lane ([`super::merge_lane`]) never requests
-//!   `catalog` nor `gate`. The state of a lane is a leaf. Nobody holds two
-//!   turns.
+//!   `commit`, `catalog` nor `gate`. The state of a lane is a leaf. Nobody
+//!   holds two turns, but a `_refresh`: `tier_merges`, then `folds`.
+//! - A `_refresh` holds its `commit` throughout, and takes neither `catalog`
+//!   nor `gate`: it writes its files holding no other lock but the turn of
+//!   `tier_merges`.
 //! - The shared side of `gate` is held through the insert of a chunk, the
 //!   exclusive side while waiting for the queue. A step of the queue is taken
 //!   under `frozen` and run without it; a seal waits for the tickets of its
@@ -66,9 +82,12 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, MutexGuard, RwLockReadGuard, RwLockWriteGuard};
 
+use super::commit::{CommitLock, CommitTurn};
 use super::fold_lane::ForwardTiers;
 use super::id_layers::{IdEntry, IdLayer, IdLayerBuilder};
 use super::merge_lane::{Hold, Lane};
+use super::refresh_policy::RefreshState;
+use super::sync_lane::SyncedData;
 use super::write_history::{HistoryOp, HistoryOpKind, HistoryView};
 use super::*;
 use surch_index::document_index::generation::{
@@ -716,6 +735,16 @@ pub(super) struct IndexWriter {
     pub(super) folds: Lane,
     /// Merges of the forward maps the folds leave.
     pub(super) tier_merges: Lane,
+    /// When reads see the writes.
+    pub(super) refresh: RefreshState,
+    /// Held by a publish while the history is ahead of the published view.
+    publishing: Mutex<()>,
+    pub(super) commits: CommitLock,
+    /// Data made durable ahead of the commits.
+    pub(super) syncs: Lane,
+    synced: Mutex<SyncedData>,
+    /// What `syncs` could not make durable.
+    pub(super) sync_faults: SyncFaults,
 }
 
 impl std::fmt::Debug for IndexWriter {
@@ -751,6 +780,12 @@ impl IndexWriter {
             small_merges: Lane::default(),
             folds: Lane::default(),
             tier_merges: Lane::default(),
+            refresh: RefreshState::default(),
+            publishing: Mutex::default(),
+            commits: CommitLock::default(),
+            syncs: Lane::default(),
+            synced: Mutex::default(),
+            sync_faults: SyncFaults::default(),
         }
     }
 
@@ -793,6 +828,18 @@ impl IndexWriter {
 
     pub(super) fn history_mut(&self) -> RwLockWriteGuard<'_, WriteHistory> {
         self.history.write().expect(POISONED)
+    }
+
+    /// No publish is halfway while the guard lives. Taken before the store and
+    /// the history.
+    pub(super) fn publishing(&self) -> MutexGuard<'_, ()> {
+        self.publishing.lock().expect(POISONED)
+    }
+
+    /// A leaf, that a commit takes under the store: hold it for a moment, and
+    /// request nothing meanwhile.
+    pub(super) fn synced(&self) -> MutexGuard<'_, SyncedData> {
+        self.synced.lock().expect(POISONED)
     }
 
     fn lock_seq(&self) -> MutexGuard<'_, Sequencer> {
@@ -848,6 +895,24 @@ impl IndexWriter {
         for lane in merges.into_iter().chain([&self.folds, &self.tier_merges]) {
             lane.cancel();
         }
+        self.refresh.notify_published();
+    }
+
+    /// The generation below which everything sequenced so far is.
+    pub(super) fn sequenced_through(&self) -> u64 {
+        let seq = self.lock_seq();
+        let through = |active: &Active| active.generation + u64::from(!active.ops.is_empty());
+        seq.active.as_ref().map_or(0, through)
+    }
+
+    /// Whether every generation below `through` is published.
+    pub(super) fn has_published(&self, through: u64) -> bool {
+        self.lock_frozen().published_below >= through
+    }
+
+    /// Whether a frozen generation waits to be published.
+    pub(super) fn is_sealing(&self) -> bool {
+        !self.lock_frozen().entries.is_empty()
     }
 
     pub(super) fn publishes_inline(&self) -> bool {
@@ -947,7 +1012,7 @@ impl IndexWriter {
 
     /// Compress and write the `_source` blocks this batch filled. It holds
     /// the gate, so an exclusive operation finds every full block written.
-    fn write_full_blocks(&self) {
+    pub(super) fn write_full_blocks(&self) {
         let claimed = self.source_mut().claim_full_blocks();
         if !claimed.is_empty() {
             let sealed = SealedBlocks::compress(claimed);
@@ -1703,7 +1768,9 @@ impl AppState {
                     &mut paths,
                 );
             }
-            if touched {
+            // Under an explicit refresh policy the writes show nothing yet: the
+            // publish that does drops the cached answers.
+            if touched && !self.reads_published_only(index) {
                 // Lot 1.6: no `refresh_memory_gauges` between bulk chunks, the
                 // accounting walks the term dictionary. The gauges are
                 // refreshed at the next `/_surch/stats` query, the next
@@ -1737,6 +1804,7 @@ impl AppState {
             Value::Object(Default::default()),
             BTreeMap::new(),
         );
+        self.schedule_refreshes();
     }
 
     pub(super) fn writer_of(&self, index: &str) -> Option<Arc<IndexWriter>> {
@@ -1949,6 +2017,10 @@ impl AppState {
                 }
             }
         }
+        drop(store);
+        // The answers of an index with an explicit refresh policy outlive the
+        // writes, not the mapping they were computed with.
+        self.invalidate_search_cache(index);
     }
 
     /// The store lock for a change readers must see at once.
@@ -2104,9 +2176,11 @@ impl AppState {
                 queue.published_below = generation + 1;
                 drop(queue);
                 writer.frozen_changed.notify_all();
+                writer.refresh.notify_published();
                 if !writer.publishes_inline() {
                     self.start_folds(index, writer);
                     self.start_merges(index, writer);
+                    self.start_syncs(index, writer);
                 }
                 return;
             }
@@ -2118,6 +2192,7 @@ impl AppState {
     /// The new version of a document and the death of the previous one become
     /// visible in it together.
     fn publish_sealed(&self, index: &str, writer: &Arc<IndexWriter>, mut sealed: SealedWrites) {
+        let _publishing = writer.publishing();
         writer.replay(std::mem::take(&mut sealed.ops));
         // The queue lets one publish run at a time. A fold or a merge may still
         // take the layers seen here away: the install checks.
@@ -2144,6 +2219,20 @@ impl AppState {
         PUBLICATIONS.fetch_add(1, Ordering::Relaxed);
         PUBLICATIONS_NS.fetch_add(held.as_nanos() as u64, Ordering::Relaxed);
         writer.rebase(base, published_below);
+        if writer.refresh.is_explicit() {
+            // The writes did not: nothing they changed was visible.
+            self.invalidate_search_cache(index);
+        }
+    }
+
+    /// Have the lane publish what is pending, without waiting for it.
+    pub(super) fn start_publish(&self, index: &str, writer: &Arc<IndexWriter>) {
+        if writer.publishes_inline() {
+            self.publish_now(index);
+            return;
+        }
+        writer.freeze(&mut writer.lock_seq());
+        self.start_lane(index, writer);
     }
 
     /// Publish every write sequenced before the call.
@@ -2154,9 +2243,43 @@ impl AppState {
         if self.with_view(index, &writer, InMemoryIndex::generation_is_empty) != Some(false) {
             return Ok(());
         }
-        let through = writer.freeze(&mut writer.lock_seq());
-        let published = self.drain_through(index, &writer, through);
+        let published = self.publish_through(index, &writer, writer.sequenced_through());
         published.and(self.settle_lanes(index, &writer))
+    }
+
+    /// Publish the generations below `through`, the current one included if it
+    /// is among them.
+    ///
+    /// While a generation is being sealed the current one is left open: its
+    /// seal could not start, and the reads that arrive meanwhile share it.
+    /// However many wait, one seal cycle then answers them all, instead of one
+    /// for the few writes that came between two of them.
+    fn publish_through(
+        &self,
+        index: &str,
+        writer: &Arc<IndexWriter>,
+        through: u64,
+    ) -> Result<(), RefreshError> {
+        let mut outcome = Ok(());
+        loop {
+            let idle_or_done =
+                |queue: &FrozenQueue| queue.published_below >= through || queue.entries.is_empty();
+            let drained = self.drain_until(index, writer, idle_or_done);
+            outcome = outcome.and(drained);
+            if writer.has_published(through) {
+                return outcome;
+            }
+            let mut seq = writer.lock_seq();
+            match &seq.active {
+                // An administrative operation published everything.
+                None => return outcome,
+                // Unless another thread just did.
+                Some(active) if active.generation < through => {
+                    writer.freeze(&mut seq);
+                }
+                Some(_) => {}
+            }
+        }
     }
 
     /// The store lock for an administrative operation on `indices`: no write
@@ -2180,7 +2303,8 @@ impl AppState {
         for index in &indices {
             self.log_deferred(index, self.publish_pending(index));
         }
-        let catalog = self.catalog.lock().expect("catalog lock");
+        let (catalog, turns) = self.own_indices(&indices);
+        let blocked = Instant::now();
         let mut gates = Vec::with_capacity(indices.len());
         let mut drained = Vec::new();
         for index in indices {
@@ -2206,16 +2330,37 @@ impl AppState {
         let store = self.publish_lock();
         drop(catalog);
         AdminWrite {
+            commits: commits.then_some(blocked),
             store,
             _gates: gates,
+            _turns: turns,
             _holds: Vec::new(),
+        }
+    }
+
+    /// The catalog lock, and the commit turns of `indices`, in the order of
+    /// their names: nobody else commits, replaces or deletes them.
+    fn own_indices(&self, indices: &BTreeSet<&str>) -> (MutexGuard<'_, ()>, Vec<CommitTurn>) {
+        loop {
+            let writers = indices.iter().filter_map(|index| self.writer_of(index));
+            let turns: Vec<_> = writers.map(CommitTurn::wait).collect();
+            let catalog = self.catalog.lock().expect("catalog lock");
+            // An index may have been created or replaced until then.
+            let mut held = turns.iter();
+            let current = indices.iter().filter_map(|index| self.writer_of(index));
+            if current
+                .into_iter()
+                .all(|writer| held.any(|turn| turn.is_of(&writer)))
+            {
+                return (catalog, turns);
+            }
         }
     }
 
     /// [`Self::admin_write`] for an operation that commits `index`. What it
     /// waits for, it waits for before writes are held up.
     pub(super) fn commit_write(&self, index: &str) -> AdminWrite<'_> {
-        let hold = self.settle_for_commit(index);
+        let hold = CommitStep::Settle.time(|| self.settle_for_commit(index));
         let mut write = self.exclusive_write([index], true);
         write._holds.extend(hold);
         write
@@ -2224,9 +2369,20 @@ impl AppState {
 
 /// See [`AppState::admin_write`]. The store is released before the gates.
 pub(super) struct AdminWrite<'a> {
+    /// Since when a commit keeps the writes of its indices out.
+    commits: Option<Instant>,
     store: StoreWrite<'a>,
     _gates: Vec<ExclusiveGate>,
+    _turns: Vec<CommitTurn>,
     _holds: Vec<Hold>,
+}
+
+impl Drop for AdminWrite<'_> {
+    fn drop(&mut self) {
+        if let Some(since) = self.commits {
+            CommitStep::Blocked.record(since.elapsed());
+        }
+    }
 }
 
 impl std::ops::Deref for AdminWrite<'_> {
@@ -2387,6 +2543,7 @@ impl InMemoryIndex {
         }
         writer.lock_frozen().published_below = self.generation_ordinal;
         writer.rebase(self.id_base(), self.generation_ordinal);
+        writer.refresh.notify_published();
         outcome.and_then(|()| self.merge_in_place())
     }
 }
@@ -2519,6 +2676,14 @@ pub(crate) enum PausePoint {
     FoldInstall,
     /// Of a merge the background lane does.
     TierInstall,
+    /// A commit has pinned what it writes, and written nothing.
+    CommitWrite,
+    /// Its files are written, and no manifest names them.
+    CommitManifest,
+    /// The manifest names them; the files of the generation before are there.
+    CommitSweep,
+    /// It is durable, and the index does not know yet.
+    CommitInstall,
 }
 
 #[cfg(test)]

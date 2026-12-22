@@ -207,6 +207,9 @@ pub async fn export_handler(
             return OpenSearchError::index_not_found(&index).into_response();
         }
     };
+    // A snapshot holds every write acknowledged before it, whatever searches of
+    // the index see.
+    state.publish_now(&index);
     let documents = state.documents(&index);
 
     let bytes = match build_tarball(

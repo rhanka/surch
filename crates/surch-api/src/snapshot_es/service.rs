@@ -481,6 +481,9 @@ fn snapshot_index_logical(
             .ok_or_else(|| SnapshotServiceError::IndexMissing {
                 name: index.to_owned(),
             })?;
+    // A snapshot holds every write acknowledged before it, whatever searches of
+    // the index see.
+    state.publish_now(index);
     let documents = state.documents(index);
     let payload =
         crate::snapshot::build_index_tarball_for_es_snapshot(index, &metadata, &documents)
