@@ -394,6 +394,64 @@ Design authority: `.design-review.md` (merged design = `.design-fable.md` skelet
   - A search waits for the seal of the generation it needs, hence the longest searches above (M5).
   - One seal thread per active index (review P2-2, for M6): the design asks for one shared background lane. The code starts one `surch-seal` thread per index that has a frozen generation, and the thread ends when the queue is empty. Idle indices keep none, but N indices written at once have up to N threads. M6 has to bound them with a small process-wide set, where a seal that waits for the inserts of its generation must not hold up the other indices.
 
+### M4 checklist (`ingest-m4-opus` — merges, folds and forward maps off the lock, with M4b)
+
+- [x] Merge lane (`crates/surch-api/src/state_merge_lane.rs`, `crates/surch-index/src/document_index/merge_lane.rs`): plan under the store read lock, cancellable build with no lock, install under the store write lock by swapping the run. The install finds its run by documents and layout, refuses it when the index moved on, and carries over the deaths of the meantime.
+- [x] A failed merge leaves the published list untouched, is retried with a backoff, and blocks commits until a retry succeeds or it is no longer due.
+- [x] A commit waits `SURCH_COMMIT_MERGE_WAIT_MS` (default 2 000) for the merge in progress, then cancels it; it is planned again after the commit. After three cancelled merges in a row the commit goes on beside the merge.
+- [x] Fold lane, which replaces densify (`crates/surch-api/src/state_fold_lane.rs`): the dense maps are immutable chunks and a stack of forward FSTs, one per fold. A fold adds one chunk and one FST. FSTs of similar sizes are merged on a lane of their own. Dead documents stay in `dead` until a commit empties their slots, copying a chunk only when a scroll reads it.
+- [x] No format change: a commit with a data directory leaves one forward FST, prepared behind the gate of the index and off the store lock.
+- [x] Prefix layers are immutable and merged in the background too (`document_index/prefix_layers.rs`). A publish joins the small ones, except those an open scroll reads.
+- [x] Back-pressure is a bounded wait only (1 s at most per full generation when a lane lags). No write is rejected.
+- [x] `strong_count` audit. No production code decides from it whether shared data may be changed any more:
+  - removed: `scroll_tail_start`, `scroll_reader`, `active_segment_shared`, `resume_after_scroll`, `compact_scroll_prefixes`, `compact_scroll_chunks`;
+  - `DocumentIndex::clear` and `tombstone_docs` use `Arc::get_mut`, which cannot succeed while another owner exists;
+  - kept: `scroll.rs` (the `Weak` permit of a scroll) and `ScrollPins` (the `Weak` pin in the view of a scroll). Both only ask whether the scroll is still open; a late answer costs memory or a skipped join, never data;
+  - tests only: `SourceSegment::reset`, `shares_segments`, and assertions.
+- [x] Merge of `ingest-m3-opus` (review fixes of M3). Creating an index that exists now goes through `commit_write`.
+- [x] Tests, on top of those of M1 to M3, whose assertions are unchanged. The T-lvm tests now drive the production fold and FST merge instead of their unwired models:
+  - **T-pause (d)(e)**: the old version is in a segment being merged, or in an id layer being folded; a scroll pinned across the merge of its own segments.
+  - Merge failure on the lane; merge and fold overtaken by a rebuild; commit that interrupts a merge; small segments behind a long merge.
+  - **T-crash with a lane in flight**: seal, publish, merge build, merge install, fold install.
+  - **Chaos**: 16 writers of mixed operations, 8 readers with scrolls, commits, snapshots and expunges on tiny budgets; exact count, no ghost, exact scores against a serial index after an expunge, then again after a reopen.
+- [x] Verification (VM, Rust 1.91.1) on `a3c7e91`: `cargo clippy --workspace --all-targets -- -D warnings` passes; every test binary and the doc tests of `surch-index` and `surch-api`: 1 220 passed, 0 failed, 6 ignored. `cargo fmt --all -- --check` passes. The binaries were run six at a time, not through one `cargo test` call. The next commit only changes `bulk_bench`: clippy on that binary and a smoke run.
+- [x] Failures on the way, fixed: a commit waited without limit for a small paused merge; a restored snapshot lost its layout on its first commit; the first version of the prefix join replaced layers a scroll was reading (caught by `read_triggered_publishes_share_one_layer`); the bound guessed in a new test of the merge policy was too low, and is now derived from the policy.
+- [x] `bulk_bench --mode http-timeout` also reports docs/s per third, lock holds, time to quiescence, reopen and first write.
+
+HTTP harness, VM, 30 writers, 10 s client timeout, one run per cell. "M4" is `cc3f6de` (merge lane only), "M4b" the commit given:
+
+| docs | binary | docs/s | / Lot C | p99 ms | max ms | retried | lost docs | `_refresh` s | peak RSS MiB |
+|---|---|---|---|---|---|---|---|---|---|
+| 10 M | Lot C | 10069 | 1 | 9467 | 10004 | 180 | 6500 | 5.6 | 13964 |
+| 10 M | M3 | 49826 | 4.95 | 4499 | 10003 | 180 | 0 | 7.9 | 14474 |
+| 10 M | M4 | 78912 | 7.84 | 1150 | 2404 | 0 | 0 | 9.2 | 12231 |
+| 10 M | M4b, `d51ca22` | 84199 | 8.36 | 285 | 724 | 0 | 0 | 9.0 | 12493 |
+| 29.4 M | M4 | 69461 | – | 1729 | 4866 | 0 | 0 | 19.4 | 30187 |
+| 29.4 M | M4b, tree before `4f2240f` | 68097 | – | 1756 | 4515 | 0 | 0 | 19.9 | 30402 |
+
+Counts are exact in every run without a loss. A 10 M run of `a3c7e91` at 69 679 docs/s is left out: it shared the VM with another bench.
+
+Throughput mode, VM, 10 M docs, 30 writers, 10 permille dup, longest store-lock hold of a publish: M3 47 336 docs/s and 22.1 s; M4 74 708 docs/s and 2.0 s, a densify; M4b (`a3c7e91`) 79 861 docs/s and 2.0 ms. This last run may have shared its last seconds with the run left out above.
+
+Gates:
+
+- [x] 10 M docs, 30 writers, over HTTP: 0 lost; last third at 1.04x the first (82 280, 84 948, 85 426 docs/s); p99 285 ms; max 0.72 s.
+- [x] Store-lock hold of an install, 10 M over HTTP: publish max 3.8 ms, merge 0.49 ms, fold 0.01 ms. The stall of a reader was not measured itself: this run has no reader.
+- [x] Back to few segments within 60 s: 12 segments at the end of the writes, 2 once quiet, 27.7 s after the `_refresh` (9.0 s). The segment count of Lot C on this run is unknown.
+- [x] Exact scores against the serial index after an expunge (chaos test).
+- [ ] 80 000 docs/s sustained: met at 10 M over HTTP. NOT MET at 29.4 M (68 097), which M4b does not improve over M4. Cause unknown; the rate per third was not reported yet by that binary, so the 0.90x gate is unverified at that size.
+- [ ] No loss against M3 at 1 M docs: unverified. The only cells of the final code shared the VM with another bench; M4b / M3 there: 0.99 with 30 writers, 1.02 with 8, 1.08 with 1.
+- [ ] Peak RSS ≤ 7.5 GiB: unverified. The harness keeps its whole corpus in the same process and reaches 12.2 GiB at 10 M and 29.7 GiB at 29.4 M. At 10 M it is 0.89x Lot C and 0.86x M3. The server alone, under jemalloc, was not measured.
+- [ ] Reopen and first write ≤ Lot C: unverified, no Lot C number. M4b at 10 M: reopen 9.6 s, first bulk 0.64 s.
+- [ ] G1 (searches during writes) and G2 (updates): not run on M4.
+
+Known limits:
+
+- With a data directory, a commit that races with writes holds the writes of its own index while it merges the forward FSTs into one, a time that grows with the index. Searches and other indices go on. Lifting it needs a format with several FSTs, or an off-lock commit.
+- Segments of up to 4 096 documents may be merged beside one long merge of the same index, and a long FST merge beside a long segment merge: more than the "one merge and one densify" of the review, so that neither segments nor FSTs pile up.
+- A seal and a merge of one index that overlap may exceed the P2 integrity cap for a moment.
+- An `_id` lookup may visit up to 16 or so forward FSTs between two commits; its cost at that depth was not measured on its own.
+
 ### Full-scale run commands (32-core host, disk budget < 25 GB)
 
 Release build (keep `$PWD/target/release/ingest_spike` and `$PWD/target/release/bulk_bench`):
