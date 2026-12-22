@@ -71,9 +71,10 @@ impl SyncedSource {
 
 impl AppState {
     /// Have the thread of the index make durable what the last publish or
-    /// merge left.
+    /// merge left. Not during a commit: it does so itself, and both would write
+    /// and hash the same files. It calls this again when it is done.
     pub(super) fn start_syncs(&self, index: &str, writer: &Arc<IndexWriter>) {
-        if self.sync_due(index, writer) {
+        if !writer.commits.is_taken() && self.sync_due(index, writer) {
             self.start_thread(
                 "surch-sync",
                 index,

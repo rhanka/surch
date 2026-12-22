@@ -66,6 +66,16 @@ pub(super) struct CommitLock {
     freed: Condvar,
 }
 
+impl CommitLock {
+    /// Whether somebody has the turn now. It may change at once.
+    pub(super) fn is_taken(&self) -> bool {
+        *self
+            .taken
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// The right to commit an index, or to change it as a whole.
 pub(super) struct CommitTurn(Arc<IndexWriter>);
 
@@ -703,6 +713,7 @@ impl AppState {
                 }
             })?;
         drop(turn);
+        self.start_syncs(index, &writer);
         self.persist_changed_aliases()?;
         self.invalidate_search_cache(index);
         CommitStep::Total.record(started.elapsed());
