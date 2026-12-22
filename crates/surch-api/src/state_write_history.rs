@@ -643,6 +643,10 @@ pub(super) fn now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use super::super::id_layers::{IdLayer, IdLayerBuilder};
+    use super::super::{SequencerView, SourceBlob, SOURCE_CODEC_RAW};
     use super::*;
 
     #[test]
@@ -959,69 +963,61 @@ mod tests {
         decoded
     }
 
-    /// Sequencer-style read-only history view: reads unpublished revisions and
-    /// delete tombstones from queued generations first (newest to oldest) and
-    /// falls back to the lagged published [`WriteHistory`]. Never mutates the
-    /// published history until publish replay.
-    struct UnpublishedGenView {
-        revisions: std::collections::HashMap<u32, DocumentRevision>,
-        /// Last state per `_id` touched in this generation: `Some((version, expires_at))`
-        /// if the last op on `_id` was a delete, `None` if the last op was an upsert/overwrite
-        /// (which shadows any older delete record for that `_id`).
-        deleted: std::collections::HashMap<String, Option<(u64, u64)>>,
+    /// One generation of the T-hist run: the id layer the sequencer reads its
+    /// revisions and delete records from, and its op log.
+    struct HistGeneration {
+        builder: IdLayerBuilder,
         ops: Vec<HistoryOp>,
-        doc_end: u32,
     }
 
-    impl UnpublishedGenView {
-        fn new(doc_base: u32) -> Self {
+    impl HistGeneration {
+        fn new(ordinal: u64, doc_base: u32) -> Self {
             Self {
-                revisions: std::collections::HashMap::new(),
-                deleted: std::collections::HashMap::new(),
+                builder: IdLayerBuilder::new(ordinal, doc_base),
                 ops: Vec::new(),
-                doc_end: doc_base,
             }
         }
-    }
 
-    struct SequencerHistoryView<'a> {
-        published: &'a WriteHistory,
-        frozen: &'a [UnpublishedGenView],
-        current: &'a UnpublishedGenView,
-    }
-
-    impl HistoryView for SequencerHistoryView<'_> {
-        fn revision(&self, doc_id: u32) -> DocumentRevision {
-            if let Some(&rev) = self.current.revisions.get(&doc_id) {
-                return rev;
-            }
-            for gen in self.frozen.iter().rev() {
-                if let Some(&rev) = gen.revisions.get(&doc_id) {
-                    return rev;
+        /// Record a decided op exactly as `InMemoryIndex` does when it
+        /// sequences a write.
+        fn log(&mut self, op: HistoryOp) {
+            match op.kind {
+                HistoryOpKind::Upsert { doc_id, .. } => {
+                    let minted = self.builder.record_upsert(&op.id, test_blob(), None);
+                    assert_eq!(minted, doc_id);
+                    self.builder.record_revision(doc_id, op.revision);
                 }
-            }
-            self.published.revision(doc_id)
-        }
-
-        fn live_deleted_version(&self, id: &str, now: u64) -> Option<u64> {
-            if let Some(entry) = self.current.deleted.get(id) {
-                return entry
-                    .filter(|&(_, expires_at)| expires_at > now)
-                    .map(|(version, _)| version);
-            }
-            for gen in self.frozen.iter().rev() {
-                if let Some(entry) = gen.deleted.get(id) {
-                    return entry
-                        .filter(|&(_, expires_at)| expires_at > now)
-                        .map(|(version, _)| version);
+                HistoryOpKind::Overwrite {
+                    old_doc_id,
+                    new_doc_id,
+                } => {
+                    let minted = self
+                        .builder
+                        .record_upsert(&op.id, test_blob(), Some(old_doc_id));
+                    assert_eq!(minted, new_doc_id);
+                    self.builder.record_revision(new_doc_id, op.revision);
                 }
+                HistoryOpKind::Delete { doc_id } => self.builder.record_delete(
+                    &op.id,
+                    doc_id,
+                    op.revision.version,
+                    op.now + DELETE_RETENTION_MS,
+                ),
             }
-            self.published.live_deleted_version(id, now)
+            self.ops.push(op);
         }
     }
 
-    /// T-hist (M1, `.design-review.md` §5 / `.design-fable.md` §6.1):
-    /// write-history differential. Random operation sequences are cut into
+    fn test_blob() -> SourceBlob {
+        SourceBlob::OnDisk {
+            offset: 0,
+            length: 2,
+            codec: SOURCE_CODEC_RAW,
+        }
+    }
+
+    /// T-hist (M1, `.design-review.md` §5 / `.design-fable.md` §6.1), on the
+    /// production [`SequencerView`] and [`IdLayer`]: write-history differential. Random operation sequences are cut into
     /// random generations (including multiple queued unpublished generations);
     /// `decide_*` against a read-only layered view over the lagged published
     /// history plus exact-order `record_*_at(now)` replay must produce the
@@ -1046,9 +1042,17 @@ mod tests {
         let mut pub_live: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
         let mut next_doc_id: u32 = 0;
         let mut next_seq_no: u64 = 0;
-        let mut frozen: std::collections::VecDeque<UnpublishedGenView> =
+        // Frozen id layers, oldest first. The first `published` of them are
+        // already replayed into the history and only wait for a densify, as
+        // `InMemoryIndex::published_layers` do; the others still queue with
+        // their op logs in `queued`.
+        let mut layers: Vec<Arc<IdLayer>> = Vec::new();
+        let mut published = 0usize;
+        let mut queued: std::collections::VecDeque<(Vec<HistoryOp>, u32)> =
             std::collections::VecDeque::new();
-        let mut current = UnpublishedGenView::new(0);
+        let mut ordinal = 0u64;
+        let mut current = HistGeneration::new(ordinal, 0);
+        let mut recreated_across_a_publish = 0usize;
         let mut now: u64 = 1_000_000;
         let clock = TestClockGuard::pin(now);
         let mut ops_in_current = 0usize;
@@ -1062,12 +1066,11 @@ mod tests {
             let id = format!("id_{}", next_rand() as usize % key_space);
             let pick = next_rand() % 100;
 
-            let frozen_slice = frozen.make_contiguous();
             let op = {
-                let view = SequencerHistoryView {
+                let view = SequencerView {
                     published: &replayed,
-                    frozen: frozen_slice,
-                    current: &current,
+                    layers: &layers,
+                    current: &current.builder,
                 };
                 if pick < 50 {
                     match seq_live.get(&id).copied() {
@@ -1095,6 +1098,11 @@ mod tests {
                         None => {
                             let doc_id = next_doc_id;
                             next_doc_id += 1;
+                            if current.builder.entry(&id).is_none()
+                                && view.live_deleted_version(&id, now).is_some()
+                            {
+                                recreated_across_a_publish += 1;
+                            }
                             let revision = WriteHistory::decide_upsert(
                                 &view,
                                 next_seq_no,
@@ -1130,69 +1138,59 @@ mod tests {
                 }
             };
 
-            // Update the writer's unpublished generation overlay (never mutating `replayed`).
-            match op.kind {
-                HistoryOpKind::Upsert { doc_id, .. } => {
-                    current.revisions.insert(doc_id, op.revision);
-                    current.deleted.insert(op.id.clone(), None);
-                }
-                HistoryOpKind::Overwrite { new_doc_id, .. } => {
-                    current.revisions.insert(new_doc_id, op.revision);
-                    current.deleted.insert(op.id.clone(), None);
-                }
-                HistoryOpKind::Delete { .. } => {
-                    current.deleted.insert(
-                        op.id.clone(),
-                        Some((op.revision.version, op.now + DELETE_RETENTION_MS)),
-                    );
-                }
-            }
-            current.doc_end = next_doc_id;
-            current.ops.push(op);
+            current.log(op);
             ops_in_current += 1;
 
-            // Randomly freeze current generation into the unpublished queue.
+            // Randomly freeze the current generation into the queue.
             if ops_in_current > (next_rand() as usize % 7) {
-                frozen.push_back(std::mem::replace(
-                    &mut current,
-                    UnpublishedGenView::new(next_doc_id),
-                ));
+                ordinal += 1;
+                let HistGeneration { builder, ops } =
+                    std::mem::replace(&mut current, HistGeneration::new(ordinal, next_doc_id));
+                layers.push(Arc::new(builder.freeze()));
+                queued.push_back((ops, next_doc_id));
                 ops_in_current = 0;
             }
 
-            // Publish oldest frozen generation (allowing 0..=3 generations to
-            // queue up so `SequencerHistoryView` exercises multi-layer reads).
-            if frozen.len() > (next_rand() as usize % 4) {
-                let gen = frozen.pop_front().expect("non-empty frozen queue");
+            // Publish the oldest queued generation (0..=3 of them queue up, so
+            // the view reads several unpublished layers).
+            if queued.len() > (next_rand() as usize % 4) {
+                let (ops, doc_end) = queued.pop_front().expect("non-empty queue");
                 publish_and_verify(
-                    &gen.ops,
+                    &ops,
                     &mut monolithic,
                     &mut replayed,
                     &mut pub_live,
                     &clock,
                     now,
-                    gen.doc_end,
+                    doc_end,
                     step,
                 );
+                published += 1;
+            }
+            // Densify: published layers go, the history answers for them.
+            if next_rand() % 16 == 0 {
+                layers.drain(..published);
+                published = 0;
             }
         }
 
-        // Drain all remaining frozen generations plus current.
+        // Drain the queue plus the current generation.
         if !current.ops.is_empty() {
-            frozen.push_back(current);
+            queued.push_back((current.ops, next_doc_id));
         }
-        while let Some(gen) = frozen.pop_front() {
+        while let Some((ops, doc_end)) = queued.pop_front() {
             publish_and_verify(
-                &gen.ops,
+                &ops,
                 &mut monolithic,
                 &mut replayed,
                 &mut pub_live,
                 &clock,
                 now,
-                gen.doc_end,
+                doc_end,
                 usize::MAX,
             );
         }
+        assert!(recreated_across_a_publish > 100);
         assert_eq!(pub_live, seq_live);
     }
 

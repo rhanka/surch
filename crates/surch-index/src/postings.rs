@@ -1232,6 +1232,68 @@ impl PostingsBuilder {
         Ok(())
     }
 
+    /// Whether every non-empty term of `postings` can be added: the checks
+    /// [`Self::add`] makes, runnable before any mutation. Empty terms are
+    /// not errors here, [`Self::add_validated`] skips them.
+    pub(crate) fn validate(postings: &[(String, String, Vec<u32>)]) -> Result<()> {
+        let blank_field = |(field, term, _): &(String, String, Vec<u32>)| {
+            !term.is_empty() && field.trim().is_empty()
+        };
+        if postings.iter().any(blank_field) {
+            return Err(PostingsError::EmptyField);
+        }
+        Ok(())
+    }
+
+    /// Add every posting of one document that passed [`Self::validate`].
+    /// Same result as one [`Self::add`] per non-empty term, but the field
+    /// map is looked up once per run of equal field names: the analyser
+    /// emits a document's terms field by field.
+    pub(crate) fn add_validated(&mut self, doc_id: u32, postings: Vec<(String, String, Vec<u32>)>) {
+        let mut added_bytes: u64 = 0;
+        let mut postings = postings.into_iter().peekable();
+        while let Some((field, term, positions)) = postings.next() {
+            // An empty term (empty keyword value) is not indexed; skipping it
+            // keeps one odd value from losing the rest of the document.
+            if term.is_empty() {
+                continue;
+            }
+            if !self.fields.contains_key(&field) {
+                added_bytes += OUTER_KV_BYTES + field.len() as u64;
+                self.fields.insert(field.clone(), BTreeMap::new());
+            }
+            let terms = self.fields.get_mut(&field).expect("inserted above");
+            added_bytes += Self::push_posting(terms, term, doc_id, &positions);
+            while let Some((_, term, positions)) = postings.next_if(|next| next.0 == field) {
+                if !term.is_empty() {
+                    added_bytes += Self::push_posting(terms, term, doc_id, &positions);
+                }
+            }
+        }
+        self.memory_bytes = self.memory_bytes.saturating_add(added_bytes);
+    }
+
+    /// Push one posting and return the heap bytes it added.
+    fn push_posting(
+        terms: &mut BTreeMap<String, Vec<Posting>>,
+        term: String,
+        doc_id: u32,
+        positions: &[u32],
+    ) -> u64 {
+        let term_len = term.len() as u64;
+        let mut added_bytes: u64 = 0;
+        let postings = terms.entry(term).or_insert_with(|| {
+            added_bytes = INNER_KV_BYTES + term_len;
+            Vec::new()
+        });
+        let cap_before = postings.capacity();
+        postings.push(Posting::new(
+            doc_id,
+            Posting::freq_from_positions(positions),
+        ));
+        added_bytes + (postings.capacity() - cap_before) as u64 * POSTING_SIZE_BYTES
+    }
+
     /// Build the [`TermDictionary`], reading the process-wide
     /// [`postings_disk_enabled`] flag for the RAM-vs-disk-backed decision.
     /// Every production call site (`surch-index::document_index`) uses
