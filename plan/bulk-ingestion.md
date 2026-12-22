@@ -529,7 +529,7 @@ Known limits:
 
 - With an explicit policy, writes also become visible when a generation reaches the flush budget, at any commit (the idle commit of small indices included) and at an administrative change, even with `-1`.
 - A client that sets an interval (`mapping_real.json` and `mapping_dataprep.json` say `30s`) and counts without a `_refresh` now sees the last publish. The value was ignored before.
-- When the `fsync` of a commit itself fails, the commit fails, but a later one may succeed on the same data, as before M5.
+- When the `fsync` of a commit itself failed, a later one could succeed on the same data, as before M5. Closed in M6.
 - One more thread per index being written, `surch-sync`: M6 has to bound it with the others.
 - Review P2-3: a `_refresh` copies the whole write history (16 bytes per rewritten document, plus its slots) while no generation can be published. The loads of the gates only append and do not show it. To measure on an index with many updates before optimising.
 - Review P2-8: the deprecated snapshot export publishes on an async worker (`crates/surch-api/src/snapshot.rs`), which may take seconds. It already read and packed the index there.
@@ -562,6 +562,17 @@ Known limits:
 - [x] P1-1, P2-1 and the defect of the lock, put back together, fail the four tests written for them.
 - [x] Verification (workstation, Rust 1.91.1, final code): `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` pass. `surch-api` 1 005 passed, 6 ignored; `surch-index` 268; `surch-store` 53; `surch-demo` 75; 0 failed, no temporary file left. `surch-api` was run in parts, for lack of disk space. The tests of the crates M6 does not touch were not run.
 - [x] The same `surch-api` and `surch-index` suites on two cores with two test threads: 1 003 and 268 passed, **2 failed**, both with a 429 of the search queue, which has two places per core: `id_maps_on_disk_answer_fail_and_write_like_the_heap` (older than M5) and `wait_for_answers_at_the_next_periodic_publish` (M5) send more searches at once than it takes. The second one also failed in the CI of the pull request. Fixed in the tests, no assertion removed: they send two searches at a time, and the second also checks each publish without the queue. Then, on two cores: both files five times, and all the integration tests of `surch-api` once, 530 passed, 0 failed.
+- [x] **Defect found while looking at file descriptors, older than M6: with `SURCH_POSTINGS_DISK=1`, a seal that could not create its file (no file descriptor, no space) lost the postings of acknowledged documents.** They did not match any more, and every later commit was refused. A seal now keeps its bytes in memory when the disk refuses them, with a warning (`crates/surch-index/src/spill.rs`). A merge fails instead, keeps its inputs, and is tried again after 1 s, then twice as long each time, up to 60 s; the index refuses commits until it succeeds.
+- [x] File descriptors: a small idle index holds one file instead of three, before and after a restart. Segments of 256 KiB or less share files of 4 MiB between all the indices; `_source` is opened by the first write or commit; a reopened index reads id and prefix tables of 256 KiB or less into memory. `EMFILE` refuses the request and changes nothing: no index refuses commits for good, and no catalog change asks for a restart. The bench ignored it: it now fails when it cannot read `/proc/self/status`, and checks every answer and count of G4. The soft limit is **not** raised: `std` cannot do it, and it would take `unsafe` or a new dependency. The server warns when it starts with a low one. What each operation does, and how to raise the limit: [docs/ops/file-descriptors.md](../docs/ops/file-descriptors.md).
+- [x] Tests in a process with a low limit (`crates/surch-api/tests/file_descriptors.rs`): 100 indices under a limit of 160, then reopened; every operation with 0, 1, 2… descriptors left, against the live state, the image of a crash and a reopen.
+- [x] Unstable unit test: between its fork and its exec, a child process holds a copy of the lock of the data directory. A first fix, a lock between the tests that start a process and those that open a directory, still failed on two cores: `spawn` returns before the system has released every copy. The data directory now unlocks its file when it is closed, which holds for every copy, in the server as in the tests; the first fix is gone. Test added: 2 000 openings while processes start.
+- [x] Independent review of the three commits (GO, no P0 or P1, six P2s):
+  - P2-1, the same race in `tests/persistence.rs`: closed by the unlocking above, no guard needed there.
+  - P2-4, done: `_source` never empties a file (it only creates one that does not exist), bytes cannot get a place without a file, and a missing file is not a failed `fsync`.
+  - P2-5, done: a commit opens the directory of the index before it writes anything.
+  - Gap older than M6, closed: **a commit whose `fsync` of `_source` or of a linked data file failed could succeed the next time, although the system may have dropped the bytes.** The index now refuses commits until a restart, as after a background one. The files a commit writes whole (id maps, meta, `.seg`, segments kept in memory) are not concerned: the next commit writes them again from memory. Test added, with a failed `fsync` and with a missing file.
+  - P2-2, P2-3 and P2-6: under the known limits, no code.
+- [x] Verification (VM, 32 cores, Rust 1.91.1, final code): `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` pass; `surch-index`, `surch-store`, `surch-api` and `surch-demo`: 1 412 passed, 0 failed, 6 ignored. `surch-index` and `surch-api` again with two test threads, each binary on two cores: 1 283 passed, 0 failed.
 
 Workstation, shared disk, short runs of a second or a few: trends only. Lot C, `bulk_bench-m5opus` and M6 back to back, final code, `--scale smoke`:
 
@@ -603,30 +614,69 @@ G4, 4 writers, 50 documents a batch:
 | threads before, after | 9, 18 | 9, 30 | 9, 31 | 9, 31 | 9, 31 |
 | disk in use, idle | not measured | not measured | 4.0 MB | 40 MB | 200 MB |
 
-The process takes 70 to 230 MB more once the indices are idle, that is after they published: **memory goes up there, not down. The cause is unverified** (what the allocator keeps after the seals is a guess). Lot C could not be run with more indices: it reserves 64 MiB of disk for each.
+The process takes 70 to 230 MB more once the indices are idle, that is after they published: memory goes up there, not down. The cause was found on the VM, below. Lot C could not be run with more indices: it reserves 64 MiB of disk for each.
 
-Gates, to be measured on the VM:
+VM, 32 vCPU PRO2-L, 30 writers, 22/12/2026. Binary `6062ede9` (M6 before the file descriptor work), one run each:
 
-- [ ] G2 at 2x Lot C or more, 30 writers: 2.25 and 2.58 in the short runs with fewer writers. Unverified at size.
-- [ ] G3 at 2x Lot C or more, 30 writers: 2.38, the same reserve.
-- [ ] G2 and G3, p99 under 5 s: 0.3 s at most here. Unverified at size.
-- [ ] Sequencer hold p99 at 8 ms or less on partial updates: **not settled**, 6.8 to 8.4 ms with 30 writers on 8 cores, one run of four above.
-- [ ] G5 at 0.95x or more: 1.08, one short run.
-- [ ] G6, p99 at Lot C or less, and well above 195 ops/s: met by a wide margin in the short runs.
-- [ ] G4, memory per idle index within 64 KiB of Lot C: **not shown**. With 20 indices M6 is 137 KiB above right after the load, and far above once idle; with 1 000 it is below what Lot C takes with 20, which is not the same test.
-- [ ] G4, threads: 31 with 20, 200 or 1 000 indices. To confirm on 32 cores.
-- [ ] No loss of throughput against M5: 1.00. Unverified at 10 M.
+| scenario | M6 | compared with |
+|---|---|---|
+| HTTP, 29.4 M docs, 5 permille duplicates | 77 718 docs/s; thirds 76 210, 77 455, 79 564; 0 lost, 0 retried; p99 298 ms, max 671 ms; longest hold 4.6 ms; `_refresh` 7.0 s; 14 segments, 8 after 5.1 s; reopen 22.9 s; exact count | 80 000 docs/s: **not met** (97 %) |
+| HTTP, 10 M docs, 10 permille | 81 764 docs/s; `_refresh` 2.79 s; reopen 7.9 s | M4, back to back: 82 454, 9.94 s, 9.1 s |
+| G1, no policy | 38 543 docs/s; longest search 3.1 s; 7.1 GB | |
+| G1, `refresh_interval: 1s` | 81 048 docs/s; longest search 1.28 s | |
+| G2, 50 % and 100 % updates | 81 649 and 82 254 ops/s; sequencer p99 1.8 and 0.9 ms | Lot C: 6 764 and 6 524 |
+| G3 | 149 155 docs/s | Lot C: 17 405 |
+| G5, explicit and server ids | 78 260 and 86 562 docs/s | Lot C: 9 778 and 9 744 |
+| G6 | 53 781 ops/s; `PUT` p99 7.3 ms | Lot C: 102 ops/s, 1 254 ms |
+
+G4 on the same machine, 30 writers, 50 documents a batch. "Now" has the file descriptor work; its two figures at 1 000 indices are two pairs run back to back with "before":
+
+| | Lot C, 100 indices | before, 100 | now, 100 | before, 1 000 | now, 1 000 |
+|---|---|---|---|---|---|
+| docs/s | 5 600 | 5 552, 5 805 | 5 350 | 4 226, 4 218 | 4 124, 4 098 |
+| most files open | 111 | 311 | 116 | 3 195 | 1 056 |
+| memory per index after the load | 3 077 KiB | 3 140 KiB | 3 129 KiB | 3 438 KiB | 3 361 KiB |
+| memory of the process, after the load, idle | 315 MB, not measured | 321, 611 MB | 320, 608 MB | 3 445, 3 406 MB | 3 368, 3 314 MB |
+| threads, before and after | 33, 66 | 33, 91 | 33, 91 | 33, 99 | 33, 99 |
+| disk after the load | not measured | 27 MB | 27 MB | 297 MB | 194 MB |
+
+- Under a limit of 1 024 files, 900 indices pass (953 open at most) and 1 000 do not fit: the bench fails there, with an error. Before, it reached the limit and reported success.
+- Throughput at 1 000 indices: no difference seen beyond the noise of the machine. The two pairs of the table give 2.6 % less. Later runs, final code included, in this order: final 3 660, final 3 716, before 3 832, now 3 501, before 4 201, final 4 282 docs/s.
+- Memory of idle indices: what grows is what the allocator of the bench (glibc) keeps after all the indices publish at once, not what they hold. With `MALLOC_MMAP_THRESHOLD_` and `MALLOC_TRIM_THRESHOLD_` at 128 KiB, which gives large blocks back when they are freed, the same run goes from 325 to 343 MB instead of 320 to 608; the peak, 615 MB, stays. Fewer arenas (`MALLOC_ARENA_MAX=2`) do not help. No change made: the server uses jemalloc, whose figure is not measured.
+
+HTTP, 10 M docs, 10 permille duplicates, 30 writers, four interleaved pairs on the same machine, 0 lost everywhere. The first two runs of "after" have the file descriptor work, the last two the final code:
+
+| | before (`6062ede9`) | after |
+|---|---|---|
+| docs/s | 77 977, 84 784, 80 573, 82 013; mean 81 337 | 81 107, 77 376, 81 859, 82 031; mean 80 593 |
+| `_refresh`, s | 2.81, 2.91, 3.00, 2.92 | 3.15, 2.65, 3.11, 2.97 |
+
+Gates:
+
+- [x] G2 at 2x Lot C or more, 30 writers: 12 times.
+- [x] G3 at 2x Lot C or more, 30 writers: 8.6 times.
+- [x] G2 and G3, p99 under 5 s: 0.27 s at 50 % updates, 0.23 s.
+- [x] Sequencer hold p99 at 8 ms or less on partial updates: 1.8 ms.
+- [x] G5 at 0.95x or more: 1.11.
+- [x] G6, p99 at Lot C or less, and well above 195 ops/s: 7.3 ms against 1 254, 53 781 ops/s.
+- [ ] G4, memory per idle index within 64 KiB of Lot C: met right after the load (52 KiB more at 100 indices). **Not met once idle**, for the reason above; Lot C was not measured idle.
+- [x] G4, threads: 91 with 100 indices, 99 with 1 000.
+- [x] No loss of throughput at 10 M: 0.99 of M4, one pair; 0.99 across the file descriptor work, four pairs. M5 was not run back to back.
+- [ ] 80 000 docs/s at 29.4 M docs: 77 718.
+- [ ] M5 gate, `_refresh` after 10 M docs in 3 s or less: **at the limit**. 2.65 to 3.15 s over nine runs, two of them above 3 s, both after the file descriptor work.
 
 Known limits:
 
 - Updates of a small set of hot ids are often done again under the sequencer: up to 6 022 of 10 000 on 2 000 ids, before chunks were cut to 64 updates.
 - The memory budget counts postings only, not columns, id maps nor history. Past it, each batch looks at every index once (review P2-5): to measure with many indices and a small budget.
 - With `refresh_interval: -1` an idle index keeps its pending writes in memory.
-- A block of `_source` whose write failed is written again further on, and leaves a hole in `source.dat` that nothing reads (review P2-3).
+- A block of `_source` whose write failed is written again further on, and leaves a hole in `source.dat` that nothing reads (review P2-3, found again by the review of the file descriptors).
 - A scrape of Prometheus computes the memory gauges and reads every document of the indices written since (review P2-6): on a large index it may time out.
 - Dropping the last handle of a state may block its thread for the length of a seal or of an `fsync`.
-- Creating the file of an index still panics when the disk has no inode left.
-- A seal still reserves 64 MiB for each spill file of its postings, for as long as it lasts.
+- When the disk refuses the file of a seal, its bytes stay in memory for the life of the segment, with no bound, no gauge, and one warning per refused write (review P2-2).
+- A write that fails in a shared file of small segments leaves a hole in it, 4 MiB per file at most (review P2-6).
+- A shared file of small segments goes away with its last segment: a small segment may hold up to 4 MiB of disk.
+- After a failed merge an index refuses commits until the merge is tried again, 60 s at most, even when only its output could not be written.
 - An index whose merge waits for a long thread, behind the long merges of others, piles up small segments meanwhile.
 
 ### Full-scale run commands (32-core host, disk budget < 25 GB)
