@@ -366,6 +366,30 @@ into one generation at the same time; unset, it is a quarter of the cores,
 between 1 and 8. Writes that fill a generation while the previous one is not
 published yet wait for it: they are slowed down, never rejected.
 
+Since lot M6, the work of every index shares a few threads, started when there
+is work and ended after 5 s without any: a quarter of the cores, between 2 and
+8, for seals, folds and small merges; an eighth, between 1 and 4, for long
+merges; 2 for the `fsync`s done ahead of the commits. Their number does not
+depend on the number of indices.
+
+`SURCH_INDEXING_BUFFER_BYTES` (1 GiB when unset) bounds the postings of the
+writes that are not published yet, over all the indices. Past it, the largest
+open generations are closed and published first, so writes may become visible
+before the refresh interval ends. A write waits for the seals one second at
+most, and is never rejected. The other parts of a pending write (columns, id
+maps, history) are not counted.
+
+An index nobody writes to for 5 s publishes its pending writes, then drops its
+writer state. With `refresh_interval: -1` its writes stay pending, and in
+memory, until a request asks for them.
+
+`source.dat` reserves disk ahead of the writes, by steps that grow with the
+file: nothing for an empty index, 64 KiB pieces for a small one, at most 64 MiB
+past what a large one holds. The unused end is given back when the index is
+idle and at each commit. When the disk is full, a write that has no room fails
+with a 500 `i_o_exception` and changes nothing; the documents acknowledged
+before it stay, and so does the last commit.
+
 Replay: `ROOT=<scratch dir> scripts/bench/l6-persistence-200k.sh
 <release surch-api binary> <mapping.json>` (bash + awk only; `ROOT` is
 wiped).
