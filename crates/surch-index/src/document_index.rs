@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
 use std::time::{Duration, Instant};
@@ -55,6 +55,9 @@ pub enum MergeError {
     InvalidRun,
     #[error(transparent)]
     Subfield(#[from] SubfieldColumnReadError),
+    /// The merge gave up because it was asked to. Nothing failed.
+    #[error("merge cancelled")]
+    Cancelled,
 }
 
 impl MergeError {
@@ -80,6 +83,7 @@ impl MergeError {
             Self::Output => "output",
             Self::InvalidRun => "invalid_run",
             Self::Subfield(_) => "subfield",
+            Self::Cancelled => "cancelled",
         }
     }
 }
@@ -499,7 +503,9 @@ use subfield_segment::SubfieldSegment;
 
 pub mod batch;
 pub mod generation;
+pub mod merge_lane;
 mod persist;
+pub mod prefix_layers;
 mod range_ordinal;
 #[cfg(test)]
 mod range_ordinal_tests;
@@ -547,21 +553,6 @@ pub(super) type PrefixMap = BTreeMap<String, BTreeMap<String, RoaringDocSet>>;
 /// Maximum additional sealed layers beside the original scroll reader.
 pub const MAX_SCROLL_LAYERS: usize = 16;
 
-/// Reuse the oldest private buffer and append its successors. When every
-/// generation has readers, consolidate the newer half into a private
-/// buffer instead. The initial (potentially very large) base stays shared.
-pub fn scroll_tail_start<T>(frozen: &[Arc<T>]) -> usize {
-    let private = frozen
-        .iter()
-        .rposition(|v| Arc::strong_count(v) > 1)
-        .map_or(0, |i| i + 1);
-    if frozen.len() > MAX_SCROLL_LAYERS {
-        MAX_SCROLL_LAYERS / 2
-    } else {
-        private
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct DocumentIndex {
     /// Sealed-or-active, per-generation index state — see [`Segment`] for
@@ -604,7 +595,7 @@ pub struct DocumentIndex {
     /// scope decision — see the S1 write-up).
     pub(super) prefix_postings: Arc<PrefixMap>,
     // Each frozen layer covers a disjoint interval of global doc IDs.
-    pub(super) frozen_prefixes: Vec<Arc<PrefixMap>>,
+    pub(super) frozen_prefixes: Vec<prefix_layers::PrefixLayer>,
     // First delta after the original reader. The pre-fork mono segment
     // may have no sealed doc_count, so never include it in a delta merge.
     scroll_base: Option<usize>,
@@ -677,6 +668,8 @@ pub struct DocumentIndex {
     // A budget seal can leave no dirty builder or id overlays. Persistence
     // must still retry an aborted merge before linking any generation.
     merge_retry: Option<MergeRetry>,
+    /// See [`merge_lane::next_layout_epoch`].
+    layout_epoch: u64,
     /// Global-doc_id bits of tombstoned documents belonging to sealed,
     /// scroll-shared, or previously-persisted segments (so we never
     /// `Arc::make_mut` a segment). Folded into `Segment::live_docs` on merge
@@ -1319,6 +1312,7 @@ impl Default for DocumentIndex {
             merge_max_docs_override: MergeMaxDocsOverride::UseEnv,
             merge_floor_override: MergeFloorOverride::UseEnv,
             merge_retry: None,
+            layout_epoch: merge_lane::next_layout_epoch(),
             pending_tombstones: Arc::default(),
             has_tombstones: false,
             tombstone_epoch: 0,
@@ -2788,76 +2782,69 @@ impl DocumentIndex {
     /// (S1/S2 reversibility) `segments.len()` never exceeds 1, so there is
     /// never more than zero sealed segments to consider either way.
     fn maybe_merge_after_seal(&mut self) -> MergeResult<()> {
-        // Take the boundary before acquiring rollback references.
-        let first = self.scroll_base.map_or(0, |base| {
-            base + self.segments[base..]
-                .iter()
-                .rposition(|s| Arc::strong_count(s) > 1)
-                .map_or(0, |i| i + 1)
-        });
-        let fanin = match self.resolved_merge_fanin() {
-            0 | 1 if self.scroll_base.is_some() => usize::MAX,
-            n => n,
-        };
+        if self.merge_fanin_due() < 2 {
+            return self
+                .merge_retry
+                .as_ref()
+                .map_or(Ok(()), |retry| Err(retry.error.clone()));
+        }
         if let Some(retry) = &self.merge_retry {
-            if fanin < 2 || retry.deferred() {
+            if retry.deferred() {
                 return Err(retry.error.clone());
             }
-        } else if fanin < 2 {
-            return Ok(());
         }
-        let max_docs = self.resolved_merge_max_docs();
-        let floor_docs = self.resolved_merge_floor_docs();
         // Keep only Arc handles. A later failure in a cascade also rolls
         // back the earlier splices, without cloning the postings builder.
         let mut original = None;
         let mut merged_ranges: Vec<(u32, u32)> = Vec::new();
-        while let Some((start, end)) = self
-            .find_eligible_merge_run(first, fanin, max_docs, floor_docs)
-            .or_else(|| self.scroll_overflow_run(first, max_docs))
-        {
+        while let Some((start, end)) = self.tiered_run_due() {
             let inputs = original.get_or_insert_with(|| self.segments.clone());
             match self.merge_segments_run(start, end) {
                 Ok(range) => merged_ranges.push(range),
                 Err(error) => {
                     self.segments = std::mem::take(inputs);
-                    let delay = self
-                        .merge_retry
-                        .as_ref()
-                        .map_or(Duration::from_secs(1), |last| {
-                            (last.delay * 2).min(Duration::from_secs(60))
-                        });
-                    self.merge_retry = Some(MergeRetry {
-                        error: error.clone(),
-                        retry_at: Instant::now() + delay,
-                        delay,
-                    });
-                    let reason = error.reason();
-                    metrics::counter!("surch_merge_aborted_total", "reason" => reason).increment(1);
-                    tracing::error!(%error, reason, start, end, retry_in_secs = delay.as_secs(),
-                        "segment merge aborted, retaining sealed inputs");
+                    self.defer_merge(&error);
                     return Err(error);
                 }
             }
         }
         // Only clear overlay bits once the entire cascade has succeeded, so a
         // rollback retains every tombstone against the unmerged segments.
-        if !merged_ranges.is_empty() && !self.pending_tombstones.is_empty() {
-            let pending = Arc::make_mut(&mut self.pending_tombstones);
-            for (lo, hi) in merged_ranges {
-                pending.clear_range(lo, hi);
-            }
-            self.recompute_has_tombstones();
-            self.tombstone_epoch = self.tombstone_epoch.wrapping_add(1);
-        }
+        self.clear_merged_tombstones(&merged_ranges);
         self.merge_retry = None;
         Ok(())
     }
 
-    // Tier ratios or overlapping readers can leave no eligible run.
-    // Prefer the cheapest private pair. If every delta is pinned, stream
-    // a new live segment from immutable inputs, preserving old readers.
-    fn scroll_overflow_run(&self, first: usize, max_docs: Option<u64>) -> Option<(usize, usize)> {
+    /// First segment merges may take. The one before it, if any, comes from a
+    /// file written before segments recorded their size: it stays apart.
+    ///
+    /// Scrolls need no protection here. A scroll pins the whole index: merging
+    /// replaces segments in another list than its own.
+    fn first_mergeable(&self) -> usize {
+        self.scroll_base.unwrap_or(0)
+    }
+
+    fn merge_fanin_due(&self) -> usize {
+        match self.resolved_merge_fanin() {
+            0 | 1 if self.scroll_base.is_some() => usize::MAX,
+            fanin => fanin,
+        }
+    }
+
+    /// The run the tiered policy merges next.
+    fn tiered_run_due(&self) -> Option<(usize, usize)> {
+        let (first, fanin) = (self.first_mergeable(), self.merge_fanin_due());
+        if fanin < 2 {
+            return None;
+        }
+        let max_docs = self.resolved_merge_max_docs();
+        self.find_eligible_merge_run(first, fanin, max_docs, self.resolved_merge_floor_docs())
+            .or_else(|| self.scroll_overflow_run(max_docs))
+    }
+
+    // Tier ratios can leave no eligible run beside the unstamped base: then
+    // merge the cheapest pair.
+    fn scroll_overflow_run(&self, max_docs: Option<u64>) -> Option<(usize, usize)> {
         let base = self.scroll_base?;
         let end = self.segments.len() - 1;
         if end <= base + MAX_SCROLL_LAYERS {
@@ -2873,16 +2860,18 @@ impl DocumentIndex {
             })
             // A tier limit is a preference here. If no pair fits, the
             // hard fan-out limit wins. Never merge the base.
-            .min_by_key(|&(i, docs)| {
-                let over = max_docs.is_some_and(|cap| docs > cap);
-                (over, !over && i < first, docs)
-            })
+            .min_by_key(|&(_, docs)| (max_docs.is_some_and(|cap| docs > cap), docs))
             .map(|(i, _)| (i, i + 2))
     }
 
     /// A failed compaction must be retried before committing a generation.
     pub fn merge_pending(&self) -> bool {
         self.merge_retry.is_some()
+    }
+
+    /// Why [`Self::merge_pending`] holds.
+    pub fn merge_failure(&self) -> Option<&MergeError> {
+        self.merge_retry.as_ref().map(|retry| &retry.error)
     }
 
     /// Plan segments S3: the longest run of ADJACENT, comparably-sized
@@ -2993,79 +2982,17 @@ impl DocumentIndex {
     /// exactly "ancien local + offset du segment dans le run", since the
     /// run's contiguity makes that offset equal to the cumulative
     /// `doc_count` of the run's earlier segments.
+    ///
+    /// This is the serial form, for an index the caller owns: the merge lane
+    /// runs the same plan and build without holding the index
+    /// ([`merge_lane`]).
     fn merge_segments_run(&mut self, start: usize, end: usize) -> MergeResult<(u32, u32)> {
-        let merge_started_at = std::time::Instant::now();
-        let p2_integrity_budget = self.p2_integrity_budget_excluding(start..end);
-        let run = &self.segments[start..end];
-        let merged_doc_base = run[0].doc_base;
-        let mut next = merged_doc_base;
-        for segment in run {
-            if segment.doc_base != next {
-                return Err(MergeError::InvalidRun);
-            }
-            next = next
-                .checked_add(segment.doc_count)
-                .ok_or(MergeError::InvalidRun)?;
-        }
-        let merged_doc_count = next - merged_doc_base;
-        let pending = &self.pending_tombstones;
-        let run_has_tombstones = run
-            .iter()
-            .any(|segment| segment.live_docs.count() < segment.doc_count as usize)
-            || pending.any_in_range(merged_doc_base, next);
-        let live_docs = merge_live_docs(run, merged_doc_base, pending)?;
-        let disk_enabled = self.resolved_postings_disk_enabled();
-        let term_dicts: Vec<&TermDictionary> = run.iter().map(|segment| &segment.terms).collect();
-        let is_live = |global_id: u32| {
-            global_id >= merged_doc_base
-                && global_id < next
-                && live_docs.contains(global_id - merged_doc_base)
-        };
-        let (terms, term_stats) = merge_term_dictionaries_filtered(
-            &term_dicts,
-            disk_enabled,
-            p2_integrity_budget,
-            run_has_tombstones.then_some((
-                merged_doc_base,
-                merged_doc_count,
-                &is_live as &dyn Fn(u32) -> bool,
-            )),
-        )?;
-        let field_stats = merge_field_stats(
-            run,
-            merged_doc_base,
-            &live_docs,
-            run_has_tombstones.then_some(&term_stats),
-        )?;
-        // Plan segments S3b (design doc §S3b, "spill incrémental des
-        // colonnes fusionnées pendant le merge"): unlike the S5c
-        // build-then-spill pattern this replaces, `merge_subfield_values`
-        // now streams each spilled path directly into the merged segment's
-        // OWN file source-by-source (never holding the whole run's merged
-        // `codes` resident) and hands back the resulting file directly —
-        // no separate `seal_subfield_columns` pass needed for the paths it
-        // successfully streamed.
-        let (subfield_values, subfield_segment) = merge_subfield_values(run, disk_enabled)?;
-        let merged_segment_count = run.len();
-
-        let merged = Segment {
-            terms,
-            field_stats,
-            subfield_values,
-            live_docs,
-            doc_base: merged_doc_base,
-            doc_count: merged_doc_count,
-            subfield_segment,
-        };
+        let plan = self.plan_run(start, end)?;
+        let range = plan.range();
+        let merged = plan.build(&AtomicBool::new(false))?;
         self.segments
-            .splice(start..end, std::iter::once(Arc::new(merged)));
-
-        tracing_log_segment_merge(
-            merged_segment_count,
-            merged_doc_count,
-            merge_started_at.elapsed(),
-        );
-        Ok((merged_doc_base, next))
+            .splice(start..end, std::iter::once(merged.into_segment()));
+        Ok(range)
     }
 
     /// Plan segments S2: if `postings_builder.memory_bytes()` has reached
@@ -3425,6 +3352,7 @@ impl DocumentIndex {
     /// mono-segment index (tombstone-aware merge lands in S4), regardless
     /// of how many segments a prior budget flush / `_refresh` had sealed.
     pub fn clear(&mut self) {
+        self.layout_epoch = merge_lane::next_layout_epoch();
         self.merge_retry = None;
         self.pending_tombstones = Arc::default();
         self.has_tombstones = false;
@@ -3440,7 +3368,7 @@ impl DocumentIndex {
         // so cumulative diagnostics across rebuilds remain coherent.
         self.terms_dirty = false;
         self.next_doc_id_hint = 0;
-        if self.segments.len() == 1 && Arc::strong_count(&self.segments[0]) == 1 {
+        if self.segments.len() == 1 && Arc::get_mut(&mut self.segments[0]).is_some() {
             // S1 fast path (also the ONLY path when budget flush is
             // unset): reset the single sealed segment's contents in
             // place (through `Arc::make_mut`, same no-clone guarantee as
@@ -3635,10 +3563,9 @@ impl DocumentIndex {
                 continue;
             };
             let local = global_id - self.segments[seg_idx].doc_base;
-            let active_private = seg_idx == last_idx
-                && Arc::strong_count(&self.segments[seg_idx]) == 1
-                && Arc::weak_count(&self.segments[seg_idx]) == 0;
-            if active_private {
+            // Only the active segment, and only while nothing else can see it:
+            // `get_mut` proves it.
+            if seg_idx == last_idx {
                 if let Some(segment) = Arc::get_mut(&mut self.segments[seg_idx]) {
                     let was_live = segment.live_docs.remove(local);
                     // Clear any pending bit for this id: the direct remove
@@ -4373,89 +4300,9 @@ impl DocumentIndex {
     pub(crate) fn prefix_maps(&self) -> impl Iterator<Item = &PrefixMap> {
         self.frozen_prefixes
             .iter()
+            .map(|layer| &layer.sets)
             .chain(std::iter::once(&self.prefix_postings))
             .map(Arc::as_ref)
-    }
-
-    /// Publish the active postings without copying the builder into a
-    /// reader. Until another write forks this segment the writer can
-    /// still reuse its builder if the last reader goes away.
-    pub fn scroll_reader(&mut self) -> Self {
-        self.materialize_terms();
-        // Only deltas can enter a merge. Keep the unstamped mono base
-        // distinguishable on reopen, as on explicit refresh.
-        if self.scroll_base.is_some() && !self.active_segment_shared() {
-            self.segment_mut().doc_count = self.next_doc_id_hint - self.active_segment().doc_base;
-        }
-        let builder = std::mem::take(&mut self.postings_builder);
-        let reader = self.clone();
-        self.postings_builder = builder;
-        reader
-    }
-
-    pub fn active_segment_shared(&self) -> bool {
-        Arc::strong_count(self.segments.last().unwrap()) > 1
-    }
-
-    /// A scroll owns the complete sealed dictionary. Start a new local
-    /// segment for incremental writes without touching any pinned segment.
-    pub fn resume_after_scroll(&mut self) {
-        self.finalize_postings();
-        if !self.prefix_postings.is_empty() && Arc::strong_count(&self.prefix_postings) > 1 {
-            self.frozen_prefixes
-                .push(std::mem::take(&mut self.prefix_postings));
-            if self.frozen_prefixes.len() > MAX_SCROLL_LAYERS {
-                self.compact_scroll_prefixes();
-            }
-        }
-        if self.active_segment().doc_base == self.next_doc_id_hint {
-            self.segments.pop();
-        }
-        self.scroll_base.get_or_insert(self.segments.len());
-        self.segments.push(Arc::new(Segment {
-            doc_base: self.next_doc_id_hint,
-            ..Segment::default()
-        }));
-    }
-
-    /// Fold released prefix layers in ascending global doc ID order.
-    pub fn compact_scroll_prefixes(&mut self) {
-        let start = scroll_tail_start(&self.frozen_prefixes);
-        if start == self.frozen_prefixes.len() {
-            return;
-        }
-        if self.frozen_prefixes.len() <= MAX_SCROLL_LAYERS {
-            // Bound release work even when one prefix covers the entire
-            // corpus. Stop counting as soon as the small-fold budget is
-            // spent. A large layer stays searchable in place.
-            let mut remaining = 4096usize;
-            for layer in self.frozen_prefixes[start..]
-                .iter()
-                .chain(std::iter::once(&self.prefix_postings))
-            {
-                for ids in layer.values().flat_map(|prefixes| prefixes.values()) {
-                    let Some(left) = remaining.checked_sub(ids.len() + 1) else {
-                        return;
-                    };
-                    remaining = left;
-                }
-            }
-        }
-        let mut layers = self.frozen_prefixes.drain(start..);
-        let mut merged = layers.next().unwrap();
-        let target = Arc::make_mut(&mut merged);
-        for layer in layers.chain(std::iter::once(std::mem::take(&mut self.prefix_postings))) {
-            for (field, prefixes) in layer.iter() {
-                let field = target.entry(field.clone()).or_default();
-                for (prefix, ids) in prefixes {
-                    let set = field.entry(prefix.clone()).or_default();
-                    for id in ids.iter() {
-                        set.insert(id);
-                    }
-                }
-            }
-        }
-        self.prefix_postings = merged;
     }
 
     pub fn prefix_layer_count(&self) -> usize {
@@ -4479,6 +4326,7 @@ impl DocumentIndex {
         for layer in self
             .frozen_prefixes
             .iter()
+            .map(|layer| &layer.sets)
             .chain(std::iter::once(&self.prefix_postings))
         {
             let bytes = if measure {
@@ -4502,6 +4350,9 @@ impl DocumentIndex {
         out
     }
 
+    /// Test hook: whether another index, or a merge in progress, holds one of
+    /// the segments.
+    #[doc(hidden)]
     pub fn shares_segments(&self) -> bool {
         self.segments.iter().any(|s| Arc::strong_count(s) > 1)
     }
@@ -5971,7 +5822,11 @@ type MergedColumns = (
     Option<Arc<SubfieldSegment>>,
 );
 
-fn merge_subfield_values(run: &[Arc<Segment>], disk_enabled: bool) -> MergeResult<MergedColumns> {
+fn merge_subfield_values(
+    run: &[Arc<Segment>],
+    disk_enabled: bool,
+    cancel: &AtomicBool,
+) -> MergeResult<MergedColumns> {
     let mut paths: BTreeSet<&str> = BTreeSet::new();
     for segment in run {
         paths.extend(segment.subfield_values.keys().map(String::as_str));
@@ -5985,15 +5840,25 @@ fn merge_subfield_values(run: &[Arc<Segment>], disk_enabled: bool) -> MergeResul
 
     let mut merged = BTreeMap::new();
     for path in paths {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(MergeError::Cancelled);
+        }
         let mut column = match store.as_mut() {
-            Some(store) => merge_subfield_column_streamed(run, path, store)?,
-            None => merge_subfield_column_resident(run, path)?,
+            Some(store) => merge_subfield_column_streamed(run, path, store, cancel)?,
+            None => merge_subfield_column_resident(run, path, cancel)?,
         };
         column.finalize();
         merged.insert(path.to_string(), column);
     }
     let any_spilled = merged.values().any(|column| column.disk.is_some());
     Ok((merged, store.filter(|_| any_spilled).map(Arc::new)))
+}
+
+fn look_at(cancel: &AtomicBool) -> MergeResult<()> {
+    match cancel.load(Ordering::Relaxed) {
+        true => Err(MergeError::Cancelled),
+        false => Ok(()),
+    }
 }
 
 fn column_error(path: &str) -> SubfieldColumnReadError {
@@ -6017,10 +5882,15 @@ fn column_error(path: &str) -> SubfieldColumnReadError {
 /// SEGMENT (a bulk read, not one per doc) before the per-doc loop below
 /// reads it, so this never pays one `pread` per value even when merging
 /// already-spilled sources.
-fn merge_subfield_column_resident(run: &[Arc<Segment>], path: &str) -> MergeResult<SubfieldColumn> {
+fn merge_subfield_column_resident(
+    run: &[Arc<Segment>],
+    path: &str,
+    cancel: &AtomicBool,
+) -> MergeResult<SubfieldColumn> {
     let mut column = SubfieldColumn::default();
     let mut run_offset: u32 = 0;
     for segment in run {
+        look_at(cancel)?;
         if let Some(source) = segment.subfield_values.get(path) {
             let materialized =
                 source.materialized_result(segment.subfield_segment.as_deref(), path)?;
@@ -6078,11 +5948,13 @@ fn merge_subfield_column_streamed(
     run: &[Arc<Segment>],
     path: &str,
     store: &mut subfield_segment::SubfieldSegment,
+    cancel: &AtomicBool,
 ) -> MergeResult<SubfieldColumn> {
     // Pass 1: union dict + per-source remap tables.
     let mut dict_column = SubfieldColumn::default();
     let mut remaps: Vec<Option<Vec<u32>>> = Vec::with_capacity(run.len());
     for segment in run {
+        look_at(cancel)?;
         match segment.subfield_values.get(path) {
             Some(source) => {
                 let dict = source
@@ -6099,7 +5971,7 @@ fn merge_subfield_column_streamed(
     }
     if dict_column.dict.is_empty() {
         // Still validate that all source codes are ABSENT.
-        return merge_subfield_column_resident(run, path);
+        return merge_subfield_column_resident(run, path, cancel);
     }
     let dict_len = dict_column.dict.len() as u32;
     let (dict_offsets_base, dict_bytes_base, dict_bytes_len) =
@@ -6109,6 +5981,7 @@ fn merge_subfield_column_streamed(
     let mut codes_base: Option<u64> = None;
     let mut codes_len: u64 = 0;
     for (segment, remap) in run.iter().zip(remaps.iter()) {
+        look_at(cancel)?;
         let translated = match remap {
             Some(remap) => {
                 let source = segment
@@ -8328,13 +8201,20 @@ mod tests {
         );
 
         let mut store = SubfieldSegment::try_new().expect("tempfile for the merged column");
-        let streamed = merge_subfield_column_streamed(run, "NOM.raw", &mut store)
+        let [go_on, cancelled] = [false, true].map(AtomicBool::new);
+        let streamed = merge_subfield_column_streamed(run, "NOM.raw", &mut store, &go_on)
             .expect("streaming must succeed under normal (non-failing) I/O");
         assert!(
             streamed.disk.is_some(),
             "a successful streamed merge must produce an already-spilled column"
         );
-        let resident = merge_subfield_column_resident(run, "NOM.raw").unwrap();
+        let resident = merge_subfield_column_resident(run, "NOM.raw", &go_on).unwrap();
+        for interrupted in [
+            merge_subfield_column_streamed(run, "NOM.raw", &mut store, &cancelled),
+            merge_subfield_column_resident(run, "NOM.raw", &cancelled),
+        ] {
+            assert!(matches!(interrupted, Err(MergeError::Cancelled)));
+        }
         assert!(
             resident.disk.is_none(),
             "the resident fallback must produce a RAM column (nothing to \

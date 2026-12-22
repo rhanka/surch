@@ -77,6 +77,23 @@ impl FieldValueKinds {
         &self.by_field
     }
 
+    /// Whether [`Self::union`] with `other` would change nothing.
+    pub(crate) fn includes(&self, other: &Self) -> bool {
+        let known = |(field, bits): (&String, &u8)| {
+            self.by_field
+                .get(field)
+                .is_some_and(|known| known & bits == *bits)
+        };
+        (self.unknown || !other.unknown) && other.by_field.iter().all(known)
+    }
+
+    pub(crate) fn union(&mut self, other: &Self) {
+        self.unknown |= other.unknown;
+        for (field, bits) in &other.by_field {
+            *self.by_field.entry(field.clone()).or_insert(0) |= bits;
+        }
+    }
+
     /// OR the per-document bits produced by `tracker` into the table.
     pub(crate) fn merge(&mut self, tracker: &KindTracker, bits: &[u8]) {
         for ((field, _, _, _), &bit) in tracker.fields.iter().zip(bits) {
@@ -171,16 +188,13 @@ impl<'m> KindTracker<'m> {
 /// Owned counterpart of [`KindTracker`] that can be cached across documents
 /// in a bulk batch without borrowing `InMemoryIndex::mapping`.
 pub(crate) struct OwnedKindTracker {
-    mapping_field_count: usize,
     fields: Vec<(String, ResolvedAnalyzer, bool, Option<i32>)>,
 }
 
 impl OwnedKindTracker {
     pub(crate) fn new(mapping: &IndexMapping) -> Self {
-        let mut mapping_field_count = 0usize;
         let mut fields = Vec::new();
         for (name, field) in mapping.fields() {
-            mapping_field_count += 1;
             if is_doc_value_type(field.field_type) {
                 let normalized =
                     field.field_type == FieldType::Keyword && field.normalizer_name().is_some();
@@ -195,18 +209,7 @@ impl OwnedKindTracker {
                 ));
             }
         }
-        Self {
-            mapping_field_count,
-            fields,
-        }
-    }
-
-    pub(crate) fn matches_field_count(&self, field_count: usize) -> bool {
-        self.mapping_field_count == field_count
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.fields.is_empty()
+        Self { fields }
     }
 
     pub(crate) fn classify_bits(&self, source: &Value) -> Vec<u8> {
@@ -231,26 +234,6 @@ impl OwnedKindTracker {
 
     pub(crate) fn merge_bits(&self, dst: &mut FieldValueKinds, bits: &[u8]) {
         for ((name, _, _, _), &bit) in self.fields.iter().zip(bits) {
-            if bit != 0 {
-                *dst.by_field.entry(name.clone()).or_insert(0) |= bit;
-            }
-        }
-    }
-
-    pub(crate) fn classify_into(&self, source: &Value, dst: &mut FieldValueKinds) {
-        if self.fields.is_empty() {
-            return;
-        }
-        let Some(object) = source.as_object() else {
-            return;
-        };
-        for (name, analyzer, normalized, ignore_above) in &self.fields {
-            let bit = classify_field_value(
-                object.get(name.as_str()),
-                analyzer,
-                *normalized,
-                *ignore_above,
-            );
             if bit != 0 {
                 *dst.by_field.entry(name.clone()).or_insert(0) |= bit;
             }

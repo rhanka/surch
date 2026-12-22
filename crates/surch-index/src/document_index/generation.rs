@@ -35,12 +35,16 @@ use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use super::batch::{AnalyzedBatch, BatchTarget, NOT_INSERTED};
+use rayon::prelude::*;
+
+use super::batch::{index_build_pool, AnalyzedBatch, BatchTarget, NOT_INSERTED};
+use super::prefix_layers::{PrefixJoin, PrefixLayer};
 use super::{
     AnalyzedDocument, DocumentIndex, DocumentIndexError, FieldLengthStats, LiveDocsBitset,
     PrefixMap, Segment, SubfieldColumn,
 };
 use crate::postings::PostingsBuilder;
+use crate::roaring::RoaringDocSet;
 
 /// Eager columns for one contiguous batch of documents
 /// (`[doc_base, doc_base + doc_count)`), indexed locally by
@@ -281,10 +285,10 @@ pub struct FrozenGeneration {
 /// One sealed generation: the contiguous segment plus the generation's
 /// immutable prefix layer, ready for O(1) installation at publish.
 pub struct SealedGeneration {
-    segment: Arc<Segment>,
-    prefix_layer: Arc<PrefixMap>,
-    doc_base: u32,
-    doc_end: u32,
+    pub(super) segment: Arc<Segment>,
+    pub(super) prefix_layer: Arc<PrefixMap>,
+    pub(super) doc_base: u32,
+    pub(super) doc_end: u32,
 }
 
 impl SealedGeneration {
@@ -351,36 +355,21 @@ pub fn seal_generation(frozen: FrozenGeneration) -> Option<SealedGeneration> {
         p2_integrity_max_bytes,
     } = frozen;
 
-    // The first slot's builders are moved, not re-inserted: with one slot
-    // (the serial engine) the union is free.
-    let mut slots = slots.into_iter();
-    let SlotBuilder {
-        mut postings,
-        prefixes: mut prefix_layer,
-        blocks: mut all_blocks,
-    } = slots.next().unwrap_or_default();
+    let mut postings = Vec::with_capacity(slots.len());
+    let mut prefixes = Vec::with_capacity(slots.len());
+    let mut blocks = Vec::new();
     for slot in slots {
-        postings.merge_from(slot.postings);
-        merge_prefixes(&mut prefix_layer, &slot.prefixes);
-        all_blocks.extend(slot.blocks);
+        postings.push(slot.postings);
+        prefixes.push((0, slot.prefixes));
+        blocks.extend(slot.blocks);
     }
 
-    // Sort blocks in ascending `doc_base` order so `SubfieldColumn` interning
-    // and dense column writes follow exact ascending `doc_id` order (S-eq).
-    all_blocks.sort_unstable_by_key(ColumnBlock::doc_base);
-
-    let mut blocks = all_blocks.into_iter().peekable();
-    // A block starting at the generation's base is already in the segment's
-    // local coordinates: it seeds the columns, later blocks merge into it.
-    let ColumnBlock {
-        mut field_stats,
-        mut subfield_values,
-        mut live_docs,
-        ..
-    } = blocks
-        .next_if(|block| block.doc_base == doc_base)
-        .unwrap_or_default();
-
+    // Ascending `doc_base`, so that `SubfieldColumn` interning and dense
+    // column writes follow exact ascending `doc_id` order (S-eq).
+    blocks.sort_unstable_by_key(ColumnBlock::doc_base);
+    let mut field_stats = Vec::with_capacity(blocks.len());
+    let mut subfield_values = Vec::with_capacity(blocks.len());
+    let mut live_docs = LiveDocsBitset::default();
     for block in blocks {
         let block_offset = block
             .doc_base
@@ -392,13 +381,34 @@ pub fn seal_generation(frozen: FrozenGeneration) -> Option<SealedGeneration> {
             block.doc_base,
             block.doc_base.saturating_add(block.doc_count)
         );
-        merge_field_stats(&mut field_stats, block.field_stats, block_offset);
-        merge_subfield_values(&mut subfield_values, block.subfield_values, block_offset);
+        field_stats.push((block_offset, block.field_stats));
+        subfield_values.push((block_offset, block.subfield_values));
         merge_live_docs(&mut live_docs, block.live_docs, block_offset);
     }
 
-    let terms =
-        postings.build_with_disk_flag_and_p2_integrity_limit(disk_enabled, p2_integrity_max_bytes);
+    // Nothing is shared between two fields, nor between a dictionary and a
+    // column: a generation spread over many slots seals about as fast as one
+    // that fills a single slot.
+    let (terms, (prefix_layer, (field_stats, subfield_values))) = index_build_pool(|| {
+        rayon::join(
+            || PostingsBuilder::build_union(postings, disk_enabled, p2_integrity_max_bytes),
+            || {
+                rayon::join(
+                    || {
+                        union_by_key(prefixes, |target, other, _| {
+                            merge_prefix_sets(target, &other)
+                        })
+                    },
+                    || {
+                        rayon::join(
+                            || union_by_key(field_stats, merge_field_stats),
+                            || union_by_key(subfield_values, merge_subfield_column),
+                        )
+                    },
+                )
+            },
+        )
+    });
 
     let mut segment = Segment {
         terms,
@@ -427,38 +437,55 @@ pub fn seal_generation(frozen: FrozenGeneration) -> Option<SealedGeneration> {
     })
 }
 
+/// Union maps, in order, each at its own offset in the generation: the first
+/// value of a key is kept as it is when it starts there, the others go through
+/// `merge`. Keys are independent, hence merged in parallel.
+fn union_by_key<V: Default + Send>(
+    maps: Vec<(u32, BTreeMap<String, V>)>,
+    merge: impl Fn(&mut V, V, u32) + Sync,
+) -> BTreeMap<String, V> {
+    let mut parts: BTreeMap<String, Vec<(u32, V)>> = BTreeMap::new();
+    for (offset, map) in maps {
+        for (key, value) in map {
+            parts.entry(key).or_default().push((offset, value));
+        }
+    }
+    let parts: Vec<_> = parts.into_iter().collect();
+    let union = parts.into_par_iter().with_max_len(1).map(|(key, parts)| {
+        let mut parts = parts.into_iter().peekable();
+        let mut union = match parts.next_if(|(offset, _)| *offset == 0) {
+            Some((_, first)) => first,
+            None => V::default(),
+        };
+        for (offset, value) in parts {
+            merge(&mut union, value, offset);
+        }
+        (key, union)
+    });
+    union.collect::<Vec<_>>().into_iter().collect()
+}
+
 /// Concatenate one block's `FieldLengthStats` into the generation's stats at
 /// `block_offset = block.doc_base - gen.doc_base`.
-fn merge_field_stats(
-    target: &mut BTreeMap<String, FieldLengthStats>,
-    other: BTreeMap<String, FieldLengthStats>,
-    block_offset: u32,
-) {
+fn merge_field_stats(entry: &mut FieldLengthStats, stats: FieldLengthStats, block_offset: u32) {
     let offset = block_offset as usize;
-    for (field, stats) in other {
-        let entry = target.entry(field).or_default();
-        entry.doc_count = entry.doc_count.saturating_add(stats.doc_count);
-        entry.total_terms = entry.total_terms.saturating_add(stats.total_terms);
-        if stats.min_doc_len > 0
-            && (entry.min_doc_len == 0 || stats.min_doc_len < entry.min_doc_len)
-        {
-            entry.min_doc_len = stats.min_doc_len;
-        }
-        if !stats.doc_len_dense.is_empty() {
-            for (local_idx, &byte) in stats.doc_len_dense.iter().enumerate() {
-                if byte != 0 {
-                    let dst = offset + local_idx;
-                    if entry.doc_len_dense.len() <= dst {
-                        entry.doc_len_dense.resize(dst + 1, 0);
-                    }
-                    entry.doc_len_dense[dst] = byte;
-                }
+    entry.doc_count = entry.doc_count.saturating_add(stats.doc_count);
+    entry.total_terms = entry.total_terms.saturating_add(stats.total_terms);
+    if stats.min_doc_len > 0 && (entry.min_doc_len == 0 || stats.min_doc_len < entry.min_doc_len) {
+        entry.min_doc_len = stats.min_doc_len;
+    }
+    for (local_idx, &byte) in stats.doc_len_dense.iter().enumerate() {
+        if byte != 0 {
+            let dst = offset + local_idx;
+            if entry.doc_len_dense.len() <= dst {
+                entry.doc_len_dense.resize(dst + 1, 0);
             }
+            entry.doc_len_dense[dst] = byte;
         }
     }
 }
 
-/// Concatenate one block's sub-field columns at
+/// Concatenate one block's sub-field column at
 /// `block_offset = block.doc_base - gen.doc_base`.
 ///
 /// The merge goes by DICTIONARY: every entry of the block's `dict` is
@@ -468,28 +495,21 @@ fn merge_field_stats(
 /// of the document, the last one wins the code) and permute the dictionary.
 /// Blocks arrive in ascending `doc_base` order, so concatenating their
 /// dictionaries yields the serial first-seen order.
-fn merge_subfield_values(
-    target: &mut BTreeMap<String, SubfieldColumn>,
-    other: BTreeMap<String, SubfieldColumn>,
-    block_offset: u32,
-) {
-    for (path, column) in other {
-        let entry = target.entry(path).or_default();
-        let remap: Vec<u32> = column
-            .dict
-            .into_iter()
-            .map(|value| entry.intern(value.into_string()))
-            .collect();
-        let offset = block_offset as usize;
-        if entry.codes.len() < offset + column.codes.len() {
-            entry
-                .codes
-                .resize(offset + column.codes.len(), SubfieldColumn::ABSENT);
-        }
-        for (local_id, &code) in column.codes.iter().enumerate() {
-            if code != SubfieldColumn::ABSENT {
-                entry.codes[offset + local_id] = remap[code as usize];
-            }
+fn merge_subfield_column(entry: &mut SubfieldColumn, column: SubfieldColumn, block_offset: u32) {
+    let remap: Vec<u32> = column
+        .dict
+        .into_iter()
+        .map(|value| entry.intern(value.into_string()))
+        .collect();
+    let offset = block_offset as usize;
+    if entry.codes.len() < offset + column.codes.len() {
+        entry
+            .codes
+            .resize(offset + column.codes.len(), SubfieldColumn::ABSENT);
+    }
+    for (local_id, &code) in column.codes.iter().enumerate() {
+        if code != SubfieldColumn::ABSENT {
+            entry.codes[offset + local_id] = remap[code as usize];
         }
     }
 }
@@ -508,29 +528,27 @@ fn merge_live_docs(target: &mut LiveDocsBitset, other: LiveDocsBitset, block_off
     }
 }
 
-/// Union `other` into `target`, in time proportional to `other`.
-fn merge_prefixes(target: &mut PrefixMap, other: &PrefixMap) {
-    for (field, prefixes) in other {
-        let Some(target_field) = target.get_mut(field) else {
-            target.insert(field.clone(), prefixes.clone());
+type PrefixSets = BTreeMap<String, RoaringDocSet>;
+
+/// Union the prefixes of one field, in time proportional to `other`.
+fn merge_prefix_sets(target: &mut PrefixSets, other: &PrefixSets) {
+    for (prefix, set) in other {
+        let Some(target_set) = target.get_mut(prefix) else {
+            target.insert(prefix.clone(), set.clone());
             continue;
         };
-        for (prefix, set) in prefixes {
-            let Some(target_set) = target_field.get_mut(prefix) else {
-                target_field.insert(prefix.clone(), set.clone());
-                continue;
-            };
-            for doc_id in set.iter() {
-                target_set.insert(doc_id);
-            }
+        for doc_id in set.iter() {
+            target_set.insert(doc_id);
         }
     }
 }
 
-/// Generations up to this many doc ids add their prefix sets to the previous
-/// layer instead of starting one, so that publishes triggered by reads do not
-/// leave one layer each for every prefix lookup to visit.
-const MAX_ABSORBED_DOCS: u32 = 1 << 16;
+/// Union `other` into `target`, in time proportional to `other`.
+pub(super) fn merge_prefixes(target: &mut PrefixMap, other: &PrefixMap) {
+    for (field, prefixes) in other {
+        merge_prefix_sets(target.entry(field.clone()).or_default(), prefixes);
+    }
+}
 
 /// Which branch `tombstone_docs` must take for a target segment.
 ///
@@ -544,9 +562,8 @@ const MAX_ABSORBED_DOCS: u32 = 1 << 16;
 /// production behaviour is unchanged until a lot wires the explicit mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TombstoneMode {
-    /// Current behaviour: infer the branch per segment from `Arc` strong /
-    /// weak counts (active-private → in-place `live_docs`, otherwise the
-    /// `pending_tombstones` overlay).
+    /// In place in the `live_docs` of the active segment when nobody else owns
+    /// it (`Arc::get_mut`), otherwise in the `pending_tombstones` overlay.
     Inferred,
     /// Published index: every segment is sealed and possibly scroll-shared
     /// or persisted, so every target enters the `pending_tombstones`
@@ -616,9 +633,14 @@ impl DocumentIndex {
     ///
     /// Prefix layers stay in ascending doc-id order: sets a reopen or a fold
     /// left in `prefix_postings`, read after every frozen layer, are frozen
-    /// first when this generation brings newer ones. A small generation is
-    /// then added to the last layer, unless a scroll still reads that one.
+    /// first when this generation brings newer ones.
     pub fn install_sealed_segment(&mut self, sealed: &SealedGeneration) {
+        self.install_joined_segment(sealed, PrefixJoin::default());
+    }
+
+    /// [`Self::install_sealed_segment`], the prefix layer joined to the small
+    /// ones before it as [`Self::plan_prefix_join`] chose.
+    pub fn install_joined_segment(&mut self, sealed: &SealedGeneration, join: PrefixJoin) {
         if let Some(last) = self.segments.last() {
             if last.doc_base == sealed.doc_base
                 && last.doc_count == 0
@@ -631,14 +653,12 @@ impl DocumentIndex {
         if !sealed.prefix_layer.is_empty() {
             debug_assert!(self.prefix_disk.is_none(), "prefix postings read back");
             if !self.prefix_postings.is_empty() {
-                let older = std::mem::take(&mut self.prefix_postings);
-                self.frozen_prefixes.push(older);
+                self.frozen_prefixes.push(PrefixLayer {
+                    doc_end: sealed.doc_base,
+                    sets: std::mem::take(&mut self.prefix_postings),
+                });
             }
-            let small = sealed.doc_end - sealed.doc_base <= MAX_ABSORBED_DOCS;
-            match self.frozen_prefixes.last_mut().and_then(Arc::get_mut) {
-                Some(last) if small => merge_prefixes(last, &sealed.prefix_layer),
-                _ => self.frozen_prefixes.push(Arc::clone(&sealed.prefix_layer)),
-            }
+            self.push_prefix_layer(sealed.doc_end, &sealed.prefix_layer, join);
         }
         if sealed.has_dead_docs() {
             self.has_tombstones = true;
@@ -724,22 +744,23 @@ impl DocumentIndex {
     /// the error; earlier collapsed runs stand and their overlay bits
     /// clear only once the whole publish merge succeeds.
     pub fn merge_on_publish(&mut self) -> std::result::Result<(), super::MergeError> {
-        // Pin safety: an M2 scroll pin holds its own forked segment
-        // vector (the publish `Arc::make_mut` cloned the directory), so
-        // splicing shared segment `Arc`s out of the WRITER's vector
-        // cannot disturb the pin's snapshot — merges may replace
-        // pinned segments freely and fanout stays bounded. The bound
-        // below only mirrors the cascade's own `scroll_base` rule for
-        // direct-API users of `resume_after_scroll`, whose delta-read
-        // machinery (`scroll_overflow_run`) DOES depend on segment
-        // identity after the base.
-        let min_start = self.scroll_base.map_or(0, |base| {
-            base + self.segments[base..]
-                .iter()
-                .rposition(|segment| Arc::strong_count(segment) > 1)
-                .map_or(0, |index| index + 1)
-        });
-        self.merge_on_publish_bounded(min_start)
+        let mut merged_ranges: Vec<(u32, u32)> = Vec::new();
+        while self.merge_retry.is_none() {
+            let Some((start, end)) = self.small_run_due() else {
+                break;
+            };
+            match self.merge_segments_run(start, end) {
+                Ok(range) => merged_ranges.push(range),
+                Err(error) => {
+                    self.defer_merge(&error);
+                    return Err(error);
+                }
+            }
+        }
+        // The overlay keeps the tombstones of the collapsed ranges until every
+        // run above succeeded (the cascade clears its own).
+        self.clear_merged_tombstones(&merged_ranges);
+        self.maybe_merge_after_seal()
     }
 
     /// The trailing run of sealed segments a publish collapses, half-open:
@@ -765,16 +786,21 @@ impl DocumentIndex {
         (start, end)
     }
 
-    fn merge_on_publish_bounded(
-        &mut self,
-        min_start: usize,
-    ) -> std::result::Result<(), super::MergeError> {
+    /// The run of small segments to collapse next, if any.
+    pub(super) fn small_run_due(&self) -> Option<(usize, usize)> {
+        self.small_run_due_from(self.first_mergeable())
+    }
+
+    /// The same, among the segments from `min_start` on.
+    pub(super) fn small_run_due_from(&self, min_start: usize) -> Option<(usize, usize)> {
         let floor_docs = self.resolved_merge_floor_docs();
         // The fan-in reversibility flag (`0`/`1` = merging disabled)
         // disables the floor collapse too, exactly as it disables the
-        // tiered cascade below.
+        // tiered cascade.
         let fanin = self.resolved_merge_fanin();
-        let merging_enabled = fanin >= 2;
+        if floor_docs == 0 || fanin < 2 {
+            return None;
+        }
         // `SURCH_MERGE_MAX_DOCS` bounds the transient of a merge: a cap
         // configured below the floor also caps the floor collapse. As in
         // `scroll_overflow_run`, the segment fan-out limit wins over it: past
@@ -783,55 +809,23 @@ impl DocumentIndex {
         let max_run_docs = self
             .resolved_merge_max_docs()
             .map_or(floor_docs, |cap| cap.min(floor_docs));
-        let mut merged_ranges: Vec<(u32, u32)> = Vec::new();
-        if floor_docs > 0 && merging_enabled && self.merge_retry.is_none() {
-            loop {
-                let (mut start, mut end) =
-                    self.trailing_small_run(min_start, floor_docs, max_run_docs);
-                let (uncapped, _) = self.trailing_small_run(min_start, floor_docs, floor_docs);
-                let due = if uncapped == 0 { 2 } else { fanin };
-                if end - start < due {
-                    if end - uncapped <= super::MAX_SCROLL_LAYERS {
-                        break;
-                    }
-                    let pair_docs = |i: &usize| {
-                        let docs = |segment: &Segment| u64::from(segment.doc_count);
-                        docs(&self.segments[*i]) + docs(&self.segments[*i + 1])
-                    };
-                    start = (uncapped..end - 1)
-                        .min_by_key(pair_docs)
-                        .expect("more than two segments");
-                    end = start + 2;
-                }
-                match self.merge_segments_run(start, end) {
-                    Ok(range) => merged_ranges.push(range),
-                    Err(error) => {
-                        let delay = std::time::Duration::from_secs(1);
-                        self.merge_retry = Some(super::MergeRetry {
-                            error: error.clone(),
-                            retry_at: std::time::Instant::now() + delay,
-                            delay,
-                        });
-                        let reason = error.reason();
-                        metrics::counter!("surch_merge_aborted_total", "reason" => reason)
-                            .increment(1);
-                        tracing::error!(%error, reason, start, end, "merge-on-publish aborted, retaining sealed inputs");
-                        return Err(error);
-                    }
-                }
-            }
+        let (start, end) = self.trailing_small_run(min_start, floor_docs, max_run_docs);
+        let (uncapped, _) = self.trailing_small_run(min_start, floor_docs, floor_docs);
+        let due = if uncapped == 0 { 2 } else { fanin };
+        if end - start >= due {
+            return Some((start, end));
         }
-        // Clear overlay bits for collapsed ranges once every run above
-        // succeeded (the cascade's own ranges clear in its epilogue).
-        if !merged_ranges.is_empty() && !self.pending_tombstones.is_empty() {
-            let pending = Arc::make_mut(&mut self.pending_tombstones);
-            for (lo, hi) in merged_ranges {
-                pending.clear_range(lo, hi);
-            }
-            self.recompute_has_tombstones();
-            self.tombstone_epoch = self.tombstone_epoch.wrapping_add(1);
+        if end - uncapped <= super::MAX_SCROLL_LAYERS {
+            return None;
         }
-        self.maybe_merge_after_seal()
+        let pair_docs = |i: &usize| {
+            let docs = |segment: &Segment| u64::from(segment.doc_count);
+            docs(&self.segments[*i]) + docs(&self.segments[*i + 1])
+        };
+        let start = (uncapped..end - 1)
+            .min_by_key(pair_docs)
+            .expect("more than two segments");
+        Some((start, start + 2))
     }
 }
 

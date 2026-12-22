@@ -319,6 +319,150 @@ Design authority: `.design-review.md` (merged design = `.design-fable.md` skelet
   - Read-after-write ≤ 0.5× Lot C: unknown, no Lot C binary with the raw mode was built. M2 search p50 54.7 ms, p99 178 ms on the loaded workstation.
 - [x] G1 memory: with one published dead document `index_covers_live_documents` (`surch-api/src/state.rs`) declined, and `run_doc_values_aggregations` (`search_doc_values_aggs.rs:341`, `:374`) then read every matched `_source` at once, for each search. 500k docs, 30 writers, 16 searchers, one run each on the VM: peak RSS 45.5 GiB before the fix (`c7338d7`), 6.2 GiB after; wall 129 s against 33 s; search p99 1908 ms against 6 ms. Max publish hold stays at 1.6 s, with a seal of 85 ms at most: the rest is the inline merge and the replay, not broken down.
 
+### M3 checklist (`ingest-m3-opus` — per-index writer outside the store lock)
+
+- [x] `IndexWriter` (`crates/surch-api/src/state_index_writer.rs`): gate (shared by batches, exclusive for administration, a waiting exclusive holder goes first), sequencer, LIFO slot leases (`SURCH_WRITER_SLOTS`, default a quarter of the cores between 1 and 8). Lock order: see the module header.
+- [x] `InMemoryIndex` is the published view only. The writer owns `SourceStore` and `WriteHistory`, each behind an `RwLock`; the view reads through a pin of the source.
+- [x] Prepare resolves the `_id`s against an immutable snapshot of the id maps (forward FST included); under the sequencer only the newer layers are looked up again.
+- [x] Background seal lane (`surch-seal`, started on demand). A write takes the store lock to install a sealed generation, and to show a mapping it extended. A full generation is rotated only when none is frozen and unpublished; a writer that fills the next one meanwhile helps or waits, and is never rejected. A read freezes the current generation whatever the queue holds. Generations are sealed and installed one at a time per index.
+- [x] Oversized bulks are sequenced in chunks of 1 024 documents and about 2 MiB of request JSON. Partial updates and batches with an unknown field run under the sequencer.
+- [x] `_source` blocks are compressed and written after the sequencer hold. The block directory is chunked, so growing it after a pin copies one chunk at most.
+- [x] Realtime GET / `_mget` through the live version map; `_count` immediate and exact; a search still publishes the pending writes first.
+- [x] Single-document writes run on `spawn_blocking`. Refresh, commit, mapping, settings, snapshot and alias removal drain the writer behind the exclusive gate.
+- [x] The seal merges and encodes the fields of the slots in parallel (`PostingsBuilder::build_union`, `union_by_key`), same bytes (T-seal unchanged).
+- [x] G1 memory: with writes always pending, each aggregation declined the columns and read every matched `_source` (more than 12 GB, run not finished). The column walk now only asks that the published index and the published id maps agree (`published_index_is_complete`); the counts taken from document frequencies keep the stricter condition.
+- [x] Tests (`crates/surch-api/src/state_index_writer_tests.rs`, seeded, no new dependency):
+  - **T-diff, concurrent schedules**: 24 seeds of 500 steps; four logical writers, two seal lanes, reads, refreshes, `PUT _mapping` and scrolls, against a serial engine and a model, at every publish cut.
+  - **T-pause** (a)(b)(c), **T-stress** (30 writers, 4 searchers with scrolls, a refresher), mapping evolution (field at document 0 and 250, concurrent dynamic batches, `PUT _mapping` between prepare and sequence), retry of a committed bulk, of a bulk in flight, and of a dropped HTTP request.
+  - Fault injection: six faults seeded in the writer (stale id resolution, lost old or intra-generation tombstones, seal that does not wait for its batches, rebase that drops a pending layer, stale mapping accepted) each fail at least one of these tests. Two were first missed; the live counts are now compared at every cut.
+  - Tests adapted to the new access paths, assertions unchanged: the id-map oracles read the pending generation through `realtime_*`; `bulk_lot_c_value_kinds_parity_on_intra_batch_kind_change` publishes before it reads the published kinds.
+- [x] Verification (workstation, Rust 1.91.1): `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` pass; `cargo test -p surch-index` 262 passed, 0 failed; `cargo test -p surch-api` 933 passed, 0 failed, 6 ignored.
+- [x] Verification of the review fixes (VM, Rust 1.91.1): fmt check and workspace clippy `-D warnings` pass; `cargo test -p surch-index` 262 passed, 0 failed; `cargo test -p surch-api` 945 passed, 0 failed, 6 ignored. Throughput was not measured again after the fixes.
+- [x] Independent review (NO-GO on one P0), findings checked in the code and all confirmed:
+  - P0-1: creating an index that exists persisted it under the bare store lock, and could take a generation from the seal lane (lost generation, unusable index) or deadlock sequencer against store. Index creation now goes through the admin drain; the direct publish refuses a generation it does not own (`RefreshError::Busy`) and leaves it queued. Regression tests hold the lane before the seal and before the publish, then check count, GET, search and reopen.
+  - P2-1: the module header gives the order the code follows, with the two leaves held together and the one `store -> seq` exception.
+  - P2-3: generations of one index are sealed and installed strictly in turn, so a seal reads the integrity budget its predecessor left.
+  - P2-4: chunks are bounded in bytes too.
+  - P2-5: deletion and creation of the index under racing writes; deletion between the preparation of a batch and its sequencing; crash image and refresh with a seal in flight; stress with a data directory; T-pause (a) runs on any machine; the concurrent tests run again with compressed `_source` in a child process.
+- [ ] Gates on the dedicated 32-vCPU VM, 30 writers unless stated, run by the conductor on `1182126` (same code as `5303d14`, before the fixes of the review):
+
+  | cell | docs/s | other |
+  |---|---|---|
+  | 1 M docs, 0 permille dup | 81793 | |
+  | 1 M docs, 10 permille | 74622 | |
+  | 1 M docs, 8 writers, 0 / 10 permille | 50516 / 41360 | |
+  | 1 M docs, 1 writer, 0 / 10 permille | 10476 / 9954 | M2: 11211 / 11032 |
+  | 10 M docs, 10 permille | 47336 | longest store-lock hold 22.1 s, one inline merge |
+  | HTTP, 10 s timeout, 2 M docs | 75627 | 0 lost, max 1.7 s, exact count |
+  | G1 | 25934 | peak RSS 5.2 GB, longest search 5.1 s |
+
+  - Sequencer p99 ≤ 8 ms: NOT MET. 8.4 to 9.4 ms at 1 M docs, 33.6 ms on 100 % partial updates (merged under the sequencer until M6).
+  - 80 000 docs/s target: met at 1 M docs without duplicates, NOT MET at 10 permille (74 622), over HTTP (75 627) and at 10 M docs (47 336). The 42 500 floor is met in each of these write-only cells.
+  - 1 writer: 7 % and 10 % below M2.
+  - Longest store-lock hold: 22.1 s at 10 M docs, the inline merge that M4 takes out of the lock.
+  - Peak RSS against Lot C, and under jemalloc: missing source, no VM number recorded here.
+- [x] Indicative numbers, before the VM runs: shared workstation (load 10–24), one run per cell, binaries back to back, production env, `--mapping dataprep`.
+
+  Throughput, 300 k docs. At this size at most one generation is published, so background sealing hardly shows here:
+
+  | cell | Lot C docs/s | M2 docs/s | M3 docs/s | M3 / Lot C | M3 sequencer p99 ms |
+  |---|---|---|---|---|---|
+  | 1 writer, 0 permille dup | 16320 | 20151 | 17762 | 1.09 | 1.4 |
+  | 1 writer, 10 | 16196 | 19581 | 20032 | 1.24 | 2.9 |
+  | 8 writers, 0 | 18063 | 59795 | 72844 | 4.03 | 2.9 |
+  | 8 writers, 10 | 16800 | 58973 | 68880 | 4.10 | 4.7 |
+  | 30 writers, 0 | 18669 | 65595 | 145115 | 7.77 | 4.7 |
+  | 30 writers, 10 | 18927 | 63656 | 134430 | 7.10 | 7.3 |
+
+  HTTP harness, 30 writers, 10 permille dup, 10 s timeout, 1 M docs (the smallest size its full scale accepts). 0 retried, 0 lost, exact count for every binary:
+
+  | binary | docs/s | p99 ms | max ms | peak RSS MiB | RSS / Lot C |
+  |---|---|---|---|---|---|
+  | Lot C | 18992 | 1813 | 2633 | 2400 | 1 |
+  | M2 | 54877 | 927 | 1038 | 2706 | 1.13 |
+  | M3, run 1 | 124110 | 315 | 469 | 2953 | 1.231 |
+  | M3, run 2 | 109469 | 521 | 1311 | 3004 | 1.252 |
+
+  G1, 500 k docs (its minimum), 30 writers, 16 searchers: M2 20998 docs/s, peak RSS 6529 MiB; M3 92345 and 93420 docs/s, 2136 and 1906 MiB. Longest search 2.9 s on M2, 4.0 and 3.9 s on M3.
+
+  - 30 writers ≥ 42 500 floor and 80 000 target: reached here.
+  - docs/s rising from 1 to 8 to 30 writers, and ≥ Lot C at 1 writer: reached here.
+  - Sequencer p99 ≤ 8 ms per batch: reached for index operations. NOT MET for partial updates (G2, 30 writers): p99 13.6 ms at 50 % and 18.9 ms at 100 %, because updates are merged under the sequencer in this lot. Single holds up to 56 ms were seen on the loaded workstation, cause unknown.
+  - Peak RSS ≤ 1.25× Lot C: NOT MET with margin, 1.231 and 1.252 on two runs with glibc malloc. In the throughput mode at 300 k docs, whose generation never fills, the 30-writer process is at 1.34. An early build limited to 4 malloc arenas was at 1.07 (300 k docs, scaled-down budgets). The server uses jemalloc: not measured.
+- [ ] Known limits, left to later lots:
+  - Merges and densify still run in the publish section, under the store lock (M4). On G1 the longest publish hold was 7.8 and 264 ms; it grows with the size of the merge, and writes wait for it.
+  - A search waits for the seal of the generation it needs, hence the longest searches above (M5).
+  - One seal thread per active index (review P2-2, for M6): the design asks for one shared background lane. The code starts one `surch-seal` thread per index that has a frozen generation, and the thread ends when the queue is empty. Idle indices keep none, but N indices written at once have up to N threads. M6 has to bound them with a small process-wide set, where a seal that waits for the inserts of its generation must not hold up the other indices.
+
+### M4 checklist (`ingest-m4-opus` — merges, folds and forward maps off the lock, with M4b)
+
+- [x] Merge lane (`crates/surch-api/src/state_merge_lane.rs`, `crates/surch-index/src/document_index/merge_lane.rs`): plan under the store read lock, cancellable build with no lock, install under the store write lock by swapping the run. The install finds its run by documents and layout, refuses it when the index moved on, and carries over the deaths of the meantime.
+- [x] A failed merge leaves the published list untouched, is retried with a backoff, and blocks commits until a retry succeeds or it is no longer due.
+- [x] A commit waits `SURCH_COMMIT_MERGE_WAIT_MS` (default 2 000) for the merge in progress, then cancels it; it is planned again after the commit. After three cancelled merges in a row the commit goes on beside the merge.
+- [x] Fold lane, which replaces densify (`crates/surch-api/src/state_fold_lane.rs`): the dense maps are immutable chunks and a stack of forward FSTs, one per fold. A fold adds one chunk and one FST. FSTs of similar sizes are merged on a lane of their own. Dead documents stay in `dead` until a commit empties their slots, copying a chunk only when a scroll reads it.
+- [x] No format change: a commit with a data directory leaves one forward FST, prepared behind the gate of the index and off the store lock.
+- [x] Prefix layers are immutable and merged in the background too (`document_index/prefix_layers.rs`). A publish joins the small ones, except those an open scroll reads.
+- [x] Back-pressure is a bounded wait only (1 s at most per full generation when a lane lags). No write is rejected.
+- [x] `strong_count` audit. No production code decides from it whether shared data may be changed any more:
+  - removed: `scroll_tail_start`, `scroll_reader`, `active_segment_shared`, `resume_after_scroll`, `compact_scroll_prefixes`, `compact_scroll_chunks`;
+  - `DocumentIndex::clear` and `tombstone_docs` use `Arc::get_mut`, which cannot succeed while another owner exists;
+  - kept: `scroll.rs` (the `Weak` permit of a scroll) and `ScrollPins` (the `Weak` pin in the view of a scroll). Both only ask whether the scroll is still open; a late answer costs memory or a skipped join, never data;
+  - tests only: `SourceSegment::reset`, `shares_segments`, and assertions.
+- [x] Merge of `ingest-m3-opus` (review fixes of M3). Creating an index that exists now goes through `commit_write`.
+- [x] Tests, on top of those of M1 to M3, whose assertions are unchanged. The T-lvm tests now drive the production fold and FST merge instead of their unwired models:
+  - **T-pause (d)(e)**: the old version is in a segment being merged, or in an id layer being folded; a scroll pinned across the merge of its own segments.
+  - Merge failure on the lane; merge and fold overtaken by a rebuild; commit that interrupts a merge; small segments behind a long merge.
+  - **T-crash with a lane in flight**: seal, publish, merge build, merge install, fold install.
+  - **Chaos**: 16 writers of mixed operations, 8 readers with scrolls, commits, snapshots and expunges on tiny budgets; exact count, no ghost, exact scores against a serial index after an expunge, then again after a reopen.
+- [x] Verification (VM, Rust 1.91.1) on `a3c7e91`: `cargo clippy --workspace --all-targets -- -D warnings` passes; every test binary and the doc tests of `surch-index` and `surch-api`: 1 220 passed, 0 failed, 6 ignored. `cargo fmt --all -- --check` passes. The binaries were run six at a time, not through one `cargo test` call. The next commit only changes `bulk_bench`: clippy on that binary and a smoke run.
+- [x] Failures on the way, fixed: a commit waited without limit for a small paused merge; a restored snapshot lost its layout on its first commit; the first version of the prefix join replaced layers a scroll was reading (caught by `read_triggered_publishes_share_one_layer`); the bound guessed in a new test of the merge policy was too low, and is now derived from the policy.
+- [x] Independent review (GO, no P0 or P1, ten P2s), each finding checked in the code:
+  - Fixed: merges made due while a commit holds the lane start when it lets go (P2-1); deleting an index cancels its small merges (P2-2); the column pass looks at the cancel flag for each source, and a commit gives an interrupted merge `SURCH_COMMIT_MERGE_WAIT_MS` to stop, then goes on beside it (P2-3); `expunge_deletes` starts again after a refused install (P2-4); a fold given up releases its layers (P2-5); a direct publish that returns `Busy` merges nothing (P2-9); the hooks report a failed merge as not settled (P2-10).
+  - Found while checking: `expunge_deletes` also reported success when a commit held the lane, and `wait_for_lanes` ran past its deadline when a fold kept failing. Fixed.
+  - Tests added (P2-6): commit beside a merge, with the deaths written in the segments being merged; `PausePoint::TierInstall` with deletes and overwrites racing the merge of the forward maps. Five of the old defects, put back one at a time, each fail a new test: P2-1, P2-4, P2-5, P2-9, and an install that ignores the deaths a commit wrote.
+  - Rejected in part (P2-6, item 4): the number of dead slots after an expunge is not 0. A merged segment keeps its document range, so a dead document keeps its slot and loses its postings. The chaos test now asserts that: live slots equal live documents, and the frequency of each word is exact.
+  - Not covered: the injection of a failing fold build (P2-6, item 3).
+  - Left to M6: P2-7 and P2-8, under the known limits.
+  - Verification of these fixes (workstation, Rust 1.91.1): fmt check and workspace clippy `-D warnings` pass; `surch-index` 265 passed, `surch-api` 960 passed, 0 failed, 6 ignored, test targets built a few at a time. Throughput was not measured again.
+- [x] `bulk_bench --mode http-timeout` also reports docs/s per third, lock holds, time to quiescence, reopen and first write.
+
+HTTP harness, VM, 30 writers, 10 s client timeout, one run per cell. "M4" is `cc3f6de` (merge lane only), "M4b" the commit given:
+
+| docs | binary | docs/s | / Lot C | p99 ms | max ms | retried | lost docs | `_refresh` s | peak RSS MiB |
+|---|---|---|---|---|---|---|---|---|---|
+| 10 M | Lot C | 10069 | 1 | 9467 | 10004 | 180 | 6500 | 5.6 | 13964 |
+| 10 M | M3 | 49826 | 4.95 | 4499 | 10003 | 180 | 0 | 7.9 | 14474 |
+| 10 M | M4 | 78912 | 7.84 | 1150 | 2404 | 0 | 0 | 9.2 | 12231 |
+| 10 M | M4b, `d51ca22` | 84199 | 8.36 | 285 | 724 | 0 | 0 | 9.0 | 12493 |
+| 29.4 M | M4 | 69461 | – | 1729 | 4866 | 0 | 0 | 19.4 | 30187 |
+| 29.4 M | M4, second run | 68097 | – | 1756 | 4515 | 0 | 0 | 19.9 | 30402 |
+
+The second M4 run at 29.4 M was first recorded here as M4b. The build of M4b had failed, and the script ran the `cc3f6de` binary again (same sha256). **M4b has not been measured at 29.4 M.**
+
+Counts are exact in every run without a loss. A 10 M run of `a3c7e91` at 69 679 docs/s is left out: it shared the VM with another bench.
+
+Throughput mode, VM, 10 M docs, 30 writers, 10 permille dup, longest store-lock hold of a publish: M3 47 336 docs/s and 22.1 s; M4 74 708 docs/s and 2.0 s, a densify; M4b (`a3c7e91`) 79 861 docs/s and 2.0 ms. This last run may have shared its last seconds with the run left out above.
+
+Gates:
+
+- [x] 10 M docs, 30 writers, over HTTP: 0 lost; last third at 1.04x the first (82 280, 84 948, 85 426 docs/s); p99 285 ms; max 0.72 s.
+- [x] Store-lock hold of an install, 10 M over HTTP: publish max 3.8 ms, merge 0.49 ms, fold 0.01 ms. The stall of a reader was not measured itself: this run has no reader.
+- [x] Back to few segments within 60 s: 12 segments at the end of the writes, 2 once quiet, 27.7 s after the `_refresh` (9.0 s). The segment count of Lot C on this run is unknown.
+- [x] Exact scores against the serial index after an expunge (chaos test).
+- [ ] 80 000 docs/s sustained: met by M4b at 10 M over HTTP. Unverified at 29.4 M, where M4b was not measured. The merge lane alone does not reach it there: 69 461 and 68 097 docs/s. The 0.90x gate between thirds is unverified at that size too.
+- [ ] No loss against M3 at 1 M docs: unverified. The only cells of the final code shared the VM with another bench; M4b / M3 there: 0.99 with 30 writers, 1.02 with 8, 1.08 with 1.
+- [ ] Peak RSS ≤ 7.5 GiB: unverified. The harness keeps its whole corpus in the same process and reaches 12.2 GiB at 10 M and 29.7 GiB at 29.4 M. At 10 M it is 0.89x Lot C and 0.86x M3. The server alone, under jemalloc, was not measured.
+- [ ] Reopen and first write ≤ Lot C: unverified, no Lot C number. M4b at 10 M: reopen 9.6 s, first bulk 0.64 s.
+- [ ] G1 (searches during writes) and G2 (updates): not run on M4.
+
+Known limits:
+
+- With a data directory, a commit that races with writes holds the writes of its own index while it merges the forward FSTs into one, a time that grows with the index. Searches and other indices go on. Lifting it needs a format with several FSTs, or an off-lock commit.
+- Segments of up to 4 096 documents may be merged beside one long merge of the same index, and a long FST merge beside a long segment merge: more than the "one merge and one densify" of the review, so that neither segments nor FSTs pile up.
+- For M6 (review P2-7): the P2 integrity cap is not a hard bound. A merge plan takes what the published segments leave of the budget, without counting the other builds in progress. Besides the seal, an index may have one merge on the main lane and one of small segments: up to three times the remaining budget for a moment. The decoded content does not depend on it. M6 has to reserve the budget of the builds in progress.
+- For M6 (review P2-8): one thread per lane and per active index, not a shared lane. M3 recorded it for `surch-seal`; M4 adds `surch-merge`, `surch-fold` and `surch-ids`, so N indices written at once have up to 4N threads. Idle indices keep none. Long merges, of segments and of forward FSTs, are bounded in the process by a permit: an eighth of the cores, between 1 and 4. M6 has to bound the threads too.
+- An `_id` lookup may visit up to 16 or so forward FSTs between two commits; its cost at that depth was not measured on its own.
+
 ### Full-scale run commands (32-core host, disk budget < 25 GB)
 
 Release build (keep `$PWD/target/release/bulk_bench`):

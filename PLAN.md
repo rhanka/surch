@@ -97,6 +97,8 @@ replay. E1 owns open-load qualification.
   and 36% on nested MSM. Median and slow-26 were neutral, frozen Surch
   parity 920/920. Track D records the separate VM run L.
 - [ ] Concurrent `_bulk` ingestion plan: [plan/bulk-ingestion.md](plan/bulk-ingestion.md) (design: [docs/design/bulk-concurrency.md](docs/design/bulk-concurrency.md)); Lot 1 built on branch `bulk-lot1`, pending review/merge.
+  Concurrent writers: M0 to M4b built on `ingest-m4-opus`, review and merge pending;
+  84 199 docs/s over HTTP at 10 M docs, 0 lost (M4 checklist of the plan).
 
 <details>
 <summary>Earlier performance evidence</summary>

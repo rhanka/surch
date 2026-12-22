@@ -14,6 +14,7 @@ use serde_json::Value;
 use surch_index::{
     document_index::{
         batch::{AnalyzedBatch, NOT_INSERTED},
+        prefix_layers::PrefixJoin,
         DocumentIndex, MergeError, SegmentPostingsAdvance, SegmentPostingsCursor,
         SegmentedPostings, SegmentedPostingsError,
     },
@@ -139,7 +140,8 @@ mod source_segment {
                 path,
                 persistent: false,
             };
-            store.fallocate(FALLOCATE_CHUNK);
+            store.fallocated_len = FALLOCATE_CHUNK;
+            fallocate(&store.file, FALLOCATE_CHUNK);
             store
         }
     }
@@ -198,63 +200,47 @@ mod source_segment {
             self.file.sync_all()
         }
 
-        /// `posix_fallocate(fd, 0, fallocated_len + extra)` via
-        /// l'appel direct `libc::posix_fallocate`. Mute
-        /// `fallocated_len`. Pas d'erreur fatale si le syscall echoue
-        /// (ENOSPC, EINVAL) — on log seulement, le fichier garde sa
-        /// taille courante et chaque `pwrite` retombera sur
-        /// l'extension ext4 classique (le bug original).
-        #[allow(unsafe_code)]
+        #[cfg(test)]
         fn fallocate(&mut self, extra: i64) {
-            let new_len = self.fallocated_len.saturating_add(extra);
-            // SAFETY: `self.file.as_raw_fd()` est valide pendant la vie
-            // de `self.file` (Arc) ; `posix_fallocate` ne touche pas
-            // les bytes (zero-fill mais a la longueur, pas du
-            // contenu) ; les arguments sont des entiers positifs.
-            let ret = unsafe { libc::posix_fallocate(self.file.as_raw_fd(), 0, new_len) };
-            if ret == 0 {
-                self.fallocated_len = new_len;
-            } else {
-                tracing::warn!(
-                    target: "surch_api::source_store",
-                    errno = ret,
-                    fallocated_len = self.fallocated_len,
-                    new_len,
-                    "posix_fallocate failed; falling back to per-pwrite ext4 expansion (mmap M1.1 timeout risk)"
-                );
-            }
-        }
-
-        fn ensure_capacity(&mut self, write_end: u64) {
-            while (write_end as i64) > self.fallocated_len {
-                let before = self.fallocated_len;
-                self.fallocate(FALLOCATE_CHUNK);
-                // Si fallocate a echoue, on sort de la boucle apres
-                // un seul tour pour eviter le spin. MVP L6 : la garde
-                // compare a la valeur d'avant l'appel (et non a 0) — un
-                // `source.dat` rouvert ou tronque au commit part d'un
-                // `fallocated_len` non nul, et un FS sans `fallocate`
-                // bouclerait sinon indefiniment.
-                if self.fallocated_len == before {
-                    break;
-                }
-            }
+            self.fallocated_len = self.fallocated_len.saturating_add(extra);
+            fallocate(&self.file, self.fallocated_len);
         }
 
         /// Append `bytes` au segment, retourne `(offset, length)` pour
         /// stocker dans le `BTreeMap<Arc<str>, SourceBlob>`.
         pub(super) fn append(&mut self, bytes: &[u8]) -> (u64, u32) {
+            let (offset, grow_to) = self.advance(bytes.len());
+            write_at(&self.file, bytes, offset, grow_to);
+            (offset, bytes.len() as u32)
+        }
+
+        /// Lot M3: give `bytes` their place in the segment, to be written by
+        /// [`ReservedWrite::run`] without holding the store: growing the file
+        /// or writing to it can wait for the disk.
+        pub(super) fn reserve(&mut self, bytes: Vec<u8>) -> (u64, ReservedWrite) {
+            let (offset, grow_to) = self.advance(bytes.len());
+            let write = ReservedWrite {
+                file: Arc::clone(&self.file),
+                bytes,
+                offset,
+                grow_to,
+            };
+            (offset, write)
+        }
+
+        /// The offset of the next `length` bytes, and the size the file must
+        /// be allocated to first, if it has to grow.
+        fn advance(&mut self, length: usize) -> (u64, Option<i64>) {
             let offset = self.next_offset;
-            let length = bytes.len() as u32;
-            self.ensure_capacity(offset.saturating_add(length as u64));
-            self.file
-                .write_all_at(bytes, offset)
-                .expect("source store segment file should accept positional write");
             self.next_offset = offset.saturating_add(length as u64);
-            if self.next_offset > self.peak_offset {
-                self.peak_offset = self.next_offset;
+            self.peak_offset = self.peak_offset.max(self.next_offset);
+            let missing = self.next_offset as i64 - self.fallocated_len;
+            if missing <= 0 {
+                return (offset, None);
             }
-            (offset, length)
+            let chunks = (missing + FALLOCATE_CHUNK - 1) / FALLOCATE_CHUNK;
+            self.fallocated_len += chunks * FALLOCATE_CHUNK;
+            (offset, Some(self.fallocated_len))
         }
 
         /// Read `length` bytes at `offset` via `pread`. Concurrent-safe
@@ -308,6 +294,48 @@ mod source_segment {
         }
     }
 
+    /// Bytes that have their place in the segment and are not written yet.
+    pub(super) struct ReservedWrite {
+        file: Arc<File>,
+        bytes: Vec<u8>,
+        offset: u64,
+        grow_to: Option<i64>,
+    }
+
+    impl ReservedWrite {
+        pub(super) fn run(self) {
+            write_at(&self.file, &self.bytes, self.offset, self.grow_to);
+        }
+    }
+
+    fn write_at(file: &File, bytes: &[u8], offset: u64, grow_to: Option<i64>) {
+        if let Some(length) = grow_to {
+            fallocate(file, length);
+        }
+        file.write_all_at(bytes, offset)
+            .expect("source store segment file should accept positional write");
+    }
+
+    /// `posix_fallocate(fd, 0, new_len)` via l'appel direct
+    /// `libc::posix_fallocate`. Pas d'erreur fatale si le syscall echoue
+    /// (ENOSPC, EINVAL) — on log seulement, le fichier garde sa taille
+    /// courante et chaque `pwrite` retombera sur l'extension ext4 classique.
+    #[allow(unsafe_code)]
+    fn fallocate(file: &File, new_len: i64) {
+        // SAFETY: `file.as_raw_fd()` est valide pendant la vie de `file` ;
+        // `posix_fallocate` ne touche pas les bytes (zero-fill mais a la
+        // longueur, pas du contenu) ; les arguments sont des entiers positifs.
+        let ret = unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, new_len) };
+        if ret != 0 {
+            tracing::warn!(
+                target: "surch_api::source_store",
+                errno = ret,
+                new_len,
+                "posix_fallocate failed; falling back to per-pwrite ext4 expansion (mmap M1.1 timeout risk)"
+            );
+        }
+    }
+
     impl Drop for SourceSegment {
         fn drop(&mut self) {
             if !self.persistent {
@@ -323,6 +351,12 @@ mod source_segment {
 /// posix_fallocate`.
 #[cfg(not(target_os = "linux"))]
 mod source_segment {
+    pub(super) struct ReservedWrite;
+
+    impl ReservedWrite {
+        pub(super) fn run(self) {}
+    }
+
     #[derive(Debug, Default)]
     pub(super) struct SourceSegment {
         buf: std::sync::Arc<Vec<u8>>,
@@ -358,6 +392,10 @@ mod source_segment {
             let offset = self.buf.len() as u64;
             std::sync::Arc::make_mut(&mut self.buf).extend_from_slice(bytes);
             (offset, bytes.len() as u32)
+        }
+
+        pub(super) fn reserve(&mut self, bytes: Vec<u8>) -> (u64, ReservedWrite) {
+            (self.append(&bytes).0, ReservedWrite)
         }
 
         pub(super) fn read(&self, offset: u64, length: u32) -> Vec<u8> {
@@ -502,6 +540,85 @@ enum SourceWriteMode {
     ZstdBlock,
 }
 
+/// Directory entries of the sealed blocks, in chunks: a pinned view shares
+/// every full chunk, so growing the directory after a pin copies one chunk at
+/// most, whatever the size of the index.
+#[derive(Clone, Debug, Default)]
+struct BlockDirectory {
+    chunks: Vec<Arc<Vec<u64>>>,
+}
+
+impl BlockDirectory {
+    const CHUNK: usize = 1024;
+
+    fn from_entries(entries: &[u64]) -> Self {
+        let chunks = entries.chunks(Self::CHUNK);
+        Self {
+            chunks: chunks.map(|chunk| Arc::new(chunk.to_vec())).collect(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self.chunks.split_last() {
+            Some((last, full)) => full.len() * Self::CHUNK + last.len(),
+            None => 0,
+        }
+    }
+
+    fn get(&self, block_id: u64) -> Option<u64> {
+        let at = block_id as usize;
+        let chunk = self.chunks.get(at / Self::CHUNK)?;
+        chunk.get(at % Self::CHUNK).copied()
+    }
+
+    fn push(&mut self, entry: u64) {
+        match self.chunks.last_mut() {
+            Some(last) if last.len() < Self::CHUNK => Arc::make_mut(last).push(entry),
+            _ => self.chunks.push(Arc::new(vec![entry])),
+        }
+    }
+
+    fn to_vec(&self) -> Vec<u64> {
+        self.chunks
+            .iter()
+            .flat_map(|chunk| chunk.iter().copied())
+            .collect()
+    }
+}
+
+/// A block that reached its size and is not in the directory yet.
+#[derive(Clone, Debug)]
+enum FullBlock {
+    Raw {
+        raw: Arc<Vec<u8>>,
+        claimed: bool,
+    },
+    /// Written, behind a block that is not.
+    Sealed(u64),
+}
+
+/// Compressed blocks, laid end to end.
+struct SealedBlocks {
+    bytes: Vec<u8>,
+    /// Number and compressed length of each block.
+    blocks: Vec<(u64, u32)>,
+}
+
+impl SealedBlocks {
+    fn compress(raw: Vec<(u64, Arc<Vec<u8>>)>) -> Self {
+        let mut sealed = Self {
+            bytes: Vec::new(),
+            blocks: Vec::with_capacity(raw.len()),
+        };
+        for (id, raw) in raw {
+            let compressed = SourceBlob::encode_zstd(&raw);
+            sealed.blocks.push((id, compressed.len() as u32));
+            sealed.bytes.extend_from_slice(&compressed);
+        }
+        sealed
+    }
+}
+
 /// Store `_source` : enveloppe le segment d'octets bruts
 /// ([`SourceSegment`]) et y ajoute le format de blocs D1.
 ///
@@ -522,9 +639,13 @@ struct SourceStore {
     /// packees par [`pack_block_dir_entry`]. Append-only : une entree
     /// n'est jamais reecrite, ce qui rend un bloc scelle IMMUABLE — la
     /// condition qui autorise le cache thread-local.
-    blocks: Arc<Vec<u64>>,
+    blocks: BlockDirectory,
+    /// Lot M3: full blocks that are not in `blocks` yet, numbered from
+    /// `blocks.len()`. The sequencer leaves them here, and its batch
+    /// compresses them once it has released the sequencer.
+    full: std::collections::VecDeque<FullBlock>,
     /// Bloc en cours d'accumulation, en octets BRUTS. Son `block_id`
-    /// implicite est `blocks.len()` : un document ecrit dedans est donc
+    /// implicite est `blocks.len() + full.len()` : un document ecrit dedans est donc
     /// adressable IMMEDIATEMENT, avant meme que le bloc soit compresse et
     /// ecrit — c'est ce qui evite toute reprise de slot apres coup.
     pending: Vec<u8>,
@@ -535,7 +656,8 @@ impl Default for SourceStore {
     fn default() -> Self {
         Self {
             segment: SourceSegment::default(),
-            blocks: Arc::default(),
+            blocks: BlockDirectory::default(),
+            full: Default::default(),
             pending: Vec::new(),
             epoch: next_source_store_epoch(),
         }
@@ -561,13 +683,26 @@ thread_local! {
 type CachedSourceBlock = (u64, u64, Vec<u8>);
 
 impl SourceStore {
+    /// A read view of what is stored so far. Locators stay valid in any later
+    /// view: a block keeps its number and content once it is sealed.
+    fn pin(&self) -> Self {
+        Self {
+            segment: self.segment.pin(),
+            blocks: self.blocks.clone(),
+            full: self.full.clone(),
+            pending: self.pending.clone(),
+            epoch: self.epoch,
+        }
+    }
+
     /// MVP L6: reopen the data directory's `source.dat` with its persisted
     /// block directory (D1). `pending` starts empty: a persist always seals
     /// the in-progress block first.
     fn open_persisted(path: &std::path::Path, len: u64, blocks: Vec<u64>) -> std::io::Result<Self> {
         Ok(Self {
             segment: SourceSegment::open_persisted(path, len)?,
-            blocks: Arc::new(blocks),
+            blocks: BlockDirectory::from_entries(&blocks),
+            full: Default::default(),
             pending: Vec::new(),
             epoch: next_source_store_epoch(),
         })
@@ -587,7 +722,8 @@ impl SourceStore {
     #[cfg(test)]
     fn reset(&mut self) {
         self.segment.reset();
-        self.blocks = Arc::default();
+        self.blocks = BlockDirectory::default();
+        self.full.clear();
         self.pending.clear();
         self.pending.shrink_to_fit();
         // Nouvelle epoque : les `block_id` repartent de 0 sur un contenu
@@ -614,13 +750,15 @@ impl SourceStore {
     /// et une seule compression zstd par bloc (~30-70 documents) — c'est
     /// strictement MOINS de syscalls et de contextes zstd que le chemin
     /// par-document qu'il remplace.
-    fn append_block_doc(&mut self, raw: &[u8]) -> u64 {
-        let block_id = self.blocks.len() as u64;
+    ///
+    /// A full block is left to [`Self::claim_full_blocks`].
+    fn append_block_doc_deferred(&mut self, raw: &[u8]) -> u64 {
+        let block_id = (self.blocks.len() + self.full.len()) as u64;
         let intra_offset = self.pending.len() as u32;
         let locator = pack_block_locator(block_id, intra_offset);
         self.pending.extend_from_slice(raw);
         if self.pending.len() >= SOURCE_BLOCK_TARGET_BYTES {
-            self.flush_pending_block();
+            self.close_pending_block();
         }
         locator
     }
@@ -629,15 +767,78 @@ impl SourceStore {
     /// entree de repertoire. No-op si le tampon est vide (donc idempotent,
     /// et appelable a chaque `densify` sans condition).
     fn flush_pending_block(&mut self) {
-        if self.pending.is_empty() {
+        if !self.pending.is_empty() {
+            self.close_pending_block();
+        }
+        self.seal_full_blocks();
+    }
+
+    fn close_pending_block(&mut self) {
+        let next = Vec::with_capacity(self.pending.capacity());
+        let raw = Arc::new(std::mem::replace(&mut self.pending, next));
+        self.full.push_back(FullBlock::Raw {
+            raw,
+            claimed: false,
+        });
+    }
+
+    /// Compress and write every full block, claimed or not.
+    fn seal_full_blocks(&mut self) {
+        let first = self.blocks.len() as u64;
+        let raw = (first..).zip(&self.full).filter_map(|(id, block)| {
+            let FullBlock::Raw { raw, .. } = block else {
+                return None;
+            };
+            Some((id, Arc::clone(raw)))
+        });
+        let raw: Vec<_> = raw.collect();
+        if raw.is_empty() {
             return;
         }
-        let compressed = SourceBlob::encode_zstd(&self.pending);
-        let (file_offset, compressed_len) = self.segment.append(&compressed);
-        Arc::make_mut(&mut self.blocks).push(pack_block_dir_entry(file_offset, compressed_len));
-        // `clear()` et NON `= Vec::new()` : la capacite survit d'un bloc
-        // au suivant, donc zero re-allocation dans la boucle de bulk.
-        self.pending.clear();
+        let sealed = SealedBlocks::compress(raw);
+        let (offset, write) = self.segment.reserve(sealed.bytes);
+        write.run();
+        self.install_blocks(offset, sealed.blocks);
+    }
+
+    /// The full blocks nobody compresses yet. The caller compresses and
+    /// writes them without holding the store, then calls
+    /// [`Self::install_blocks`].
+    fn claim_full_blocks(&mut self) -> Vec<(u64, Arc<Vec<u8>>)> {
+        let first = self.blocks.len() as u64;
+        let mut claims = Vec::new();
+        for (id, block) in (first..).zip(&mut self.full) {
+            if let FullBlock::Raw { raw, claimed } = block {
+                if !std::mem::replace(claimed, true) {
+                    claims.push((id, Arc::clone(raw)));
+                }
+            }
+        }
+        claims
+    }
+
+    /// Name blocks written end to end from `offset` in the directory, which
+    /// grows in block order. A block that another caller sealed meanwhile is
+    /// skipped.
+    fn install_blocks(&mut self, mut offset: u64, blocks: Vec<(u64, u32)>) {
+        for (id, length) in blocks {
+            let at = id.checked_sub(self.blocks.len() as u64);
+            if let Some(block) = at.and_then(|at| self.full.get_mut(at as usize)) {
+                if matches!(block, FullBlock::Raw { .. }) {
+                    *block = FullBlock::Sealed(pack_block_dir_entry(offset, length));
+                }
+            }
+            offset += u64::from(length);
+        }
+        while let Some(&FullBlock::Sealed(entry)) = self.full.front() {
+            self.blocks.push(entry);
+            self.full.pop_front();
+        }
+    }
+
+    /// Full blocks of raw bytes held until they are written.
+    fn unwritten_blocks(&self) -> usize {
+        self.full.len()
     }
 
     /// Restitue les `raw_len` octets du document situe a `locator`.
@@ -658,26 +859,36 @@ impl SourceStore {
         let start = intra_offset as usize;
         let end = start + raw_len as usize;
 
-        // Bloc encore en cours d'accumulation : il n'est PAS sur disque,
-        // ses octets bruts sont dans `pending`.
-        if block_id == self.blocks.len() as u64 {
-            assert!(
-                end <= self.pending.len(),
-                "tranche _source [{start}..{end}) hors du bloc en cours ({} o) — contrat D1",
-                self.pending.len()
-            );
-            let bytes = self.pending[start..end].to_vec();
-            if let Some(profile) = profile {
-                profile.source_bytes += u64::from(raw_len);
+        // Bloc encore en cours d'accumulation, ou plein mais pas encore
+        // compresse : il n'est PAS sur disque, ses octets bruts sont en RAM.
+        let entry = match self.blocks.get(block_id) {
+            Some(entry) => entry,
+            None => {
+                let at = block_id as usize - self.blocks.len();
+                let raw = match self.full.get(at) {
+                    Some(&FullBlock::Sealed(entry)) => Err(entry),
+                    Some(FullBlock::Raw { raw, .. }) => Ok(raw.as_slice()),
+                    None if at == self.full.len() => Ok(self.pending.as_slice()),
+                    None => panic!(
+                        "bloc _source #{block_id} absent du repertoire ({} blocs scelles) — contrat D1",
+                        self.blocks.len()
+                    ),
+                };
+                match raw {
+                    Err(entry) => entry,
+                    Ok(raw) => {
+                        assert!(
+                            end <= raw.len(),
+                            "tranche _source [{start}..{end}) hors du bloc en cours ({} o) — contrat D1",
+                            raw.len()
+                        );
+                        if let Some(profile) = profile {
+                            profile.source_bytes += u64::from(raw_len);
+                        }
+                        return raw[start..end].to_vec();
+                    }
+                }
             }
-            return bytes;
-        }
-
-        let Some(&entry) = self.blocks.get(block_id as usize) else {
-            panic!(
-                "bloc _source #{block_id} absent du repertoire ({} blocs scelles) — contrat D1",
-                self.blocks.len()
-            );
         };
         let (file_offset, compressed_len) = unpack_block_dir_entry(entry);
 
@@ -877,7 +1088,20 @@ fn source_write_mode() -> SourceWriteMode {
 /// ou le format d'ecriture est choisi, donc le point que les tests
 /// exercent pour les TROIS modes sans dependre d'un `OnceLock` deja fige
 /// par un autre test du meme binaire.
+#[cfg(test)]
 fn store_source_bytes(
+    store: &mut SourceStore,
+    serialized: &[u8],
+    mode: SourceWriteMode,
+) -> SourceBlob {
+    let blob = store_source_deferred(store, serialized, mode);
+    store.seal_full_blocks();
+    blob
+}
+
+/// [`store_source_bytes`], but a block it fills is left for
+/// [`SourceStore::claim_full_blocks`].
+fn store_source_deferred(
     store: &mut SourceStore,
     serialized: &[u8],
     mode: SourceWriteMode,
@@ -901,7 +1125,7 @@ fn store_source_bytes(
             }
         }
         SourceWriteMode::ZstdBlock => {
-            let locator = store.append_block_doc(serialized);
+            let locator = store.append_block_doc_deferred(serialized);
             SourceBlob::OnDisk {
                 offset: locator,
                 length: serialized.len() as u32,
@@ -1513,102 +1737,6 @@ fn parse_source_blob_profiled(
     (source, profile)
 }
 
-/// C1 fix (design doc `docs/paper/design-segments-pic-borne-2026-07-05.md`
-/// §C1): merge-joins `old` (an already-built `fst::Map`, sorted by
-/// construction) with `new_entries` (sorted ascending by uid bytes by the
-/// caller) into ONE fresh FST, without re-collecting or re-inserting any
-/// key `old` already carries. Used by
-/// [`InMemoryIndex::densify_append_only`] so a budget-triggered
-/// incremental densify does not have to re-materialize every HISTORICAL
-/// uid on every call (which [`InMemoryIndex::densify_full`]'s
-/// from-scratch rebuild does — an `Arc::from(uid)` heap allocation PER
-/// already-densified doc, PER call, and the cost this incremental path
-/// exists to avoid).
-///
-/// The two key sets are DISJOINT by construction, which is what makes a
-/// plain merge-join (as opposed to `fst::map::OpBuilder::union`, built
-/// for possibly-overlapping sources) correct here:
-/// `upsert_document_deferred` only mints a fresh `doc_id` — and therefore
-/// only ever adds an uid to `new_entries` — when `resolve_uid` found
-/// NOTHING live for that uid. The one case where the SAME uid text could
-/// legitimately reappear (delete-then-reinsert) always tombstones the old
-/// `doc_id` into `deleted_since_dense` first (see
-/// `delete_document_deferred`), which is exactly the condition
-/// [`InMemoryIndex::densify`]'s interference check routes to
-/// `densify_full` instead — so by the time this function runs, `old`
-/// cannot contain any uid also present in `new_entries`.
-///
-/// `fst::MapBuilder::memory()` is used here (not the streaming-to-file
-/// trick applied to `merge_term_dictionaries` in `surch-index`): the
-/// id-maps FST covers far fewer distinct bytes than a multi-field term
-/// dictionary — one key per doc, heavily prefix-shared on the INSEE
-/// corpus's sequential-looking uids (tens of MiB at 28,9M, see the design
-/// doc's §C1 diagnostic table) — and this can run far more often (once
-/// per budget tranche) than the rare large tiered merge. A future pass
-/// can stream this one too if a concrete corpus proves the memory
-/// transient matters.
-/// Streaming merge-join of the old forward FST with a sorted tranche of
-/// newly minted `(uid, doc_id)` entries, dropping any old entry whose
-/// `doc_id` is in `deleted` and replacing any old entry whose key matches a
-/// new entry (upsert join).
-fn merge_forward_fst(
-    old: Option<&Map<Vec<u8>>>,
-    new_entries: &[(Arc<str>, u32)],
-    deleted: &HashSet<u32>,
-) -> Option<Map<Vec<u8>>> {
-    if new_entries.is_empty() && old.is_none() {
-        return None;
-    }
-    let mut builder = MapBuilder::memory();
-    let mut next_new = 0usize;
-    let mut emitted = 0usize;
-    if let Some(old_map) = old {
-        let mut stream = old_map.stream();
-        while let Some((key, value)) = stream.next() {
-            while next_new < new_entries.len() && new_entries[next_new].0.as_bytes() < key {
-                let (uid, doc_id) = &new_entries[next_new];
-                builder
-                    .insert(uid.as_bytes(), u64::from(*doc_id))
-                    .expect("new_entries sorted ascending");
-                emitted += 1;
-                next_new += 1;
-            }
-            if next_new < new_entries.len() && new_entries[next_new].0.as_bytes() == key {
-                debug_assert!(
-                    deleted.contains(&(value as u32)),
-                    "overwritten old doc_id must be marked in deleted_since_dense"
-                );
-                let (uid, doc_id) = &new_entries[next_new];
-                builder
-                    .insert(uid.as_bytes(), u64::from(*doc_id))
-                    .expect("upsert key emitted in ascending order");
-                emitted += 1;
-                next_new += 1;
-                continue;
-            }
-            if !deleted.contains(&(value as u32)) {
-                builder
-                    .insert(key, value)
-                    .expect("fst::Map::stream re-emits its own keys in strictly ascending order");
-                emitted += 1;
-            }
-        }
-    }
-    for (uid, doc_id) in &new_entries[next_new..] {
-        builder
-            .insert(uid.as_bytes(), u64::from(*doc_id))
-            .expect("new_entries sorted ascending by the caller");
-        emitted += 1;
-    }
-    if emitted == 0 {
-        return None;
-    }
-    let bytes = builder
-        .into_inner()
-        .expect("fst::MapBuilder memory writer never fails I/O");
-    Some(Map::new(bytes).expect("fst::Map from valid MapBuilder bytes"))
-}
-
 use surch_search::scoring::{bm25_score, Bm25Config, Bm25TermScorer};
 use surch_search::topk::MinCompetitiveScore;
 
@@ -1626,11 +1754,15 @@ mod write_history;
 pub(crate) use write_history::set_test_now_ms;
 pub use write_history::DocumentRevision;
 use write_history::WriteHistory;
-/// Layered id maps (`IdLayer` / `LayeredIdMap` / dead bits). The tiered
-/// forward FST they carry is not used before M4b, hence `dead_code`.
-#[allow(dead_code)]
+#[path = "state_fold_lane.rs"]
+mod fold_lane;
+/// Layered id maps (`IdLayer` / `LayeredIdMap` / dead bits).
 #[path = "state_id_layers.rs"]
 mod id_layers;
+#[path = "state_index_writer.rs"]
+mod index_writer;
+#[path = "state_merge_lane.rs"]
+mod merge_lane;
 
 use crate::persist::{
     get_json, get_mapping, put_json, put_mapping, DataDir, IndexManifest, IndexPersistState,
@@ -1850,15 +1982,26 @@ static PUBLICATIONS_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 static DENSIFY_FIRINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DENSIFY_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WRITE_LOCK_HOLDS: HoldStats = HoldStats::new();
-/// Lot M2: every publish section, entry to exit under the store write lock.
-/// A rotation counts its seal, install, history replay, merges and the
-/// densify that follows in the same section.
+/// Lot M3: waits of write batches at the gate of their index, and holds of its
+/// sequencer.
+static GATE_WAITS: HoldStats = HoldStats::new();
+static SEQUENCER_HOLDS: HoldStats = HoldStats::new();
+/// Every publish section, entry to exit under the store write lock: install,
+/// merges, and the densify that may follow.
 static PUBLISH_HOLDS: HoldStats = HoldStats::new();
-/// The parts of those sections, each also timed on its own.
+/// The steps of a publish, each also timed on its own. The seal and the history
+/// replay come before the section and hold no store lock.
 static PUBLISH_SEALS: HoldStats = HoldStats::new();
 static PUBLISH_REPLAYS: HoldStats = HoldStats::new();
-static PUBLISH_MERGES: HoldStats = HoldStats::new();
 static PUBLISH_DENSIFIES: HoldStats = HoldStats::new();
+/// Folds of id layers off the store lock, and their installs under it.
+static FOLD_BUILDS: HoldStats = HoldStats::new();
+static FOLD_INSTALLS: HoldStats = HoldStats::new();
+/// Merges of forward maps, off the store lock.
+static TIER_MERGES: HoldStats = HoldStats::new();
+/// Segment merges: the build holds no lock, the install holds the store.
+static MERGE_BUILDS: HoldStats = HoldStats::new();
+static MERGE_INSTALLS: HoldStats = HoldStats::new();
 
 #[cfg(test)]
 thread_local! {
@@ -1879,29 +2022,6 @@ fn take_forced_insert_failure(doc_ids: &[u32]) -> bool {
         FAIL_MERGE_PREANALYZED_AT_DOC_ID.with(|cell| cell.set(None));
     }
     forced
-}
-
-fn touch(touched: &mut BTreeSet<String>, index: &str) {
-    if !touched.contains(index) {
-        touched.insert(index.to_owned());
-    }
-}
-
-/// A batch prepared outside the write lock. The commit only borrows it: what
-/// the index does not keep is freed once the lock is released.
-struct PreparedWriteBatch {
-    mappings: BTreeMap<String, Arc<IndexMapping>>,
-    trackers: BTreeMap<String, doc_values::OwnedKindTracker>,
-    /// Per index, its documents grouped by field; a document is named by the
-    /// position of its operation.
-    documents: BTreeMap<String, AnalyzedBatch>,
-    /// `None` for a delete.
-    writes: Vec<Option<PreparedWrite>>,
-}
-
-struct PreparedWrite {
-    kinds: Vec<u8>,
-    serialized: Vec<u8>,
 }
 
 /// Snapshot of the durations of one kind of write-lock hold.
@@ -1950,13 +2070,25 @@ pub struct BulkPerfCounters {
     pub flush_ns: u64,
     pub densify_firings: u64,
     pub densify_ns: u64,
+    /// Store write-lock sections of the write path: every publish.
     pub write_lock_holds: HoldSnapshot,
-    /// Publish sections, entry to exit, everything they run included.
+    /// Time a write batch waited for an administrative operation.
+    pub gate_waits: HoldSnapshot,
+    /// Sequencer holds, one per chunk of a batch.
+    pub sequencer_holds: HoldSnapshot,
+    /// Publish sections, entry to exit under the store write lock. Seals and
+    /// history replays run before them, off that lock.
     pub publish_holds: HoldSnapshot,
     pub publish_seals: HoldSnapshot,
     pub publish_replays: HoldSnapshot,
-    pub publish_merges: HoldSnapshot,
+    /// Segment merges, off every lock, and their installs under the store
+    /// write lock.
+    pub merge_builds: HoldSnapshot,
+    pub merge_installs: HoldSnapshot,
     pub publish_densifies: HoldSnapshot,
+    pub fold_builds: HoldSnapshot,
+    pub fold_installs: HoldSnapshot,
+    pub tier_merges: HoldSnapshot,
 }
 
 /// One consistent reading of the metrics [`refresh_memory_gauges`] sets.
@@ -1983,6 +2115,8 @@ pub struct AppState {
     pub(crate) before_cache_put: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     pub(crate) before_bulk_commit: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    pub(crate) on_pause_point: Option<Arc<dyn Fn(index_writer::PausePoint) + Send + Sync>>,
     pub(crate) elastic_product_compat: bool,
     store: Arc<RwLock<MemoryStore>>,
     catalog: Arc<std::sync::Mutex<()>>,
@@ -2010,6 +2144,8 @@ impl Default for AppState {
             before_cache_put: None,
             #[cfg(test)]
             before_bulk_commit: None,
+            #[cfg(test)]
+            on_pause_point: None,
             search_executor: Arc::default(),
             bounded_search: false,
             phase_metrics: phase_metrics_enabled(),
@@ -2250,17 +2386,22 @@ fn pack_source_blob(blob: &SourceBlob) -> u64 {
 /// INCHANGES : `Vec<T>` deref vers `&[T]`, `.len()`/`.get()`/l'indexation
 /// se comportent identiquement (bornes sur la longueur LOGIQUE, jamais la
 /// capacite).
-#[derive(Debug, Default)]
+///
+/// Lot M4b : `forward` est une pile de FST immuables, une par repli, et les
+/// tables par `doc_id` une suite de chunks immuables ([`fold_lane`]). Un
+/// repli n'y touche rien de ce qui existe ; cloner la structure ne copie que
+/// ces listes d'`Arc`.
+#[derive(Clone, Debug, Default)]
 struct DenseIdMaps {
-    forward: Option<Map<Vec<u8>>>,
-    // An append while pinned freezes just the old tail. Keep a flat
-    // directory so subsequent generations never retain older forward FSTs.
+    /// Shared with the sequencer, which resolves ids off the store lock.
+    forward: fold_lane::ForwardTiers,
+    /// Every chunk but the newest, oldest first.
     frozen: Vec<Arc<IdChunk>>,
     tail: Arc<IdChunk>,
     /// Memory lot M4: set on a reopened index under `SURCH_IDMAP_DISK=1`;
     /// the four heap tables above are then empty and every accessor reads
     /// the persisted file.
-    disk: Option<IdMapRegions>,
+    disk: Option<Arc<IdMapRegions>>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -2272,44 +2413,6 @@ struct IdChunk {
 }
 
 impl DenseIdMaps {
-    fn compact_scroll_chunks(&mut self) {
-        // A released base can contain hundreds of MiB. Keep it as a
-        // read-only chunk. Only coalesce a small contiguous private suffix
-        // per refresh, including bytes a Vec growth could relocate.
-        let mut start = surch_index::document_index::scroll_tail_start(&self.frozen);
-        if self.frozen.len() <= surch_index::document_index::MAX_SCROLL_LAYERS {
-            let bytes = |c: &IdChunk| {
-                c.documents.capacity() * 8
-                    + c.reverse_offsets.capacity() * 4
-                    + c.reverse_uids.capacity()
-            };
-            let mut total = bytes(&self.tail);
-            for i in (start..self.frozen.len()).rev() {
-                total += bytes(&self.frozen[i]);
-                if total > 64 * 1024 {
-                    start = i + 1;
-                    break;
-                }
-            }
-        }
-        if start == self.frozen.len() {
-            return;
-        }
-        let mut chunks = self.frozen.drain(start..);
-        let mut merged = chunks.next().unwrap();
-        let target = Arc::make_mut(&mut merged);
-        for chunk in chunks.chain(std::iter::once(std::mem::take(&mut self.tail))) {
-            debug_assert_eq!(target.start + target.documents.len() as u32, chunk.start);
-            let offset = target.reverse_uids.len() as u32;
-            target
-                .reverse_offsets
-                .extend(chunk.reverse_offsets.iter().skip(1).map(|n| offset + n));
-            target.reverse_uids.extend_from_slice(&chunk.reverse_uids);
-            target.documents.extend_from_slice(&chunk.documents);
-        }
-        self.tail = merged;
-    }
-
     fn chunks(&self) -> impl Iterator<Item = &IdChunk> {
         self.frozen
             .iter()
@@ -2387,11 +2490,13 @@ impl DenseIdMaps {
     /// suppressions posterieures — voir [`InMemoryIndex::resolve_uid`]
     /// pour la resolution complete (dirty + tombstones + dense).
     fn forward_get(&self, uid: &str) -> Option<u32> {
-        let forward = match &self.disk {
-            Some(disk) => disk.forward()?,
-            None => self.forward.as_ref()?,
-        };
-        forward.get(uid.as_bytes()).map(|value| value as u32)
+        match &self.disk {
+            Some(disk) => {
+                let doc_id = disk.forward()?.get(uid.as_bytes())?;
+                Some(doc_id as u32)
+            }
+            None => self.forward.get(uid),
+        }
     }
 
     /// Review P0: whether `doc_id` has a public uid, without I/O on disk.
@@ -2413,7 +2518,7 @@ impl DenseIdMaps {
     /// Memory lot M4: heap tables read back from disk replace the regions.
     fn install(&mut self, (forward, reverse_uids, reverse_offsets, documents): HeapIdMaps) {
         self.disk = None;
-        self.forward = forward;
+        self.forward = fold_lane::ForwardTiers::from_map(forward);
         self.frozen.clear();
         self.tail = Arc::new(IdChunk {
             start: 0,
@@ -2759,7 +2864,7 @@ fn decode_id_maps_in_heap(
     let slots_ok = documents.iter().all(|&packed| slot_in_bounds(packed));
     Ok(DecodedIdMaps {
         maps: DenseIdMaps {
-            forward,
+            forward: fold_lane::ForwardTiers::from_map(forward),
             frozen: vec![],
             tail: Arc::new(IdChunk {
                 start: 0,
@@ -2867,7 +2972,7 @@ fn decode_id_maps_on_disk(
         .map_err(|error| PersistError::io(ids_path, error))?;
     Ok(DecodedIdMaps {
         maps: DenseIdMaps {
-            disk: Some(IdMapRegions {
+            disk: Some(Arc::new(IdMapRegions {
                 file,
                 path: ids_path.to_path_buf(),
                 doc_slots: u32::try_from(doc_slots).unwrap_or(u32::MAX),
@@ -2880,7 +2985,7 @@ fn decode_id_maps_on_disk(
                 uid_present,
                 slot_present,
                 forward: std::sync::OnceLock::new(),
-            }),
+            })),
             ..DenseIdMaps::default()
         },
         shape_ok,
@@ -2967,10 +3072,10 @@ mod packed_document_slot_tests {
 #[cfg(test)]
 mod source_block_store_tests {
     use super::{
-        pack_block_locator, read_on_disk_bytes, store_source_bytes, unpack_block_locator,
-        SourceBlob, SourceStore, SourceWriteMode, SOURCE_BLOCK_CACHE_MAX_BYTES,
-        SOURCE_BLOCK_ID_MAX, SOURCE_BLOCK_INTRA_MAX, SOURCE_BLOCK_TARGET_BYTES, SOURCE_CODEC_BLOCK,
-        SOURCE_CODEC_RAW, SOURCE_CODEC_ZSTD,
+        pack_block_locator, read_on_disk_bytes, store_source_bytes, store_source_deferred,
+        unpack_block_locator, SealedBlocks, SourceBlob, SourceStore, SourceWriteMode,
+        SOURCE_BLOCK_CACHE_MAX_BYTES, SOURCE_BLOCK_ID_MAX, SOURCE_BLOCK_INTRA_MAX,
+        SOURCE_BLOCK_TARGET_BYTES, SOURCE_CODEC_BLOCK, SOURCE_CODEC_RAW, SOURCE_CODEC_ZSTD,
     };
 
     /// Ecrit `payload` dans `store` selon `mode` et rend `(blob, attendu)`.
@@ -3011,6 +3116,59 @@ mod source_block_store_tests {
     /// tag is per slot, so a mixed store is legal) reads back byte for byte
     /// from the reopened, persisted `source.dat` + block directory, and the
     /// reopened store keeps appending after the committed prefix.
+    /// Lot M3: blocks are compressed outside the lock of the store, by several
+    /// writers that finish in any order. Every document reads back at each
+    /// point, from the store and from views pinned earlier.
+    #[test]
+    fn full_blocks_sealed_out_of_order_read_back() {
+        let mut store = SourceStore::default();
+        let mut written = Vec::new();
+        let mut fill = |store: &mut SourceStore, from: usize| {
+            for i in from..from + 500 {
+                let payload = doc(i);
+                let blob = store_source_deferred(store, &payload, SourceWriteMode::ZstdBlock);
+                written.push((blob, payload));
+            }
+            written.clone()
+        };
+        let check = |store: &SourceStore, written: &[(SourceBlob, Vec<u8>)], label: &str| {
+            for (blob, payload) in written {
+                assert_reads_back(store, blob, payload, label);
+            }
+        };
+        fill(&mut store, 0);
+        let first = store.claim_full_blocks();
+        let seen = fill(&mut store, 500);
+        let second = store.claim_full_blocks();
+        assert!(first.len() > 1 && second.len() > 1);
+        assert!(store.claim_full_blocks().is_empty(), "claimed once");
+        let raw = store.pin();
+        check(&raw, &seen, "nothing written");
+
+        let write = |store: &mut SourceStore, claimed| {
+            let sealed = SealedBlocks::compress(claimed);
+            let (offset, write) = store.segment.reserve(sealed.bytes);
+            write.run();
+            store.install_blocks(offset, sealed.blocks);
+        };
+        write(&mut store, second);
+        assert_eq!(store.blocks.len(), 0, "the first blocks are missing");
+        let partial = store.pin();
+        check(&partial, &seen, "second half written");
+
+        // A flush seals what is still claimed; the late install is ignored.
+        store.flush_pending_block();
+        let blocks = store.blocks.to_vec();
+        assert_eq!(store.unwritten_blocks(), 0);
+        write(&mut store, first);
+        assert_eq!(store.blocks.to_vec(), blocks);
+        let all = fill(&mut store, 1_000);
+        store.flush_pending_block();
+        check(&store, &all, "everything written");
+        check(&raw, &seen, "pinned before the writes");
+        check(&partial, &seen, "pinned between the writes");
+    }
+
     #[test]
     fn persisted_store_reopens_every_codec_byte_for_byte() {
         let mut store = SourceStore::default();
@@ -3029,7 +3187,7 @@ mod source_block_store_tests {
         let len = store.bytes_written();
         let persisted = store.segment.path().with_extension("persisted");
         std::fs::hard_link(store.segment.path(), &persisted).expect("link");
-        let blocks = store.blocks.as_ref().clone();
+        let blocks = store.blocks.to_vec();
         drop(store);
 
         let mut reopened = SourceStore::open_persisted(&persisted, len, blocks).expect("reopen");
@@ -3331,49 +3489,6 @@ mod source_block_store_tests {
     }
 }
 
-/// Lot M2: the one unpublished generation inside [`InMemoryIndex`]
-/// (`.design-fable.md` §1.2/§1.6, still serial under the store write
-/// lock in this lot). Sequencing mints into `builder` and logs the
-/// resolved [`write_history::HistoryOp`]s in `ops`; postings/columns
-/// accumulate in the writer-private `slot`. Publish seals `slot` into
-/// one segment, freezes `builder`, and replays `ops` into the
-/// published [`WriteHistory`] in exact sequence order.
-struct PendingGeneration {
-    builder: id_layers::IdLayerBuilder,
-    slot: surch_index::document_index::generation::SlotBuilder,
-    ops: Vec<write_history::HistoryOp>,
-    /// Every doc id below this one was already handed to the slot, or died
-    /// before it could be.
-    inserted_to: u32,
-}
-
-impl PendingGeneration {
-    fn new(generation: u64, doc_base: u32) -> Self {
-        Self {
-            builder: id_layers::IdLayerBuilder::new(generation, doc_base),
-            slot: surch_index::document_index::generation::SlotBuilder::new(),
-            ops: Vec::new(),
-            inserted_to: doc_base,
-        }
-    }
-}
-
-impl std::fmt::Debug for PendingGeneration {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PendingGeneration")
-            .field("doc_base", &self.builder.doc_base())
-            .field("next_doc_id", &self.builder.next_doc_id())
-            .field("ops", &self.ops.len())
-            .finish_non_exhaustive()
-    }
-}
-
-impl Default for PendingGeneration {
-    fn default() -> Self {
-        Self::new(0, 0)
-    }
-}
-
 /// Lot M2 sequencer history view (`.design-fable.md` §2.5): revisions
 /// and delete tombstones are read from the unpublished current layer
 /// and the frozen published layers (newest first) before falling back
@@ -3421,41 +3536,39 @@ impl write_history::HistoryView for SequencerView<'_> {
     }
 }
 
-#[derive(Debug, Default)]
+/// The published view of an index, which every search reads. It only changes
+/// under the store write lock, when its writer installs a sealed generation or
+/// when an administrative operation holds the writer's gate. Unpublished writes
+/// live in [`index_writer::IndexWriter`].
+#[derive(Debug)]
 struct InMemoryIndex {
-    /// Lot C `C2` : snapshot immuable, dense, materialise au dernier
-    /// densify — voir [`DenseIdMaps`]. Les ecritures posterieures a ce
-    /// snapshot vivent dans les couches `published_layers` / `current`
-    /// ci-dessous (lot M2) jusqu'au prochain densify
-    /// ([`InMemoryIndex::densify`], appele par
-    /// [`InMemoryIndex::finalize_terms_for_refresh`]). Toute lecture
-    /// (`_id` GET, `_source`, scoring, `_count`) doit passer par
-    /// [`InMemoryIndex::resolve_uid`] / [`InMemoryIndex::uid_for_doc_id`] /
-    /// [`InMemoryIndex::blob_for_doc_id`] — ne JAMAIS lire `dense`
-    /// directement hors de ces helpers.
+    /// Lot C `C2`: immutable dense snapshot of the id maps, as of the last
+    /// [`InMemoryIndex::densify`]. Later writes live in `published_layers`.
+    /// Read ids through [`InMemoryIndex::layered`] and its helpers, never
+    /// `dense` directly.
     dense: Arc<DenseIdMaps>,
-    /// Lot M2 (`.design-review.md` §5): the four mutable overlays are
-    /// replaced by layered id maps. `published_layers` are the frozen
-    /// generations already installed in the published `DocumentIndex`
-    /// (oldest first, contiguous `[doc_base, doc_end)` ranges above the
-    /// dense base); `current` is the one unpublished generation (id
-    /// layer builder + slot builder + history op log). Densify folds
-    /// the published layers into `dense` and clears their span.
+    /// Id layers of the published generations not folded into `dense` yet:
+    /// oldest first, contiguous `[doc_base, doc_end)` ranges above it.
     published_layers: Vec<Arc<id_layers::IdLayer>>,
-    /// The unpublished generation being sequenced into. Its documents
-    /// are realtime-visible through the layered helpers but invisible
-    /// to searches until [`Self::publish_generation`] seals and
-    /// installs them.
-    current: PendingGeneration,
-    /// Lot M2: global dead doc-id bitset replacing
-    /// `deleted_since_dense`. Bits are set at sequencing time for every
-    /// tombstone target (realtime reads hide superseded documents
-    /// immediately, exactly as the overlay did) and cleared below the
-    /// dense boundary at each densify fold, once the holes are encoded
-    /// in the dense slots. Behind an `Arc` so scroll views snapshot it
-    /// by COW (`Arc::make_mut` copies only when shared).
+    /// How many of `published_layers` a scroll has pinned. They are not merged
+    /// with later ones: the scroll would keep the replaced copy in memory.
+    pinned_layers: std::sync::atomic::AtomicUsize,
+    /// How many of them a fold in progress reads.
+    fold_pin: fold_lane::FoldPin,
+    /// What the open scrolls read.
+    scroll_pins: fold_lane::ScrollPins,
+    /// In the view of a scroll: keeps what it reads as it is.
+    _scroll_pin: Option<Arc<fold_lane::ScrollPin>>,
+    /// Every generation below this one is folded into `dense`.
+    folded_below: u64,
+    /// Moves with every change of `dense` and `published_layers`.
+    id_maps_version: u64,
+    /// Documents superseded or deleted by a published generation. Cleared by
+    /// each commit, once the holes are encoded in the dense slots. Behind an
+    /// `Arc` so scroll views snapshot it by COW (`Arc::make_mut` copies only
+    /// when shared).
     dead: Arc<id_layers::DeadBits>,
-    /// Monotonic generation ordinal, stamped into each frozen layer.
+    /// Ordinal of the next generation to publish.
     generation_ordinal: u64,
     /// Nombre de documents vivants, maintenu de façon incrementale (+1
     /// sur un insert frais, -1 sur un delete reussi, inchange sur un
@@ -3463,13 +3576,12 @@ struct InMemoryIndex {
     /// `document_count` (contrat deja documente sur
     /// [`AppState::document_count`] : "Avoids the O(N) clone…").
     live_count: u32,
-    /// `mmap M1` — segment `source.dat` file-backed sous `TMPDIR`,
-    /// pre-alloue par `posix_fallocate(64 MiB)`. Append-only pendant le
-    /// bulk. Le store est cree paresseusement via `Default` (un tempfile
-    /// par index) ; il est supprime au `Drop` de `InMemoryIndex`.
+    /// Read view of the writer's `_source` store, pinned at the last publish.
     source_store: SourceStore,
     next_doc_id: u32,
-    write_history: WriteHistory,
+    /// Next sequence number after the published operations.
+    published_next_seq_no: u64,
+    writer: Arc<index_writer::IndexWriter>,
     committed_next_seq_no: u64,
     mapping: Arc<IndexMapping>,
     settings: Arc<Value>,
@@ -3801,90 +3913,101 @@ pub struct StoredIndexTemplate {
     pub priority: i64,
 }
 
+impl Default for InMemoryIndex {
+    fn default() -> Self {
+        Self::from_parts(SourceStore::default(), WriteHistory::default(), 0)
+    }
+}
+
 impl InMemoryIndex {
     fn new(mapping: IndexMapping, settings: Value) -> Self {
         Self {
             mapping: mapping.into(),
             settings: settings.into(),
-            next_doc_id: 0,
             ..Self::default()
         }
     }
 
-    fn upsert_document(&mut self, id: &str, source: Value) {
-        let existing = self.resolve_uid(id);
-        let (doc_id, _) = self.upsert_document_deferred(id, &source, existing);
-        if let Err(error) = self.append_to_index(&[doc_id]) {
-            tracing::warn!(%error, "compaction deferred");
+    /// An index whose writer owns `source` and `history`, with nothing
+    /// pending; every other field at its default.
+    fn from_parts(source: SourceStore, history: WriteHistory, live_count: u32) -> Self {
+        let index = Arc::<DocumentIndex>::default();
+        Self {
+            dense: Arc::default(),
+            published_layers: Vec::new(),
+            pinned_layers: std::sync::atomic::AtomicUsize::new(0),
+            fold_pin: Default::default(),
+            scroll_pins: Default::default(),
+            _scroll_pin: None,
+            folded_below: 0,
+            id_maps_version: 0,
+            dead: Arc::default(),
+            generation_ordinal: 0,
+            live_count,
+            source_store: source.pin(),
+            next_doc_id: 0,
+            published_next_seq_no: history.next_seq_no,
+            writer: Arc::new(index_writer::IndexWriter::new(
+                source,
+                history,
+                live_count,
+                index.generation_flush_budget_bytes(),
+            )),
+            committed_next_seq_no: 0,
+            mapping: Arc::default(),
+            settings: Arc::default(),
+            index,
+            scroll_generation: Arc::default(),
+            terms_finalized: false,
+            densify_budget_override: DensifyBudgetOverride::default(),
+            fuzzy_union_dense_postings_override: FuzzyDensePostingsOverride::default(),
+            dense_epoch: 0,
+            persist: None,
+            value_kinds: Arc::default(),
         }
     }
 
-    /// Lot M2: the layered lookup over dense base + published layers +
-    /// current generation + `dead` bits — the single resolution path
-    /// every reader (`resolve_uid`, `uid_for_doc_id`, `blob_for_doc_id`,
-    /// `is_live_document`) goes through. Never read `dense` directly.
-    fn layered(&self) -> id_layers::LayeredIdMap<'_, DenseIdMaps> {
+    /// The lookup over the dense base, the published layers and the `dead`
+    /// bits: the resolution path of every reader of the published view. Never
+    /// read `dense` directly.
+    fn layered(&self) -> id_layers::LayeredIdMap<'_> {
         id_layers::LayeredIdMap {
             dense: &self.dense,
             layers: &self.published_layers,
-            current: Some(&self.current.builder),
+            current: None,
             dead: &self.dead,
         }
     }
 
-    /// Lot M2: revision of a live document across unpublished layers
-    /// and the published history (realtime GET and conditional-write
-    /// checks; the published history alone lags the current generation).
-    fn revision_for(&self, doc_id: u32) -> DocumentRevision {
-        if let Some(revision) = self.current.builder.revision(doc_id) {
-            return revision;
-        }
-        for layer in self.published_layers.iter().rev() {
-            if let Some(revision) = layer.revision(doc_id) {
-                return revision;
-            }
-        }
-        self.write_history.revision(doc_id)
+    /// Revision of a live document of the published view.
+    fn published_revision(&self, doc_id: u32) -> DocumentRevision {
+        let layers = self.published_layers.iter().rev();
+        layers
+            .filter_map(|layer| layer.revision(doc_id))
+            .next()
+            .unwrap_or_else(|| self.writer.history().revision(doc_id))
     }
 
-    /// Lot M2: next sequence number the sequencer will mint — published
-    /// history plus the current generation's logged operations.
-    fn sequencer_next_seq_no(&self) -> u64 {
-        self.write_history.next_seq_no + self.current.ops.len() as u64
+    /// Operations sequenced and not published yet.
+    fn pending_ops(&self) -> u64 {
+        self.writer
+            .next_seq_no()
+            .saturating_sub(self.published_next_seq_no)
     }
 
-    /// Whether the unpublished generation holds any sequenced operation.
+    /// Whether every sequenced operation is published.
     fn generation_is_empty(&self) -> bool {
-        self.current.ops.is_empty()
+        self.pending_ops() == 0
     }
 
-    /// Lot C `C2` : resout `id` vers son `doc_id` VIVANT courant, en
-    /// fusionnant la couche mutable (`forward_dirty`) et le snapshot
-    /// dense (`dense.forward`, filtre par `deleted_since_dense`). Source
-    /// de verite UNIQUE pour la decision insert-vs-update de
-    /// [`Self::upsert_document_deferred`] ET pour toute lecture publique
-    /// (`has_document`, `parsed_source`, `internal_doc_ids`) — ne JAMAIS
-    /// interroger `dense.forward`/`forward_dirty` directement ailleurs.
-    fn resolve_uid(&self, id: &str) -> Option<u32> {
-        self.layered().resolve_uid(id)
-    }
-
-    /// Lot C `C2` : UID public pour `doc_id`, fusionnant les deux
-    /// couches. Le tombstone est verifie EN PREMIER (voir le commentaire
-    /// sur `deleted_since_dense`) : un `doc_id` retire ne peut jamais
-    /// redevenir vivant, donc court-circuiter ici est correct meme si un
-    /// override `*_dirty` obsolete traine encore.
+    /// Published public id of `doc_id`; `None` for a dead document.
     fn uid_for_doc_id(&self, doc_id: u32) -> Option<std::borrow::Cow<'_, str>> {
         let layered = self.layered();
         layered.uid_for_doc_id(doc_id)
     }
 
-    /// Lot C `C2` : `_source` stocke pour `doc_id`, fusionnant les deux
-    /// couches (meme ordre de priorite que `uid_for_doc_id`). Retourne
-    /// PAR VALEUR depuis le plan 2c (`DenseIdMaps::blob` deballe le cote
-    /// dense ; le cote dirty clone un `SourceBlob` existant — `OnDisk`
-    /// copie des scalaires, `Compressed` bump un `Arc` refcount, les deux
-    /// pas chers).
+    /// Published `_source` handle of `doc_id`, returned by value: the dense
+    /// base unpacks it, a layer clones a few scalars.
     fn blob_for_doc_id(&self, doc_id: u32) -> Option<SourceBlob> {
         self.layered().blob_for_doc_id(doc_id)
     }
@@ -3908,166 +4031,12 @@ impl InMemoryIndex {
         self.layered().is_live_document(doc_id)
     }
 
-    fn upsert_document_deferred(
-        &mut self,
-        id: &str,
-        source: &Value,
-        existing: Option<u32>,
-    ) -> (u32, DocumentRevision) {
-        // `mmap M1` + option B : on serialise puis on append au segment
-        // `source.dat` file-backed (cf. module `source_store`). Le slot
-        // stocke `OnDisk { offset, length, codec }` — 12 octets utiles
-        // (+ le tag `codec`) en RAM au lieu des bytes JSON eux-memes.
-        //
-        // Coût bulk : 1× pwrite (~5 µs amorti grace au
-        // `posix_fallocate` qui evite l'extension ext4 par bloc 4 KiB).
-        // Gate indexation >= 14 000 docs/s preserve.
-        //
-        // Tranche 2b (`docs/paper/contre-expertise-2b-source-2026-07-10.md`
-        // §D) puis chantier D1 (`.remote/d1-source-blocs.md`) : le format
-        // d'ecriture est choisi par [`source_write_mode`] et materialise
-        // par [`store_source_bytes`].
-        // - OFF (defaut) = bytes bruts, tag [`SOURCE_CODEC_RAW`],
-        //   1 `pwrite`/doc — comportement bit-identique a avant 2b.
-        // - ON + mode `doc` = zstd par document, tag
-        //   [`SOURCE_CODEC_ZSTD`], 1 `pwrite`/doc.
-        // - ON + mode bloc (defaut D1) = le document est accumule dans un
-        //   bloc de 16 Kio, tag [`SOURCE_CODEC_BLOCK`], **0 `pwrite` pour
-        //   ce document** — un seul `pwrite` par bloc scelle.
-        //
-        // `ensure_fields` a besoin du `Value` parse, donc analyse AVANT
-        // serialisation. Updates (meme `id`) ecrasent le slot dirty — les
-        // bytes precedents dans `source.dat` sont orphelins (acceptable
-        // pour P1 ; P2/P3 ajoutent une compaction segments). En pratique
-        // le bulk matchID est append-only par construction, donc zero
-        // orphelin.
-        Arc::make_mut(&mut self.mapping).ensure_fields(source);
-        let serialized =
-            serde_json::to_vec(source).expect("a validated _source serialises to JSON");
-        self.upsert_document_deferred_serialized(id, &serialized, existing)
-    }
-
-    fn upsert_document_deferred_serialized(
-        &mut self,
-        id: &str,
-        serialized: &[u8],
-        existing: Option<u32>,
-    ) -> (u32, DocumentRevision) {
-        let blob = store_source_bytes(&mut self.source_store, serialized, source_write_mode());
-
-        // Lot M2 sequencing (`.design-fable.md` §2.5): decide the
-        // revision against the layered view with `now` captured once,
-        // mint into the current id layer, log the resolved history op
-        // for exact-order replay at publish. The published
-        // `WriteHistory` is NOT mutated here. Every write mints a new
-        // `doc_id`; the superseded doc id is tombstoned in the layer
-        // and marked in `dead` so realtime resolution hides it at once.
-        let now = write_history::now_ms();
-        let new_doc_id = self.current.builder.next_doc_id();
-        let seq_next = self.sequencer_next_seq_no();
-        let revision = {
-            let view = SequencerView {
-                published: &self.write_history,
-                layers: &self.published_layers,
-                current: &self.current.builder,
-            };
-            match existing {
-                Some(old_doc_id) => {
-                    WriteHistory::decide_overwrite(&view, seq_next, old_doc_id, new_doc_id)
-                }
-                None => WriteHistory::decide_upsert(&view, seq_next, id, new_doc_id, false, now),
-            }
-        };
-        let doc_id = self.current.builder.record_upsert(id, blob, existing);
-        debug_assert_eq!(doc_id, new_doc_id);
-        self.current.builder.record_revision(doc_id, revision);
-        let kind = match existing {
-            Some(old_doc_id) => write_history::HistoryOpKind::Overwrite {
-                old_doc_id,
-                new_doc_id: doc_id,
-            },
-            None => write_history::HistoryOpKind::Upsert {
-                doc_id,
-                existed: false,
-            },
-        };
-        let shared_id = self.current.builder.uid(doc_id).expect("just recorded");
-        self.current.ops.push(write_history::HistoryOp {
-            kind,
-            id: Arc::clone(shared_id),
-            revision,
-            now,
-        });
-        if let Some(old_doc_id) = existing {
-            Arc::make_mut(&mut self.dead).insert(old_doc_id);
-        } else {
-            self.live_count += 1;
-        }
-        self.next_doc_id = self.current.builder.next_doc_id();
-        self.terms_finalized = false;
-        (doc_id, revision)
-    }
-
-    /// Lot M2: sequence a delete — decide its revision against the
-    /// layered view, record the `Deleted` entry (retaining version and
-    /// expiry for delete→recreate continuation), log the history op,
-    /// and mark the doc id dead for realtime reads. Returns the
-    /// decided revision; a missing `_id` still consumes a sequence
-    /// number and a delete-retention record, exactly as before.
-    fn sequence_delete(&mut self, id: &str, existing: Option<u32>) -> DocumentRevision {
-        let now = write_history::now_ms();
-        let seq_next = self.sequencer_next_seq_no();
-        let revision = {
-            let view = SequencerView {
-                published: &self.write_history,
-                layers: &self.published_layers,
-                current: &self.current.builder,
-            };
-            WriteHistory::decide_delete(&view, seq_next, id, existing, now)
-        };
-        self.current.builder.record_delete(
-            id,
-            existing,
-            revision.version,
-            now + write_history::DELETE_RETENTION_MS,
-        );
-        self.current.ops.push(write_history::HistoryOp {
-            kind: write_history::HistoryOpKind::Delete { doc_id: existing },
-            id: Arc::from(id),
-            revision,
-            now,
-        });
-        if let Some(doc_id) = existing {
-            Arc::make_mut(&mut self.dead).insert(doc_id);
-            self.live_count -= 1;
-        }
-        self.terms_finalized = false;
-        revision
-    }
-
-    fn delete_document(&mut self, id: &str) {
-        let existing = self.resolve_uid(id);
-        self.sequence_delete(id, existing);
-    }
-
-    #[cfg(test)]
-    fn delete_document_deferred(&mut self, id: &str, doc_id: u32) {
-        // Lot M2: sequencing a delete of a known-live doc id (the bulk
-        // commit paths decide existence first for their per-item
-        // outcome, then sequence through this helper).
-        let _ = self.sequence_delete(id, Some(doc_id));
-    }
-
     fn mapping_value(&self) -> Value {
         self.mapping.as_value()
     }
 
     fn settings_value(&self) -> Value {
         (*self.settings).clone()
-    }
-
-    fn has_document(&self, id: &str) -> bool {
-        self.resolve_uid(id).is_some()
     }
 
     fn scroll_allocations(&self, measure: bool) -> Vec<(usize, u64)> {
@@ -4083,20 +4052,15 @@ impl InMemoryIndex {
                 + chunk.reverse_uids.capacity();
             parts.push((Arc::as_ptr(chunk) as usize, bytes as u64));
         }
-        let forward = self
-            .dense
-            .forward
-            .as_ref()
-            .map_or(0, |m| m.as_fst().as_bytes().len() as u64);
+        parts.extend(self.dense.forward.allocations());
         let disk = self.dense.disk.as_ref().map_or(0, |d| {
             d.forward_at.map_or(0, |(_, len)| len)
                 + (d.uid_present.capacity() + d.slot_present.capacity()) as u64 * 8
         });
-        parts.push((Arc::as_ptr(&self.dense) as usize, forward + disk));
-        parts.push((
-            Arc::as_ptr(&self.source_store.blocks) as usize,
-            self.source_store.blocks.capacity() as u64 * 8,
-        ));
+        parts.push((Arc::as_ptr(&self.dense) as usize, disk));
+        for chunk in &self.source_store.blocks.chunks {
+            parts.push((Arc::as_ptr(chunk) as usize, chunk.capacity() as u64 * 8));
+        }
         parts.push((
             Arc::as_ptr(&self.mapping) as usize,
             if measure {
@@ -4129,20 +4093,34 @@ impl InMemoryIndex {
     }
 
     fn scroll_view(&self, index: Arc<DocumentIndex>) -> Self {
-        InMemoryIndex {
+        let source = self.source_store.pin();
+        self.pinned_layers.fetch_max(
+            self.published_layers.len(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        Self {
             dense: self.dense.clone(),
             published_layers: self.published_layers.clone(),
-            current: PendingGeneration::new(self.generation_ordinal, self.next_doc_id),
+            pinned_layers: std::sync::atomic::AtomicUsize::new(0),
+            fold_pin: Default::default(),
+            scroll_pins: Default::default(),
+            _scroll_pin: Some(self.scroll_pins.pin(self)),
+            folded_below: self.folded_below,
+            id_maps_version: self.id_maps_version,
             dead: self.dead.clone(),
             generation_ordinal: self.generation_ordinal,
             live_count: self.live_count,
-            source_store: SourceStore {
-                segment: self.source_store.segment.pin(),
-                blocks: self.source_store.blocks.clone(),
-                pending: Vec::new(),
-                epoch: self.source_store.epoch,
-            },
             next_doc_id: self.next_doc_id,
+            published_next_seq_no: 0,
+            // A writer of its own, that never writes: the view must not see
+            // the writes of the live index as pending ones.
+            writer: Arc::new(index_writer::IndexWriter::new(
+                source.pin(),
+                WriteHistory::default(),
+                self.live_count,
+                None,
+            )),
+            source_store: source,
             mapping: self.mapping.clone(),
             settings: self.settings.clone(),
             index,
@@ -4150,7 +4128,6 @@ impl InMemoryIndex {
             terms_finalized: true,
             fuzzy_union_dense_postings_override: self.fuzzy_union_dense_postings_override,
             value_kinds: self.value_kinds.clone(),
-            write_history: Default::default(),
             committed_next_seq_no: 0,
             dense_epoch: self.dense_epoch,
             densify_budget_override: Default::default(),
@@ -4159,16 +4136,16 @@ impl InMemoryIndex {
     }
 
     fn rebuild_index(&mut self) {
-        // Lot M2 exclusive rebuild (mapping change): collect every live
-        // source through the layered helpers FIRST (the realtime view,
-        // unpublished generation included), drain the generation
-        // through publish so the published history advances exactly,
-        // then reseal the whole corpus as one mono-segment generation
-        // in the cleared published index. The published index is never
-        // left dirty: readers keep seeing the pre-rebuild segments
-        // until the single install below (a scroll pinning the old
-        // `Arc` keeps its view untouched, as before).
+        // Exclusive rebuild (mapping change): publish what is pending, so
+        // that no sequenced operation is lost, collect every live source,
+        // then reseal the whole corpus as one mono-segment generation in the
+        // cleared published index. A scroll pinning the old `Arc` keeps its
+        // view untouched. Merge failures here are deferred compactions (the
+        // segments are discarded by `clear()` anyway); `MergeRetry` stays
+        // armed fail-closed for persist.
         let rebuild_started = Instant::now();
+        let _ = self.publish_pending();
+        let _ = self.densify();
         self.scroll_generation = Arc::default();
         let next_doc_id = self.next_doc_id;
         let mut documents: Vec<(u32, Vec<(String, String)>)> = Vec::new();
@@ -4188,15 +4165,6 @@ impl InMemoryIndex {
         }
         drop(tracker);
         self.value_kinds = value_kinds.into();
-
-        // Advance the published history past the current generation so
-        // no sequenced operation is lost when the rebuilt segment
-        // replaces the published layout below. Publish/merge failures
-        // here are deferred compactions (the segment install is
-        // discarded by `clear()` anyway); `MergeRetry` stays armed
-        // fail-closed for persist, exactly as the old rebuild path.
-        let _ = self.publish_generation();
-        let _ = self.densify();
 
         Arc::make_mut(&mut self.index).clear();
         if next_doc_id > 0 {
@@ -4256,360 +4224,103 @@ impl InMemoryIndex {
         );
     }
 
-    /// Track A `wp-a-perf-followups.md` Lot 1: incremental append path
-    /// used by `apply_document_writes` when a bulk batch only inserts
-    /// fresh doc ids (no update of an existing id, no delete). Skips
-    /// the quadratic `rebuild_index()` over the cumulative document
-    /// store and re-tokenises only the freshly inserted docs.
-    ///
-    /// Caller contract: every `doc_id` in `new_doc_ids` must have just
-    /// been inserted by `upsert_document_deferred` and must not be
-    /// present in the index's `live_docs` yet — otherwise
-    /// `DocumentIndex::add_documents_with_mapping` will reject the
-    /// batch with `DuplicateDocId`. Update and delete paths must keep
-    /// using `rebuild_index()` because the term dictionary cannot
-    /// detach old postings without a full rebuild today.
-    ///
-    /// Unlike `rebuild_index()` this method does not call
-    /// `finalize_postings()`: the postings builder must stay live for
-    /// the next incremental append. The trade-off is an extra builder
-    /// snapshot in RAM until the next full `rebuild_index()` (e.g. on
-    /// `set_mapping`, single-doc PUT/DELETE, or a bulk with updates).
-    fn append_to_index(&mut self, new_doc_ids: &[u32]) -> Result<(), RefreshError> {
-        if new_doc_ids.is_empty() {
-            return Ok(());
-        }
-        self.scroll_generation = Arc::default();
-        // Étape 1 du plan indexation 2× ES : parallélisation tokenization.
-        // À ce point, `ensure_fields` a déjà été appelé pour CHAQUE doc du
-        // batch (via `upsert_document_deferred`), donc `self.mapping` est
-        // stable pour la suite. `blob_for_doc_id` et
-        // `indexed_fields_for_document` ne touchent que des structures
-        // lues par reference (`dense`, `documents_dirty`, `mapping`),
-        // donc l'itération `rayon::par_iter` est thread-safe.
-        //
-        // `mmap M1` : sur le hot path bulk steady-state, le blob resolu
-        // est `OnDisk` → `pread` sur le segment `source.dat` file-backed
-        // (les bytes viennent juste d'etre ecrits par
-        // `upsert_document_deferred`, page-cache OS chaud). Aucun decode
-        // codec ici. Chaque worker thread partage `Arc<File>` (Sync), le
-        // `pread` syscall est concurrent-safe par construction. Cout
-        // per-doc dominant ≈ 50 %, gain attendu ~1.4× sur 2 cores W=2.
-        //
-        // Lot C `C2` : resolution DIRECTE par `doc_id` (plus de detour
-        // par l'uid public) — `blob_for_doc_id` est deja un lookup
-        // doc_id-keyed, ce que `reverse_document_ids.get` +
-        // `parsed_source(uid)` faisait en deux temps auparavant.
-        let self_ref = &*self;
-        // MVP L1c: the value kinds of the appended documents are classified
-        // in the same parallel pass (the `_source` is already parsed there).
-        let tracker = doc_values::KindTracker::new(&self_ref.mapping);
-        let analyzed = new_doc_ids
-            .par_iter()
-            .filter_map(|&doc_id| {
-                let blob = self_ref.blob_for_doc_id(doc_id)?;
-                let source = parse_source_blob(&blob, &self_ref.source_store);
-                let kinds = (!tracker.is_empty()).then(|| tracker.classify(&source));
-                let fields = indexed_fields_for_document(&source, &self_ref.mapping);
-                let document =
-                    surch_index::document_index::analyze_document(&fields, &self_ref.mapping)
-                        .ok()?;
-                Some((doc_id, document, kinds))
-            })
-            .collect::<Vec<_>>();
-        let mut value_kinds = (*self.value_kinds).clone();
-        let documents = analyzed
-            .into_iter()
-            .map(|(doc_id, document, kinds)| {
-                if let Some(kinds) = kinds {
-                    value_kinds.merge(&tracker, &kinds);
-                }
-                (doc_id, document)
-            })
-            .collect::<Vec<_>>();
-        drop(tracker);
-        self.value_kinds = value_kinds.into();
-        self.insert_documents(documents);
-        self.finish_generation_batch()
-    }
-
-    /// Bulk Lot 1: incremental append consuming fields and value kinds
-    /// already extracted from the in-hand `Value` right after each doc's
-    /// `ensure_fields`, avoiding the `pread` + JSON re-parse detour.
-    fn append_prepared_to_index(
+    /// Install a sealed generation: its segment, its id and prefix layers (each
+    /// joined to the small ones before it, unless those are gone), the deaths
+    /// it caused in older segments, and the counters it leaves. The new version
+    /// of a document and the death of its predecessor become searchable in this
+    /// one section. The merges and folds it makes due are left to the caller.
+    fn install_generation(
         &mut self,
-        documents: Vec<(u32, Vec<(String, String)>)>,
-        value_kinds: Option<doc_values::FieldValueKinds>,
-    ) -> Result<(), RefreshError> {
-        if documents.is_empty() {
-            return Ok(());
-        }
-        self.scroll_generation = Arc::default();
-        if let Some(value_kinds) = value_kinds {
-            self.value_kinds = value_kinds.into();
-        }
-        // Lot M2: the in-lock fallback analyzes serially into the
-        // generation slot (it already ran under the write lock).
-        let mut analyzed = Vec::with_capacity(documents.len());
-        for (doc_id, fields) in documents {
-            match surch_index::document_index::analyze_document(&fields, &self.mapping) {
-                Ok(document) => analyzed.push((doc_id, document)),
-                Err(error) => {
-                    tracing::warn!(doc_id, %error, "analysis failed for prepared document; document stays retrievable but unindexed");
-                    metrics::counter!("surch_unindexed_docs_total").increment(1);
-                }
-            }
-        }
-        self.insert_documents(analyzed);
-        self.finish_generation_batch()
-    }
-
-    /// Bulk Lot C: incremental append of documents already extracted, analyzed
-    /// and grouped by field outside the write lock, under the matching
-    /// `Arc<IndexMapping>` snapshot. `doc_ids` gives the doc id minted for
-    /// each position of the batch ([`NOT_INSERTED`]: failed or superseded).
-    fn append_analyzed_batch(
-        &mut self,
-        batch: &mut AnalyzedBatch,
-        doc_ids: &[u32],
-        value_kinds: Option<doc_values::FieldValueKinds>,
-    ) -> Result<(), RefreshError> {
-        self.scroll_generation = Arc::default();
-        if let Some(value_kinds) = value_kinds {
-            self.value_kinds = value_kinds.into();
-        }
-        self.insert_into_generation(batch, doc_ids);
-        self.finish_generation_batch()
-    }
-
-    /// Insert documents analyzed under the lock, ascending by doc id.
-    fn insert_documents(
-        &mut self,
-        documents: Vec<(u32, surch_index::document_index::AnalyzedDocument)>,
+        sealed: index_writer::SealedWrites,
+        layers: &index_writer::LayerJoin,
+        prefixes: PrefixJoin,
     ) {
-        let (doc_ids, documents): (Vec<u32>, Vec<_>) = documents.into_iter().unzip();
-        let mut batch = AnalyzedBatch::new((0..).zip(documents));
-        self.insert_into_generation(&mut batch, &doc_ids);
-    }
-
-    /// Lot M2: insert one sequenced batch into the unpublished generation's
-    /// slot builder. Failure handling follows `.design-fable.md` §2.7: when a
-    /// document of the batch is refused, the whole batch is derived again from
-    /// `_source` before anything reaches the slot, so that every document is
-    /// inserted at most once and in doc-id order. A document that still fails
-    /// stays live in the id maps (hence retrievable and counted) and is logged
-    /// and counted as unindexed.
-    fn insert_into_generation(&mut self, batch: &mut AnalyzedBatch, doc_ids: &[u32]) {
-        // The batch's range covers every id minted since the previous one:
-        // the ids it does not insert were superseded inside their batch.
-        let base = self.current.inserted_to;
-        let end = self.current.builder.next_doc_id();
-        self.current.inserted_to = end;
-        let inserted = |position: u32| doc_ids[position as usize] != NOT_INSERTED;
-        let refused = batch
-            .rejected()
-            .iter()
-            .any(|&(position, _)| inserted(position));
-        #[cfg(test)]
-        let refused = refused || take_forced_insert_failure(doc_ids);
-        let (mut again, again_ids);
-        let (batch, doc_ids) = if refused {
-            tracing::warn!("generation insert refused a document; deriving its batch from _source");
-            let mut live: Vec<u32> = batch
-                .positions()
-                .filter(|&position| inserted(position))
-                .map(|position| doc_ids[position as usize])
-                .collect();
-            live.sort_unstable();
-            (again, again_ids) = self.analyze_from_source(live);
-            (&mut again, again_ids.as_slice())
-        } else {
-            (batch, doc_ids)
-        };
-        let slot = &mut self.current.slot;
-        if let Err(error) = slot.insert_analyzed(base, end - base, batch, doc_ids) {
-            tracing::warn!(%error, "documents stay retrievable but unindexed");
-            metrics::counter!("surch_unindexed_docs_total").increment(error.rejected.len() as u64);
-        }
-    }
-
-    /// Analyze stored documents again, dropping the ones that cannot be.
-    fn analyze_from_source(&self, live: Vec<u32>) -> (AnalyzedBatch, Vec<u32>) {
-        let mut doc_ids = Vec::with_capacity(live.len());
-        let mut documents = Vec::with_capacity(live.len());
-        for doc_id in live {
-            let analyzed = match self.blob_for_doc_id(doc_id) {
-                None => Err("missing stored _source".to_owned()),
-                Some(blob) => {
-                    let parsed = parse_source_blob(&blob, &self.source_store);
-                    let fields = indexed_fields_for_document(&parsed, &self.mapping);
-                    surch_index::document_index::analyze_document(&fields, &self.mapping)
-                        .map_err(|error| error.to_string())
-                }
-            };
-            match analyzed {
-                Ok(document) => {
-                    doc_ids.push(doc_id);
-                    documents.push(document);
-                }
-                Err(error) => {
-                    tracing::warn!(doc_id, %error, "document stays retrievable but unindexed");
-                    metrics::counter!("surch_unindexed_docs_total").increment(1);
-                }
-            }
-        }
-        (AnalyzedBatch::new((0..).zip(documents)), doc_ids)
-    }
-
-    /// Lot M2 chunk boundary, once per `_bulk` chunk / single-doc
-    /// write: rotate (publish) at the flush budget, then fold id
-    /// layers at the densify budget. Replaces the old
-    /// `finish_append` + `maybe_flush_by_budget` pairing — the
-    /// published index is never touched by inserts, only by publish.
-    fn finish_generation_batch(&mut self) -> Result<(), RefreshError> {
-        self.timed_publish(|data| {
-            data.maybe_rotate_by_budget()?;
-            data.maybe_densify_by_budget()
-        })
-    }
-
-    /// Run a publish section and record how long it held the write lock,
-    /// from entry to exit, when it published or densified anything.
-    fn timed_publish<T>(&mut self, section: impl FnOnce(&mut Self) -> T) -> T {
         let started = Instant::now();
-        let before = (self.generation_ordinal, self.dense.doc_count());
-        let result = section(self);
-        if before != (self.generation_ordinal, self.dense.doc_count()) {
-            PUBLISH_HOLDS.record(started.elapsed());
+        let index_writer::SealedWrites {
+            layer: own_layer,
+            segment,
+            value_kinds,
+            next_seq_no,
+            live_count,
+            ..
+        } = sealed;
+        if let Some(segment) = segment {
+            let index = Arc::make_mut(&mut self.index);
+            index.seal_trailing_segment_doc_count();
+            index.install_joined_segment(&segment, prefixes);
+            index.push_empty_active_segment(own_layer.doc_end);
         }
-        result
-    }
-
-    /// Lot M2 rotation: once the generation slot reaches the flush
-    /// budget, seal + publish it (still inline, under the same lock;
-    /// background lanes are lot M4). No-op when the budget is disabled.
-    fn maybe_rotate_by_budget(&mut self) -> Result<(), RefreshError> {
-        let Some(budget) = self.index.generation_flush_budget_bytes() else {
-            return Ok(());
-        };
-        if self.current.slot.memory_bytes() < budget {
-            return Ok(());
-        }
-        self.publish_generation()
-    }
-
-    /// Lot M2 publish (`.design-fable.md` §1.8, serial under the store
-    /// write lock in this lot): seal the current generation into one
-    /// segment, install it with its prefix layer, apply cross-generation
-    /// tombstones through the published overlay, freeze the id layer,
-    /// replay the history op log in exact sequence order, then run
-    /// merge-on-publish + the tiered cascade. The new document version
-    /// and its predecessor's death become searchable in this one
-    /// section — no double visibility, no gap. A merge failure is
-    /// logged and arms `MergeRetry` (fail-closed at persist); the
-    /// installed state stays consistent either way.
-    fn publish_generation(&mut self) -> Result<(), RefreshError> {
-        if self.current.ops.is_empty() {
-            return Ok(());
-        }
-        let publish_started = Instant::now();
-        let next_ordinal = self.generation_ordinal + 1;
-        let generation = std::mem::replace(
-            &mut self.current,
-            PendingGeneration::new(next_ordinal, self.next_doc_id),
-        );
-        self.generation_ordinal = next_ordinal;
-        let PendingGeneration {
-            builder, slot, ops, ..
-        } = generation;
-        let doc_base = builder.doc_base();
-        let doc_end = builder.next_doc_id();
-        let layer = builder.freeze();
-        let tombstones = layer.tombstones.clone();
-
-        if doc_end > doc_base {
-            let (disk_enabled, p2_integrity_max_bytes) = self.index.generation_seal_params();
-            let intra_tombstones: Vec<u32> = tombstones
-                .iter()
-                .copied()
-                .filter(|&target| target >= doc_base && target < doc_end)
-                .collect();
-            if let Some(sealed) = surch_index::document_index::generation::seal_generation(
-                surch_index::document_index::generation::FrozenGeneration {
-                    slots: vec![slot],
-                    doc_base,
-                    doc_end,
-                    intra_tombstones,
-                    disk_enabled,
-                    p2_integrity_max_bytes,
-                },
-            ) {
-                let writer = Arc::make_mut(&mut self.index);
-                writer.seal_trailing_segment_doc_count();
-                writer.install_sealed_segment(&sealed);
-                writer.push_empty_active_segment(doc_end);
-            }
-        }
-
-        let cross_tombstones: Vec<u32> = tombstones
+        let older: Vec<u32> = own_layer
+            .tombstones
             .iter()
             .copied()
-            .filter(|&target| target < doc_base)
+            .filter(|&target| target < own_layer.doc_base)
             .collect();
-        if !cross_tombstones.is_empty() {
+        if !older.is_empty() {
             Arc::make_mut(&mut self.index).tombstone_docs_mode(
-                &cross_tombstones,
+                &older,
                 surch_index::document_index::generation::TombstoneMode::Published,
             );
         }
-
-        PUBLISH_SEALS.record(publish_started.elapsed());
-        let replay_started = Instant::now();
-        for op in &ops {
-            let replayed = self.write_history.replay_op(op);
-            if replayed != op.revision {
-                metrics::counter!("surch_history_replay_mismatch_total").increment(1);
-                debug_assert_eq!(
-                    replayed, op.revision,
-                    "history replay diverged from sequencing decision"
-                );
-            }
+        if !own_layer.tombstones.is_empty() {
+            Arc::make_mut(&mut self.dead).extend_from_slice(&own_layer.tombstones);
         }
-        drop(ops);
-        PUBLISH_REPLAYS.record(replay_started.elapsed());
-
-        // A layer a scroll pinned is shared, hence left as it is.
-        match self.published_layers.last_mut().and_then(Arc::get_mut) {
-            Some(last)
-                if last.forward.len() + layer.forward.len() <= id_layers::MAX_ABSORBED_IDS =>
-            {
-                last.absorb(layer);
-            }
-            _ => self.published_layers.push(Arc::new(layer)),
+        let kept = self.published_layers.len();
+        let kept = kept.checked_sub(layers.replaced.len()).filter(|&kept| {
+            let last = self.published_layers[kept..].iter();
+            last.zip(&layers.replaced)
+                .all(|(last, replaced)| Arc::ptr_eq(last, replaced))
+        });
+        if let Some(kept) = kept {
+            self.published_layers.truncate(kept);
+            self.published_layers.push(Arc::clone(&layers.joined));
+            let pinned = self.pinned_layers.get_mut();
+            *pinned = (*pinned).min(kept);
+        } else {
+            self.published_layers.push(Arc::clone(&own_layer));
         }
+        self.id_maps_version += 1;
+        if !self.value_kinds.includes(&value_kinds) {
+            Arc::make_mut(&mut self.value_kinds).union(&value_kinds);
+        }
+        self.source_store = self.writer.source().pin();
+        self.next_doc_id = own_layer.doc_end;
+        self.live_count = live_count;
+        self.published_next_seq_no = next_seq_no;
+        self.generation_ordinal = own_layer.generation + 1;
         self.scroll_generation = Arc::default();
-        let merge_started = Instant::now();
-        let merge_result = Arc::make_mut(&mut self.index).merge_on_publish();
-        PUBLISH_MERGES.record(merge_started.elapsed());
-        self.index.note_generation_sealed(publish_started.elapsed());
-        // The segment is installed and history replayed — the state is
-        // consistent whatever the merge did — but a failed merge arms
-        // `MergeRetry` and is reported to the caller (rotation and
-        // `_refresh` surface it exactly as the old flush seal did;
-        // read-triggered publish logs and continues).
-        match merge_result {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                tracing::warn!(%error, "merge-on-publish deferred; retry armed fail-closed for persist");
-                Err(RefreshError::Merge(error))
-            }
+        self.terms_finalized = false;
+        self.index.note_generation_sealed(started.elapsed());
+    }
+
+    /// Run the merge policy on this thread, for the caller that owns the
+    /// index. A failure arms `MergeRetry`, fail-closed at persist; the
+    /// published state stays consistent either way.
+    fn merge_in_place(&mut self) -> Result<(), RefreshError> {
+        let index = Arc::make_mut(&mut self.index);
+        if let Some(plan) = index.plan_prefix_merge() {
+            let merged = plan.build(&std::sync::atomic::AtomicBool::new(false));
+            index.install_prefix_merge(&plan, merged.expect("never cancelled"));
+        }
+        Ok(index.merge_on_publish()?)
+    }
+
+    /// What the sequencer needs of the published id maps.
+    fn id_base(&self) -> index_writer::IdBase {
+        index_writer::IdBase {
+            forward: self.dense.forward.clone(),
+            folded_below: self.folded_below,
+            layers: self.published_layers.clone(),
+            version: self.id_maps_version,
         }
     }
-    // (Lot M2: the pre-M2 per-document merge into the published
-    // builder is gone; inserts go through `insert_into_generation`.)
 
-    // (Lot M2: `finish_append` is replaced by
-    // `insert_into_generation` + `finish_generation_batch` above.)
+    /// `_source` handle of a document of the dense base.
+    fn dense_blob(&self, doc_id: u32) -> Option<SourceBlob> {
+        (doc_id < self.dense.doc_count())
+            .then(|| self.dense.blob(doc_id))
+            .flatten()
+    }
 
     /// C1 fix (design doc §C1): resolve this index's densify budget,
     /// honoring the `densify_budget_override` field when forced (test/ops
@@ -4620,55 +4331,6 @@ impl InMemoryIndex {
             DensifyBudgetOverride::UseEnv => densify_budget_docs(),
             DensifyBudgetOverride::Forced(budget) => budget,
         }
-    }
-
-    /// C1 fix: if the id-maps overlay (everything inserted since the
-    /// last [`Self::densify`]) has grown past the configured budget,
-    /// drain it NOW via the incremental append-only fast path instead of
-    /// waiting for the next explicit `_refresh`. Call this ONCE PER BULK
-    /// CHUNK (mirrors `DocumentIndex::maybe_flush_by_budget`'s own
-    /// contract) — never from `rebuild_index()`'s replay path.
-    ///
-    /// `next_doc_id - dense.doc_count()` is used as the overlay-size
-    /// proxy rather than re-deriving the byte estimate
-    /// `AppState::index_state_memory_bytes` computes: for the append-only
-    /// hot path this function targets, every doc_id in that range holds
-    /// exactly one `forward_dirty`/`reverse_dirty`/`documents_dirty`
-    /// entry, so a doc-count budget is a simple, cheap, and accurate
-    /// enough trigger. At ~140-150 bytes/doc across the three overlays, a
-    /// budget of a few hundred thousand to ~1-2M docs keeps the OVERLAY
-    /// itself in the tens to low hundreds of MiB — nowhere near the ~5+
-    /// GiB measured for the whole 28,9M corpus with no periodic trigger
-    /// at all (the design doc's §C1 diagnostic, the DOMINANT transient).
-    /// The dense buffers `densify_append_only` extends can still spike
-    /// higher on the rare tranche that crosses one of `Vec`'s own growth
-    /// thresholds (an amortized, not per-tranche, cost — see that
-    /// method's doc comment) — smaller and far less frequent than the
-    /// overlay problem this budget exists to bound, but not literally
-    /// zero.
-    fn maybe_densify_by_budget(&mut self) -> Result<(), RefreshError> {
-        let Some(budget) = self.resolved_densify_budget_docs() else {
-            return Ok(());
-        };
-        // Lot M2: only PUBLISHED layers are foldable; the unpublished
-        // generation's span is bounded by the flush-budget rotation
-        // instead. Fold once the published lag crosses the budget.
-        let published_end = self
-            .published_layers
-            .last()
-            .map_or(self.dense.doc_count(), |layer| layer.doc_end);
-        let overlay_docs = u64::from(published_end - self.dense.doc_count());
-        if overlay_docs < budget {
-            return Ok(());
-        }
-        let densify_started = Instant::now();
-        let result = self.densify();
-        DENSIFY_FIRINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        DENSIFY_NS.fetch_add(
-            densify_started.elapsed().as_nanos() as u64,
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        result
     }
 
     /// Track A `wp-a-perf-followups.md` Lot 1.5: free the in-memory
@@ -4683,35 +4345,30 @@ impl InMemoryIndex {
     /// caller's post-refresh searches see every previously-bulked
     /// doc, then drop the builder.
     fn finalize_terms_for_refresh(&mut self) -> Result<(), RefreshError> {
+        self.publish_pending()?;
         if self.terms_finalized {
             // Invariant: `terms_finalized == true` only happens right
             // after this method ran (every sequencing path resets it to
             // `false`), so nothing is pending here.
             debug_assert!(
-                self.generation_is_empty() && self.published_layers.is_empty(),
+                self.published_layers.is_empty(),
                 "terms_finalized=true but id layers are non-empty — \
                  a write path bypassed the terms_finalized reset"
             );
             return Ok(());
         }
-        // Lot M2: publish the current generation (seal + install +
-        // history replay), then fold every published id layer into
-        // the dense base. The published index is clean throughout —
-        // there is no builder left to materialize or drop.
-        self.timed_publish(|data| {
-            data.publish_generation()?;
-            data.densify()
-        })?;
-        // A `_refresh` also runs the merge policy over the published
-        // layout (the old seal path merged at refresh time too), so a
-        // faulted sealed segment fails the refresh here — fail-closed
-        // — instead of being linked into a manifest at persist.
-        Arc::make_mut(&mut self.index).merge_on_publish()?;
-        self.scroll_generation = Arc::default();
-        if let Some(dense) = Arc::get_mut(&mut self.dense) {
-            dense.compact_scroll_chunks();
+        // Fold every published id layer into the dense base. A commit did it
+        // before it locked the store: only the dead slots are left. The
+        // published index is clean throughout: there is no builder left to
+        // materialize or drop.
+        self.densify()?;
+        // Merges ran before the store was locked. A faulted sealed segment
+        // fails the refresh here — fail-closed — instead of being linked
+        // into a manifest at persist.
+        if let Some(error) = self.index.merge_failure() {
+            return Err(error.clone().into());
         }
-        Arc::make_mut(&mut self.index).compact_scroll_prefixes();
+        self.scroll_generation = Arc::default();
         self.terms_finalized = true;
         // P1 mmap M1 + Option B se neutralisent : Option B compressait
         // OnDisk -> Compressed(Arc<[u8]>) en RAM, ce qui rapatriait les
@@ -4722,58 +4379,10 @@ impl InMemoryIndex {
         Ok(())
     }
 
-    /// Lot C `C2` : fusionne les 4 overlays mutables
-    /// (`forward_dirty`/`reverse_dirty`/`documents_dirty`/
-    /// `deleted_since_dense`) dans un `DenseIdMaps` frais, puis vide les
-    /// overlays. Appelee par [`Self::finalize_terms_for_refresh`] (le
-    /// `_refresh` explicite) ET, si `SURCH_DENSIFY_BUDGET_DOCS` est
-    /// configure, par [`Self::maybe_densify_by_budget`] (mi-bulk, par
-    /// tranche) — le "builder" des id maps est ces 4 champs, exactement
-    /// comme `postings_builder` est le builder du dictionnaire de termes.
-    ///
-    /// C1 fix (design doc `docs/paper/design-segments-pic-borne-2026-07-05.md`
-    /// §C1) : diagnostic chiffre — dans le flux bench "gros bulk puis UN
-    /// SEUL `_refresh` final" (le cas 28,9M@8g mesure), cette fonction ne
-    /// tournait qu'UNE fois, avec un overlay ayant accumule TOUT le
-    /// corpus (aucun autre point ne draine `forward_dirty`/
-    /// `reverse_dirty`/`documents_dirty` avant un `_refresh` explicite).
-    /// A 28,9M docs, la formule deja utilisee par
-    /// `AppState::index_state_memory_bytes` (`HASH_ENTRY_OVERHEAD` = 48
-    /// o + en-tete `Arc` 16 o + octets uid ~7,6 o/doc pour
-    /// `forward_dirty` ; 48+4 o pour `reverse_dirty` ; 48+4+
-    /// `size_of::<Option<SourceBlob>>()`~24 o pour `documents_dirty`)
-    /// chiffre l'overlay a lui seul a **~5,4 GiB** (1,93 `forward_dirty`
-    /// plus 1,40 `reverse_dirty` plus 2,05 `documents_dirty`), CONTRE
-    /// (revue independante, cf. design doc §C1 fix) **~2,4 GiB** pour le
-    /// pic reel de `densify_full` (le doublement ancien+nouveau `dense` —
-    /// quasi vide au tout premier refresh — PLUS le scratch `live_uids`
-    /// ~700 Mo PLUS ~28,9M reallocations `Arc::from(uid)` neuves ~680 Mo
-    /// PLUS le nouveau `documents` ~700 Mo ; la premiere estimation de ce
-    /// commentaire, ~1-1,3 GiB, ne comptait que le doublement de `dense`
-    /// seul et etait optimiste). **L'overlay domine toujours** (~2x, pas
-    /// ~4x comme initialement estime) : c'est lui qui transforme un
-    /// refresh en pic O(corpus) au lieu de O(tranche), pas la
-    /// double-detention seule — mais l'un ET l'autre restent bornes par
-    /// ce fix.
-    ///
-    /// Fix retenu : densifier PAR TRANCHES plutot qu'une seule fois —
-    /// [`Self::maybe_densify_by_budget`] declenche cette methode des que
-    /// l'overlay depasse un budget de doc-count configurable. Le chemin
-    /// rapide [`Self::densify_append_only`] ne retraite QUE la tranche
-    /// neuve (append aux buffers `reverse_uids`/`reverse_offsets`/
-    /// `documents`, fusion streaming du FST via [`merge_forward_fst`]) —
-    /// cout AMORTI O(tranche) sur l'ensemble du bulk (voir son commentaire
-    /// pour la nuance : une reallocation `Vec` occasionnelle, rare, coute
-    /// encore O(taille courante), mais PAS a chaque tranche comme un
-    /// rescan complet le ferait — un rescan complet a chaque tranche
-    /// re-allouerait un `Arc<str>` par UID DEJA densifie a CHAQUE appel,
-    /// un cout cumulatif O(N²/tranche) inacceptable, c'est pour ca que ce
-    /// chemin existe). Valide uniquement quand rien dans l'overlay ne
-    /// touche un `doc_id` DEJA densifie (voir le detecteur d'interference
-    /// ci-dessous). Sinon (update/delete contre un vieux doc — plus rare,
-    /// plus petit en pratique), on retombe sur [`Self::densify_full`],
-    /// l'algorithme EXISTANT (from-scratch, correct et inchange pour ce
-    /// cas).
+    /// Fold every published layer and write the deaths in the dense slots, on
+    /// this thread: what a commit does under the store lock, once the lanes
+    /// left it next to nothing ([`fold_lane`]), and what the caller that owns
+    /// an index does. A failed fold leaves the maps as they were.
     fn densify(&mut self) -> Result<(), RefreshError> {
         let started = Instant::now();
         let result = self.try_densify();
@@ -4791,251 +4400,19 @@ impl InMemoryIndex {
         // (`surch_index_disk_segment_bytes`) resteraient a 0 alors que les
         // documents existent. Idempotent et O(bloc courant) : sans effet
         // quand le tampon est vide, donc pose AVANT le retour anticipe.
-        self.source_store.flush_pending_block();
-
-        // Lot M2: foldable work is the published layer stack above the
-        // dense boundary, plus dead-bit slot zeroing below it. The
-        // current (unpublished) generation is never folded here —
-        // `finalize_terms_for_refresh` publishes it first.
-        let boundary = self.dense.doc_count();
-        let published_end = self
-            .published_layers
-            .last()
-            .map_or(boundary, |layer| layer.doc_end);
-        let has_dead_below_boundary = self
-            .dead
-            .iter()
-            .next()
-            .is_some_and(|doc_id| doc_id < boundary);
-        if self.published_layers.is_empty() && !has_dead_below_boundary {
-            // Rien de neuf depuis le dernier densify (ex: deux
-            // `_refresh` consecutifs sans ecriture) — `self.dense` est
-            // deja a jour, evite un rescan O(doc_count) inutile.
+        self.writer.source_mut().flush_pending_block();
+        if self.published_layers.is_empty() && self.dead.is_empty() {
             return Ok(());
         }
-        // Memory lot M4: both densify paths rebuild heap tables (normally
-        // already done before the write lock, see
-        // `AppState::bring_id_maps_to_heap`); the epoch moves after.
-        if let Some(dense) = Arc::get_mut(&mut self.dense) {
-            dense.materialize()?;
-        } else if let Some(disk) = &self.dense.disk {
-            let heap = disk
-                .to_heap()
-                .map_err(|error| PersistError::io(&disk.path, error))?;
-            let mut dense = DenseIdMaps::default();
-            dense.install(heap);
-            self.dense = Arc::new(dense);
+        // Memory lot M4: folds need heap tables (normally there before the
+        // write lock, see `AppState::bring_id_maps_to_heap`).
+        Arc::make_mut(&mut self.dense).materialize()?;
+        self.fold_in_place()?;
+        // Every layer is folded: the slots can now say alone what is dead.
+        if Arc::make_mut(&mut self.dense).empty_dead_slots(&self.dead) {
+            self.dense_epoch += 1;
         }
-
-        let old_boundary = self.dense.doc_count();
-        // Layers tile [old_boundary, published_end) contiguously by
-        // construction (each publish freezes the next span). Validate
-        // before touching any dense buffer so a failure retains the
-        // previous maps intact.
-        let mut expected = old_boundary;
-        for layer in &self.published_layers {
-            if layer.doc_base != expected {
-                return Err(RefreshError::IdMaps);
-            }
-            expected = layer.doc_end;
-        }
-        debug_assert_eq!(expected, published_end);
-        self.fold_published_layers(old_boundary, published_end)?;
-        self.published_layers.clear();
-        Arc::make_mut(&mut self.dead).clear_below(published_end);
-        self.dense_epoch += 1;
-        Ok(())
-    }
-
-    /// Lot M2: fold the published layer stack `[old_boundary,
-    /// published_end)` into the dense maps — append-only tail growth
-    /// plus a streaming forward-FST merge-join, the exact algorithm
-    /// the pre-M2 `densify_append_only` ran over the overlays, now
-    /// sourced from the frozen layers and the `dead` bitset. Dead
-    /// dense slots are zeroed with chunk COW (scroll-pinned chunks
-    /// fork, amendment 5); holes in the folded range stay holes.
-    /// Validation runs before any dense buffer is taken, so an
-    /// `IdMaps` error leaves the previous maps intact.
-    fn fold_published_layers(
-        &mut self,
-        old_boundary: u32,
-        published_end: u32,
-    ) -> Result<(), RefreshError> {
-        // Validation pass: every non-dead doc id in the folded range
-        // must carry uid XOR blob consistently (create-then-delete
-        // holes carry neither and are dead by construction).
-        {
-            let mut layer_idx = 0usize;
-            for doc_id in old_boundary..published_end {
-                while layer_idx < self.published_layers.len()
-                    && self.published_layers[layer_idx].doc_end <= doc_id
-                {
-                    layer_idx += 1;
-                }
-                if self.dead.contains(doc_id) {
-                    continue;
-                }
-                let layer = self
-                    .published_layers
-                    .get(layer_idx)
-                    .filter(|layer| layer.covers(doc_id));
-                let (has_uid, has_blob) = match layer {
-                    Some(layer) => (layer.has_uid(doc_id), layer.has_blob(doc_id)),
-                    None => (false, false),
-                };
-                if has_uid != has_blob {
-                    return Err(RefreshError::IdMaps);
-                }
-            }
-        }
-
-        let new_upper = published_end;
-        let tranche_len = (new_upper - old_boundary) as usize;
-
-        // C1 fix (revue independante) : `mem::take` recupere directement le
-        // `Vec<T>` du champ (plus de `Box<[T]>`/`.into_vec()`/
-        // `.into_boxed_slice()` intermediaires) — la capacite geometrique
-        // eventuellement deja presente sur ces buffers SURVIT d'un appel
-        // au suivant, ce qui est le point : sans ca, `.reserve()`
-        // ci-dessous re-declencherait une reallocation+copie de la
-        // TOTALITE du buffer courant a CHAQUE tranche (voir le
-        // commentaire de `DenseIdMaps`).
-        //
-        // Plan 2c : `documents` est un `Vec<u64>` packe — cette copie de
-        // prefixe est desormais un simple memcpy de `u64` (8 o/slot),
-        // plus rapide que l'ancien `Vec<Option<SourceBlob>>` (24 o/slot).
-        let mut previous = None;
-        if Arc::get_mut(&mut self.dense).is_none() {
-            let mut frozen = self.dense.frozen.clone();
-            if !self.dense.tail.documents.is_empty() {
-                frozen.push(self.dense.tail.clone());
-            }
-            previous = Some(std::mem::replace(
-                &mut self.dense,
-                Arc::new(DenseIdMaps {
-                    frozen,
-                    tail: Arc::new(IdChunk {
-                        start: old_boundary,
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
-            ));
-        }
-        let dense = Arc::get_mut(&mut self.dense).expect("exclusive append buffers");
-        // Zero packed slots for tombstoned densified docs, cloning only the
-        // specific chunks that are shared with a pinned scroll reader. Stale
-        // bytes in `reverse_uids` stay unreachable because `DenseIdMaps::uid`
-        // and `IdMapRegions::has_uid` both require a live slot.
-        let dead_below: Vec<u32> = self
-            .dead
-            .iter()
-            .filter(|&doc_id| doc_id < old_boundary)
-            .collect();
-        if !dead_below.is_empty() {
-            let tail_start = dense.tail.start;
-            let split = dead_below.partition_point(|&id| id < tail_start);
-            let (dead_frozen, dead_tail) = dead_below.split_at(split);
-            if !dead_frozen.is_empty() {
-                let mut i = 0usize;
-                let mut fi = 0usize;
-                while i < dead_frozen.len() {
-                    let id = dead_frozen[i];
-                    debug_assert!(id < old_boundary);
-                    while fi + 1 < dense.frozen.len() && dense.frozen[fi + 1].start <= id {
-                        fi += 1;
-                    }
-                    let chunk = Arc::make_mut(&mut dense.frozen[fi]);
-                    let chunk_end = chunk.start + chunk.documents.len() as u32;
-                    while i < dead_frozen.len() && dead_frozen[i] < chunk_end {
-                        chunk.documents[(dead_frozen[i] - chunk.start) as usize] = 0;
-                        i += 1;
-                    }
-                }
-            }
-            if !dead_tail.is_empty() {
-                let tail = Arc::make_mut(&mut dense.tail);
-                for &old_id in dead_tail {
-                    debug_assert!(old_id < old_boundary);
-                    tail.documents[(old_id - tail_start) as usize] = 0;
-                }
-            }
-        }
-        let tail = Arc::make_mut(&mut dense.tail);
-        let mut documents = std::mem::take(&mut tail.documents);
-        documents.reserve(tranche_len);
-
-        let mut reverse_uids = std::mem::take(&mut tail.reverse_uids);
-        let mut reverse_offsets = std::mem::take(&mut tail.reverse_offsets);
-        if reverse_offsets.is_empty() {
-            // Bootstrap: le tout premier densify (dense encore `Default`)
-            // n'a pas encore le `0` sentinelle de tete — tout appel
-            // suivant en herite via l'append ci-dessous.
-            reverse_offsets.push(0);
-        }
-        reverse_offsets.reserve(tranche_len);
-
-        let mut new_entries: Vec<(Arc<str>, u32)> = Vec::with_capacity(tranche_len);
-        let mut layer_idx = 0usize;
-        for doc_id in old_boundary..new_upper {
-            while layer_idx < self.published_layers.len()
-                && self.published_layers[layer_idx].doc_end <= doc_id
-            {
-                layer_idx += 1;
-            }
-            // Plan 2c : pack direct depuis la couche — `0` (trou) pour un
-            // doc_id mort (tombstone de la generation) ou cree PUIS
-            // supprime dans la meme fenetre.
-            if self.dead.contains(doc_id) {
-                documents.push(0);
-                reverse_offsets.push(reverse_uids.len() as u32);
-                continue;
-            }
-            let layer = self
-                .published_layers
-                .get(layer_idx)
-                .filter(|layer| layer.covers(doc_id));
-            match layer {
-                Some(layer) => {
-                    if let (Some(uid), Some(blob)) = (layer.uid(doc_id), layer.blob(doc_id)) {
-                        documents.push(pack_source_blob(blob));
-                        reverse_uids.extend_from_slice(uid.as_bytes());
-                        new_entries.push((Arc::clone(uid), doc_id));
-                    } else {
-                        documents.push(0);
-                    }
-                }
-                None => documents.push(0),
-            }
-            reverse_offsets.push(reverse_uids.len() as u32);
-        }
-        debug_assert_eq!(documents.len(), (new_upper - tail.start) as usize);
-        debug_assert_eq!(reverse_offsets.len(), documents.len() + 1);
-
-        // `merge_forward_fst` fait un merge-join : `new_entries` doit
-        // etre trie par octets d'uid (l'ordre d'insertion ci-dessus est
-        // par doc_id croissant, pas par uid) — meme tri que
-        // `densify_full`.
-        new_entries.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-        debug_assert!(
-            new_entries
-                .windows(2)
-                .all(|pair| pair[0].0.as_bytes() < pair[1].0.as_bytes()),
-            "two live doc_ids resolved to the same uid within one tranche — forward resolution invariant violated"
-        );
-
-        let old = previous
-            .as_ref()
-            .and_then(|p| p.forward.as_ref())
-            .or(dense.forward.as_ref());
-        let deleted: HashSet<u32> = self.dead.iter().collect();
-        dense.forward = merge_forward_fst(old, &new_entries, &deleted);
-        tail.reverse_uids = reverse_uids;
-        tail.reverse_offsets = reverse_offsets;
-        tail.documents = documents;
-        if dense.frozen.len() > surch_index::document_index::MAX_SCROLL_LAYERS {
-            dense.compact_scroll_chunks();
-        }
+        self.dead = Arc::default();
         Ok(())
     }
 
@@ -6134,19 +5511,21 @@ impl InMemoryIndex {
         acc.unwrap_or_default().into_iter().collect()
     }
 
-    /// Parse a stored `_source` (serialized bytes, #15) back into an owned
-    /// `Arc<Value>` for the consumers that need a `&Value` (build_hit,
-    /// query_matches, lookup_sort_value, …). `None` when `id` is unknown.
+    /// The published document of `id`: its stored `_source` (serialized bytes,
+    /// #15) parsed back, and its revision. `None` when `id` is unknown.
     ///
     /// `mmap M1` + option B : dispatch sur la variante `SourceBlob`.
     /// `OnDisk { offset, length }` paie un `pread` sur le segment
     /// file-backed (~5-10 µs SSD NVMe), `Compressed(Arc<[u8]>)` paie
     /// un decode thread-local (~5-10 µs) sur la voie search
     /// post-refresh.
-    fn parsed_source(&self, id: &str) -> Option<Arc<Value>> {
-        let doc_id = self.resolve_uid(id)?;
+    fn published_document(&self, id: &str) -> Option<index_writer::RealtimeDocument> {
+        let doc_id = self.layered().resolve_uid(id)?;
         let blob = self.blob_for_doc_id(doc_id)?;
-        Some(Arc::new(parse_source_blob(&blob, &self.source_store)))
+        Some(index_writer::RealtimeDocument {
+            source: parse_source_blob(&blob, &self.source_store),
+            revision: self.published_revision(doc_id),
+        })
     }
 
     fn documents_by_internal_ids(
@@ -6433,7 +5812,7 @@ impl<'a> IndexReader<'a> {
                 source_epoch: self.data.source_store.epoch,
                 terms_build_count: self.data.index.terms_build_count(),
                 segment_count: self.data.index.segment_count(),
-                pending_ops: self.data.current.ops.len(),
+                pending_ops: self.data.pending_ops() as usize,
                 tombstone_epoch: self.data.index.tombstone_epoch(),
             }
         })
@@ -6699,7 +6078,7 @@ impl<'a> IndexReader<'a> {
     pub fn internal_doc_ids(&self, public_ids: &[&str]) -> Vec<Option<u32>> {
         public_ids
             .iter()
-            .map(|id| self.data.resolve_uid(id))
+            .map(|id| self.data.layered().resolve_uid(id))
             .collect()
     }
 
@@ -6739,11 +6118,9 @@ impl<'a> IndexReader<'a> {
     /// following documents of the batch out of the index while their
     /// `_source` stays readable. Doc values must not be read then.
     ///
-    /// Lot M2: an unpublished generation makes the answer no, whatever the
-    /// counts say. An unpublished overwrite leaves both counts equal while the
-    /// published dictionary still counts the superseded document (its
-    /// tombstone is installed at publish). Readers publish before taking the
-    /// read guard, but a write can land in between.
+    /// Lot M3: both counts are those of the published view, which a publish
+    /// changes in one section. Pending writes show in neither, hence the first
+    /// condition: a reader that raced with a write reads the documents.
     ///
     /// Dead documents the index still holds do not matter here: every walk is
     /// restricted to a set of live documents, and the term counts decline on
@@ -6751,8 +6128,17 @@ impl<'a> IndexReader<'a> {
     /// each aggregation over an index with one overwrite read every matched
     /// `_source` at once.
     pub(crate) fn index_covers_live_documents(&self) -> bool {
-        self.data.generation_is_empty()
-            && self.data.index.live_doc_count() == self.data.live_count as usize
+        self.data.generation_is_empty() && self.published_index_is_complete()
+    }
+
+    /// Lot M3: whether the published index holds exactly the published live
+    /// documents, whatever is pending. A publish changes both in one section,
+    /// so a walk of the published columns and postings then answers what the
+    /// published `_source`s would. Under a steady flow of writes something is
+    /// always pending: asking for more would make every aggregation read every
+    /// matched `_source` at once.
+    pub(crate) fn published_index_is_complete(&self) -> bool {
+        self.data.index.live_doc_count() == self.data.live_count as usize
     }
 
     #[cfg(test)]
@@ -7283,52 +6669,33 @@ fn scalar_values(document: &Value, mapping: &IndexMapping, field: &str) -> Vec<S
 }
 
 impl AppState {
-    /// Lot M2: pin the published view for a scroll. The published
-    /// index is always finalised, so when no generation is pending
-    /// this is a read-lock-only `Arc` clone (plus the published id
-    /// layers and `dead` bits, shared by COW). A pending generation
-    /// is published first under the write lock — the same
-    /// read-triggered visibility every search gets — and the scroll
-    /// then pins that immutable view.
+    /// Pin the published view for a scroll, once the pending writes are
+    /// published: a read-lock-only `Arc` clone of the index, the id layers and
+    /// the `dead` bits, all shared by COW.
     pub(crate) fn scroll_snapshot(
         &self,
         indices: &[String],
     ) -> Result<Self, crate::OpenSearchError> {
+        for name in indices {
+            self.publish_pending(name)
+                .map_err(|_| crate::OpenSearchError::internal_server_error())?;
+        }
+        self.pin_published_view(indices)
+    }
+
+    fn pin_published_view(&self, indices: &[String]) -> Result<Self, crate::OpenSearchError> {
         let store = self.store.read().expect("state lock");
         let mut snapshot = MemoryStore::default();
-        let mut pending = false;
         for name in indices {
             let data = store
                 .indices
                 .get(name)
                 .ok_or_else(|| crate::OpenSearchError::index_not_found(name))?;
-            pending |= !data.generation_is_empty();
+            snapshot
+                .indices
+                .insert(name.clone(), data.scroll_view(data.index.clone()));
         }
-        if !pending {
-            for name in indices {
-                let data = &store.indices[name];
-                snapshot
-                    .indices
-                    .insert(name.clone(), data.scroll_view(data.index.clone()));
-            }
-        } else {
-            drop(store);
-            let mut store = StoreWrite {
-                store: self.store.write().expect("state lock"),
-                table: &self.scroll_table,
-            };
-            for name in indices {
-                let data = store
-                    .indices
-                    .get_mut(name)
-                    .ok_or_else(|| crate::OpenSearchError::index_not_found(name))?;
-                data.timed_publish(InMemoryIndex::publish_generation)
-                    .map_err(|_| crate::OpenSearchError::internal_server_error())?;
-                snapshot
-                    .indices
-                    .insert(name.clone(), data.scroll_view(data.index.clone()));
-            }
-        }
+        drop(store);
         Ok(Self {
             store: Arc::new(RwLock::new(snapshot)),
             elastic_product_compat: self.elastic_product_compat,
@@ -7531,7 +6898,9 @@ impl AppState {
         settings: Value,
         aliases: BTreeMap<String, Value>,
     ) -> Result<(), PersistError> {
-        let mut store = self.catalog_write();
+        // An index that is already there is committed again: nobody may be
+        // writing, sealing or publishing it. A new one has nothing to drain.
+        let mut store = self.commit_write(index);
         if store.indices.contains_key(index) {
             store.persist_index(index)?;
             return store.persist_aliases();
@@ -7602,6 +6971,7 @@ impl AppState {
             .expect("in-memory API state lock should not be poisoned");
         if let Some(data) = store.indices.get_mut(index) {
             Arc::make_mut(&mut data.index).set_flush_budget_bytes_override(budget);
+            data.writer.force_flush_budget(budget);
         }
     }
 
@@ -7822,7 +7192,7 @@ impl AppState {
             let Some(data) = store.indices.get(index) else {
                 return;
             };
-            let ids = data.dense.disk.as_ref().map(|disk| {
+            let ids = data.dense.disk.as_deref().map(|disk| {
                 let heap = disk.to_heap().unwrap_or_else(|error| {
                     panic!("{}: id maps unreadable: {error}", disk.path.display())
                 });
@@ -7862,15 +7232,18 @@ impl AppState {
         }
     }
 
-    /// The store write lock for a write to `indices`, taken once their
-    /// prefix postings are in the heap. [`Self::bring_id_maps_to_heap`]
-    /// normally did it already; an index replaced in between (a reopen) is
-    /// read back here, and a failed read back refuses the write before any
-    /// mutation: the lock is released first, then the request fails (500
-    /// from the router's panic layer) without poisoning the lock (memory lot
-    /// M3, GPT review P0-1).
-    fn write_store_for<'a>(&self, indices: impl IntoIterator<Item = &'a str>) -> StoreWrite<'_> {
-        let mut store = self.catalog_write();
+    /// The store write lock for an administrative write to `indices`
+    /// ([`Self::admin_write`]), taken once their prefix postings are in the
+    /// heap. [`Self::bring_id_maps_to_heap`] normally did it already; an index
+    /// replaced in between (a reopen) is read back here, and a failed read
+    /// back refuses the write before any mutation: the lock is released
+    /// first, then the request fails (500 from the router's panic layer)
+    /// without poisoning the lock (memory lot M3, GPT review P0-1).
+    fn write_store_for<'a>(
+        &self,
+        indices: impl IntoIterator<Item = &'a str> + Clone,
+    ) -> index_writer::AdminWrite<'_> {
+        let mut store = self.admin_write(indices.clone());
         for index in indices {
             let refused = store.indices.get_mut(index).is_some_and(|data| {
                 data.index.prefix_postings_on_disk()
@@ -7906,11 +7279,17 @@ impl AppState {
             densify_firings: DENSIFY_FIRINGS.load(Relaxed),
             densify_ns: DENSIFY_NS.load(Relaxed),
             write_lock_holds: WRITE_LOCK_HOLDS.snapshot(),
+            gate_waits: GATE_WAITS.snapshot(),
+            sequencer_holds: SEQUENCER_HOLDS.snapshot(),
             publish_holds: PUBLISH_HOLDS.snapshot(),
             publish_seals: PUBLISH_SEALS.snapshot(),
             publish_replays: PUBLISH_REPLAYS.snapshot(),
-            publish_merges: PUBLISH_MERGES.snapshot(),
+            merge_builds: MERGE_BUILDS.snapshot(),
+            merge_installs: MERGE_INSTALLS.snapshot(),
             publish_densifies: PUBLISH_DENSIFIES.snapshot(),
+            fold_builds: FOLD_BUILDS.snapshot(),
+            fold_installs: FOLD_INSTALLS.snapshot(),
+            tier_merges: TIER_MERGES.snapshot(),
         }
     }
 
@@ -7925,11 +7304,17 @@ impl AppState {
         DENSIFY_NS.store(0, Relaxed);
         for stats in [
             &WRITE_LOCK_HOLDS,
+            &GATE_WAITS,
+            &SEQUENCER_HOLDS,
             &PUBLISH_HOLDS,
             &PUBLISH_SEALS,
             &PUBLISH_REPLAYS,
-            &PUBLISH_MERGES,
+            &MERGE_BUILDS,
+            &MERGE_INSTALLS,
             &PUBLISH_DENSIFIES,
+            &FOLD_BUILDS,
+            &FOLD_INSTALLS,
+            &TIER_MERGES,
         ] {
             stats.reset();
         }
@@ -7979,53 +7364,19 @@ impl AppState {
             .map_or(1, |data| data.index.data_segment_count())
     }
 
-    /// Lot M2: publish the unpublished generation on the named index
-    /// iff writes are pending — the read-triggered visibility step
-    /// replacing the Lot 1.6 deferred FST materialization. Search
-    /// entry points call this before grabbing the read lock, so every
-    /// search sees exactly the writes sequenced before it started
-    /// (today's visibility, unchanged). The published `DocumentIndex`
-    /// is never dirty, so there is no builder to clone or rebuild:
-    /// publish seals only the delta since the last publish.
+    /// Publish the writes sequenced so far on the named index, if any is
+    /// pending. Search entry points call this before grabbing the read lock,
+    /// so every search sees the writes acknowledged before it started. The
+    /// published `DocumentIndex` is never dirty: publishing seals only what
+    /// was written since the last publish, off every lock, and installs it
+    /// under a short one.
     ///
-    /// Implementation: fast-path read-lock probes whether the current
-    /// generation is empty; slow-path takes the write lock to publish.
-    /// The double-checked pattern is safe because publish is
-    /// idempotent: a racing publisher empties the generation, and the
-    /// second call becomes a no-op. Must never be called while holding
-    /// the store lock (it may take the write lock).
+    /// A merge or fold failure is logged and deferred, never turned into a
+    /// failed search over a consistent state. Must never be called while
+    /// holding the store lock.
     pub fn ensure_terms_ready(&self, index: &str) {
-        {
-            let store = self
-                .store
-                .read()
-                .expect("in-memory API state lock should not be poisoned");
-            match store.indices.get(index) {
-                None => return,
-                Some(data) if data.generation_is_empty() => return,
-                Some(_) => {}
-            }
-        }
-        let mut store = self
-            .store
-            .write()
-            .expect("in-memory API state lock should not be poisoned");
-        if let Some(data) = store.indices.get_mut(index) {
-            if !data.generation_is_empty() {
-                let publish_started = Instant::now();
-                if let Err(error) = data.timed_publish(InMemoryIndex::publish_generation) {
-                    // Publish is seal+install+replay (infallible in
-                    // practice) followed by best-effort merges; a
-                    // failure is logged and deferred, never turned
-                    // into a failed search over consistent state.
-                    tracing::warn!(%error, index, "generation publish deferred");
-                }
-                PUBLICATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                PUBLICATIONS_NS.fetch_add(
-                    publish_started.elapsed().as_nanos() as u64,
-                    std::sync::atomic::Ordering::Relaxed,
-                );
-            }
+        if let Err(error) = self.publish_pending(index) {
+            tracing::warn!(%error, index, "generation publish deferred");
         }
     }
 
@@ -8035,7 +7386,7 @@ impl AppState {
     /// released once the caller stops writing. Subsequent inserts
     /// start a new active segment.
     pub fn refresh_index(&self, index: &str) -> Result<(), RefreshError> {
-        let mut store = self.catalog_write();
+        let mut store = self.commit_write(index);
         if let Some(data) = store.indices.get_mut(index) {
             data.finalize_terms_for_refresh()?;
         }
@@ -8073,50 +7424,25 @@ impl AppState {
     }
 
     pub fn index_document(&self, index: &str, id: &str, source: Value) {
-        self.bring_id_maps_to_heap(index);
-        let mut store = self.write_store_for([index]);
-
-        create_index_if_missing(
-            &mut store,
-            index,
-            IndexMapping::default(),
-            Value::Object(Default::default()),
-            BTreeMap::new(),
-        );
-        let data = store
-            .indices
-            .get_mut(index)
-            .expect("index must exist after implicit creation");
-        data.upsert_document(id, source);
-        drop(store);
-        self.invalidate_search_cache(index);
+        self.apply_document_writes(vec![DocumentWriteOperation::Index {
+            index: index.to_owned(),
+            id: id.to_owned(),
+            source,
+        }]);
         refresh_memory_gauges(self, index);
     }
 
     pub fn create_document(&self, index: &str, id: &str, source: Value) -> bool {
-        self.bring_id_maps_to_heap(index);
-        let mut store = self.write_store_for([index]);
-
-        create_index_if_missing(
-            &mut store,
-            index,
-            IndexMapping::default(),
-            Value::Object(Default::default()),
-            BTreeMap::new(),
-        );
-        let data = store
-            .indices
-            .get_mut(index)
-            .expect("index must exist after implicit creation");
-        if data.has_document(id) {
-            return false;
+        let results = self.apply_document_writes(vec![DocumentWriteOperation::Create {
+            index: index.to_owned(),
+            id: id.to_owned(),
+            source,
+        }]);
+        let created = matches!(results[..], [DocumentWriteResult::Applied { .. }]);
+        if created {
+            refresh_memory_gauges(self, index);
         }
-
-        data.upsert_document(id, source);
-        drop(store);
-        self.invalidate_search_cache(index);
-        refresh_memory_gauges(self, index);
-        true
+        created
     }
 
     pub fn set_mapping(&self, index: &str, mapping: IndexMapping) {
@@ -8179,13 +7505,10 @@ impl AppState {
     }
 
     pub fn delete_document(&self, index: &str, id: &str) {
-        self.bring_id_maps_to_heap(index);
-        let mut store = self.write_store_for([index]);
-        if let Some(data) = store.indices.get_mut(index) {
-            data.delete_document(id);
-        }
-        drop(store);
-        self.invalidate_search_cache(index);
+        self.apply_document_writes(vec![DocumentWriteOperation::Delete {
+            index: index.to_owned(),
+            id: id.to_owned(),
+        }]);
         refresh_memory_gauges(self, index);
     }
 
@@ -8222,715 +7545,6 @@ impl AppState {
         )
     }
 
-    fn apply_document_write_batch(
-        &self,
-        operations: Vec<(DocumentWriteOperation, Option<ConditionalWrite>)>,
-        mut generate_id: impl FnMut() -> String,
-    ) -> Vec<DocumentWriteResult> {
-        let mut has_generated_ids = false;
-        let mut written = BTreeMap::<String, bool>::new();
-        for (operation, _) in &operations {
-            let (index, auto_create) = match operation {
-                DocumentWriteOperation::Index { index, .. }
-                | DocumentWriteOperation::Create { index, .. } => (index, true),
-                // Elasticsearch auto-creates the target of an index, create
-                // or update write, never of a delete: `TransportUpdateAction`
-                // creates a missing index before it reads the document, so an
-                // update without an `upsert` still leaves the index behind
-                // when it then fails with `document_missing_exception`.
-                DocumentWriteOperation::Update { index, .. } => (index, true),
-                DocumentWriteOperation::Delete { index, .. } => (index, false),
-                DocumentWriteOperation::CreateWithGeneratedId { index, .. } => {
-                    has_generated_ids = true;
-                    (index, true)
-                }
-            };
-            if let Some(existing) = written.get_mut(index.as_str()) {
-                *existing |= auto_create;
-            } else {
-                written.insert(index.clone(), auto_create);
-            }
-        }
-        // Reserve explicit IDs even when their actions occur later in the batch.
-        // Later requests can still address a generated ID as any document ID.
-        let mut explicit_ids = HashMap::<String, HashSet<String>>::new();
-        if has_generated_ids {
-            for (operation, _) in &operations {
-                match operation {
-                    DocumentWriteOperation::Index { index, id, .. }
-                    | DocumentWriteOperation::Create { index, id, .. }
-                    | DocumentWriteOperation::Update { index, id, .. }
-                    | DocumentWriteOperation::Delete { index, id } => {
-                        explicit_ids
-                            .entry(index.clone())
-                            .or_default()
-                            .insert(id.clone());
-                    }
-                    DocumentWriteOperation::CreateWithGeneratedId { .. } => {}
-                }
-            }
-        }
-        for index in written.keys() {
-            self.bring_id_maps_to_heap(index);
-        }
-
-        // Bulk Lot C: snapshot each target index's `Arc<IndexMapping>` under a
-        // short read lock, then extract, classify, analyze, and JSON-serialize
-        // `index`/`create` items in parallel on rayon outside the write lock.
-        // Any `_update`, missing index, unknown field, analysis error, or live
-        // mapping Arc change falls back whole-batch to the sequential in-lock
-        // path below.
-        let mut prepared_batch =
-            self.try_prepare_batch(&operations, written.keys().map(String::as_str));
-
-        #[cfg(test)]
-        if prepared_batch.is_some() {
-            if let Some(hook) = &self.before_bulk_commit {
-                hook();
-            }
-        }
-
-        // Sources the prepared commit is done with: freeing thousands of JSON
-        // nodes waits for the lock to be released, like `prepared_batch`.
-        let mut discarded = Vec::with_capacity(operations.len());
-
-        let mut store = self.write_store_for(written.keys().map(String::as_str));
-        let lock_started = Instant::now();
-
-        let (touched, results) = match &mut prepared_batch {
-            Some(prepared_batch)
-                if prepared_batch.mappings.iter().all(|(index, snapshot)| {
-                    store
-                        .indices
-                        .get(index)
-                        .is_some_and(|data| Arc::ptr_eq(&data.mapping, snapshot))
-                }) =>
-            {
-                #[cfg(test)]
-                BULK_PARALLEL_PREPARE_COMMITS.with(|c| c.set(c.get() + 1));
-                Self::commit_prepared_batch(
-                    &mut store,
-                    operations,
-                    prepared_batch,
-                    explicit_ids,
-                    &mut generate_id,
-                    &mut discarded,
-                )
-            }
-            _ => {
-                #[cfg(test)]
-                BULK_IN_LOCK_FALLBACKS.with(|c| c.set(c.get() + 1));
-                Self::apply_document_write_batch_in_lock(
-                    &mut store,
-                    operations,
-                    written,
-                    explicit_ids,
-                    &mut generate_id,
-                )
-            }
-        };
-        drop(store);
-        WRITE_LOCK_HOLDS.record(lock_started.elapsed());
-        drop((prepared_batch, discarded));
-        for index in &touched {
-            self.invalidate_search_cache(index);
-            // Lot 1.6: skip `refresh_memory_gauges` between bulk
-            // chunks: the accounting walks the term dictionary. The
-            // gauges are refreshed at the next `/_surch/stats` query,
-            // the next `_refresh`, or any single-doc PUT/DELETE.
-            // None of these publishes the pending generation for them.
-        }
-
-        results
-    }
-
-    /// Bulk Lot C: off-lock parallel prepare for a batch whose targets all
-    /// exist and whose items are `index`/`create`/`delete` with every field
-    /// already present in the target index's snapshotted `Arc<IndexMapping>`.
-    /// Returns `None` to trigger whole-batch in-lock fallback.
-    fn try_prepare_batch<'a>(
-        &self,
-        operations: &[(DocumentWriteOperation, Option<ConditionalWrite>)],
-        target_indices: impl IntoIterator<Item = &'a str>,
-    ) -> Option<PreparedWriteBatch> {
-        if operations.is_empty() {
-            return None;
-        }
-        if operations
-            .iter()
-            .any(|(op, _)| matches!(op, DocumentWriteOperation::Update { .. }))
-        {
-            return None;
-        }
-        let mappings: BTreeMap<String, Arc<IndexMapping>> = {
-            let store = self
-                .store
-                .read()
-                .expect("in-memory API state lock should not be poisoned");
-            let mut map = BTreeMap::new();
-            for index in target_indices {
-                let data = store.indices.get(index)?;
-                map.insert(index.to_owned(), Arc::clone(&data.mapping));
-            }
-            map
-        };
-        // Fast pre-check before spawning rayon work: any unknown field forces
-        // whole-batch fallback so intra-batch `ensure_fields` stays sequential.
-        for (operation, _) in operations {
-            let (index, source) = match operation {
-                DocumentWriteOperation::Index { index, source, .. }
-                | DocumentWriteOperation::Create { index, source, .. }
-                | DocumentWriteOperation::CreateWithGeneratedId { index, source } => {
-                    (index, source)
-                }
-                DocumentWriteOperation::Delete { .. } => continue,
-                DocumentWriteOperation::Update { .. } => return None,
-            };
-            let mapping = mappings.get(index)?;
-            if let Some(object) = source.as_object() {
-                if !object.keys().all(|field| mapping.has_field(field)) {
-                    return None;
-                }
-            }
-        }
-        let trackers: BTreeMap<String, doc_values::OwnedKindTracker> = mappings
-            .iter()
-            .map(|(index, mapping)| (index.clone(), doc_values::OwnedKindTracker::new(mapping)))
-            .collect();
-        // Outer `None`: whole-batch fallback; inner `None`: a delete.
-        let prepared = operations
-            .par_iter()
-            .map(|(operation, _)| {
-                let (index, source) = match operation {
-                    DocumentWriteOperation::Index { index, source, .. }
-                    | DocumentWriteOperation::Create { index, source, .. }
-                    | DocumentWriteOperation::CreateWithGeneratedId { index, source } => {
-                        (index, source)
-                    }
-                    DocumentWriteOperation::Delete { .. } => {
-                        return Some(None);
-                    }
-                    DocumentWriteOperation::Update { .. } => return None,
-                };
-                let mapping = mappings.get(index)?;
-                let tracker = trackers.get(index)?;
-                let fields = indexed_fields_for_document(source, mapping);
-                let analyzed =
-                    surch_index::document_index::analyze_document(&fields, mapping).ok()?;
-                let kinds = tracker.classify_bits(source);
-                let serialized =
-                    serde_json::to_vec(source).expect("a validated _source serialises to JSON");
-                Some(Some((index, analyzed, PreparedWrite { kinds, serialized })))
-            })
-            .collect::<Option<Vec<_>>>()?;
-        let mut analyzed: BTreeMap<&str, Vec<_>> = BTreeMap::new();
-        let mut writes = Vec::with_capacity(prepared.len());
-        for (position, prepared) in (0..).zip(prepared) {
-            writes.push(prepared.map(|(index, document, write)| {
-                let documents = analyzed.entry(index.as_str()).or_default();
-                documents.push((position, document));
-                write
-            }));
-        }
-        let documents = analyzed
-            .into_iter()
-            .map(|(index, documents)| (index.to_owned(), AnalyzedBatch::new(documents)))
-            .collect();
-
-        Some(PreparedWriteBatch {
-            mappings,
-            trackers,
-            documents,
-            writes,
-        })
-    }
-
-    fn commit_prepared_batch(
-        store: &mut StoreWrite<'_>,
-        operations: Vec<(DocumentWriteOperation, Option<ConditionalWrite>)>,
-        prepared_batch: &mut PreparedWriteBatch,
-        explicit_ids: HashMap<String, HashSet<String>>,
-        generate_id: &mut impl FnMut() -> String,
-        discarded: &mut Vec<Value>,
-    ) -> (BTreeSet<String>, Vec<DocumentWriteResult>) {
-        /// What the batch wrote to one index.
-        #[derive(Default)]
-        struct Written {
-            /// Doc ids minted by the batch, ascending, each with the position
-            /// of its operation.
-            minted: Vec<(u32, usize)>,
-            /// Union of the value kinds of every document written, the ones a
-            /// later operation superseded included, matching
-            /// `apply_document_write_batch_in_lock` which classifies at
-            /// upsert time.
-            kinds: Vec<u8>,
-        }
-        impl Written {
-            /// The operation that minted `doc_id`, if it is in this batch.
-            fn position_of(&self, doc_id: u32) -> Option<usize> {
-                let found = self.minted.binary_search_by_key(&doc_id, |minted| minted.0);
-                found.ok().map(|at| self.minted[at].1)
-            }
-        }
-        let mut touched = BTreeSet::new();
-        let mut written_per_index: BTreeMap<String, Written> = BTreeMap::new();
-        // Doc id of every operation; [`NOT_INSERTED`] when it failed or a
-        // later one of the batch superseded it.
-        let mut doc_ids = vec![NOT_INSERTED; operations.len()];
-        let mut results = Vec::with_capacity(operations.len());
-        let PreparedWriteBatch {
-            mappings: _,
-            trackers,
-            documents,
-            writes,
-        } = prepared_batch;
-
-        for (position, (operation, condition)) in operations.into_iter().enumerate() {
-            let operation = match operation {
-                DocumentWriteOperation::CreateWithGeneratedId { index, source } => {
-                    let existing = store.indices.get(&index);
-                    let reserved = explicit_ids.get(&index);
-                    let id = loop {
-                        let candidate = generate_id();
-                        if !existing.is_some_and(|data| data.has_document(&candidate))
-                            && !reserved.is_some_and(|ids| ids.contains(&candidate))
-                        {
-                            break candidate;
-                        }
-                    };
-                    DocumentWriteOperation::Create { index, id, source }
-                }
-                operation => operation,
-            };
-            let create = matches!(operation, DocumentWriteOperation::Create { .. });
-            let (index, id) = match operation {
-                DocumentWriteOperation::Index { index, id, source }
-                | DocumentWriteOperation::Create { index, id, source } => {
-                    discarded.push(source);
-                    (index, id)
-                }
-                DocumentWriteOperation::Delete { index, id } => {
-                    let Some(data) = store.indices.get_mut(&index) else {
-                        results.push(DocumentWriteResult::Failed {
-                            index,
-                            id,
-                            error: DocumentWriteError::IndexMissing,
-                        });
-                        continue;
-                    };
-                    let existing = data.resolve_uid(&id);
-                    if let Some(condition) = condition {
-                        let current = existing.map(|doc_id| data.revision_for(doc_id));
-                        if !condition.is_satisfied_by(current) {
-                            results.push(DocumentWriteResult::Failed {
-                                index,
-                                id,
-                                error: DocumentWriteError::SequenceConflict {
-                                    required: condition,
-                                    current,
-                                },
-                            });
-                            continue;
-                        }
-                    }
-                    let revision = data.sequence_delete(&id, existing);
-                    let outcome = if let Some(doc_id) = existing {
-                        touch(&mut touched, &index);
-                        let superseded = written_per_index
-                            .get(&index)
-                            .and_then(|written| written.position_of(doc_id));
-                        if let Some(superseded) = superseded {
-                            doc_ids[superseded] = NOT_INSERTED;
-                        }
-                        DocumentWriteOutcome::Deleted
-                    } else {
-                        DocumentWriteOutcome::NotFound
-                    };
-                    results.push(DocumentWriteResult::Applied {
-                        index,
-                        id,
-                        outcome,
-                        revision,
-                    });
-                    continue;
-                }
-                DocumentWriteOperation::Update { .. }
-                | DocumentWriteOperation::CreateWithGeneratedId { .. } => {
-                    unreachable!("prepared batches contain only index/create/delete")
-                }
-            };
-            let PreparedWrite { kinds, serialized } = writes[position]
-                .as_ref()
-                .expect("a write operation has a prepared payload");
-            let Some(data) = store.indices.get_mut(&index) else {
-                results.push(DocumentWriteResult::Failed {
-                    index,
-                    id,
-                    error: DocumentWriteError::IndexMissing,
-                });
-                continue;
-            };
-            let existing = data.resolve_uid(&id);
-            if let Some(condition) = condition {
-                let current = existing.map(|doc_id| data.revision_for(doc_id));
-                if !condition.is_satisfied_by(current) {
-                    results.push(DocumentWriteResult::Failed {
-                        index,
-                        id,
-                        error: DocumentWriteError::SequenceConflict {
-                            required: condition,
-                            current,
-                        },
-                    });
-                    continue;
-                }
-            }
-            if let (true, Some(doc_id)) = (create, existing) {
-                let version = data.revision_for(doc_id).version;
-                results.push(DocumentWriteResult::Failed {
-                    index,
-                    id,
-                    error: DocumentWriteError::VersionConflict { version },
-                });
-                continue;
-            }
-            let (doc_id, revision) =
-                data.upsert_document_deferred_serialized(&id, serialized, existing);
-            touch(&mut touched, &index);
-            if !written_per_index.contains_key(&index) {
-                written_per_index.insert(index.clone(), Written::default());
-            }
-            let written = written_per_index.get_mut(&index).expect("inserted above");
-            let outcome = if let Some(old_doc_id) = existing {
-                if let Some(superseded) = written.position_of(old_doc_id) {
-                    doc_ids[superseded] = NOT_INSERTED;
-                }
-                DocumentWriteOutcome::Updated
-            } else {
-                DocumentWriteOutcome::Created
-            };
-            doc_ids[position] = doc_id;
-            written.minted.push((doc_id, position));
-            if written.kinds.is_empty() {
-                written.kinds.clone_from(kinds);
-            } else {
-                for (all, bits) in written.kinds.iter_mut().zip(kinds) {
-                    *all |= bits;
-                }
-            }
-            results.push(DocumentWriteResult::Applied {
-                index,
-                id,
-                outcome,
-                revision,
-            });
-        }
-
-        // Lot M2: tombstones against pre-batch documents were recorded in the
-        // id layer at sequencing time and are applied to the published index
-        // at publish.
-        for (index, written) in written_per_index {
-            let (Some(data), Some(batch)) =
-                (store.indices.get_mut(&index), documents.get_mut(&index))
-            else {
-                continue;
-            };
-            let live = |&(_, position): &(u32, usize)| doc_ids[position] != NOT_INSERTED;
-            if !written.minted.iter().any(live) {
-                continue;
-            }
-            let value_kinds = trackers
-                .get(&index)
-                .filter(|tracker| !tracker.is_empty())
-                .map(|tracker| {
-                    let mut value_kinds = (*data.value_kinds).clone();
-                    tracker.merge_bits(&mut value_kinds, &written.kinds);
-                    value_kinds
-                });
-            if let Err(error) = data.append_analyzed_batch(batch, &doc_ids, value_kinds) {
-                tracing::warn!(%index, %error, "bulk compaction deferred");
-            }
-        }
-
-        (touched, results)
-    }
-
-    fn apply_document_write_batch_in_lock(
-        store: &mut StoreWrite<'_>,
-        operations: Vec<(DocumentWriteOperation, Option<ConditionalWrite>)>,
-        written: BTreeMap<String, bool>,
-        explicit_ids: HashMap<String, HashSet<String>>,
-        generate_id: &mut impl FnMut() -> String,
-    ) -> (BTreeSet<String>, Vec<DocumentWriteResult>) {
-        // Elasticsearch creates the batch's write targets before dispatching
-        // items. A delete alone cannot create an index, but a delete preceding
-        // an index/create (or an upserting update) in that same index gets a
-        // shard sequence.
-        for (index, auto_create) in written {
-            if auto_create {
-                create_index_if_missing(
-                    store,
-                    &index,
-                    IndexMapping::default(),
-                    Value::Object(Default::default()),
-                    BTreeMap::new(),
-                );
-            }
-        }
-        let mut touched = BTreeSet::new();
-        struct PreparedBatchDocs {
-            documents: Vec<(u32, Vec<(String, String)>)>,
-            /// Doc ids minted during this batch so intra-batch overwrites/
-            /// deletes drop superseded entries before tokenization without
-            /// tombstoning ids that were never indexed.
-            minted: HashSet<u32>,
-            superseded: HashSet<u32>,
-            value_kinds: Option<doc_values::FieldValueKinds>,
-            tracker: Option<doc_values::OwnedKindTracker>,
-        }
-        // Bulk Lot B: overwrites and deletes record tombstones against
-        // previously-indexed doc_ids and skip tokenization for doc_ids
-        // superseded within the same batch. `rebuild_index()` is never called
-        // from CRUD write paths (only `set_mapping`).
-        let mut prepared_per_index: BTreeMap<String, PreparedBatchDocs> = BTreeMap::new();
-        let mut results = Vec::with_capacity(operations.len());
-
-        for (operation, condition) in operations {
-            let operation = match operation {
-                DocumentWriteOperation::CreateWithGeneratedId { index, source } => {
-                    let existing = store.indices.get(&index);
-                    let reserved = explicit_ids.get(&index);
-                    // Check and insert under the same write lock as explicit writes.
-                    let id = loop {
-                        let candidate = generate_id();
-                        if !existing.is_some_and(|data| data.has_document(&candidate))
-                            && !reserved.is_some_and(|ids| ids.contains(&candidate))
-                        {
-                            break candidate;
-                        }
-                    };
-                    DocumentWriteOperation::Create { index, id, source }
-                }
-                operation => operation,
-            };
-            let create = matches!(operation, DocumentWriteOperation::Create { .. });
-            let (index, id, source, change) = match operation {
-                DocumentWriteOperation::Index { index, id, source }
-                | DocumentWriteOperation::Create { index, id, source } => (index, id, source, None),
-                DocumentWriteOperation::Update { index, id, change } => {
-                    (index, id, Value::Null, Some(change))
-                }
-                DocumentWriteOperation::Delete { index, id } => {
-                    let Some(data) = store.indices.get_mut(&index) else {
-                        results.push(DocumentWriteResult::Failed {
-                            index,
-                            id,
-                            error: DocumentWriteError::IndexMissing,
-                        });
-                        continue;
-                    };
-                    let existing = data.resolve_uid(&id);
-                    // A conditional delete never creates an index, and a
-                    // missing document cannot satisfy a condition: it is the
-                    // conflict's current state, not a `not_found` delete.
-                    if let Some(condition) = condition {
-                        let current = existing.map(|doc_id| data.revision_for(doc_id));
-                        if !condition.is_satisfied_by(current) {
-                            results.push(DocumentWriteResult::Failed {
-                                index,
-                                id,
-                                error: DocumentWriteError::SequenceConflict {
-                                    required: condition,
-                                    current,
-                                },
-                            });
-                            continue;
-                        }
-                    }
-                    let revision = data.sequence_delete(&id, existing);
-                    let outcome = if let Some(doc_id) = existing {
-                        touched.insert(index.clone());
-                        let prepared =
-                            prepared_per_index.entry(index.clone()).or_insert_with(|| {
-                                PreparedBatchDocs {
-                                    documents: Vec::new(),
-                                    minted: HashSet::new(),
-                                    superseded: HashSet::new(),
-                                    value_kinds: None,
-                                    tracker: None,
-                                }
-                            });
-                        if prepared.minted.remove(&doc_id) {
-                            // Minted and deleted inside this batch: never
-                            // entered DocumentIndex, so skip tokenization and
-                            // do not tombstone.
-                            prepared.superseded.insert(doc_id);
-                        }
-                        DocumentWriteOutcome::Deleted
-                    } else {
-                        DocumentWriteOutcome::NotFound
-                    };
-                    results.push(DocumentWriteResult::Applied {
-                        index,
-                        id,
-                        outcome,
-                        revision,
-                    });
-                    continue;
-                }
-                DocumentWriteOperation::CreateWithGeneratedId { .. } => {
-                    unreachable!("generated IDs are assigned before dispatch")
-                }
-            };
-            let Some(data) = store.indices.get_mut(&index) else {
-                // Every index/create/update target was created above, and the
-                // delete path answered for its own missing index, so this only
-                // trips if the target vanished under the write lock: fail the
-                // item closed instead of unwrapping.
-                results.push(DocumentWriteResult::Failed {
-                    index,
-                    id,
-                    error: DocumentWriteError::IndexMissing,
-                });
-                continue;
-            };
-            let existing = data.resolve_uid(&id);
-            if let Some(condition) = condition {
-                let current = existing.map(|doc_id| data.revision_for(doc_id));
-                // `_update` reads the document before it writes, so a missing
-                // target keeps its own `document_missing_exception` (or its
-                // upsert) below; every other write compares here, and a
-                // missing document is then the conflict's current state.
-                if (change.is_none() || current.is_some()) && !condition.is_satisfied_by(current) {
-                    results.push(DocumentWriteResult::Failed {
-                        index,
-                        id,
-                        error: DocumentWriteError::SequenceConflict {
-                            required: condition,
-                            current,
-                        },
-                    });
-                    continue;
-                }
-            }
-            if let (true, Some(doc_id)) = (create, existing) {
-                let version = data.revision_for(doc_id).version;
-                results.push(DocumentWriteResult::Failed {
-                    index,
-                    id,
-                    error: DocumentWriteError::VersionConflict { version },
-                });
-                continue;
-            }
-            let source = if let Some(change) = change {
-                if let Some(doc_id) = existing {
-                    let blob = data
-                        .blob_for_doc_id(doc_id)
-                        .expect("a live document has a source");
-                    let Value::Object(mut merged) = parse_source_blob(&blob, &data.source_store)
-                    else {
-                        unreachable!("document sources are JSON objects");
-                    };
-                    let changed = merge_document_fields(&mut merged, change.doc);
-                    if change.detect_noop && !changed {
-                        let revision = data.revision_for(doc_id);
-                        results.push(DocumentWriteResult::Applied {
-                            index,
-                            id,
-                            outcome: DocumentWriteOutcome::Noop,
-                            revision,
-                        });
-                        continue;
-                    }
-                    Value::Object(merged)
-                } else if let Some(upsert) = change.upsert {
-                    Value::Object(upsert)
-                } else {
-                    results.push(DocumentWriteResult::Failed {
-                        index,
-                        id,
-                        error: DocumentWriteError::DocumentMissing,
-                    });
-                    continue;
-                }
-            } else {
-                source
-            };
-            let (doc_id, revision) = data.upsert_document_deferred(&id, &source, existing);
-            touched.insert(index.clone());
-            let prepared =
-                prepared_per_index
-                    .entry(index.clone())
-                    .or_insert_with(|| PreparedBatchDocs {
-                        documents: Vec::new(),
-                        minted: HashSet::new(),
-                        superseded: HashSet::new(),
-                        value_kinds: None,
-                        tracker: None,
-                    });
-            let outcome = if let Some(old_doc_id) = existing {
-                if prepared.minted.remove(&old_doc_id) {
-                    // Superseded inside this batch: never entered DocumentIndex.
-                    prepared.superseded.insert(old_doc_id);
-                }
-                DocumentWriteOutcome::Updated
-            } else {
-                DocumentWriteOutcome::Created
-            };
-            let field_count = data.mapping.fields().count();
-            if prepared
-                .tracker
-                .as_ref()
-                .is_none_or(|t| !t.matches_field_count(field_count))
-            {
-                let tracker = doc_values::OwnedKindTracker::new(&data.mapping);
-                if !tracker.is_empty() && prepared.value_kinds.is_none() {
-                    prepared.value_kinds = Some((*data.value_kinds).clone());
-                }
-                prepared.tracker = Some(tracker);
-            }
-            if let (Some(tracker), Some(value_kinds)) =
-                (prepared.tracker.as_ref(), prepared.value_kinds.as_mut())
-            {
-                tracker.classify_into(&source, value_kinds);
-            }
-            let fields = indexed_fields_for_document(&source, &data.mapping);
-            prepared.documents.push((doc_id, fields));
-            prepared.minted.insert(doc_id);
-            results.push(DocumentWriteResult::Applied {
-                index,
-                id,
-                outcome,
-                revision,
-            });
-        }
-
-        for index in &touched {
-            if let Some(data) = store.indices.get_mut(index) {
-                if let Some(mut prepared) = prepared_per_index.remove(index) {
-                    // Lot M2: tombstones were recorded in the id layer at
-                    // sequencing time; publish applies them.
-                    if !prepared.superseded.is_empty() {
-                        prepared
-                            .documents
-                            .retain(|(doc_id, _)| !prepared.superseded.contains(doc_id));
-                    }
-                    if !prepared.documents.is_empty() {
-                        if let Err(error) =
-                            data.append_prepared_to_index(prepared.documents, prepared.value_kinds)
-                        {
-                            // The inserts are live in their original segments.
-                            // Report the failed compaction separately from writes.
-                            tracing::warn!(%index, %error, "bulk compaction deferred");
-                        }
-                    }
-                }
-            }
-        }
-
-        (touched, results)
-    }
-
     pub fn count(&self, index: &str) -> u64 {
         let store = self
             .store
@@ -8939,7 +7553,7 @@ impl AppState {
         store
             .indices
             .get(index)
-            .map_or(0, |index| u64::from(index.live_count))
+            .map_or(0, |index| u64::from(index.writer.live_count()))
     }
 
     pub fn mapping(&self, index: &str) -> Option<Value> {
@@ -9272,7 +7886,10 @@ impl AppState {
         &self,
         actions: &[AliasActionOp],
     ) -> Result<Vec<String>, AliasActionError> {
-        let mut store = self.catalog_write();
+        let mut store = self.admin_write(actions.iter().filter_map(|action| match action {
+            AliasActionOp::RemoveIndex { index } => Some(index.as_str()),
+            AliasActionOp::Add { .. } | AliasActionOp::Remove { .. } => None,
+        }));
         for action in actions {
             match action {
                 AliasActionOp::Add { index, .. } | AliasActionOp::RemoveIndex { index } => {
@@ -9330,7 +7947,9 @@ impl AppState {
         }
         store.aliases = aliases;
         for index in &deleted {
-            store.indices.remove(index);
+            if let Some(data) = store.indices.remove(index) {
+                data.writer.close();
+            }
         }
         drop(store);
         for index in &deleted {
@@ -9507,14 +8126,8 @@ impl AppState {
     }
 
     pub fn get_document(&self, index: &str, id: &str) -> Option<Value> {
-        let store = self
-            .store
-            .read()
-            .expect("in-memory API state lock should not be poisoned");
-        store
-            .indices
-            .get(index)
-            .and_then(|data| data.parsed_source(id).map(|source| (*source).clone()))
+        self.get_document_with_revision(index, id)
+            .map(|(source, _)| source)
     }
 
     pub(crate) fn get_document_with_revision(
@@ -9522,17 +8135,8 @@ impl AppState {
         index: &str,
         id: &str,
     ) -> Option<(Value, DocumentRevision)> {
-        let store = self
-            .store
-            .read()
-            .expect("in-memory API state lock should not be poisoned");
-        let data = store.indices.get(index)?;
-        let doc_id = data.resolve_uid(id)?;
-        let blob = data.blob_for_doc_id(doc_id)?;
-        Some((
-            parse_source_blob(&blob, &data.source_store),
-            data.revision_for(doc_id),
-        ))
+        let found = self.realtime_documents(index, &[id])?.pop()??;
+        Some((found.source, found.revision))
     }
 
     /// Lot C `C2` : ordre d'iteration change de l'ordre lexicographique
@@ -9545,6 +8149,7 @@ impl AppState {
     /// explicite (ordre Lucene interne par segment, PAS un tri sur
     /// `_id`) — a reverifier neanmoins via le gate oracle.
     pub fn documents(&self, index: &str) -> Vec<StoredDocument> {
+        self.ensure_terms_ready(index);
         let store = self
             .store
             .read()
@@ -9575,7 +8180,11 @@ impl AppState {
     /// not exist. Avoids the O(N) clone that `documents(index).len()`
     /// would incur — the `match_all` hot path uses this to compute
     /// `total` without materialising every `_source`.
+    ///
+    /// Counts the published view, like the hits it goes with
+    /// ([`Self::count`] is the realtime one).
     pub fn document_count(&self, index: &str) -> u64 {
+        self.ensure_terms_ready(index);
         let store = self
             .store
             .read()
@@ -9603,6 +8212,7 @@ impl AppState {
         if size == 0 {
             return Vec::new();
         }
+        self.ensure_terms_ready(index);
         let store = self
             .store
             .read()
@@ -9631,20 +8241,15 @@ impl AppState {
     }
 
     pub fn documents_by_ids(&self, index: &str, ids: &[String]) -> Vec<StoredDocument> {
-        let store = self
-            .store
-            .read()
-            .expect("in-memory API state lock should not be poisoned");
-        let Some(data) = store.indices.get(index) else {
-            return Vec::new();
-        };
-
+        let wanted: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let found = self.realtime_documents(index, &wanted).unwrap_or_default();
         ids.iter()
-            .filter_map(|id| {
-                data.parsed_source(id).map(|source| StoredDocument {
+            .zip(found)
+            .filter_map(|(id, found)| {
+                Some(StoredDocument {
                     index: index.to_owned(),
                     id: id.clone(),
-                    source,
+                    source: Arc::new(found?.source),
                 })
             })
             .collect()
@@ -11362,7 +9967,10 @@ impl AppState {
         })
     }
 
+    /// Internal ids of `public_ids` in the published view, the one searches
+    /// read.
     pub fn internal_doc_ids(&self, index: &str, public_ids: &[&str]) -> Vec<Option<u32>> {
+        self.ensure_terms_ready(index);
         let store = self
             .store
             .read()
@@ -11370,7 +9978,10 @@ impl AppState {
         let Some(data) = store.indices.get(index) else {
             return vec![None; public_ids.len()];
         };
-        public_ids.iter().map(|id| data.resolve_uid(id)).collect()
+        public_ids
+            .iter()
+            .map(|id| data.layered().resolve_uid(id))
+            .collect()
     }
 
     /// Optimisation #7 + #8: run `f` against a single scoped read guard.
@@ -11430,49 +10041,56 @@ impl AppState {
     /// dictionary was observed materialised UNDER the very read guard `f`
     /// reads through.
     ///
-    /// [`Self::ensure_terms_ready`] alone does not make a
-    /// dictionary-dependent read exact: it materialises BEFORE the read
-    /// guard is taken, and a write landing in between (a delete or an
-    /// update — both `rebuild_index()` the index) EMPTIES the dictionary
-    /// and leaves its rebuild deferred (`terms_dirty`). The read then walks
-    /// an empty dictionary and answers 0 for a prefix whose documents exist
-    /// before and after the write. So the pair is tied together here: no
-    /// writer can run while the guard is held (writers take the write guard
-    /// first), hence a dictionary seen clean under this guard is exactly the
-    /// one `f` reads. When the guard shows `terms_dirty`, the write landed
-    /// after the materialisation: the guard is released, the dictionary
-    /// re-materialised, and the read retried — at most
-    /// [`TERMS_READY_RETRY_BOUND`] rounds, each one short.
+    /// [`Self::ensure_terms_ready`] alone does not tie the two together: it
+    /// publishes BEFORE the read guard is taken, and a write can be
+    /// acknowledged in between. The published view stays consistent (it is the
+    /// state after some prefix of the writes), but it misses a write that was
+    /// complete before the read. The guard is then released, that write
+    /// published, and the read retried — at most
+    /// [`TERMS_READY_RETRY_BOUND`] rounds.
+    ///
+    /// Only the window between the publish and the guard counts. Writes
+    /// acknowledged while the publish itself ran overlap the read, and with
+    /// writers always busy there are always some: retrying on them would
+    /// decline every read under load. For the same reason a guard that is not
+    /// free at once restarts the window instead of consuming a round.
     ///
     /// `None` means every round lost that race. The caller must then take
-    /// its own non-dictionary path (or fail) rather than read a dictionary a
-    /// concurrent write no longer holds — the point of this helper is to
-    /// never answer a number or a set that the live writes contradict.
+    /// its own non-dictionary path (or fail).
     pub(crate) fn with_materialized_terms_reader<R>(
         &self,
         index: &str,
         f: impl FnOnce(Option<IndexReader<'_>>) -> R,
     ) -> Option<R> {
+        let acknowledged = |store: &MemoryStore| {
+            let data = store.indices.get(index);
+            data.map(|data| data.writer.acknowledged())
+        };
         for _ in 0..TERMS_READY_RETRY_BOUND {
-            // May write-lock: MUST stay outside the read guard (the lock is
-            // non-reentrant and writer-preferring).
+            // Takes the write lock: MUST stay outside the read guard (the
+            // lock is non-reentrant and writer-preferring).
             self.ensure_terms_ready(index);
+            let mut before = acknowledged(&self.store.read().expect("state lock"));
             // Round-7 P1 test hook: an unrelated write lands in exactly the
             // window this loop closes (no lock is held here).
             #[cfg(test)]
             self.run_terms_ready_transition_for_test(index);
-            let store = self
-                .store
-                .read()
-                .expect("in-memory API state lock should not be poisoned");
-            if store.indices.get(index).is_some_and(|data| {
-                // Lot M2: the stale window is a write sequenced after the
-                // publish above — the published dictionary lags the
-                // realtime state (`terms_dirty` is kept for direct
-                // `DocumentIndex` users; the published index itself is
-                // never dirty). Drop the guard and publish again.
-                data.index.terms_dirty() || !data.generation_is_empty()
-            }) {
+            let store = match self.store.try_read() {
+                Ok(store) => store,
+                Err(_) => {
+                    let store = self
+                        .store
+                        .read()
+                        .expect("in-memory API state lock should not be poisoned");
+                    before = acknowledged(&store);
+                    store
+                }
+            };
+            let dirty = store
+                .indices
+                .get(index)
+                .is_some_and(|data| data.index.terms_dirty());
+            if dirty || acknowledged(&store) != before {
                 drop(store);
                 continue;
             }
@@ -11536,21 +10154,26 @@ impl AppState {
     /// postings count as builder bytes: refreshing gauges after a single
     /// document write must not cost a segment. `None` for an unknown index.
     pub(crate) fn index_gauge_snapshot(&self, index: &str) -> Option<IndexGaugeSnapshot> {
+        let pending_bytes = self.writer_of(index)?.pending_bytes();
         let store = self
             .store
             .read()
             .expect("in-memory API state lock should not be poisoned");
         let data = store.indices.get(index)?;
         let mut usage = Self::memory_usage_of(data);
-        usage.postings_builder_bytes += data.current.slot.memory_bytes();
+        usage.postings_builder_bytes += pending_bytes;
         let (state_docs_overhead, state_id_maps) = Self::state_memory_bytes_of(data);
+        let (disk_segment_bytes, disk_segment_peak_bytes) = {
+            let source = data.writer.source();
+            (source.bytes_written(), source.peak_bytes_written())
+        };
         Some(IndexGaugeSnapshot {
             usage,
-            doc_count: u64::from(data.live_count),
+            doc_count: u64::from(data.writer.live_count()),
             state_docs_overhead,
             state_id_maps,
-            disk_segment_bytes: data.source_store.bytes_written(),
-            disk_segment_peak_bytes: data.source_store.peak_bytes_written(),
+            disk_segment_bytes,
+            disk_segment_peak_bytes,
             disk_postings_bytes: data.index.postings_segment_bytes(),
             disk_postings_skipped_terms: data.index.postings_segment_skipped_terms(),
             disk_subfield_values_bytes: data.index.subfield_segment_bytes(),
@@ -11659,31 +10282,20 @@ impl AppState {
         // `densify_append_only` tranches — see `DenseIdMaps`'s doc
         // comment. `.capacity()` is the honest resident-bytes measure.
         let (dense_documents_bytes, dense_reverse_bytes) = data.dense.reverse_bytes();
-        // Lot M2: layer document slots (published layers + current
-        // generation) — `Vec<Option<SourceBlob>>` per minted doc id.
+        // Lot M2: layer document slots, `Vec<Option<SourceBlob>>` per minted
+        // doc id: the published layers, plus at most one per pending operation.
         let layer_documents: u64 = data
             .published_layers
             .iter()
             .map(|layer| layer.documents.len() as u64)
             .sum::<u64>()
-            + data
-                .current
-                .builder
-                .next_doc_id()
-                .saturating_sub(data.current.builder.doc_base()) as u64;
+            + data.pending_ops();
         let dirty_documents_bytes = layer_documents.saturating_mul(source_blob_slot);
         let documents_overhead = dense_documents_bytes.saturating_add(dirty_documents_bytes);
 
-        let dense_forward_bytes = data
-            .dense
-            .forward
-            .as_ref()
-            .map_or(0, |map| map.as_fst().as_bytes().len() as u64)
-            + data
-                .dense
-                .disk
-                .as_ref()
-                .map_or(0, IdMapRegions::forward_bytes);
+        let disk = data.dense.disk.as_deref();
+        let dense_forward_bytes =
+            data.dense.forward.bytes() + disk.map_or(0, IdMapRegions::forward_bytes);
         // Lot M2: layer forward maps carry the uid bytes (keys);
         // reverse vecs and the dead bitset are priced per slot/word.
         let forward_dirty_bytes: u64 = data
@@ -11721,7 +10333,7 @@ impl AppState {
         store
             .indices
             .get(index)
-            .map(|data| data.source_store.bytes_written())
+            .map(|data| data.writer.source().bytes_written())
     }
 
     /// Pic on-disk depuis la creation du segment (jamais reset par la
@@ -11735,7 +10347,7 @@ impl AppState {
         store
             .indices
             .get(index)
-            .map(|data| data.source_store.peak_bytes_written())
+            .map(|data| data.writer.source().peak_bytes_written())
     }
 
     /// Lot C `C1a-batché` : taille on-disk du segment FoR postings SHADOW
@@ -11837,27 +10449,24 @@ impl AppState {
         store
             .indices
             .get(index)
-            .map(|data| u64::from(data.live_count))
+            .map(|data| u64::from(data.writer.live_count()))
     }
 
     /// Whether a document of `index` holds an indexed value for `field`
     /// (its field statistics count a document), the analogue of ES's
     /// `PointValues.getMinPackedValue != null` for a `date` field.
     pub fn index_field_has_values(&self, index: &str, field: &str) -> bool {
-        // Lot M2: the request validation that asks runs before the search
-        // publishes, so the pending generation is read with the published
-        // index, under one guard. Publishing first would leave a window for a
-        // write between the publish and the guard.
+        // The request validation that asks runs before the search publishes:
+        // every write acknowledged before the request must count.
+        self.ensure_terms_ready(index);
         let store = self
             .store
             .read()
             .expect("in-memory API state lock should not be poisoned");
         store.indices.get(index).is_some_and(|data| {
-            data.current.slot.field_has_values(field)
-                || data
-                    .index
-                    .field_stats_aggregated(field)
-                    .is_some_and(|stats| stats.doc_count > 0)
+            data.index
+                .field_stats_aggregated(field)
+                .is_some_and(|stats| stats.doc_count > 0)
         })
     }
 
@@ -11974,7 +10583,8 @@ impl InMemoryIndex {
                 PersistError::corrupt(data_dir.index_dir(name), error.to_string())
             })?;
         }
-        self.source_store.flush_pending_block();
+        self.writer.source_mut().flush_pending_block();
+        self.source_store = self.writer.source().pin();
         let mut state = match self.persist.take() {
             Some(state) => state,
             None => {
@@ -11986,11 +10596,11 @@ impl InMemoryIndex {
         };
         // A commit releases the versions of the deleted documents whose
         // retention window has passed instead of waiting for the next write.
-        self.write_history.purge_expired_deletes_at_commit();
+        self.writer.history_mut().purge_expired_deletes_at_commit();
         let result = self.persist_generation(&mut state, name);
         self.persist = Some(state);
         if result.is_ok() {
-            self.committed_next_seq_no = self.write_history.next_seq_no;
+            self.committed_next_seq_no = self.published_next_seq_no;
         }
         result
     }
@@ -12017,10 +10627,8 @@ impl InMemoryIndex {
                 .try_exists()
                 .map_err(|error| PersistError::io(&source_target, error))?
         {
-            self.source_store
-                .segment
-                .trim_and_sync()
-                .map_err(|error| PersistError::io(self.source_store.segment.path(), error))?;
+            let trimmed = self.writer.source_mut().segment.trim_and_sync();
+            trimmed.map_err(|error| PersistError::io(self.source_store.segment.path(), error))?;
             sync_source_file(
                 self.source_store.segment.path(),
                 &source_target,
@@ -12105,12 +10713,19 @@ impl InMemoryIndex {
             ),
             None => None,
         };
+        let single = self.dense.forward.single();
+        let single = single.map_err(|error| {
+            PersistError::corrupt(std::path::Path::new("id maps"), error.to_string())
+        })?;
         let (forward, reverse_uids, reverse_offsets, documents) = match &read_back {
-            Some((forward, uids, offsets, documents)) => {
-                (forward.as_ref(), &uids[..], &offsets[..], &documents[..])
-            }
+            Some((forward, uids, offsets, documents)) => (
+                forward.as_ref().map(|map| map.as_fst().as_bytes()),
+                &uids[..],
+                &offsets[..],
+                &documents[..],
+            ),
             None => (
-                self.dense.forward.as_ref(),
+                single.as_ref().map(|tier| tier.as_bytes()),
                 &self.dense.tail.reverse_uids[..],
                 &self.dense.tail.reverse_offsets[..],
                 &self.dense.tail.documents[..],
@@ -12119,7 +10734,7 @@ impl InMemoryIndex {
         match forward {
             Some(map) => {
                 out.put_u8(1)?;
-                out.put_bytes(map.as_fst().as_bytes())?;
+                out.put_bytes(map)?;
             }
             None => out.put_u8(0)?,
         }
@@ -12162,7 +10777,8 @@ impl InMemoryIndex {
         put_json(out, &self.settings)?;
         out.put_u32(self.next_doc_id)?;
         out.put_u32(self.live_count)?;
-        out.put_u64s(&self.source_store.blocks)?;
+        debug_assert_eq!(self.source_store.unwritten_blocks(), 0);
+        out.put_u64s(&self.source_store.blocks.to_vec())?;
         self.index.encode_index_state(out)?;
         // MVP L1c (`META` format 3): per-field value kinds.
         out.put_u8(u8::from(self.value_kinds.is_unknown()))?;
@@ -12173,7 +10789,7 @@ impl InMemoryIndex {
             out.put_u8(*bits)?;
         }
         if version >= META_FORMAT_VERSION {
-            self.write_history.encode(out)?;
+            self.writer.history().encode(out)?;
         }
         Ok(())
     }
@@ -12216,7 +10832,7 @@ impl InMemoryIndex {
         // in this meta file, read per query.
         let meta_path = dir.join(&manifest.meta.name);
         let prefix_file = prefix_disk_enabled().then_some(meta_path.as_path());
-        let (index, segment_cache) =
+        let (document_index, segment_cache) =
             DocumentIndex::open_persisted_with(dir, &manifest.segments, &mut meta, prefix_file)?;
         let value_kinds = if has_kinds {
             let unknown = meta.get_u8()? != 0;
@@ -12265,7 +10881,7 @@ impl InMemoryIndex {
         tracing::info!(
             target: "surch_api",
             dir = %dir.display(),
-            prefix_postings_on_disk = index.prefix_postings_on_disk(),
+            prefix_postings_on_disk = document_index.prefix_postings_on_disk(),
             id_maps_on_disk = decoded.maps.disk.is_some(),
             "index reopened"
         );
@@ -12310,28 +10926,17 @@ impl InMemoryIndex {
             source_len: manifest.source_len,
             source_chunks: manifest.source_chunks.clone(),
         };
-        let index = InMemoryIndex {
-            dense: Arc::new(dense),
-            live_count,
-            source_store,
-            next_doc_id,
-            committed_next_seq_no: write_history.next_seq_no,
-            write_history,
-            mapping: mapping.into(),
-            settings: settings.into(),
-            index: index.into(),
-            // Same state a `_refresh` leaves behind: the next write takes
-            // the `rebuild_index()` path exactly as it would in-process.
-            terms_finalized: true,
-            dense_epoch: 0,
-            persist: Some(state),
-            value_kinds: value_kinds.into(),
-            // Lot M2: the writer re-seeds its first generation above
-            // every persisted doc id (everything unpublished at the
-            // crash is gone, exactly as the old overlay state was).
-            current: PendingGeneration::new(0, next_doc_id),
-            ..InMemoryIndex::default()
-        };
+        let mut index = InMemoryIndex::from_parts(source_store, write_history, live_count);
+        index.dense = Arc::new(dense);
+        index.next_doc_id = next_doc_id;
+        index.committed_next_seq_no = index.published_next_seq_no;
+        index.mapping = mapping.into();
+        index.settings = settings.into();
+        index.index = Arc::new(document_index);
+        // Same state a `_refresh` leaves behind.
+        index.terms_finalized = true;
+        index.persist = Some(state);
+        index.value_kinds = value_kinds.into();
         Ok((manifest.name, index))
     }
 }
@@ -12342,6 +10947,8 @@ pub enum RefreshError {
     IdMaps,
     #[error("segment merge aborted: {0}")]
     Merge(#[from] MergeError),
+    #[error("a generation of this index is being sealed or published")]
+    Busy,
     #[error("index persistence failed")]
     Persist(#[from] PersistError),
 }
@@ -12469,18 +11076,14 @@ impl AppState {
                 .indices
                 .iter()
                 .filter(|(_, data)| {
-                    data.live_count <= max_docs
-                        && (!data.generation_is_empty()
-                            || data.write_history.next_seq_no != data.committed_next_seq_no)
+                    data.writer.live_count() <= max_docs
+                        && data.writer.next_seq_no() != data.committed_next_seq_no
                 })
                 .map(|(name, data)| {
-                    (
-                        name.clone(),
-                        // Lot M2: fingerprint on the SEQUENCER's next
-                        // sequence number — unpublished operations do
-                        // not move the published history yet.
-                        (data.sequencer_next_seq_no(), data.live_count),
-                    )
+                    // The writer's counters: unpublished operations do not
+                    // move the published view yet.
+                    let fingerprint = (data.writer.next_seq_no(), data.writer.live_count());
+                    (name.clone(), fingerprint)
                 })
                 .collect()
         };
@@ -12522,10 +11125,7 @@ impl AppState {
     /// store lock while writes, refreshes and the garbage collection of
     /// superseded generations go on. The caller removes [`PinnedIndex::dir`].
     pub fn pin_index_for_snapshot(&self, index: &str) -> Result<PinnedIndex, SnapshotStateError> {
-        let mut guard = self
-            .store
-            .write()
-            .expect("in-memory API state lock should not be poisoned");
+        let mut guard = self.commit_write(index);
         let store = &mut *guard;
         let data_dir = store
             .data_dir
@@ -12648,10 +11248,7 @@ impl AppState {
     /// pending writes are sealed first, as for a mapping change). `false`
     /// when the index does not exist or the commit failed.
     pub fn update_index_settings(&self, index: &str, update: impl FnOnce(&mut Value)) -> bool {
-        let mut store = self
-            .store
-            .write()
-            .expect("in-memory API state lock should not be poisoned");
+        let mut store = self.commit_write(index);
         let Some(data) = store.indices.get_mut(index) else {
             return false;
         };
@@ -12688,14 +11285,32 @@ impl AppState {
         // The snapshot already resolved templates. Applying local templates
         // here could introduce aliases absent from the verified archive.
         let data_dir = self.store.read().expect("state lock").data_dir.clone();
-        let mut index = InMemoryIndex::new(mapping, settings);
+        // Written through the ordinary write path, into a store of its own.
+        let private = AppState::default();
+        private
+            .store
+            .write()
+            .expect("state lock")
+            .indices
+            .insert(target.to_owned(), InMemoryIndex::new(mapping, settings));
         let expected = documents.len() as u64;
-        for (id, source) in documents {
-            if index.has_document(&id) {
+        let creates = documents
+            .into_iter()
+            .map(|(id, source)| DocumentWriteOperation::Create {
+                index: target.to_owned(),
+                id,
+                source,
+            });
+        for result in private.apply_document_writes(creates.collect()) {
+            if let DocumentWriteResult::Failed { id, .. } = result {
                 return Err(format!("duplicate document id [{id}] in snapshot"));
             }
-            index.upsert_document(&id, source);
         }
+        let mut index = private
+            .commit_write(target)
+            .indices
+            .remove(target)
+            .expect("inserted above");
         index
             .finalize_terms_for_refresh()
             .map_err(|e| e.to_string())?;
@@ -13793,7 +12408,7 @@ mod write_store_for_tests {
             let store = app.store.read().unwrap();
             let data = &store.indices["docs"];
             assert!(
-                data.current.slot.memory_bytes() > 0,
+                data.writer.pending_bytes() > 0,
                 "the unpublished generation holds the new write"
             );
         }
@@ -14684,13 +13299,13 @@ mod publication_tests {
                 }
                 for d in 0..upsert_idx.next_doc_id {
                     assert_eq!(
-                        upsert_idx.uid_for_doc_id(d).as_deref(),
-                        oracle_idx.uid_for_doc_id(d).as_deref(),
+                        upsert_idx.realtime_uid_for_doc_id(d).as_deref(),
+                        oracle_idx.realtime_uid_for_doc_id(d).as_deref(),
                         "step {step} uid_for_doc_id({d})"
                     );
                     assert_eq!(
-                        upsert_idx.is_live_document(d),
-                        oracle_idx.is_live_document(d),
+                        upsert_idx.realtime_is_live_document(d),
+                        oracle_idx.realtime_is_live_document(d),
                         "step {step} is_live_document({d})"
                     );
                     let blob_key = |b: Option<SourceBlob>| {
@@ -14704,8 +13319,8 @@ mod publication_tests {
                         })
                     };
                     assert_eq!(
-                        blob_key(upsert_idx.blob_for_doc_id(d)),
-                        blob_key(oracle_idx.blob_for_doc_id(d)),
+                        blob_key(upsert_idx.realtime_blob_for_doc_id(d)),
+                        blob_key(oracle_idx.realtime_blob_for_doc_id(d)),
                         "step {step} blob_for_doc_id({d})"
                     );
                 }
@@ -14722,17 +13337,14 @@ mod publication_tests {
         upsert_idx
             .finalize_terms_for_refresh()
             .expect("final densify upsert");
+        let forward = |index: &InMemoryIndex| {
+            assert_eq!(index.dense.forward.count(), 1);
+            let single = index.dense.forward.single().unwrap();
+            single.map(|tier| tier.as_bytes().to_vec())
+        };
         assert_eq!(
-            upsert_idx
-                .dense
-                .forward
-                .as_ref()
-                .map(|m| m.as_fst().as_bytes()),
-            oracle_idx
-                .dense
-                .forward
-                .as_ref()
-                .map(|m| m.as_fst().as_bytes()),
+            forward(&upsert_idx),
+            forward(&oracle_idx),
             "forward FST bytes differ after one-shot fold"
         );
         assert_eq!(
@@ -15114,6 +13726,9 @@ mod publication_tests {
             "fallback state must take the in-lock fallback path"
         );
 
+        // Lot M3: the kinds of a batch join the view when it is published.
+        prep_state.ensure_terms_ready("vk-prep");
+        fb_state.ensure_terms_ready("vk-fb");
         let prep_store = prep_state.store.read().unwrap();
         let prep_vk = &prep_store.indices.get("vk-prep").unwrap().value_kinds;
         let fb_store = fb_state.store.read().unwrap();
@@ -15162,6 +13777,8 @@ mod publication_tests {
         }));
         let _ = fb_del.apply_document_writes(make_delete_batch("vk-del-fb"));
 
+        prep_del.ensure_terms_ready("vk-del-prep");
+        fb_del.ensure_terms_ready("vk-del-fb");
         let prep_del_store = prep_del.store.read().unwrap();
         let fb_del_store = fb_del.store.read().unwrap();
         assert_eq!(
