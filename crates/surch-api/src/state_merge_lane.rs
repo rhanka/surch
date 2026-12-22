@@ -444,6 +444,7 @@ impl AppState {
             // The statistics lost the documents that were dead.
             self.invalidate_search_cache(index);
         }
+        self.start_syncs(index, writer);
         Ok(Merged::Done)
     }
 

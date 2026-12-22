@@ -61,7 +61,7 @@ pub(super) trait HistoryView {
     fn live_deleted_version(&self, id: &str, now: u64) -> Option<u64>;
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct DeletedRevision {
     version: u64,
     expires_at: u64,
@@ -94,7 +94,7 @@ struct InsertStep {
 /// plus 12 bytes of arena (a `u32` version and a `u64` sequence number), far
 /// less than the same document in a `BTreeMap<u32, DocumentRevision>` once
 /// node overhead is counted.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Revisions {
     /// One slot array per block of [`SLOT_CHUNK_SIZE`] document ids, allocated
     /// while the block holds a rewritten document.
@@ -221,7 +221,7 @@ impl Revisions {
 
 /// Versions and sequence numbers are assigned under the index write lock and
 /// committed with the documents. Surch has one primary and no promotions.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct WriteHistory {
     pub(super) next_seq_no: u64,
     // Fresh inserts get `seq_no == doc_id` until a write spends a sequence
@@ -503,7 +503,8 @@ impl WriteHistory {
         self.purge_expired_deletes(now_ms());
     }
 
-    pub(super) fn encode(&self, out: &mut FramedWriter) -> Result<(), PersistError> {
+    /// Without the deletes whose retention window is over at `now`.
+    pub(super) fn encode(&self, out: &mut FramedWriter, now: u64) -> Result<(), PersistError> {
         out.put_u64(self.next_seq_no)?;
         out.put_u64(self.insert_offsets.len() as u64)?;
         for step in &self.insert_offsets {
@@ -518,7 +519,6 @@ impl WriteHistory {
             out.put_u32(u32::try_from(revision.version).unwrap_or(u32::MAX))?;
             out.put_u64(revision.seq_no)?;
         }
-        let now = now_ms();
         let active = || {
             self.deleted
                 .iter()
@@ -901,7 +901,9 @@ mod tests {
                     .join(format!("surch-wh-oracle-{}-{step}.bin", std::process::id()));
                 let mut writer =
                     FramedWriter::create(&path, *b"WHIS", 1).expect("create write history frame");
-                history.encode(&mut writer).expect("encode write history");
+                history
+                    .encode(&mut writer, now_ms())
+                    .expect("encode write history");
                 writer.finish().expect("finish write history frame");
                 let mut reader =
                     FramedReader::open(&path, *b"WHIS", 1).expect("open write history frame");
@@ -945,7 +947,9 @@ mod tests {
             std::env::temp_dir().join(format!("surch-t-hist-{}-{tag}.bin", std::process::id()));
         let mut writer =
             FramedWriter::create(&path, *b"WHIS", 1).expect("create write history frame");
-        history.encode(&mut writer).expect("encode write history");
+        history
+            .encode(&mut writer, now_ms())
+            .expect("encode write history");
         writer.finish().expect("finish write history frame");
         let bytes = std::fs::read(&path).expect("read encoded write history frame");
         let _ = std::fs::remove_file(&path);

@@ -66,10 +66,12 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, MutexGuard, RwLockReadGuard, RwLockWriteGuard};
 
+use super::commit::{CommitLock, CommitTurn};
 use super::fold_lane::ForwardTiers;
 use super::id_layers::{IdEntry, IdLayer, IdLayerBuilder};
 use super::merge_lane::{Hold, Lane};
 use super::refresh_policy::RefreshState;
+use super::sync_lane::SyncedData;
 use super::write_history::{HistoryOp, HistoryOpKind, HistoryView};
 use super::*;
 use surch_index::document_index::generation::{
@@ -719,6 +721,12 @@ pub(super) struct IndexWriter {
     pub(super) tier_merges: Lane,
     /// When reads see the writes.
     pub(super) refresh: RefreshState,
+    /// Held by a publish while the history is ahead of the published view.
+    publishing: Mutex<()>,
+    pub(super) commits: CommitLock,
+    /// Data made durable ahead of the commits.
+    pub(super) syncs: Lane,
+    synced: Mutex<SyncedData>,
 }
 
 impl std::fmt::Debug for IndexWriter {
@@ -755,6 +763,10 @@ impl IndexWriter {
             folds: Lane::default(),
             tier_merges: Lane::default(),
             refresh: RefreshState::default(),
+            publishing: Mutex::default(),
+            commits: CommitLock::default(),
+            syncs: Lane::default(),
+            synced: Mutex::default(),
         }
     }
 
@@ -797,6 +809,17 @@ impl IndexWriter {
 
     pub(super) fn history_mut(&self) -> RwLockWriteGuard<'_, WriteHistory> {
         self.history.write().expect(POISONED)
+    }
+
+    /// No publish is halfway while the guard lives. Taken before the store and
+    /// the history.
+    pub(super) fn publishing(&self) -> MutexGuard<'_, ()> {
+        self.publishing.lock().expect(POISONED)
+    }
+
+    /// Taken before the store, and for a moment.
+    pub(super) fn synced(&self) -> MutexGuard<'_, SyncedData> {
+        self.synced.lock().expect(POISONED)
     }
 
     fn lock_seq(&self) -> MutexGuard<'_, Sequencer> {
@@ -968,7 +991,7 @@ impl IndexWriter {
 
     /// Compress and write the `_source` blocks this batch filled. It holds
     /// the gate, so an exclusive operation finds every full block written.
-    fn write_full_blocks(&self) {
+    pub(super) fn write_full_blocks(&self) {
         let claimed = self.source_mut().claim_full_blocks();
         if !claimed.is_empty() {
             let sealed = SealedBlocks::compress(claimed);
@@ -2136,6 +2159,7 @@ impl AppState {
                 if !writer.publishes_inline() {
                     self.start_folds(index, writer);
                     self.start_merges(index, writer);
+                    self.start_syncs(index, writer);
                 }
                 return;
             }
@@ -2147,6 +2171,7 @@ impl AppState {
     /// The new version of a document and the death of the previous one become
     /// visible in it together.
     fn publish_sealed(&self, index: &str, writer: &Arc<IndexWriter>, mut sealed: SealedWrites) {
+        let _publishing = writer.publishing();
         writer.replay(std::mem::take(&mut sealed.ops));
         // The queue lets one publish run at a time. A fold or a merge may still
         // take the layers seen here away: the install checks.
@@ -2257,7 +2282,7 @@ impl AppState {
         for index in &indices {
             self.log_deferred(index, self.publish_pending(index));
         }
-        let catalog = self.catalog.lock().expect("catalog lock");
+        let (catalog, turns) = self.own_indices(&indices);
         let blocked = Instant::now();
         let mut gates = Vec::with_capacity(indices.len());
         let mut drained = Vec::new();
@@ -2287,7 +2312,27 @@ impl AppState {
             commits: commits.then_some(blocked),
             store,
             _gates: gates,
+            _turns: turns,
             _holds: Vec::new(),
+        }
+    }
+
+    /// The catalog lock, and the commit turns of `indices`, in the order of
+    /// their names: nobody else commits, replaces or deletes them.
+    fn own_indices(&self, indices: &BTreeSet<&str>) -> (MutexGuard<'_, ()>, Vec<CommitTurn>) {
+        loop {
+            let writers = indices.iter().filter_map(|index| self.writer_of(index));
+            let turns: Vec<_> = writers.map(CommitTurn::wait).collect();
+            let catalog = self.catalog.lock().expect("catalog lock");
+            // An index may have been created or replaced until then.
+            let mut held = turns.iter();
+            let current = indices.iter().filter_map(|index| self.writer_of(index));
+            if current
+                .into_iter()
+                .all(|writer| held.any(|turn| turn.is_of(&writer)))
+            {
+                return (catalog, turns);
+            }
         }
     }
 
@@ -2307,6 +2352,7 @@ pub(super) struct AdminWrite<'a> {
     commits: Option<Instant>,
     store: StoreWrite<'a>,
     _gates: Vec<ExclusiveGate>,
+    _turns: Vec<CommitTurn>,
     _holds: Vec<Hold>,
 }
 
@@ -2607,6 +2653,14 @@ pub(crate) enum PausePoint {
     MergeBuild,
     MergeInstall,
     FoldInstall,
+    /// A commit has pinned what it writes, and written nothing.
+    CommitWrite,
+    /// Its files are written, and no manifest names them.
+    CommitManifest,
+    /// The manifest names them; the files of the generation before are there.
+    CommitSweep,
+    /// It is durable, and the index does not know yet.
+    CommitInstall,
 }
 
 #[cfg(test)]

@@ -990,8 +990,9 @@ fn t_pause_old_version_in_a_merging_run() {
     }
 }
 
-/// A commit interrupts the merge it has waited for long enough, and the merge
-/// is done again afterwards. The next version of a document that died in the
+/// A commit that owns the index, as a snapshot or the creation of an index
+/// that exists, interrupts the merge it has waited for long enough, and the
+/// merge is done again afterwards. The next version of a document that died in the
 /// meantime is not lost either.
 #[test]
 fn a_commit_interrupts_a_long_merge() {
@@ -1000,19 +1001,41 @@ fn a_commit_interrupts_a_long_merge() {
     change_old_versions(&app);
     publish_only(&app);
     std::thread::scope(|scope| {
-        let commit = scope.spawn(|| app.refresh_index(DOCS));
+        let commit = scope.spawn(|| create_docs(&app));
         while !writer.merges.cancel_flag().load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(5));
         }
         // The merge is still in the way: writes are not.
         app.apply_document_writes(vec![old_version("late")]);
         pause.resume.send(()).unwrap();
-        commit.join().unwrap().unwrap();
+        commit.join().unwrap();
     });
     app.apply_document_writes(vec![delete_op("late")]);
     assert!(app.wait_for_merges(DOCS, MERGES_END));
     assert_changed_after_every_fold(&app);
     assert_eq!(segments(&app), 1);
+}
+
+/// A `_refresh` neither waits for a long merge nor interrupts it.
+#[test]
+fn a_refresh_completes_beside_a_long_merge() {
+    for at in [PausePoint::MergeBuild, PausePoint::MergeInstall] {
+        let (app, pause) = app_with_paused_merge(at);
+        let writer = app.writer_of(DOCS).unwrap();
+        change_old_versions(&app);
+        app.refresh_index(DOCS).unwrap();
+        assert!(!writer.merges.cancel_flag().load(Ordering::Relaxed));
+        assert_changed_published(&app);
+        app.apply_document_writes(vec![old_version("late")]);
+        app.refresh_index(DOCS).unwrap();
+        assert_eq!(app.count(DOCS), 4);
+        app.apply_document_writes(vec![delete_op("late")]);
+        pause.resume.send(()).unwrap();
+        assert!(app.wait_for_merges(DOCS, MERGES_END));
+        assert_changed_after_every_fold(&app);
+        assert!(app.wait_for_merges(DOCS, MERGES_END));
+        assert_eq!(segments(&app), 1);
+    }
 }
 
 /// A merge planned before a rebuild of the index is dropped.
@@ -2459,5 +2482,297 @@ fn a_periodic_refresh_does_not_commit() {
     while hits_total(&app) < 20 {
         assert!(started.elapsed() < Duration::from_secs(20));
         std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+// --- Commits beside the writes (lot M5) ---------------------------------------
+
+const COMMIT_POINTS: [PausePoint; 4] = [
+    PausePoint::CommitWrite,
+    PausePoint::CommitManifest,
+    PausePoint::CommitSweep,
+    PausePoint::CommitInstall,
+];
+
+fn index_dir(root: &DataRoot) -> std::path::PathBuf {
+    let name = crate::persist::encode_index_dir_name(DOCS);
+    root.0.join("indices").join(name)
+}
+
+fn manifest(root: &DataRoot) -> IndexManifest {
+    IndexManifest::decode_file(&index_dir(root).join(MANIFEST_NAME)).expect("a manifest")
+}
+
+/// The index directory holds the files the manifest names and no other.
+fn assert_no_orphans(root: &DataRoot) {
+    let manifest = manifest(root);
+    let segments = manifest.segments.iter().flat_map(|segment| segment.files());
+    let mut named: BTreeSet<String> = segments
+        .chain([&manifest.meta, &manifest.ids])
+        .map(|file| file.name.clone())
+        .collect();
+    named.extend([MANIFEST_NAME.to_owned(), SOURCE_NAME.to_owned()]);
+    let found: BTreeSet<String> = std::fs::read_dir(index_dir(root))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(found, named);
+}
+
+/// T-crash during a `_refresh`: at every step what is on disk is the commit
+/// before it, whole, or all it answers for. The index takes writes and shows
+/// them all along, and a write made meanwhile is lost neither from the index
+/// nor from the next commit.
+#[test]
+fn t_crash_during_a_refresh_leaves_a_whole_commit() {
+    for at in COMMIT_POINTS {
+        let root = DataRoot::new();
+        {
+            let app = root.open();
+            create_docs(&app);
+            app.set_postings_disk_enabled(DOCS, true);
+            app.apply_document_writes(OLD_IDS.map(old_version).to_vec());
+            app.refresh_index(DOCS).unwrap();
+        }
+        let (app, pause) = pause_app(root.open(), at);
+        app.set_postings_disk_enabled(DOCS, true);
+        let before = observe(&app);
+        change_old_versions(&app);
+        let refresh = std::thread::spawn({
+            let app = app.clone();
+            move || app.refresh_index(DOCS)
+        });
+        pause.reached.recv().unwrap();
+        let refreshed = observe(&app);
+        assert_changed_published(&app);
+
+        // Acknowledged, visible, and no part of the commit.
+        app.apply_document_writes(vec![new_version("late"), delete_op("kept")]);
+        app.apply_document_writes(vec![index_op("over", json!({"tag": "green"}))]);
+        app.ensure_terms_ready(DOCS);
+        let written = observe(&app);
+        assert_eq!(written.count, 3);
+        assert!(!refresh.is_finished());
+
+        let crashed = crash_image(&root);
+        {
+            let reopened = crashed.open();
+            let named = matches!(at, PausePoint::CommitSweep | PausePoint::CommitInstall);
+            let expected = if named { &refreshed } else { &before };
+            assert_eq!(&observe(&reopened), expected, "{at:?}");
+            assert_no_orphans(&crashed);
+            // It takes writes and commits them.
+            reopened.apply_document_writes(vec![new_version("again")]);
+            reopened.refresh_index(DOCS).unwrap();
+        }
+        assert_eq!(
+            crashed.open().count(DOCS),
+            expected_count(&refreshed, &before, at) + 1
+        );
+
+        pause.resume.send(()).unwrap();
+        refresh.join().unwrap().unwrap();
+        assert_eq!(observe(&app), written, "{at:?}");
+        assert_no_orphans(&root);
+        assert_eq!(observe(&crash_image(&root).open()), refreshed, "{at:?}");
+        app.refresh_index(DOCS).unwrap();
+        assert_eq!(observe(&app), written, "{at:?}");
+        assert_no_orphans(&root);
+        drop(app);
+        assert_eq!(observe(&root.open()), written, "{at:?}");
+    }
+}
+
+fn expected_count(refreshed: &Observed, before: &Observed, at: PausePoint) -> u64 {
+    match at {
+        PausePoint::CommitSweep | PausePoint::CommitInstall => refreshed.count,
+        _ => before.count,
+    }
+}
+
+/// A delete, a change of the settings and the creation of an index that exists
+/// own the index: each waits for the commit in progress, which holds up no
+/// write before them.
+#[test]
+fn whoever_owns_the_index_waits_for_its_commit() {
+    for at in COMMIT_POINTS {
+        for operation in 0..3 {
+            let root = DataRoot::new();
+            let (app, pause) = pause_app(root.open(), at);
+            app.apply_document_writes(OLD_IDS.map(old_version).to_vec());
+            change_old_versions(&app);
+            let refresh = std::thread::spawn({
+                let app = app.clone();
+                move || app.refresh_index(DOCS)
+            });
+            pause.reached.recv().unwrap();
+            let owner = std::thread::spawn({
+                let app = app.clone();
+                move || match operation {
+                    0 => app.try_delete_index(DOCS).map(|_| ()).unwrap(),
+                    1 => set_refresh_interval(&app, json!("1h")),
+                    _ => create_docs(&app),
+                }
+            });
+            std::thread::sleep(Duration::from_millis(30));
+            app.apply_document_writes(vec![old_version("late")]);
+            assert!(!owner.is_finished(), "{at:?}: did not wait");
+            pause.resume.send(()).unwrap();
+            refresh.join().unwrap().unwrap();
+            owner.join().unwrap();
+            if operation == 0 {
+                assert!(!app.index_exists(DOCS));
+                create_docs(&app);
+                app.apply_document_writes(vec![old_version("next")]);
+                app.refresh_index(DOCS).unwrap();
+            }
+            app.refresh_index(DOCS).unwrap();
+            let last = observe(&app);
+            assert_eq!(last.count, if operation == 0 { 1 } else { 4 });
+            assert_no_orphans(&root);
+            drop(app);
+            assert_eq!(observe(&root.open()), last);
+        }
+    }
+}
+
+/// A commit that fails leaves the generation before it, and the index as it
+/// was. The next one writes under names of its own: a file of the failed one
+/// may be the one the index reads its postings from.
+#[test]
+fn a_failed_commit_changes_nothing_and_reuses_no_name() {
+    let root = DataRoot::new();
+    let app = root.open();
+    create_docs(&app);
+    app.set_postings_disk_enabled(DOCS, true);
+    app.apply_document_writes(OLD_IDS.map(old_version).to_vec());
+    app.refresh_index(DOCS).unwrap();
+    let before = observe(&app);
+    let first = manifest(&root);
+    change_old_versions(&app);
+
+    // Nothing can be renamed onto a directory that is not empty.
+    let (path, aside) = (index_dir(&root).join(MANIFEST_NAME), root.0.join("aside"));
+    std::fs::rename(&path, &aside).unwrap();
+    std::fs::create_dir_all(path.join("in the way")).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            app.refresh_index(DOCS),
+            Err(RefreshError::Persist(_))
+        ));
+        assert_changed_published(&app);
+    }
+    std::fs::remove_dir_all(&path).unwrap();
+    std::fs::rename(&aside, &path).unwrap();
+    assert_eq!(observe(&crash_image(&root).open()), before);
+
+    app.refresh_index(DOCS).unwrap();
+    assert_changed_published(&app);
+    let last = manifest(&root);
+    assert_eq!(last.generation, first.generation + 1);
+    assert!(
+        last.next_file_id > first.next_file_id + 4,
+        "names were reused"
+    );
+    assert_no_orphans(&root);
+    let committed = observe(&app);
+    drop(app);
+    assert_eq!(observe(&root.open()), committed);
+}
+
+/// Deletes alone rewrite what says which documents live, and leave the data
+/// files as they are.
+#[test]
+fn a_commit_of_deletes_keeps_the_data_files() {
+    let root = DataRoot::new();
+    let app = root.open();
+    create_docs(&app);
+    app.set_postings_disk_enabled(DOCS, true);
+    app.apply_document_writes(numbered(0..200));
+    app.refresh_index(DOCS).unwrap();
+    let before = manifest(&root);
+    let data = |manifest: &IndexManifest| -> Vec<_> {
+        let segments = manifest.segments.iter();
+        segments
+            .map(|segment| (segment.postings.clone(), segment.subfields.clone()))
+            .collect()
+    };
+    assert!(data(&before).iter().any(|(postings, _)| postings.is_some()));
+    app.refresh_index(DOCS).unwrap();
+    assert_eq!(manifest(&root).segments, before.segments);
+
+    app.apply_document_writes((0..20).map(|n| delete_op(&format!("n{n}"))).collect());
+    app.refresh_index(DOCS).unwrap();
+    let after = manifest(&root);
+    assert_eq!(data(&after), data(&before), "same files");
+    assert_ne!(after.segments, before.segments);
+    assert_no_orphans(&root);
+    let committed = observe(&app);
+    assert_eq!(committed.count, 180);
+    drop(app);
+    assert_eq!(observe(&root.open()), committed);
+}
+
+/// What the background thread made durable ahead of a commit is what the
+/// commit would have written: same bytes, same hashes, over several commits.
+#[test]
+fn data_synced_ahead_is_committed_as_it_would_have_been() {
+    let roots = [DataRoot::new(), DataRoot::new()];
+    let apps = roots.each_ref().map(|root| {
+        let app = root.open();
+        create_docs(&app);
+        app.set_postings_disk_enabled(DOCS, true);
+        app.set_merge_fanin_override(DOCS, 64);
+        app
+    });
+    let mut pieces = 0;
+    for round in 0..4 {
+        for app in &apps {
+            for part in 0..3 {
+                let from = round * 300 + part * 100;
+                app.apply_document_writes(numbered(from..from + 100));
+                publish_only(app);
+            }
+            app.apply_document_writes(vec![delete_op(&format!("n{}", round * 300 + 7))]);
+            publish_only(app);
+        }
+        // The first index only.
+        let writer = apps[0].writer_of(DOCS).unwrap();
+        let committed = manifest(&roots[0]).source_len;
+        apps[0].run_syncs(DOCS, &writer, 0).unwrap();
+        let ahead = writer.synced().source.between(committed, u64::MAX);
+        pieces += ahead.len();
+        for app in &apps {
+            app.refresh_index(DOCS).unwrap();
+        }
+        let [synced, plain] = roots.each_ref().map(manifest);
+        for piece in &ahead {
+            assert!(synced.source_chunks.contains(piece), "hashed twice");
+        }
+        assert_eq!(synced.source_len, plain.source_len);
+        assert_eq!(synced.segments.len(), plain.segments.len());
+        for (synced, plain) in synced.segments.iter().zip(&plain.segments) {
+            let data = |segment: &surch_index::document_index::PersistedSegment| {
+                let file = |file: &surch_store::persist::PersistedFile| (file.len, file.hash);
+                (
+                    segment.postings.as_ref().map(file),
+                    segment.subfields.as_ref().map(file),
+                )
+            };
+            assert_eq!(data(synced), data(plain));
+        }
+        assert!(writer
+            .synced()
+            .source
+            .between(synced.source_len, u64::MAX)
+            .is_empty());
+    }
+    assert!(pieces > 4, "{pieces} pieces of the source synced ahead");
+    let live = apps.each_ref().map(observe);
+    assert_eq!(live[0], live[1]);
+    drop(apps);
+    for (root, live) in roots.iter().zip(&live) {
+        assert_no_orphans(root);
+        assert_eq!(&observe(&root.open()), live);
     }
 }

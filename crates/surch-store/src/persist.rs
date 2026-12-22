@@ -26,7 +26,7 @@
 
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
+    io::{self, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -143,14 +143,17 @@ pub fn tmp_path_for(dir: &Path, final_name: &str) -> PathBuf {
 /// Hard-link `src` to `dst` (same filesystem: zero copy, the usual case when
 /// the spill directory lives under the data directory) or copy it when the
 /// link is refused (`EXDEV`, unsupported filesystem), then `fsync` `dst`.
-/// The caller `fsync`s the destination directory once per batch.
-pub fn link_or_copy(src: &Path, dst: &Path) -> Result<()> {
-    if fs::hard_link(src, dst).is_err() {
+/// The caller `fsync`s the destination directory once per batch. Returns
+/// whether `dst` is a link.
+pub fn link_or_copy(src: &Path, dst: &Path) -> Result<bool> {
+    let linked = fs::hard_link(src, dst).is_ok();
+    if !linked {
         fs::copy(src, dst).map_err(|source| PersistError::io(dst, source))?;
     }
     File::open(dst)
         .and_then(|handle| handle.sync_all())
-        .map_err(|source| PersistError::io(dst, source))
+        .map_err(|source| PersistError::io(dst, source))?;
+    Ok(linked)
 }
 
 /// blake3 of `path[start..end)`. Fails with [`PersistError::LengthMismatch`]
@@ -263,7 +266,10 @@ impl PersistedFile {
 /// in-RAM copy.
 pub struct FramedWriter {
     path: PathBuf,
-    out: BufWriter<File>,
+    out: File,
+    /// Payload neither hashed nor written yet. Hashing in large pieces is what
+    /// makes the many tiny values of a file cheap.
+    buf: Vec<u8>,
     hasher: blake3::Hasher,
     payload_len: u64,
     kind: [u8; 4],
@@ -279,12 +285,13 @@ impl FramedWriter {
             .truncate(true)
             .open(path)
             .map_err(|source| PersistError::io(path, source))?;
-        let mut out = BufWriter::with_capacity(IO_BUF, file);
+        let mut out = file;
         out.write_all(&[0u8; FRAME_HEADER_LEN as usize])
             .map_err(|source| PersistError::io(path, source))?;
         Ok(Self {
             path: path.to_path_buf(),
             out,
+            buf: Vec::with_capacity(IO_BUF),
             hasher: blake3::Hasher::new(),
             payload_len: 0,
             kind,
@@ -293,8 +300,27 @@ impl FramedWriter {
     }
 
     pub fn put_raw(&mut self, bytes: &[u8]) -> Result<()> {
-        self.hasher.update(bytes);
         self.payload_len += bytes.len() as u64;
+        if self.buf.len() + bytes.len() > IO_BUF {
+            self.flush_buf()?;
+        }
+        if bytes.len() >= IO_BUF {
+            return self.write_through(bytes);
+        }
+        self.buf.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn flush_buf(&mut self) -> Result<()> {
+        let mut buf = std::mem::take(&mut self.buf);
+        self.write_through(&buf)?;
+        buf.clear();
+        self.buf = buf;
+        Ok(())
+    }
+
+    fn write_through(&mut self, bytes: &[u8]) -> Result<()> {
+        self.hasher.update(bytes);
         self.out
             .write_all(bytes)
             .map_err(|source| PersistError::io(&self.path, source))
@@ -366,18 +392,17 @@ impl FramedWriter {
 
     /// Flush the payload, patch the header, `fsync` the file. Returns the
     /// total file length and the payload hash.
-    pub fn finish(self) -> Result<(u64, [u8; 32])> {
+    pub fn finish(mut self) -> Result<(u64, [u8; 32])> {
+        self.flush_buf()?;
         let Self {
             path,
-            out,
+            out: mut file,
             hasher,
             payload_len,
             kind,
             version,
+            ..
         } = self;
-        let mut file = out
-            .into_inner()
-            .map_err(|error| PersistError::io(&path, error.into_error()))?;
         let hash = *hasher.finalize().as_bytes();
         let mut header = Vec::with_capacity(FRAME_HEADER_LEN as usize);
         header.extend_from_slice(&FRAME_MAGIC);

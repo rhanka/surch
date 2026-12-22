@@ -11,7 +11,8 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 use surch_index::document_index::{PersistedSegment, SegmentPersistCache};
@@ -104,6 +105,8 @@ pub const DATA_DIR_ENV: &str = "SURCH_DATA_DIR";
 pub struct DataDir {
     root: PathBuf,
     _lock: File,
+    /// The aliases last written, when nothing failed since.
+    written_aliases: Mutex<Option<Aliases>>,
     recovery_required: AtomicBool,
 }
 
@@ -143,6 +146,7 @@ impl DataDir {
         Ok(Self {
             root: root.to_path_buf(),
             _lock: lock,
+            written_aliases: Mutex::default(),
             recovery_required: AtomicBool::new(false),
         })
     }
@@ -318,12 +322,24 @@ impl DataDir {
         commit
     }
 
+    /// Whether the last thing written of the aliases is `aliases`.
+    pub(crate) fn has_written(&self, aliases: &Aliases) -> bool {
+        self.written_aliases().as_ref() == Some(aliases)
+    }
+
+    fn written_aliases(&self) -> std::sync::MutexGuard<'_, Option<Aliases>> {
+        self.written_aliases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub(crate) fn write_aliases(&self, aliases: &Aliases) -> Result<()> {
         self.commit_aliases(aliases, "")
     }
 
     pub(crate) fn commit_aliases(&self, aliases: &Aliases, transaction: &str) -> Result<()> {
         self.ensure_writable()?;
+        *self.written_aliases() = None;
         atomic_replace_framed(
             &self.root,
             ALIASES_NAME,
@@ -354,8 +370,9 @@ impl DataDir {
             if matches!(e, PersistError::Io { path, .. } if path == &self.root) {
                 self.require_recovery(e);
             }
-        })
-        .map(|_| ())
+        })?;
+        *self.written_aliases() = Some(aliases.clone());
+        Ok(())
     }
 
     pub(crate) fn recover_catalog(&self) -> Result<Aliases> {
@@ -839,15 +856,17 @@ fn owned_generation_file(name: &str) -> bool {
 
 /// Per-index persistence bookkeeping, owned by `InMemoryIndex` once the
 /// index has been persisted at least once (or reopened).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct IndexPersistState {
     pub dir: PathBuf,
     pub generation: u64,
-    pub next_file_id: u64,
+    /// Shared by the copies of this state: a name given to a commit that
+    /// failed is not given again.
+    pub next_file_id: Arc<AtomicU64>,
     pub segment_cache: SegmentPersistCache,
-    /// `(dense epoch, file)` of the last persisted id maps — rewritten only
-    /// when the dense maps changed since.
-    pub ids: Option<(u64, PersistedFile)>,
+    /// The last persisted id maps, rewritten only when the maps changed since.
+    /// No key when they are not those of any state of the index.
+    pub ids: Option<(Option<crate::state::IdMapsKey>, PersistedFile)>,
     pub source_len: u64,
     pub source_chunks: Vec<(u64, [u8; 32])>,
 }
@@ -857,7 +876,7 @@ impl IndexPersistState {
         Self {
             dir,
             generation: 0,
-            next_file_id: 1,
+            next_file_id: Arc::new(AtomicU64::new(1)),
             segment_cache: SegmentPersistCache::default(),
             ids: None,
             source_len: 0,
@@ -865,10 +884,18 @@ impl IndexPersistState {
         }
     }
 
-    pub(crate) fn file_name(&mut self, extension: &str) -> String {
-        let id = self.next_file_id;
-        self.next_file_id += 1;
+    pub(crate) fn file_name(&self, extension: &str) -> String {
+        let id = self.take_file_ids(1);
         format!("{extension}-{id:08}.{extension}")
+    }
+
+    /// The first of `count` numbers no file was named after.
+    pub(crate) fn take_file_ids(&self, count: u64) -> u64 {
+        self.next_file_id.fetch_add(count, Ordering::Relaxed)
+    }
+
+    pub(crate) fn next_file_id(&self) -> u64 {
+        self.next_file_id.load(Ordering::Relaxed)
     }
 }
 
