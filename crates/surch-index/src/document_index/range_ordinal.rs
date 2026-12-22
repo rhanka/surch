@@ -114,7 +114,7 @@ use std::sync::Arc;
 
 use crate::mapping::{FieldType, IndexMapping};
 
-use super::subfield_segment::SubfieldSegment;
+use super::SubfieldSegment;
 use super::{DocumentIndex, Segment, SubfieldColumn, SubfieldColumnReadError};
 
 /// The sub-field name the certificate admits. `raw` is the ES/Lucene
