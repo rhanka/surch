@@ -7393,7 +7393,9 @@ impl AppState {
         settings: Value,
         aliases: BTreeMap<String, Value>,
     ) -> Result<(), PersistError> {
-        let mut store = self.catalog_write();
+        // An index that is already there is committed again: nobody may be
+        // writing, sealing or publishing it. A new one has nothing to drain.
+        let mut store = self.admin_write([index]);
         if store.indices.contains_key(index) {
             store.persist_index(index)?;
             return store.persist_aliases();
@@ -11432,6 +11434,8 @@ pub enum RefreshError {
     IdMaps,
     #[error("segment merge aborted: {0}")]
     Merge(#[from] MergeError),
+    #[error("a generation of this index is being sealed or published")]
+    Busy,
     #[error("index persistence failed")]
     Persist(#[from] PersistError),
 }

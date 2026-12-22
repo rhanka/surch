@@ -2185,7 +2185,9 @@ impl AppState {
 impl InMemoryIndex {
     /// Publish the pending writes in place, for the caller that owns the index
     /// or holds its gate exclusively. The latter drained the queue first, so
-    /// nothing is left to do and the sequencer is not touched.
+    /// nothing is left to do and the sequencer is not touched. A generation
+    /// that another thread seals or publishes is left to it, with the
+    /// following ones: [`RefreshError::Busy`].
     pub(super) fn publish_pending(&mut self) -> Result<(), RefreshError> {
         if self.generation_is_empty() {
             return Ok(());
@@ -2194,11 +2196,19 @@ impl InMemoryIndex {
         writer.freeze(&mut writer.lock_seq());
         let mut outcome = Ok(());
         loop {
-            let Some(entry) = writer.lock_frozen().entries.pop_front() else {
-                break;
+            let entry = {
+                let mut queue = writer.lock_frozen();
+                match queue.entries.front() {
+                    None => break,
+                    Some(front) if !matches!(front.state, FrozenState::Pending(_)) => {
+                        outcome = outcome.and(Err(RefreshError::Busy));
+                        break;
+                    }
+                    Some(_) => queue.entries.pop_front(),
+                }
             };
-            let FrozenState::Pending(frozen) = entry.state else {
-                unreachable!("no other thread seals this index");
+            let Some(FrozenState::Pending(frozen)) = entry.map(|entry| entry.state) else {
+                unreachable!("checked under the same lock");
             };
             let mut sealed = seal(frozen, self.index.generation_seal_params());
             writer.replay(std::mem::take(&mut sealed.ops));

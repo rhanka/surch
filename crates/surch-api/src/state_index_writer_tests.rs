@@ -734,6 +734,10 @@ struct Pause {
 }
 
 fn paused_app(at: PausePoint) -> (AppState, Pause) {
+    pause_app(AppState::default(), at)
+}
+
+fn pause_app(app: AppState, at: PausePoint) -> (AppState, Pause) {
     let (reach, reached) = mpsc::channel();
     let (resume, resumed) = mpsc::channel();
     let once = Mutex::new(Some((reach, resumed)));
@@ -748,7 +752,7 @@ fn paused_app(at: PausePoint) -> (AppState, Pause) {
     };
     let app = AppState {
         on_pause_point: Some(Arc::new(hook)),
-        ..AppState::default()
+        ..app
     };
     create_docs(&app);
     (app, Pause { reached, resume })
@@ -881,6 +885,103 @@ fn t_pause_old_version_frozen_and_unsealed() {
 #[test]
 fn t_pause_old_version_sealed_and_unpublished() {
     t_pause_background(PausePoint::BeforePublish);
+}
+
+// --- Commits while the lane is busy ----------------------------------------
+
+/// A data directory, removed with the test.
+struct DataRoot(std::path::PathBuf);
+
+impl DataRoot {
+    fn new() -> Self {
+        Self(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()))
+    }
+
+    /// Waits for a lane thread that still holds the previous state, and with
+    /// it the lock of the directory.
+    fn open(&self) -> AppState {
+        let started = Instant::now();
+        loop {
+            match AppState::open_with_data_dir(&self.0) {
+                Ok(app) => return app,
+                Err(error) if started.elapsed() > Duration::from_secs(20) => panic!("{error:?}"),
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    }
+}
+
+impl Drop for DataRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A persistent index whose old versions the lane holds at `at`, and whose
+/// new versions are in the generation being written.
+fn persistent_app_with_busy_lane(root: &DataRoot, at: PausePoint) -> (AppState, Pause) {
+    let (app, pause) = pause_app(root.open(), at);
+    let writer = app.writer_of(DOCS).unwrap();
+    app.apply_document_writes(OLD_IDS.map(old_version).to_vec());
+    writer.freeze(&mut writer.lock_seq());
+    app.start_lane(DOCS, &writer);
+    pause.reached.recv().unwrap();
+    change_old_versions(&app);
+    (app, pause)
+}
+
+/// Creating an index that exists commits it, which must wait for the
+/// generation the lane holds instead of taking it.
+fn create_existing_index_with_busy_lane(at: PausePoint) {
+    let root = DataRoot::new();
+    let (app, pause) = persistent_app_with_busy_lane(&root, at);
+    let creator = std::thread::spawn({
+        let app = app.clone();
+        move || create_docs(&app)
+    });
+    // Enough for a creation that does not wait to do its damage.
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!creator.is_finished(), "the creation did not wait");
+    assert_changed_realtime(&app);
+    pause.resume.send(()).unwrap();
+    creator.join().unwrap();
+    assert_changed_published(&app);
+    let committed = observe(&app);
+    // Acknowledged after the commit, never committed: a restart loses it.
+    app.apply_document_writes(vec![new_version("late")]);
+    drop(app);
+    let reopened = root.open();
+    assert_eq!(observe(&reopened), committed);
+    assert_changed_after_every_fold(&reopened);
+}
+
+#[test]
+fn create_existing_index_while_the_lane_seals() {
+    create_existing_index_with_busy_lane(PausePoint::BeforeSeal);
+}
+
+#[test]
+fn create_existing_index_while_the_lane_publishes() {
+    create_existing_index_with_busy_lane(PausePoint::BeforePublish);
+}
+
+/// A direct publish by a caller that did not drain the queue fails, and
+/// leaves the generation to the thread that works on it.
+#[test]
+fn direct_publish_refuses_a_generation_it_does_not_own() {
+    for at in [PausePoint::BeforeSeal, PausePoint::BeforePublish] {
+        let root = DataRoot::new();
+        let (app, pause) = persistent_app_with_busy_lane(&root, at);
+        {
+            let mut store = app.store.write().unwrap();
+            let data = store.indices.get_mut(DOCS).unwrap();
+            assert!(matches!(data.publish_pending(), Err(RefreshError::Busy)));
+            assert_eq!(data.writer.lock_frozen().entries.len(), 2);
+        }
+        assert_changed_realtime(&app);
+        pause.resume.send(()).unwrap();
+        assert_changed_after_every_fold(&app);
+    }
 }
 
 // --- T-stress -------------------------------------------------------------
