@@ -5844,14 +5844,21 @@ fn merge_subfield_values(
             return Err(MergeError::Cancelled);
         }
         let mut column = match store.as_mut() {
-            Some(store) => merge_subfield_column_streamed(run, path, store)?,
-            None => merge_subfield_column_resident(run, path)?,
+            Some(store) => merge_subfield_column_streamed(run, path, store, cancel)?,
+            None => merge_subfield_column_resident(run, path, cancel)?,
         };
         column.finalize();
         merged.insert(path.to_string(), column);
     }
     let any_spilled = merged.values().any(|column| column.disk.is_some());
     Ok((merged, store.filter(|_| any_spilled).map(Arc::new)))
+}
+
+fn look_at(cancel: &AtomicBool) -> MergeResult<()> {
+    match cancel.load(Ordering::Relaxed) {
+        true => Err(MergeError::Cancelled),
+        false => Ok(()),
+    }
 }
 
 fn column_error(path: &str) -> SubfieldColumnReadError {
@@ -5875,10 +5882,15 @@ fn column_error(path: &str) -> SubfieldColumnReadError {
 /// SEGMENT (a bulk read, not one per doc) before the per-doc loop below
 /// reads it, so this never pays one `pread` per value even when merging
 /// already-spilled sources.
-fn merge_subfield_column_resident(run: &[Arc<Segment>], path: &str) -> MergeResult<SubfieldColumn> {
+fn merge_subfield_column_resident(
+    run: &[Arc<Segment>],
+    path: &str,
+    cancel: &AtomicBool,
+) -> MergeResult<SubfieldColumn> {
     let mut column = SubfieldColumn::default();
     let mut run_offset: u32 = 0;
     for segment in run {
+        look_at(cancel)?;
         if let Some(source) = segment.subfield_values.get(path) {
             let materialized =
                 source.materialized_result(segment.subfield_segment.as_deref(), path)?;
@@ -5936,11 +5948,13 @@ fn merge_subfield_column_streamed(
     run: &[Arc<Segment>],
     path: &str,
     store: &mut subfield_segment::SubfieldSegment,
+    cancel: &AtomicBool,
 ) -> MergeResult<SubfieldColumn> {
     // Pass 1: union dict + per-source remap tables.
     let mut dict_column = SubfieldColumn::default();
     let mut remaps: Vec<Option<Vec<u32>>> = Vec::with_capacity(run.len());
     for segment in run {
+        look_at(cancel)?;
         match segment.subfield_values.get(path) {
             Some(source) => {
                 let dict = source
@@ -5957,7 +5971,7 @@ fn merge_subfield_column_streamed(
     }
     if dict_column.dict.is_empty() {
         // Still validate that all source codes are ABSENT.
-        return merge_subfield_column_resident(run, path);
+        return merge_subfield_column_resident(run, path, cancel);
     }
     let dict_len = dict_column.dict.len() as u32;
     let (dict_offsets_base, dict_bytes_base, dict_bytes_len) =
@@ -5967,6 +5981,7 @@ fn merge_subfield_column_streamed(
     let mut codes_base: Option<u64> = None;
     let mut codes_len: u64 = 0;
     for (segment, remap) in run.iter().zip(remaps.iter()) {
+        look_at(cancel)?;
         let translated = match remap {
             Some(remap) => {
                 let source = segment
@@ -8415,13 +8430,20 @@ mod tests {
         );
 
         let mut store = SubfieldSegment::try_new().expect("tempfile for the merged column");
-        let streamed = merge_subfield_column_streamed(run, "NOM.raw", &mut store)
+        let [go_on, cancelled] = [false, true].map(AtomicBool::new);
+        let streamed = merge_subfield_column_streamed(run, "NOM.raw", &mut store, &go_on)
             .expect("streaming must succeed under normal (non-failing) I/O");
         assert!(
             streamed.disk.is_some(),
             "a successful streamed merge must produce an already-spilled column"
         );
-        let resident = merge_subfield_column_resident(run, "NOM.raw").unwrap();
+        let resident = merge_subfield_column_resident(run, "NOM.raw", &go_on).unwrap();
+        for interrupted in [
+            merge_subfield_column_streamed(run, "NOM.raw", &mut store, &cancelled),
+            merge_subfield_column_resident(run, "NOM.raw", &cancelled),
+        ] {
+            assert!(matches!(interrupted, Err(MergeError::Cancelled)));
+        }
         assert!(
             resident.disk.is_none(),
             "the resident fallback must produce a RAM column (nothing to \

@@ -948,9 +948,20 @@ fn segments(app: &AppState) -> usize {
     app.index_segment_count(DOCS)
 }
 
+/// Live and dead documents each word of the bodies has postings for.
+fn body_frequencies(app: &AppState) -> BTreeMap<String, u64> {
+    let store = app.store.read().unwrap();
+    let frequencies = store.indices[DOCS].index.term_doc_freqs("body");
+    frequencies.expect("a field").into_iter().collect()
+}
+
 /// The old versions in two segments, whose merge is held at `at`.
 fn app_with_paused_merge(at: PausePoint) -> (AppState, Pause) {
-    let (app, pause) = paused_app(at);
+    pause_merge(AppState::default(), at)
+}
+
+fn pause_merge(app: AppState, at: PausePoint) -> (AppState, Pause) {
+    let (app, pause) = pause_app(app, at);
     for ids in OLD_IDS.chunks(2) {
         app.apply_document_writes(ids.iter().copied().map(old_version).collect());
         publish_only(&app);
@@ -1013,6 +1024,110 @@ fn a_commit_interrupts_a_long_merge() {
     assert!(app.wait_for_merges(DOCS, MERGES_END));
     assert_changed_after_every_fold(&app);
     assert_eq!(segments(&app), 1);
+}
+
+/// A commit does not wait for ever for a merge it interrupted, nor interrupts
+/// the same one for ever: it goes on beside it. The deaths it writes in the
+/// segments being merged are found by the install.
+#[test]
+fn a_commit_goes_on_beside_a_merge() {
+    let commit_beside = |exhausted: bool| {
+        let dir = DataRoot::new();
+        let (app, pause) = pause_merge(dir.open(), PausePoint::MergeInstall);
+        let writer = app.writer_of(DOCS).unwrap();
+        if exhausted {
+            writer.merges.exhaust_cancels();
+        }
+        change_old_versions(&app);
+        app.refresh_index(DOCS).unwrap();
+        let interrupted = writer.merges.cancel_flag().load(Ordering::Relaxed);
+        assert_eq!(interrupted, !exhausted);
+        let sizes = {
+            let store = app.store.read().unwrap();
+            store.indices[DOCS].index.sealed_segment_sizes()
+        };
+        let dead: u32 = sizes[..2].iter().map(|(_, dead)| dead).sum();
+        assert_eq!(dead, 3, "in the segments: {sizes:?}");
+        assert_changed_published(&app);
+        let committed = observe(&app);
+
+        pause.resume.send(()).unwrap();
+        assert!(app.wait_for_merges(DOCS, MERGES_END));
+        assert_eq!(segments(&app), 1);
+        assert_eq!(observe(&app), committed);
+        app.expunge_deletes(DOCS).unwrap();
+        assert_eq!(body_frequencies(&app)["alpha"], 1);
+        assert_changed_after_every_fold(&app);
+        drop((writer, app));
+        assert_eq!(observe(&dir.open()), committed);
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| commit_beside(true));
+        scope.spawn(|| commit_beside(false));
+    });
+}
+
+/// Publishes make merges due while a commit holds the lane: they are done once
+/// it lets go, though nothing else is published. A direct publish that finds a
+/// generation taken merges nothing.
+#[test]
+fn merges_due_during_a_commit_are_done_after_it() {
+    let app = new_app();
+    let writer = app.writer_of(DOCS).unwrap();
+    let hold = app.settle_for_commit(DOCS).unwrap();
+    for id in ["over", "gone"] {
+        app.apply_document_writes(vec![old_version(id)]);
+        publish_only(&app);
+    }
+    assert_eq!(segments(&app), 2);
+
+    app.apply_document_writes(vec![old_version("back")]);
+    writer.freeze(&mut writer.lock_seq());
+    let step = writer.lock_frozen().take_step().unwrap();
+    {
+        let mut store = app.store.write().unwrap();
+        let data = store.indices.get_mut(DOCS).unwrap();
+        assert!(matches!(data.publish_pending(), Err(RefreshError::Busy)));
+    }
+    assert_eq!(segments(&app), 2, "left alone");
+    app.run_step(DOCS, &writer, step);
+    publish_only(&app);
+    assert_eq!(segments(&app), 3);
+
+    // The threads these publishes started found the lane held.
+    let deadline = Instant::now() + MERGES_END;
+    assert!(writer.merges.wait_idle(deadline));
+    assert_eq!(segments(&app), 3);
+    drop(hold);
+    while segments(&app) > 1 {
+        assert!(Instant::now() < deadline, "nobody merges");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// An expunge whose install a rebuild refuses starts again: the segments of
+/// the new layout are not skipped.
+#[test]
+fn an_expunge_overtaken_by_a_rebuild_starts_again() {
+    let (app, pause) = paused_app(PausePoint::MergeInstall);
+    app.set_merge_fanin_override(DOCS, 1);
+    app.apply_document_writes(OLD_IDS.map(old_version).to_vec());
+    publish_only(&app);
+    app.apply_document_writes(vec![delete_op("gone")]);
+    std::thread::scope(|scope| {
+        let expunge = scope.spawn(|| app.expunge_deletes(DOCS));
+        pause.reached.recv().unwrap();
+        let field = FieldMapping::new(FieldType::Keyword, None);
+        app.merge_field_mappings(DOCS, &[("late".to_owned(), field)])
+            .unwrap();
+        app.apply_document_writes(vec![delete_op("kept"), old_version("late")]);
+        publish_only(&app);
+        assert_eq!(body_frequencies(&app)["alpha"], 4);
+        pause.resume.send(()).unwrap();
+        expunge.join().unwrap().unwrap();
+    });
+    assert_eq!(body_frequencies(&app)["alpha"], 3);
+    assert_eq!(app.count(DOCS), 3);
 }
 
 /// A merge planned before a rebuild of the index is dropped.
@@ -1097,6 +1212,63 @@ fn a_rebuild_refuses_the_fold_it_overtakes() {
         fold.join().unwrap().unwrap();
     });
     assert_changed_realtime(&app);
+    assert_changed_after_every_fold(&app);
+}
+
+/// A fold that is given up, whatever the reason, lets publishes join its
+/// layers again.
+#[test]
+fn a_fold_given_up_releases_its_layers() {
+    let app = new_app();
+    let publish = |id: &str| {
+        app.apply_document_writes(vec![old_version(id)]);
+        publish_only(&app);
+        id_maps(&app)
+    };
+    assert_eq!(publish("over"), (0, 1));
+    let plan = app.store.read().unwrap().indices[DOCS].plan_fold();
+    assert_eq!(publish("gone"), (0, 2), "the pinned layer stays apart");
+    assert_eq!(publish("back"), (0, 2));
+    drop(plan.expect("a layer to fold"));
+    assert_eq!(publish("kept"), (0, 1));
+    change_old_versions(&app);
+    assert_changed_after_every_fold(&app);
+}
+
+/// The old versions are in the forward maps the lane is merging. They die, and
+/// two come back, before the merge is installed.
+#[test]
+fn t_pause_old_version_in_a_merging_forward_map() {
+    const TIERS: usize = 8;
+    let (app, pause) = paused_app(PausePoint::TierInstall);
+    app.set_densify_budget_docs_override(DOCS, Some(1));
+    let fillers = |round: usize| (0..70).map(move |n| format!("filler{round}x{n}"));
+    for round in 0..TIERS {
+        let mut writes: Vec<_> = fillers(round).map(|id| old_version(&id)).collect();
+        if round == TIERS / 2 {
+            writes.extend(OLD_IDS.map(old_version));
+        }
+        app.apply_document_writes(writes);
+        app.ensure_terms_ready(DOCS);
+    }
+    pause.reached.recv().unwrap();
+    assert_eq!(id_maps(&app), (TIERS, 0));
+    let scroll = published_view(&app);
+    let pinned = observe_hits(&scroll);
+
+    let deletes = (0..TIERS).flat_map(fillers).map(|id| delete_op(&id));
+    app.apply_document_writes(deletes.collect());
+    change_old_versions(&app);
+    assert_changed_realtime(&app);
+    app.ensure_terms_ready(DOCS);
+    assert_eq!(id_maps(&app), (TIERS + 1, 0));
+    assert_changed_published(&app);
+
+    pause.resume.send(()).unwrap();
+    assert!(app.wait_for_lanes(DOCS, MERGES_END));
+    assert_eq!(id_maps(&app), (2, 0));
+    assert_changed_published(&app);
+    assert_eq!(observe_hits(&scroll), pinned);
     assert_changed_after_every_fold(&app);
 }
 
@@ -1215,7 +1387,8 @@ fn a_failed_background_merge_keeps_its_inputs_and_blocks_commits() {
     let intact = std::fs::read(&spill).unwrap();
     std::fs::write(&spill, []).unwrap();
     pause.resume.send(()).unwrap();
-    assert!(app.wait_for_merges(DOCS, MERGES_END));
+    assert!(!app.wait_for_merges(DOCS, MERGES_END), "not settled");
+    assert!(!app.wait_for_lanes(DOCS, MERGES_END), "not settled");
     assert_eq!(segments(&app), 2, "the inputs stay");
 
     assert!(matches!(
@@ -1626,6 +1799,10 @@ fn writer_of_a_deleted_index_refuses_an_update() {
     );
     assert!(matches!(sequenced, Err(Unsequenced::StaleIndex)));
     assert_eq!(app.count(DOCS), 0);
+    // Whatever its lanes were doing is of no use.
+    for lane in [&old.merges, &old.small_merges, &old.folds, &old.tier_merges] {
+        assert!(lane.cancel_flag().load(Ordering::Relaxed));
+    }
 }
 
 // --- T-stress -------------------------------------------------------------
@@ -1911,7 +2088,16 @@ fn chaos_every_lane_at_work() {
     let sizes = app.store.read().unwrap().indices[DOCS]
         .index
         .sealed_segment_sizes();
-    let dead: u32 = sizes.iter().map(|(_, dead)| dead).sum();
+    // A dead document keeps its place in its segment, and none of its postings.
+    let alive: u32 = sizes.iter().map(|(docs, dead)| docs - dead).sum();
+    assert_eq!(alive as usize, live.len(), "{sizes:?}");
+    let frequencies = body_frequencies(&app);
+    for word in WORDS {
+        let holds = |source: &&Value| source["body"].as_str().unwrap().contains(word);
+        let expected = live.values().filter(holds).count() as u64;
+        let found = frequencies.get(word).copied().unwrap_or(0);
+        assert_eq!(found, expected, "{word}");
+    }
     let serial = new_app();
     for (id, source) in &live {
         serial.apply_document_writes(vec![index_op(id, source.clone())]);
@@ -1922,7 +2108,6 @@ fn chaos_every_lane_at_work() {
             assert_eq!(scores(app, query.clone()), scores(&serial, query), "{word}");
         }
     };
-    println!("{sizes:?}, {dead} dead slots without postings");
     compare(&app);
     drop(app);
     let reopened = dir.open();
