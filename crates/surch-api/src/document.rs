@@ -79,7 +79,7 @@ pub async fn document_handler(
     RawQuery(query): RawQuery,
     body: String,
 ) -> Response {
-    document_write(state, target, WriteRequest::Index { id, body }, query)
+    document_write(state, target, WriteRequest::Index { id, body }, query).await
 }
 
 /// `POST /{index}/_doc` lets the server assign the document ID.
@@ -89,7 +89,7 @@ pub async fn auto_id_document_handler(
     RawQuery(query): RawQuery,
     body: String,
 ) -> Response {
-    document_write(state, target, WriteRequest::AutoId { body }, query)
+    document_write(state, target, WriteRequest::AutoId { body }, query).await
 }
 
 pub async fn create_document_handler(
@@ -98,7 +98,7 @@ pub async fn create_document_handler(
     RawQuery(query): RawQuery,
     body: String,
 ) -> Response {
-    document_write(state, target, WriteRequest::Create { id, body }, query)
+    document_write(state, target, WriteRequest::Create { id, body }, query).await
 }
 
 pub async fn update_document_handler(
@@ -107,7 +107,7 @@ pub async fn update_document_handler(
     RawQuery(query): RawQuery,
     body: String,
 ) -> Response {
-    document_write(state, target, WriteRequest::Update { id, body }, query)
+    document_write(state, target, WriteRequest::Update { id, body }, query).await
 }
 
 pub async fn delete_document_handler(
@@ -115,7 +115,7 @@ pub async fn delete_document_handler(
     Path((target, id)): Path<(String, String)>,
     RawQuery(query): RawQuery,
 ) -> Response {
-    document_write(state, target, WriteRequest::Delete { id }, query)
+    document_write(state, target, WriteRequest::Delete { id }, query).await
 }
 
 pub async fn document_without_id_method_not_allowed(
@@ -216,8 +216,26 @@ impl WriteRequest {
     }
 }
 
-fn document_write(
+/// Writes run on Tokio's blocking pool, like `_bulk`: one may wait for the
+/// sequencer of its index, or for a refresh.
+async fn document_write(
     state: AppState,
+    target: String,
+    request: WriteRequest,
+    query: Option<String>,
+) -> Response {
+    let write = move || apply_document_write(&state, target, request, query);
+    match tokio::task::spawn_blocking(write).await {
+        Ok(response) => response,
+        Err(error) => {
+            tracing::error!(target: "surch_api", %error, "document write task failed");
+            OpenSearchError::internal_server_error().into_response()
+        }
+    }
+}
+
+fn apply_document_write(
+    state: &AppState,
     target: String,
     request: WriteRequest,
     query: Option<String>,
@@ -301,7 +319,7 @@ fn document_write(
                     | DocumentWriteOutcome::Updated
                     | DocumentWriteOutcome::Deleted
             ) {
-                crate::stats::refresh_memory_gauges(&state, &index);
+                crate::stats::refresh_memory_gauges(state, &index);
             }
             let status =
                 StatusCode::from_u16(outcome.status()).expect("valid document write status");
