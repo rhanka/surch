@@ -143,6 +143,38 @@ fn spawn_idle_auto_commit(app: &surch_api::state::AppState) -> Option<tokio::tas
     }))
 }
 
+/// Below this many open files a server says so when it starts. Elasticsearch
+/// asks for as many.
+const LOW_FILE_LIMIT: u64 = 65_535;
+/// Files open whatever the indices: standard streams, sockets, runtime, and
+/// what the commits and merges in progress open for a moment.
+const FILES_BESIDE_INDICES: u64 = 200;
+
+/// The soft limit of open files in the text of `/proc/self/limits`. `None` if
+/// there is no limit.
+fn soft_file_limit(limits: &str) -> Option<u64> {
+    let line = limits
+        .lines()
+        .find_map(|line| line.strip_prefix("Max open files"))?;
+    line.split_whitespace().next()?.parse().ok()
+}
+
+fn warn_of_a_low_file_limit() {
+    let limits = std::fs::read_to_string("/proc/self/limits").unwrap_or_default();
+    let Some(limit) = soft_file_limit(&limits).filter(|&limit| limit < LOW_FILE_LIMIT) else {
+        return;
+    };
+    // A small idle index holds one file: its `_source`.
+    let indices = limit.saturating_sub(FILES_BESIDE_INDICES);
+    tracing::warn!(
+        limit,
+        indices,
+        "the limit of open files is low: it leaves room for about {indices} small indices, \
+         fewer with large ones or many connections; raise it to {LOW_FILE_LIMIT} \
+         (docs/ops/file-descriptors.md)"
+    );
+}
+
 // Install both handlers before serving any writes.
 #[cfg(unix)]
 fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
@@ -188,6 +220,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     surch_api::telemetry::init_telemetry();
+    warn_of_a_low_file_limit();
 
     let config = server_config_from_env(env::vars())?;
     let bind_addr = config.bind_addr();
@@ -199,6 +232,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // request; any corrupt or version-mismatched file aborts the start.
     let shared = match data_dir_from_env(env::vars()) {
         Some(root) => {
+            // Spill tempfiles on the data directory's filesystem: sealing a
+            // segment then hard-links it into its index directory. Before the
+            // indices are opened, which moves their small segments there.
+            surch_index::postings::set_spill_dir(Some(root.join("tmp")));
             let app = surch_api::state::AppState::open_with_data_dir(&root).map_err(|error| {
                 eprintln!(
                     "surch-api: cannot open {} {}: {error}",
@@ -207,9 +244,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 );
                 error
             })?;
-            // Spill tempfiles on the data directory's filesystem: sealing a
-            // segment then hard-links it into its index directory.
-            surch_index::postings::set_spill_dir(Some(root.join("tmp")));
             eprintln!(
                 "surch-api: data directory {} opened ({} indices)",
                 root.display(),
@@ -250,7 +284,23 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{data_dir_from_env, run_mode_from_args, server_config_from_env, RunMode};
+    use super::{
+        data_dir_from_env, run_mode_from_args, server_config_from_env, soft_file_limit, RunMode,
+    };
+
+    #[test]
+    fn soft_file_limit_is_the_first_column() {
+        let limits = |soft: &str| {
+            format!(
+                "Limit                     Soft Limit           Hard Limit           Units     \n\
+                 Max processes             127000               127000               processes \n\
+                 Max open files            {soft}                 1048576              files     \n"
+            )
+        };
+        assert_eq!(soft_file_limit(&limits("1024")), Some(1024));
+        assert_eq!(soft_file_limit(&limits("unlimited")), None);
+        assert_eq!(soft_file_limit(""), None);
+    }
 
     #[test]
     fn data_dir_is_opt_in() {

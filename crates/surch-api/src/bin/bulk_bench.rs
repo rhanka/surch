@@ -785,9 +785,8 @@ async fn open_bench_state(
 }
 
 fn read_proc_status_u64(key: &str) -> u64 {
-    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
-        return 0;
-    };
+    // Never 0 for want of a file descriptor: that reads as a good result.
+    let status = std::fs::read_to_string("/proc/self/status").expect("read /proc/self/status");
     for line in status.lines() {
         if let Some(rest) = line.strip_prefix(key) {
             if let Some(val) = rest.split_whitespace().next() {
@@ -1434,6 +1433,14 @@ fn disk_kib(dir: &FsPath) -> u64 {
     entries.flatten().map(size).sum()
 }
 
+/// Files the process has open. The bench stops if it cannot tell: a process at
+/// its limit cannot list them, nor read its memory.
+fn open_files() -> usize {
+    let entries = std::fs::read_dir("/proc/self/fd").expect("list /proc/self/fd");
+    // The listing has one open too.
+    entries.count() - 1
+}
+
 /// G4 — Many small indices (1 000 indices full / 20 smoke), round-robin small batches.
 async fn run_g4(cfg: &Config) {
     let (index_count, batches_per_index, batch_docs) = match cfg.scale {
@@ -1486,13 +1493,18 @@ async fn run_g4(cfg: &Config) {
             let resp = bulk_state_handler(State(state.clone()), RawQuery(None), body)
                 .await
                 .into_response();
-            assert!(resp.status().is_success());
             lats.push(t0.elapsed().as_nanos() as u64);
+            assert!(resp.status().is_success());
+            let answer = axum::body::to_bytes(resp.into_body(), usize::MAX);
+            let answer = answer.await.expect("answer");
+            let answer: serde_json::Value = serde_json::from_slice(&answer).expect("a bulk answer");
+            assert_eq!(answer["errors"], false, "G4 {name}: refused documents");
         }
     }
     let wall_s = started.elapsed().as_secs_f64();
     let cpu_s = (process_cpu_s() - cpu_before).max(0.0);
     lats.sort_unstable();
+    let files_after = open_files();
     let rss_after = read_proc_status_u64("VmRSS:");
     let threads_after = read_proc_status_u64("Threads:");
     let disk_after = scenario_dir.as_deref().map(disk_kib);
@@ -1500,6 +1512,15 @@ async fn run_g4(cfg: &Config) {
     tokio::time::sleep(G4_IDLE).await;
     let rss_idle = read_proc_status_u64("VmRSS:");
     let threads_idle = read_proc_status_u64("Threads:");
+    let files_idle = open_files();
+    for idx in 0..index_count {
+        let count = state.count(&format!("idx-{idx:04}"));
+        assert_eq!(
+            count,
+            (batches_per_index * batch_docs) as u64,
+            "G4 idx-{idx:04}"
+        );
+    }
     let disk_idle = scenario_dir.as_deref().map(disk_kib);
 
     println!(
@@ -1525,6 +1546,8 @@ async fn run_g4(cfg: &Config) {
             "idle_rss_kib": rss_idle,
             "idle_rss_per_index_kib": (rss_idle.saturating_sub(rss_before)) as f64 / index_count.max(1) as f64,
             "idle_threads": threads_idle,
+            "open_files": files_after,
+            "idle_open_files": files_idle,
             "idle_disk_kib": disk_idle,
             "wall_s": wall_s,
             "cpu_s": cpu_s,

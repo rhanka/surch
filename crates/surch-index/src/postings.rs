@@ -23,6 +23,8 @@ use crate::document_index::batch::index_build_pool;
 use crate::document_index::MergeError;
 use crate::fuzzy::FuzzyTermHit;
 use crate::roaring::RoaringDocSet;
+#[doc(hidden)]
+pub use crate::spill::own_files::OwnFiles;
 /// The bytes of one dictionary: the FoR payload of each field, in one append
 /// per field (never one per term: that cost 43 % of the indexing throughput),
 /// then its per-term directory. With `SURCH_POSTINGS_DISK` they are the only

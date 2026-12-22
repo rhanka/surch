@@ -158,6 +158,12 @@ impl IndexWriter {
         Ok(settled)
     }
 
+    /// Have a file for a commit to name, even when it holds no document.
+    fn open_source(&self) -> Result<(), PersistError> {
+        let opened = self.source_mut().segment.open();
+        opened.map_err(|error| self.source_error(error))
+    }
+
     fn source_error(&self, error: std::io::Error) -> PersistError {
         PersistError::io(self.source().segment.path(), error)
     }
@@ -638,7 +644,7 @@ fn write_generation(
 fn fresh_state(data_dir: &DataDir, name: &str) -> Result<IndexPersistState, PersistError> {
     let dir = data_dir.index_dir(name);
     std::fs::create_dir_all(&dir).map_err(|error| PersistError::io(&dir, error))?;
-    fsync_dir(&data_dir.indices_dir())?;
+    data_dir.sync_indices()?;
     Ok(IndexPersistState::fresh(dir))
 }
 
@@ -666,6 +672,7 @@ impl InMemoryIndex {
         if pending {
             self.finalize_terms_for_refresh().map_err(corrupt)?;
         }
+        self.writer.open_source()?;
         let source = self.writer.settle_source()?;
         self.source_store = source.pin();
         if self.persist.is_none() {
@@ -811,6 +818,9 @@ impl AppState {
         let Some(pinned) = self.pin_for_commit(index, writer)? else {
             return Ok(());
         };
+        if pinned.data_dir.is_some() {
+            writer.open_source()?;
+        }
         // After the pin, so that every document of the view is in it.
         let source = writer.settle_source()?;
         let Pinned {

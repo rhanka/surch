@@ -21,7 +21,7 @@ use std::sync::Arc;
 /// Up to this size a segment has no file of its own.
 const SMALL_BYTES: usize = 256 << 10;
 
-/// Directory for new spill tempfiles: the configured one, else `TMPDIR`.
+/// A new name in the directory of the spill tempfiles.
 pub(crate) fn temp_path(kind: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -343,12 +343,6 @@ mod files {
     /// the last of them, so at worst a small segment holds this much disk.
     const SHARED_BYTES: u64 = 4 << 20;
 
-    #[cfg(not(test))]
-    pub(super) fn small_bytes() -> usize {
-        SMALL_BYTES
-    }
-
-    #[cfg(test)]
     pub(super) fn small_bytes() -> usize {
         match super::own_files::wanted() {
             true => 0,
@@ -527,20 +521,21 @@ mod files {
     }
 }
 
-/// For the tests that damage the file of a small segment.
-#[cfg(test)]
+/// For the tests, of this crate and of the others, that damage the file of a
+/// small segment.
 pub(crate) mod own_files {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+    use std::sync::{PoisonError, RwLock, RwLockReadGuard};
 
     static WANTED: AtomicUsize = AtomicUsize::new(0);
     static GATE: RwLock<()> = RwLock::new(());
 
     /// While it lives, every segment written or opened has its own file.
-    pub(crate) struct OwnFiles(#[allow(dead_code)] RwLockReadGuard<'static, ()>);
+    pub struct OwnFiles(#[allow(dead_code)] RwLockReadGuard<'static, ()>);
 
     impl OwnFiles {
-        pub(crate) fn new() -> Self {
+        #[allow(clippy::new_without_default)]
+        pub fn new() -> Self {
             let gate = GATE.read().unwrap_or_else(PoisonError::into_inner);
             WANTED.fetch_add(1, Ordering::SeqCst);
             Self(gate)
@@ -554,7 +549,8 @@ pub(crate) mod own_files {
     }
 
     /// While it lives, no other test has an [`OwnFiles`].
-    pub(super) fn none() -> RwLockWriteGuard<'static, ()> {
+    #[cfg(test)]
+    pub(super) fn none() -> std::sync::RwLockWriteGuard<'static, ()> {
         GATE.write().unwrap_or_else(PoisonError::into_inner)
     }
 
