@@ -2134,6 +2134,44 @@ static TIER_MERGES: HoldStats = HoldStats::new();
 static MERGE_BUILDS: HoldStats = HoldStats::new();
 static MERGE_INSTALLS: HoldStats = HoldStats::new();
 
+/// The steps of a commit. [`CommitStep::Blocked`] is not one of them: it is
+/// how long the commit keeps the writes of its index out.
+#[derive(Clone, Copy)]
+enum CommitStep {
+    Settle,
+    IdMaps,
+    Source,
+    Segments,
+    Ids,
+    Meta,
+    Manifest,
+    Install,
+    Total,
+    Blocked,
+}
+
+impl CommitStep {
+    const NAMES: [&'static str; 10] = [
+        "settle", "id_maps", "source", "segments", "ids", "meta", "manifest", "install", "total",
+        "blocked",
+    ];
+
+    /// Run `step`, and count the time it takes.
+    fn time<T>(self, step: impl FnOnce() -> T) -> T {
+        let started = std::time::Instant::now();
+        let result = step();
+        self.record(started.elapsed());
+        result
+    }
+
+    fn record(self, elapsed: std::time::Duration) {
+        COMMIT_STEPS[self as usize].record(elapsed);
+    }
+}
+
+static COMMIT_STEPS: [HoldStats; CommitStep::NAMES.len()] =
+    [const { HoldStats::new() }; CommitStep::NAMES.len()];
+
 #[cfg(test)]
 thread_local! {
     static BULK_PARALLEL_PREPARE_COMMITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -2191,7 +2229,7 @@ impl HoldSnapshot {
 }
 
 /// Snapshot of process-wide bulk-ingestion instrumentation counters.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct BulkPerfCounters {
     pub rebuild_index_calls: u64,
     pub rebuild_index_ns: u64,
@@ -2220,6 +2258,9 @@ pub struct BulkPerfCounters {
     pub fold_builds: HoldSnapshot,
     pub fold_installs: HoldSnapshot,
     pub tier_merges: HoldSnapshot,
+    /// Steps of the commits, by name. `blocked` is the time each one kept the
+    /// writes of its index out.
+    pub commit_steps: Vec<(&'static str, HoldSnapshot)>,
 }
 
 /// One consistent reading of the metrics [`refresh_memory_gauges`] sets.
@@ -7430,6 +7471,10 @@ impl AppState {
             fold_builds: FOLD_BUILDS.snapshot(),
             fold_installs: FOLD_INSTALLS.snapshot(),
             tier_merges: TIER_MERGES.snapshot(),
+            commit_steps: CommitStep::NAMES
+                .into_iter()
+                .zip(COMMIT_STEPS.iter().map(HoldStats::snapshot))
+                .collect(),
         }
     }
 
@@ -7455,7 +7500,10 @@ impl AppState {
             &FOLD_BUILDS,
             &FOLD_INSTALLS,
             &TIER_MERGES,
-        ] {
+        ]
+        .into_iter()
+        .chain(&COMMIT_STEPS)
+        {
             stats.reset();
         }
         DocumentIndex::reset_flush_stats();
@@ -7528,9 +7576,10 @@ impl AppState {
     /// released once the caller stops writing. Subsequent inserts
     /// start a new active segment.
     pub fn refresh_index(&self, index: &str) -> Result<(), RefreshError> {
+        let started = std::time::Instant::now();
         let mut store = self.commit_write(index);
         if let Some(data) = store.indices.get_mut(index) {
-            data.finalize_terms_for_refresh()?;
+            CommitStep::IdMaps.time(|| data.finalize_terms_for_refresh())?;
         }
         // MVP L6: `_refresh` is the durability point — the sealed state
         // just materialized becomes the new committed generation.
@@ -7538,6 +7587,7 @@ impl AppState {
         store.persist_aliases()?;
         self.invalidate_search_cache(index);
         drop(store);
+        CommitStep::Total.record(started.elapsed());
         // Match the post-bulk cache + gauge maintenance contract so a
         // refresh that frees the builder is observable through the
         // `surch_index_*` Prometheus gauges.
@@ -10757,6 +10807,7 @@ impl InMemoryIndex {
         let dir = state.dir.clone();
 
         // 1. `_source` store: durable bytes reachable as `<dir>/source.dat`.
+        let step = std::time::Instant::now();
         let source_target = dir.join(SOURCE_NAME);
         let source_len = self.source_store.bytes_written();
         if source_len < state.source_len {
@@ -10784,10 +10835,12 @@ impl InMemoryIndex {
                 source_chunks.push((source_len, hash));
             }
         }
+        CommitStep::Source.record(step.elapsed());
 
         // 2. Fold pending tombstones into segment live_docs, disarming the
         //    SegmentPersistCache identity trap so modified `.seg` files are
         //    always rewritten before manifest commit.
+        let step = std::time::Instant::now();
         let dirty_segments = if self.index.has_pending_tombstones() {
             Arc::make_mut(&mut self.index).fold_pending_tombstones()
         } else {
@@ -10799,8 +10852,10 @@ impl InMemoryIndex {
             &mut state.next_file_id,
             &dirty_segments,
         )?;
+        CommitStep::Segments.record(step.elapsed());
 
         // 3. Dense id maps, rewritten only when `densify` changed them.
+        let step = std::time::Instant::now();
         let ids = match &state.ids {
             Some((epoch, file)) if *epoch == self.dense_epoch => file.clone(),
             _ => {
@@ -10810,16 +10865,20 @@ impl InMemoryIndex {
                 })?
             }
         };
+        CommitStep::Ids.record(step.elapsed());
 
         // 4. Mapping, settings, counters, block directory, side postings.
+        let step = std::time::Instant::now();
         let meta_name = state.file_name("meta");
         let meta_version = crate::persist::meta_write_version();
         let meta = write_framed_file(&dir, &meta_name, META_KIND, meta_version, |out| {
             self.encode_meta(out, meta_version)
         })?;
         fsync_dir(&dir)?;
+        CommitStep::Meta.record(step.elapsed());
 
         // 5. Commit point.
+        let step = std::time::Instant::now();
         let manifest = IndexManifest {
             name: name.to_owned(),
             generation: state.generation + 1,
@@ -10831,6 +10890,7 @@ impl InMemoryIndex {
             source_chunks: source_chunks.clone(),
         };
         manifest.write(&dir)?;
+        CommitStep::Manifest.record(step.elapsed());
 
         state.generation = manifest.generation;
         state.segment_cache = segment_cache;
