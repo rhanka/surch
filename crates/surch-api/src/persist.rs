@@ -134,6 +134,8 @@ impl DataDir {
             .truncate(false)
             .open(&lock_path)
             .map_err(|source| PersistError::io(&lock_path, source))?;
+        #[cfg(test)]
+        let _no_process_starts = crate::test_scratch::no_process_starts();
         lock.try_lock().map_err(|error| {
             PersistError::io(
                 &lock_path,
@@ -1067,6 +1069,24 @@ mod tests {
         }
         assert_eq!(meta_version_on_disk(&root, "old"), META_FORMAT_VERSION);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Tests that start processes run beside the ones that reopen a directory.
+    #[test]
+    fn a_directory_reopens_while_processes_start() {
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    let mut child = std::process::Command::new("true");
+                    crate::test_scratch::spawn(&mut child).wait().unwrap();
+                }
+            });
+            let root = crate::test_scratch::Scratch::new("reopen-race");
+            let failed = (0..2_000).find_map(|_| DataDir::open(&root).err());
+            stop.store(true, Ordering::Relaxed);
+            assert!(failed.is_none(), "{failed:?}");
+        });
     }
 
     #[test]

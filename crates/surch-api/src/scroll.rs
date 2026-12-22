@@ -578,12 +578,12 @@ mod tests {
         // Exercise startup configuration without changing the environment
         // of other tests or relying on their initialization order.
         if std::env::var_os("SURCH_TEST_SCROLL_CHILD").is_none() {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
                 .arg("scroll_budget_tracks_the_process_memory_cap")
                 .env("SURCH_TEST_SCROLL_CHILD", "1")
-                .env("SURCH_MEMORY_LIMIT_BYTES", "4096")
-                .status()
-                .unwrap();
+                .env("SURCH_MEMORY_LIMIT_BYTES", "4096");
+            let status = crate::test_scratch::spawn(&mut child).wait().unwrap();
             assert!(status.success());
             return;
         }
