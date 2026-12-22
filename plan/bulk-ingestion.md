@@ -483,13 +483,14 @@ Known limits:
 - [x] Failures on the way, fixed: a thread of the commit read the clock again and could drop other deletes than the pin had (found with a pinned clock); it threw away the fold it had made; `persist_segments` took names it did not use; the sync lane wrote the same files as the commit in progress.
 - [x] Verification (workstation, Rust 1.91.1): `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` pass. `surch-api`: 981 passed, 0 failed, 6 ignored, final code. `surch-index`: 265 passed, `surch-store` and `matchid-replay`: 53 passed, 0 failed, on `7aa7ffd`; the commit after it only changes `surch-api`. The `surch-api` targets were run in four `cargo test` calls (two halves of the integration tests, library and binaries, doc tests), for lack of disk space.
 
-- [ ] Independent review (NO-GO on one P0, no P1, eight P2s), each finding checked in the code:
+- [x] Independent review (NO-GO on one P0, no P1, eight P2s), each finding checked in the code:
   - P0-1, confirmed and fixed: the sync lane waited for the store lock holding `synced`, which a commit that owns the index (settings, mapping, create on an existing index, snapshot pin) takes under the store lock. Both then waited for ever, and the whole server behind them. The lane now plans with a copy. No other lock is held that way in the commit, sync, fold and publish code. Tests: the plan of the lane blocked on the store holds nothing; eighty such operations beside a lane that always has work, each within a bound.
   - P2-1, confirmed and fixed: a commit waits for the background `fsync` in progress before its last check, and none starts until its manifest is there.
   - P2-2, rejected: installing a fold does drop the pins of the other plans, but every plan starts at the oldest published layer, which that install takes away. The others are refused with or without their pin; keeping it would only hold up the joins of the layers. Said in the code, and shown by a test.
   - P2-4: the header of `state_index_writer.rs` gives the order the code follows. P2-5: the ticker names every field of the state it rebuilds. P2-6: commit turns are first come, first served. P2-7: `docs/ops/persistence.md` describes the refusal of commits and the trim.
   - P2-3 and P2-8: recorded under the known limits, no code.
-  - Verification of these fixes: **not compiled yet**.
+  - The old P0-1 and P2-1, put back, fail the three tests written for them; the first operation beside the lane then never ends. P2-5 and P2-6 were not put back: the turns have a test of their order, the ticker has none for the two fields.
+  - Verification of these fixes (workstation, Rust 1.91.1): fmt check and workspace clippy `-D warnings` pass; `surch-api` 986 passed, 0 failed, 6 ignored; `surch-index` and `surch-store` 318 passed, 0 failed. The `surch-api` targets were run in parts. Throughput and `_refresh` times were not measured again.
 
 Workstation, 300 000 documents, shared disk: trends only. M5 against Lot C and `bulk_bench-m4final`, back to back, throughput mode, 16 writers, batches of 1 000:
 
