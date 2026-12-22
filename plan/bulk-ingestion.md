@@ -321,11 +321,11 @@ Design authority: `.design-review.md` (merged design = `.design-fable.md` skelet
 
 ### M3 checklist (`ingest-m3-opus` — per-index writer outside the store lock)
 
-- [x] `IndexWriter` (`crates/surch-api/src/state_index_writer.rs`): gate (shared by batches, exclusive for administration, a waiting exclusive holder goes first), sequencer, LIFO slot leases (`SURCH_WRITER_SLOTS`, default a quarter of the cores between 1 and 8). Lock order `catalog -> gate -> seq -> store -> {source, history}`.
+- [x] `IndexWriter` (`crates/surch-api/src/state_index_writer.rs`): gate (shared by batches, exclusive for administration, a waiting exclusive holder goes first), sequencer, LIFO slot leases (`SURCH_WRITER_SLOTS`, default a quarter of the cores between 1 and 8). Lock order: see the module header.
 - [x] `InMemoryIndex` is the published view only. The writer owns `SourceStore` and `WriteHistory`, each behind an `RwLock`; the view reads through a pin of the source.
 - [x] Prepare resolves the `_id`s against an immutable snapshot of the id maps (forward FST included); under the sequencer only the newer layers are looked up again.
-- [x] Background seal lane (`surch-seal`, started on demand). A write takes the store lock to install a sealed generation, and to show a mapping it extended. At most one generation is frozen and unpublished; a writer that fills the next one helps or waits, and is never rejected.
-- [x] Oversized bulks are sequenced in chunks of 1 024 documents. Partial updates and batches with an unknown field run under the sequencer.
+- [x] Background seal lane (`surch-seal`, started on demand). A write takes the store lock to install a sealed generation, and to show a mapping it extended. A full generation is rotated only when none is frozen and unpublished; a writer that fills the next one meanwhile helps or waits, and is never rejected. A read freezes the current generation whatever the queue holds. Generations are sealed and installed one at a time per index.
+- [x] Oversized bulks are sequenced in chunks of 1 024 documents and about 2 MiB of request JSON. Partial updates and batches with an unknown field run under the sequencer.
 - [x] `_source` blocks are compressed and written after the sequencer hold. The block directory is chunked, so growing it after a pin copies one chunk at most.
 - [x] Realtime GET / `_mget` through the live version map; `_count` immediate and exact; a search still publishes the pending writes first.
 - [x] Single-document writes run on `spawn_blocking`. Refresh, commit, mapping, settings, snapshot and alias removal drain the writer behind the exclusive gate.
@@ -337,7 +337,31 @@ Design authority: `.design-review.md` (merged design = `.design-fable.md` skelet
   - Fault injection: six faults seeded in the writer (stale id resolution, lost old or intra-generation tombstones, seal that does not wait for its batches, rebase that drops a pending layer, stale mapping accepted) each fail at least one of these tests. Two were first missed; the live counts are now compared at every cut.
   - Tests adapted to the new access paths, assertions unchanged: the id-map oracles read the pending generation through `realtime_*`; `bulk_lot_c_value_kinds_parity_on_intra_batch_kind_change` publishes before it reads the published kinds.
 - [x] Verification (workstation, Rust 1.91.1): `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` pass; `cargo test -p surch-index` 262 passed, 0 failed; `cargo test -p surch-api` 933 passed, 0 failed, 6 ignored.
-- [ ] Gates on the dedicated 32-vCPU VM: not measured yet, run by the conductor. Indicative numbers below: shared workstation (load 10–24), one run per cell, binaries back to back, production env, `--mapping dataprep`.
+- [x] Verification of the review fixes (VM, Rust 1.91.1): fmt check and workspace clippy `-D warnings` pass; `cargo test -p surch-index` 262 passed, 0 failed; `cargo test -p surch-api` 945 passed, 0 failed, 6 ignored. Throughput was not measured again after the fixes.
+- [x] Independent review (NO-GO on one P0), findings checked in the code and all confirmed:
+  - P0-1: creating an index that exists persisted it under the bare store lock, and could take a generation from the seal lane (lost generation, unusable index) or deadlock sequencer against store. Index creation now goes through the admin drain; the direct publish refuses a generation it does not own (`RefreshError::Busy`) and leaves it queued. Regression tests hold the lane before the seal and before the publish, then check count, GET, search and reopen.
+  - P2-1: the module header gives the order the code follows, with the two leaves held together and the one `store -> seq` exception.
+  - P2-3: generations of one index are sealed and installed strictly in turn, so a seal reads the integrity budget its predecessor left.
+  - P2-4: chunks are bounded in bytes too.
+  - P2-5: deletion and creation of the index under racing writes; deletion between the preparation of a batch and its sequencing; crash image and refresh with a seal in flight; stress with a data directory; T-pause (a) runs on any machine; the concurrent tests run again with compressed `_source` in a child process.
+- [ ] Gates on the dedicated 32-vCPU VM, 30 writers unless stated, run by the conductor on `1182126` (same code as `5303d14`, before the fixes of the review):
+
+  | cell | docs/s | other |
+  |---|---|---|
+  | 1 M docs, 0 permille dup | 81793 | |
+  | 1 M docs, 10 permille | 74622 | |
+  | 1 M docs, 8 writers, 0 / 10 permille | 50516 / 41360 | |
+  | 1 M docs, 1 writer, 0 / 10 permille | 10476 / 9954 | M2: 11211 / 11032 |
+  | 10 M docs, 10 permille | 47336 | longest store-lock hold 22.1 s, one inline merge |
+  | HTTP, 10 s timeout, 2 M docs | 75627 | 0 lost, max 1.7 s, exact count |
+  | G1 | 25934 | peak RSS 5.2 GB, longest search 5.1 s |
+
+  - Sequencer p99 ≤ 8 ms: NOT MET. 8.4 to 9.4 ms at 1 M docs, 33.6 ms on 100 % partial updates (merged under the sequencer until M6).
+  - 80 000 docs/s target: met at 1 M docs without duplicates, NOT MET at 10 permille (74 622), over HTTP (75 627) and at 10 M docs (47 336). The 42 500 floor is met in each of these write-only cells.
+  - 1 writer: 7 % and 10 % below M2.
+  - Longest store-lock hold: 22.1 s at 10 M docs, the inline merge that M4 takes out of the lock.
+  - Peak RSS against Lot C, and under jemalloc: missing source, no VM number recorded here.
+- [x] Indicative numbers, before the VM runs: shared workstation (load 10–24), one run per cell, binaries back to back, production env, `--mapping dataprep`.
 
   Throughput, 300 k docs. At this size at most one generation is published, so background sealing hardly shows here:
 
@@ -361,14 +385,14 @@ Design authority: `.design-review.md` (merged design = `.design-fable.md` skelet
 
   G1, 500 k docs (its minimum), 30 writers, 16 searchers: M2 20998 docs/s, peak RSS 6529 MiB; M3 92345 and 93420 docs/s, 2136 and 1906 MiB. Longest search 2.9 s on M2, 4.0 and 3.9 s on M3.
 
-  - 30 writers ≥ 42 500 floor and 80 000 target: reached here; the ≥ 2 M docs run on the VM is unverified.
+  - 30 writers ≥ 42 500 floor and 80 000 target: reached here.
   - docs/s rising from 1 to 8 to 30 writers, and ≥ Lot C at 1 writer: reached here.
   - Sequencer p99 ≤ 8 ms per batch: reached for index operations. NOT MET for partial updates (G2, 30 writers): p99 13.6 ms at 50 % and 18.9 ms at 100 %, because updates are merged under the sequencer in this lot. Single holds up to 56 ms were seen on the loaded workstation, cause unknown.
   - Peak RSS ≤ 1.25× Lot C: NOT MET with margin, 1.231 and 1.252 on two runs with glibc malloc. In the throughput mode at 300 k docs, whose generation never fills, the 30-writer process is at 1.34. An early build limited to 4 malloc arenas was at 1.07 (300 k docs, scaled-down budgets). The server uses jemalloc: not measured.
 - [ ] Known limits, left to later lots:
   - Merges and densify still run in the publish section, under the store lock (M4). On G1 the longest publish hold was 7.8 and 264 ms; it grows with the size of the merge, and writes wait for it.
   - A search waits for the seal of the generation it needs, hence the longest searches above (M5).
-  - Two generations frozen by reads and sealed at the same time each take the remaining P2 integrity budget: a small overshoot is possible.
+  - One seal thread per active index (review P2-2, for M6): the design asks for one shared background lane. The code starts one `surch-seal` thread per index that has a frozen generation, and the thread ends when the queue is empty. Idle indices keep none, but N indices written at once have up to N threads. M6 has to bound them with a small process-wide set, where a seal that waits for the inserts of its generation must not hold up the other indices.
 
 ### Full-scale run commands (32-core host, disk budget < 25 GB)
 

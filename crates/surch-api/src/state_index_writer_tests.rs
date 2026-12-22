@@ -9,10 +9,14 @@
 //!   version is being merged (lot M4).
 //! - **T-pause (e)**: the same while the id layer that holds it is being
 //!   folded (lot M4b).
-//! - A merge that fails in the background, a crash with lanes in flight.
-//! - **T-stress**: thirty writer threads, searches, scrolls and refreshes.
+//! - A merge that fails in the background.
+//! - Commits, crashes and deletions of the index while the lane is busy.
+//! - **T-stress**: thirty writer threads, searches, scrolls and refreshes, in
+//!   memory and with a data directory.
 //! - **Chaos**: the same with budgets so small that every lane always works,
 //!   and snapshots; then exact scores, and a reopen.
+//! - The concurrent tests again with compressed `_source` blocks, in a
+//!   process of their own.
 //! - Mapping evolution, and retries of a batch that did or did not finish.
 
 use super::*;
@@ -783,10 +787,10 @@ struct Pause {
 }
 
 fn paused_app(at: PausePoint) -> (AppState, Pause) {
-    paused(at, AppState::default())
+    pause_app(AppState::default(), at)
 }
 
-fn paused(at: PausePoint, app: AppState) -> (AppState, Pause) {
+fn pause_app(app: AppState, at: PausePoint) -> (AppState, Pause) {
     let (reach, reached) = mpsc::channel();
     let (resume, resumed) = mpsc::channel();
     let once = Mutex::new(Some((reach, resumed)));
@@ -888,9 +892,6 @@ fn t_pause_old_version_in_another_slot() {
         let seq = writer.lock_seq();
         Arc::clone(&seq.active.as_ref().unwrap().slots)
     };
-    if writer_slots() < 2 {
-        return;
-    }
     {
         let _first = slots.lease();
         change_old_versions(&app);
@@ -1185,33 +1186,12 @@ fn small_segments_collapse_behind_a_long_merge() {
     assert_eq!(tag_counts(&app)["red"], 6_000);
 }
 
-struct TestDir(std::path::PathBuf);
-
-impl TestDir {
-    fn new(name: &str) -> Self {
-        let name = format!("surch-{name}-{}", uuid::Uuid::new_v4());
-        let path = std::env::temp_dir().join(name);
-        std::fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-
-    fn open(&self) -> AppState {
-        AppState::open_with_data_dir(&self.0).unwrap()
-    }
-}
-
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 /// A merge fails on the background lane: its inputs stay, searches and writes
 /// go on, no commit succeeds until a retry does.
 #[test]
 fn a_failed_background_merge_keeps_its_inputs_and_blocks_commits() {
-    let dir = TestDir::new("merge-failure");
-    let (app, pause) = paused(PausePoint::MergeBuild, dir.open());
+    let dir = DataRoot::new();
+    let (app, pause) = pause_app(dir.open(), PausePoint::MergeBuild);
     app.set_postings_disk_enabled(DOCS, true);
     app.refresh_index(DOCS).unwrap();
     let manifest = dir.0.join(format!("indices/i-{DOCS}/MANIFEST"));
@@ -1261,18 +1241,6 @@ fn a_failed_background_merge_keeps_its_inputs_and_blocks_commits() {
     assert_changed_published(&dir.open());
 }
 
-fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        match entry.file_type().unwrap().is_dir() {
-            true => copy_dir(&entry.path(), &target),
-            false => drop(std::fs::copy(entry.path(), target).unwrap()),
-        }
-    }
-}
-
 /// T-crash with a lane in flight: whatever the lane was doing, what is on disk
 /// is the last commit.
 #[test]
@@ -1284,7 +1252,7 @@ fn t_crash_with_a_lane_in_flight_reopens_the_last_commit() {
         PausePoint::MergeInstall,
         PausePoint::FoldInstall,
     ] {
-        let dir = TestDir::new("crash-lane");
+        let dir = DataRoot::new();
         let committed = {
             let app = dir.open();
             create_docs(&app);
@@ -1294,7 +1262,7 @@ fn t_crash_with_a_lane_in_flight_reopens_the_last_commit() {
             app.refresh_index(DOCS).unwrap();
             observe(&app)
         };
-        let (app, pause) = paused(at, dir.open());
+        let (app, pause) = pause_app(dir.open(), at);
         assert_eq!(observe(&app), committed);
         app.set_postings_disk_enabled(DOCS, true);
         app.set_densify_budget_docs_override(DOCS, Some(1));
@@ -1307,8 +1275,7 @@ fn t_crash_with_a_lane_in_flight_reopens_the_last_commit() {
             app.start_lane(DOCS, &writer);
         }
         pause.reached.recv().unwrap();
-        let crashed = TestDir::new("crash-lane-copy");
-        copy_dir(&dir.0, &crashed.0);
+        let crashed = crash_image(&dir);
         assert_eq!(observe(&crashed.open()), committed, "{at:?}");
 
         // Without the crash, everything written is there after a commit.
@@ -1321,6 +1288,344 @@ fn t_crash_with_a_lane_in_flight_reopens_the_last_commit() {
         drop((writer, app));
         assert_eq!(observe(&dir.open()), last, "{at:?}");
     }
+}
+
+// --- Commits while the lane is busy ----------------------------------------
+
+/// A data directory, removed with the test.
+struct DataRoot(std::path::PathBuf);
+
+impl DataRoot {
+    fn new() -> Self {
+        Self(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()))
+    }
+
+    /// Waits for a lane thread that still holds the previous state, and with
+    /// it the lock of the directory.
+    fn open(&self) -> AppState {
+        let started = Instant::now();
+        loop {
+            match AppState::open_with_data_dir(&self.0) {
+                Ok(app) => return app,
+                Err(error) if started.elapsed() > Duration::from_secs(20) => panic!("{error:?}"),
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    }
+}
+
+impl Drop for DataRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A persistent index whose old versions the lane holds at `at`, and whose
+/// new versions are in the generation being written.
+fn persistent_app_with_busy_lane(root: &DataRoot, at: PausePoint) -> (AppState, Pause) {
+    let (app, pause) = pause_app(root.open(), at);
+    let writer = app.writer_of(DOCS).unwrap();
+    app.apply_document_writes(OLD_IDS.map(old_version).to_vec());
+    writer.freeze(&mut writer.lock_seq());
+    app.start_lane(DOCS, &writer);
+    pause.reached.recv().unwrap();
+    change_old_versions(&app);
+    (app, pause)
+}
+
+/// Creating an index that exists commits it, which must wait for the
+/// generation the lane holds instead of taking it.
+fn create_existing_index_with_busy_lane(at: PausePoint) {
+    let root = DataRoot::new();
+    let (app, pause) = persistent_app_with_busy_lane(&root, at);
+    let creator = std::thread::spawn({
+        let app = app.clone();
+        move || create_docs(&app)
+    });
+    // Enough for a creation that does not wait to do its damage.
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!creator.is_finished(), "the creation did not wait");
+    assert_changed_realtime(&app);
+    pause.resume.send(()).unwrap();
+    creator.join().unwrap();
+    assert_changed_published(&app);
+    let committed = observe(&app);
+    // Acknowledged after the commit, never committed: a restart loses it.
+    app.apply_document_writes(vec![new_version("late")]);
+    drop(app);
+    let reopened = root.open();
+    assert_eq!(observe(&reopened), committed);
+    assert_changed_after_every_fold(&reopened);
+}
+
+#[test]
+fn create_existing_index_while_the_lane_seals() {
+    create_existing_index_with_busy_lane(PausePoint::Seal);
+}
+
+#[test]
+fn create_existing_index_while_the_lane_publishes() {
+    create_existing_index_with_busy_lane(PausePoint::Publish);
+}
+
+/// A direct publish by a caller that did not drain the queue fails, and
+/// leaves the generation to the thread that works on it.
+#[test]
+fn direct_publish_refuses_a_generation_it_does_not_own() {
+    for at in [PausePoint::Seal, PausePoint::Publish] {
+        let root = DataRoot::new();
+        let (app, pause) = persistent_app_with_busy_lane(&root, at);
+        {
+            let mut store = app.store.write().unwrap();
+            let data = store.indices.get_mut(DOCS).unwrap();
+            assert!(matches!(data.publish_pending(), Err(RefreshError::Busy)));
+            assert_eq!(data.writer.lock_frozen().entries.len(), 2);
+        }
+        assert_changed_realtime(&app);
+        pause.resume.send(()).unwrap();
+        assert_changed_after_every_fold(&app);
+    }
+}
+
+/// Copy of what a crash would leave on disk at this moment.
+fn crash_image(root: &DataRoot) -> DataRoot {
+    fn copy(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+    let image = DataRoot::new();
+    copy(&root.0, &image.0);
+    image
+}
+
+/// A crash while the lane is busy leaves the last commit, whole. A refresh
+/// that starts then waits for the lane and commits everything acknowledged.
+#[test]
+fn reopen_with_a_seal_in_flight() {
+    for at in [PausePoint::Seal, PausePoint::Publish] {
+        let root = DataRoot::new();
+        {
+            let app = root.open();
+            create_docs(&app);
+            app.apply_document_writes(vec![old_version("kept"), old_version("over")]);
+            app.refresh_index(DOCS).unwrap();
+        }
+        let (app, pause) = pause_app(root.open(), at);
+        let committed = observe(&app);
+        assert_eq!(committed.count, 2);
+        let writer = app.writer_of(DOCS).unwrap();
+        app.apply_document_writes(vec![old_version("gone"), old_version("back")]);
+        writer.freeze(&mut writer.lock_seq());
+        app.start_lane(DOCS, &writer);
+        pause.reached.recv().unwrap();
+        change_old_versions(&app);
+
+        let crashed = crash_image(&root);
+        assert_eq!(observe(&crashed.open()), committed, "after a crash {at:?}");
+
+        let refresher = std::thread::spawn({
+            let app = app.clone();
+            move || app.refresh_index(DOCS).unwrap()
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!refresher.is_finished(), "the refresh did not wait");
+        pause.resume.send(()).unwrap();
+        refresher.join().unwrap();
+        let refreshed = observe(&app);
+        drop((app, writer));
+        let reopened = root.open();
+        assert_eq!(observe(&reopened), refreshed);
+        assert_changed_after_every_fold(&reopened);
+    }
+}
+
+/// The index is deleted and created again while batches are written to it and
+/// the lane works: each acknowledged write is in the index it was made to, and
+/// none reaches the next one.
+#[test]
+fn delete_index_racing_writes() {
+    const WRITERS: usize = 8;
+    const ROUNDS: usize = 12;
+    let root = DataRoot::new();
+    let app = root.open();
+    create_docs(&app);
+    // Even while an index is there for good, odd from the start of a deletion
+    // to the end of the creation that follows it.
+    let epoch = AtomicUsize::new(0);
+    let done = AtomicBool::new(false);
+    let last = 2 * ROUNDS;
+    let writes: Vec<(String, usize, usize, bool)> = std::thread::scope(|scope| {
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|thread| {
+                let (app, epoch, done) = (&app, &epoch, &done);
+                scope.spawn(move || {
+                    let mut writes = Vec::new();
+                    let (mut batch, mut current, mut started) = (0, 0, 0);
+                    let mut finished = false;
+                    while !finished {
+                        // One more batch once the index is there for good.
+                        finished = done.load(Ordering::SeqCst);
+                        let before = epoch.load(Ordering::SeqCst);
+                        if current != before {
+                            (current, started) = (before, 0);
+                        }
+                        if started == 60 && !finished {
+                            // Keeps the index small enough for one search.
+                            std::thread::sleep(Duration::from_millis(1));
+                            continue;
+                        }
+                        started += 1;
+                        batch += 1;
+                        let ids: Vec<_> =
+                            (0..4).map(|n| format!("w{thread}b{batch}n{n}")).collect();
+                        // Deletes alone do not create the index: they may find
+                        // it missing.
+                        let deletes = batch % 4 == 0 && !finished;
+                        let operations = ids.iter().map(|id| {
+                            if deletes {
+                                return delete_op(id);
+                            }
+                            index_op(id, json!({"body": format!("alpha {id}"), "tag": "red"}))
+                        });
+                        let results = app.apply_document_writes(operations.collect());
+                        let after = epoch.load(Ordering::SeqCst);
+                        for (id, result) in ids.into_iter().zip(results) {
+                            let indexed = match result {
+                                DocumentWriteResult::Applied { outcome, .. } => {
+                                    outcome == DocumentWriteOutcome::Created
+                                }
+                                DocumentWriteResult::Failed {
+                                    error: DocumentWriteError::IndexMissing,
+                                    ..
+                                } if deletes => false,
+                                failed => panic!("{failed:?}"),
+                            };
+                            writes.push((id, before, after, indexed));
+                        }
+                    }
+                    writes
+                })
+            })
+            .collect();
+        for _ in 0..ROUNDS {
+            app.set_flush_budget_bytes_override(DOCS, Some(16 * 1024));
+            if let Some(writer) = app.writer_of(DOCS) {
+                writer.publish_in_background();
+            }
+            std::thread::sleep(Duration::from_millis(25));
+            epoch.fetch_add(1, Ordering::SeqCst);
+            app.try_delete_index(DOCS).unwrap();
+            // Unless a write already did, with the mapping it needs.
+            create_docs(&app);
+            epoch.fetch_add(1, Ordering::SeqCst);
+        }
+        std::thread::sleep(Duration::from_millis(25));
+        done.store(true, Ordering::SeqCst);
+        let writers = writers.into_iter().map(|writer| writer.join());
+        writers
+            .flat_map(|writes| writes.expect("a writer"))
+            .collect()
+    });
+
+    let found = hits(&app, json!({"match_all": {}}));
+    assert_eq!(app.count(DOCS), found.len() as u64);
+    assert_eq!(hits(&app, json!({"term": {"body": "alpha"}})), found);
+    let (mut kept, mut dropped) = (0, 0);
+    for (id, before, after, indexed) in &writes {
+        let live = app.get_document(DOCS, id).is_some();
+        assert_eq!(live, found.contains(id), "{id}");
+        if !indexed {
+            assert!(!live, "{id}");
+        } else if *before == last {
+            assert!(live, "{id} was acknowledged by the last index");
+            kept += 1;
+        } else if *after < last - 1 {
+            assert!(!live, "{id} was written to a deleted index");
+            dropped += 1;
+        }
+    }
+    assert!(kept > 0 && dropped > 0, "{kept} kept, {dropped} dropped");
+
+    app.refresh_index(DOCS).unwrap();
+    let refreshed = observe(&app);
+    drop(app);
+    assert_eq!(observe(&root.open()), refreshed);
+}
+
+/// The index is deleted, and maybe created again, between the preparation of a
+/// batch and its sequencing: the batch goes to the index that is there, never
+/// to the writer of the deleted one.
+#[test]
+fn delete_index_between_prepare_and_sequence() {
+    for recreate in [false, true] {
+        let mut app = new_app();
+        app.apply_document_writes(vec![old_version("gone")]);
+        let old = app.writer_of(DOCS).unwrap();
+        let (other, once) = (app.clone(), AtomicBool::new(false));
+        app.before_bulk_commit = Some(Arc::new(move || {
+            if !once.swap(true, Ordering::Relaxed) {
+                other.delete_index(DOCS);
+                if recreate {
+                    create_docs(&other);
+                }
+            }
+        }));
+        let results = app.apply_document_writes(vec![new_version("over"), delete_op("gone")]);
+        let outcomes = results.iter().map(|result| match result {
+            DocumentWriteResult::Applied {
+                outcome, revision, ..
+            } => (*outcome, revision.seq_no),
+            DocumentWriteResult::Failed { .. } => panic!("{result:?}"),
+        });
+        // Numbered from zero, in an index that never held `gone`.
+        assert_eq!(
+            outcomes.collect::<Vec<_>>(),
+            [
+                (DocumentWriteOutcome::Created, 0),
+                (DocumentWriteOutcome::NotFound, 1)
+            ]
+        );
+        assert!(!Arc::ptr_eq(&old, &app.writer_of(DOCS).unwrap()));
+        assert_eq!(app.count(DOCS), 1);
+        assert!(app.get_document(DOCS, "over").is_some());
+        let over = BTreeSet::from(["over".to_owned()]);
+        assert_eq!(hits(&app, json!({"match_all": {}})), over);
+        app.refresh_index(DOCS).unwrap();
+        assert_eq!(hits(&app, json!({"term": {"body": "bravo"}})), over);
+    }
+}
+
+/// The same for a partial update, which is not prepared: the writer of the
+/// deleted index refuses it.
+#[test]
+fn writer_of_a_deleted_index_refuses_an_update() {
+    let app = new_app();
+    app.apply_document_writes(vec![old_version("gone")]);
+    let old = app.writer_of(DOCS).unwrap();
+    let source = json!({"body": "bravo", "tag": "blue"});
+    let update = update_op("gone", source.clone(), Some(source));
+    let mut batch = Batch::of(&app, vec![update]);
+    app.delete_index(DOCS);
+    create_docs(&app);
+    let sequenced = app.sequence_chunk(
+        DOCS,
+        &old,
+        &mut batch.items,
+        &batch.prepared,
+        None,
+        &mut || unreachable!("no generated id"),
+        &mut batch.results,
+    );
+    assert!(matches!(sequenced, Err(Unsequenced::StaleIndex)));
+    assert_eq!(app.count(DOCS), 0);
 }
 
 // --- T-stress -------------------------------------------------------------
@@ -1349,9 +1654,12 @@ fn stress_writer(app: &AppState, thread: usize, batches: usize) -> History {
             });
         }
         let own = format!("own{thread}x{batch}");
-        writes.push(index_op(&own, json!({"body": own, "tag": "own"})));
+        let document = json!({"body": own, "tag": "own"});
+        writes.push(index_op(&own, document.clone()));
         let results = app.apply_document_writes(writes.clone());
         assert_eq!(results.len(), writes.len());
+        // A realtime read, whatever became of its `_source` block.
+        assert_eq!(app.get_document(DOCS, &own), Some(document));
         for (write, result) in writes.into_iter().zip(results) {
             let DocumentWriteResult::Applied {
                 id,
@@ -1383,6 +1691,71 @@ fn stress_writer(app: &AppState, thread: usize, batches: usize) -> History {
 
 fn stamp(source: &Value) -> &Value {
     source.get("stamp").unwrap_or(source)
+}
+
+/// T-stress: every acknowledged write is found, in one consistent order.
+#[test]
+fn t_stress_thirty_writers_with_searches_scrolls_and_refreshes() {
+    t_stress(&new_app());
+}
+
+/// The same when each refresh also commits; the index is opened again at the
+/// end.
+#[test]
+fn t_stress_thirty_writers_with_commits() {
+    let root = DataRoot::new();
+    let app = root.open();
+    create_docs(&app);
+    t_stress(&app);
+    app.refresh_index(DOCS).unwrap();
+    let refreshed = observe(&app);
+    drop(app);
+    assert_eq!(observe(&root.open()), refreshed);
+}
+
+/// The tests of this file that run threads, with `_source` compressed in
+/// blocks. The mode is read once per process, hence the child.
+#[test]
+fn concurrent_tests_with_compressed_source() {
+    let tests = [
+        "create_existing_index_while_the_lane_publishes",
+        "create_existing_index_while_the_lane_seals",
+        "delete_index_racing_writes",
+        "mapping_evolution_concurrent_dynamic_batches",
+        "reopen_with_a_seal_in_flight",
+        "source_is_compressed_when_asked",
+        "t_diff_concurrent_schedules_0",
+        "t_pause_old_version_frozen_and_unsealed",
+        "t_pause_old_version_in_another_slot",
+        "t_pause_old_version_sealed_and_unpublished",
+        "t_stress_thirty_writers_with_commits",
+        "t_stress_thirty_writers_with_searches_scrolls_and_refreshes",
+    ];
+    let module = module_path!().split_once("::").expect("a module path").1;
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .args(tests.map(|test| format!("{module}::{test}")))
+        .env("SURCH_SOURCE_COMPRESS", "1")
+        .env_remove("SURCH_SOURCE_COMPRESS_MODE")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    let ran = format!("test result: ok. {} passed", tests.len());
+    assert!(output.status.success() && text.contains(&ran), "{text}");
+}
+
+#[test]
+fn source_is_compressed_when_asked() {
+    let asked = std::env::var("SURCH_SOURCE_COMPRESS").is_ok_and(|value| value == "1");
+    assert_eq!(!matches!(source_write_mode(), SourceWriteMode::Raw), asked);
+}
+
+fn t_stress(app: &AppState) {
+    app.set_flush_budget_bytes_override(DOCS, Some(48 * 1024));
+    app.writer_of(DOCS).unwrap().publish_in_background();
+    let publications = PUBLICATIONS.load(Ordering::Relaxed);
+    stress(app, (30, 40), 4, || app.refresh_index(DOCS).unwrap());
+    assert!(PUBLICATIONS.load(Ordering::Relaxed) > publications + 10);
 }
 
 /// Writers, readers that also scroll, and a thread that refreshes, all at
@@ -1492,17 +1865,6 @@ fn assert_holds(app: &AppState, live: &BTreeMap<String, Value>) {
     assert_eq!(tag_counts(app), tags);
 }
 
-/// T-stress.
-#[test]
-fn t_stress_thirty_writers_with_searches_scrolls_and_refreshes() {
-    let app = new_app();
-    app.set_flush_budget_bytes_override(DOCS, Some(48 * 1024));
-    app.writer_of(DOCS).unwrap().publish_in_background();
-    let publications = PUBLICATIONS.load(Ordering::Relaxed);
-    stress(&app, (30, 40), 4, || app.refresh_index(DOCS).unwrap());
-    assert!(PUBLICATIONS.load(Ordering::Relaxed) > publications + 10);
-}
-
 /// Score of each document a query finds.
 fn scores(app: &AppState, query: Value) -> BTreeMap<String, String> {
     let found = search(app, json!({"query": query, "size": 10_000}));
@@ -1519,7 +1881,7 @@ fn scores(app: &AppState, query: Value) -> BTreeMap<String, String> {
 /// with commits and snapshots, on budgets that keep every lane at work.
 #[test]
 fn chaos_every_lane_at_work() {
-    let dir = TestDir::new("chaos");
+    let dir = DataRoot::new();
     let app = dir.open();
     create_docs(&app);
     app.set_postings_disk_enabled(DOCS, true);
@@ -1566,6 +1928,78 @@ fn chaos_every_lane_at_work() {
     let reopened = dir.open();
     assert_holds(&reopened, &live);
     compare(&reopened);
+}
+
+// --- Bounds ---------------------------------------------------------------
+
+/// A sequencer hold is bounded in documents and in bytes, and a document over
+/// the bound is still written.
+#[test]
+fn chunks_are_bounded_in_documents_and_bytes() {
+    let lengths = |operations: Vec<DocumentWriteOperation>| {
+        let writes: Vec<Write> = operations.into_iter().map(|op| (op, None)).collect();
+        let mut items = items_of(&writes);
+        let mut position = 0;
+        let mut lengths = Vec::new();
+        for chunk in chunks(&mut items) {
+            for item in chunk.iter() {
+                assert_eq!(item.position, position);
+                position += 1;
+            }
+            lengths.push(chunk.len());
+        }
+        assert_eq!(position, writes.len());
+        lengths
+    };
+    let sized =
+        |id: usize, bytes: usize| index_op(&id.to_string(), json!({"body": "a".repeat(bytes)}));
+    let third = CHUNK_MAX_BYTES / 3;
+    assert_eq!(lengths(vec![]), [0; 0]);
+    assert_eq!(lengths(vec![delete_op("a"); 2_500]), [1_024, 1_024, 452]);
+    let small = (0..2_500).map(|n| sized(n, 10)).collect();
+    assert_eq!(lengths(small), [1_024, 1_024, 452]);
+    let large = (0..5).map(|n| sized(n, third)).collect();
+    assert_eq!(lengths(large), [2, 2, 1]);
+    let huge = [1, 2 * CHUNK_MAX_BYTES, 1, 1, 2 * CHUNK_MAX_BYTES];
+    let huge: Vec<_> = huge.iter().enumerate().map(|(n, &b)| sized(n, b)).collect();
+    assert_eq!(lengths(huge.clone()), [1, 1, 2, 1]);
+    let update = |id: &str| update_op(id, json!({"body": "a".repeat(third)}), None);
+    assert_eq!(lengths(vec![update("a"), update("b"), update("c")]), [2, 1]);
+
+    let app = new_app();
+    let results = app.apply_document_writes(huge);
+    let applied =
+        |result: &DocumentWriteResult| matches!(result, DocumentWriteResult::Applied { .. });
+    assert!(results.iter().all(applied));
+    assert_eq!(hits(&app, json!({"match_all": {}})).len(), 5);
+}
+
+/// A generation is sealed once the previous one is installed: two seals would
+/// each spend the whole integrity budget that is left.
+#[test]
+fn generations_are_sealed_one_at_a_time() {
+    let app = new_app();
+    let writer = app.writer_of(DOCS).unwrap();
+    for id in OLD_IDS {
+        app.apply_document_writes(vec![old_version(id)]);
+        writer.freeze(&mut writer.lock_seq());
+    }
+    let take = || writer.lock_frozen().take_step();
+    for generation in 0..OLD_IDS.len() as u64 {
+        let seal = take().expect("a generation to seal");
+        assert!(matches!(seal, Step::Seal(at, _) if at == generation));
+        assert!(take().is_none(), "a second seal");
+        app.run_step(DOCS, &writer, seal);
+        let publish = take().expect("a generation to install");
+        assert!(matches!(publish, Step::Publish(at, _) if at == generation));
+        assert!(take().is_none(), "a seal before the install");
+        app.run_step(DOCS, &writer, publish);
+    }
+    assert!(take().is_none());
+    assert_eq!(
+        hits(&published_view(&app), json!({"match_all": {}})).len(),
+        4
+    );
 }
 
 // --- Mapping evolution ----------------------------------------------------
