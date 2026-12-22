@@ -101,6 +101,9 @@ replay. E1 owns open-load qualification.
   84 199 docs/s over HTTP at 10 M docs, 0 lost (M4 checklist of the plan).
   M5 (refresh policies, commits beside the writes) built on `ingest-m5-opus`:
   gates at 10 M not measured yet (M5 checklist).
+  M6 (partial updates prepared off the sequencer, shared background threads,
+  one memory budget, disk reserved as needed) built on `ingest-m6-opus`: gates
+  not measured on the VM yet (M6 checklist).
 
 <details>
 <summary>Earlier performance evidence</summary>
