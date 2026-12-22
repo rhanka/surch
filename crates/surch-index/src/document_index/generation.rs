@@ -37,7 +37,7 @@ use std::sync::Arc;
 
 use rayon::prelude::*;
 
-use super::batch::{in_lock_pool, AnalyzedBatch, BatchTarget, NOT_INSERTED};
+use super::batch::{index_build_pool, AnalyzedBatch, BatchTarget, NOT_INSERTED};
 use super::prefix_layers::{PrefixJoin, PrefixLayer};
 use super::{
     AnalyzedDocument, DocumentIndex, DocumentIndexError, FieldLengthStats, LiveDocsBitset,
@@ -389,7 +389,7 @@ pub fn seal_generation(frozen: FrozenGeneration) -> Option<SealedGeneration> {
     // Nothing is shared between two fields, nor between a dictionary and a
     // column: a generation spread over many slots seals about as fast as one
     // that fills a single slot.
-    let (terms, (prefix_layer, (field_stats, subfield_values))) = in_lock_pool(|| {
+    let (terms, (prefix_layer, (field_stats, subfield_values))) = index_build_pool(|| {
         rayon::join(
             || PostingsBuilder::build_union(postings, disk_enabled, p2_integrity_max_bytes),
             || {

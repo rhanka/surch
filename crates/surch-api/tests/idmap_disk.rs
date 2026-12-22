@@ -6,6 +6,10 @@
 //! poisoning the store lock, and serves concurrent reads while a first
 //! write brings the maps back to the heap.
 //!
+//! Under that fault, aggregations without hits still answer 200, and exactly:
+//! they read the postings, the columns and the live-document bits checked at
+//! open, never the id maps.
+//!
 //! The id-map mode override is process-wide, so every scenario runs in one
 //! test, in sequence, in its own test binary.
 
