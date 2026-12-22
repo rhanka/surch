@@ -35,7 +35,7 @@ impl TestDir {
     fn new(tag: &str) -> Self {
         let base = std::env::var_os("SURCH_L6_TEST_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir().join("l6-data"));
+            .unwrap_or_else(std::env::temp_dir);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
