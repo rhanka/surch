@@ -876,6 +876,24 @@ impl IndexPersistState {
 mod tests {
     use super::*;
 
+    /// Pin the write-history test clock for the scope (guard resets on
+    /// drop, including panic unwind). Delete-retention expiry is
+    /// wall-clock based, so an unpinned round-trip test can flake
+    /// under full-suite load when the 60 s window lapses between the
+    /// delete and the persist encode.
+    struct NowPinGuard;
+    impl NowPinGuard {
+        fn pin(now: u64) -> Self {
+            crate::state::set_test_now_ms(now);
+            Self
+        }
+    }
+    impl Drop for NowPinGuard {
+        fn drop(&mut self) {
+            crate::state::set_test_now_ms(0);
+        }
+    }
+
     #[test]
     fn index_dir_names_are_injective_and_safe() {
         assert_eq!(encode_index_dir_name("deces-2026"), "i-deces-2026");
@@ -1035,6 +1053,7 @@ mod tests {
     fn meta_v5_round_trips_insert_steps_and_revisions() {
         use crate::state::{AppState, DocumentRevision};
         use serde_json::json;
+        let _now = NowPinGuard::pin(1_700_000_000_000);
 
         let root = scratch_dir("v5-write-history");
         {

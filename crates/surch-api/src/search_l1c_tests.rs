@@ -20,6 +20,8 @@
 //!    inside the query keeps main's path. Every other shape keeps main's
 //!    path and main's bytes, including each shape the review listed.
 
+use std::collections::BTreeMap;
+
 use axum::{
     body::{to_bytes, Body},
     http::{Method, Request},
@@ -44,7 +46,7 @@ use crate::{
     app_router_with_state,
     state::{
         set_subfield_read_fail_for_test, take_subfield_projections_for_test,
-        take_subfield_reads_for_test, AppState,
+        take_subfield_reads_for_test, AppState, DocumentWriteOperation,
     },
     AppRouterState,
 };
@@ -68,15 +70,6 @@ pub(super) enum Layout {
     DiskBackedWithDeletes,
     /// Disk-backed and one segment per bulk chunk.
     DiskMultiSegment,
-}
-
-impl Layout {
-    fn has_deletes(self) -> bool {
-        matches!(
-            self,
-            Self::SingleRamWithDeletes | Self::DiskBackedWithDeletes
-        )
-    }
 }
 
 pub(super) const LAYOUTS: [Layout; 5] = [
@@ -422,9 +415,86 @@ async fn doc_values_aggregations_equal_the_source_path() {
     let docs = corpus(700);
     for layout in LAYOUTS {
         let state = build(layout, &docs, &[]).await;
-        // Tombstoned layouts intentionally decline the df-based doc-values
-        // fast path and fall back to exact `_source` hydration.
-        assert_paths_agree(&state, layout, !layout.has_deletes()).await;
+        // Tombstoned layouts are served too: the walks skip dead documents,
+        // only the counts taken from the document frequencies decline.
+        assert_paths_agree(&state, layout, true).await;
+    }
+}
+
+/// Overwrites and deletes leave dead documents in the postings and columns
+/// until a merge: the doc-values path still counts the live ones only, for
+/// published writes as for the ones the search itself publishes.
+#[tokio::test]
+async fn doc_values_aggregations_skip_overwritten_and_deleted_documents() {
+    let docs = corpus(2_600);
+    for layout in [Layout::SingleRam, Layout::DiskMultiSegment] {
+        let state = build(layout, &docs, &[]).await;
+        let mut live: BTreeMap<String, Value> = docs.iter().cloned().collect();
+        for round in 0..3_usize {
+            // Overwrites that move a document to another bucket, one of them
+            // new, overwrites of overwrites, and deletes.
+            let mut writes = Vec::new();
+            for (n, (id, source)) in docs.iter().enumerate().skip(round * 40).take(120) {
+                let (index, id) = (INDEX.to_owned(), id.clone());
+                if n % 3 == 0 {
+                    live.remove(&id);
+                    writes.push(DocumentWriteOperation::Delete { index, id });
+                    continue;
+                }
+                let mut source = source.clone();
+                source["DEPARTEMENT_DECES"] = json!(format!("R{round}{}", n % 2));
+                source["SEXE"] = json!("X");
+                live.insert(id.clone(), source.clone());
+                writes.push(DocumentWriteOperation::Index { index, id, source });
+            }
+            state.apply_document_writes(writes);
+            if round == 1 {
+                state.refresh_index(INDEX).expect("refresh");
+            }
+            for field in ["DEPARTEMENT_DECES", "SEXE", "NOM.raw"] {
+                let aggs = json!({"by": {"terms": {"field": field, "size": 1000}}});
+                let mut body = agg_body(no_criteria(), 0.0, aggs);
+                body.as_object_mut().expect("object").remove("query");
+                let (reference, fast, served) = both_paths(&state, &body);
+                assert_eq!(fast, reference, "{layout:?} round {round} {field}");
+                assert!(served, "{layout:?} round {round} {field}");
+
+                let mut expected: BTreeMap<String, u64> = BTreeMap::new();
+                for source in live.values() {
+                    let value = &source[field.trim_end_matches(".raw")];
+                    if let Some(value) = value.as_str() {
+                        // This field alone has a lowercase normalizer.
+                        let key = match field {
+                            "DEPARTEMENT_DECES" => value.to_lowercase(),
+                            _ => value.to_owned(),
+                        };
+                        *expected.entry(key).or_default() += 1;
+                    }
+                }
+                let response: Value = serde_json::from_str(&fast).expect("json");
+                let buckets = response["aggregations"]["by"]["buckets"].as_array();
+                let counted: BTreeMap<String, u64> = buckets
+                    .expect("buckets")
+                    .iter()
+                    .map(|bucket| {
+                        let key = bucket["key"].as_str().expect("key").to_owned();
+                        (key, bucket["doc_count"].as_u64().expect("count"))
+                    })
+                    .collect();
+                if field == "NOM.raw" {
+                    // The sub-field is normalised: compare totals.
+                    assert_eq!(
+                        counted.values().sum::<u64>(),
+                        expected.values().sum::<u64>()
+                    );
+                } else {
+                    assert_eq!(counted, expected, "{layout:?} round {round} {field}");
+                }
+            }
+            let dead =
+                state.with_search_reader(INDEX, |reader| reader.expect("index").has_tombstones());
+            assert!(dead, "dead documents are still in the index");
+        }
     }
 }
 
@@ -504,20 +574,13 @@ async fn the_walk_memo_answers_like_the_source_path_in_any_aggregation_order() {
                     }
                     let (reference, fast, served) = both_paths(&state, &body);
                     assert_eq!(fast, reference, "{layout:?} {label} {budget:?}: {body}");
-                    assert_eq!(
-                        served,
-                        !layout.has_deletes(),
-                        "{layout:?} {label} {budget:?}: {body}"
-                    );
+                    assert!(served, "{layout:?} {label} {budget:?}: {body}");
                 }
                 let (kept, refused) = super::doc_values_aggs::take_memo_admissions();
                 admissions[slot].0 += kept;
                 admissions[slot].1 += refused;
             }
             super::doc_values_aggs::set_memo_max_bytes_override(None);
-        }
-        if layout.has_deletes() {
-            continue;
         }
         let [default, none, partial] = admissions;
         assert!(

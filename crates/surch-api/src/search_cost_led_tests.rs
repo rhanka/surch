@@ -557,7 +557,7 @@ fn assert_postings_counts(state: &AppState) {
             let cost = reader.candidate_term_cost(field, term).unwrap();
             // Pre-merge BM25/cost df includes tombstoned docs (ES/Lucene rule),
             // so cost is exact when clean and >= live decoded length when tombstoned.
-            if reader.index_covers_live_documents() {
+            if reader.index_covers_live_documents() && !reader.has_tombstones() {
                 assert_eq!(cost, len, "{field}={term}");
             } else {
                 assert!(cost >= len, "{field}={term}: cost {cost} < live {len}");
@@ -957,9 +957,11 @@ fn term_at_a_time_scoring_preserves_hit_order_totals_and_score_bits() {
         // A refresh drops the indexing builder. The next write would
         // rebuild the whole index and bypass the tiered merge.
         state.ensure_terms_ready(INDEX);
+        // Lot M2: `index_segment_count` counts data segments (the
+        // trailing empty active segment is excluded).
         assert_eq!(
             state.index_segment_count(INDEX),
-            if segmented { batch_count + 1 } else { 1 }
+            if segmented { batch_count } else { 1 }
         );
         let integrity = state.index_p2_integrity_metrics(INDEX).unwrap();
         assert_eq!(integrity.integrity_bytes > 0, disk, "{layout}");
@@ -971,8 +973,8 @@ fn term_at_a_time_scoring_preserves_hit_order_totals_and_score_bits() {
             state.set_merge_max_docs_override(INDEX, None);
             append_random_batch(&state, &mut random, indexed, docs_per_write);
             indexed += docs_per_write;
-            // Four sealed segments became one, plus the empty active segment.
-            assert_eq!(state.index_segment_count(INDEX), 2, "{layout} merged");
+            // Four sealed segments became one (empty active excluded).
+            assert_eq!(state.index_segment_count(INDEX), 1, "{layout} merged");
             state.refresh_index(INDEX).unwrap();
             check_scoring_batches(&state, &mut random, layout, "after merge");
         }

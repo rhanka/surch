@@ -6,6 +6,10 @@
 //! poisoning the store lock, and serves concurrent reads while a first
 //! write brings the maps back to the heap.
 //!
+//! Under that fault, aggregations without hits still answer 200, and exactly:
+//! they read the postings, the columns and the live-document bits checked at
+//! open, never the id maps.
+//!
 //! The id-map mode override is process-wide, so every scenario runs in one
 //! test, in sequence, in its own test binary.
 
@@ -593,20 +597,14 @@ async fn id_maps_on_disk_answer_fail_and_write_like_the_heap() {
         .set_len(64)
         .unwrap();
     let aggs_only = &calls[..5];
-    // Tombstoned indices decline the df-based doc-values shortcut to `_source`
-    // hydration, so a truncated id-map file fails closed with 500 instead of
-    // answering 200 from unreadable maps.
-    for call in aggs_only {
-        let (status, body) = send(&router, call).await;
-        assert_eq!(
-            status,
-            500,
-            "{} {} must fail closed when tombstoned hydration cannot read id maps: {}",
-            call.method,
-            call.path,
-            String::from_utf8_lossy(&body)
-        );
-    }
+    // Liveness needs no read of the maps: the aggregations still answer, dead
+    // documents in the index or not.
+    assert_same(
+        "aggregations under a fault",
+        aggs_only,
+        &before[..5],
+        &record(&router, aggs_only).await,
+    );
     let hits = Call::search(json!({"query": {"match_all": {}}, "size": 5}));
     for call in [
         hits.clone(),
@@ -625,17 +623,12 @@ async fn id_maps_on_disk_answer_fail_and_write_like_the_heap() {
     }
     // The failed write left the index on disk and the store lock usable.
     assert!(app.index_id_maps_on_disk("big"));
-    for call in aggs_only {
-        let (status, body) = send(&router, call).await;
-        assert_eq!(
-            status,
-            500,
-            "{} {} must still fail closed after the failed write: {}",
-            call.method,
-            call.path,
-            String::from_utf8_lossy(&body)
-        );
-    }
+    assert_same(
+        "aggregations after the failed write",
+        aggs_only,
+        &before[..5],
+        &record(&router, aggs_only).await,
+    );
 
     // Memory lot M3: prefix postings on disk. A storage fault on the state
     // file fails the prefix queries with the typed `prefix_read_error` 500
