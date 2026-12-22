@@ -12926,10 +12926,13 @@ mod publication_tests {
 
     fn crash_and_reopen(test: &str, step: &str, verify: impl FnOnce(&AppState)) {
         let root = crate::test_scratch::Scratch::new("publication");
+        // The child stops without cleaning up after itself.
+        let spill = crate::test_scratch::Scratch::new("publication-spill");
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &format!("state::publication_tests::{test}")])
             .env("SURCH_TEST_CRASH_AT", step)
             .env("SURCH_TEST_DATA_DIR", root.as_path())
+            .env("TMPDIR", spill.as_path())
             .status()
             .unwrap();
         assert_eq!(status.code(), Some(86), "{step}");

@@ -130,17 +130,17 @@ impl AppState {
         Arc::ptr_eq(&data.writer, writer).then(|| state.map_or(0, |state| state.source_len))
     }
 
-    fn plan_segment_sync(
+    pub(super) fn plan_segment_sync(
         &self,
         index: &str,
         writer: &Arc<IndexWriter>,
         min_bytes: u64,
     ) -> Option<surch_index::document_index::SegmentSync> {
-        let synced = writer.synced();
+        // A copy: a commit that owns the index takes this lock under the store.
+        let synced = writer.synced().segments.clone();
         self.with_view(index, writer, |data| {
             let cache = data.persist.as_ref().map(|state| &state.segment_cache);
-            data.index
-                .plan_segment_sync(cache, &synced.segments, min_bytes)
+            data.index.plan_segment_sync(cache, &synced, min_bytes)
         })
         .flatten()
     }
@@ -200,8 +200,8 @@ impl AppState {
             return Ok(false);
         }
         source.wait_written();
-        let synced = source.sync_written();
-        writer.sync_faults.note(source.path(), synced)?;
+        let faults = &writer.sync_faults;
+        faults.sync(source.path(), || source.sync_written())?;
         let hash = hash_file_range(source.path(), start, end)?;
         let piece = SyncedPiece { start, end, hash };
         writer.synced().source.0.push(piece);

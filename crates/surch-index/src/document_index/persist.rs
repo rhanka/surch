@@ -175,7 +175,7 @@ impl SegmentSync {
             if let Some((path, len)) = file {
                 let file =
                     std::fs::File::open(&path).map_err(|error| PersistError::io(&path, error))?;
-                faults.note(&path, file.sync_all())?;
+                faults.sync(&path, || file.sync_all())?;
                 *digest = Some((len, hash_file_range(&path, 0, len)?));
             }
         }

@@ -558,11 +558,10 @@ fn an_idle_index_holds_nothing() {
         let source = writer.source();
         (source.segment.disk_bytes(), source.segment.bytes_written())
     };
+    // At most the last block of the file, and the room of a `_source` block
+    // that is not full.
     let (disk, written) = source(&writer);
-    assert!(
-        disk <= written.next_multiple_of(4096),
-        "{disk} for {written}"
-    );
+    assert!(disk <= written + (8 << 10), "{disk} for {written}");
 
     // The next writes find the documents and their revisions.
     change_old_versions(&app);

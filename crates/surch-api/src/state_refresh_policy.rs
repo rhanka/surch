@@ -363,6 +363,9 @@ mod ticker {
         scroll_table: Weak<ScrollTable>,
         background: Weak<background::Background>,
         indexing_budget: u64,
+        elastic_product_compat: bool,
+        bounded_search: bool,
+        phase_metrics: bool,
         due_at: u64,
     }
 
@@ -376,10 +379,14 @@ mod ticker {
                 scroll_table: Arc::downgrade(&state.scroll_table),
                 background: Arc::downgrade(&state.background),
                 indexing_budget: state.indexing_budget,
+                elastic_product_compat: state.elastic_product_compat,
+                bounded_search: state.bounded_search,
+                phase_metrics: state.phase_metrics,
                 due_at: 0,
             }
         }
 
+        /// Names every field, so that a new one is not forgotten here.
         fn upgrade(&self) -> Option<AppState> {
             Some(AppState {
                 store: self.store.upgrade()?,
@@ -389,7 +396,15 @@ mod ticker {
                 scroll_table: self.scroll_table.upgrade()?,
                 background: self.background.upgrade()?,
                 indexing_budget: self.indexing_budget,
-                ..AppState::default()
+                elastic_product_compat: self.elastic_product_compat,
+                bounded_search: self.bounded_search,
+                phase_metrics: self.phase_metrics,
+                #[cfg(test)]
+                before_cache_put: None,
+                #[cfg(test)]
+                before_bulk_commit: None,
+                #[cfg(test)]
+                on_pause_point: None,
             })
         }
     }
