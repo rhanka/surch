@@ -416,6 +416,14 @@ Design authority: `.design-review.md` (merged design = `.design-fable.md` skelet
   - **Chaos**: 16 writers of mixed operations, 8 readers with scrolls, commits, snapshots and expunges on tiny budgets; exact count, no ghost, exact scores against a serial index after an expunge, then again after a reopen.
 - [x] Verification (VM, Rust 1.91.1) on `a3c7e91`: `cargo clippy --workspace --all-targets -- -D warnings` passes; every test binary and the doc tests of `surch-index` and `surch-api`: 1 220 passed, 0 failed, 6 ignored. `cargo fmt --all -- --check` passes. The binaries were run six at a time, not through one `cargo test` call. The next commit only changes `bulk_bench`: clippy on that binary and a smoke run.
 - [x] Failures on the way, fixed: a commit waited without limit for a small paused merge; a restored snapshot lost its layout on its first commit; the first version of the prefix join replaced layers a scroll was reading (caught by `read_triggered_publishes_share_one_layer`); the bound guessed in a new test of the merge policy was too low, and is now derived from the policy.
+- [x] Independent review (GO, no P0 or P1, ten P2s), each finding checked in the code:
+  - Fixed: merges made due while a commit holds the lane start when it lets go (P2-1); deleting an index cancels its small merges (P2-2); the column pass looks at the cancel flag for each source, and a commit gives an interrupted merge `SURCH_COMMIT_MERGE_WAIT_MS` to stop, then goes on beside it (P2-3); `expunge_deletes` starts again after a refused install (P2-4); a fold given up releases its layers (P2-5); a direct publish that returns `Busy` merges nothing (P2-9); the hooks report a failed merge as not settled (P2-10).
+  - Found while checking: `expunge_deletes` also reported success when a commit held the lane, and `wait_for_lanes` ran past its deadline when a fold kept failing. Fixed.
+  - Tests added (P2-6): commit beside a merge, with the deaths written in the segments being merged; `PausePoint::TierInstall` with deletes and overwrites racing the merge of the forward maps. Five of the old defects, put back one at a time, each fail a new test: P2-1, P2-4, P2-5, P2-9, and an install that ignores the deaths a commit wrote.
+  - Rejected in part (P2-6, item 4): the number of dead slots after an expunge is not 0. A merged segment keeps its document range, so a dead document keeps its slot and loses its postings. The chaos test now asserts that: live slots equal live documents, and the frequency of each word is exact.
+  - Not covered: the injection of a failing fold build (P2-6, item 3).
+  - Left to M6: P2-7 and P2-8, under the known limits.
+  - Verification of these fixes (workstation, Rust 1.91.1): fmt check and workspace clippy `-D warnings` pass; `surch-index` 265 passed, `surch-api` 960 passed, 0 failed, 6 ignored, test targets built a few at a time. Throughput was not measured again.
 - [x] `bulk_bench --mode http-timeout` also reports docs/s per third, lock holds, time to quiescence, reopen and first write.
 
 HTTP harness, VM, 30 writers, 10 s client timeout, one run per cell. "M4" is `cc3f6de` (merge lane only), "M4b" the commit given:
@@ -427,7 +435,9 @@ HTTP harness, VM, 30 writers, 10 s client timeout, one run per cell. "M4" is `cc
 | 10 M | M4 | 78912 | 7.84 | 1150 | 2404 | 0 | 0 | 9.2 | 12231 |
 | 10 M | M4b, `d51ca22` | 84199 | 8.36 | 285 | 724 | 0 | 0 | 9.0 | 12493 |
 | 29.4 M | M4 | 69461 | – | 1729 | 4866 | 0 | 0 | 19.4 | 30187 |
-| 29.4 M | M4b, tree before `4f2240f` | 68097 | – | 1756 | 4515 | 0 | 0 | 19.9 | 30402 |
+| 29.4 M | M4, second run | 68097 | – | 1756 | 4515 | 0 | 0 | 19.9 | 30402 |
+
+The second M4 run at 29.4 M was first recorded here as M4b. The build of M4b had failed, and the script ran the `cc3f6de` binary again (same sha256). **M4b has not been measured at 29.4 M.**
 
 Counts are exact in every run without a loss. A 10 M run of `a3c7e91` at 69 679 docs/s is left out: it shared the VM with another bench.
 
@@ -439,7 +449,7 @@ Gates:
 - [x] Store-lock hold of an install, 10 M over HTTP: publish max 3.8 ms, merge 0.49 ms, fold 0.01 ms. The stall of a reader was not measured itself: this run has no reader.
 - [x] Back to few segments within 60 s: 12 segments at the end of the writes, 2 once quiet, 27.7 s after the `_refresh` (9.0 s). The segment count of Lot C on this run is unknown.
 - [x] Exact scores against the serial index after an expunge (chaos test).
-- [ ] 80 000 docs/s sustained: met at 10 M over HTTP. NOT MET at 29.4 M (68 097), which M4b does not improve over M4. Cause unknown; the rate per third was not reported yet by that binary, so the 0.90x gate is unverified at that size.
+- [ ] 80 000 docs/s sustained: met by M4b at 10 M over HTTP. Unverified at 29.4 M, where M4b was not measured. The merge lane alone does not reach it there: 69 461 and 68 097 docs/s. The 0.90x gate between thirds is unverified at that size too.
 - [ ] No loss against M3 at 1 M docs: unverified. The only cells of the final code shared the VM with another bench; M4b / M3 there: 0.99 with 30 writers, 1.02 with 8, 1.08 with 1.
 - [ ] Peak RSS ≤ 7.5 GiB: unverified. The harness keeps its whole corpus in the same process and reaches 12.2 GiB at 10 M and 29.7 GiB at 29.4 M. At 10 M it is 0.89x Lot C and 0.86x M3. The server alone, under jemalloc, was not measured.
 - [ ] Reopen and first write ≤ Lot C: unverified, no Lot C number. M4b at 10 M: reopen 9.6 s, first bulk 0.64 s.
@@ -449,7 +459,8 @@ Known limits:
 
 - With a data directory, a commit that races with writes holds the writes of its own index while it merges the forward FSTs into one, a time that grows with the index. Searches and other indices go on. Lifting it needs a format with several FSTs, or an off-lock commit.
 - Segments of up to 4 096 documents may be merged beside one long merge of the same index, and a long FST merge beside a long segment merge: more than the "one merge and one densify" of the review, so that neither segments nor FSTs pile up.
-- A seal and a merge of one index that overlap may exceed the P2 integrity cap for a moment.
+- For M6 (review P2-7): the P2 integrity cap is not a hard bound. A merge plan takes what the published segments leave of the budget, without counting the other builds in progress. Besides the seal, an index may have one merge on the main lane and one of small segments: up to three times the remaining budget for a moment. The decoded content does not depend on it. M6 has to reserve the budget of the builds in progress.
+- For M6 (review P2-8): one thread per lane and per active index, not a shared lane. M3 recorded it for `surch-seal`; M4 adds `surch-merge`, `surch-fold` and `surch-ids`, so N indices written at once have up to 4N threads. Idle indices keep none. Long merges, of segments and of forward FSTs, are bounded in the process by a permit: an eighth of the cores, between 1 and 4. M6 has to bound the threads too.
 - An `_id` lookup may visit up to 16 or so forward FSTs between two commits; its cost at that depth was not measured on its own.
 
 ### Full-scale run commands (32-core host, disk budget < 25 GB)
