@@ -2785,7 +2785,13 @@ pub(crate) fn merge_term_dictionaries(
     p2_integrity_max_bytes: u64,
 ) -> core::result::Result<TermDictionary, MergeError> {
     let (dict, _) =
-        merge_term_dictionaries_filtered(sources, disk_enabled, p2_integrity_max_bytes, None)?;
+        merge_term_dictionaries_filtered(
+            sources,
+            disk_enabled,
+            p2_integrity_max_bytes,
+            None,
+            &std::sync::atomic::AtomicBool::new(false),
+        )?;
     Ok(dict)
 }
 
@@ -2798,6 +2804,7 @@ pub(crate) fn merge_term_dictionaries_filtered(
     disk_enabled: bool,
     p2_integrity_max_bytes: u64,
     live_filter: Option<MergeLiveFilter<'_>>,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> core::result::Result<(TermDictionary, BTreeMap<String, MergedFieldTermStats>), MergeError> {
     let mut field_names: BTreeSet<&str> = BTreeSet::new();
     for source in sources {
@@ -2853,6 +2860,9 @@ pub(crate) fn merge_term_dictionaries_filtered(
         let mut merged_doc_ids: Vec<u32> = Vec::new();
         let mut merged_freqs: Vec<u32> = Vec::new();
         while let Some((term_bytes, indexed_values)) = union_stream.next() {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(MergeError::Cancelled);
+            }
             merged_doc_ids.clear();
             merged_freqs.clear();
             // Concatenate in ascending `doc_base` order == `participants`

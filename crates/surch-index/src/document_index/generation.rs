@@ -746,22 +746,23 @@ impl DocumentIndex {
     /// the error; earlier collapsed runs stand and their overlay bits
     /// clear only once the whole publish merge succeeds.
     pub fn merge_on_publish(&mut self) -> std::result::Result<(), super::MergeError> {
-        // Pin safety: an M2 scroll pin holds its own forked segment
-        // vector (the publish `Arc::make_mut` cloned the directory), so
-        // splicing shared segment `Arc`s out of the WRITER's vector
-        // cannot disturb the pin's snapshot — merges may replace
-        // pinned segments freely and fanout stays bounded. The bound
-        // below only mirrors the cascade's own `scroll_base` rule for
-        // direct-API users of `resume_after_scroll`, whose delta-read
-        // machinery (`scroll_overflow_run`) DOES depend on segment
-        // identity after the base.
-        let min_start = self.scroll_base.map_or(0, |base| {
-            base + self.segments[base..]
-                .iter()
-                .rposition(|segment| Arc::strong_count(segment) > 1)
-                .map_or(0, |index| index + 1)
-        });
-        self.merge_on_publish_bounded(min_start)
+        let mut merged_ranges: Vec<(u32, u32)> = Vec::new();
+        while self.merge_retry.is_none() {
+            let Some((start, end)) = self.small_run_due() else {
+                break;
+            };
+            match self.merge_segments_run(start, end) {
+                Ok(range) => merged_ranges.push(range),
+                Err(error) => {
+                    self.defer_merge(&error);
+                    return Err(error);
+                }
+            }
+        }
+        // The overlay keeps the tombstones of the collapsed ranges until every
+        // run above succeeded (the cascade clears its own).
+        self.clear_merged_tombstones(&merged_ranges);
+        self.maybe_merge_after_seal()
     }
 
     /// The trailing run of sealed segments a publish collapses, half-open:
@@ -787,16 +788,17 @@ impl DocumentIndex {
         (start, end)
     }
 
-    fn merge_on_publish_bounded(
-        &mut self,
-        min_start: usize,
-    ) -> std::result::Result<(), super::MergeError> {
+    /// The run of small segments to collapse next, if any.
+    pub(super) fn small_run_due(&self) -> Option<(usize, usize)> {
+        let min_start = self.first_mergeable();
         let floor_docs = self.resolved_merge_floor_docs();
         // The fan-in reversibility flag (`0`/`1` = merging disabled)
         // disables the floor collapse too, exactly as it disables the
-        // tiered cascade below.
+        // tiered cascade.
         let fanin = self.resolved_merge_fanin();
-        let merging_enabled = fanin >= 2;
+        if floor_docs == 0 || fanin < 2 {
+            return None;
+        }
         // `SURCH_MERGE_MAX_DOCS` bounds the transient of a merge: a cap
         // configured below the floor also caps the floor collapse. As in
         // `scroll_overflow_run`, the segment fan-out limit wins over it: past
@@ -805,55 +807,23 @@ impl DocumentIndex {
         let max_run_docs = self
             .resolved_merge_max_docs()
             .map_or(floor_docs, |cap| cap.min(floor_docs));
-        let mut merged_ranges: Vec<(u32, u32)> = Vec::new();
-        if floor_docs > 0 && merging_enabled && self.merge_retry.is_none() {
-            loop {
-                let (mut start, mut end) =
-                    self.trailing_small_run(min_start, floor_docs, max_run_docs);
-                let (uncapped, _) = self.trailing_small_run(min_start, floor_docs, floor_docs);
-                let due = if uncapped == 0 { 2 } else { fanin };
-                if end - start < due {
-                    if end - uncapped <= super::MAX_SCROLL_LAYERS {
-                        break;
-                    }
-                    let pair_docs = |i: &usize| {
-                        let docs = |segment: &Segment| u64::from(segment.doc_count);
-                        docs(&self.segments[*i]) + docs(&self.segments[*i + 1])
-                    };
-                    start = (uncapped..end - 1)
-                        .min_by_key(pair_docs)
-                        .expect("more than two segments");
-                    end = start + 2;
-                }
-                match self.merge_segments_run(start, end) {
-                    Ok(range) => merged_ranges.push(range),
-                    Err(error) => {
-                        let delay = std::time::Duration::from_secs(1);
-                        self.merge_retry = Some(super::MergeRetry {
-                            error: error.clone(),
-                            retry_at: std::time::Instant::now() + delay,
-                            delay,
-                        });
-                        let reason = error.reason();
-                        metrics::counter!("surch_merge_aborted_total", "reason" => reason)
-                            .increment(1);
-                        tracing::error!(%error, reason, start, end, "merge-on-publish aborted, retaining sealed inputs");
-                        return Err(error);
-                    }
-                }
-            }
+        let (start, end) = self.trailing_small_run(min_start, floor_docs, max_run_docs);
+        let (uncapped, _) = self.trailing_small_run(min_start, floor_docs, floor_docs);
+        let due = if uncapped == 0 { 2 } else { fanin };
+        if end - start >= due {
+            return Some((start, end));
         }
-        // Clear overlay bits for collapsed ranges once every run above
-        // succeeded (the cascade's own ranges clear in its epilogue).
-        if !merged_ranges.is_empty() && !self.pending_tombstones.is_empty() {
-            let pending = Arc::make_mut(&mut self.pending_tombstones);
-            for (lo, hi) in merged_ranges {
-                pending.clear_range(lo, hi);
-            }
-            self.recompute_has_tombstones();
-            self.tombstone_epoch = self.tombstone_epoch.wrapping_add(1);
+        if end - uncapped <= super::MAX_SCROLL_LAYERS {
+            return None;
         }
-        self.maybe_merge_after_seal()
+        let pair_docs = |i: &usize| {
+            let docs = |segment: &Segment| u64::from(segment.doc_count);
+            docs(&self.segments[*i]) + docs(&self.segments[*i + 1])
+        };
+        let start = (uncapped..end - 1)
+            .min_by_key(pair_docs)
+            .expect("more than two segments");
+        Some((start, start + 2))
     }
 }
 
