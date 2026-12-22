@@ -224,8 +224,8 @@ AFTER (`bulk-lot-c`, 3 vCPU):
 
 - `bulk-lot-b` (based on `bulk-lot1` at `f98b38d`): merged into `main` (`25bf57c`).
 - `bulk-lot-c` (based on `bulk-lot-b` at `36a7ea8`): merged into `main` (`fb57fcd`).
-- `ingest-m0-spike` (based on `main` at `fb57fcd`): M0 spike and baseline harnesses (not pushed).
-- `ingest-m1` (based on `ingest-m0-spike` at `254f226`): M1 pure foundations complete, unwired, zero behaviour change (not pushed).
+- `ingest-m0-spike` (based on `main` at `fb57fcd`): M0 spike and baseline harnesses (merged in PR #75).
+- `ingest-m1` (based on `ingest-m0-spike` at `254f226`): M1 pure foundations complete, unwired, zero behaviour change (merged in PR #75).
 
 **Merged program status (2026-12-22).** Lots A/B/C/D0 merged in PR #71
 (`7cb2ce0`), #72 (`25bf57c`), #73 (`fb57fcd`) and #74 (`1e8eb55`). M0-M6
@@ -236,30 +236,51 @@ merged on 2026-12-22: M0-M2 in PR #75
 (`2cd74e6cbb60058429d4e1864cbcdf465346b7bc`). Evidence: `ci` run
 `51167844660` and `docker-build` run `51167844703` success on
 `2cd74e6`, publishing `ghcr.io/rhanka/surch:sha-2cd74e6cbb60058429d4e1864cbcdf465346b7bc`
-and `bench-sha-2cd74e6cbb60058429d4e1864cbcdf465346b7bc` (the `ci` runs
-of the intermediate merges were cancelled by design, `cancel-in-progress`
-per branch, not failures); independent delta review GO for PR #76/#77/#78
-(`.remote/m76-78-delta-review.md`), prior GO reviews
-`.remote/m3-rereview.md`, `.remote/m4-rereview.md`, `.remote/m5-rereview.md`
-and `.remote/m6-files-review.md`; owner GO on 2026-12-22 (~15:53 EST,
-conductor session).
+and `bench-sha-2cd74e6cbb60058429d4e1864cbcdf465346b7bc` (of the
+intermediate merges, only PR #76's `ci` run `51167513029` and PR #77's
+`51167684323` were cancelled, by design — `cancel-in-progress` per
+ref in `ci.yml`, not failures; PR #75's run `51098903585` and PR
+#78's `51167844660` succeeded); independent delta review GO for
+PR #76/#77/#78 (`.remote/m76-78-delta-review.md`); prior reviews GO
+on code correctness for M4 (`.remote/m4-rereview.md`), M5
+(`.remote/m5-rereview.md`) and M6 (`.remote/m6-files-review.md`),
+while the M3 re-review (`.remote/m3-rereview.md`) passed the code
+but returned NO-GO on unrun and unwaived performance gates — the
+merge was the owner's decision; owner GO on 2026-12-22 at 15:53 EST
+covers PR #76, #77 and #78 only (conductor session; PR #75 had
+merged at 10:41 EST after the separate 10:40 EST answer).
 
-**Owner-accepted open gates.** The owner accepted merging M0-M6 with
-the following gates still open; none of them is marked met by the merge
-(memory +3-18% at 1 M docs on M0-M2 was accepted pending the jemalloc
-VM rerun; the 0.4-0.6 s/segment lock hold recorded at M2 was fixed in
-M3-M4 by the background seal/merge/fold lanes):
+**Owner-accepted open gates.** Two owner answers frame the merges:
+at 10:40 EST, PR #75 only (conductor handover; PR #75 merged at
+10:41 EST), and at 15:53 EST, PR #76, #77 and #78 (decision record
+in `.track/events.jsonl`). The 15:53 answer accepted merging those
+three PRs with the following gates still open; none of them is
+marked met by the merge (for PR #75, the 10:40 answer accepted the
+M0-M2 criteria then on record: memory +3-18% at 1 M docs pending
+the jemalloc VM rerun, and the 0.4-0.6 s/segment lock hold recorded
+at M2, fixed in M3-M4 by the background seal/merge/fold lanes):
 
 - [ ] Sequencer p99 <= 8 ms (VM): NOT MET (M3 checklist: 8.4-9.4 ms at
-  1 M docs, 33.6 ms on 100% partial updates before M6). VM rerun on the
-  final binary decides.
+  1 M docs, 33.6 ms on 100% partial updates before M6; M6 later
+  measured 1.8 ms at 50% partial updates and 0.9 ms at 100%). VM
+  rerun on the final binary decides.
 - [ ] 80 000 docs/s sustained at 29.4 M docs: NOT MET (M6 VM: 77 718
   docs/s over HTTP, 0 lost). VM rerun decides.
-- [ ] Peak RSS vs Lot C / jemalloc: NOT MET / unmeasured (glibc figures
-  above; server jemalloc peak not measured). VM rerun decides.
-- [ ] Production replay on real matchID data (M7): open. The 2026-12-22
-  monthly-run attempts failed before Surch started; see Track D in
-  [PLAN.md](../PLAN.md). No paid attempt before the free rehearsal.
+- [ ] Peak RSS vs Lot C / jemalloc: NOT MET / unmeasured (glibc
+  figures in the M2 checklist below; server jemalloc peak not
+  measured). VM rerun decides.
+
+Still open, with no acceptance recorded:
+
+- [ ] M5 `_refresh` gate: after 10 M docs in 3 s or less — 2.65 to
+  3.15 s measured (see the M6 gates below).
+- [ ] G4 memory per idle index within 64 KiB of Lot C: not met once
+  idle (met right after the load; see the M6 gates below).
+- [ ] Production replay on real matchID data (M7): open, as a
+  separate condition — nothing is proven on real data yet; the
+  2026-12-22 monthly-run attempts failed before Surch started (see
+  Track D in [PLAN.md](../PLAN.md)). No paid attempt before the
+  free rehearsal (postponed to 2026-12-23 after 11:00 EST).
 
 ## Concurrent writers (M0–M7)
 
@@ -267,7 +288,7 @@ Design authority: `.design-review.md` (merged design = `.design-fable.md` skelet
 
 ### Lot roadmap
 
-- **M0** — Spike and baselines (hard go/no-go; current branch `ingest-m0-spike`). **Merged in PR #75 (`f5e3b62453d424c3d0b5a72a01610a72002c822f`).**
+- **M0** — Spike and baselines (hard go/no-go). **Merged in PR #75 (`f5e3b62453d424c3d0b5a72a01610a72002c822f`).**
 - **M1** — Pure foundations (`WriteHistory` `decide`/`record_*_at`, `seal_generation`, `IdLayer`/`dead` bitset, unwired). **Merged in PR #75 (`f5e3b62453d424c3d0b5a72a01610a72002c822f`).**
 - **M2** — Generations under existing lock (serial structural switch + 256 MiB flush / 1 M densify code defaults). **Merged in PR #75 (`f5e3b62453d424c3d0b5a72a01610a72002c822f`), with its two NOT MET gates accepted by the owner (see Owner-accepted open gates above).**
 - **M3** — Concurrent writers + background seal lane (per-index `IndexWriter`, LIFO slots, `SourceStore` `RwLock`, writer-assisted sealing, chunked oversized bulks). **Merged in PR #76 (`70717d4f1d0d3e1b91da98c6d1346fd8536f6144`).**
