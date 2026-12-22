@@ -319,6 +319,12 @@ overrides the default; `0` disables the budget
 `SURCH_DENSIFY_BUDGET_DOCS=0` drains the id-map overlay only at
 `_refresh`).
 
+Since lot M3, a full generation is sealed by a background thread, outside
+the store lock. `SURCH_WRITER_SLOTS` sets how many write batches may insert
+into one generation at the same time; unset, it is a quarter of the cores,
+between 1 and 8. Writes that fill a generation while the previous one is not
+published yet wait for it: they are slowed down, never rejected.
+
 Replay: `ROOT=<scratch dir> scripts/bench/l6-persistence-200k.sh
 <release surch-api binary> <mapping.json>` (bash + awk only; `ROOT` is
 wiped).
