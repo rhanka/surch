@@ -1435,14 +1435,30 @@ fn walk(dir: &Path, root: &Path, out: &mut Vec<String>) -> RepositoryResult<()> 
 mod tests {
     use super::*;
 
-    fn tempdir() -> PathBuf {
+    /// A temporary directory removed when the test ends (pass or panic).
+    struct TempDir(std::path::PathBuf);
+
+    impl std::ops::Deref for TempDir {
+        type Target = std::path::PathBuf;
+        fn deref(&self) -> &std::path::PathBuf {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn tempdir() -> TempDir {
         let dir = std::env::temp_dir().join(format!(
             "surch-snapshot-test-{}-{}",
             std::process::id(),
             now_nanos()
         ));
         fs::create_dir_all(&dir).unwrap();
-        dir
+        TempDir(dir)
     }
 
     #[test]
@@ -1458,7 +1474,7 @@ mod tests {
     #[test]
     fn fs_repository_get_missing_returns_not_found() {
         let dir = tempdir();
-        let repo = FsRepository::new(dir).unwrap();
+        let repo = FsRepository::new(dir.to_path_buf()).unwrap();
         match repo.get_object("missing") {
             Err(RepositoryError::NotFound { key }) => assert_eq!(key, "missing"),
             other => panic!("expected NotFound, got {other:?}"),
@@ -1468,7 +1484,7 @@ mod tests {
     #[test]
     fn fs_repository_list_objects_under_prefix() {
         let dir = tempdir();
-        let repo = FsRepository::new(dir).unwrap();
+        let repo = FsRepository::new(dir.to_path_buf()).unwrap();
         repo.put_object("snap-a.dat", Bytes::from_static(b"a"))
             .unwrap();
         repo.put_object("snap-b.dat", Bytes::from_static(b"b"))
@@ -1487,7 +1503,7 @@ mod tests {
     #[test]
     fn fs_repository_compare_and_set_succeeds_when_absent() {
         let dir = tempdir();
-        let repo = FsRepository::new(dir).unwrap();
+        let repo = FsRepository::new(dir.to_path_buf()).unwrap();
         let etag = repo
             .compare_and_set("index-0", None, Bytes::from_static(b"first"))
             .unwrap();
@@ -1497,7 +1513,7 @@ mod tests {
     #[test]
     fn fs_repository_compare_and_set_conflicts_when_etag_stale() {
         let dir = tempdir();
-        let repo = FsRepository::new(dir).unwrap();
+        let repo = FsRepository::new(dir.to_path_buf()).unwrap();
         let etag = repo
             .compare_and_set("index-0", None, Bytes::from_static(b"first"))
             .unwrap();
@@ -1517,7 +1533,7 @@ mod tests {
     #[test]
     fn fs_repository_delete_then_get_missing() {
         let dir = tempdir();
-        let repo = FsRepository::new(dir).unwrap();
+        let repo = FsRepository::new(dir.to_path_buf()).unwrap();
         repo.put_object("snap-1.dat", Bytes::from_static(b"x"))
             .unwrap();
         repo.delete_object("snap-1.dat").unwrap();
@@ -1562,7 +1578,9 @@ mod tests {
     #[test]
     fn fs_readonly_is_reported_and_echoed() {
         let dir = tempdir();
-        let repo = FsRepository::new(dir).unwrap().with_readonly(true);
+        let repo = FsRepository::new(dir.to_path_buf())
+            .unwrap()
+            .with_readonly(true);
         assert!(repo.readonly());
         assert_eq!(repo.settings()["readonly"], serde_json::json!("true"));
     }
@@ -1694,7 +1712,7 @@ mod tests {
     #[test]
     fn fs_repository_rejects_path_traversal_keys() {
         let dir = tempdir();
-        let repo = FsRepository::new(dir).unwrap();
+        let repo = FsRepository::new(dir.to_path_buf()).unwrap();
         assert!(matches!(
             repo.put_object("../escape", Bytes::from_static(b"x")),
             Err(RepositoryError::InvalidConfig(_))
