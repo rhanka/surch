@@ -9,19 +9,20 @@
 //! side tables, the P2 page digests (the resident integrity root, never read
 //! back from the file it authenticates) and the codec counters.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use fst::Map;
 use surch_codec::postings_block::BlockDirEntry;
 use surch_store::persist::{FramedReader, FramedWriter, Result};
 
-use super::postings_segment::PostingsSegment;
+use super::PostingsSegment;
 use super::{
     BlockMeta, BlockedEncodeStats, FieldPostings, P2FieldIntegrity, P2IntegrityTable, P2RegionKind,
     P2VerifiedRegion, TermDictionary,
 };
 use crate::roaring::RoaringDocSet;
+use crate::spill::Stored;
 
 fn put_region(out: &mut FramedWriter, region: &P2VerifiedRegion) -> Result<()> {
     out.put_u64(region.data_base)?;
@@ -213,13 +214,11 @@ fn get_field(
     })
 }
 
-/// The spill file backing `dict`'s postings, trimmed to its written length,
-/// ready to be linked into the data directory: `(path, len)`. `None` when
-/// the dictionary has no segment (no indexed field, or best-effort I/O
-/// failure at build time — every descriptor is then a `(0, 0)` sentinel).
+/// The bytes of `dict`'s postings, ready to be named in the data directory.
+/// `None` when the dictionary has no segment.
 pub(crate) fn postings_file_for_persist(
     dict: &TermDictionary,
-) -> std::io::Result<Option<(PathBuf, u64)>> {
+) -> std::io::Result<Option<Stored<'_>>> {
     let Some(segment) = dict.postings_segment.as_ref() else {
         if dict.disk_enabled && !dict.fields.is_empty() {
             return Err(std::io::Error::new(
@@ -229,14 +228,7 @@ pub(crate) fn postings_file_for_persist(
         }
         return Ok(None);
     };
-    let Some(path) = segment.backing_path() else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "postings segment has no backing file on this platform",
-        ));
-    };
-    segment.trim_to_written()?;
-    Ok(Some((path.to_path_buf(), segment.bytes_written())))
+    segment.stored().map(Some)
 }
 
 /// Encode the resident part of `dict` (see the module doc).
@@ -311,7 +303,7 @@ pub(crate) fn decode_term_dictionary(
                     "postings segment length {len} disagrees with the dictionary ({segment_len})"
                 )));
             }
-            let segment = PostingsSegment::open_persisted(path, len)
+            let segment = PostingsSegment::open_persisted(path, len, "postings")
                 .map_err(|source| surch_store::persist::PersistError::io(path, source))?;
             Some(Arc::new(segment))
         }
@@ -359,6 +351,17 @@ mod tests {
         crate::test_scratch::Scratch::new(tag)
     }
 
+    /// The postings of `dict`, as a commit leaves them in `dir`.
+    fn postings_file(dict: &TermDictionary, dir: &Path) -> (std::path::PathBuf, u64) {
+        let path = dir.join("POSTINGS");
+        match postings_file_for_persist(dict).unwrap().expect("postings") {
+            Stored::File { path: own, .. } => drop(std::fs::copy(own, &path).unwrap()),
+            Stored::Bytes(bytes) => std::fs::write(&path, bytes).unwrap(),
+        }
+        let len = std::fs::metadata(&path).unwrap().len();
+        (path, len)
+    }
+
     /// MVP M1: the high-`df` roaring side table is built in RAM mode only;
     /// disk mode never builds it (its readers take the disk variants).
     #[test]
@@ -387,7 +390,7 @@ mod tests {
         let mut out = FramedWriter::create(&path, *b"TEST", 1).expect("create");
         encode_term_dictionary(&dict, &mut out).expect("encode");
         out.finish().expect("finish");
-        let postings = postings_file_for_persist(&dict).expect("postings file");
+        let postings = Some(postings_file(&dict, &dir));
         let mut input = FramedReader::open(&path, *b"TEST", 1).expect("open");
         let reopened = decode_term_dictionary(
             &mut input,
@@ -419,7 +422,7 @@ mod tests {
         let mut out = FramedWriter::create(&path, *b"TEST", 1).expect("create");
         encode_term_dictionary(&dict, &mut out).expect("encode");
         out.finish().expect("finish");
-        let postings = postings_file_for_persist(&dict).expect("postings file");
+        let postings = Some(postings_file(&dict, &dir));
         let mut input = FramedReader::open(&path, *b"TEST", 1).expect("open");
         let reopened = decode_term_dictionary(
             &mut input,

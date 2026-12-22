@@ -23,7 +23,11 @@ use crate::document_index::batch::index_build_pool;
 use crate::document_index::MergeError;
 use crate::fuzzy::FuzzyTermHit;
 use crate::roaring::RoaringDocSet;
-use postings_segment::PostingsSegment;
+/// The bytes of one dictionary: the FoR payload of each field, in one append
+/// per field (never one per term: that cost 43 % of the indexing throughput),
+/// then its per-term directory. With `SURCH_POSTINGS_DISK` they are the only
+/// copy of the postings.
+use crate::spill::SpillFile as PostingsSegment;
 
 /// Taille logique des pages qui attestent les métadonnées P2. La donnée de
 /// service reste dans le segment ; seule une empreinte BLAKE3-256 de chaque
@@ -474,400 +478,6 @@ pub enum PostingsReadError {
 /// Résultat de lecture qui distingue l'absence normale d'un terme d'une
 /// couverture disque illisible ou incomplète.
 pub type CheckedPostings<T> = core::result::Result<Option<T>, PostingsReadError>;
-
-/// Lot C `C1a-batché` (`docs/paper/c1b-disk-backed-design-2026-07-02.md`)
-/// SHADOW disk-backed FoR postings segment. Mirrors `DocumentIndex`'s
-/// historical `subfield_store` module (itself mirroring surch-api's
-/// `source_store`): an append-only tempfile under `TMPDIR`, written and
-/// read with SAFE positional I/O (`FileExt::write_all_at`/`read_exact_at`
-/// — no `mmap`, no `posix_fallocate`, both `unsafe`, so `surch-index`
-/// keeps `#![forbid(unsafe_code)]`).
-///
-/// "SHADOW" means the segment is written and round-trip-validated
-/// (`debug_assert!` in [`PostingsBuilder::build`]) but nothing reads from
-/// it on any production path yet: RAM (`doc_ids_flat`/`freqs_flat`
-/// inside [`FieldPostings`]) stays the sole source of truth consumed by
-/// `lookup*`/[`PostingsList`]/scoring/the leapfrog. [`TermDictionary::decode_from_segment`]
-/// exists only for validation and future cold-path use — it is not on
-/// any hot path today.
-///
-/// Writes are batched PER FIELD, not per term: [`PostingsBuilder::build`]
-/// accumulates one field's entire FoR-blocked payload into a single
-/// `Vec<u8>` and calls [`PostingsSegment::append`] exactly once per
-/// field. On a real corpus (a handful to a few dozen indexed fields)
-/// that is on the order of 12-25 `write_all_at` calls TOTAL for the
-/// whole build — the lesson from the Lot C C0 cliff (5.46 M syscalls,
-/// one per term, cost -43 % indexation throughput) is the reason this
-/// is a hard batching requirement, not an optimization.
-///
-/// Hardening: the whole segment path is BEST-EFFORT. A `_refresh` on the
-/// real deces corpus (1.36 M docs) once paniced inside `build()` because
-/// `encode_postings_blocked` legitimately rejects duplicate doc_ids
-/// (`Value::Array` fields explode into several same-doc_id postings
-/// upstream, and `PostingsBuilder::add` used to not deduplicate) and the
-/// call site used to `.expect()` that away. Since a SHADOW feature must
-/// never be able to crash indexation, every failure mode here — tempfile
-/// creation, a term's encode, a field's batched write, a `pread` —
-/// degrades to "no disk coverage" (a sentinel `(0, 0)` descriptor, or a
-/// fully absent segment) instead of panicking. RAM
-/// (`doc_ids_flat`/`freqs_flat`) is unaffected by any of it; see
-/// [`TermDictionary::postings_segment_skipped_terms`] for the gauge that
-/// makes per-term encode failures observable.
-///
-/// Correction fix: `PostingsBuilder::build()` now merges same-doc_id runs
-/// (`dedup_merge_postings`, matching Lucene/ES multi-valued-field
-/// semantics) BEFORE the sort/encode above, so the scenario that used to
-/// panic no longer arises from ordinary indexing — the skipped-terms
-/// gauge should read 0 in steady state. The best-effort fallback (and
-/// this whole tolerance path) stays in place as defense-in-depth for any
-/// other future bug that could produce non-monotonic doc_ids.
-#[cfg(unix)]
-mod postings_segment {
-    use std::{
-        fs::{File, OpenOptions},
-        os::unix::fs::FileExt,
-        path::PathBuf,
-        sync::atomic::{AtomicU64, Ordering},
-    };
-
-    /// Logical pre-extension chunk for the segment file, in bytes. Kept
-    /// from the `subfield_store` pattern for parity — a safe `set_len`
-    /// (ftruncate) pre-extension, NOT `posix_fallocate` (which is
-    /// `unsafe`). C1a's writes are already batched per field (a few
-    /// dozen `append()` calls total, not millions), so per-write ext4
-    /// extension is not the cliff risk here; this is cheap insurance
-    /// regardless.
-    const EXTEND_CHUNK: u64 = 64 * 1024 * 1024;
-
-    /// Unique tempfile name without pulling a `uuid` dependency into
-    /// surch-index: pid + a process-global sequence + wall-clock nanos.
-    fn next_temp_path() -> PathBuf {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        super::spill_dir().join(format!("surch-postings-{pid}-{seq}-{nanos}.dat"))
-    }
-
-    /// Append-only FoR-postings segment. `pread`-addressed via the
-    /// `(offset, len)` descriptors [`crate::postings::PostingsBuilder::build`]
-    /// records in `FieldPostings::segment_descriptors`, one descriptor
-    /// per term.
-    #[derive(Debug)]
-    pub(crate) struct PostingsSegment {
-        file: File,
-        next_offset: u64,
-        extended_len: u64,
-        path: PathBuf,
-        /// MVP L6: `true` for a segment reopened from the data directory
-        /// ([`Self::open_persisted`]). Such a file is owned by the index
-        /// manifest, not by this handle: `Drop` must not unlink it.
-        persistent: bool,
-        #[cfg(test)]
-        checked_reads: AtomicU64,
-        #[cfg(test)]
-        last_checked_read_len: AtomicU64,
-    }
-
-    impl PostingsSegment {
-        /// MVP L6 (`docs/ops/persistence.md`): reopen a sealed segment file
-        /// from the data directory, read-only, addressing exactly its first
-        /// `len` bytes (the length the manifest recorded and verified).
-        pub(crate) fn open_persisted(path: &std::path::Path, len: u64) -> std::io::Result<Self> {
-            let file = OpenOptions::new().read(true).open(path)?;
-            let found = file.metadata()?.len();
-            if found < len {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    format!("{}: {found} bytes, manifest expects {len}", path.display()),
-                ));
-            }
-            Ok(Self {
-                file,
-                next_offset: len,
-                extended_len: found,
-                path: path.to_path_buf(),
-                persistent: true,
-                #[cfg(test)]
-                checked_reads: AtomicU64::new(0),
-                #[cfg(test)]
-                last_checked_read_len: AtomicU64::new(0),
-            })
-        }
-
-        /// MVP L6: the file backing this segment (spill tempfile or
-        /// persisted data-directory file).
-        pub(crate) fn backing_path(&self) -> Option<&std::path::Path> {
-            Some(&self.path)
-        }
-
-        /// MVP L6: drop the `set_len` pre-extension past the written bytes
-        /// before the file is linked into the data directory. Sealed
-        /// segments are never appended to again (they live behind an `Arc`
-        /// once built), and every read is bounded by `next_offset`, so
-        /// shrinking the logical length is invisible to readers.
-        pub(crate) fn trim_to_written(&self) -> std::io::Result<()> {
-            // set_len must only discard preallocation. Extending a short
-            // file would silently hash and publish zero-filled postings.
-            if self.file.metadata()?.len() < self.next_offset {
-                return Err(std::io::ErrorKind::UnexpectedEof.into());
-            }
-            if self.persistent {
-                return Ok(());
-            }
-            self.file.set_len(self.next_offset)
-        }
-
-        /// Best-effort constructor: NEVER panics. A SHADOW feature must
-        /// not be able to crash indexation (the C1a-batché lesson: the
-        /// historical `Default::default()` here `.expect()`'d on tempfile
-        /// creation, which paniced the whole `_refresh` on a real corpus
-        /// when the underlying cause was actually an unrelated encode
-        /// failure further down — see [`PostingsBuilder::build`]).
-        /// Returns `None` on any I/O failure (unwritable `TMPDIR`,
-        /// `ENOSPC`, permissions, ...): the caller then keeps building
-        /// with no segment at all, every term gets a sentinel `(0, 0)`
-        /// descriptor, and RAM (`doc_ids_flat`/`freqs_flat`) stays the
-        /// sole source of truth — exactly as if the segment had never
-        /// existed.
-        pub(crate) fn try_new() -> Option<Self> {
-            let path = next_temp_path();
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&path)
-                .ok()?;
-            Some(Self {
-                file,
-                next_offset: 0,
-                extended_len: 0,
-                path,
-                persistent: false,
-                #[cfg(test)]
-                checked_reads: AtomicU64::new(0),
-                #[cfg(test)]
-                last_checked_read_len: AtomicU64::new(0),
-            })
-        }
-
-        /// Pre-extend the file's logical length past `write_end` in
-        /// `EXTEND_CHUNK` steps via the safe `File::set_len` (ftruncate),
-        /// so the append below does not pay ext4's per-write size
-        /// extension. Failure is non-fatal: the file keeps its current
-        /// length and the next write falls back to the ordinary
-        /// per-write extension (slower, still correct).
-        fn ensure_capacity(&mut self, write_end: u64) {
-            if write_end <= self.extended_len {
-                return;
-            }
-            let mut new_len = self.extended_len;
-            while new_len < write_end {
-                new_len = new_len.saturating_add(EXTEND_CHUNK);
-            }
-            if self.file.set_len(new_len).is_ok() {
-                self.extended_len = new_len;
-            }
-        }
-
-        /// Append `bytes` as ONE positional write, returning the
-        /// segment-absolute byte offset the payload now starts at, or
-        /// `None` if the write failed (`ENOSPC`, a `tmpfs` gone away,
-        /// ...). Callers batch a whole field's FoR payload into one
-        /// `Vec<u8>` before calling this (see `PostingsBuilder::build`),
-        /// so in steady state this is called ~once per field — never
-        /// once per term. Best-effort: a `None` here must disable the
-        /// segment for the caller, never panic — RAM
-        /// (`doc_ids_flat`/`freqs_flat`) is always still correct.
-        pub(crate) fn append(&mut self, bytes: &[u8]) -> Option<u64> {
-            let offset = self.next_offset;
-            self.ensure_capacity(offset.saturating_add(bytes.len() as u64));
-            self.file.write_all_at(bytes, offset).ok()?;
-            self.next_offset = offset.saturating_add(bytes.len() as u64);
-            Some(offset)
-        }
-
-        /// Lit `length` octets à `offset` via `pread` et conserve l'erreur
-        /// d'I/O pour les nouveaux lecteurs vérifiés.
-        pub(crate) fn read_checked(&self, offset: u64, length: u32) -> std::io::Result<Vec<u8>> {
-            #[cfg(test)]
-            {
-                self.checked_reads.fetch_add(1, Ordering::Relaxed);
-                self.last_checked_read_len
-                    .store(u64::from(length), Ordering::Relaxed);
-            }
-            let end = offset
-                .checked_add(u64::from(length))
-                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-            if end > self.next_offset {
-                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
-            }
-            let mut buf = vec![0u8; length as usize];
-            self.file.read_exact_at(&mut buf, offset)?;
-            Ok(buf)
-        }
-
-        pub(crate) fn contains_range(&self, offset: u64, length: u32) -> bool {
-            offset
-                .checked_add(u64::from(length))
-                .is_some_and(|end| end <= self.next_offset)
-        }
-
-        /// Read `length` bytes at `offset` via `pread`. Returns `None` on
-        /// any I/O failure instead of panicking — this is only ever
-        /// called from the SHADOW round-trip validation and the
-        /// (not-yet-production) cold-path decode, never from a path RAM
-        /// depends on.
-        pub(crate) fn read(&self, offset: u64, length: u32) -> Option<Vec<u8>> {
-            let mut buf = vec![0u8; length as usize];
-            self.file.read_exact_at(&mut buf, offset).ok()?;
-            Some(buf)
-        }
-
-        #[cfg(test)]
-        pub(crate) fn test_flip_byte(&self, offset: u64) -> bool {
-            self.test_xor_byte(offset, 1)
-        }
-
-        #[cfg(test)]
-        pub(crate) fn test_xor_byte(&self, offset: u64, mask: u8) -> bool {
-            let mut byte = [0u8; 1];
-            if self.file.read_exact_at(&mut byte, offset).is_err() {
-                return false;
-            }
-            byte[0] ^= mask;
-            self.file.write_all_at(&byte, offset).is_ok()
-        }
-
-        #[cfg(test)]
-        pub(crate) fn test_truncate(&self, length: u64) -> bool {
-            self.file.set_len(length).is_ok()
-        }
-
-        #[cfg(test)]
-        pub(crate) fn test_swap_ranges(&self, left: u64, right: u64, length: usize) -> bool {
-            let mut left_bytes = vec![0u8; length];
-            let mut right_bytes = vec![0u8; length];
-            if self.file.read_exact_at(&mut left_bytes, left).is_err()
-                || self.file.read_exact_at(&mut right_bytes, right).is_err()
-            {
-                return false;
-            }
-            self.file.write_all_at(&right_bytes, left).is_ok()
-                && self.file.write_all_at(&left_bytes, right).is_ok()
-        }
-
-        #[cfg(test)]
-        pub(crate) fn test_reset_checked_reads(&self) {
-            self.checked_reads.store(0, Ordering::Relaxed);
-            self.last_checked_read_len.store(0, Ordering::Relaxed);
-        }
-
-        #[cfg(test)]
-        pub(crate) fn test_checked_read_snapshot(&self) -> (u64, u64) {
-            (
-                self.checked_reads.load(Ordering::Relaxed),
-                self.last_checked_read_len.load(Ordering::Relaxed),
-            )
-        }
-
-        /// Total bytes appended so far — feeds the
-        /// `surch_index_disk_postings_bytes` gauge.
-        pub(crate) fn bytes_written(&self) -> u64 {
-            self.next_offset
-        }
-    }
-
-    impl Drop for PostingsSegment {
-        fn drop(&mut self) {
-            if !self.persistent {
-                let _ = std::fs::remove_file(&self.path);
-            }
-        }
-    }
-}
-
-/// Non-Unix fallback (Windows / unusual dev hosts): the same API backed
-/// by an in-RAM buffer. The release target is Linux distroless and
-/// `pread`/`pwrite` (`FileExt`) are Unix-only, so this keeps the crate
-/// building elsewhere — SHADOW validation still exercises the codec
-/// round-trip, just without a real file underneath.
-#[cfg(not(unix))]
-mod postings_segment {
-    #[derive(Debug, Default)]
-    pub(crate) struct PostingsSegment {
-        buf: Vec<u8>,
-    }
-
-    impl PostingsSegment {
-        /// Mirrors the Unix constructor's signature; the in-RAM buffer
-        /// never fails to allocate in practice, so this is always `Some`.
-        pub(crate) fn try_new() -> Option<Self> {
-            Some(Self::default())
-        }
-
-        /// MVP L6: the data directory is Unix-only; the in-RAM fallback
-        /// loads the persisted bytes so the crate still builds and reads.
-        pub(crate) fn open_persisted(path: &std::path::Path, len: u64) -> std::io::Result<Self> {
-            let mut buf = std::fs::read(path)?;
-            buf.truncate(len as usize);
-            Ok(Self { buf })
-        }
-
-        pub(crate) fn backing_path(&self) -> Option<&std::path::Path> {
-            None
-        }
-
-        pub(crate) fn trim_to_written(&self) -> std::io::Result<()> {
-            Ok(())
-        }
-
-        pub(crate) fn append(&mut self, bytes: &[u8]) -> Option<u64> {
-            let offset = self.buf.len() as u64;
-            self.buf.extend_from_slice(bytes);
-            Some(offset)
-        }
-
-        /// Variante vérifiée de la lecture : les bornes invalides restent
-        /// observables par le lecteur checked, même sans `pread` sur cette
-        /// cible.
-        pub(crate) fn read_checked(&self, offset: u64, length: u32) -> std::io::Result<Vec<u8>> {
-            let start = usize::try_from(offset)
-                .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-            let end = start
-                .checked_add(length as usize)
-                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-            self.buf
-                .get(start..end)
-                .map(<[u8]>::to_vec)
-                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))
-        }
-
-        pub(crate) fn contains_range(&self, offset: u64, length: u32) -> bool {
-            let Ok(start) = usize::try_from(offset) else {
-                return false;
-            };
-            let Some(end) = start.checked_add(length as usize) else {
-                return false;
-            };
-            end <= self.buf.len()
-        }
-
-        pub(crate) fn read(&self, offset: u64, length: u32) -> Option<Vec<u8>> {
-            let start = usize::try_from(offset).ok()?;
-            let end = start.checked_add(length as usize)?;
-            self.buf.get(start..end).map(<[u8]>::to_vec)
-        }
-
-        pub(crate) fn bytes_written(&self) -> u64 {
-            self.buf.len() as u64
-        }
-    }
-}
 
 /// A1: build a roaring/hybrid bitmap only for terms with more than this many
 /// postings. Below it, the galloping leapfrog already wins and the bitmap RAM
@@ -1828,14 +1438,15 @@ impl PostingsBuilder {
         // can take `&mut`; wrapped in `Arc` once, at the very end, for
         // read-only sharing via the returned `TermDictionary`.
         //
-        // Hardening (post-C1a-batché crash on the real deces corpus):
-        // best-effort from here on. `try_new()` returns `None` on any I/O
-        // failure instead of panicking, and is downgraded to `None` again,
-        // mid-build, the first time a field's batched `append()` fails
-        // (see below) — the segment is a SHADOW validation write, RAM
-        // (`doc_ids_flat`/`freqs_flat`) is and stays the sole source of
-        // truth, so it must never be able to crash indexation.
-        let mut postings_segment = PostingsSegment::try_new();
+        // With `disk_enabled` this is the only copy of the postings of
+        // acknowledged documents: bytes the disk refuses (no descriptor left,
+        // no space) stay in the heap, see `SpillFile::for_seal`.
+        // Without it the heap has them all, and the segment is optional.
+        let new_segment = match disk_enabled {
+            true => PostingsSegment::for_seal,
+            false => PostingsSegment::for_merge,
+        };
+        let mut postings_segment = Some(new_segment("postings"));
         let mut postings_skipped_terms: u64 = 0;
         let mut codec_stats = BlockedEncodeStats::default();
 
@@ -1869,17 +1480,12 @@ impl PostingsBuilder {
             // `field_payload` (starting at 0), so it is rebased to a
             // segment-absolute offset here.
             //
-            // Best-effort: `field_payload` can be non-empty with no
-            // segment to receive it (creation failed up front) or the
-            // `append()` itself can fail (`ENOSPC`, tmpfs gone away,
-            // ...). Either way every descriptor recorded above for THIS
-            // field collapses to the sentinel `(0, 0)` — RAM is
-            // unaffected, only disk coverage is lost. A write failure
-            // additionally drops `postings_segment` to `None`, which
-            // best-effort-disables the segment for the REST of the
-            // build (an `ENOSPC`-class failure will not un-happen for
-            // the next field either, so there is no point retrying).
-            // These are NOT counted in `postings_skipped_terms` — that
+            // The `append()` fails only if the disk refused these bytes
+            // and does not give back the earlier ones either. Every
+            // descriptor recorded above for THIS field then collapses to
+            // the sentinel `(0, 0)`, and the segment is dropped: a
+            // disk-backed dictionary without one refuses to be committed
+            // or merged. These are NOT counted in `postings_skipped_terms` — that
             // gauge is reserved for genuine per-term encode failures
             // above, so the two failure modes stay distinguishable at
             // read time (`skipped_terms > 0` ⇒ non-monotonic doc_ids,
@@ -1990,7 +1596,7 @@ impl PostingsBuilder {
 
         TermDictionary {
             fields,
-            postings_segment: postings_segment.map(Arc::new),
+            postings_segment: postings_segment.map(PostingsSegment::sealed),
             postings_skipped_terms,
             disk_enabled,
             p2_integrity: Arc::new(p2_integrity.finish()),
@@ -2374,8 +1980,20 @@ impl MergeFstBuilder {
     fn finish(self) -> core::result::Result<Map<Vec<u8>>, MergeError> {
         let bytes = match self {
             Self::Streamed { builder, scratch } => {
-                builder.into_inner().map_err(|_| MergeError::Dictionary)?;
-                std::fs::read(&scratch.0).map_err(|_| MergeError::Dictionary)?
+                // Through the same handle: opening the file again could fail
+                // for want of a file descriptor.
+                let read_back = || {
+                    use std::io::{Read, Seek};
+                    let mut file = builder.into_inner().ok()?.into_inner().ok()?;
+                    file.rewind().ok()?;
+                    let length = file.metadata().ok()?.len();
+                    let mut bytes = Vec::with_capacity(usize::try_from(length).ok()?);
+                    file.read_to_end(&mut bytes).ok()?;
+                    Some(bytes)
+                };
+                let bytes = read_back().ok_or(MergeError::Dictionary)?;
+                drop(scratch);
+                bytes
             }
             Self::Memory(builder) => builder.into_inner().map_err(|_| MergeError::Dictionary)?,
         };
@@ -2855,7 +2473,8 @@ pub(crate) fn merge_term_dictionaries_filtered(
         field_names.extend(source.fields.keys().map(String::as_str));
     }
 
-    let mut postings_segment = PostingsSegment::try_new();
+    // A merge the disk refuses fails, and is tried again.
+    let mut postings_segment = Some(PostingsSegment::for_merge("postings"));
     let mut codec_stats = BlockedEncodeStats::default();
     let mut fields: BTreeMap<String, FieldPostings> = BTreeMap::new();
     let mut field_term_stats: BTreeMap<String, MergedFieldTermStats> = BTreeMap::new();
@@ -2988,7 +2607,7 @@ pub(crate) fn merge_term_dictionaries_filtered(
     Ok((
         TermDictionary {
             fields,
-            postings_segment: postings_segment.map(Arc::new),
+            postings_segment: postings_segment.map(PostingsSegment::sealed),
             postings_skipped_terms: 0,
             disk_enabled,
             p2_integrity: Arc::new(p2_integrity.finish()),
@@ -6253,7 +5872,7 @@ mod tests {
 
     #[test]
     fn disk_cursor_status_separates_exhaustion_from_io_and_decode_errors() {
-        let empty_segment = PostingsSegment::try_new().expect("temporary segment must open");
+        let empty_segment = PostingsSegment::for_seal("postings");
         let mut exhausted =
             DiskPostingsCursor::open_with_directory(&empty_segment, 0, 0, Vec::new(), 0);
         assert_eq!(
@@ -6261,8 +5880,7 @@ mod tests {
             DiskPostingsAdvance::Exhausted
         );
 
-        let mut malformed_segment =
-            PostingsSegment::try_new().expect("temporary segment must open");
+        let mut malformed_segment = PostingsSegment::for_seal("postings");
         malformed_segment
             .append(&[0])
             .expect("malformed payload byte must be written");
@@ -6757,7 +6375,7 @@ mod tests {
             "le premier bloc doit rester identique au canonique"
         );
 
-        let mut segment = PostingsSegment::try_new().expect("segment temporaire disponible");
+        let mut segment = PostingsSegment::for_seal("postings");
         let base = segment
             .append(&corrupted_payload)
             .expect("payload corrompu écrit pour la régression");
