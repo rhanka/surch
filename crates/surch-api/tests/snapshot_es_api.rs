@@ -11,7 +11,6 @@ use axum::{
     http::{header, Method, Request, StatusCode},
 };
 use serde_json::{json, Value};
-use std::path::PathBuf;
 use surch_api::app_router;
 use tower::ServiceExt;
 
