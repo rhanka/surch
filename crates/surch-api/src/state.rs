@@ -8,7 +8,7 @@ use std::{
 };
 
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
-use fst::{Map, MapBuilder, Streamer};
+use fst::Map;
 use rayon::prelude::*;
 use serde_json::Value;
 use surch_index::{
@@ -996,15 +996,9 @@ impl SourceStore {
     /// et une seule compression zstd par bloc (~30-70 documents) — c'est
     /// strictement MOINS de syscalls et de contextes zstd que le chemin
     /// par-document qu'il remplace.
-    fn append_block_doc(&mut self, raw: &[u8]) -> std::io::Result<u64> {
-        let locator = self.append_block_doc_deferred(raw)?;
-        self.seal_full_blocks()?;
-        Ok(locator)
-    }
-
-    /// [`Self::append_block_doc`] that leaves a full block to
-    /// [`Self::claim_full_blocks`]. Refuses a document its disk has no room
-    /// for.
+    ///
+    /// A full block is left to [`Self::claim_full_blocks`]. Refuses a document
+    /// its disk has no room for.
     fn append_block_doc_deferred(&mut self, raw: &[u8]) -> std::io::Result<u64> {
         let room = self.room_for(raw.len() as u64);
         self.segment.ensure(room)?;
@@ -2050,128 +2044,6 @@ mod sync_lane;
 #[path = "state_write_buffers.rs"]
 mod write_buffers;
 pub(crate) use refresh_policy::{AwaitedWrites, RefreshPolicy, REFRESH_INTERVAL};
-
-/// Throwaway M0 spike hooks (`ingest_spike` binary only).
-/// Zero production behaviour change: only forwards to `SourceStore` and
-/// `WriteHistory`.
-#[doc(hidden)]
-pub mod spike_hooks {
-    use super::*;
-
-    /// The forward map rebuild M0 measured: one map rewritten whole for each
-    /// tranche. Production folds into tiers instead.
-    pub fn merge_forward_fst(
-        old: Option<&Map<Vec<u8>>>,
-        new_entries: &[(Arc<str>, u32)],
-        deleted: &HashSet<u32>,
-    ) -> Option<Map<Vec<u8>>> {
-        if new_entries.is_empty() && old.is_none() {
-            return None;
-        }
-        let mut builder = MapBuilder::memory();
-        let mut next_new = 0usize;
-        let mut emitted = 0usize;
-        if let Some(old_map) = old {
-            let mut stream = old_map.stream();
-            while let Some((key, value)) = stream.next() {
-                while next_new < new_entries.len() && new_entries[next_new].0.as_bytes() < key {
-                    let (uid, doc_id) = &new_entries[next_new];
-                    builder
-                        .insert(uid.as_bytes(), u64::from(*doc_id))
-                        .expect("new_entries sorted ascending");
-                    emitted += 1;
-                    next_new += 1;
-                }
-                if next_new < new_entries.len() && new_entries[next_new].0.as_bytes() == key {
-                    debug_assert!(
-                        deleted.contains(&(value as u32)),
-                        "overwritten old doc_id must be marked in deleted_since_dense"
-                    );
-                    let (uid, doc_id) = &new_entries[next_new];
-                    builder
-                        .insert(uid.as_bytes(), u64::from(*doc_id))
-                        .expect("upsert key emitted in ascending order");
-                    emitted += 1;
-                    next_new += 1;
-                    continue;
-                }
-                if !deleted.contains(&(value as u32)) {
-                    builder.insert(key, value).expect(
-                        "fst::Map::stream re-emits its own keys in strictly ascending order",
-                    );
-                    emitted += 1;
-                }
-            }
-        }
-        for (uid, doc_id) in &new_entries[next_new..] {
-            builder
-                .insert(uid.as_bytes(), u64::from(*doc_id))
-                .expect("new_entries sorted ascending by the caller");
-            emitted += 1;
-        }
-        if emitted == 0 {
-            return None;
-        }
-        let bytes = builder
-            .into_inner()
-            .expect("fst::MapBuilder memory writer never fails I/O");
-        Some(Map::new(bytes).expect("fst::Map from valid MapBuilder bytes"))
-    }
-
-    /// Thin wrapper over the production `SourceStore`.
-    #[derive(Default)]
-    pub struct SpikeSourceStore(super::SourceStore);
-
-    impl SpikeSourceStore {
-        pub fn new() -> Self {
-            Self::default()
-        }
-
-        pub fn append_block_doc(&mut self, raw: &[u8]) -> u64 {
-            self.0.append_block_doc(raw).expect("a stored document")
-        }
-
-        pub fn flush_pending_block(&mut self) {
-            self.0.flush_pending_block().expect("a written block");
-        }
-
-        pub fn bytes_written(&self) -> u64 {
-            self.0.bytes_written()
-        }
-    }
-
-    /// Thin wrapper over the production `WriteHistory`.
-    #[derive(Default)]
-    pub struct SpikeWriteHistory(super::WriteHistory);
-
-    impl SpikeWriteHistory {
-        pub fn new() -> Self {
-            Self::default()
-        }
-
-        pub fn record_upsert(
-            &mut self,
-            id: &str,
-            doc_id: u32,
-            existed: bool,
-        ) -> super::DocumentRevision {
-            self.0.record_upsert(id, doc_id, existed)
-        }
-
-        pub fn record_overwrite(
-            &mut self,
-            id: &str,
-            old_doc_id: u32,
-            new_doc_id: u32,
-        ) -> super::DocumentRevision {
-            self.0.record_overwrite(id, old_doc_id, new_doc_id)
-        }
-
-        pub fn next_seq_no(&self) -> u64 {
-            self.0.next_seq_no
-        }
-    }
-}
 
 use crate::persist::{
     get_json, get_mapping, put_json, put_mapping, DataDir, IndexManifest, IndexPersistState,

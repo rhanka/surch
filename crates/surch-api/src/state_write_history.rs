@@ -333,6 +333,7 @@ impl WriteHistory {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn record_upsert(
         &mut self,
         id: &str,
@@ -342,7 +343,7 @@ impl WriteHistory {
         self.record_upsert_at(id, doc_id, existed, now_ms())
     }
 
-    /// Time-explicit upsert used by both `record_upsert` and publish replay,
+    /// Time-explicit upsert used by publish replay,
     /// using the `now` captured when the operation was decided (never re-read
     /// at replay time). Recomputes the revision through [`Self::decide_upsert`]
     /// against `self` so replay mismatch checks genuinely verify history state.
@@ -372,6 +373,7 @@ impl WriteHistory {
     /// insert-step contribution and symmetrically counts `new_doc_id` under
     /// the current offset so derived `_seq_no` values for surviving version-1
     /// docs stay exact.
+    #[cfg(test)]
     pub(super) fn record_overwrite(
         &mut self,
         id: &str,
