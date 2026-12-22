@@ -1052,7 +1052,8 @@ impl IndexWriter {
         self.refresh.notify_published();
     }
 
-    /// Ask the merges and folds in progress to give up.
+    /// Ask the merges and folds in progress to give up. Not the syncs: a piece
+    /// of theirs is one `fsync`, which nothing interrupts.
     pub(super) fn cancel_lanes(&self) {
         let merges = [&self.merges, &self.small_merges];
         for lane in merges.into_iter().chain([&self.folds, &self.tier_merges]) {
