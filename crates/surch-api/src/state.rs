@@ -1939,16 +1939,17 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Test hook: hold back the document armed in
-/// [`FAIL_MERGE_PREANALYZED_AT_DOC_ID`], as if the slot had refused it, and
-/// disarm the hook.
+/// Test hook: whether the batch holds the document armed in
+/// [`FAIL_MERGE_PREANALYZED_AT_DOC_ID`], to be treated as refused by the slot.
+/// Disarms the hook.
 #[cfg(test)]
-fn take_forced_insert_failure(doc_ids: &mut [u32]) -> Option<u32> {
-    let armed = FAIL_MERGE_PREANALYZED_AT_DOC_ID.with(|cell| cell.get())?;
-    let slot = doc_ids.iter_mut().find(|doc_id| **doc_id == armed)?;
-    *slot = NOT_INSERTED;
-    FAIL_MERGE_PREANALYZED_AT_DOC_ID.with(|cell| cell.set(None));
-    Some(armed)
+fn take_forced_insert_failure(doc_ids: &[u32]) -> bool {
+    let armed = FAIL_MERGE_PREANALYZED_AT_DOC_ID.with(|cell| cell.get());
+    let forced = armed.is_some_and(|armed| doc_ids.contains(&armed));
+    if forced {
+        FAIL_MERGE_PREANALYZED_AT_DOC_ID.with(|cell| cell.set(None));
+    }
+    forced
 }
 
 fn touch(touched: &mut BTreeSet<String>, index: &str) {
@@ -4441,7 +4442,7 @@ impl InMemoryIndex {
     fn append_analyzed_batch(
         &mut self,
         batch: &mut AnalyzedBatch,
-        doc_ids: &mut [u32],
+        doc_ids: &[u32],
         value_kinds: Option<doc_values::FieldValueKinds>,
     ) -> Result<(), RefreshError> {
         self.scroll_generation = Arc::default();
@@ -4457,62 +4458,78 @@ impl InMemoryIndex {
         &mut self,
         documents: Vec<(u32, surch_index::document_index::AnalyzedDocument)>,
     ) {
-        let (mut doc_ids, documents): (Vec<u32>, Vec<_>) = documents.into_iter().unzip();
+        let (doc_ids, documents): (Vec<u32>, Vec<_>) = documents.into_iter().unzip();
         let mut batch = AnalyzedBatch::new((0..).zip(documents));
-        self.insert_into_generation(&mut batch, &mut doc_ids);
+        self.insert_into_generation(&mut batch, &doc_ids);
     }
 
     /// Lot M2: insert one sequenced batch into the unpublished generation's
-    /// slot builder. Failure handling follows `.design-fable.md` §2.7: the
-    /// slot inserts every document it accepts exactly once and names the ones
-    /// it refused; only those are retried, re-derived from `_source`. A
-    /// document that still fails stays live in the id maps (hence retrievable
-    /// and counted) and is logged and counted as unindexed.
-    fn insert_into_generation(&mut self, batch: &mut AnalyzedBatch, doc_ids: &mut [u32]) {
-        #[cfg(test)]
-        let refused = take_forced_insert_failure(doc_ids);
-        #[cfg(not(test))]
-        let refused: Option<u32> = None;
+    /// slot builder. Failure handling follows `.design-fable.md` §2.7: when a
+    /// document of the batch is refused, the whole batch is derived again from
+    /// `_source` before anything reaches the slot, so that every document is
+    /// inserted at most once and in doc-id order. A document that still fails
+    /// stays live in the id maps (hence retrievable and counted) and is logged
+    /// and counted as unindexed.
+    fn insert_into_generation(&mut self, batch: &mut AnalyzedBatch, doc_ids: &[u32]) {
         // The batch's range covers every id minted since the previous one:
         // the ids it does not insert were superseded inside their batch.
         let base = self.current.inserted_to;
         let end = self.current.builder.next_doc_id();
         self.current.inserted_to = end;
-        let mut retry: Vec<u32> = refused.into_iter().collect();
-        if let Err(error) = self
-            .current
-            .slot
-            .insert_analyzed(base, end - base, batch, doc_ids)
-        {
-            tracing::warn!(%error, "generation insert refused documents; retrying them from _source");
-            retry.extend(error.rejected.iter().map(|(doc_id, _)| *doc_id));
+        let inserted = |position: u32| doc_ids[position as usize] != NOT_INSERTED;
+        let refused = batch
+            .rejected()
+            .iter()
+            .any(|&(position, _)| inserted(position));
+        #[cfg(test)]
+        let refused = refused || take_forced_insert_failure(doc_ids);
+        let (mut again, again_ids);
+        let (batch, doc_ids) = if refused {
+            tracing::warn!("generation insert refused a document; deriving its batch from _source");
+            let mut live: Vec<u32> = batch
+                .positions()
+                .filter(|&position| inserted(position))
+                .map(|position| doc_ids[position as usize])
+                .collect();
+            live.sort_unstable();
+            (again, again_ids) = self.analyze_from_source(live);
+            (&mut again, again_ids.as_slice())
+        } else {
+            (batch, doc_ids)
+        };
+        let slot = &mut self.current.slot;
+        if let Err(error) = slot.insert_analyzed(base, end - base, batch, doc_ids) {
+            tracing::warn!(%error, "documents stay retrievable but unindexed");
+            metrics::counter!("surch_unindexed_docs_total").increment(error.rejected.len() as u64);
         }
-        for doc_id in retry {
-            let Some(blob) = self.blob_for_doc_id(doc_id) else {
-                tracing::warn!(
-                    doc_id,
-                    "missing stored _source for generation insert fallback"
-                );
-                metrics::counter!("surch_unindexed_docs_total").increment(1);
-                continue;
+    }
+
+    /// Analyze stored documents again, dropping the ones that cannot be.
+    fn analyze_from_source(&self, live: Vec<u32>) -> (AnalyzedBatch, Vec<u32>) {
+        let mut doc_ids = Vec::with_capacity(live.len());
+        let mut documents = Vec::with_capacity(live.len());
+        for doc_id in live {
+            let analyzed = match self.blob_for_doc_id(doc_id) {
+                None => Err("missing stored _source".to_owned()),
+                Some(blob) => {
+                    let parsed = parse_source_blob(&blob, &self.source_store);
+                    let fields = indexed_fields_for_document(&parsed, &self.mapping);
+                    surch_index::document_index::analyze_document(&fields, &self.mapping)
+                        .map_err(|error| error.to_string())
+                }
             };
-            let parsed = parse_source_blob(&blob, &self.source_store);
-            let fields = indexed_fields_for_document(&parsed, &self.mapping);
-            let failure =
-                match surch_index::document_index::analyze_document(&fields, &self.mapping) {
-                    Ok(document) => self
-                        .current
-                        .slot
-                        .insert_one(doc_id, document)
-                        .err()
-                        .map(|error| error.to_string()),
-                    Err(error) => Some(error.to_string()),
-                };
-            if let Some(error) = failure {
-                tracing::warn!(doc_id, %error, "per-doc generation insert fallback failed");
-                metrics::counter!("surch_unindexed_docs_total").increment(1);
+            match analyzed {
+                Ok(document) => {
+                    doc_ids.push(doc_id);
+                    documents.push(document);
+                }
+                Err(error) => {
+                    tracing::warn!(doc_id, %error, "document stays retrievable but unindexed");
+                    metrics::counter!("surch_unindexed_docs_total").increment(1);
+                }
             }
         }
+        (AnalyzedBatch::new((0..).zip(documents)), doc_ids)
     }
 
     /// Lot M2 chunk boundary, once per `_bulk` chunk / single-doc
@@ -6798,10 +6815,20 @@ impl<'a> IndexReader<'a> {
     /// published dictionary still counts the superseded document (its
     /// tombstone is installed at publish). Readers publish before taking the
     /// read guard, but a write can land in between.
+    ///
+    /// Dead documents the index still holds do not matter here: every walk is
+    /// restricted to a set of live documents, and the term counts decline on
+    /// their own ([`Self::doc_value_frequencies`]). Declining for them made
+    /// each aggregation over an index with one overwrite read every matched
+    /// `_source` at once.
     pub(crate) fn index_covers_live_documents(&self) -> bool {
         self.data.generation_is_empty()
             && self.data.index.live_doc_count() == self.data.live_count as usize
-            && !self.data.index.has_tombstones()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_tombstones(&self) -> bool {
+        self.data.index.has_tombstones()
     }
 
     /// MVP L1c: number of live documents the index holds.
@@ -6813,9 +6840,9 @@ impl<'a> IndexReader<'a> {
     /// value with the number of indexed documents carrying it, from the
     /// term metadata alone (document frequencies, no postings decoded).
     /// Equal to counting the field over every live document only when the
-    /// index holds exactly the live documents
-    /// ([`Self::index_covers_live_documents`]): every delete / update
-    /// rebuilds the postings, so they never reference a removed document.
+    /// index holds the live documents
+    /// ([`Self::index_covers_live_documents`]) and no dead one: the document
+    /// frequencies count those until a merge drops them, hence `None`.
     pub(crate) fn doc_value_frequencies(
         &self,
         field: &str,
@@ -8691,7 +8718,7 @@ impl AppState {
                     tracker.merge_bits(&mut value_kinds, &written.kinds);
                     value_kinds
                 });
-            if let Err(error) = data.append_analyzed_batch(batch, &mut doc_ids, value_kinds) {
+            if let Err(error) = data.append_analyzed_batch(batch, &doc_ids, value_kinds) {
                 tracing::warn!(%index, %error, "bulk compaction deferred");
             }
         }
@@ -11888,18 +11915,20 @@ impl AppState {
     /// (its field statistics count a document), the analogue of ES's
     /// `PointValues.getMinPackedValue != null` for a `date` field.
     pub fn index_field_has_values(&self, index: &str, field: &str) -> bool {
-        // Lot M2: the statistics of the pending generation are not in the
-        // published index yet, and the request validation that asks runs
-        // before the search publishes.
-        self.ensure_terms_ready(index);
+        // Lot M2: the request validation that asks runs before the search
+        // publishes, so the pending generation is read with the published
+        // index, under one guard. Publishing first would leave a window for a
+        // write between the publish and the guard.
         let store = self
             .store
             .read()
             .expect("in-memory API state lock should not be poisoned");
         store.indices.get(index).is_some_and(|data| {
-            data.index
-                .field_stats_aggregated(field)
-                .is_some_and(|stats| stats.doc_count > 0)
+            data.current.slot.field_has_values(field)
+                || data
+                    .index
+                    .field_stats_aggregated(field)
+                    .is_some_and(|stats| stats.doc_count > 0)
         })
     }
 
@@ -14265,6 +14294,63 @@ mod publication_tests {
         assert_eq!(covers(&app), (true, false));
     }
 
+    /// Publishes triggered by reads add to the last id layer and prefix layer,
+    /// unless a scroll reads them; answers are those of one layer each.
+    #[test]
+    fn read_triggered_publishes_share_one_layer() {
+        let app = AppState::default();
+        let mut mapping = IndexMapping::new();
+        mapping.set_field_mapping(
+            "name",
+            FieldMapping::new(FieldType::Text, None).with_index_prefixes(Some(
+                surch_index::mapping::FieldPrefixes {
+                    min_chars: 2,
+                    max_chars: 5,
+                },
+            )),
+        );
+        app.set_mapping("docs", mapping);
+        let layers = || {
+            let store = app.store.read().unwrap();
+            let data = &store.indices["docs"];
+            let prefixes = data.index.prefix_postings_count("name", "mar");
+            (
+                data.published_layers.len(),
+                data.index.prefix_layer_count(),
+                prefixes,
+            )
+        };
+        let publish = |id: &str, name: &str| {
+            app.index_document("docs", id, json!({"name": name}));
+            app.ensure_terms_ready("docs");
+        };
+        for n in 0..10 {
+            publish(&n.to_string(), "marie");
+        }
+        publish("3", "paul");
+        app.delete_document("docs", "4");
+        app.ensure_terms_ready("docs");
+        assert_eq!(layers(), (1, 1, 8));
+        assert!(app.get_document("docs", "4").is_none());
+        assert_eq!(app.get_document("docs", "3").unwrap()["name"], "paul");
+        assert_eq!(app.count("docs"), 9);
+
+        let pin = app.scroll_snapshot(&["docs".into()]).unwrap();
+        publish("10", "marthe");
+        publish("5", "luc");
+        assert_eq!(layers(), (2, 2, 8));
+        assert_eq!(pin.document_count("docs"), 9);
+        assert_eq!(pin.get_document("docs", "5").unwrap()["name"], "marie");
+
+        let revision = |id: &str| app.get_document_with_revision("docs", id).unwrap().1;
+        let before = revision("5");
+        app.refresh_index("docs").unwrap();
+        assert_eq!(layers().0, 0);
+        assert_eq!(revision("5"), before);
+        publish("4", "marc");
+        assert_eq!(revision("4").version, 3, "goes on from the delete");
+    }
+
     /// The request validation asks for a field's values before the search
     /// publishes: a field whose first values are pending has values.
     #[test]
@@ -14987,6 +15073,53 @@ mod publication_tests {
                 "doc d{i} must be searchable by tag after mid-batch fallback"
             );
         }
+    }
+
+    /// A batch with a refused document leaves the sub-field column an accepted
+    /// batch does: values interned in doc-id order, the refused document's own
+    /// new value included.
+    #[test]
+    fn a_retried_document_keeps_the_sub_field_dictionary_order() {
+        let column = |fail_at: Option<u32>| {
+            let mut mapping = IndexMapping::new();
+            mapping.set_field_mapping(
+                "name",
+                FieldMapping::new(FieldType::Text, None).with_subfields(BTreeMap::from([(
+                    "raw".to_owned(),
+                    FieldMapping::new(FieldType::Keyword, None),
+                )])),
+            );
+            let state = AppState::default();
+            state.create_index("docs", Some(mapping), json!({}), BTreeMap::new());
+            FAIL_MERGE_PREANALYZED_AT_DOC_ID.with(|cell| cell.set(fail_at));
+            let write = |i: u32| DocumentWriteOperation::Index {
+                index: "docs".into(),
+                id: format!("d{}", i % 6),
+                source: json!({"name": format!("name {i}")}),
+            };
+            // The last two operations overwrite the first two.
+            state.apply_document_writes((0..8).map(write).collect());
+            assert_eq!(
+                FAIL_MERGE_PREANALYZED_AT_DOC_ID.with(|cell| cell.get()),
+                None
+            );
+            state.ensure_terms_ready("docs");
+            let store = state.store.read().unwrap();
+            let mut column = Vec::new();
+            store.indices["docs"].index.for_each_subfield_column(
+                "name.raw",
+                |_, _| true,
+                |doc_base, values| {
+                    let dict: Vec<String> = values.dict().iter().map(|v| v.to_string()).collect();
+                    column.push((doc_base, dict, values.codes().to_vec()));
+                },
+            );
+            column
+        };
+        let accepted = column(None);
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(accepted[0].1.len(), 6);
+        assert_eq!(column(Some(3)), accepted);
     }
 
     #[test]
