@@ -19,6 +19,7 @@ use surch_types::execution::Stage;
 /// ventilation du codec sans dépendre directement de `surch-codec`.
 pub use surch_codec::postings_block::BlockedEncodeStats;
 
+use crate::document_index::batch::in_lock_pool;
 use crate::document_index::MergeError;
 use crate::fuzzy::FuzzyTermHit;
 use crate::roaring::RoaringDocSet;
@@ -1720,20 +1721,20 @@ impl PostingsBuilder {
         p2_integrity_max_bytes: u64,
     ) -> TermDictionary {
         // Encoding a field depends on that field alone, so the fields are
-        // encoded on the rayon pool; everything written to the shared
+        // encoded in parallel; everything written to the shared
         // segment is then appended below in field order, which makes the
         // dictionary independent of the scheduling.
-        let encoded: Vec<(String, EncodedField)> = self
-            .fields
-            .into_iter()
-            .collect::<Vec<_>>()
-            .into_par_iter()
-            .with_max_len(1)
-            .map(|(field, terms)| {
-                let encoded = EncodedField::new(&field, terms, disk_enabled);
-                (field, encoded)
-            })
-            .collect();
+        let fields: Vec<_> = self.fields.into_iter().collect();
+        let encoded: Vec<(String, EncodedField)> = in_lock_pool(|| {
+            fields
+                .into_par_iter()
+                .with_max_len(1)
+                .map(|(field, terms)| {
+                    let encoded = EncodedField::new(&field, terms, disk_enabled);
+                    (field, encoded)
+                })
+                .collect()
+        });
 
         // Lot C `C1a-batché`: ONE segment for the WHOLE build (not one per
         // field — the field is only the write-BATCH unit, see the module

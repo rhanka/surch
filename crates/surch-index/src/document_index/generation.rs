@@ -109,6 +109,14 @@ impl SlotBuilder {
         Self::default()
     }
 
+    /// Whether a document of this slot holds an indexed value for `field`.
+    pub fn field_has_values(&self, field: &str) -> bool {
+        self.blocks
+            .iter()
+            .filter_map(|block| block.field_stats.get(field))
+            .any(|stats| stats.doc_count > 0)
+    }
+
     /// Heap byte estimate of the retained postings builder, for the
     /// generation's flush-budget accounting.
     pub fn memory_bytes(&self) -> u64 {
@@ -134,8 +142,8 @@ impl SlotBuilder {
     ///
     /// Each document is validated before its first mutation: a rejected
     /// document leaves no trace in the slot, every other document of the
-    /// batch is inserted exactly once, and the rejected ids are returned so
-    /// the caller retries only those.
+    /// batch is inserted exactly once, and the rejected ids are returned. They
+    /// cannot be inserted later: a block interns its values in doc-id order.
     pub fn insert_batch(
         &mut self,
         doc_base: u32,
@@ -168,19 +176,11 @@ impl SlotBuilder {
             .blocks
             .last()
             .is_some_and(|last| last.doc_base.saturating_add(last.doc_count) == doc_base);
-        // A single re-inserted document (the caller's retry of a rejected
-        // one) goes back into the block that already covers its id.
         let block_idx = if extends_last {
             let last = self.blocks.len() - 1;
             let block = &mut self.blocks[last];
             block.doc_count = doc_base + doc_count - block.doc_base;
             last
-        } else if let Some(covering) = self
-            .blocks
-            .iter()
-            .rposition(|block| doc_count == 1 && block.covers(doc_base))
-        {
-            covering
         } else {
             self.blocks.push(ColumnBlock::new(doc_base, doc_count));
             self.blocks.len() - 1
@@ -713,9 +713,11 @@ impl DocumentIndex {
     /// the trailing run of sub-floor segments (the last segment can be
     /// the floor-sized remainder) into one segment while their total
     /// stays within the merge floor, then run the usual tiered cascade
-    /// ([`Self::maybe_merge_after_seal`]). Small indices therefore stay
-    /// mono-segment after every publish; with the floor disabled (`0`)
-    /// this is exactly the pre-M2 cascade.
+    /// ([`Self::maybe_merge_after_seal`]). A small index, one the run covers
+    /// whole, therefore stays mono-segment after every publish. Behind larger
+    /// segments the run waits for the merge fan-in, so that a document is not
+    /// merged again by each publish that follows it. With the floor disabled
+    /// (`0`) this is exactly the pre-M2 cascade.
     ///
     /// Failure semantics mirror the cascade: a failed run keeps its
     /// inputs, arms `MergeRetry` (fail-closed at persist), and returns
@@ -771,23 +773,35 @@ impl DocumentIndex {
         // The fan-in reversibility flag (`0`/`1` = merging disabled)
         // disables the floor collapse too, exactly as it disables the
         // tiered cascade below.
-        let merging_enabled = self.resolved_merge_fanin() >= 2;
+        let fanin = self.resolved_merge_fanin();
+        let merging_enabled = fanin >= 2;
         // `SURCH_MERGE_MAX_DOCS` bounds the transient of a merge: a cap
         // configured below the floor also caps the floor collapse. As in
-        // `scroll_overflow_run`, the segment fan-out limit wins over it: more
-        // than `MAX_SCROLL_LAYERS` small segments collapse up to the floor.
+        // `scroll_overflow_run`, the segment fan-out limit wins over it: past
+        // `MAX_SCROLL_LAYERS` small segments, the cheapest adjacent pair is
+        // merged, one that fits the cap if there is any.
         let max_run_docs = self
             .resolved_merge_max_docs()
             .map_or(floor_docs, |cap| cap.min(floor_docs));
         let mut merged_ranges: Vec<(u32, u32)> = Vec::new();
         if floor_docs > 0 && merging_enabled && self.merge_retry.is_none() {
             loop {
-                let (mut start, end) = self.trailing_small_run(min_start, floor_docs, max_run_docs);
-                if end - start < 2 {
-                    (start, _) = self.trailing_small_run(min_start, floor_docs, floor_docs);
-                    if end - start <= super::MAX_SCROLL_LAYERS {
+                let (mut start, mut end) =
+                    self.trailing_small_run(min_start, floor_docs, max_run_docs);
+                let (uncapped, _) = self.trailing_small_run(min_start, floor_docs, floor_docs);
+                let due = if uncapped == 0 { 2 } else { fanin };
+                if end - start < due {
+                    if end - uncapped <= super::MAX_SCROLL_LAYERS {
                         break;
                     }
+                    let pair_docs = |i: &usize| {
+                        let docs = |segment: &Segment| u64::from(segment.doc_count);
+                        docs(&self.segments[*i]) + docs(&self.segments[*i + 1])
+                    };
+                    start = (uncapped..end - 1)
+                        .min_by_key(pair_docs)
+                        .expect("more than two segments");
+                    end = start + 2;
                 }
                 match self.merge_segments_run(start, end) {
                     Ok(range) => merged_ranges.push(range),
@@ -1291,51 +1305,52 @@ mod tests {
         assert_eq!(slot.block_live_count(), 16);
     }
 
-    /// A refused document leaves nothing behind and does not stop its batch;
-    /// re-inserting it alone gives the same slot as an accepted batch, each
-    /// posting present once.
+    /// A refused document leaves nothing behind and does not stop its batch:
+    /// the slot is the one its other documents give, down to the bytes.
     #[test]
-    fn a_refused_document_is_retried_without_duplicating_its_batch() {
-        let mapping = test_mapping();
-        let corpus = make_corpus(&mut Rng(0xFA11), 0, 6, &mapping);
+    fn a_refused_document_leaves_the_slot_of_its_batch_without_it() {
+        let mapping = subfield_mapping();
+        let corpus = make_multi_valued_corpus(&mut Rng(0xFA11), 0, 40, &mapping);
         let mut broken = corpus.analyzed.clone();
         broken[3]
             .1
             .postings
             .push((" ".to_owned(), "term".to_owned(), vec![0]));
-        let mut slot = SlotBuilder::new();
-        let error = slot.insert_batch(0, 6, broken).expect_err("one refusal");
-        assert_eq!(error.rejected.len(), 1);
-        assert_eq!(error.rejected[0].0, 3);
-        assert_eq!(slot.block_live_count(), 5);
-        slot.insert_one(3, corpus.analyzed[3].1.clone())
-            .expect("retry");
-        assert_eq!(slot.blocks.len(), 1, "the retry returns to its own block");
-        assert_eq!(slot.block_live_count(), 6);
-
-        let mut clean = SlotBuilder::new();
-        clean.insert_batch(0, 6, corpus.analyzed).expect("clean");
-        // The build merges a posting pushed twice into one, so count them
-        // before the seal.
-        let pushed = |slot: &mut SlotBuilder| -> usize {
-            let fields = slot.postings.fields_mut().values();
-            fields.flat_map(BTreeMap::values).map(Vec::len).sum()
-        };
-        assert_eq!(pushed(&mut slot), pushed(&mut clean));
-        assert_eq!(slot.blocks[0].field_stats, clean.blocks[0].field_stats);
-        let seal = |slot: SlotBuilder| {
-            let sealed = seal_generation(FrozenGeneration {
-                slots: vec![slot],
-                doc_base: 0,
-                doc_end: 6,
-                intra_tombstones: Vec::new(),
-                disk_enabled: false,
-                p2_integrity_max_bytes: crate::postings::P2_INTEGRITY_MAX_BYTES,
-            })
-            .expect("seal");
-            decode_dictionary(&sealed.segment.terms)
-        };
-        assert_eq!(seal(slot), seal(clean));
+        let mut survivors = corpus.analyzed;
+        survivors.remove(3);
+        for disk_enabled in [false, true] {
+            let mut slot = SlotBuilder::new();
+            let refusal = slot.insert_batch(0, 40, broken.clone());
+            let rejected = refusal.expect_err("one refusal").rejected;
+            assert_eq!(rejected.len(), 1);
+            assert_eq!(rejected[0].0, broken[3].0);
+            assert_eq!(slot.block_live_count(), survivors.len());
+            let mut clean = SlotBuilder::new();
+            clean.insert_batch(0, 40, survivors.clone()).expect("clean");
+            // The build merges a posting pushed twice into one, so compare
+            // them before the seal.
+            assert_eq!(slot.postings, clean.postings);
+            assert_eq!(slot.blocks[0].field_stats, clean.blocks[0].field_stats);
+            let persisted = |slot: SlotBuilder, tag: &str| {
+                let sealed = seal_generation(FrozenGeneration {
+                    slots: vec![slot],
+                    doc_base: 0,
+                    doc_end: 40,
+                    intra_tombstones: Vec::new(),
+                    disk_enabled,
+                    p2_integrity_max_bytes: crate::postings::P2_INTEGRITY_MAX_BYTES,
+                })
+                .expect("seal");
+                let mut index = DocumentIndex::new();
+                index.set_postings_disk_enabled(disk_enabled);
+                index.install_sealed_segment(&sealed);
+                persist_single_segment_bytes(&index, tag)
+            };
+            assert!(
+                persisted(slot, "refused") == persisted(clean, "clean"),
+                "persisted bytes differ, disk={disk_enabled}"
+            );
+        }
     }
 
     /// A large batch (its fields are merged on the pool) with documents that
@@ -1784,6 +1799,38 @@ mod tests {
         capped.merge_on_publish().expect("merge-on-publish capped");
         let counts: Vec<u32> = capped.segments.iter().map(|s| s.doc_count).collect();
         assert_eq!(counts, [3, 6, 0]);
+
+        // The cap holds however small it is, except for the fan-out limit:
+        // past it the cheapest pair is merged, never the whole run.
+        let mut tiny_cap = DocumentIndex::new();
+        tiny_cap.set_merge_floor_docs_override(4096);
+        tiny_cap.set_merge_max_docs_override(Some(5));
+        let mut rng = Rng(0x1A57_A110_0003);
+        for gen in 0..40u32 {
+            let base = gen * 3;
+            let mut slot = SlotBuilder::new();
+            slot.insert_batch(base, 3, make_corpus(&mut rng, base, 3, &mapping).analyzed)
+                .expect("slot insert_batch");
+            let sealed = seal_generation(FrozenGeneration {
+                slots: vec![slot],
+                doc_base: base,
+                doc_end: base + 3,
+                intra_tombstones: Vec::new(),
+                disk_enabled: false,
+                p2_integrity_max_bytes: p2,
+            })
+            .expect("seal");
+            tiny_cap.install_sealed_segment(&sealed);
+            tiny_cap.push_empty_active_segment(base + 3);
+            tiny_cap.merge_on_publish().expect("merge-on-publish");
+            let counts: Vec<u32> = tiny_cap.segments.iter().map(|s| s.doc_count).collect();
+            assert!(
+                counts.len() <= super::super::MAX_SCROLL_LAYERS + 1,
+                "{counts:?}"
+            );
+            assert!(counts.iter().all(|&docs| docs <= 12), "{counts:?}");
+        }
+        assert_eq!(tiny_cap.doc_ids().len(), 120);
 
         // Floor disabled: merge-on-publish is the pre-M2 cascade only —
         // 3 segments stay below fan-in 8, so nothing merges.
