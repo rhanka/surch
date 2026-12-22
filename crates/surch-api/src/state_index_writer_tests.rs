@@ -1,0 +1,1303 @@
+//! Lot M3 tests of the per-index writer.
+//!
+//! - **T-diff, concurrent schedules**: one thread runs the steps of several
+//!   logical writers and of two seal lanes in a seeded order, against a serial
+//!   engine and a model.
+//! - **T-pause (a)(b)(c)**: overwrite and delete a document whose previous
+//!   version is in another slot, frozen and unsealed, sealed and unpublished.
+//! - **T-stress**: thirty writer threads, searches, scrolls and refreshes.
+//! - Mapping evolution, and retries of a batch that did or did not finish.
+
+use super::*;
+use serde_json::json;
+use std::sync::mpsc;
+use std::time::Duration;
+
+const DOCS: &str = "docs";
+const WORDS: [&str; 6] = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"];
+const TAGS: [&str; 4] = ["red", "green", "blue", "grey"];
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+
+    fn pick<'a>(&mut self, choices: &[&'a str]) -> &'a str {
+        choices[self.below(choices.len())]
+    }
+}
+
+fn new_app() -> AppState {
+    let app = AppState::default();
+    create_docs(&app);
+    app
+}
+
+fn create_docs(app: &AppState) {
+    let mut mapping = IndexMapping::new();
+    let prefixes = surch_index::mapping::FieldPrefixes {
+        min_chars: 2,
+        max_chars: 5,
+    };
+    mapping.set_field_mapping(
+        "body",
+        FieldMapping::new(FieldType::Text, None).with_index_prefixes(Some(prefixes)),
+    );
+    mapping.set_field_mapping("tag", FieldMapping::new(FieldType::Keyword, None));
+    app.create_index(DOCS, Some(mapping), json!({}), BTreeMap::new());
+}
+
+fn index_op(id: &str, source: Value) -> DocumentWriteOperation {
+    DocumentWriteOperation::Index {
+        index: DOCS.into(),
+        id: id.into(),
+        source,
+    }
+}
+
+fn create_op(id: &str, source: Value) -> DocumentWriteOperation {
+    DocumentWriteOperation::Create {
+        index: DOCS.into(),
+        id: id.into(),
+        source,
+    }
+}
+
+fn delete_op(id: &str) -> DocumentWriteOperation {
+    DocumentWriteOperation::Delete {
+        index: DOCS.into(),
+        id: id.into(),
+    }
+}
+
+fn update_op(id: &str, doc: Value, upsert: Option<Value>) -> DocumentWriteOperation {
+    let object = |value: Value| value.as_object().expect("an object").clone();
+    DocumentWriteOperation::Update {
+        index: DOCS.into(),
+        id: id.into(),
+        change: DocumentUpdate {
+            doc: object(doc),
+            upsert: upsert.map(object),
+            doc_as_upsert: false,
+            detect_noop: true,
+        },
+    }
+}
+
+type Write = (DocumentWriteOperation, Option<ConditionalWrite>);
+
+/// The chunk of a request made of `writes`.
+fn items_of(writes: &[Write]) -> Vec<WriteItem> {
+    let writes = writes.iter().cloned().enumerate();
+    writes
+        .map(|(position, (operation, condition))| {
+            let (id, action) = match operation {
+                DocumentWriteOperation::Index { id, source, .. } => {
+                    (id, WriteAction::Index(source))
+                }
+                DocumentWriteOperation::Create { id, source, .. } => {
+                    (id, WriteAction::Create(source))
+                }
+                DocumentWriteOperation::Update { id, change, .. } => {
+                    (id, WriteAction::Update(change))
+                }
+                DocumentWriteOperation::Delete { id, .. } => (id, WriteAction::Delete),
+                DocumentWriteOperation::CreateWithGeneratedId { .. } => unreachable!(),
+            };
+            WriteItem {
+                position,
+                id,
+                action,
+                condition,
+            }
+        })
+        .collect()
+}
+
+/// A write batch whose steps the test runs one by one.
+struct Batch {
+    writes: Vec<Write>,
+    items: Vec<WriteItem>,
+    prepared: PreparedChunk,
+    attempt: usize,
+    results: Vec<Option<DocumentWriteResult>>,
+    sequenced: Option<(SharedGate, SequencedChunk)>,
+}
+
+impl Batch {
+    fn prepare(app: &AppState, writes: Vec<Write>) -> Self {
+        let writer = app.writer_of(DOCS).unwrap();
+        let items = items_of(&writes);
+        let prepared = app.prepare_chunk(DOCS, &writer, &items, 0);
+        Self {
+            results: writes.iter().map(|_| None).collect(),
+            writes,
+            items,
+            prepared: prepared.expect("the index is there"),
+            attempt: 0,
+            sequenced: None,
+        }
+    }
+
+    fn of(app: &AppState, operations: Vec<DocumentWriteOperation>) -> Self {
+        Self::prepare(app, operations.into_iter().map(|op| (op, None)).collect())
+    }
+
+    /// `false` when the mapping moved: the batch was prepared again.
+    fn try_sequence(&mut self, app: &AppState) -> bool {
+        let writer = app.writer_of(DOCS).unwrap();
+        let outcome = app.sequence_chunk(
+            DOCS,
+            &writer,
+            &mut self.items,
+            &self.prepared,
+            None,
+            &mut || unreachable!("no generated id"),
+            &mut self.results,
+        );
+        match outcome {
+            Ok(sequenced) => {
+                self.sequenced = Some(sequenced);
+                true
+            }
+            Err(Unsequenced::StaleMapping) => {
+                self.attempt += 1;
+                self.prepared = app
+                    .prepare_chunk(DOCS, &writer, &self.items, self.attempt)
+                    .expect("the index is there");
+                false
+            }
+            Err(Unsequenced::StaleIndex) => panic!("the index was not replaced"),
+        }
+    }
+
+    fn sequence(&mut self, app: &AppState) -> Vec<DocumentWriteResult> {
+        while !self.try_sequence(app) {}
+        self.answers()
+    }
+
+    fn answers(&self) -> Vec<DocumentWriteResult> {
+        let results = self.results.iter().cloned();
+        results.map(|result| result.expect("answered")).collect()
+    }
+
+    fn insert(mut self, app: &AppState) {
+        let writer = app.writer_of(DOCS).unwrap();
+        let sequenced = self.sequenced.take().expect("sequenced");
+        insert_chunk(
+            &writer,
+            &self.items,
+            self.prepared.documents.take(),
+            sequenced,
+        );
+    }
+}
+
+fn search(app: &AppState, body: Value) -> Value {
+    let request = crate::search::parse_search_request(&body.to_string()).expect("valid request");
+    let response = crate::search::run_search(app, &[DOCS.to_owned()], &request);
+    serde_json::to_value(response).expect("a JSON response")
+}
+
+/// Ids of the documents that match `query`; no document may match twice.
+fn hits(app: &AppState, query: Value) -> BTreeSet<String> {
+    let response = search(app, json!({"size": 5000, "query": query}));
+    let found = response["hits"]["hits"].as_array().expect("hits").clone();
+    let ids: BTreeSet<String> = found
+        .iter()
+        .map(|hit| hit["_id"].as_str().expect("an id").to_owned())
+        .collect();
+    assert_eq!(ids.len(), found.len(), "a document is returned twice");
+    ids
+}
+
+fn tag_counts(app: &AppState) -> BTreeMap<String, u64> {
+    let response = search(
+        app,
+        json!({"size": 0, "aggs": {"tags": {"terms": {"field": "tag", "size": 50}}}}),
+    );
+    let buckets = response["aggregations"]["tags"]["buckets"].as_array();
+    buckets
+        .expect("buckets")
+        .iter()
+        .map(|bucket| {
+            let key = bucket["key"].as_str().expect("a key").to_owned();
+            (key, bucket["doc_count"].as_u64().expect("a count"))
+        })
+        .collect()
+}
+
+type Documents = BTreeMap<String, (Value, DocumentRevision)>;
+
+/// Everything the published view answers.
+#[derive(Clone, Debug, PartialEq)]
+struct Observed {
+    count: u64,
+    documents: Documents,
+    hits: BTreeMap<String, BTreeSet<String>>,
+    tags: BTreeMap<String, u64>,
+}
+
+/// The published view, without publishing anything.
+fn published_view(app: &AppState) -> AppState {
+    let pinned = |set: Option<usize>| {
+        let store = app.store.read().unwrap();
+        let layers = &store.indices[DOCS].pinned_layers;
+        let before = layers.load(Ordering::Relaxed);
+        if let Some(value) = set {
+            layers.store(value, Ordering::Relaxed);
+        }
+        before
+    };
+    // The observation must not change which layers may be merged.
+    let before = pinned(None);
+    let view = app.pin_published_view(&[DOCS.to_owned()]).unwrap();
+    pinned(Some(before));
+    view
+}
+
+fn observe_hits(view: &AppState) -> BTreeMap<String, BTreeSet<String>> {
+    let mut queries = vec![json!({"match_all": {}})];
+    for word in WORDS {
+        queries.push(json!({"term": {"body": word}}));
+        queries.push(json!({"prefix": {"body": word[..3]}}));
+    }
+    queries.push(json!({"fuzzy": {"body": {"value": "brave", "fuzziness": 1}}}));
+    queries.push(json!({"fuzzy": {"body": {"value": "dekta", "fuzziness": 1}}}));
+    queries.push(json!({"match": {"body": "echo alpha"}}));
+    for field in 0..3 {
+        queries.push(json!({"match": {format!("dyn{field}"): "bravo"}}));
+    }
+    for tag in TAGS {
+        queries.push(json!({"term": {"tag": tag}}));
+    }
+    queries
+        .into_iter()
+        .map(|query| (query.to_string(), hits(view, query)))
+        .collect()
+}
+
+fn observe(app: &AppState) -> Observed {
+    let documents = {
+        let store = app.store.read().unwrap();
+        let data = &store.indices[DOCS];
+        let ids = data.live_doc_ids().map(|doc_id| {
+            let id = data.uid_for_doc_id(doc_id).expect("a live document");
+            id.into_owned()
+        });
+        ids.map(|id| {
+            let document = data.published_document(&id).expect("a live document");
+            (id, (document.source, document.revision))
+        })
+        .collect()
+    };
+    let view = published_view(app);
+    Observed {
+        count: view.count(DOCS),
+        documents,
+        hits: observe_hits(&view),
+        tags: tag_counts(&view),
+    }
+}
+
+/// What the write API must answer, one operation at a time.
+#[derive(Default)]
+struct Model {
+    documents: Documents,
+    deleted: BTreeMap<String, u64>,
+    next_seq_no: u64,
+}
+
+impl Model {
+    fn revise(&mut self, id: &str) -> DocumentRevision {
+        let version = match self.documents.get(id) {
+            Some((_, revision)) => revision.version,
+            None => self.deleted.get(id).copied().unwrap_or(0),
+        } + 1;
+        let seq_no = self.next_seq_no;
+        self.next_seq_no += 1;
+        DocumentRevision { version, seq_no }
+    }
+
+    fn put(&mut self, id: &str, source: Value) -> (DocumentWriteOutcome, DocumentRevision) {
+        let revision = self.revise(id);
+        self.deleted.remove(id);
+        let before = self.documents.insert(id.to_owned(), (source, revision));
+        let outcome = match before {
+            Some(_) => DocumentWriteOutcome::Updated,
+            None => DocumentWriteOutcome::Created,
+        };
+        (outcome, revision)
+    }
+
+    fn apply(&mut self, (operation, condition): &Write) -> DocumentWriteResult {
+        let (id, update) = match operation {
+            DocumentWriteOperation::Index { id, .. }
+            | DocumentWriteOperation::Create { id, .. }
+            | DocumentWriteOperation::Delete { id, .. } => (id, false),
+            DocumentWriteOperation::Update { id, .. } => (id, true),
+            DocumentWriteOperation::CreateWithGeneratedId { .. } => unreachable!(),
+        };
+        let current = self.documents.get(id).cloned();
+        let revision = current.as_ref().map(|(_, revision)| *revision);
+        let refused = condition.filter(|required| {
+            (!update || revision.is_some()) && !required.is_satisfied_by(revision)
+        });
+        let result = if let Some(required) = refused {
+            Err(DocumentWriteError::SequenceConflict {
+                required,
+                current: revision,
+            })
+        } else {
+            match operation {
+                DocumentWriteOperation::Index { source, .. } => Ok(self.put(id, source.clone())),
+                DocumentWriteOperation::Create { source, .. } => match revision {
+                    Some(DocumentRevision { version, .. }) => {
+                        Err(DocumentWriteError::VersionConflict { version })
+                    }
+                    None => Ok(self.put(id, source.clone())),
+                },
+                DocumentWriteOperation::Update { change, .. } => match current {
+                    Some((Value::Object(mut source), revision)) => {
+                        if merge_document_fields(&mut source, change.doc.clone()) {
+                            Ok(self.put(id, Value::Object(source)))
+                        } else {
+                            Ok((DocumentWriteOutcome::Noop, revision))
+                        }
+                    }
+                    Some(_) => unreachable!("sources are objects"),
+                    None => match &change.upsert {
+                        Some(upsert) => Ok(self.put(id, Value::Object(upsert.clone()))),
+                        None => Err(DocumentWriteError::DocumentMissing),
+                    },
+                },
+                DocumentWriteOperation::Delete { .. } => {
+                    let revision = self.revise(id);
+                    self.deleted.insert(id.clone(), revision.version);
+                    let outcome = match self.documents.remove(id) {
+                        Some(_) => DocumentWriteOutcome::Deleted,
+                        None => DocumentWriteOutcome::NotFound,
+                    };
+                    Ok((outcome, revision))
+                }
+                DocumentWriteOperation::CreateWithGeneratedId { .. } => unreachable!(),
+            }
+        };
+        let (index, id) = (DOCS.to_owned(), id.clone());
+        match result {
+            Ok((outcome, revision)) => DocumentWriteResult::Applied {
+                index,
+                id,
+                outcome,
+                revision,
+            },
+            Err(error) => DocumentWriteResult::Failed { index, id, error },
+        }
+    }
+}
+
+// --- T-diff ---------------------------------------------------------------
+
+const KEYS: usize = 20;
+
+fn random_source(rng: &mut Rng) -> Value {
+    let mut source = json!({
+        "body": format!("{} {}", rng.pick(&WORDS), rng.pick(&WORDS)),
+        "tag": rng.pick(&TAGS),
+    });
+    if rng.below(12) == 0 {
+        source[format!("dyn{}", rng.below(3))] = json!(rng.pick(&WORDS));
+    }
+    source
+}
+
+fn random_batch(rng: &mut Rng, model: &Model) -> Vec<Write> {
+    (0..1 + rng.below(6))
+        .map(|_| {
+            let id = format!("k{}", rng.below(KEYS));
+            // Read now, compared when the batch is sequenced.
+            let condition = (rng.below(8) == 0).then(|| {
+                let known = model.documents.get(&id);
+                ConditionalWrite {
+                    seq_no: known.map_or(3, |(_, revision)| revision.seq_no as i64),
+                    primary_term: 1,
+                }
+            });
+            let operation = match rng.below(100) {
+                0..=49 => index_op(&id, random_source(rng)),
+                50..=59 => create_op(&id, random_source(rng)),
+                60..=79 => {
+                    let upsert = (rng.below(2) == 0).then(|| random_source(rng));
+                    update_op(&id, json!({"tag": rng.pick(&TAGS)}), upsert)
+                }
+                _ => delete_op(&id),
+            };
+            (operation, condition)
+        })
+        .collect()
+}
+
+struct Schedule {
+    app: AppState,
+    writer: Arc<IndexWriter>,
+    serial: AppState,
+    model: Model,
+    rng: Rng,
+    batches: Vec<Option<Batch>>,
+    lanes: [Option<Step>; 2],
+    /// What the view must answer once every generation below is published.
+    cuts: BTreeMap<u64, Observed>,
+    scrolls: Vec<(AppState, BTreeMap<String, BTreeSet<String>>)>,
+    mapped: usize,
+    /// How often each kind of step ran.
+    ran: BTreeMap<&'static str, usize>,
+}
+
+impl Schedule {
+    fn new(seed: u64) -> Self {
+        let app = new_app();
+        Self {
+            writer: app.writer_of(DOCS).unwrap(),
+            app,
+            serial: new_app(),
+            model: Model::default(),
+            rng: Rng(seed),
+            batches: (0..4).map(|_| None).collect(),
+            lanes: [None, None],
+            cuts: BTreeMap::new(),
+            scrolls: Vec::new(),
+            mapped: 0,
+            ran: BTreeMap::new(),
+        }
+    }
+
+    fn ran(&mut self, step: &'static str) {
+        *self.ran.entry(step).or_default() += 1;
+    }
+
+    /// What the serial engine answers after every operation sequenced so far.
+    fn expected(&self) -> Observed {
+        self.serial.ensure_terms_ready(DOCS);
+        let expected = observe(&self.serial);
+        assert_eq!(expected.documents, self.model.documents, "serial engine");
+        expected
+    }
+
+    fn assert_realtime(&self) {
+        assert_eq!(self.app.count(DOCS), self.model.documents.len() as u64);
+        for key in 0..KEYS {
+            let id = format!("k{key}");
+            assert_eq!(
+                self.app.get_document_with_revision(DOCS, &id),
+                self.model.documents.get(&id).cloned(),
+                "realtime get {id}"
+            );
+        }
+    }
+
+    fn step_batch(&mut self) {
+        let at = self.rng.below(self.batches.len());
+        let Some(mut batch) = self.batches[at].take() else {
+            let writes = random_batch(&mut self.rng, &self.model);
+            self.batches[at] = Some(Batch::prepare(&self.app, writes));
+            self.ran("prepare");
+            return;
+        };
+        if batch.sequenced.is_some() {
+            // Another batch may hold the slot this one would reuse.
+            let slots = Arc::clone(&batch.sequenced.as_ref().unwrap().1.ticket.0);
+            let busy = self.rng.below(3).min(writer_slots() - 1);
+            let leases: Vec<SlotLease<'_>> = (0..busy).map(|_| slots.lease()).collect();
+            batch.insert(&self.app);
+            drop(leases);
+            self.ran("insert");
+            return;
+        }
+        if batch.try_sequence(&self.app) {
+            let answers = batch.answers();
+            let model: Vec<_> = batch.writes.iter().map(|w| self.model.apply(w)).collect();
+            assert_eq!(answers, model, "answers against the model");
+            let serial = self
+                .serial
+                .apply_conditional_document_writes(batch.writes.clone());
+            assert_eq!(answers, serial, "answers against the serial engine");
+            self.assert_realtime();
+            self.ran("sequence");
+        } else {
+            self.ran("prepare again");
+        }
+        self.batches[at] = Some(batch);
+    }
+
+    fn step_freeze(&mut self) {
+        if self.writer.lock_frozen().entries.len() >= 3 {
+            return;
+        }
+        let through = self.writer.freeze(&mut self.writer.lock_seq());
+        if !self.cuts.contains_key(&through) {
+            let expected = self.expected();
+            self.cuts.insert(through, expected);
+        }
+        self.ran("freeze");
+    }
+
+    fn step_lane(&mut self) {
+        let at = self.rng.below(self.lanes.len());
+        let step = match self.lanes[at].take() {
+            Some(Step::Seal(generation, frozen)) if frozen.slots.lock().tickets > 0 => {
+                // The seal would wait for a batch that this thread runs.
+                self.lanes[at] = Some(Step::Seal(generation, frozen));
+                return;
+            }
+            Some(step) => step,
+            None => {
+                self.lanes[at] = self.writer.lock_frozen().take_step();
+                return;
+            }
+        };
+        let published = match &step {
+            Step::Publish(generation, _) => Some(generation + 1),
+            Step::Seal(..) => None,
+        };
+        self.app.run_step(DOCS, &self.writer, step).unwrap();
+        match published {
+            Some(through) => {
+                let expected = self.cuts.remove(&through).expect("a recorded cut");
+                assert_eq!(observe(&self.app), expected, "published below {through}");
+                self.assert_realtime();
+                self.ran("publish");
+            }
+            None => self.ran("seal"),
+        }
+    }
+
+    /// Whether a drain on this thread finds nothing to wait for.
+    fn may_drain(&self) -> bool {
+        let mut batches = self.batches.iter().flatten();
+        self.lanes.iter().all(Option::is_none) && batches.all(|batch| batch.sequenced.is_none())
+    }
+
+    fn assert_all_published(&self) {
+        assert_eq!(observe(&self.app), self.expected(), "everything published");
+        self.assert_realtime();
+    }
+
+    fn step_read(&mut self) {
+        if self.may_drain() {
+            self.app.ensure_terms_ready(DOCS);
+            self.assert_all_published();
+            self.ran("read");
+        }
+    }
+
+    fn step_refresh(&mut self) {
+        if self.may_drain() {
+            self.app.refresh_index(DOCS).unwrap();
+            self.assert_all_published();
+            self.ran("refresh");
+        }
+    }
+
+    fn step_put_mapping(&mut self) {
+        if self.may_drain() {
+            let field = FieldMapping::new(FieldType::Keyword, None);
+            let fields = [(format!("put{}", self.mapped), field)];
+            self.mapped += 1;
+            for app in [&self.app, &self.serial] {
+                app.merge_field_mappings(DOCS, &fields).unwrap();
+            }
+            self.assert_all_published();
+            self.ran("put mapping");
+        }
+    }
+
+    fn step_scroll(&mut self) {
+        if self.scrolls.len() == 3 {
+            let (view, expected) = self.scrolls.remove(0);
+            assert_eq!(observe_hits(&view), expected, "a scroll moved");
+        }
+        let view = self.app.pin_published_view(&[DOCS.to_owned()]).unwrap();
+        let expected = observe_hits(&view);
+        self.scrolls.push((view, expected));
+        self.ran("scroll");
+    }
+
+    fn run(mut self, steps: usize) -> BTreeMap<&'static str, usize> {
+        for _ in 0..steps {
+            match self.rng.below(100) {
+                0..=59 => self.step_batch(),
+                60..=67 => self.step_freeze(),
+                68..=89 => self.step_lane(),
+                90..=93 => self.step_read(),
+                94..=95 => self.step_refresh(),
+                96..=97 => self.step_put_mapping(),
+                _ => self.step_scroll(),
+            }
+        }
+        while self.batches.iter().any(Option::is_some) {
+            for at in 0..self.batches.len() {
+                if let Some(mut batch) = self.batches[at].take() {
+                    if batch.sequenced.is_none() {
+                        batch.sequence(&self.app);
+                        for write in &batch.writes {
+                            self.model.apply(write);
+                        }
+                        self.serial
+                            .apply_conditional_document_writes(batch.writes.clone());
+                    }
+                    batch.insert(&self.app);
+                }
+            }
+        }
+        while self.lanes.iter().any(Option::is_some) {
+            self.step_lane();
+        }
+        self.app.ensure_terms_ready(DOCS);
+        self.assert_all_published();
+        for (view, expected) in &self.scrolls {
+            assert_eq!(&observe_hits(view), expected, "a scroll moved");
+        }
+        self.ran
+    }
+}
+
+fn t_diff(seeds: std::ops::Range<u64>) {
+    let mut ran = BTreeMap::<&str, usize>::new();
+    for seed in seeds {
+        // The seed of a failing schedule is in the captured output.
+        println!("schedule {seed}");
+        for (step, count) in Schedule::new(seed).run(500) {
+            *ran.entry(step).or_default() += count;
+        }
+    }
+    println!("{ran:?}");
+    for step in [
+        "prepare",
+        "prepare again",
+        "sequence",
+        "insert",
+        "freeze",
+        "seal",
+        "publish",
+        "read",
+        "refresh",
+        "put mapping",
+        "scroll",
+    ] {
+        assert!(ran.contains_key(step), "no schedule ran {step}");
+    }
+}
+
+#[test]
+fn t_diff_concurrent_schedules_0() {
+    t_diff(0..6);
+}
+
+#[test]
+fn t_diff_concurrent_schedules_1() {
+    t_diff(6..12);
+}
+
+#[test]
+fn t_diff_concurrent_schedules_2() {
+    t_diff(12..18);
+}
+
+#[test]
+fn t_diff_concurrent_schedules_3() {
+    t_diff(18..24);
+}
+
+// --- T-pause --------------------------------------------------------------
+
+/// Holds the background lane at one pause point, once.
+struct Pause {
+    reached: mpsc::Receiver<()>,
+    resume: mpsc::Sender<()>,
+}
+
+fn paused_app(at: PausePoint) -> (AppState, Pause) {
+    let (reach, reached) = mpsc::channel();
+    let (resume, resumed) = mpsc::channel();
+    let once = Mutex::new(Some((reach, resumed)));
+    let mut app = AppState::default();
+    app.on_pause_point = Some(Arc::new(move |point| {
+        if point == at {
+            let hold = once.lock().unwrap().take();
+            if let Some((reach, resumed)) = hold {
+                reach.send(()).unwrap();
+                resumed.recv().unwrap();
+            }
+        }
+    }));
+    create_docs(&app);
+    (app, Pause { reached, resume })
+}
+
+fn old_version(id: &str) -> DocumentWriteOperation {
+    index_op(id, json!({"body": format!("alpha {id}"), "tag": "red"}))
+}
+
+fn new_version(id: &str) -> DocumentWriteOperation {
+    index_op(id, json!({"body": format!("bravo {id}"), "tag": "blue"}))
+}
+
+/// `over` is overwritten, `gone` deleted, `back` deleted and written again.
+fn change_old_versions(app: &AppState) {
+    let results = app.apply_document_writes(vec![
+        new_version("over"),
+        delete_op("gone"),
+        delete_op("back"),
+        new_version("back"),
+    ]);
+    let versions: Vec<u64> = results
+        .iter()
+        .map(|result| match result {
+            DocumentWriteResult::Applied { revision, .. } => revision.version,
+            DocumentWriteResult::Failed { .. } => panic!("{result:?}"),
+        })
+        .collect();
+    assert_eq!(versions, [2, 2, 2, 3]);
+}
+
+const OLD_IDS: [&str; 4] = ["over", "gone", "back", "kept"];
+
+fn assert_changed_realtime(app: &AppState) {
+    assert_eq!(app.count(DOCS), 3);
+    assert_eq!(app.get_document(DOCS, "gone"), None);
+    for (id, tag, version) in [("over", "blue", 2), ("back", "blue", 3), ("kept", "red", 1)] {
+        let (source, revision) = app.get_document_with_revision(DOCS, id).unwrap();
+        assert_eq!(
+            (source["tag"].as_str(), revision.version),
+            (Some(tag), version)
+        );
+    }
+}
+
+/// No query resurrects an old version, whatever engine path serves it.
+fn assert_changed_published(app: &AppState) {
+    let set = |ids: &[&str]| ids.iter().map(|&id| id.to_owned()).collect::<BTreeSet<_>>();
+    let (old, new) = (set(&["kept"]), set(&["back", "over"]));
+    for (field, before, after) in [("body", "alpha", "bravo"), ("tag", "red", "blue")] {
+        assert_eq!(hits(app, json!({"term": {field: before}})), old);
+        assert_eq!(hits(app, json!({"term": {field: after}})), new);
+    }
+    assert_eq!(hits(app, json!({"prefix": {"body": "alp"}})), old);
+    assert_eq!(hits(app, json!({"prefix": {"body": "bra"}})), new);
+    for (value, expected) in [("alpja", &old), ("bravi", &new)] {
+        let query = json!({"fuzzy": {"body": {"value": value, "fuzziness": 1}}});
+        assert_eq!(&hits(app, query), expected);
+    }
+    assert_eq!(
+        hits(app, json!({"match_all": {}})),
+        set(&["back", "kept", "over"])
+    );
+    let counts = BTreeMap::from([("blue".to_owned(), 2), ("red".to_owned(), 1)]);
+    assert_eq!(tag_counts(app), counts);
+    assert_changed_realtime(app);
+}
+
+fn assert_changed_after_every_fold(app: &AppState) {
+    app.ensure_terms_ready(DOCS);
+    assert_changed_published(app);
+    app.refresh_index(DOCS).unwrap();
+    assert_changed_published(app);
+}
+
+/// T-pause (a): the old version is in another slot of the same generation.
+#[test]
+fn t_pause_old_version_in_another_slot() {
+    let app = new_app();
+    let writer = app.writer_of(DOCS).unwrap();
+    app.apply_document_writes(OLD_IDS.map(old_version).to_vec());
+    let slots = {
+        let seq = writer.lock_seq();
+        Arc::clone(&seq.active.as_ref().unwrap().slots)
+    };
+    if writer_slots() < 2 {
+        return;
+    }
+    {
+        let _first = slots.lease();
+        change_old_versions(&app);
+    }
+    assert_eq!(slots.lock().created, 2, "the changes went to another slot");
+    assert_changed_realtime(&app);
+    assert_changed_after_every_fold(&app);
+}
+
+/// The old versions are in a generation held at `at` by the lane; `back` is
+/// written a last time while it is held.
+fn t_pause_background(at: PausePoint) {
+    let (app, pause) = paused_app(at);
+    let writer = app.writer_of(DOCS).unwrap();
+    app.apply_document_writes(OLD_IDS.map(old_version).to_vec());
+    writer.freeze(&mut writer.lock_seq());
+    app.start_lane(DOCS, &writer);
+    pause.reached.recv().unwrap();
+
+    // Writes and realtime reads go on while the lane is held.
+    change_old_versions(&app);
+    assert_changed_realtime(&app);
+    assert!(hits(&published_view(&app), json!({"match_all": {}})).is_empty());
+    // A search waits for the lane, and sees the writes made before it.
+    let searcher = std::thread::spawn({
+        let app = app.clone();
+        move || assert_changed_after_every_fold(&app)
+    });
+    pause.resume.send(()).unwrap();
+    searcher.join().unwrap();
+    assert_changed_after_every_fold(&app);
+}
+
+/// T-pause (b): the old version is in a frozen generation nobody sealed yet.
+#[test]
+fn t_pause_old_version_frozen_and_unsealed() {
+    t_pause_background(PausePoint::BeforeSeal);
+}
+
+/// T-pause (c): the old version is sealed and not published yet.
+#[test]
+fn t_pause_old_version_sealed_and_unpublished() {
+    t_pause_background(PausePoint::BeforePublish);
+}
+
+// --- T-stress -------------------------------------------------------------
+
+/// Every write to one `_id`, whichever thread made it.
+type History = BTreeMap<String, Vec<(DocumentRevision, DocumentWriteOutcome, Option<Value>)>>;
+
+fn stress_writer(app: &AppState, thread: usize, batches: usize) -> History {
+    let mut rng = Rng(0x57E5_5000 + thread as u64);
+    let mut history = History::new();
+    for batch in 0..batches {
+        let mut writes = Vec::new();
+        for op in 0..1 + rng.below(12) {
+            let id = format!("s{}", rng.below(60));
+            let stamp = format!("t{thread}b{batch}o{op}");
+            let source = json!({
+                "body": format!("{} {id}", rng.pick(&WORDS)),
+                "tag": rng.pick(&TAGS),
+                "stamp": stamp,
+            });
+            writes.push(match rng.below(10) {
+                0..=5 => index_op(&id, source),
+                6 => create_op(&id, source),
+                7 => update_op(&id, json!({"stamp": stamp}), Some(source)),
+                _ => delete_op(&id),
+            });
+        }
+        let own = format!("own{thread}x{batch}");
+        writes.push(index_op(&own, json!({"body": own, "tag": "own"})));
+        let results = app.apply_document_writes(writes.clone());
+        assert_eq!(results.len(), writes.len());
+        for (write, result) in writes.into_iter().zip(results) {
+            let DocumentWriteResult::Applied {
+                id,
+                outcome,
+                revision,
+                ..
+            } = result
+            else {
+                assert!(matches!(write, DocumentWriteOperation::Create { .. }));
+                continue;
+            };
+            let source = match write {
+                DocumentWriteOperation::Index { source, .. }
+                | DocumentWriteOperation::Create { source, .. } => Some(source),
+                DocumentWriteOperation::Update { change, .. } => Some(change.doc["stamp"].clone()),
+                _ => None,
+            };
+            let entry = history.entry(id).or_default();
+            entry.push((revision, outcome, source));
+        }
+        if rng.below(6) == 0 {
+            // A search started after the acknowledgement finds the write.
+            let found = hits(app, json!({"term": {"body": own}}));
+            assert_eq!(found, BTreeSet::from([own]));
+        }
+    }
+    history
+}
+
+fn stamp(source: &Value) -> &Value {
+    source.get("stamp").unwrap_or(source)
+}
+
+/// T-stress: every acknowledged write is found, in one consistent order.
+#[test]
+fn t_stress_thirty_writers_with_searches_scrolls_and_refreshes() {
+    const WRITERS: usize = 30;
+    const BATCHES: usize = 40;
+    let app = new_app();
+    app.set_flush_budget_bytes_override(DOCS, Some(48 * 1024));
+    let writer = app.writer_of(DOCS).unwrap();
+    writer.publish_in_background();
+    let publications = PUBLICATIONS.load(Ordering::Relaxed);
+    let done = AtomicBool::new(false);
+    let mut history = History::new();
+    std::thread::scope(|scope| {
+        for reader in 0..4 {
+            let (app, done) = (&app, &done);
+            scope.spawn(move || {
+                let mut rng = Rng(0x5EA7_0000 + reader);
+                while !done.load(Ordering::Relaxed) {
+                    let word = rng.pick(&WORDS);
+                    // `hits` refuses a document returned in two versions.
+                    hits(app, json!({"term": {"body": word}}));
+                    hits(app, json!({"prefix": {"body": word[..3]}}));
+                    let view = app.scroll_snapshot(&[DOCS.to_owned()]).unwrap();
+                    let first = hits(&view, json!({"match_all": {}}));
+                    assert_eq!(first.len() as u64, view.count(DOCS));
+                    assert_eq!(tag_counts(&view).values().sum::<u64>(), view.count(DOCS));
+                    std::thread::sleep(Duration::from_millis(2));
+                    assert_eq!(hits(&view, json!({"match_all": {}})), first);
+                }
+            });
+        }
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                app.refresh_index(DOCS).unwrap();
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        });
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|thread| {
+                let app = &app;
+                scope.spawn(move || stress_writer(app, thread, BATCHES))
+            })
+            .collect();
+        let histories: Vec<_> = writers.into_iter().map(|writer| writer.join()).collect();
+        done.store(true, Ordering::Relaxed);
+        for writes in histories {
+            for (id, writes) in writes.expect("a writer") {
+                history.entry(id).or_default().extend(writes);
+            }
+        }
+    });
+    assert!(PUBLICATIONS.load(Ordering::Relaxed) > publications + 10);
+
+    let mut sequence_numbers = Vec::new();
+    let mut live = BTreeMap::new();
+    for (id, mut writes) in history {
+        writes.sort_by_key(|(revision, ..)| revision.seq_no);
+        let mut alive = false;
+        for (version, (revision, outcome, _)) in (1..).zip(&writes) {
+            assert_eq!(revision.version, version, "{id}: {writes:?}");
+            let expected = match outcome {
+                DocumentWriteOutcome::Created | DocumentWriteOutcome::NotFound => false,
+                DocumentWriteOutcome::Updated | DocumentWriteOutcome::Deleted => true,
+                DocumentWriteOutcome::Noop => unreachable!("every stamp is new"),
+            };
+            assert_eq!(alive, expected, "{id}: {writes:?}");
+            alive = matches!(
+                outcome,
+                DocumentWriteOutcome::Created | DocumentWriteOutcome::Updated
+            );
+            sequence_numbers.push(revision.seq_no);
+        }
+        let found = app.get_document_with_revision(DOCS, &id);
+        let (last, _, source) = writes.last().unwrap();
+        assert_eq!(found.is_some(), alive, "{id}");
+        if let Some((document, revision)) = found {
+            assert_eq!(revision, *last, "{id}");
+            assert_eq!(stamp(&document), stamp(source.as_ref().unwrap()), "{id}");
+            live.insert(id, document);
+        }
+    }
+    sequence_numbers.sort_unstable();
+    let gap_free: Vec<u64> = (0..sequence_numbers.len() as u64).collect();
+    assert_eq!(sequence_numbers, gap_free);
+
+    assert_eq!(app.count(DOCS), live.len() as u64);
+    let ids: BTreeSet<String> = live.keys().cloned().collect();
+    assert_eq!(hits(&app, json!({"match_all": {}})), ids);
+    for word in WORDS {
+        let holds = |body: &Value| body.as_str().unwrap().split(' ').any(|term| term == word);
+        let expected: BTreeSet<String> = live
+            .iter()
+            .filter(|(_, document)| holds(&document["body"]))
+            .map(|(id, _)| id.clone())
+            .collect();
+        assert_eq!(hits(&app, json!({"term": {"body": word}})), expected);
+        assert_eq!(hits(&app, json!({"prefix": {"body": word[..3]}})), expected);
+    }
+    let mut tags = BTreeMap::<String, u64>::new();
+    for document in live.values() {
+        *tags
+            .entry(document["tag"].as_str().unwrap().into())
+            .or_default() += 1;
+    }
+    assert_eq!(tag_counts(&app), tags);
+}
+
+// --- Mapping evolution ----------------------------------------------------
+
+/// A field that a bulk introduces at its first document, or in its middle,
+/// is mapped and searchable as when the documents come one by one.
+#[test]
+fn mapping_evolution_new_field_at_document_0_and_250() {
+    for introduced in [0, 250] {
+        let documents: Vec<_> = (0..500)
+            .map(|n| {
+                let mut source = json!({"body": "alpha", "tag": "red"});
+                if n >= introduced {
+                    source["fresh"] = json!(format!("value{}", n % 7));
+                    source["size"] = json!(n);
+                }
+                index_op(&n.to_string(), source)
+            })
+            .collect();
+        let (bulk, serial) = (new_app(), new_app());
+        bulk.apply_document_writes(documents.clone());
+        for document in documents {
+            serial.apply_document_writes(vec![document]);
+        }
+        assert_eq!(bulk.index_mapping(DOCS), serial.index_mapping(DOCS));
+        for query in [
+            json!({"match": {"fresh": "value3"}}),
+            json!({"range": {"size": {"gte": 240, "lt": 260}}}),
+        ] {
+            let found = hits(&bulk, query.clone());
+            assert!(!found.is_empty(), "{query}");
+            assert_eq!(found, hits(&serial, query));
+        }
+        assert_eq!(bulk.count(DOCS), 500);
+    }
+}
+
+/// Batches that introduce fields of their own and fields they share, with
+/// types that disagree, all at once.
+#[test]
+fn mapping_evolution_concurrent_dynamic_batches() {
+    const THREADS: usize = 8;
+    const BATCHES: usize = 12;
+    let app = new_app();
+    std::thread::scope(|scope| {
+        for thread in 0..THREADS {
+            let app = &app;
+            scope.spawn(move || {
+                for batch in 0..BATCHES {
+                    let own = format!("own_{thread}_{batch}");
+                    let shared = if thread % 2 == 0 {
+                        json!(batch)
+                    } else {
+                        json!(format!("word{batch}"))
+                    };
+                    let documents = (0..3).map(|n| {
+                        let mut source = json!({"body": "alpha", "tag": "red"});
+                        if n == 1 {
+                            source[own.as_str()] = json!("delta");
+                            source[format!("shared_{batch}")] = shared.clone();
+                        }
+                        index_op(&format!("{thread}-{batch}-{n}"), source)
+                    });
+                    let results = app.apply_document_writes(documents.collect());
+                    assert!(results
+                        .iter()
+                        .all(|result| matches!(result, DocumentWriteResult::Applied { .. })));
+                    // The mapping is visible once the write is acknowledged.
+                    assert!(app.index_mapping(DOCS).unwrap().has_field(&own));
+                }
+            });
+        }
+    });
+    let mapping = app.index_mapping(DOCS).unwrap();
+    assert_eq!(app.count(DOCS), (THREADS * BATCHES * 3) as u64);
+    let all = hits(&app, json!({"term": {"body": "alpha"}}));
+    assert_eq!(all.len(), THREADS * BATCHES * 3);
+    for batch in 0..BATCHES {
+        assert!(mapping.has_field(&format!("shared_{batch}")));
+        for thread in 0..THREADS {
+            let own = format!("own_{thread}_{batch}");
+            let found = hits(&app, json!({"match": {own.as_str(): "delta"}}));
+            assert_eq!(
+                found,
+                BTreeSet::from([format!("{thread}-{batch}-1")]),
+                "{own}"
+            );
+        }
+    }
+}
+
+/// `PUT _mapping` between the preparation of a batch and its sequencing.
+#[test]
+fn mapping_evolution_put_mapping_between_prepare_and_sequence() {
+    let keyword = || FieldMapping::new(FieldType::Keyword, None);
+    for with_field in [false, true] {
+        let app = new_app();
+        let mut source = json!({"body": "alpha", "tag": "red"});
+        if with_field {
+            source["code"] = json!("Two Words");
+        }
+        let mut batch = Batch::of(&app, vec![index_op("a", source)]);
+        app.merge_field_mappings(DOCS, &[("code".to_owned(), keyword())])
+            .unwrap();
+        assert_eq!(batch.try_sequence(&app), with_field, "prepared again");
+        if !with_field {
+            assert!(batch.try_sequence(&app));
+        }
+        batch.insert(&app);
+        assert_eq!(
+            app.index_mapping(DOCS).unwrap().field("code"),
+            Some(&keyword())
+        );
+        assert_eq!(hits(&app, json!({"term": {"body": "alpha"}})).len(), 1);
+        let exact = hits(&app, json!({"term": {"code": "Two Words"}}));
+        assert_eq!(exact.len(), usize::from(with_field));
+    }
+}
+
+// --- Retries --------------------------------------------------------------
+
+fn retried_bulk() -> Vec<DocumentWriteOperation> {
+    (0..100)
+        .map(|n| {
+            let body = format!("{} doc{n}", WORDS[n % WORDS.len()]);
+            index_op(&n.to_string(), json!({"body": body, "tag": "red"}))
+        })
+        .collect()
+}
+
+fn assert_retried(app: &AppState, version: u64) {
+    assert_eq!(app.count(DOCS), 100);
+    for n in 0..100 {
+        let found = app.get_document_with_revision(DOCS, &n.to_string());
+        assert_eq!(found.unwrap().1.version, version);
+    }
+    app.ensure_terms_ready(DOCS);
+    assert_eq!(hits(app, json!({"match_all": {}})).len(), 100);
+    assert_eq!(hits(app, json!({"term": {"body": "doc7"}})).len(), 1);
+    assert_eq!(tag_counts(app), BTreeMap::from([("red".to_owned(), 100)]));
+}
+
+/// The client lost the answer of a committed bulk and sends it again, while
+/// the first one is in the same generation, frozen, published, or folded.
+#[test]
+fn retry_of_a_committed_bulk() {
+    let app = new_app();
+    let writer = app.writer_of(DOCS).unwrap();
+    app.apply_document_writes(retried_bulk());
+    app.apply_document_writes(retried_bulk());
+    writer.freeze(&mut writer.lock_seq());
+    app.apply_document_writes(retried_bulk());
+    assert_retried(&app, 3);
+    app.apply_document_writes(retried_bulk());
+    app.refresh_index(DOCS).unwrap();
+    app.apply_document_writes(retried_bulk());
+    assert_retried(&app, 5);
+
+    // A retried create is refused, and changes nothing.
+    let create = || vec![create_op("only", json!({"body": "once"}))];
+    app.apply_document_writes(create());
+    let retried = app.apply_document_writes(create());
+    assert!(matches!(
+        retried[0],
+        DocumentWriteResult::Failed {
+            error: DocumentWriteError::VersionConflict { version: 1 },
+            ..
+        }
+    ));
+    assert_eq!(app.count(DOCS), 101);
+}
+
+/// The client gave up on a bulk that is still being processed, and its retry
+/// overtakes it before or after the first one was sequenced.
+#[test]
+fn retry_of_a_bulk_in_flight() {
+    for sequenced_first in [false, true] {
+        let app = new_app();
+        let mut first = Batch::of(&app, retried_bulk());
+        let mut create = Batch::of(&app, vec![create_op("only", json!({"body": "once"}))]);
+        if sequenced_first {
+            first.sequence(&app);
+            create.sequence(&app);
+        }
+        let retried = app.apply_document_writes(retried_bulk());
+        assert_eq!(app.count(DOCS), 100 + u64::from(sequenced_first));
+        let again = app.apply_document_writes(vec![create_op("only", json!({"body": "once"}))]);
+        if !sequenced_first {
+            first.sequence(&app);
+            create.sequence(&app);
+        }
+        // Exactly one of the two creates succeeds.
+        let created = |results: &[DocumentWriteResult]| {
+            let applied = |result: &&DocumentWriteResult| {
+                matches!(result, DocumentWriteResult::Applied { .. })
+            };
+            results.iter().filter(applied).count()
+        };
+        assert_eq!(created(&again) + created(&create.answers()), 1);
+        let mut versions: Vec<u64> = first
+            .answers()
+            .iter()
+            .chain(&retried)
+            .map(|result| match result {
+                DocumentWriteResult::Applied { revision, .. } => revision.version,
+                DocumentWriteResult::Failed { .. } => panic!("{result:?}"),
+            })
+            .collect();
+        versions.sort_unstable();
+        assert_eq!(versions, [[1; 100], [2; 100]].concat());
+        first.insert(&app);
+        create.insert(&app);
+        app.apply_document_writes(vec![delete_op("only")]);
+        assert_retried(&app, 2);
+    }
+}
+
+/// The same over HTTP: the connection is dropped while the bulk runs, which
+/// goes on, and the client sends it again.
+#[test]
+fn retry_of_a_bulk_whose_request_was_dropped() {
+    use tower::ServiceExt;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let app = new_app();
+    let writer = app.writer_of(DOCS).unwrap();
+    let router = crate::app_router_with_state(crate::AppRouterState {
+        app: app.clone(),
+        ..Default::default()
+    });
+    let mut body = String::new();
+    for n in 0..100 {
+        body.push_str(&format!("{{\"index\":{{\"_id\":\"{n}\"}}}}\n"));
+        body.push_str(&format!("{{\"body\":\"alpha doc{n}\",\"tag\":\"red\"}}\n"));
+    }
+    let send = || {
+        let request = axum::http::Request::post("/docs/_bulk")
+            .header("content-type", "application/x-ndjson")
+            .body(axum::body::Body::from(body.clone()))
+            .unwrap();
+        router.clone().oneshot(request)
+    };
+    runtime.block_on(async {
+        // Drop the request once its write is under way.
+        {
+            let mut dropped = Box::pin(send());
+            let mut started = false;
+            while !started {
+                let polled = tokio::time::timeout(Duration::from_micros(50), &mut dropped).await;
+                started = polled.is_ok() || writer.next_seq_no() > 0;
+            }
+        }
+        let response = send().await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+    });
+    // Both writes finish; the runtime waits for its blocking tasks.
+    drop(runtime);
+    assert_eq!(writer.next_seq_no(), 200);
+    assert_retried(&app, 2);
+}

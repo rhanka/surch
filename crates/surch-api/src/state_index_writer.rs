@@ -1440,6 +1440,27 @@ fn insert(items: &[WriteItem], prepared: Option<PreparedDocuments>, chunk: Seque
     slots.memory_bytes()
 }
 
+/// Step 3 of a chunk, up to the point where it may be acknowledged.
+fn insert_chunk(
+    writer: &IndexWriter,
+    items: &[WriteItem],
+    documents: Option<PreparedDocuments>,
+    (gate, sequenced): (SharedGate, SequencedChunk),
+) -> u64 {
+    let bytes = insert(items, documents, sequenced);
+    writer.acknowledged.fetch_add(1, Ordering::Release);
+    drop(gate);
+    bytes
+}
+
+/// Why a prepared chunk has to be prepared again.
+enum Unsequenced {
+    /// The index was deleted or replaced, or its id maps were on disk.
+    StaleIndex,
+    /// The mapping changed since the chunk was prepared.
+    StaleMapping,
+}
+
 /// How the chunks of a request were sequenced, for the tests that pin which
 /// path a batch takes.
 #[derive(Default)]
@@ -1711,47 +1732,71 @@ impl AppState {
                 }
             }
 
-            let Some(gate) = writer.enter() else {
-                continue;
-            };
-            let Some(mut seq) = self.active_sequencer(index, &writer) else {
-                continue;
-            };
-            let hold = Instant::now();
-            let active = seq.active.as_mut().expect("activated above");
-            if prepared.documents.is_some()
-                && !Arc::ptr_eq(&active.mapping, &prepared.snapshot.mapping)
-            {
-                attempt += 1;
-                continue;
-            }
-            paths.under_sequencer |= prepared.documents.is_none();
-            let sequenced = writer.sequence(
-                active,
+            let sequenced = match self.sequence_chunk(
                 index,
+                &writer,
                 items,
                 &prepared,
                 reserved,
                 generate_id,
-                &|doc_id| {
-                    self.with_view(index, &writer, |data| data.dense_blob(doc_id))
-                        .flatten()
-                },
                 results,
-            );
-            drop(seq);
-            SEQUENCER_HOLDS.record(hold.elapsed());
-
-            if sequenced.mapping_changed {
-                self.publish_mapping(index, &writer);
-            }
-            let touched = sequenced.touched;
-            let bytes = insert(items, prepared.documents.take(), sequenced);
-            writer.acknowledged.fetch_add(1, Ordering::Release);
-            drop(gate);
+            ) {
+                Ok(sequenced) => sequenced,
+                Err(Unsequenced::StaleIndex) => continue,
+                Err(Unsequenced::StaleMapping) => {
+                    attempt += 1;
+                    continue;
+                }
+            };
+            paths.under_sequencer |= prepared.documents.is_none();
+            let touched = sequenced.1.touched;
+            let bytes = insert_chunk(&writer, items, prepared.documents.take(), sequenced);
             self.rotate_if_full(index, &writer, bytes);
             return touched;
         }
+    }
+
+    /// Step 2 of a chunk, and the mapping it extended made visible.
+    #[allow(clippy::too_many_arguments)]
+    fn sequence_chunk(
+        &self,
+        index: &str,
+        writer: &Arc<IndexWriter>,
+        items: &mut [WriteItem],
+        prepared: &PreparedChunk,
+        reserved: Option<&HashSet<String>>,
+        generate_id: &mut dyn FnMut() -> String,
+        results: &mut [Option<DocumentWriteResult>],
+    ) -> Result<(SharedGate, SequencedChunk), Unsequenced> {
+        let gate = writer.enter().ok_or(Unsequenced::StaleIndex)?;
+        let mut seq = self
+            .active_sequencer(index, writer)
+            .ok_or(Unsequenced::StaleIndex)?;
+        let hold = Instant::now();
+        let active = seq.active.as_mut().expect("activated above");
+        if prepared.documents.is_some() && !Arc::ptr_eq(&active.mapping, &prepared.snapshot.mapping)
+        {
+            return Err(Unsequenced::StaleMapping);
+        }
+        let sequenced = writer.sequence(
+            active,
+            index,
+            items,
+            prepared,
+            reserved,
+            generate_id,
+            &|doc_id| {
+                self.with_view(index, writer, |data| data.dense_blob(doc_id))
+                    .flatten()
+            },
+            results,
+        );
+        drop(seq);
+        SEQUENCER_HOLDS.record(hold.elapsed());
+        if sequenced.mapping_changed {
+            self.publish_mapping(index, writer);
+        }
+        Ok((gate, sequenced))
     }
 
     /// Show the mapping the sequencer extended, before the write that
@@ -1878,36 +1923,46 @@ impl AppState {
                 continue;
             };
             drop(queue);
-            let guard = StepGuard(writer);
-            match step {
-                Step::Seal(generation, frozen) => {
-                    #[cfg(test)]
-                    self.pause_point(PausePoint::BeforeSeal);
-                    let params =
-                        self.with_view(index, writer, |data| data.index.generation_seal_params());
-                    // An index deleted meanwhile: the result is dropped.
-                    let sealed = seal(frozen, params.unwrap_or((false, 0)));
-                    queue = writer.lock_frozen();
-                    let entry = queue
-                        .entries
-                        .iter_mut()
-                        .find(|entry| entry.generation == generation)
-                        .expect("a busy generation stays queued");
-                    entry.state = FrozenState::Sealed(sealed);
-                }
-                Step::Publish(generation, sealed) => {
-                    #[cfg(test)]
-                    self.pause_point(PausePoint::BeforePublish);
-                    let published = self.publish_sealed(index, writer, sealed);
-                    queue = writer.lock_frozen();
-                    queue.entries.pop_front();
-                    queue.published_below = generation + 1;
-                    outcome = outcome.and(published);
-                }
-            }
-            drop(guard);
-            writer.frozen_changed.notify_all();
+            outcome = outcome.and(self.run_step(index, writer, step));
+            queue = writer.lock_frozen();
         }
+        outcome
+    }
+
+    fn run_step(
+        &self,
+        index: &str,
+        writer: &Arc<IndexWriter>,
+        step: Step,
+    ) -> Result<(), RefreshError> {
+        let _guard = StepGuard(writer);
+        let mut outcome = Ok(());
+        match step {
+            Step::Seal(generation, frozen) => {
+                #[cfg(test)]
+                self.pause_point(PausePoint::BeforeSeal);
+                let params =
+                    self.with_view(index, writer, |data| data.index.generation_seal_params());
+                // An index deleted meanwhile: the result is dropped.
+                let sealed = seal(frozen, params.unwrap_or((false, 0)));
+                let mut queue = writer.lock_frozen();
+                let entry = queue
+                    .entries
+                    .iter_mut()
+                    .find(|entry| entry.generation == generation)
+                    .expect("a busy generation stays queued");
+                entry.state = FrozenState::Sealed(sealed);
+            }
+            Step::Publish(generation, sealed) => {
+                #[cfg(test)]
+                self.pause_point(PausePoint::BeforePublish);
+                outcome = self.publish_sealed(index, writer, sealed);
+                let mut queue = writer.lock_frozen();
+                queue.entries.pop_front();
+                queue.published_below = generation + 1;
+            }
+        }
+        writer.frozen_changed.notify_all();
         outcome
     }
 
@@ -2255,6 +2310,10 @@ impl InMemoryIndex {
         self.realtime(|ids| ids.live_doc_ids(self.next_doc_id).collect())
     }
 }
+
+#[cfg(test)]
+#[path = "state_index_writer_tests.rs"]
+mod tests;
 
 // --- Test hooks -----------------------------------------------------------
 
