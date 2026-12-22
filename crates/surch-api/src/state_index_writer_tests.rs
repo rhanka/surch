@@ -291,6 +291,13 @@ fn observe(app: &AppState) -> Observed {
     let documents = {
         let store = app.store.read().unwrap();
         let data = &store.indices[DOCS];
+        // Every query also filters dead documents by the id maps, which would
+        // hide a tombstone the index missed.
+        assert_eq!(
+            data.index.live_doc_count(),
+            data.live_count as usize,
+            "live documents of the index and of the id maps"
+        );
         let ids = data.live_doc_ids().map(|doc_id| {
             let id = data.uid_for_doc_id(doc_id).expect("a live document");
             id.into_owned()
@@ -730,8 +737,7 @@ fn paused_app(at: PausePoint) -> (AppState, Pause) {
     let (reach, reached) = mpsc::channel();
     let (resume, resumed) = mpsc::channel();
     let once = Mutex::new(Some((reach, resumed)));
-    let mut app = AppState::default();
-    app.on_pause_point = Some(Arc::new(move |point| {
+    let hook = move |point| {
         if point == at {
             let hold = once.lock().unwrap().take();
             if let Some((reach, resumed)) = hold {
@@ -739,7 +745,11 @@ fn paused_app(at: PausePoint) -> (AppState, Pause) {
                 resumed.recv().unwrap();
             }
         }
-    }));
+    };
+    let app = AppState {
+        on_pause_point: Some(Arc::new(hook)),
+        ..AppState::default()
+    };
     create_docs(&app);
     (app, Pause { reached, resume })
 }
@@ -786,6 +796,7 @@ fn assert_changed_realtime(app: &AppState) {
 
 /// No query resurrects an old version, whatever engine path serves it.
 fn assert_changed_published(app: &AppState) {
+    observe(app);
     let set = |ids: &[&str]| ids.iter().map(|&id| id.to_owned()).collect::<BTreeSet<_>>();
     let (old, new) = (set(&["kept"]), set(&["back", "over"]));
     for (field, before, after) in [("body", "alpha", "bravo"), ("tag", "red", "blue")] {
