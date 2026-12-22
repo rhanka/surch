@@ -12817,13 +12817,13 @@ mod publication_tests {
         let root = crate::test_scratch::Scratch::new("publication");
         // The child stops without cleaning up after itself.
         let spill = crate::test_scratch::Scratch::new("publication-spill");
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
             .args(["--exact", &format!("state::publication_tests::{test}")])
             .env("SURCH_TEST_CRASH_AT", step)
             .env("SURCH_TEST_DATA_DIR", root.as_path())
-            .env("TMPDIR", spill.as_path())
-            .status()
-            .unwrap();
+            .env("TMPDIR", spill.as_path());
+        let status = crate::test_scratch::spawn(&mut child).wait().unwrap();
         assert_eq!(status.code(), Some(86), "{step}");
         let app = AppState::open_with_data_dir(&root).unwrap();
         assert!(!root.join("PENDING").exists());
