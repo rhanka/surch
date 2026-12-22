@@ -2,6 +2,7 @@
 //! policy and every `refresh` parameter, over the HTTP router. An index that
 //! does not set `index.refresh_interval` must answer as it always did.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::{
@@ -11,6 +12,7 @@ use axum::{
 };
 use serde_json::{json, Value};
 use surch_api::{app_router_with_state, state::AppState, AppRouterState};
+use tokio::sync::Semaphore;
 use tower::ServiceExt;
 
 /// An interval no test lasts long enough to see the end of.
@@ -231,15 +233,27 @@ async fn searchable_total(router: &Router) -> u64 {
 
 #[tokio::test]
 async fn wait_for_answers_at_the_next_periodic_publish() {
-    let (router, _app) = index_with(Some(json!("400ms"))).await;
+    // The search queue holds two requests per core: more searches at once may be
+    // refused.
+    let searches = Arc::new(Semaphore::new(2));
+    let (router, app) = index_with(Some(json!("400ms"))).await;
     // Many at once wait for the same publish, and occupy no thread.
     let started = Instant::now();
     let mut writes = Vec::new();
     for id in 0..200 {
-        let router = router.clone();
+        let (router, app) = (router.clone(), app.clone());
+        let searches = Arc::clone(&searches);
         writes.push(tokio::spawn(async move {
             let path = format!("/docs/_doc/w{id}?refresh=wait_for");
-            ok(&router, Method::PUT, &path, json!({"tag": "a", "n": id})).await;
+            let written = ok(&router, Method::PUT, &path, json!({"tag": "a", "n": id})).await;
+            // At once, without the queue: reading the count publishes nothing,
+            // and the writes, all of them new documents, are published in the
+            // order of their numbers.
+            assert!(
+                app.count("docs") > written["_seq_no"].as_u64().expect("a number"),
+                "answered before it was published"
+            );
+            let _turn = searches.acquire().await.unwrap();
             let seen = ok(
                 &router,
                 Method::POST,
