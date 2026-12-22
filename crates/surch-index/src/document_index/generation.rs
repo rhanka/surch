@@ -35,12 +35,15 @@ use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use super::batch::{AnalyzedBatch, BatchTarget, NOT_INSERTED};
+use rayon::prelude::*;
+
+use super::batch::{in_lock_pool, AnalyzedBatch, BatchTarget, NOT_INSERTED};
 use super::{
     AnalyzedDocument, DocumentIndex, DocumentIndexError, FieldLengthStats, LiveDocsBitset,
     PrefixMap, Segment, SubfieldColumn,
 };
 use crate::postings::PostingsBuilder;
+use crate::roaring::RoaringDocSet;
 
 /// Eager columns for one contiguous batch of documents
 /// (`[doc_base, doc_base + doc_count)`), indexed locally by
@@ -351,36 +354,21 @@ pub fn seal_generation(frozen: FrozenGeneration) -> Option<SealedGeneration> {
         p2_integrity_max_bytes,
     } = frozen;
 
-    // The first slot's builders are moved, not re-inserted: with one slot
-    // (the serial engine) the union is free.
-    let mut slots = slots.into_iter();
-    let SlotBuilder {
-        mut postings,
-        prefixes: mut prefix_layer,
-        blocks: mut all_blocks,
-    } = slots.next().unwrap_or_default();
+    let mut postings = Vec::with_capacity(slots.len());
+    let mut prefixes = Vec::with_capacity(slots.len());
+    let mut blocks = Vec::new();
     for slot in slots {
-        postings.merge_from(slot.postings);
-        merge_prefixes(&mut prefix_layer, &slot.prefixes);
-        all_blocks.extend(slot.blocks);
+        postings.push(slot.postings);
+        prefixes.push((0, slot.prefixes));
+        blocks.extend(slot.blocks);
     }
 
-    // Sort blocks in ascending `doc_base` order so `SubfieldColumn` interning
-    // and dense column writes follow exact ascending `doc_id` order (S-eq).
-    all_blocks.sort_unstable_by_key(ColumnBlock::doc_base);
-
-    let mut blocks = all_blocks.into_iter().peekable();
-    // A block starting at the generation's base is already in the segment's
-    // local coordinates: it seeds the columns, later blocks merge into it.
-    let ColumnBlock {
-        mut field_stats,
-        mut subfield_values,
-        mut live_docs,
-        ..
-    } = blocks
-        .next_if(|block| block.doc_base == doc_base)
-        .unwrap_or_default();
-
+    // Ascending `doc_base`, so that `SubfieldColumn` interning and dense
+    // column writes follow exact ascending `doc_id` order (S-eq).
+    blocks.sort_unstable_by_key(ColumnBlock::doc_base);
+    let mut field_stats = Vec::with_capacity(blocks.len());
+    let mut subfield_values = Vec::with_capacity(blocks.len());
+    let mut live_docs = LiveDocsBitset::default();
     for block in blocks {
         let block_offset = block
             .doc_base
@@ -392,13 +380,34 @@ pub fn seal_generation(frozen: FrozenGeneration) -> Option<SealedGeneration> {
             block.doc_base,
             block.doc_base.saturating_add(block.doc_count)
         );
-        merge_field_stats(&mut field_stats, block.field_stats, block_offset);
-        merge_subfield_values(&mut subfield_values, block.subfield_values, block_offset);
+        field_stats.push((block_offset, block.field_stats));
+        subfield_values.push((block_offset, block.subfield_values));
         merge_live_docs(&mut live_docs, block.live_docs, block_offset);
     }
 
-    let terms =
-        postings.build_with_disk_flag_and_p2_integrity_limit(disk_enabled, p2_integrity_max_bytes);
+    // Nothing is shared between two fields, nor between a dictionary and a
+    // column: a generation spread over many slots seals about as fast as one
+    // that fills a single slot.
+    let (terms, (prefix_layer, (field_stats, subfield_values))) = in_lock_pool(|| {
+        rayon::join(
+            || PostingsBuilder::build_union(postings, disk_enabled, p2_integrity_max_bytes),
+            || {
+                rayon::join(
+                    || {
+                        union_by_key(prefixes, |target, other, _| {
+                            merge_prefix_sets(target, &other)
+                        })
+                    },
+                    || {
+                        rayon::join(
+                            || union_by_key(field_stats, merge_field_stats),
+                            || union_by_key(subfield_values, merge_subfield_column),
+                        )
+                    },
+                )
+            },
+        )
+    });
 
     let mut segment = Segment {
         terms,
@@ -427,38 +436,55 @@ pub fn seal_generation(frozen: FrozenGeneration) -> Option<SealedGeneration> {
     })
 }
 
+/// Union maps, in order, each at its own offset in the generation: the first
+/// value of a key is kept as it is when it starts there, the others go through
+/// `merge`. Keys are independent, hence merged in parallel.
+fn union_by_key<V: Default + Send>(
+    maps: Vec<(u32, BTreeMap<String, V>)>,
+    merge: impl Fn(&mut V, V, u32) + Sync,
+) -> BTreeMap<String, V> {
+    let mut parts: BTreeMap<String, Vec<(u32, V)>> = BTreeMap::new();
+    for (offset, map) in maps {
+        for (key, value) in map {
+            parts.entry(key).or_default().push((offset, value));
+        }
+    }
+    let parts: Vec<_> = parts.into_iter().collect();
+    let union = parts.into_par_iter().with_max_len(1).map(|(key, parts)| {
+        let mut parts = parts.into_iter().peekable();
+        let mut union = match parts.next_if(|(offset, _)| *offset == 0) {
+            Some((_, first)) => first,
+            None => V::default(),
+        };
+        for (offset, value) in parts {
+            merge(&mut union, value, offset);
+        }
+        (key, union)
+    });
+    union.collect::<Vec<_>>().into_iter().collect()
+}
+
 /// Concatenate one block's `FieldLengthStats` into the generation's stats at
 /// `block_offset = block.doc_base - gen.doc_base`.
-fn merge_field_stats(
-    target: &mut BTreeMap<String, FieldLengthStats>,
-    other: BTreeMap<String, FieldLengthStats>,
-    block_offset: u32,
-) {
+fn merge_field_stats(entry: &mut FieldLengthStats, stats: FieldLengthStats, block_offset: u32) {
     let offset = block_offset as usize;
-    for (field, stats) in other {
-        let entry = target.entry(field).or_default();
-        entry.doc_count = entry.doc_count.saturating_add(stats.doc_count);
-        entry.total_terms = entry.total_terms.saturating_add(stats.total_terms);
-        if stats.min_doc_len > 0
-            && (entry.min_doc_len == 0 || stats.min_doc_len < entry.min_doc_len)
-        {
-            entry.min_doc_len = stats.min_doc_len;
-        }
-        if !stats.doc_len_dense.is_empty() {
-            for (local_idx, &byte) in stats.doc_len_dense.iter().enumerate() {
-                if byte != 0 {
-                    let dst = offset + local_idx;
-                    if entry.doc_len_dense.len() <= dst {
-                        entry.doc_len_dense.resize(dst + 1, 0);
-                    }
-                    entry.doc_len_dense[dst] = byte;
-                }
+    entry.doc_count = entry.doc_count.saturating_add(stats.doc_count);
+    entry.total_terms = entry.total_terms.saturating_add(stats.total_terms);
+    if stats.min_doc_len > 0 && (entry.min_doc_len == 0 || stats.min_doc_len < entry.min_doc_len) {
+        entry.min_doc_len = stats.min_doc_len;
+    }
+    for (local_idx, &byte) in stats.doc_len_dense.iter().enumerate() {
+        if byte != 0 {
+            let dst = offset + local_idx;
+            if entry.doc_len_dense.len() <= dst {
+                entry.doc_len_dense.resize(dst + 1, 0);
             }
+            entry.doc_len_dense[dst] = byte;
         }
     }
 }
 
-/// Concatenate one block's sub-field columns at
+/// Concatenate one block's sub-field column at
 /// `block_offset = block.doc_base - gen.doc_base`.
 ///
 /// The merge goes by DICTIONARY: every entry of the block's `dict` is
@@ -468,28 +494,21 @@ fn merge_field_stats(
 /// of the document, the last one wins the code) and permute the dictionary.
 /// Blocks arrive in ascending `doc_base` order, so concatenating their
 /// dictionaries yields the serial first-seen order.
-fn merge_subfield_values(
-    target: &mut BTreeMap<String, SubfieldColumn>,
-    other: BTreeMap<String, SubfieldColumn>,
-    block_offset: u32,
-) {
-    for (path, column) in other {
-        let entry = target.entry(path).or_default();
-        let remap: Vec<u32> = column
-            .dict
-            .into_iter()
-            .map(|value| entry.intern(value.into_string()))
-            .collect();
-        let offset = block_offset as usize;
-        if entry.codes.len() < offset + column.codes.len() {
-            entry
-                .codes
-                .resize(offset + column.codes.len(), SubfieldColumn::ABSENT);
-        }
-        for (local_id, &code) in column.codes.iter().enumerate() {
-            if code != SubfieldColumn::ABSENT {
-                entry.codes[offset + local_id] = remap[code as usize];
-            }
+fn merge_subfield_column(entry: &mut SubfieldColumn, column: SubfieldColumn, block_offset: u32) {
+    let remap: Vec<u32> = column
+        .dict
+        .into_iter()
+        .map(|value| entry.intern(value.into_string()))
+        .collect();
+    let offset = block_offset as usize;
+    if entry.codes.len() < offset + column.codes.len() {
+        entry
+            .codes
+            .resize(offset + column.codes.len(), SubfieldColumn::ABSENT);
+    }
+    for (local_id, &code) in column.codes.iter().enumerate() {
+        if code != SubfieldColumn::ABSENT {
+            entry.codes[offset + local_id] = remap[code as usize];
         }
     }
 }
@@ -508,22 +527,25 @@ fn merge_live_docs(target: &mut LiveDocsBitset, other: LiveDocsBitset, block_off
     }
 }
 
+type PrefixSets = BTreeMap<String, RoaringDocSet>;
+
+/// Union the prefixes of one field, in time proportional to `other`.
+fn merge_prefix_sets(target: &mut PrefixSets, other: &PrefixSets) {
+    for (prefix, set) in other {
+        let Some(target_set) = target.get_mut(prefix) else {
+            target.insert(prefix.clone(), set.clone());
+            continue;
+        };
+        for doc_id in set.iter() {
+            target_set.insert(doc_id);
+        }
+    }
+}
+
 /// Union `other` into `target`, in time proportional to `other`.
 fn merge_prefixes(target: &mut PrefixMap, other: &PrefixMap) {
     for (field, prefixes) in other {
-        let Some(target_field) = target.get_mut(field) else {
-            target.insert(field.clone(), prefixes.clone());
-            continue;
-        };
-        for (prefix, set) in prefixes {
-            let Some(target_set) = target_field.get_mut(prefix) else {
-                target_field.insert(prefix.clone(), set.clone());
-                continue;
-            };
-            for doc_id in set.iter() {
-                target_set.insert(doc_id);
-            }
-        }
+        merge_prefix_sets(target.entry(field.clone()).or_default(), prefixes);
     }
 }
 
