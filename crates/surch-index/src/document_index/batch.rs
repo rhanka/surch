@@ -5,12 +5,13 @@
 //! [`AnalyzedBatch::insert_into`] merges each field's sorted run into the
 //! slot: one dictionary lookup per distinct term of the batch, in term order,
 //! instead of one per posting. Fields share no state, so a large batch merges
-//! them on the rayon pool; the result does not depend on it.
+//! them in parallel ([`in_lock_pool`]); the result does not depend on it.
 //!
 //! Documents are named by their position in the batch until insertion, because
 //! doc ids are only minted under the lock.
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 use rayon::prelude::*;
 
@@ -24,6 +25,31 @@ pub const NOT_INSERTED: u32 = u32::MAX;
 /// Entries (postings, prefixes, column values) under which a batch is merged
 /// by the calling thread alone: waking the pool costs more than it saves.
 const PARALLEL_MIN_ENTRIES: usize = 4_096;
+
+/// Threads of [`in_lock_pool`].
+const IN_LOCK_THREADS: usize = 8;
+
+/// Run parallel work the store write lock waits for. It has its own few
+/// threads for two reasons. The global rayon pool is busy with the batches
+/// other writers prepare, which the lock holder would queue behind while they
+/// queue behind the lock. And the memory of a slot is allocated by whoever
+/// merges into it: spread over every core, it is spread over as many allocator
+/// arenas, none of which gives back what the others could use.
+pub(crate) fn in_lock_pool<R: Send>(work: impl FnOnce() -> R + Send) -> R {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(IN_LOCK_THREADS.min(rayon::current_num_threads()))
+            .thread_name(|n| format!("surch-in-lock-{n}"))
+            .build()
+            .inspect_err(|error| tracing::warn!(%error, "no in-lock pool, using the global one"))
+            .ok()
+    });
+    match pool {
+        Some(pool) => pool.install(work),
+        None => work(),
+    }
+}
 
 /// See the [module documentation](self).
 #[derive(Default)]
@@ -114,6 +140,12 @@ impl AnalyzedBatch {
         &self.rejected
     }
 
+    /// Positions of every document of the batch, in no particular order.
+    pub fn positions(&self) -> impl Iterator<Item = u32> + '_ {
+        let rejected = self.rejected.iter().map(|&(position, _)| position);
+        self.docs.iter().copied().chain(rejected)
+    }
+
     pub(super) fn take_rejected(&mut self) -> Vec<(u32, DocumentIndexError)> {
         std::mem::take(&mut self.rejected)
     }
@@ -183,7 +215,7 @@ impl AnalyzedBatch {
         let added_bytes: u64 = if self.entries < PARALLEL_MIN_ENTRIES {
             merges.iter_mut().map(run).sum()
         } else {
-            merges.par_iter_mut().with_max_len(1).map(run).sum()
+            in_lock_pool(|| merges.par_iter_mut().with_max_len(1).map(run).sum())
         };
         drop(merges);
         postings.add_memory_bytes(new_field_bytes + added_bytes);
