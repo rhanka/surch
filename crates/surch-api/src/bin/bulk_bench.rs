@@ -705,6 +705,7 @@ fn publish_report(counters: &surch_api::state::BulkPerfCounters) -> serde_json::
         ("fold_build", &counters.fold_builds),
         ("fold_install", &counters.fold_installs),
         ("tier_merge", &counters.tier_merges),
+        ("sync", &counters.syncs),
     ])
 }
 

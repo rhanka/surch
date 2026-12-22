@@ -29,13 +29,15 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use fst::map::OpBuilder;
 use surch_index::document_index::prefix_layers::{stack_run_due, MAX_STACK_LAYERS};
 
 use super::id_layers::{DeadBits, IdEntry, IdLayer};
 use super::index_writer::IndexWriter;
 use super::merge_lane::{Lane, Permit};
 use super::*;
+
+#[path = "state_tier_build.rs"]
+mod tier_build;
 
 /// What a tier answers for an `_id` whose last state in it is deleted.
 const DELETED: u64 = u64::MAX;
@@ -106,9 +108,14 @@ impl ForwardTiers {
                     tiers: tiers.to_vec(),
                     oldest: true,
                 };
-                plan.build(&AtomicBool::new(false))
+                plan.build(&AtomicBool::new(false), Effort::Commit)
             }
         }
+    }
+
+    /// All the tiers into one, if there are several.
+    pub(super) fn plan_one(&self) -> Option<TierPlan> {
+        self.plan(TierScope::One)
     }
 
     fn plan(&self, scope: TierScope) -> Option<TierPlan> {
@@ -148,7 +155,7 @@ impl ForwardTiers {
 
     /// Swap the tiers of `plan` for `merged`. `false`, and nothing changes,
     /// when they are no longer there.
-    fn replace(&mut self, plan: &TierPlan, merged: Option<Arc<ForwardTier>>) -> bool {
+    pub(super) fn replace(&mut self, plan: &TierPlan, merged: Option<Arc<ForwardTier>>) -> bool {
         let run = &plan.tiers;
         let same = |tiers: &[Arc<ForwardTier>]| same_pieces(tiers, run);
         let Some(at) = self.0.windows(run.len()).position(same) else {
@@ -191,34 +198,34 @@ pub(super) struct TierPlan {
     oldest: bool,
 }
 
-/// An FST under construction, from `_id`s in ascending order.
-struct TierBuilder {
-    map: MapBuilder<Vec<u8>>,
-    any: bool,
+/// How many threads a fold or a merge of forward maps may take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Effort {
+    /// One: nobody waits for it.
+    Background,
+    /// The pool of the commits.
+    Commit,
 }
 
-impl TierBuilder {
-    fn new() -> Self {
-        Self {
-            map: MapBuilder::memory(),
-            any: false,
-        }
-    }
+/// `_id`s from which building a map on several threads pays off.
+const PARALLEL_IDS: usize = if cfg!(test) { 48 } else { 1 << 16 };
 
-    fn insert(&mut self, id: &[u8], value: u64) -> Result<(), RefreshError> {
-        self.any = true;
-        let inserted = self.map.insert(id, value);
-        inserted.map_err(|_| RefreshError::IdMaps)
-    }
-
-    /// `None` for a map that holds nothing.
-    fn finish(self) -> Result<Option<Arc<ForwardTier>>, RefreshError> {
-        if !self.any {
-            return Ok(None);
-        }
-        let bytes = self.map.into_inner().map_err(|_| RefreshError::IdMaps)?;
-        let map = Map::new(bytes).map_err(|_| RefreshError::IdMaps)?;
-        Ok(Some(Arc::new(ForwardTier(map))))
+impl Effort {
+    /// The tier that holds `keys`, `count` of them at most.
+    fn build_tier(
+        self,
+        keys: &(impl tier_build::Keys + Send),
+        count: usize,
+        cancel: &AtomicBool,
+    ) -> Result<Option<Arc<ForwardTier>>, RefreshError> {
+        let map = match self {
+            Self::Commit if count >= PARALLEL_IDS => commit::pool().install(|| {
+                // More parts than threads, as they are of any size.
+                tier_build::build(keys, 8 * rayon::current_num_threads(), cancel)
+            }),
+            _ => tier_build::build(keys, 1, cancel),
+        };
+        Ok(map?.map(ForwardTier).map(Arc::new))
     }
 }
 
@@ -234,26 +241,12 @@ impl TierPlan {
     pub(super) fn build(
         &self,
         cancel: &AtomicBool,
+        effort: Effort,
     ) -> Result<Option<Arc<ForwardTier>>, RefreshError> {
-        let mut union = OpBuilder::new();
-        for tier in &self.tiers {
-            union = union.add(tier.0.stream());
-        }
-        let mut union = union.union();
-        let mut merged = TierBuilder::new();
-        let mut seen = 0usize;
-        while let Some((id, states)) = union.next() {
-            seen += 1;
-            if seen.is_multiple_of(CANCEL_EVERY) {
-                look_at(cancel)?;
-            }
-            let newest = states.iter().max_by_key(|state| state.index);
-            let value = newest.expect("a key comes from a tier").value;
-            if value != DELETED || !self.oldest {
-                merged.insert(id, value)?;
-            }
-        }
-        merged.finish()
+        let maps: Vec<_> = self.tiers.iter().map(|tier| &tier.0).collect();
+        let count = maps.iter().map(|map| map.len()).sum();
+        let skipped = self.oldest.then_some(DELETED);
+        effort.build_tier(&tier_build::Newest { maps, skipped }, count, cancel)
     }
 }
 
@@ -271,22 +264,53 @@ pub(super) struct FoldPlan {
 
 /// What the layers of a plan become. No chunk when they minted no document, no
 /// tier when they leave nothing to say.
+#[derive(Clone)]
 pub(super) struct Folded {
-    chunk: Option<IdChunk>,
+    chunk: Option<Arc<IdChunk>>,
     tier: Option<Arc<ForwardTier>>,
 }
 
 impl FoldPlan {
+    /// Fold `layers`, all those above `dense`, for the owner of both.
+    pub(super) fn of_layers(
+        layers: Vec<Arc<IdLayer>>,
+        dead: Arc<DeadBits>,
+        dense: &DenseIdMaps,
+    ) -> Result<Option<Self>, RefreshError> {
+        match layers.first() {
+            None => return Ok(None),
+            Some(first) if first.doc_base != dense.doc_count() => return Err(RefreshError::IdMaps),
+            Some(_) => {}
+        }
+        Ok(Some(Self {
+            layers,
+            dead,
+            joined: Vec::new(),
+            oldest: dense.forward.count() == 0,
+        }))
+    }
+
     fn docs(&self) -> std::ops::Range<u32> {
         let first = self.layers.first().expect("a plan holds a layer");
         let last = self.layers.last().expect("a plan holds a layer");
         first.doc_base..last.doc_end
     }
 
-    pub(super) fn build(&self, cancel: &AtomicBool) -> Result<Folded, RefreshError> {
+    pub(super) fn build(
+        &self,
+        cancel: &AtomicBool,
+        effort: Effort,
+    ) -> Result<Folded, RefreshError> {
+        let (chunk, tier) = match effort {
+            Effort::Background => (self.build_chunk(cancel), self.build_tier(cancel, effort)),
+            Effort::Commit => commit::pool().join(
+                || self.build_chunk(cancel),
+                || self.build_tier(cancel, effort),
+            ),
+        };
         Ok(Folded {
-            chunk: self.build_chunk(cancel)?,
-            tier: self.build_tier(cancel)?,
+            chunk: chunk?.map(Arc::new),
+            tier: tier?,
         })
     }
 
@@ -345,7 +369,11 @@ impl FoldPlan {
     }
 
     /// The last state of every `_id` the layers mention.
-    fn build_tier(&self, cancel: &AtomicBool) -> Result<Option<Arc<ForwardTier>>, RefreshError> {
+    fn build_tier(
+        &self,
+        cancel: &AtomicBool,
+        effort: Effort,
+    ) -> Result<Option<Arc<ForwardTier>>, RefreshError> {
         let ids = self.layers.iter().map(|layer| layer.forward.len()).sum();
         let mut states: Vec<(&str, usize, u64)> = Vec::with_capacity(ids);
         for (age, layer) in self.layers.iter().rev().enumerate() {
@@ -356,18 +384,17 @@ impl FoldPlan {
             }));
         }
         look_at(cancel)?;
-        states.sort_unstable_by_key(|&(id, age, _)| (id, age));
-        states.dedup_by_key(|&mut (id, ..)| id);
-        let mut tier = TierBuilder::new();
-        for (n, (id, _, value)) in states.into_iter().enumerate() {
-            if n.is_multiple_of(CANCEL_EVERY) {
-                look_at(cancel)?;
-            }
-            if value != DELETED || !self.oldest {
-                tier.insert(id.as_bytes(), value)?;
-            }
+        match effort {
+            Effort::Background => states.sort_unstable_by_key(|&(id, age, _)| (id, age)),
+            Effort::Commit => states.par_sort_unstable_by_key(|&(id, age, _)| (id, age)),
         }
-        tier.finish()
+        look_at(cancel)?;
+        states.dedup_by_key(|&mut (id, ..)| id);
+        let states = states.into_iter().map(|(id, _, value)| (id, value));
+        let states: Vec<_> = states
+            .filter(|&(_, value)| value != DELETED || !self.oldest)
+            .collect();
+        effort.build_tier(&tier_build::Sorted(&states), states.len(), cancel)
     }
 }
 
@@ -380,6 +407,15 @@ impl IdChunk {
 }
 
 impl DenseIdMaps {
+    /// Add what the layers above these maps became.
+    pub(super) fn push_fold(&mut self, folded: Folded) {
+        if let Some(chunk) = folded.chunk {
+            self.frozen = self.filled_chunks();
+            self.tail = chunk;
+        }
+        self.forward.0.extend(folded.tier);
+    }
+
     /// Chunks that hold a document, oldest first.
     pub(super) fn filled_chunks(&self) -> Vec<Arc<IdChunk>> {
         let chunks = self.frozen.iter().chain(std::iter::once(&self.tail));
@@ -417,9 +453,8 @@ impl DenseIdMaps {
     }
 
     /// Empty the slots of the dead documents. Copies a chunk only when a
-    /// scroll reads it and it holds one. Returns whether a slot changed.
-    pub(super) fn empty_dead_slots(&mut self, dead: &DeadBits) -> bool {
-        let mut changed = false;
+    /// scroll reads it and it holds one.
+    pub(super) fn empty_dead_slots(&mut self, dead: &DeadBits) {
         let mut dead = dead.iter().peekable();
         let chunks = self
             .frozen
@@ -431,11 +466,9 @@ impl DenseIdMaps {
                 let at = (doc_id - chunk.start) as usize;
                 if chunk.documents[at] != 0 {
                     Arc::make_mut(chunk).documents[at] = 0;
-                    changed = true;
                 }
             }
         }
-        changed
     }
 }
 
@@ -548,7 +581,7 @@ impl InMemoryIndex {
         if let Some(chunk) = folded.chunk {
             chunks.truncate(chunks.len() - plan.joined.len());
             dense.frozen = chunks;
-            dense.tail = Arc::new(chunk);
+            dense.tail = chunk;
         }
         dense.forward.0.extend(folded.tier);
         self.published_layers.drain(..count);
@@ -586,13 +619,13 @@ impl InMemoryIndex {
     pub(super) fn fold_in_place(&mut self) -> Result<(), RefreshError> {
         let never = AtomicBool::new(false);
         if let Some(plan) = self.plan_fold() {
-            let folded = plan.build(&never)?;
+            let folded = plan.build(&never, Effort::Commit)?;
             if !self.install_fold(&plan, folded) {
                 return Err(RefreshError::IdMaps);
             }
         }
         if let Some(plan) = self.dense.forward.plan(TierScope::Small) {
-            let merged = plan.build(&never)?;
+            let merged = plan.build(&never, Effort::Commit)?;
             self.install_tiers(&plan, merged);
         }
         Ok(())
@@ -621,7 +654,11 @@ impl AppState {
                 break;
             };
             let started = Instant::now();
-            let folded = plan.build(writer.folds.cancel_flag());
+            let effort = match all {
+                true => Effort::Commit,
+                false => Effort::Background,
+            };
+            let folded = plan.build(writer.folds.cancel_flag(), effort);
             let folded = folded.inspect_err(id_maps_failed)?;
             #[cfg(test)]
             self.pause_point(index_writer::PausePoint::FoldInstall);
@@ -652,7 +689,11 @@ impl AppState {
             return Ok(false);
         };
         let started = Instant::now();
-        let merged = plan.build(cancel).inspect_err(id_maps_failed)?;
+        let effort = match scope {
+            TierScope::One => Effort::Commit,
+            TierScope::Small | TierScope::Large => Effort::Background,
+        };
+        let merged = plan.build(cancel, effort).inspect_err(id_maps_failed)?;
         TIER_MERGES.record(started.elapsed());
         self.install_ids(index, writer, |data| data.install_tiers(&plan, merged));
         Ok(true)

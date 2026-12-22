@@ -362,7 +362,6 @@ impl DeadBits {
             .is_some_and(|w| w & (1u64 << (idx % 64)) != 0)
     }
 
-    #[cfg(test)]
     pub fn count(&self) -> usize {
         self.count
     }
@@ -539,6 +538,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::state::fold_lane::Effort;
     use crate::state::write_history::DELETE_RETENTION_MS;
     use crate::state::{IdChunk, InMemoryIndex, IndexMapping};
 
@@ -789,11 +789,13 @@ mod tests {
                 dense_live = with_deltas(dense_live, &sut.published_layers);
                 let plan = sut.plan_fold().expect("a layer to fold");
                 sut.published_layers.extend(newer);
-                let folded = plan.build(&never).expect("consistent layers");
+                let folded = plan
+                    .build(&never, Effort::Background)
+                    .expect("consistent layers");
                 assert!(sut.install_fold(&plan, folded));
                 assert_eq!(sut.published_layers.len(), layers - fold_count);
                 // The layers are gone: the same fold is refused.
-                let again = plan.build(&never).unwrap();
+                let again = plan.build(&never, Effort::Commit).unwrap();
                 assert!(!sut.install_fold(&plan, again));
                 most_tiers = most_tiers.max(sut.dense.forward.count());
 
@@ -833,7 +835,7 @@ mod tests {
                 let start = rng.below((tlen - 1) as u64) as usize;
                 let end = start + 2 + rng.below((tlen - start - 1) as u64) as usize;
                 let plan = sut.dense.forward.plan_range(start..end);
-                let compacted = plan.build(&never).expect("ordered tiers");
+                let compacted = plan.build(&never, Effort::Commit).expect("ordered tiers");
 
                 // Interleave a carry-over delete targeting a doc of these tiers
                 // BEFORE installing the compacted tier (T-pause carry-over check).
@@ -892,7 +894,9 @@ mod tests {
             if rng.below(15) == 0 {
                 dense_live = with_deltas(dense_live, &sut.published_layers);
                 if let Some(plan) = sut.plan_fold() {
-                    let folded = plan.build(&never).expect("consistent layers");
+                    let folded = plan
+                        .build(&never, Effort::Commit)
+                        .expect("consistent layers");
                     assert!(sut.install_fold(&plan, folded));
                     assert!(sut.published_layers.is_empty());
                 }
