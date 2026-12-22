@@ -44,6 +44,12 @@ enough time for the drain and **all** commits. Helm defaults to
 and large workloads. The server handles the signal directly. A preStop
 refresh could miss writes accepted while that refresh was running.
 
+After the commits the server closes its state: background work that is queued
+is dropped, merges and folds in progress are cancelled, and the seal or the
+`fsync` in progress ends, before the lock of the data directory is released.
+This also holds for a program that embeds `AppState`: once its last handle is
+dropped the directory can be opened again. Dropping commits nothing.
+
 SIGKILL, a grace period timeout or a crash can still lose acknowledged
 writes since the last commit. Use an explicit successful `_refresh`
 where durability is required before shutdown.

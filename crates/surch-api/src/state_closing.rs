@@ -9,8 +9,11 @@
 //! The last owner to go closes the state: no piece of work starts, merges and
 //! folds in progress are asked to give up, and the drop waits for the pieces in
 //! progress. Once it returns the files of the state are closed, the temporary
-//! ones are removed, and its data directory can be opened again. Closing
-//! commits nothing: a server that stops commits first, and what was
+//! ones are removed, and its data directory can be opened again. One exception:
+//! the drop gives up on a piece that takes longer than [`LONGEST_WAIT`], and the
+//! directory stays locked until that piece ends. The lanes of a closed state
+//! may look busy for ever: nobody is left to wait for them. Closing commits
+//! nothing: a server that stops commits first, and what was
 //! acknowledged since the last commit is lost as it was before.
 
 use std::cell::Cell;
