@@ -505,6 +505,7 @@ pub mod batch;
 pub mod generation;
 pub mod merge_lane;
 mod persist;
+pub mod prefix_layers;
 mod range_ordinal;
 #[cfg(test)]
 mod range_ordinal_tests;
@@ -552,21 +553,6 @@ pub(super) type PrefixMap = BTreeMap<String, BTreeMap<String, RoaringDocSet>>;
 /// Maximum additional sealed layers beside the original scroll reader.
 pub const MAX_SCROLL_LAYERS: usize = 16;
 
-/// Reuse the oldest private buffer and append its successors. When every
-/// generation has readers, consolidate the newer half into a private
-/// buffer instead. The initial (potentially very large) base stays shared.
-pub fn scroll_tail_start<T>(frozen: &[Arc<T>]) -> usize {
-    let private = frozen
-        .iter()
-        .rposition(|v| Arc::strong_count(v) > 1)
-        .map_or(0, |i| i + 1);
-    if frozen.len() > MAX_SCROLL_LAYERS {
-        MAX_SCROLL_LAYERS / 2
-    } else {
-        private
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct DocumentIndex {
     /// Sealed-or-active, per-generation index state — see [`Segment`] for
@@ -609,7 +595,7 @@ pub struct DocumentIndex {
     /// scope decision — see the S1 write-up).
     pub(super) prefix_postings: Arc<PrefixMap>,
     // Each frozen layer covers a disjoint interval of global doc IDs.
-    pub(super) frozen_prefixes: Vec<Arc<PrefixMap>>,
+    pub(super) frozen_prefixes: Vec<prefix_layers::PrefixLayer>,
     // First delta after the original reader. The pre-fork mono segment
     // may have no sealed doc_count, so never include it in a delta merge.
     scroll_base: Option<usize>,
@@ -3382,7 +3368,7 @@ impl DocumentIndex {
         // so cumulative diagnostics across rebuilds remain coherent.
         self.terms_dirty = false;
         self.next_doc_id_hint = 0;
-        if self.segments.len() == 1 && Arc::strong_count(&self.segments[0]) == 1 {
+        if self.segments.len() == 1 && Arc::get_mut(&mut self.segments[0]).is_some() {
             // S1 fast path (also the ONLY path when budget flush is
             // unset): reset the single sealed segment's contents in
             // place (through `Arc::make_mut`, same no-clone guarantee as
@@ -3577,10 +3563,9 @@ impl DocumentIndex {
                 continue;
             };
             let local = global_id - self.segments[seg_idx].doc_base;
-            let active_private = seg_idx == last_idx
-                && Arc::strong_count(&self.segments[seg_idx]) == 1
-                && Arc::weak_count(&self.segments[seg_idx]) == 0;
-            if active_private {
+            // Only the active segment, and only while nothing else can see it:
+            // `get_mut` proves it.
+            if seg_idx == last_idx {
                 if let Some(segment) = Arc::get_mut(&mut self.segments[seg_idx]) {
                     let was_live = segment.live_docs.remove(local);
                     // Clear any pending bit for this id: the direct remove
@@ -4315,89 +4300,9 @@ impl DocumentIndex {
     pub(crate) fn prefix_maps(&self) -> impl Iterator<Item = &PrefixMap> {
         self.frozen_prefixes
             .iter()
+            .map(|layer| &layer.sets)
             .chain(std::iter::once(&self.prefix_postings))
             .map(Arc::as_ref)
-    }
-
-    /// Publish the active postings without copying the builder into a
-    /// reader. Until another write forks this segment the writer can
-    /// still reuse its builder if the last reader goes away.
-    pub fn scroll_reader(&mut self) -> Self {
-        self.materialize_terms();
-        // Only deltas can enter a merge. Keep the unstamped mono base
-        // distinguishable on reopen, as on explicit refresh.
-        if self.scroll_base.is_some() && !self.active_segment_shared() {
-            self.segment_mut().doc_count = self.next_doc_id_hint - self.active_segment().doc_base;
-        }
-        let builder = std::mem::take(&mut self.postings_builder);
-        let reader = self.clone();
-        self.postings_builder = builder;
-        reader
-    }
-
-    pub fn active_segment_shared(&self) -> bool {
-        Arc::strong_count(self.segments.last().unwrap()) > 1
-    }
-
-    /// A scroll owns the complete sealed dictionary. Start a new local
-    /// segment for incremental writes without touching any pinned segment.
-    pub fn resume_after_scroll(&mut self) {
-        self.finalize_postings();
-        if !self.prefix_postings.is_empty() && Arc::strong_count(&self.prefix_postings) > 1 {
-            self.frozen_prefixes
-                .push(std::mem::take(&mut self.prefix_postings));
-            if self.frozen_prefixes.len() > MAX_SCROLL_LAYERS {
-                self.compact_scroll_prefixes();
-            }
-        }
-        if self.active_segment().doc_base == self.next_doc_id_hint {
-            self.segments.pop();
-        }
-        self.scroll_base.get_or_insert(self.segments.len());
-        self.segments.push(Arc::new(Segment {
-            doc_base: self.next_doc_id_hint,
-            ..Segment::default()
-        }));
-    }
-
-    /// Fold released prefix layers in ascending global doc ID order.
-    pub fn compact_scroll_prefixes(&mut self) {
-        let start = scroll_tail_start(&self.frozen_prefixes);
-        if start == self.frozen_prefixes.len() {
-            return;
-        }
-        if self.frozen_prefixes.len() <= MAX_SCROLL_LAYERS {
-            // Bound release work even when one prefix covers the entire
-            // corpus. Stop counting as soon as the small-fold budget is
-            // spent. A large layer stays searchable in place.
-            let mut remaining = 4096usize;
-            for layer in self.frozen_prefixes[start..]
-                .iter()
-                .chain(std::iter::once(&self.prefix_postings))
-            {
-                for ids in layer.values().flat_map(|prefixes| prefixes.values()) {
-                    let Some(left) = remaining.checked_sub(ids.len() + 1) else {
-                        return;
-                    };
-                    remaining = left;
-                }
-            }
-        }
-        let mut layers = self.frozen_prefixes.drain(start..);
-        let mut merged = layers.next().unwrap();
-        let target = Arc::make_mut(&mut merged);
-        for layer in layers.chain(std::iter::once(std::mem::take(&mut self.prefix_postings))) {
-            for (field, prefixes) in layer.iter() {
-                let field = target.entry(field.clone()).or_default();
-                for (prefix, ids) in prefixes {
-                    let set = field.entry(prefix.clone()).or_default();
-                    for id in ids.iter() {
-                        set.insert(id);
-                    }
-                }
-            }
-        }
-        self.prefix_postings = merged;
     }
 
     pub fn prefix_layer_count(&self) -> usize {
@@ -4421,6 +4326,7 @@ impl DocumentIndex {
         for layer in self
             .frozen_prefixes
             .iter()
+            .map(|layer| &layer.sets)
             .chain(std::iter::once(&self.prefix_postings))
         {
             let bytes = if measure {
@@ -4444,6 +4350,9 @@ impl DocumentIndex {
         out
     }
 
+    /// Test hook: whether another index, or a merge in progress, holds one of
+    /// the segments.
+    #[doc(hidden)]
     pub fn shares_segments(&self) -> bool {
         self.segments.iter().any(|s| Arc::strong_count(s) > 1)
     }

@@ -38,6 +38,7 @@ use std::sync::Arc;
 use rayon::prelude::*;
 
 use super::batch::{in_lock_pool, AnalyzedBatch, BatchTarget, NOT_INSERTED};
+use super::prefix_layers::{PrefixJoin, PrefixLayer};
 use super::{
     AnalyzedDocument, DocumentIndex, DocumentIndexError, FieldLengthStats, LiveDocsBitset,
     PrefixMap, Segment, SubfieldColumn,
@@ -284,10 +285,10 @@ pub struct FrozenGeneration {
 /// One sealed generation: the contiguous segment plus the generation's
 /// immutable prefix layer, ready for O(1) installation at publish.
 pub struct SealedGeneration {
-    segment: Arc<Segment>,
-    prefix_layer: Arc<PrefixMap>,
-    doc_base: u32,
-    doc_end: u32,
+    pub(super) segment: Arc<Segment>,
+    pub(super) prefix_layer: Arc<PrefixMap>,
+    pub(super) doc_base: u32,
+    pub(super) doc_end: u32,
 }
 
 impl SealedGeneration {
@@ -543,16 +544,11 @@ fn merge_prefix_sets(target: &mut PrefixSets, other: &PrefixSets) {
 }
 
 /// Union `other` into `target`, in time proportional to `other`.
-fn merge_prefixes(target: &mut PrefixMap, other: &PrefixMap) {
+pub(super) fn merge_prefixes(target: &mut PrefixMap, other: &PrefixMap) {
     for (field, prefixes) in other {
         merge_prefix_sets(target.entry(field.clone()).or_default(), prefixes);
     }
 }
-
-/// Generations up to this many doc ids add their prefix sets to the previous
-/// layer instead of starting one, so that publishes triggered by reads do not
-/// leave one layer each for every prefix lookup to visit.
-const MAX_ABSORBED_DOCS: u32 = 1 << 16;
 
 /// Which branch `tombstone_docs` must take for a target segment.
 ///
@@ -638,9 +634,14 @@ impl DocumentIndex {
     ///
     /// Prefix layers stay in ascending doc-id order: sets a reopen or a fold
     /// left in `prefix_postings`, read after every frozen layer, are frozen
-    /// first when this generation brings newer ones. A small generation is
-    /// then added to the last layer, unless a scroll still reads that one.
+    /// first when this generation brings newer ones.
     pub fn install_sealed_segment(&mut self, sealed: &SealedGeneration) {
+        self.install_joined_segment(sealed, PrefixJoin::default());
+    }
+
+    /// [`Self::install_sealed_segment`], the prefix layer joined to the small
+    /// ones before it as [`Self::plan_prefix_join`] chose.
+    pub fn install_joined_segment(&mut self, sealed: &SealedGeneration, join: PrefixJoin) {
         if let Some(last) = self.segments.last() {
             if last.doc_base == sealed.doc_base
                 && last.doc_count == 0
@@ -653,14 +654,12 @@ impl DocumentIndex {
         if !sealed.prefix_layer.is_empty() {
             debug_assert!(self.prefix_disk.is_none(), "prefix postings read back");
             if !self.prefix_postings.is_empty() {
-                let older = std::mem::take(&mut self.prefix_postings);
-                self.frozen_prefixes.push(older);
+                self.frozen_prefixes.push(PrefixLayer {
+                    doc_end: sealed.doc_base,
+                    sets: std::mem::take(&mut self.prefix_postings),
+                });
             }
-            let small = sealed.doc_end - sealed.doc_base <= MAX_ABSORBED_DOCS;
-            match self.frozen_prefixes.last_mut().and_then(Arc::get_mut) {
-                Some(last) if small => merge_prefixes(last, &sealed.prefix_layer),
-                _ => self.frozen_prefixes.push(Arc::clone(&sealed.prefix_layer)),
-            }
+            self.push_prefix_layer(sealed.doc_end, &sealed.prefix_layer, join);
         }
         if sealed.has_dead_docs() {
             self.has_tombstones = true;
@@ -790,7 +789,11 @@ impl DocumentIndex {
 
     /// The run of small segments to collapse next, if any.
     pub(super) fn small_run_due(&self) -> Option<(usize, usize)> {
-        let min_start = self.first_mergeable();
+        self.small_run_due_from(self.first_mergeable())
+    }
+
+    /// The same, among the segments from `min_start` on.
+    pub(super) fn small_run_due_from(&self, min_start: usize) -> Option<(usize, usize)> {
         let floor_docs = self.resolved_merge_floor_docs();
         // The fan-in reversibility flag (`0`/`1` = merging disabled)
         // disables the floor collapse too, exactly as it disables the

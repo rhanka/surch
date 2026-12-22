@@ -83,6 +83,11 @@ impl MergePlan {
         (self.doc_base, self.doc_end)
     }
 
+    /// The document ids themselves.
+    pub fn doc_range(&self) -> std::ops::Range<u32> {
+        self.doc_base..self.doc_end
+    }
+
     /// One past the last document id of the run.
     pub fn doc_end(&self) -> u32 {
         self.doc_end
@@ -230,6 +235,21 @@ impl DocumentIndex {
             MergeScope::All => small.or_else(|| self.tiered_run_due()),
         };
         run.map(|(start, end)| self.plan_run(start, end))
+            .transpose()
+    }
+
+    /// The next collapse of small segments among those at or past document
+    /// `from`: what can be merged behind a long merge that ends there.
+    pub fn plan_small_merge_from(&self, from: u32) -> MergeResult<Option<MergePlan>> {
+        if self.merge_retry.is_some() {
+            return Ok(None);
+        }
+        let start = self
+            .segments
+            .partition_point(|segment| segment.doc_base < from)
+            .max(self.first_mergeable());
+        self.small_run_due_from(start)
+            .map(|(start, end)| self.plan_run(start, end))
             .transpose()
     }
 

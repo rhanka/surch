@@ -32,6 +32,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, MutexGuard, RwLockReadGuard, RwLockWriteGuard};
 
+use super::fold_lane::ForwardTiers;
 use super::id_layers::{IdEntry, IdLayer, IdLayerBuilder};
 use super::merge_lane::{Hold, Lane};
 use super::write_history::{HistoryOp, HistoryOpKind, HistoryView};
@@ -292,13 +293,15 @@ impl Drop for Ticket {
 /// rotation replaces it.
 #[derive(Default)]
 pub(super) struct IdBase {
-    /// Forward map of the dense base. Only this inner `Arc` is shared with the
-    /// published view, which stays the sole owner of its [`DenseIdMaps`].
-    pub(super) forward: Option<Arc<Map<Vec<u8>>>>,
+    /// Forward maps of the dense base. Only they are shared with the published
+    /// view, which stays the sole owner of its [`DenseIdMaps`].
+    pub(super) forward: ForwardTiers,
     /// Every generation below this one is folded into `forward`.
     pub(super) folded_below: u64,
     /// The other ones, oldest first, published or not.
     pub(super) layers: Vec<Arc<IdLayer>>,
+    /// Version of the published id maps it comes from.
+    pub(super) version: u64,
 }
 
 /// What the id maps say of an `_id`.
@@ -331,16 +334,12 @@ impl IdBase {
     }
 
     /// Every operation on an `_id` leaves an entry in a layer until the layer
-    /// is folded, so the forward map needs no filter on dead documents.
+    /// is folded, then in a forward map, so they need no filter on dead
+    /// documents.
     fn resolve(&self, id: &str) -> Resolved {
         match self.layer_entry(id, 0) {
             Some(entry) => Resolved::Layer(entry.clone()),
-            None => Resolved::Dense(
-                self.forward
-                    .as_ref()
-                    .and_then(|forward| forward.get(id.as_bytes()))
-                    .map(|doc_id| doc_id as u32),
-            ),
+            None => Resolved::Dense(self.forward.get(id)),
         }
     }
 
@@ -566,6 +565,23 @@ pub(super) struct SealedWrites {
     pub(super) live_count: u32,
 }
 
+impl SealedWrites {
+    /// See [`DocumentIndex::plan_prefix_join`].
+    fn plan_prefix_join(&self, data: &InMemoryIndex) -> PrefixJoin {
+        let pinned = data.scroll_pins.prefix_layers();
+        let segment = self.segment.as_ref();
+        segment.map_or_else(PrefixJoin::default, |segment| {
+            data.index.plan_prefix_join(segment, pinned)
+        })
+    }
+
+    fn build_prefix_join(&self, join: &mut PrefixJoin) {
+        if let Some(segment) = &self.segment {
+            join.build(segment);
+        }
+    }
+}
+
 enum FrozenState {
     Pending(FrozenWrites),
     /// Being sealed or installed by some thread.
@@ -660,6 +676,12 @@ pub(super) struct IndexWriter {
     publish_inline: AtomicBool,
     /// Segment merges of the published view.
     pub(super) merges: Lane,
+    /// Merges of small segments behind a long merge.
+    pub(super) small_merges: Lane,
+    /// Folds of the published id layers.
+    pub(super) folds: Lane,
+    /// Merges of the forward maps the folds leave.
+    pub(super) tier_merges: Lane,
 }
 
 impl std::fmt::Debug for IndexWriter {
@@ -692,6 +714,9 @@ impl IndexWriter {
             flush_budget: AtomicU64::new(flush_budget.unwrap_or(NO_BUDGET)),
             publish_inline: AtomicBool::new(false),
             merges: Lane::default(),
+            small_merges: Lane::default(),
+            folds: Lane::default(),
+            tier_merges: Lane::default(),
         }
     }
 
@@ -785,7 +810,9 @@ impl IndexWriter {
     /// again. The caller holds the gate exclusively.
     pub(super) fn close(&self) {
         self.gate.lock().closed = true;
-        self.merges.cancel();
+        for lane in [&self.merges, &self.folds, &self.tier_merges] {
+            lane.cancel();
+        }
     }
 
     pub(super) fn publishes_inline(&self) -> bool {
@@ -865,6 +892,7 @@ impl IndexWriter {
             forward: active.base.forward.clone(),
             folded_below: active.base.folded_below,
             layers,
+            version: active.base.version,
         });
         let frozen = FrozenWrites {
             layer,
@@ -894,13 +922,17 @@ impl IndexWriter {
         }
     }
 
-    /// Install the base a publish left behind, below the generations that are
-    /// still queued.
-    fn rebase(&self, mut base: IdBase, published_below: u64) {
+    /// Install the base a publish or a fold left behind, below the generations
+    /// that are still queued. Publishes and folds take turns under the store
+    /// lock, not here: a base that comes after a newer one is dropped.
+    pub(super) fn rebase(&self, mut base: IdBase, published_below: u64) {
         let mut seq = self.lock_seq();
         let Some(active) = &mut seq.active else {
             return;
         };
+        if base.version < active.base.version {
+            return;
+        }
         base.layers.extend(
             active
                 .base
@@ -970,16 +1002,22 @@ fn seal(frozen: FrozenWrites, (disk_enabled, p2_integrity_max_bytes): (bool, u64
     }
 }
 
-/// The published layers once `newest` joins them: how many of `published` stay
-/// as they are, and the layer that replaces the rest. Small neighbours are
-/// merged when they are tiny or their sizes are close, so each id is copied a
-/// logarithmic number of times and a lookup crosses few layers, however many
-/// publishes reads trigger. The first `pinned` layers stay as they are.
-pub(super) fn compact_layers(
+/// The newest published layers, and the one that takes their place with the
+/// layer of the next generation.
+pub(super) struct LayerJoin {
+    pub(super) replaced: Vec<Arc<IdLayer>>,
+    pub(super) joined: Arc<IdLayer>,
+}
+
+/// Join `newest` to the small layers before it. Neighbours are merged when they
+/// are tiny or their sizes are close, so each id is copied a logarithmic number
+/// of times and a lookup crosses few layers, however many publishes reads
+/// trigger. The first `pinned` layers stay as they are.
+pub(super) fn join_layers(
     published: &[Arc<IdLayer>],
     pinned: usize,
     newest: &Arc<IdLayer>,
-) -> (usize, Arc<IdLayer>) {
+) -> LayerJoin {
     let mut kept = published.len();
     let mut ids = newest.forward.len();
     while kept > pinned {
@@ -991,16 +1029,18 @@ pub(super) fn compact_layers(
         ids = total;
         kept -= 1;
     }
-    let mut merging = published[kept..].iter().chain(std::iter::once(newest));
-    let first = merging.next().expect("the newest layer at least");
-    if kept == published.len() {
-        return (kept, Arc::clone(first));
-    }
-    let mut merged = IdLayer::clone(first);
-    for layer in merging {
-        merged.absorb(IdLayer::clone(layer));
-    }
-    (kept, Arc::new(merged))
+    let replaced = published[kept..].to_vec();
+    let joined = match replaced.split_first() {
+        None => Arc::clone(newest),
+        Some((first, others)) => {
+            let mut joined = IdLayer::clone(first);
+            for layer in others.iter().chain([newest]) {
+                joined.absorb(IdLayer::clone(layer));
+            }
+            Arc::new(joined)
+        }
+    };
+    LayerJoin { replaced, joined }
 }
 
 // --- Write batches --------------------------------------------------------
@@ -1895,7 +1935,7 @@ impl AppState {
             self.log_deferred(index, self.drain_through(index, writer, through));
         } else if through.is_some() {
             self.start_lane(index, writer);
-            self.wait_for_lagging_merges(index, writer);
+            self.wait_for_lagging_lanes(index, writer);
         }
     }
 
@@ -1942,15 +1982,15 @@ impl AppState {
     }
 
     /// Seal and publish frozen generations, along with whoever else does,
-    /// until `done`. Returns the first merge or fold failure of the publishes
-    /// this call performed. The caller holds neither a lock nor a ticket.
+    /// until `done`. Under a forced budget, also merge and fold what that leaves
+    /// due, and return the first failure. The caller holds neither a lock nor
+    /// a ticket.
     fn drain_until(
         &self,
         index: &str,
         writer: &Arc<IndexWriter>,
         done: impl Fn(&FrozenQueue) -> bool,
     ) -> Result<(), RefreshError> {
-        let mut outcome = Ok(());
         let mut queue = writer.lock_frozen();
         while !done(&queue) {
             let Some(step) = queue.take_step() else {
@@ -1959,24 +1999,25 @@ impl AppState {
                 continue;
             };
             drop(queue);
-            outcome = outcome.and(self.run_step(index, writer, step));
+            self.run_step(index, writer, step);
             queue = writer.lock_frozen();
         }
         drop(queue);
-        if writer.publishes_inline() {
-            outcome = outcome.and(self.settle_merges(index, writer));
+        match writer.publishes_inline() {
+            true => self.settle_lanes(index, writer),
+            false => Ok(()),
         }
-        outcome
     }
 
-    fn run_step(
-        &self,
-        index: &str,
-        writer: &Arc<IndexWriter>,
-        step: Step,
-    ) -> Result<(), RefreshError> {
+    /// What a publish leaves to merge and to fold, once the thread that waited
+    /// for it holds nothing.
+    fn settle_lanes(&self, index: &str, writer: &Arc<IndexWriter>) -> Result<(), RefreshError> {
+        let folded = self.settle_folds(index, writer);
+        folded.and(self.settle_merges(index, writer))
+    }
+
+    fn run_step(&self, index: &str, writer: &Arc<IndexWriter>, step: Step) {
         let _guard = StepGuard(writer);
-        let mut outcome = Ok(());
         match step {
             Step::Seal(generation, frozen) => {
                 #[cfg(test)]
@@ -1996,48 +2037,44 @@ impl AppState {
             Step::Publish(generation, sealed) => {
                 #[cfg(test)]
                 self.pause_point(PausePoint::Publish);
-                outcome = self.publish_sealed(index, writer, sealed);
+                self.publish_sealed(index, writer, sealed);
                 let mut queue = writer.lock_frozen();
                 queue.entries.pop_front();
                 queue.published_below = generation + 1;
                 drop(queue);
                 writer.frozen_changed.notify_all();
                 if !writer.publishes_inline() {
+                    self.start_folds(index, writer);
                     self.start_merges(index, writer);
                 }
-                return outcome;
+                return;
             }
         }
         writer.frozen_changed.notify_all();
-        outcome
     }
 
     /// Install one sealed generation: the only store-lock section of a write.
     /// The new version of a document and the death of the previous one become
     /// visible in it together.
-    fn publish_sealed(
-        &self,
-        index: &str,
-        writer: &Arc<IndexWriter>,
-        mut sealed: SealedWrites,
-    ) -> Result<(), RefreshError> {
+    fn publish_sealed(&self, index: &str, writer: &Arc<IndexWriter>, mut sealed: SealedWrites) {
         writer.replay(std::mem::take(&mut sealed.ops));
-        // Only a publish or an exclusive operation changes the layers, and the
-        // queue lets one publish run at a time.
-        let Some((layers, pinned)) = self.with_view(index, writer, |data| {
+        // The queue lets one publish run at a time. A fold or a merge may still
+        // take the layers seen here away: the install checks.
+        let Some((layers, pinned, mut prefixes)) = self.with_view(index, writer, |data| {
             let pinned = data.pinned_layers.load(Ordering::Relaxed);
-            (data.published_layers.clone(), pinned)
+            let prefixes = sealed.plan_prefix_join(data);
+            (data.published_layers.clone(), pinned, prefixes)
         }) else {
-            return Ok(());
+            return;
         };
-        let compacted = compact_layers(&layers, pinned, &sealed.layer);
+        let layers = join_layers(&layers, pinned, &sealed.layer);
+        sealed.build_prefix_join(&mut prefixes);
         let mut store = self.publish_lock();
         let hold = Instant::now();
         let Some(data) = writer.view_mut(&mut store, index) else {
-            return Ok(());
+            return;
         };
-        data.install_generation(sealed, compacted);
-        let result = data.maybe_densify_by_budget();
+        data.install_generation(sealed, &layers, prefixes);
         let (base, published_below) = (data.id_base(), data.generation_ordinal);
         drop(store);
         let held = hold.elapsed();
@@ -2046,7 +2083,6 @@ impl AppState {
         PUBLICATIONS.fetch_add(1, Ordering::Relaxed);
         PUBLICATIONS_NS.fetch_add(held.as_nanos() as u64, Ordering::Relaxed);
         writer.rebase(base, published_below);
-        result
     }
 
     /// Publish every write sequenced before the call.
@@ -2059,7 +2095,7 @@ impl AppState {
         }
         let through = writer.freeze(&mut writer.lock_seq());
         let published = self.drain_through(index, &writer, through);
-        published.and(self.settle_merges(index, &writer))
+        published.and(self.settle_lanes(index, &writer))
     }
 
     /// The store lock for an administrative operation on `indices`: no write
@@ -2070,6 +2106,14 @@ impl AppState {
         &self,
         indices: impl IntoIterator<Item = &'a str>,
     ) -> AdminWrite<'_> {
+        self.exclusive_write(indices, false)
+    }
+
+    fn exclusive_write<'a>(
+        &self,
+        indices: impl IntoIterator<Item = &'a str>,
+        commits: bool,
+    ) -> AdminWrite<'_> {
         let indices: BTreeSet<&str> = indices.into_iter().collect();
         // Most of the work, while writes still go on.
         for index in &indices {
@@ -2077,6 +2121,7 @@ impl AppState {
         }
         let catalog = self.catalog.lock().expect("catalog lock");
         let mut gates = Vec::with_capacity(indices.len());
+        let mut drained = Vec::new();
         for index in indices {
             let Some(writer) = self.writer_of(index) else {
                 continue;
@@ -2084,6 +2129,18 @@ impl AppState {
             gates.push(writer.enter_exclusive());
             self.log_deferred(index, self.publish_pending(index));
             writer.deactivate();
+            if commits {
+                drained.push((index, writer));
+            }
+        }
+        // A commit may take long to prepare. The gates keep its indices as they
+        // are, so the others may come and go meanwhile.
+        let mut catalog = Some(catalog);
+        if !drained.is_empty() {
+            catalog = None;
+            for (index, writer) in drained {
+                self.prepare_id_maps_for_commit(index, &writer);
+            }
         }
         let store = self.publish_lock();
         drop(catalog);
@@ -2098,7 +2155,7 @@ impl AppState {
     /// waits for, it waits for before writes are held up.
     pub(super) fn commit_write(&self, index: &str) -> AdminWrite<'_> {
         let hold = self.settle_for_commit(index);
-        let mut write = self.admin_write([index]);
+        let mut write = self.exclusive_write([index], true);
         write._holds.extend(hold);
         write
     }
@@ -2240,8 +2297,10 @@ impl InMemoryIndex {
             let mut sealed = seal(frozen, self.index.generation_seal_params());
             writer.replay(std::mem::take(&mut sealed.ops));
             let pinned = *self.pinned_layers.get_mut();
-            let compacted = compact_layers(&self.published_layers, pinned, &sealed.layer);
-            self.install_generation(sealed, compacted);
+            let layers = join_layers(&self.published_layers, pinned, &sealed.layer);
+            let mut prefixes = sealed.plan_prefix_join(self);
+            sealed.build_prefix_join(&mut prefixes);
+            self.install_generation(sealed, &layers, prefixes);
         }
         writer.lock_frozen().published_below = self.generation_ordinal;
         writer.rebase(self.id_base(), self.generation_ordinal);
@@ -2324,10 +2383,7 @@ impl InMemoryIndex {
     }
 
     /// Run `read` on the id maps with the pending generation on top.
-    pub(super) fn realtime<R>(
-        &self,
-        read: impl FnOnce(id_layers::LayeredIdMap<'_, DenseIdMaps>) -> R,
-    ) -> R {
+    pub(super) fn realtime<R>(&self, read: impl FnOnce(id_layers::LayeredIdMap<'_>) -> R) -> R {
         let seq = self.writer.lock_seq();
         let current = seq.active.as_ref().map(|active| &active.builder);
         let mut dead = id_layers::DeadBits::clone(&self.dead);
@@ -2377,6 +2433,7 @@ pub(crate) enum PausePoint {
     Publish,
     MergeBuild,
     MergeInstall,
+    FoldInstall,
 }
 
 #[cfg(test)]

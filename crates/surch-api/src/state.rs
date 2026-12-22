@@ -14,6 +14,7 @@ use serde_json::Value;
 use surch_index::{
     document_index::{
         batch::{AnalyzedBatch, NOT_INSERTED},
+        prefix_layers::PrefixJoin,
         DocumentIndex, MergeError, SegmentPostingsAdvance, SegmentPostingsCursor,
         SegmentedPostings, SegmentedPostingsError,
     },
@@ -1742,102 +1743,6 @@ fn parse_source_blob_profiled(
     (source, profile)
 }
 
-/// C1 fix (design doc `docs/paper/design-segments-pic-borne-2026-07-05.md`
-/// §C1): merge-joins `old` (an already-built `fst::Map`, sorted by
-/// construction) with `new_entries` (sorted ascending by uid bytes by the
-/// caller) into ONE fresh FST, without re-collecting or re-inserting any
-/// key `old` already carries. Used by
-/// [`InMemoryIndex::densify_append_only`] so a budget-triggered
-/// incremental densify does not have to re-materialize every HISTORICAL
-/// uid on every call (which [`InMemoryIndex::densify_full`]'s
-/// from-scratch rebuild does — an `Arc::from(uid)` heap allocation PER
-/// already-densified doc, PER call, and the cost this incremental path
-/// exists to avoid).
-///
-/// The two key sets are DISJOINT by construction, which is what makes a
-/// plain merge-join (as opposed to `fst::map::OpBuilder::union`, built
-/// for possibly-overlapping sources) correct here:
-/// `upsert_document_deferred` only mints a fresh `doc_id` — and therefore
-/// only ever adds an uid to `new_entries` — when `resolve_uid` found
-/// NOTHING live for that uid. The one case where the SAME uid text could
-/// legitimately reappear (delete-then-reinsert) always tombstones the old
-/// `doc_id` into `deleted_since_dense` first (see
-/// `delete_document_deferred`), which is exactly the condition
-/// [`InMemoryIndex::densify`]'s interference check routes to
-/// `densify_full` instead — so by the time this function runs, `old`
-/// cannot contain any uid also present in `new_entries`.
-///
-/// `fst::MapBuilder::memory()` is used here (not the streaming-to-file
-/// trick applied to `merge_term_dictionaries` in `surch-index`): the
-/// id-maps FST covers far fewer distinct bytes than a multi-field term
-/// dictionary — one key per doc, heavily prefix-shared on the INSEE
-/// corpus's sequential-looking uids (tens of MiB at 28,9M, see the design
-/// doc's §C1 diagnostic table) — and this can run far more often (once
-/// per budget tranche) than the rare large tiered merge. A future pass
-/// can stream this one too if a concrete corpus proves the memory
-/// transient matters.
-/// Streaming merge-join of the old forward FST with a sorted tranche of
-/// newly minted `(uid, doc_id)` entries, dropping any old entry whose
-/// `doc_id` is in `deleted` and replacing any old entry whose key matches a
-/// new entry (upsert join).
-fn merge_forward_fst(
-    old: Option<&Map<Vec<u8>>>,
-    new_entries: &[(Arc<str>, u32)],
-    deleted: &HashSet<u32>,
-) -> Option<Map<Vec<u8>>> {
-    if new_entries.is_empty() && old.is_none() {
-        return None;
-    }
-    let mut builder = MapBuilder::memory();
-    let mut next_new = 0usize;
-    let mut emitted = 0usize;
-    if let Some(old_map) = old {
-        let mut stream = old_map.stream();
-        while let Some((key, value)) = stream.next() {
-            while next_new < new_entries.len() && new_entries[next_new].0.as_bytes() < key {
-                let (uid, doc_id) = &new_entries[next_new];
-                builder
-                    .insert(uid.as_bytes(), u64::from(*doc_id))
-                    .expect("new_entries sorted ascending");
-                emitted += 1;
-                next_new += 1;
-            }
-            if next_new < new_entries.len() && new_entries[next_new].0.as_bytes() == key {
-                debug_assert!(
-                    deleted.contains(&(value as u32)),
-                    "overwritten old doc_id must be marked in deleted_since_dense"
-                );
-                let (uid, doc_id) = &new_entries[next_new];
-                builder
-                    .insert(uid.as_bytes(), u64::from(*doc_id))
-                    .expect("upsert key emitted in ascending order");
-                emitted += 1;
-                next_new += 1;
-                continue;
-            }
-            if !deleted.contains(&(value as u32)) {
-                builder
-                    .insert(key, value)
-                    .expect("fst::Map::stream re-emits its own keys in strictly ascending order");
-                emitted += 1;
-            }
-        }
-    }
-    for (uid, doc_id) in &new_entries[next_new..] {
-        builder
-            .insert(uid.as_bytes(), u64::from(*doc_id))
-            .expect("new_entries sorted ascending by the caller");
-        emitted += 1;
-    }
-    if emitted == 0 {
-        return None;
-    }
-    let bytes = builder
-        .into_inner()
-        .expect("fst::MapBuilder memory writer never fails I/O");
-    Some(Map::new(bytes).expect("fst::Map from valid MapBuilder bytes"))
-}
-
 use surch_search::scoring::{bm25_score, Bm25Config, Bm25TermScorer};
 use surch_search::topk::MinCompetitiveScore;
 
@@ -1855,9 +1760,9 @@ mod write_history;
 pub(crate) use write_history::set_test_now_ms;
 pub use write_history::DocumentRevision;
 use write_history::WriteHistory;
-/// Layered id maps (`IdLayer` / `LayeredIdMap` / dead bits). The tiered
-/// forward FST they carry is not used before M4b, hence `dead_code`.
-#[allow(dead_code)]
+#[path = "state_fold_lane.rs"]
+mod fold_lane;
+/// Layered id maps (`IdLayer` / `LayeredIdMap` / dead bits).
 #[path = "state_id_layers.rs"]
 mod id_layers;
 #[path = "state_index_writer.rs"]
@@ -1866,19 +1771,70 @@ mod index_writer;
 mod merge_lane;
 
 /// Throwaway M0 spike hooks (`ingest_spike` binary only).
-/// Zero production behaviour change: only forwards to `merge_forward_fst`,
-/// `SourceStore`, and `WriteHistory`.
+/// Zero production behaviour change: only forwards to `SourceStore` and
+/// `WriteHistory`.
 #[doc(hidden)]
 pub mod spike_hooks {
     use super::*;
 
-    /// Forward directly to the production `merge_forward_fst` function.
+    /// The forward map rebuild M0 measured: one map rewritten whole for each
+    /// tranche. Production folds into tiers instead.
     pub fn merge_forward_fst(
         old: Option<&Map<Vec<u8>>>,
         new_entries: &[(Arc<str>, u32)],
         deleted: &HashSet<u32>,
     ) -> Option<Map<Vec<u8>>> {
-        super::merge_forward_fst(old, new_entries, deleted)
+        if new_entries.is_empty() && old.is_none() {
+            return None;
+        }
+        let mut builder = MapBuilder::memory();
+        let mut next_new = 0usize;
+        let mut emitted = 0usize;
+        if let Some(old_map) = old {
+            let mut stream = old_map.stream();
+            while let Some((key, value)) = stream.next() {
+                while next_new < new_entries.len() && new_entries[next_new].0.as_bytes() < key {
+                    let (uid, doc_id) = &new_entries[next_new];
+                    builder
+                        .insert(uid.as_bytes(), u64::from(*doc_id))
+                        .expect("new_entries sorted ascending");
+                    emitted += 1;
+                    next_new += 1;
+                }
+                if next_new < new_entries.len() && new_entries[next_new].0.as_bytes() == key {
+                    debug_assert!(
+                        deleted.contains(&(value as u32)),
+                        "overwritten old doc_id must be marked in deleted_since_dense"
+                    );
+                    let (uid, doc_id) = &new_entries[next_new];
+                    builder
+                        .insert(uid.as_bytes(), u64::from(*doc_id))
+                        .expect("upsert key emitted in ascending order");
+                    emitted += 1;
+                    next_new += 1;
+                    continue;
+                }
+                if !deleted.contains(&(value as u32)) {
+                    builder.insert(key, value).expect(
+                        "fst::Map::stream re-emits its own keys in strictly ascending order",
+                    );
+                    emitted += 1;
+                }
+            }
+        }
+        for (uid, doc_id) in &new_entries[next_new..] {
+            builder
+                .insert(uid.as_bytes(), u64::from(*doc_id))
+                .expect("new_entries sorted ascending by the caller");
+            emitted += 1;
+        }
+        if emitted == 0 {
+            return None;
+        }
+        let bytes = builder
+            .into_inner()
+            .expect("fst::MapBuilder memory writer never fails I/O");
+        Some(Map::new(bytes).expect("fst::Map from valid MapBuilder bytes"))
     }
 
     /// Thin wrapper over the production `SourceStore`.
@@ -2166,6 +2122,11 @@ static PUBLISH_HOLDS: HoldStats = HoldStats::new();
 static PUBLISH_SEALS: HoldStats = HoldStats::new();
 static PUBLISH_REPLAYS: HoldStats = HoldStats::new();
 static PUBLISH_DENSIFIES: HoldStats = HoldStats::new();
+/// Folds of id layers off the store lock, and their installs under it.
+static FOLD_BUILDS: HoldStats = HoldStats::new();
+static FOLD_INSTALLS: HoldStats = HoldStats::new();
+/// Merges of forward maps, off the store lock.
+static TIER_MERGES: HoldStats = HoldStats::new();
 /// Segment merges: the build holds no lock, the install holds the store.
 static MERGE_BUILDS: HoldStats = HoldStats::new();
 static MERGE_INSTALLS: HoldStats = HoldStats::new();
@@ -2253,6 +2214,9 @@ pub struct BulkPerfCounters {
     pub merge_builds: HoldSnapshot,
     pub merge_installs: HoldSnapshot,
     pub publish_densifies: HoldSnapshot,
+    pub fold_builds: HoldSnapshot,
+    pub fold_installs: HoldSnapshot,
+    pub tier_merges: HoldSnapshot,
 }
 
 /// One consistent reading of the metrics [`refresh_memory_gauges`] sets.
@@ -2550,18 +2514,22 @@ fn pack_source_blob(blob: &SourceBlob) -> u64 {
 /// INCHANGES : `Vec<T>` deref vers `&[T]`, `.len()`/`.get()`/l'indexation
 /// se comportent identiquement (bornes sur la longueur LOGIQUE, jamais la
 /// capacite).
-#[derive(Debug, Default)]
+///
+/// Lot M4b : `forward` est une pile de FST immuables, une par repli, et les
+/// tables par `doc_id` une suite de chunks immuables ([`fold_lane`]). Un
+/// repli n'y touche rien de ce qui existe ; cloner la structure ne copie que
+/// ces listes d'`Arc`.
+#[derive(Clone, Debug, Default)]
 struct DenseIdMaps {
     /// Shared with the sequencer, which resolves ids off the store lock.
-    forward: Option<Arc<Map<Vec<u8>>>>,
-    // An append while pinned freezes just the old tail. Keep a flat
-    // directory so subsequent generations never retain older forward FSTs.
+    forward: fold_lane::ForwardTiers,
+    /// Every chunk but the newest, oldest first.
     frozen: Vec<Arc<IdChunk>>,
     tail: Arc<IdChunk>,
     /// Memory lot M4: set on a reopened index under `SURCH_IDMAP_DISK=1`;
     /// the four heap tables above are then empty and every accessor reads
     /// the persisted file.
-    disk: Option<IdMapRegions>,
+    disk: Option<Arc<IdMapRegions>>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -2573,44 +2541,6 @@ struct IdChunk {
 }
 
 impl DenseIdMaps {
-    fn compact_scroll_chunks(&mut self) {
-        // A released base can contain hundreds of MiB. Keep it as a
-        // read-only chunk. Only coalesce a small contiguous private suffix
-        // per refresh, including bytes a Vec growth could relocate.
-        let mut start = surch_index::document_index::scroll_tail_start(&self.frozen);
-        if self.frozen.len() <= surch_index::document_index::MAX_SCROLL_LAYERS {
-            let bytes = |c: &IdChunk| {
-                c.documents.capacity() * 8
-                    + c.reverse_offsets.capacity() * 4
-                    + c.reverse_uids.capacity()
-            };
-            let mut total = bytes(&self.tail);
-            for i in (start..self.frozen.len()).rev() {
-                total += bytes(&self.frozen[i]);
-                if total > 64 * 1024 {
-                    start = i + 1;
-                    break;
-                }
-            }
-        }
-        if start == self.frozen.len() {
-            return;
-        }
-        let mut chunks = self.frozen.drain(start..);
-        let mut merged = chunks.next().unwrap();
-        let target = Arc::make_mut(&mut merged);
-        for chunk in chunks.chain(std::iter::once(std::mem::take(&mut self.tail))) {
-            debug_assert_eq!(target.start + target.documents.len() as u32, chunk.start);
-            let offset = target.reverse_uids.len() as u32;
-            target
-                .reverse_offsets
-                .extend(chunk.reverse_offsets.iter().skip(1).map(|n| offset + n));
-            target.reverse_uids.extend_from_slice(&chunk.reverse_uids);
-            target.documents.extend_from_slice(&chunk.documents);
-        }
-        self.tail = merged;
-    }
-
     fn chunks(&self) -> impl Iterator<Item = &IdChunk> {
         self.frozen
             .iter()
@@ -2688,11 +2618,13 @@ impl DenseIdMaps {
     /// suppressions posterieures — voir [`InMemoryIndex::resolve_uid`]
     /// pour la resolution complete (dirty + tombstones + dense).
     fn forward_get(&self, uid: &str) -> Option<u32> {
-        let forward = match &self.disk {
-            Some(disk) => disk.forward()?,
-            None => self.forward.as_deref()?,
-        };
-        forward.get(uid.as_bytes()).map(|value| value as u32)
+        match &self.disk {
+            Some(disk) => {
+                let doc_id = disk.forward()?.get(uid.as_bytes())?;
+                Some(doc_id as u32)
+            }
+            None => self.forward.get(uid),
+        }
     }
 
     /// Review P0: whether `doc_id` has a public uid, without I/O on disk.
@@ -2714,7 +2646,7 @@ impl DenseIdMaps {
     /// Memory lot M4: heap tables read back from disk replace the regions.
     fn install(&mut self, (forward, reverse_uids, reverse_offsets, documents): HeapIdMaps) {
         self.disk = None;
-        self.forward = forward.map(Arc::new);
+        self.forward = fold_lane::ForwardTiers::from_map(forward);
         self.frozen.clear();
         self.tail = Arc::new(IdChunk {
             start: 0,
@@ -3060,7 +2992,7 @@ fn decode_id_maps_in_heap(
     let slots_ok = documents.iter().all(|&packed| slot_in_bounds(packed));
     Ok(DecodedIdMaps {
         maps: DenseIdMaps {
-            forward: forward.map(Arc::new),
+            forward: fold_lane::ForwardTiers::from_map(forward),
             frozen: vec![],
             tail: Arc::new(IdChunk {
                 start: 0,
@@ -3168,7 +3100,7 @@ fn decode_id_maps_on_disk(
         .map_err(|error| PersistError::io(ids_path, error))?;
     Ok(DecodedIdMaps {
         maps: DenseIdMaps {
-            disk: Some(IdMapRegions {
+            disk: Some(Arc::new(IdMapRegions {
                 file,
                 path: ids_path.to_path_buf(),
                 doc_slots: u32::try_from(doc_slots).unwrap_or(u32::MAX),
@@ -3181,7 +3113,7 @@ fn decode_id_maps_on_disk(
                 uid_present,
                 slot_present,
                 forward: std::sync::OnceLock::new(),
-            }),
+            })),
             ..DenseIdMaps::default()
         },
         shape_ok,
@@ -3749,12 +3681,18 @@ struct InMemoryIndex {
     /// How many of `published_layers` a scroll has pinned. They are not merged
     /// with later ones: the scroll would keep the replaced copy in memory.
     pinned_layers: std::sync::atomic::AtomicUsize,
+    /// What the open scrolls read.
+    scroll_pins: fold_lane::ScrollPins,
+    /// In the view of a scroll: keeps what it reads as it is.
+    _scroll_pin: Option<Arc<fold_lane::ScrollPin>>,
     /// Every generation below this one is folded into `dense`.
     folded_below: u64,
-    /// Documents superseded or deleted by a published generation. Cleared
-    /// below the dense boundary at each densify, once the holes are encoded
-    /// in the dense slots. Behind an `Arc` so scroll views snapshot it by COW
-    /// (`Arc::make_mut` copies only when shared).
+    /// Moves with every change of `dense` and `published_layers`.
+    id_maps_version: u64,
+    /// Documents superseded or deleted by a published generation. Cleared by
+    /// each commit, once the holes are encoded in the dense slots. Behind an
+    /// `Arc` so scroll views snapshot it by COW (`Arc::make_mut` copies only
+    /// when shared).
     dead: Arc<id_layers::DeadBits>,
     /// Ordinal of the next generation to publish.
     generation_ordinal: u64,
@@ -4124,7 +4062,10 @@ impl InMemoryIndex {
             dense: Arc::default(),
             published_layers: Vec::new(),
             pinned_layers: std::sync::atomic::AtomicUsize::new(0),
+            scroll_pins: Default::default(),
+            _scroll_pin: None,
             folded_below: 0,
+            id_maps_version: 0,
             dead: Arc::default(),
             generation_ordinal: 0,
             live_count,
@@ -4154,7 +4095,7 @@ impl InMemoryIndex {
     /// The lookup over the dense base, the published layers and the `dead`
     /// bits: the resolution path of every reader of the published view. Never
     /// read `dense` directly.
-    fn layered(&self) -> id_layers::LayeredIdMap<'_, DenseIdMaps> {
+    fn layered(&self) -> id_layers::LayeredIdMap<'_> {
         id_layers::LayeredIdMap {
             dense: &self.dense,
             layers: &self.published_layers,
@@ -4236,16 +4177,12 @@ impl InMemoryIndex {
                 + chunk.reverse_uids.capacity();
             parts.push((Arc::as_ptr(chunk) as usize, bytes as u64));
         }
-        let forward = self
-            .dense
-            .forward
-            .as_ref()
-            .map_or(0, |m| m.as_fst().as_bytes().len() as u64);
+        parts.extend(self.dense.forward.allocations());
         let disk = self.dense.disk.as_ref().map_or(0, |d| {
             d.forward_at.map_or(0, |(_, len)| len)
                 + (d.uid_present.capacity() + d.slot_present.capacity()) as u64 * 8
         });
-        parts.push((Arc::as_ptr(&self.dense) as usize, forward + disk));
+        parts.push((Arc::as_ptr(&self.dense) as usize, disk));
         for chunk in &self.source_store.blocks.chunks {
             parts.push((Arc::as_ptr(chunk) as usize, chunk.capacity() as u64 * 8));
         }
@@ -4290,7 +4227,10 @@ impl InMemoryIndex {
             dense: self.dense.clone(),
             published_layers: self.published_layers.clone(),
             pinned_layers: std::sync::atomic::AtomicUsize::new(0),
+            scroll_pins: Default::default(),
+            _scroll_pin: Some(self.scroll_pins.pin(self)),
             folded_below: self.folded_below,
+            id_maps_version: self.id_maps_version,
             dead: self.dead.clone(),
             generation_ordinal: self.generation_ordinal,
             live_count: self.live_count,
@@ -4408,15 +4348,16 @@ impl InMemoryIndex {
         );
     }
 
-    /// Install a sealed generation: its segment, its id layer (joined to the
-    /// small layers before it, `compacted`), the deaths it caused in older
-    /// segments, and the counters it leaves. The new version of a document and
-    /// the death of its predecessor become searchable in this one section.
-    /// The merges it makes due are left to the caller.
+    /// Install a sealed generation: its segment, its id and prefix layers (each
+    /// joined to the small ones before it, unless those are gone), the deaths
+    /// it caused in older segments, and the counters it leaves. The new version
+    /// of a document and the death of its predecessor become searchable in this
+    /// one section. The merges and folds it makes due are left to the caller.
     fn install_generation(
         &mut self,
         sealed: index_writer::SealedWrites,
-        (kept_layers, layer): (usize, Arc<id_layers::IdLayer>),
+        layers: &index_writer::LayerJoin,
+        prefixes: PrefixJoin,
     ) {
         let started = Instant::now();
         let index_writer::SealedWrites {
@@ -4430,7 +4371,7 @@ impl InMemoryIndex {
         if let Some(segment) = segment {
             let index = Arc::make_mut(&mut self.index);
             index.seal_trailing_segment_doc_count();
-            index.install_sealed_segment(&segment);
+            index.install_joined_segment(&segment, prefixes);
             index.push_empty_active_segment(own_layer.doc_end);
         }
         let older: Vec<u32> = own_layer
@@ -4448,10 +4389,21 @@ impl InMemoryIndex {
         if !own_layer.tombstones.is_empty() {
             Arc::make_mut(&mut self.dead).extend_from_slice(&own_layer.tombstones);
         }
-        self.published_layers.truncate(kept_layers);
-        let pinned = self.pinned_layers.get_mut();
-        *pinned = (*pinned).min(kept_layers);
-        self.published_layers.push(layer);
+        let kept = self.published_layers.len();
+        let kept = kept.checked_sub(layers.replaced.len()).filter(|&kept| {
+            let last = self.published_layers[kept..].iter();
+            last.zip(&layers.replaced)
+                .all(|(last, replaced)| Arc::ptr_eq(last, replaced))
+        });
+        if let Some(kept) = kept {
+            self.published_layers.truncate(kept);
+            self.published_layers.push(Arc::clone(&layers.joined));
+            let pinned = self.pinned_layers.get_mut();
+            *pinned = (*pinned).min(kept);
+        } else {
+            self.published_layers.push(Arc::clone(&own_layer));
+        }
+        self.id_maps_version += 1;
         if !self.value_kinds.includes(&value_kinds) {
             Arc::make_mut(&mut self.value_kinds).union(&value_kinds);
         }
@@ -4469,7 +4421,12 @@ impl InMemoryIndex {
     /// index. A failure arms `MergeRetry`, fail-closed at persist; the
     /// published state stays consistent either way.
     fn merge_in_place(&mut self) -> Result<(), RefreshError> {
-        Ok(Arc::make_mut(&mut self.index).merge_on_publish()?)
+        let index = Arc::make_mut(&mut self.index);
+        if let Some(plan) = index.plan_prefix_merge() {
+            let merged = plan.build(&std::sync::atomic::AtomicBool::new(false));
+            index.install_prefix_merge(&plan, merged.expect("never cancelled"));
+        }
+        Ok(index.merge_on_publish()?)
     }
 
     /// What the sequencer needs of the published id maps.
@@ -4478,6 +4435,7 @@ impl InMemoryIndex {
             forward: self.dense.forward.clone(),
             folded_below: self.folded_below,
             layers: self.published_layers.clone(),
+            version: self.id_maps_version,
         }
     }
 
@@ -4497,55 +4455,6 @@ impl InMemoryIndex {
             DensifyBudgetOverride::UseEnv => densify_budget_docs(),
             DensifyBudgetOverride::Forced(budget) => budget,
         }
-    }
-
-    /// C1 fix: if the id-maps overlay (everything inserted since the
-    /// last [`Self::densify`]) has grown past the configured budget,
-    /// drain it NOW via the incremental append-only fast path instead of
-    /// waiting for the next explicit `_refresh`. Call this ONCE PER BULK
-    /// CHUNK (mirrors `DocumentIndex::maybe_flush_by_budget`'s own
-    /// contract) — never from `rebuild_index()`'s replay path.
-    ///
-    /// `next_doc_id - dense.doc_count()` is used as the overlay-size
-    /// proxy rather than re-deriving the byte estimate
-    /// `AppState::index_state_memory_bytes` computes: for the append-only
-    /// hot path this function targets, every doc_id in that range holds
-    /// exactly one `forward_dirty`/`reverse_dirty`/`documents_dirty`
-    /// entry, so a doc-count budget is a simple, cheap, and accurate
-    /// enough trigger. At ~140-150 bytes/doc across the three overlays, a
-    /// budget of a few hundred thousand to ~1-2M docs keeps the OVERLAY
-    /// itself in the tens to low hundreds of MiB — nowhere near the ~5+
-    /// GiB measured for the whole 28,9M corpus with no periodic trigger
-    /// at all (the design doc's §C1 diagnostic, the DOMINANT transient).
-    /// The dense buffers `densify_append_only` extends can still spike
-    /// higher on the rare tranche that crosses one of `Vec`'s own growth
-    /// thresholds (an amortized, not per-tranche, cost — see that
-    /// method's doc comment) — smaller and far less frequent than the
-    /// overlay problem this budget exists to bound, but not literally
-    /// zero.
-    fn maybe_densify_by_budget(&mut self) -> Result<(), RefreshError> {
-        let Some(budget) = self.resolved_densify_budget_docs() else {
-            return Ok(());
-        };
-        // Lot M2: only PUBLISHED layers are foldable; the unpublished
-        // generation's span is bounded by the flush-budget rotation
-        // instead. Fold once the published lag crosses the budget.
-        let published_end = self
-            .published_layers
-            .last()
-            .map_or(self.dense.doc_count(), |layer| layer.doc_end);
-        let overlay_docs = u64::from(published_end - self.dense.doc_count());
-        if overlay_docs < budget {
-            return Ok(());
-        }
-        let densify_started = Instant::now();
-        let result = self.densify();
-        DENSIFY_FIRINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        DENSIFY_NS.fetch_add(
-            densify_started.elapsed().as_nanos() as u64,
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        result
     }
 
     /// Track A `wp-a-perf-followups.md` Lot 1.5: free the in-memory
@@ -4572,8 +4481,9 @@ impl InMemoryIndex {
             );
             return Ok(());
         }
-        // Fold every published id layer into the dense base. The published
-        // index is clean throughout: there is no builder left to
+        // Fold every published id layer into the dense base. A commit did it
+        // before it locked the store: only the dead slots are left. The
+        // published index is clean throughout: there is no builder left to
         // materialize or drop.
         self.densify()?;
         // Merges ran before the store was locked. A faulted sealed segment
@@ -4583,10 +4493,6 @@ impl InMemoryIndex {
             return Err(error.clone().into());
         }
         self.scroll_generation = Arc::default();
-        if let Some(dense) = Arc::get_mut(&mut self.dense) {
-            dense.compact_scroll_chunks();
-        }
-        Arc::make_mut(&mut self.index).compact_scroll_prefixes();
         self.terms_finalized = true;
         // P1 mmap M1 + Option B se neutralisent : Option B compressait
         // OnDisk -> Compressed(Arc<[u8]>) en RAM, ce qui rapatriait les
@@ -4597,58 +4503,10 @@ impl InMemoryIndex {
         Ok(())
     }
 
-    /// Lot C `C2` : fusionne les 4 overlays mutables
-    /// (`forward_dirty`/`reverse_dirty`/`documents_dirty`/
-    /// `deleted_since_dense`) dans un `DenseIdMaps` frais, puis vide les
-    /// overlays. Appelee par [`Self::finalize_terms_for_refresh`] (le
-    /// `_refresh` explicite) ET, si `SURCH_DENSIFY_BUDGET_DOCS` est
-    /// configure, par [`Self::maybe_densify_by_budget`] (mi-bulk, par
-    /// tranche) — le "builder" des id maps est ces 4 champs, exactement
-    /// comme `postings_builder` est le builder du dictionnaire de termes.
-    ///
-    /// C1 fix (design doc `docs/paper/design-segments-pic-borne-2026-07-05.md`
-    /// §C1) : diagnostic chiffre — dans le flux bench "gros bulk puis UN
-    /// SEUL `_refresh` final" (le cas 28,9M@8g mesure), cette fonction ne
-    /// tournait qu'UNE fois, avec un overlay ayant accumule TOUT le
-    /// corpus (aucun autre point ne draine `forward_dirty`/
-    /// `reverse_dirty`/`documents_dirty` avant un `_refresh` explicite).
-    /// A 28,9M docs, la formule deja utilisee par
-    /// `AppState::index_state_memory_bytes` (`HASH_ENTRY_OVERHEAD` = 48
-    /// o + en-tete `Arc` 16 o + octets uid ~7,6 o/doc pour
-    /// `forward_dirty` ; 48+4 o pour `reverse_dirty` ; 48+4+
-    /// `size_of::<Option<SourceBlob>>()`~24 o pour `documents_dirty`)
-    /// chiffre l'overlay a lui seul a **~5,4 GiB** (1,93 `forward_dirty`
-    /// plus 1,40 `reverse_dirty` plus 2,05 `documents_dirty`), CONTRE
-    /// (revue independante, cf. design doc §C1 fix) **~2,4 GiB** pour le
-    /// pic reel de `densify_full` (le doublement ancien+nouveau `dense` —
-    /// quasi vide au tout premier refresh — PLUS le scratch `live_uids`
-    /// ~700 Mo PLUS ~28,9M reallocations `Arc::from(uid)` neuves ~680 Mo
-    /// PLUS le nouveau `documents` ~700 Mo ; la premiere estimation de ce
-    /// commentaire, ~1-1,3 GiB, ne comptait que le doublement de `dense`
-    /// seul et etait optimiste). **L'overlay domine toujours** (~2x, pas
-    /// ~4x comme initialement estime) : c'est lui qui transforme un
-    /// refresh en pic O(corpus) au lieu de O(tranche), pas la
-    /// double-detention seule — mais l'un ET l'autre restent bornes par
-    /// ce fix.
-    ///
-    /// Fix retenu : densifier PAR TRANCHES plutot qu'une seule fois —
-    /// [`Self::maybe_densify_by_budget`] declenche cette methode des que
-    /// l'overlay depasse un budget de doc-count configurable. Le chemin
-    /// rapide [`Self::densify_append_only`] ne retraite QUE la tranche
-    /// neuve (append aux buffers `reverse_uids`/`reverse_offsets`/
-    /// `documents`, fusion streaming du FST via [`merge_forward_fst`]) —
-    /// cout AMORTI O(tranche) sur l'ensemble du bulk (voir son commentaire
-    /// pour la nuance : une reallocation `Vec` occasionnelle, rare, coute
-    /// encore O(taille courante), mais PAS a chaque tranche comme un
-    /// rescan complet le ferait — un rescan complet a chaque tranche
-    /// re-allouerait un `Arc<str>` par UID DEJA densifie a CHAQUE appel,
-    /// un cout cumulatif O(N²/tranche) inacceptable, c'est pour ca que ce
-    /// chemin existe). Valide uniquement quand rien dans l'overlay ne
-    /// touche un `doc_id` DEJA densifie (voir le detecteur d'interference
-    /// ci-dessous). Sinon (update/delete contre un vieux doc — plus rare,
-    /// plus petit en pratique), on retombe sur [`Self::densify_full`],
-    /// l'algorithme EXISTANT (from-scratch, correct et inchange pour ce
-    /// cas).
+    /// Fold every published layer and write the deaths in the dense slots, on
+    /// this thread: what a commit does under the store lock, once the lanes
+    /// left it next to nothing ([`fold_lane`]), and what the caller that owns
+    /// an index does. A failed fold leaves the maps as they were.
     fn densify(&mut self) -> Result<(), RefreshError> {
         let started = Instant::now();
         let result = self.try_densify();
@@ -4667,252 +4525,18 @@ impl InMemoryIndex {
         // documents existent. Idempotent et O(bloc courant) : sans effet
         // quand le tampon est vide, donc pose AVANT le retour anticipe.
         self.writer.source_mut().flush_pending_block();
-
-        // Lot M2: foldable work is the published layer stack above the
-        // dense boundary, plus dead-bit slot zeroing below it. The
-        // current (unpublished) generation is never folded here —
-        // `finalize_terms_for_refresh` publishes it first.
-        let boundary = self.dense.doc_count();
-        let published_end = self
-            .published_layers
-            .last()
-            .map_or(boundary, |layer| layer.doc_end);
-        let has_dead_below_boundary = self
-            .dead
-            .iter()
-            .next()
-            .is_some_and(|doc_id| doc_id < boundary);
-        if self.published_layers.is_empty() && !has_dead_below_boundary {
-            // Rien de neuf depuis le dernier densify (ex: deux
-            // `_refresh` consecutifs sans ecriture) — `self.dense` est
-            // deja a jour, evite un rescan O(doc_count) inutile.
+        if self.published_layers.is_empty() && self.dead.is_empty() {
             return Ok(());
         }
-        // Memory lot M4: both densify paths rebuild heap tables (normally
-        // already done before the write lock, see
-        // `AppState::bring_id_maps_to_heap`); the epoch moves after.
-        if let Some(dense) = Arc::get_mut(&mut self.dense) {
-            dense.materialize()?;
-        } else if let Some(disk) = &self.dense.disk {
-            let heap = disk
-                .to_heap()
-                .map_err(|error| PersistError::io(&disk.path, error))?;
-            let mut dense = DenseIdMaps::default();
-            dense.install(heap);
-            self.dense = Arc::new(dense);
+        // Memory lot M4: folds need heap tables (normally there before the
+        // write lock, see `AppState::bring_id_maps_to_heap`).
+        Arc::make_mut(&mut self.dense).materialize()?;
+        self.fold_in_place()?;
+        // Every layer is folded: the slots can now say alone what is dead.
+        if Arc::make_mut(&mut self.dense).empty_dead_slots(&self.dead) {
+            self.dense_epoch += 1;
         }
-
-        let old_boundary = self.dense.doc_count();
-        // Layers tile [old_boundary, published_end) contiguously by
-        // construction (each publish freezes the next span). Validate
-        // before touching any dense buffer so a failure retains the
-        // previous maps intact.
-        let mut expected = old_boundary;
-        for layer in &self.published_layers {
-            if layer.doc_base != expected {
-                return Err(RefreshError::IdMaps);
-            }
-            expected = layer.doc_end;
-        }
-        debug_assert_eq!(expected, published_end);
-        self.fold_published_layers(old_boundary, published_end)?;
-        self.published_layers.clear();
-        *self.pinned_layers.get_mut() = 0;
-        self.folded_below = self.generation_ordinal;
-        Arc::make_mut(&mut self.dead).clear_below(published_end);
-        self.dense_epoch += 1;
-        Ok(())
-    }
-
-    /// Lot M2: fold the published layer stack `[old_boundary,
-    /// published_end)` into the dense maps — append-only tail growth
-    /// plus a streaming forward-FST merge-join, the exact algorithm
-    /// the pre-M2 `densify_append_only` ran over the overlays, now
-    /// sourced from the frozen layers and the `dead` bitset. Dead
-    /// dense slots are zeroed with chunk COW (scroll-pinned chunks
-    /// fork, amendment 5); holes in the folded range stay holes.
-    /// Validation runs before any dense buffer is taken, so an
-    /// `IdMaps` error leaves the previous maps intact.
-    fn fold_published_layers(
-        &mut self,
-        old_boundary: u32,
-        published_end: u32,
-    ) -> Result<(), RefreshError> {
-        // Validation pass: every non-dead doc id in the folded range
-        // must carry uid XOR blob consistently (create-then-delete
-        // holes carry neither and are dead by construction).
-        {
-            let mut layer_idx = 0usize;
-            for doc_id in old_boundary..published_end {
-                while layer_idx < self.published_layers.len()
-                    && self.published_layers[layer_idx].doc_end <= doc_id
-                {
-                    layer_idx += 1;
-                }
-                if self.dead.contains(doc_id) {
-                    continue;
-                }
-                let layer = self
-                    .published_layers
-                    .get(layer_idx)
-                    .filter(|layer| layer.covers(doc_id));
-                let (has_uid, has_blob) = match layer {
-                    Some(layer) => (layer.has_uid(doc_id), layer.has_blob(doc_id)),
-                    None => (false, false),
-                };
-                if has_uid != has_blob {
-                    return Err(RefreshError::IdMaps);
-                }
-            }
-        }
-
-        let new_upper = published_end;
-        let tranche_len = (new_upper - old_boundary) as usize;
-
-        // C1 fix (revue independante) : `mem::take` recupere directement le
-        // `Vec<T>` du champ (plus de `Box<[T]>`/`.into_vec()`/
-        // `.into_boxed_slice()` intermediaires) — la capacite geometrique
-        // eventuellement deja presente sur ces buffers SURVIT d'un appel
-        // au suivant, ce qui est le point : sans ca, `.reserve()`
-        // ci-dessous re-declencherait une reallocation+copie de la
-        // TOTALITE du buffer courant a CHAQUE tranche (voir le
-        // commentaire de `DenseIdMaps`).
-        //
-        // Plan 2c : `documents` est un `Vec<u64>` packe — cette copie de
-        // prefixe est desormais un simple memcpy de `u64` (8 o/slot),
-        // plus rapide que l'ancien `Vec<Option<SourceBlob>>` (24 o/slot).
-        let mut previous = None;
-        if Arc::get_mut(&mut self.dense).is_none() {
-            let mut frozen = self.dense.frozen.clone();
-            if !self.dense.tail.documents.is_empty() {
-                frozen.push(self.dense.tail.clone());
-            }
-            previous = Some(std::mem::replace(
-                &mut self.dense,
-                Arc::new(DenseIdMaps {
-                    frozen,
-                    tail: Arc::new(IdChunk {
-                        start: old_boundary,
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
-            ));
-        }
-        let dense = Arc::get_mut(&mut self.dense).expect("exclusive append buffers");
-        // Zero packed slots for tombstoned densified docs, cloning only the
-        // specific chunks that are shared with a pinned scroll reader. Stale
-        // bytes in `reverse_uids` stay unreachable because `DenseIdMaps::uid`
-        // and `IdMapRegions::has_uid` both require a live slot.
-        let dead_below: Vec<u32> = self
-            .dead
-            .iter()
-            .filter(|&doc_id| doc_id < old_boundary)
-            .collect();
-        if !dead_below.is_empty() {
-            let tail_start = dense.tail.start;
-            let split = dead_below.partition_point(|&id| id < tail_start);
-            let (dead_frozen, dead_tail) = dead_below.split_at(split);
-            if !dead_frozen.is_empty() {
-                let mut i = 0usize;
-                let mut fi = 0usize;
-                while i < dead_frozen.len() {
-                    let id = dead_frozen[i];
-                    debug_assert!(id < old_boundary);
-                    while fi + 1 < dense.frozen.len() && dense.frozen[fi + 1].start <= id {
-                        fi += 1;
-                    }
-                    let chunk = Arc::make_mut(&mut dense.frozen[fi]);
-                    let chunk_end = chunk.start + chunk.documents.len() as u32;
-                    while i < dead_frozen.len() && dead_frozen[i] < chunk_end {
-                        chunk.documents[(dead_frozen[i] - chunk.start) as usize] = 0;
-                        i += 1;
-                    }
-                }
-            }
-            if !dead_tail.is_empty() {
-                let tail = Arc::make_mut(&mut dense.tail);
-                for &old_id in dead_tail {
-                    debug_assert!(old_id < old_boundary);
-                    tail.documents[(old_id - tail_start) as usize] = 0;
-                }
-            }
-        }
-        let tail = Arc::make_mut(&mut dense.tail);
-        let mut documents = std::mem::take(&mut tail.documents);
-        documents.reserve(tranche_len);
-
-        let mut reverse_uids = std::mem::take(&mut tail.reverse_uids);
-        let mut reverse_offsets = std::mem::take(&mut tail.reverse_offsets);
-        if reverse_offsets.is_empty() {
-            // Bootstrap: le tout premier densify (dense encore `Default`)
-            // n'a pas encore le `0` sentinelle de tete — tout appel
-            // suivant en herite via l'append ci-dessous.
-            reverse_offsets.push(0);
-        }
-        reverse_offsets.reserve(tranche_len);
-
-        let mut new_entries: Vec<(Arc<str>, u32)> = Vec::with_capacity(tranche_len);
-        let mut layer_idx = 0usize;
-        for doc_id in old_boundary..new_upper {
-            while layer_idx < self.published_layers.len()
-                && self.published_layers[layer_idx].doc_end <= doc_id
-            {
-                layer_idx += 1;
-            }
-            // Plan 2c : pack direct depuis la couche — `0` (trou) pour un
-            // doc_id mort (tombstone de la generation) ou cree PUIS
-            // supprime dans la meme fenetre.
-            if self.dead.contains(doc_id) {
-                documents.push(0);
-                reverse_offsets.push(reverse_uids.len() as u32);
-                continue;
-            }
-            let layer = self
-                .published_layers
-                .get(layer_idx)
-                .filter(|layer| layer.covers(doc_id));
-            match layer {
-                Some(layer) => {
-                    if let (Some(uid), Some(blob)) = (layer.uid(doc_id), layer.blob(doc_id)) {
-                        documents.push(pack_source_blob(blob));
-                        reverse_uids.extend_from_slice(uid.as_bytes());
-                        new_entries.push((Arc::clone(uid), doc_id));
-                    } else {
-                        documents.push(0);
-                    }
-                }
-                None => documents.push(0),
-            }
-            reverse_offsets.push(reverse_uids.len() as u32);
-        }
-        debug_assert_eq!(documents.len(), (new_upper - tail.start) as usize);
-        debug_assert_eq!(reverse_offsets.len(), documents.len() + 1);
-
-        // `merge_forward_fst` fait un merge-join : `new_entries` doit
-        // etre trie par octets d'uid (l'ordre d'insertion ci-dessus est
-        // par doc_id croissant, pas par uid) — meme tri que
-        // `densify_full`.
-        new_entries.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-        debug_assert!(
-            new_entries
-                .windows(2)
-                .all(|pair| pair[0].0.as_bytes() < pair[1].0.as_bytes()),
-            "two live doc_ids resolved to the same uid within one tranche — forward resolution invariant violated"
-        );
-
-        let old = previous
-            .as_ref()
-            .and_then(|p| p.forward.as_deref())
-            .or(dense.forward.as_deref());
-        let deleted: HashSet<u32> = self.dead.iter().collect();
-        dense.forward = merge_forward_fst(old, &new_entries, &deleted).map(Arc::new);
-        tail.reverse_uids = reverse_uids;
-        tail.reverse_offsets = reverse_offsets;
-        tail.documents = documents;
-        if dense.frozen.len() > surch_index::document_index::MAX_SCROLL_LAYERS {
-            dense.compact_scroll_chunks();
-        }
+        self.dead = Arc::default();
         Ok(())
     }
 
@@ -7690,7 +7314,7 @@ impl AppState {
             let Some(data) = store.indices.get(index) else {
                 return;
             };
-            let ids = data.dense.disk.as_ref().map(|disk| {
+            let ids = data.dense.disk.as_deref().map(|disk| {
                 let heap = disk.to_heap().unwrap_or_else(|error| {
                     panic!("{}: id maps unreadable: {error}", disk.path.display())
                 });
@@ -7785,6 +7409,9 @@ impl AppState {
             merge_builds: MERGE_BUILDS.snapshot(),
             merge_installs: MERGE_INSTALLS.snapshot(),
             publish_densifies: PUBLISH_DENSIFIES.snapshot(),
+            fold_builds: FOLD_BUILDS.snapshot(),
+            fold_installs: FOLD_INSTALLS.snapshot(),
+            tier_merges: TIER_MERGES.snapshot(),
         }
     }
 
@@ -7807,6 +7434,9 @@ impl AppState {
             &MERGE_BUILDS,
             &MERGE_INSTALLS,
             &PUBLISH_DENSIFIES,
+            &FOLD_BUILDS,
+            &FOLD_INSTALLS,
+            &TIER_MERGES,
         ] {
             stats.reset();
         }
@@ -10785,16 +10415,9 @@ impl AppState {
         let dirty_documents_bytes = layer_documents.saturating_mul(source_blob_slot);
         let documents_overhead = dense_documents_bytes.saturating_add(dirty_documents_bytes);
 
-        let dense_forward_bytes = data
-            .dense
-            .forward
-            .as_ref()
-            .map_or(0, |map| map.as_fst().as_bytes().len() as u64)
-            + data
-                .dense
-                .disk
-                .as_ref()
-                .map_or(0, IdMapRegions::forward_bytes);
+        let disk = data.dense.disk.as_deref();
+        let dense_forward_bytes =
+            data.dense.forward.bytes() + disk.map_or(0, IdMapRegions::forward_bytes);
         // Lot M2: layer forward maps carry the uid bytes (keys);
         // reverse vecs and the dead bitset are priced per slot/word.
         let forward_dirty_bytes: u64 = data
@@ -11212,12 +10835,19 @@ impl InMemoryIndex {
             ),
             None => None,
         };
+        let single = self.dense.forward.single();
+        let single = single.map_err(|error| {
+            PersistError::corrupt(std::path::Path::new("id maps"), error.to_string())
+        })?;
         let (forward, reverse_uids, reverse_offsets, documents) = match &read_back {
-            Some((forward, uids, offsets, documents)) => {
-                (forward.as_ref(), &uids[..], &offsets[..], &documents[..])
-            }
+            Some((forward, uids, offsets, documents)) => (
+                forward.as_ref().map(|map| map.as_fst().as_bytes()),
+                &uids[..],
+                &offsets[..],
+                &documents[..],
+            ),
             None => (
-                self.dense.forward.as_deref(),
+                single.as_ref().map(|tier| tier.as_bytes()),
                 &self.dense.tail.reverse_uids[..],
                 &self.dense.tail.reverse_offsets[..],
                 &self.dense.tail.documents[..],
@@ -11226,7 +10856,7 @@ impl InMemoryIndex {
         match forward {
             Some(map) => {
                 out.put_u8(1)?;
-                out.put_bytes(map.as_fst().as_bytes())?;
+                out.put_bytes(map)?;
             }
             None => out.put_u8(0)?,
         }
@@ -13827,17 +13457,14 @@ mod publication_tests {
         upsert_idx
             .finalize_terms_for_refresh()
             .expect("final densify upsert");
+        let forward = |index: &InMemoryIndex| {
+            assert_eq!(index.dense.forward.count(), 1);
+            let single = index.dense.forward.single().unwrap();
+            single.map(|tier| tier.as_bytes().to_vec())
+        };
         assert_eq!(
-            upsert_idx
-                .dense
-                .forward
-                .as_ref()
-                .map(|m| m.as_fst().as_bytes()),
-            oracle_idx
-                .dense
-                .forward
-                .as_ref()
-                .map(|m| m.as_fst().as_bytes()),
+            forward(&upsert_idx),
+            forward(&oracle_idx),
             "forward FST bytes differ after one-shot fold"
         );
         assert_eq!(
