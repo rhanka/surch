@@ -2797,7 +2797,10 @@ impl DocumentIndex {
     /// never more than zero sealed segments to consider either way.
     fn maybe_merge_after_seal(&mut self) -> MergeResult<()> {
         if self.merge_fanin_due() < 2 {
-            return self.merge_retry.as_ref().map_or(Ok(()), |retry| Err(retry.error.clone()));
+            return self
+                .merge_retry
+                .as_ref()
+                .map_or(Ok(()), |retry| Err(retry.error.clone()));
         }
         if let Some(retry) = &self.merge_retry {
             if retry.deferred() {
@@ -2878,6 +2881,11 @@ impl DocumentIndex {
     /// A failed compaction must be retried before committing a generation.
     pub fn merge_pending(&self) -> bool {
         self.merge_retry.is_some()
+    }
+
+    /// Why [`Self::merge_pending`] holds.
+    pub fn merge_failure(&self) -> Option<&MergeError> {
+        self.merge_retry.as_ref().map(|retry| &retry.error)
     }
 
     /// Plan segments S3: the longest run of ADJACENT, comparably-sized

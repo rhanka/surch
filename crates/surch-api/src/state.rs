@@ -1862,6 +1862,8 @@ use write_history::WriteHistory;
 mod id_layers;
 #[path = "state_index_writer.rs"]
 mod index_writer;
+#[path = "state_merge_lane.rs"]
+mod merge_lane;
 
 /// Throwaway M0 spike hooks (`ingest_spike` binary only).
 /// Zero production behaviour change: only forwards to `merge_forward_fst`,
@@ -2163,8 +2165,10 @@ static PUBLISH_HOLDS: HoldStats = HoldStats::new();
 /// replay come before the section and hold no store lock.
 static PUBLISH_SEALS: HoldStats = HoldStats::new();
 static PUBLISH_REPLAYS: HoldStats = HoldStats::new();
-static PUBLISH_MERGES: HoldStats = HoldStats::new();
 static PUBLISH_DENSIFIES: HoldStats = HoldStats::new();
+/// Segment merges: the build holds no lock, the install holds the store.
+static MERGE_BUILDS: HoldStats = HoldStats::new();
+static MERGE_INSTALLS: HoldStats = HoldStats::new();
 
 #[cfg(test)]
 thread_local! {
@@ -2244,7 +2248,10 @@ pub struct BulkPerfCounters {
     pub publish_holds: HoldSnapshot,
     pub publish_seals: HoldSnapshot,
     pub publish_replays: HoldSnapshot,
-    pub publish_merges: HoldSnapshot,
+    /// Segment merges, off every lock, and their installs under the store
+    /// write lock.
+    pub merge_builds: HoldSnapshot,
+    pub merge_installs: HoldSnapshot,
     pub publish_densifies: HoldSnapshot,
 }
 
@@ -4405,14 +4412,12 @@ impl InMemoryIndex {
     /// small layers before it, `compacted`), the deaths it caused in older
     /// segments, and the counters it leaves. The new version of a document and
     /// the death of its predecessor become searchable in this one section.
-    /// Then run the merge policy. A merge failure is logged and arms
-    /// `MergeRetry` (fail-closed at persist); the installed state stays
-    /// consistent either way.
+    /// The merges it makes due are left to the caller.
     fn install_generation(
         &mut self,
         sealed: index_writer::SealedWrites,
         (kept_layers, layer): (usize, Arc<id_layers::IdLayer>),
-    ) -> Result<(), RefreshError> {
+    ) {
         let started = Instant::now();
         let index_writer::SealedWrites {
             layer: own_layer,
@@ -4457,15 +4462,14 @@ impl InMemoryIndex {
         self.generation_ordinal = own_layer.generation + 1;
         self.scroll_generation = Arc::default();
         self.terms_finalized = false;
-
-        let merge_started = Instant::now();
-        let merged = Arc::make_mut(&mut self.index).merge_on_publish();
-        PUBLISH_MERGES.record(merge_started.elapsed());
         self.index.note_generation_sealed(started.elapsed());
-        merged.map_err(|error| {
-            tracing::warn!(%error, "merge-on-publish deferred; retry armed fail-closed for persist");
-            RefreshError::Merge(error)
-        })
+    }
+
+    /// Run the merge policy on this thread, for the caller that owns the
+    /// index. A failure arms `MergeRetry`, fail-closed at persist; the
+    /// published state stays consistent either way.
+    fn merge_in_place(&mut self) -> Result<(), RefreshError> {
+        Ok(Arc::make_mut(&mut self.index).merge_on_publish()?)
     }
 
     /// What the sequencer needs of the published id maps.
@@ -4572,11 +4576,12 @@ impl InMemoryIndex {
         // index is clean throughout: there is no builder left to
         // materialize or drop.
         self.densify()?;
-        // A `_refresh` also runs the merge policy over the published
-        // layout (the old seal path merged at refresh time too), so a
-        // faulted sealed segment fails the refresh here — fail-closed
-        // — instead of being linked into a manifest at persist.
-        Arc::make_mut(&mut self.index).merge_on_publish()?;
+        // Merges ran before the store was locked. A faulted sealed segment
+        // fails the refresh here — fail-closed — instead of being linked
+        // into a manifest at persist.
+        if let Some(error) = self.index.merge_failure() {
+            return Err(error.clone().into());
+        }
         self.scroll_generation = Arc::default();
         if let Some(dense) = Arc::get_mut(&mut self.dense) {
             dense.compact_scroll_chunks();
@@ -7777,7 +7782,8 @@ impl AppState {
             publish_holds: PUBLISH_HOLDS.snapshot(),
             publish_seals: PUBLISH_SEALS.snapshot(),
             publish_replays: PUBLISH_REPLAYS.snapshot(),
-            publish_merges: PUBLISH_MERGES.snapshot(),
+            merge_builds: MERGE_BUILDS.snapshot(),
+            merge_installs: MERGE_INSTALLS.snapshot(),
             publish_densifies: PUBLISH_DENSIFIES.snapshot(),
         }
     }
@@ -7798,7 +7804,8 @@ impl AppState {
             &PUBLISH_HOLDS,
             &PUBLISH_SEALS,
             &PUBLISH_REPLAYS,
-            &PUBLISH_MERGES,
+            &MERGE_BUILDS,
+            &MERGE_INSTALLS,
             &PUBLISH_DENSIFIES,
         ] {
             stats.reset();
@@ -7871,7 +7878,7 @@ impl AppState {
     /// released once the caller stops writing. Subsequent inserts
     /// start a new active segment.
     pub fn refresh_index(&self, index: &str) -> Result<(), RefreshError> {
-        let mut store = self.admin_write([index]);
+        let mut store = self.commit_write(index);
         if let Some(data) = store.indices.get_mut(index) {
             data.finalize_terms_for_refresh()?;
         }
@@ -11608,7 +11615,7 @@ impl AppState {
     /// store lock while writes, refreshes and the garbage collection of
     /// superseded generations go on. The caller removes [`PinnedIndex::dir`].
     pub fn pin_index_for_snapshot(&self, index: &str) -> Result<PinnedIndex, SnapshotStateError> {
-        let mut guard = self.admin_write([index]);
+        let mut guard = self.commit_write(index);
         let store = &mut *guard;
         let data_dir = store
             .data_dir
@@ -11731,7 +11738,7 @@ impl AppState {
     /// pending writes are sealed first, as for a mapping change). `false`
     /// when the index does not exist or the commit failed.
     pub fn update_index_settings(&self, index: &str, update: impl FnOnce(&mut Value)) -> bool {
-        let mut store = self.admin_write([index]);
+        let mut store = self.commit_write(index);
         let Some(data) = store.indices.get_mut(index) else {
             return false;
         };
@@ -11790,7 +11797,7 @@ impl AppState {
             }
         }
         let mut index = private
-            .admin_write([target])
+            .commit_write(target)
             .indices
             .remove(target)
             .expect("inserted above");

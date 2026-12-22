@@ -265,9 +265,9 @@ impl DocumentIndex {
             .position(|segment| segment.doc_base == plan.doc_base)?;
         let end = start + plan.run.len();
         let same_ranges = self.segments.get(start..end).is_some_and(|run| {
-            run.iter()
-                .zip(&plan.run)
-                .all(|(now, before)| (now.doc_base, now.doc_count) == (before.doc_base, before.doc_count))
+            run.iter().zip(&plan.run).all(|(now, before)| {
+                (now.doc_base, now.doc_count) == (before.doc_base, before.doc_count)
+            })
         });
         // The last segment is the active one, never merged.
         if !same_ranges || end >= self.segments.len() {

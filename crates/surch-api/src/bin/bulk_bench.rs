@@ -651,8 +651,9 @@ async fn run_scenario(
 }
 
 /// The locks of the write path, then the steps of a publish (milliseconds):
-/// `hold` is its store-lock section, entry to exit, merges and densify
-/// included; `seal` and `replay` run before it, off that lock.
+/// `hold` is its store-lock section, entry to exit, densify included; `seal`
+/// and `replay` run before it, off that lock. `merge_build` holds no lock
+/// either, `merge_install` holds the store lock.
 fn publish_report(counters: &surch_api::state::BulkPerfCounters) -> serde_json::Value {
     let mut report = serde_json::Map::new();
     for (name, holds) in [
@@ -661,7 +662,8 @@ fn publish_report(counters: &surch_api::state::BulkPerfCounters) -> serde_json::
         ("hold", &counters.publish_holds),
         ("seal", &counters.publish_seals),
         ("replay", &counters.publish_replays),
-        ("merge", &counters.publish_merges),
+        ("merge_build", &counters.merge_builds),
+        ("merge_install", &counters.merge_installs),
         ("densify", &counters.publish_densifies),
     ] {
         let ms = |ns: u64| (ns as f64 / 1_000.0).round() / 1_000.0;
