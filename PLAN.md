@@ -6,12 +6,15 @@ Updated 2026-12-22. Local `main` and `origin/main` are at `2cd74e6`
 (`70717d4f1d0d3e1b91da98c6d1346fd8536f6144`, M3-M4), PR #77
 (`02e0a3c0a9318bb59becd2081b12d4e684820ddb`, M5) and PR #78
 (`2cd74e6cbb60058429d4e1864cbcdf465346b7bc`, M6). CI on `2cd74e6` is
-green (`ci` run `51167844660`, `docker-build` run `51167844703`);
-the `ci` runs of the intermediate merges were cancelled by design
-(`cancel-in-progress` per branch), not failures. B0 merged in #57
-(`b7c2c8b`). **Production cutover is NO-GO.** Run L (`6f21b85`, Lot 7) reached 3.12× ES throughput at P1
-saturation and cleared the 2× `_msearch` target at 2.22× matched rows
-per CPU-second, up from 1.87× in K. The owner’s read-only
+green (`ci` run `51167844660`, `docker-build` run `51167844703`).
+Of the intermediate merges, only PR #76 (`ci` run `51167513029`) and
+PR #77 (`ci` run `51167684323`) were cancelled, by design
+(`cancel-in-progress` per ref in `ci.yml`), not failures; PR #75's
+`ci` run `51098903585` and PR #78's `51167844660` succeeded. B0
+merged in #57 (`b7c2c8b`). **Production cutover is NO-GO.** Run L
+(`6f21b85`, Lot 7) reached 3.12× ES throughput at P1 saturation and
+cleared the 2× `_msearch` target at 2.22× matched rows per
+CPU-second, up from 1.87× in K. The owner’s read-only
 [one-hour production replay](plan/mvp-matchid.md#owner-replay)
 will compare the frozen A3 image (`30c85e8`) with `6f21b85`.
 
@@ -43,8 +46,9 @@ leaves in that file, so the Track C summary checkbox here is not
 counted separately. Track A counts the bulk-ingestion pointer checkbox
 (its detailed leaves live in plan/bulk-ingestion.md, outside this
 count): it and A4 are the two open A leaves. The full-scale A3b check
-belongs to E1. The previous table (A 1/40, C 4/28) could not be
-reproduced from the files as written and is superseded by this count.
+belongs to E1. The previous table (A 1/40, C 4/28) is superseded by
+this count; its Track A total did not count the bulk-ingestion
+checkbox (36 without it, 37 here).
 
 ## Conductor Iteration Contract
 
@@ -117,12 +121,18 @@ p95 from the production-hour replay. E1 owns open-load qualification.
   (`fb57fcd`) and #74 (`1e8eb55`). M0-M6 merged on 2026-12-22 in PR #75
   (`f5e3b62`, M0-M2), #76 (`70717d4`, M3-M4), #77 (`02e0a3c`, M5) and #78
   (`2cd74e6`, M6), with green `ci` and `docker-build` on `2cd74e6`
-  (runs `51167844660` and `51167844703`). Still open, explicitly not met:
-  the VM perf gates (sequencer p99, 80 000 docs/s sustained — 77 718
-  measured at 29.4 M docs over HTTP, 0 lost — and peak RSS vs Lot C /
-  jemalloc; `_refresh` 2.65 to 3.15 s at 10 M against a 3 s gate). The
-  owner accepted merging M0-M6 with these gates open for the VM rerun.
-  Production replay on real matchID data also remains open (Track D).
+  (runs `51167844660` and `51167844703`). Two owner answers on
+  2026-12-22: at 10:40 EST, PR #75 only (conductor handover; PR #75
+  merged at 10:41 EST), and at 15:53 EST, PR #76, #77 and #78
+  (decision record in `.track/events.jsonl`). The 15:53 answer
+  accepted merging with three gates still open, for the VM rerun:
+  sequencer p99, 80 000 docs/s sustained (77 718 measured at 29.4 M
+  docs over HTTP, 0 lost) and peak RSS vs Lot C / jemalloc. Still
+  open, explicitly not met and with no acceptance recorded:
+  `_refresh` 2.65 to 3.15 s at 10 M against a 3 s gate, and memory
+  of idle indices not shown to be within its gate once idle (M6
+  checklist). Production replay on real matchID data also remains
+  open (Track D).
 
 <details>
 <summary>Earlier performance evidence</summary>
@@ -464,15 +474,27 @@ predates A3b, which covers writes outside the replay.
 The [older Phase 4 queue](plan/wp-d-matchid-phase4.md) is historical.
 
 **Monthly run, 2026-12-22.** Two paid attempts failed before Surch ever
-started (~6 EUR lost; matchID-side causes: the data-access file was not
-delivered, then a nonexistent image name). Surch was not at fault.
-Standing requirement: no third paid attempt before a complete, free,
-reviewed rehearsal (30 writers on a small extract, image
+started (~6 EUR lost in total — about 5.40 EUR for the first attempt
+and 0.60 EUR for the second, per the conductor handover
+`~/src/ubuntu/janitor/log/handover-2212/surch.md`; matchID-side
+causes: the data-access file `s3.env` was not delivered to the
+recreated VMs, then the slot filter `surch-w30` matched no image in
+the manifest for role j). Surch was not at fault. Standing
+requirement: no third paid attempt before a complete, free, reviewed
+rehearsal (30 writers on a small extract, image
 `sha-2cd74e6cbb60058429d4e1864cbcdf465346b7bc`). As of 16:14 EST the
-rehearsal is frozen pending review of the matchID fix commit (cross-review:
-approved with reserves, `REVIEW-FIX-SHUTDOWN-RAPPORT.md`) and an explicit
-swarm green light. Container test step 1 is green (bootstrap 85 ok,
-negative proof obtained).
+rehearsal is frozen pending an explicit swarm green light; the
+matchID fix commit `5a75e3eb` was cross-reviewed at 16:02 EST
+(approved with reserves, `REVIEW-FIX-SHUTDOWN-RAPPORT.md`).
+Container test step 1 is not green overall: the priority suites pass
+(`bootstrap.test.sh` exit 0, 85 `ok`; the negative proof is
+obtained), but seven suites are red (run-a, run-c, run-d, run-e,
+run-g, run-i, run-j). They were later attributed to test and
+environment assumptions (container jq 1.6, missing mapping bundles,
+cache under `/tmp`, mawk; the exact causes for run-a, run-g and
+run-c case 14 stay unqualified for lack of logs) and not to
+`5a75e3eb` (`QUALIF-RAPPORT.md` in the matchID lane). The rehearsal
+is postponed to 2026-12-23 after 11:00 EST.
 
 - [x] ES oracle runs `47535237651` (backend 17/17, dynamic mapping
   16/16) and `47930390204` (errors 37/37) passed those suites.
