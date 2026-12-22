@@ -650,16 +650,24 @@ async fn run_scenario(
     }
 }
 
-/// Every publish section of a run, entry to exit, then the parts it is made
-/// of (milliseconds).
+/// The locks of the write path, then the steps of a publish (milliseconds):
+/// `hold` is its store-lock section, entry to exit, densify included; `seal`
+/// and `replay` run before it, off that lock. `merge_build` holds no lock
+/// either, `merge_install` holds the store lock.
 fn publish_report(counters: &surch_api::state::BulkPerfCounters) -> serde_json::Value {
     let mut report = serde_json::Map::new();
     for (name, holds) in [
+        ("gate_wait", &counters.gate_waits),
+        ("sequencer", &counters.sequencer_holds),
         ("hold", &counters.publish_holds),
         ("seal", &counters.publish_seals),
         ("replay", &counters.publish_replays),
-        ("merge", &counters.publish_merges),
+        ("merge_build", &counters.merge_builds),
+        ("merge_install", &counters.merge_installs),
         ("densify", &counters.publish_densifies),
+        ("fold_build", &counters.fold_builds),
+        ("fold_install", &counters.fold_installs),
+        ("tier_merge", &counters.tier_merges),
     ] {
         let ms = |ns: u64| (ns as f64 / 1_000.0).round() / 1_000.0;
         report.insert(
@@ -1565,6 +1573,7 @@ async fn run_http_timeout(cfg: &Config) {
     let lost_batches = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let lost_docs = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
+    AppState::reset_bulk_perf_counters();
     let cpu_before = process_cpu_s();
     let started = Instant::now();
     let mut handles = Vec::with_capacity(writers);
@@ -1576,6 +1585,7 @@ async fn run_http_timeout(cfg: &Config) {
         let lost_docs = Arc::clone(&lost_docs);
         handles.push(tokio::spawn(async move {
             let mut lats = Vec::new();
+            let mut ends = Vec::new();
             loop {
                 let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if idx >= batches.len() {
@@ -1606,16 +1616,23 @@ async fn run_http_timeout(cfg: &Config) {
                     lost_batches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     lost_docs.fetch_add(docs_in_batch as u64, std::sync::atomic::Ordering::Relaxed);
                 }
+                ends.push(started.elapsed().as_secs_f64());
             }
-            lats
+            (lats, ends)
         }));
     }
 
     let mut all_lats = Vec::with_capacity(batches.len());
+    let mut ends = Vec::with_capacity(batches.len());
     for h in handles {
-        all_lats.extend(h.await.expect("http-timeout writer"));
+        let (lats, writer_ends) = h.await.expect("http-timeout writer");
+        all_lats.extend(lats);
+        ends.extend(writer_ends);
     }
     let wall_s = started.elapsed().as_secs_f64();
+    let thirds = docs_per_s_by_third(ends, cfg.batch_size);
+    let counters = AppState::bulk_perf_counters();
+    let segments_at_end = state.index_segment_count(INDEX_NAME);
     let cpu_s = (process_cpu_s() - cpu_before).max(0.0);
     all_lats.sort_unstable();
 
@@ -1644,7 +1661,19 @@ async fn run_http_timeout(cfg: &Config) {
             "http-timeout exact _count mismatch with 0 lost batches"
         );
     }
+    // Time until no merge or fold runs or is due, from the end of the refresh.
+    let t_settle = Instant::now();
+    let settled = state.wait_for_lanes(INDEX_NAME, std::time::Duration::from_secs(300));
+    let settle_s = t_settle.elapsed().as_secs_f64();
+    let segments_settled = state.index_segment_count(INDEX_NAME);
     server.abort();
+    let _ = server.await;
+    let peak_rss_kib = read_proc_status_u64("VmHWM:");
+    drop(state);
+    let reopened = match &dir {
+        Some(dir) => Some(reopen_and_write(dir, &batches[0]).await),
+        None => None,
+    };
 
     println!(
         "{}",
@@ -1667,16 +1696,66 @@ async fn run_http_timeout(cfg: &Config) {
             "refresh_s": refresh_s,
             "wall_s": wall_s,
             "cpu_s": cpu_s,
-            "peak_rss_kib": read_proc_status_u64("VmHWM:"),
+            "docs_per_s_by_third": thirds,
+            "publish": publish_report(&counters),
+            "segments_at_end": segments_at_end,
+            "segments_settled": segments_settled,
+            "settled": settled,
+            "settle_s": settle_s,
+            "reopen_ms": reopened.map(|(open_ms, _)| open_ms),
+            "first_write_ms": reopened.map(|(_, write_ms)| write_ms),
+            "peak_rss_kib": peak_rss_kib,
             "count": final_count,
             "expected_count": expected_count,
             "verdict": if lost_b == 0 { "PASS" } else { "FAIL" },
         })
     );
-    drop(state);
     if let Some(d) = dir {
         let _ = std::fs::remove_dir_all(d);
     }
+}
+
+/// Rate of each third of the batches, in the order they were answered, given
+/// when each one was, in seconds.
+fn docs_per_s_by_third(mut ends: Vec<f64>, batch_size: usize) -> Vec<f64> {
+    ends.sort_unstable_by(f64::total_cmp);
+    let third = ends.len() / 3;
+    if third == 0 {
+        return Vec::new();
+    }
+    let bounds = [
+        0.0,
+        ends[third - 1],
+        ends[2 * third - 1],
+        ends[3 * third - 1],
+    ];
+    let docs = (third * batch_size) as f64;
+    bounds
+        .windows(2)
+        .map(|bounds| (docs / (bounds[1] - bounds[0])).round())
+        .collect()
+}
+
+/// Milliseconds to open `dir` again, then to answer a first bulk.
+async fn reopen_and_write(dir: &FsPath, batch: &str) -> (f64, f64) {
+    let deadline = Instant::now() + std::time::Duration::from_secs(30);
+    let (state, open_ms) = loop {
+        let started = Instant::now();
+        match AppState::open_with_data_dir(dir) {
+            Ok(state) => break (state, started.elapsed().as_secs_f64() * 1_000.0),
+            // The last request may still hold the state, and its lock.
+            Err(_) if Instant::now() < deadline => {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            Err(error) => panic!("reopen {}: {error}", dir.display()),
+        }
+    };
+    let started = Instant::now();
+    let response = bulk_state_handler(State(state), RawQuery(None), batch.to_owned())
+        .await
+        .into_response();
+    assert!(response.status().is_success(), "first write after a reopen");
+    (open_ms, started.elapsed().as_secs_f64() * 1_000.0)
 }
 
 /// Read-after-write probe (M2 gate): seed an index (1 M docs full / 20 k smoke),
