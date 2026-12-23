@@ -143,6 +143,52 @@ cargo run -p opensearch-oracle --bin ban-to-ndjson -- \
   --limit 100
 ```
 
+## Bulk Ingestion Acceptance
+
+`bulk-acceptance.ts` runs the open gates of
+[plan/bulk-ingestion.md](../../plan/bulk-ingestion.md) ("Owner-accepted open
+gates", and M7 with the G1-G6 matrix) on a dedicated 32-vCPU VM. It needs git,
+the Rust toolchain, Node 22 and `tsx`. One command, from a clone of the repo:
+
+```sh
+tsx scripts/bench/bulk-acceptance.ts --out ~/acceptance --candidate <rev>
+```
+
+It builds the candidate (default `HEAD`) and Lot C (`254f226`, which has the
+modes of `bulk_bench` the comparison needs), runs the cells one at a time, and
+writes `summary.json`, `summary.md` and the raw output of each cell.
+
+| Exit | Meaning |
+|---|---|
+| 0 | full run, every gate MET |
+| 1 | at least one gate NOT MET |
+| 2 | usage, or `--out` not empty |
+| 3 | INVALID: host, build, cell or measure |
+| 4 | smoke run where all was measured; accepts nothing |
+
+- INVALID covers a missing or zero measure, a percentile without samples, an
+  empty page, a refused request, a retry or a latency at the client timeout, a
+  wrong count, a panic, a busy host, and two builds that are the same file.
+- A gate over several runs holds only if each run meets it.
+- Peak RSS and idle memory are read from `surch-api` (jemalloc), loaded over
+  HTTP by other processes. `bulk_bench` uses glibc malloc and holds its corpus.
+- `--profile smoke` checks the plumbing on the machine, with the same binaries.
+- `--candidate-dir D --baseline-dir D` take built binaries: `bulk_bench`,
+  `surch-api` and a `COMMIT` file with the full commit id.
+- `--evaluate DIR` computes the summary again from the raw files.
+- Every open item (`- [ ]`) of the plan is answered by a gate or declared in
+  `NOT_COVERED` (`OPEN_ITEMS` in `bulk-acceptance-gates.ts`). An item that is
+  neither, or whose threshold changed, makes the run INVALID before any cell.
+- Not covered, and listed in each summary: the real-data production replay and
+  the ES-oracle parity of M7, and the gates that need a build or a measure this
+  run does not have (M3, M4, ES, health endpoint, reopen, writer scaling).
+
+Tests, without an engine or a compilation:
+
+```sh
+tsx --test scripts/bench/bulk-acceptance*.test.ts
+```
+
 ## Fail-closed qualification (B1)
 
 The bench scripts reject invalid runs instead of reporting numbers for
