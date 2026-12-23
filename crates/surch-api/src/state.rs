@@ -2512,6 +2512,7 @@ pub struct AppState {
     catalog: Arc<std::sync::Mutex<()>>,
     search_cache: Arc<RwLock<BTreeMap<String, IndexSearchCache>>>,
     search_executor: Arc<std::sync::OnceLock<crate::search_executor::SearchExecutor>>,
+    bulk_executor: Arc<std::sync::OnceLock<crate::bulk_executor::BulkExecutor>>,
     bounded_search: bool,
     /// Lot 0b: attribute every search phase to the path that ran it
     /// (`SURCH_PHASE_METRICS=1`). OFF on every production build: the phase
@@ -2542,6 +2543,7 @@ impl Default for AppState {
             #[cfg(test)]
             on_pause_point: None,
             search_executor: Arc::default(),
+            bulk_executor: Arc::default(),
             bounded_search: false,
             phase_metrics: phase_metrics_enabled(),
             background: background::Background::shared(),
@@ -7186,6 +7188,16 @@ impl AppState {
         executor: crate::search_executor::SearchExecutor,
     ) {
         assert!(self.search_executor.set(executor).is_ok());
+    }
+
+    pub(crate) fn bulk_executor(&self) -> &crate::bulk_executor::BulkExecutor {
+        self.bulk_executor
+            .get_or_init(crate::bulk_executor::BulkExecutor::from_env)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_bulk_executor_for_test(&self, executor: crate::bulk_executor::BulkExecutor) {
+        assert!(self.bulk_executor.set(executor).is_ok());
     }
 
     /// Select ES8 product headers and typeless document envelopes together.
