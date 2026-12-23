@@ -1,5 +1,5 @@
 import { parse } from 'csv-parse/sync';
-import type { BanDocument } from '$lib/types';
+import type { BanDocument } from '#lib/types.ts';
 import { MAX_EXTERNAL_BAN_ROWS } from './schema';
 
 type CsvRow = Record<string, string | undefined>;

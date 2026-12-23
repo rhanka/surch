@@ -1,6 +1,6 @@
 import { json } from '@sveltejs/kit';
-import { createBanRepository } from '$lib/server/ban/repository';
-import { DEFAULT_BAN_SUGGESTIONS, MAX_BAN_SUGGESTIONS } from '$lib/server/ban/schema';
+import { createBanRepository } from '#lib/server/ban/repository.ts';
+import { DEFAULT_BAN_SUGGESTIONS, MAX_BAN_SUGGESTIONS } from '#lib/server/ban/schema.ts';
 import type { RequestHandler } from './$types';
 
 export const POST: RequestHandler = async ({ request }) => {

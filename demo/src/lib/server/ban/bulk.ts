@@ -1,4 +1,4 @@
-import type { BanDocument } from '$lib/types';
+import type { BanDocument } from '#lib/types.ts';
 import { getBanTinyBulkNdjson } from '../fixture';
 
 export type BanLoadPayload = {
