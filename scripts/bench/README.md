@@ -155,7 +155,10 @@ them (plan/finalisation.md, lot B1):
 - `artillery-replay.sh` (open load) accounts every offered request per
   phase (`offered`/`completed`/`errors`/`timeouts`); HTTP errors and
   curl timeouts (`REQUEST_TIMEOUT_S`, default 30 s) fail the run. A
-  `_bulk` response with item errors fails before any measured phase.
+  `_bulk` response with item errors, or an index whose `_count` is not
+  > 0 (after the bulk and with `SKIP_BULK=1` alike), fails before any
+  measured phase. A phase where no response carries a hit (`nonempty=0`)
+  fails the run.
 - `deces-backend-load.ts` counts offered requests at dispatch (warm-up
   included), aborts requests past `--timeout-ms` as counted timeouts,
   validates link chunks at exactly 50 rows, and reports nonempty pages
