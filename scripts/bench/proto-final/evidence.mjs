@@ -269,70 +269,119 @@ function parityQueries(report, expected) {
 }
 
 /** Verdict of a comparison. A row nobody answered or nobody can classify is a missing proof, not a small gap. */
-function settle(counts, unanswered, unproven, content, notes = []) {
+function settle(counts, unanswered, unproven, content, notes = [], because = 'carry no cut-off score to classify them') {
   const classes = Object.entries(counts).map(([name, n]) => `${name} ${n}`).join(', ');
   if (unanswered > 0) refuse(`${unanswered} comparison(s) without an answer from both engines (${classes})`);
-  if (unproven > 0) refuse(`${unproven} comparison(s) differ and carry no cut-off score to classify them (${classes})`);
+  if (unproven > 0) refuse(`${unproven} comparison(s) differ and ${because} (${classes})`);
   if (!content) refuse('every page is empty: nothing was compared');
-  const gaps = Object.entries(counts).filter(([name]) => !['same', 'tie', 'no_content'].includes(name)).reduce((sum, [, n]) => sum + n, 0);
+  const gaps = Object.entries(counts).filter(([name]) => !['same', 'tie', 'cut_tie', 'no_content'].includes(name)).reduce((sum, [, n]) => sum + n, 0);
   const all = Object.values(counts).reduce((sum, n) => sum + n, 0);
   return { gaps, observed: `${all - gaps}/${all}, ${gaps} gap(s) (${classes})`, notes };
 }
 
+/**
+ * The corrected replay-run.mjs publishes a cut-off per page, the earlier one
+ * none. One field on one record is enough to expect all of them everywhere.
+ */
+const hasCutoff = (record) => Object.keys(record).some((key) => /^(item)?cutoff/i.test(key));
+
+/** A cut-off that was computed. A null hash, an unknown state or a missing score proves nothing. */
+const proven = (cut) => typeof cut?.hash === 'string' && cut.hash !== '' && ['cut', 'full_page', 'complete', 'empty'].includes(cut.state)
+  && (cut.state === 'empty' || Number.isFinite(cut.score));
+
+/**
+ * Two pages of the same request, whose status and total are equal.
+ *
+ * What a tie is: replay-run.mjs rounds the scores to 9 decimals before it
+ * groups them, in the multiset hash as in the cut-off hash. i-parity.mjs
+ * compares the raw scores (===). Two scores less than 1e-9 apart can thus be a
+ * tie here and not in the gate of the 292 queries.
+ */
+function classifyPage(a, b, published) {
+  if (a.ordered === b.ordered) return 'same';
+  const sameDocuments = a.multiset === b.multiset;
+  // The earlier runner. Same documents with the same scores in another order:
+  // a tie, on the assumption that both engines sort by decreasing score.
+  // Other documents: a tie at the page cut cannot be told from a real gap.
+  if (!published) return sameDocuments ? 'tie' : 'unproven';
+  if (!proven(a.cut) || !proven(b.cut)) return 'unproven';
+  const sameCut = a.cut.hash === b.cut.hash;
+  // The runner only gives a cut-off hash to a page sorted by decreasing score:
+  // the assumption above is checked, and the documents that moved are tied.
+  if (sameDocuments) return sameCut ? 'tie' : 'unproven';
+  // A full page without a total: the cut is likely, not proven. Until the
+  // protocol settles the rule, equal hashes are not a tie at the cut.
+  if (a.cut.state === 'full_page' || b.cut.state === 'full_page') return 'full_page';
+  return sameCut ? 'cut_tie' : 'real';
+}
+
 /** Two answers of the same request, from the fingerprints of replay-run.mjs. */
-function classify(a, b) {
+function classify(a, b, published) {
   if (!a || !b || !(a.status > 0) || !(b.status > 0)) return 'unanswered';
   if (a.status !== b.status) return 'status';
   if (a.value !== b.value || a.relation !== b.relation) return 'total';
   if (!a.search) return a.value === null ? 'no_content' : 'same';
   if (a.status !== 200) return 'same';
   // Absent on both sides is not equal, unless the pack proves that no total was asked for.
-  if (![a, b].every((x) => (Number.isSafeInteger(x.value) || x.noTotal) && x.ordered && x.multiset)) return 'unanswered';
-  if (a.ordered === b.ordered) return 'same';
-  // Same documents with the same scores, in another order.
-  if (a.multiset === b.multiset) return 'tie';
-  // The documents differ. replay-run.mjs gives no score: a tie at the page cut cannot be told from a real gap.
-  return 'unproven';
+  if (![a, b].every((x) => (Number.isSafeInteger(x.value) || x.noTotal) && x.pages.every((p) => p.ordered && p.multiset))) return 'unanswered';
+  if (a.pages.length === 0 || a.pages.length !== b.pages.length) return 'unanswered';
+  // Several pages for an _msearch: the least proven one speaks for the request.
+  const found = a.pages.map((page, i) => classifyPage(page, b.pages[i], published));
+  return ['unproven', 'full_page', 'real', 'cut_tie', 'tie', 'same'].find((name) => found.includes(name));
 }
 
-function answers(request, { totals_requested: withTotals, empty_page_hash: empty } = {}) {
+function answers(request, { totals_requested: withTotals, empty_page_hash: empty } = {}, published = false) {
   if (request === undefined) return [undefined];
   if (request.stream === 'bulk') {
     const failed = request.error !== null || !Array.isArray(request.itemStatuses);
     return Array.from({ length: request.items }, (_, i) => (failed ? undefined : {
       search: true, noTotal: withTotals === false, content: request.itemTopKHashes?.[i] !== empty, status: request.itemStatuses[i], value: request.itemTotals?.[i]?.value ?? null, relation: request.itemTotals?.[i]?.relation ?? null,
-      ordered: request.itemTopKHashes?.[i], multiset: request.itemTopKMultisetHashes?.[i],
+      pages: [{
+        ordered: request.itemTopKHashes?.[i], multiset: request.itemTopKMultisetHashes?.[i],
+        cut: { score: request.itemCutoffScores?.[i], state: request.itemCutoffStates?.[i], hash: request.itemCutoffHashes?.[i] },
+      }],
     }));
   }
   if (request.error !== null) return [undefined];
-  const flat = (hash) => (Array.isArray(hash) ? hash.join() : hash);
+  // Arrays for an _msearch, one value otherwise. A page missing from one of the arrays has no fingerprint.
+  const [ordered, multiset, score, state, hash] = [request.topKOrderedHash, request.topKMultisetHash, request.cutoffScore, request.cutoffState, request.cutoffHash]
+    .map((value) => (Array.isArray(value) ? value : [value]));
+  const count = Math.max(ordered.length, multiset.length, state.length, hash.length);
+  // The earlier runner proves nothing on an _msearch of the traffic: only its status and total are compared.
+  const searches = published ? /\/_(search|search\/scroll|msearch)$/ : /\/_(search|search\/scroll)$/;
   return [{
-    search: /\/_(search|search\/scroll)$/.test(request.endpoint.split('?')[0]), content: request.totalValue > 0, status: request.status, value: request.totalValue, relation: request.totalRelation,
-    ordered: flat(request.topKOrderedHash), multiset: flat(request.topKMultisetHash),
+    search: searches.test(request.endpoint.split('?')[0]), content: request.totalValue > 0, status: request.status, value: request.totalValue, relation: request.totalRelation,
+    pages: Array.from({ length: count }, (_, i) => ({ ordered: ordered[i], multiset: multiset[i], cut: { score: score[i], state: state[i], hash: hash[i] } })),
   }];
 }
 
 function parityReplay(engines, file, workload, run, expectedRows) {
-  const [es, surch] = ENGINES.map((e) => replay(engines[e][file], workload, `${e} ${file}`).byKey);
-  const counts = { same: 0, tie: 0, status: 0, total: 0, no_content: 0 };
+  const replays = ENGINES.map((e) => replay(engines[e][file], workload, `${e} ${file}`));
+  const [es, surch] = replays.map((r) => r.byKey);
+  const published = replays.some(({ meta, requests }) => [meta, ...requests].some(hasCutoff));
+  const counts = { same: 0, tie: 0, ...(published ? { cut_tie: 0, real: 0 } : {}), status: 0, total: 0, no_content: 0 };
   let unanswered = 0;
   let unproven = 0;
+  let fullPages = 0;
   let content = false;
   for (const key of new Set([...es.keys(), ...surch.keys()])) {
-    const [a, b] = [answers(es.get(key), run.lot), answers(surch.get(key), run.lot)];
+    const [a, b] = [answers(es.get(key), run.lot, published), answers(surch.get(key), run.lot, published)];
     for (let i = 0; i < Math.max(a.length, b.length); i += 1) {
-      const found = classify(a[i], b[i]);
+      const found = classify(a[i], b[i], published);
       if (found === 'unanswered') unanswered += 1;
-      else if (found === 'unproven') unproven += 1;
-      else counts[found] += 1;
+      else if (found === 'unproven' || found === 'full_page') {
+        unproven += 1;
+        if (found === 'full_page') fullPages += 1;
+      } else counts[found] += 1;
       content ||= a[i]?.search === true && a[i].content;
     }
   }
   const compared = Object.values(counts).reduce((sum, n) => sum + n, 0) + unanswered + unproven;
   if (expectedRows !== undefined && compared !== expectedRows) refuse(`${compared} rows compared, expected ${expectedRows}`);
-  const notes = ['fingerprints of whole pages; scores are not published by this series'];
+  const notes = [published ? 'fingerprints of whole pages; scores equal to 9 decimals are a tie here, i-parity.mjs compares them raw' : 'fingerprints of whole pages; scores are not published by this series'];
   if (run.lot?.totals_requested === false) notes.push('no total to compare on the rows of the CSV lot: the captured requests switch it off');
-  return settle(counts, unanswered, unproven, content, notes);
+  const because = published ? `their cut-off does not classify them: ${fullPages} on a full page whose cut is not proven, ${unproven - fullPages} without a usable cut-off` : undefined;
+  return settle(counts, unanswered, unproven, content, notes, because);
 }
 
 // ---------------------------------------------------------------------------

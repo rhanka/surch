@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import { FROZEN, GATES, LIMITS, compare, cut, deviations, evaluate, exitCode, renderMarkdown } from './gates.mjs';
 import { readings } from './evidence.mjs';
 import { uncached } from './plan.mjs';
-import { goodEvidence } from './fixtures.mjs';
+import { goodEvidence, withCutoffs } from './fixtures.mjs';
 
 const judge = (evidence) => {
   const found = readings(evidence);
@@ -261,6 +261,120 @@ test('parity: a real gap is NOT_MET, a missing answer or cut-off score is INVALI
   assert.equal(real((r) => { r.totalRelation = 'gte'; }).verdict, 'NOT_MET');
   assert.equal(real((_, e) => { e.engines.surch.traffic.splice(4, 1); }).verdict, 'INVALID');
   assert.equal(real((r) => { r.topKOrderedHash = null; }).verdict, 'INVALID');
+});
+
+/** The gates of the replayed parity once "change" was made to a row of the lot and to a request of the traffic of Surch. */
+const replayed = (change, traffic = change) => {
+  const summary = after((e) => {
+    withCutoffs(e);
+    const r = e.engines.surch.lot[4];
+    // One row of the lot, seen as one page.
+    const names = { ordered: 'itemTopKHashes', multiset: 'itemTopKMultisetHashes', score: 'itemCutoffScores', state: 'itemCutoffStates', hash: 'itemCutoffHashes' };
+    change(new Proxy({}, { set(_, key, value) { r[names[key]][1] = value; return true; } }));
+    const t = e.engines.surch.traffic[4];
+    const fields = { ordered: 'topKOrderedHash', multiset: 'topKMultisetHash', score: 'cutoffScore', state: 'cutoffState', hash: 'cutoffHash' };
+    traffic(new Proxy({}, { set(_, key, value) { t[fields[key]] = value; return true; } }));
+  });
+  return ['c7-lot', 'c7-traffic'].map((id) => gate(summary, id));
+};
+const moved = { ordered: 'other' };
+const others = { ordered: 'other', multiset: 'other' };
+
+test('cut-off hashes: equal is a tie at the cut, different is a real gap, null is INVALID', () => {
+  for (const g of replayed(() => {})) assert.deepEqual([g.verdict, /cut_tie 0, real 0/.test(g.observed)], ['MET', true]);
+  for (const g of replayed((p) => Object.assign(p, others))) {
+    assert.equal(g.verdict, 'MET');
+    assert.match(g.observed, /, 0 gap\(s\) \(.*cut_tie 1, real 0/);
+    assert.match(g.notes.join(), /9 decimals/);
+  }
+  for (const g of replayed((p) => Object.assign(p, others, { hash: 'other' }))) {
+    assert.equal(g.verdict, 'NOT_MET');
+    assert.match(g.observed, /, 1 gap\(s\) \(.*cut_tie 0, real 1/);
+  }
+  // Whatever is missing or unknown in the cut-off, nothing is classified. An equal score alone proves nothing.
+  for (const cut of [{ hash: null }, { hash: null, state: 'unclassifiable', score: null }, { hash: undefined }, { hash: '' }, { score: null }, { state: 'unclassifiable' }, { state: 'new' }, { state: undefined }]) {
+    for (const g of replayed((p) => Object.assign(p, others, cut))) {
+      assert.equal(g.verdict, 'INVALID', JSON.stringify(cut));
+      assert.match(g.observed, /0 on a full page whose cut is not proven, 1 without a usable cut-off/);
+    }
+  }
+  // Identical pages need no cut-off.
+  for (const g of replayed((p) => Object.assign(p, { hash: null, state: 'unclassifiable', score: null }))) assert.equal(g.verdict, 'MET');
+});
+
+test('a full page without a total is never a tie at the cut', () => {
+  const both = (change) => {
+    const summary = after((e) => {
+      withCutoffs(e);
+      for (const engine of ['es', 'surch']) {
+        e.engines[engine].lot[4].itemCutoffStates[1] = 'full_page';
+        e.engines[engine].traffic[4].cutoffState = 'full_page';
+      }
+      const [r, t] = [e.engines.surch.lot[4], e.engines.surch.traffic[4]];
+      r.itemTopKHashes[1] = t.topKOrderedHash = 'other';
+      change(r, t);
+    });
+    return ['c7-lot', 'c7-traffic'].map((id) => gate(summary, id));
+  };
+  const other = (r, t) => { r.itemTopKMultisetHashes[1] = t.topKMultisetHash = 'other'; };
+  for (const g of [...both(other), ...both((r, t) => { other(r, t); r.itemCutoffHashes[1] = t.cutoffHash = 'other'; })]) {
+    assert.equal(g.verdict, 'INVALID');
+    assert.match(g.observed, /1 on a full page whose cut is not proven, 0 without/);
+  }
+  // One engine is enough.
+  for (const g of replayed((p) => Object.assign(p, others, { state: 'full_page' }))) assert.equal(g.verdict, 'INVALID');
+  // The same documents in another order do not depend on what follows the page.
+  for (const g of both(() => {})) assert.equal(g.verdict, 'MET');
+});
+
+test('another order of the same documents: a tie needs equal cut-off hashes when they are published', () => {
+  for (const g of replayed((p) => Object.assign(p, moved))) assert.deepEqual([g.verdict, /, tie 1, cut_tie 0/.test(g.observed)], ['MET', true]);
+  for (const cut of [{ hash: 'other' }, { hash: null, state: 'unclassifiable', score: null }]) {
+    for (const g of replayed((p) => Object.assign(p, moved, cut))) assert.equal(g.verdict, 'INVALID');
+  }
+  // The earlier runner publishes none: nothing changes.
+  const before = after((e) => {
+    Object.assign(e.engines.surch.traffic[4], { topKOrderedHash: 'other' });
+    Object.assign(e.engines.surch.traffic[5], { topKOrderedHash: 'other', topKMultisetHash: 'other' });
+    e.engines.surch.lot[4].itemTopKHashes[1] = 'other';
+  });
+  assert.equal(gate(before, 'c7-lot').observed, '10000/10000, 0 gap(s) (same 9999, tie 1, status 0, total 0, no_content 0)');
+  assert.match(gate(before, 'c7-traffic').observed, /^1 comparison\(s\) differ and carry no cut-off score to classify them/);
+});
+
+test('cut-offs published by one engine, or by a part of the records, are expected everywhere', () => {
+  const bare = (r) => { for (const key of Object.keys(r)) if (/cutoff/i.test(key)) delete r[key]; };
+  for (const strip of [(e) => e.engines.es.traffic.forEach(bare), (e) => bare(e.engines.surch.traffic[4]), (e) => { for (const x of ['es', 'surch']) e.engines[x].traffic.filter((r) => r.type === 'req').forEach(bare); }]) {
+    for (const change of [moved, others]) {
+      const summary = after((e) => { withCutoffs(e); strip(e); Object.assign(e.engines.surch.traffic[4], { topKOrderedHash: change.ordered, ...(change.multiset ? { topKMultisetHash: change.multiset } : {}) }); });
+      assert.match(gate(summary, 'c7-traffic').observed, /1 without a usable cut-off/);
+    }
+  }
+});
+
+test('an _msearch of the traffic is classified page by page', () => {
+  const pages = (change) => gate(after((e) => {
+    withCutoffs(e);
+    for (const engine of ['es', 'surch']) {
+      Object.assign(e.engines[engine].traffic.find((r) => r.endpoint === '/_cat/indices/deces'), {
+        endpoint: '/_msearch', totalValue: 8, totalRelation: 'eq', topKOrderedHash: ['a', 'b'], topKMultisetHash: ['a', 'b'],
+        cutoffScore: [2, 2], cutoffState: ['cut', 'cut'], cutoffReason: [null, null], cutoffHash: ['a', 'b'],
+      });
+    }
+    change(e.engines.surch.traffic.find((r) => r.endpoint === '/_msearch'), e.engines.es.traffic.find((r) => r.endpoint === '/_msearch'));
+  }), 'c7-traffic');
+  const second = (r) => { r.topKOrderedHash[1] = r.topKMultisetHash[1] = 'other'; };
+  assert.equal(pages(() => {}).verdict, 'MET');
+  assert.match(pages(second).observed, /cut_tie 1, real 0/);
+  assert.match(pages((r) => { second(r); r.cutoffHash[1] = 'other'; }).observed, /cut_tie 0, real 1/);
+  assert.equal(pages((r) => { second(r); r.cutoffHash[1] = null; }).verdict, 'INVALID');
+  assert.equal(pages((r) => { second(r); r.cutoffState[1] = 'full_page'; }).verdict, 'INVALID');
+  // A page that cannot be classified is not hidden by the real gap of another one.
+  assert.equal(pages((r) => { second(r); r.cutoffHash[1] = null; r.topKOrderedHash[0] = r.topKMultisetHash[0] = r.cutoffHash[0] = 'other'; }).verdict, 'INVALID');
+  // An answer missing on one side, or on both.
+  const short = (r) => { r.topKOrderedHash.pop(); r.topKMultisetHash.pop(); };
+  assert.match(pages(short).observed, /without an answer/);
+  assert.match(pages((r, es) => { short(r); short(es); }).observed, /without an answer/);
 });
 
 test('stage A: not supplied is NOT_COVERED, supplied and incomplete is INVALID', () => {

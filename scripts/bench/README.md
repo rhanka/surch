@@ -291,6 +291,37 @@ A ratio is never rounded: 1.98x is NOT_MET. Between 1.8x and 2.2x the
 summary adds "within the noise margin", and the verdict does not change.
 A series that fails is not run again.
 
+### Parity of the replayed series
+
+The lot and the real traffic are compared from the fingerprints of
+`replay-run.mjs`. When status and total are equal and the pages differ:
+
+| Pages | Runner without cut-off fields (pinned today) | Runner with cut-off fields |
+|---|---|---|
+| same documents and scores, another order | tie | tie if both cut-off hashes are non-null and equal, else INVALID |
+| other documents, a page in state `full_page` | INVALID | INVALID, whatever the hashes |
+| other documents, equal cut-off hashes | INVALID | tie at the page cut |
+| other documents, different cut-off hashes | INVALID | real gap, NOT_MET |
+| other documents, a cut-off null, missing or unknown | INVALID | INVALID |
+
+- The pinned `replay-run.mjs` (matchID `2e152106`) publishes no cut-off. The
+  version that does is refused until its sha256 is pinned in `plan.mjs`.
+  Earlier outputs, stage A included, carry no cut-off and are read as before.
+- One cut-off field in the output of either engine is enough: the fields are
+  then required on both.
+- Without cut-off fields, the tie on another order assumes that **both engines
+  sort by decreasing score**. The fingerprints do not prove it. With them it is
+  checked: the runner gives no cut-off hash to a page that is not sorted by
+  decreasing score, a sort on a field included.
+- `full_page` is a full page without a total: that more documents follow is
+  likely, not proven. The rule is not settled, so it is INVALID meanwhile. The
+  captured rows of the CSV lot ask for no total: one full page with other
+  documents makes the parity of the lot INVALID, even with the corrected runner.
+- Two definitions of a tie coexist. `replay-run.mjs` rounds the scores to 9
+  decimals, in the multiset hash and in the cut-off hash; `i-parity.mjs`
+  compares the raw scores (`===`). Two scores less than 1e-9 apart can be a tie
+  for the lot and the traffic, and not for the 292 queries.
+
 Exit codes: `0` every target met, `1` a target missed by a valid measure,
 `2` usage, `3` INVALID or NOT_COVERED somewhere, `4` rehearsal where
 everything was measured.

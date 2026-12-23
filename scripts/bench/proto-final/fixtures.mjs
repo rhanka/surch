@@ -41,6 +41,27 @@ export function trafficRows(engine) {
   return [...rows, ...batches(engine, 'S1', 3), meta(engine, 'S1', { wallMs: 300_000, cpuUsecDelta: 1e6 })];
 }
 
+/** The same evidence as the corrected replay-run.mjs writes it: a cut-off on every record of both engines. */
+export function withCutoffs(evidence) {
+  const cut = (hash) => ({ score: 2, state: 'cut', reason: null, hash });
+  for (const { lot, traffic } of Object.values(evidence.engines)) {
+    for (const r of [...lot, ...traffic]) {
+      if (r.type === 'workload_meta') Object.assign(r, { cutoffPages: 1, cutoffUnclassifiable: 0, cutoffClassifiable: true });
+      else if (r.stream === 'bulk') {
+        const cuts = r.itemTopKHashes.map((page, i) => (page === EMPTY_PAGE ? { score: null, state: 'empty', reason: null, hash: 'c-empty' } : cut(`c${r.idx}-${i}`)));
+        Object.assign(r, {
+          itemCutoffScores: cuts.map((c) => c.score), itemCutoffStates: cuts.map((c) => c.state), itemCutoffReasons: cuts.map((c) => c.reason),
+          itemCutoffHashes: cuts.map((c) => c.hash), cutoffClassifiable: true,
+        });
+      } else {
+        const { score, state, reason, hash } = r.endpoint.endsWith('_search') ? cut(`c${r.idx}`) : { score: null, state: 'not_applicable', reason: null, hash: null };
+        Object.assign(r, { cutoffScore: score, cutoffState: state, cutoffReason: reason, cutoffHash: hash, cutoffClassifiable: true });
+      }
+    }
+  }
+  return evidence;
+}
+
 /** 88 queries: 25 without fuzziness, 60 with it, 3 others. */
 export const bodies = () => Array.from({ length: 88 }, (_, i) => ({ i, kind: 'median', family: i < 25 ? 'GET /search prefix+rawsort' : i < 85 ? 'GET /search fuzziness+prefix' : 'GET /id/:id', body: {} }));
 export const typesRows = (engine) => ['cold', 1, 2, 3].flatMap((pass) => bodies().map(({ i, kind, family }) => ({
