@@ -35,6 +35,12 @@ BEIR_BASE="${BEIR_BASE:-https://public.ukp.informatik.tu-darmstadt.de/thakur/BEI
 ARCHIVE_URL="$BEIR_BASE/$DATASET.zip"
 ARCHIVE="$BEIR_ROOT/$DATASET.zip"
 BEIR_BULK_CHUNK_SIZE="${BEIR_BULK_CHUNK_SIZE:-8m}"
+# Per-request curl timeout (B1): a slow/hung engine must abort the run
+# (curl rc 28 via http_request) instead of hanging or being censored.
+BENCH_HTTP_TIMEOUT="${BENCH_HTTP_TIMEOUT:-120}"
+case "$BENCH_HTTP_TIMEOUT" in
+  ''|*[!0-9]*|0) echo "[beir-ndcg.sh] BENCH_HTTP_TIMEOUT must be a positive integer (got '$BENCH_HTTP_TIMEOUT')" >&2; exit 1 ;;
+esac
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
@@ -49,7 +55,7 @@ http_request() {
   response_file=$(mktemp "$TMP/http-response.XXXXXX")
   local status
   local curl_rc=0
-  status=$(curl -sS -o "$response_file" -w '%{http_code}' -X "$method" "$@" "$url") || curl_rc=$?
+  status=$(curl -sS --max-time "$BENCH_HTTP_TIMEOUT" -o "$response_file" -w '%{http_code}' -X "$method" "$@" "$url") || curl_rc=$?
   if [ "$curl_rc" -ne 0 ]; then
     echo "[$SCRIPT_NAME] curl failed during $label: $method $url (exit $curl_rc)" >&2
     [ -s "$response_file" ] && sed -n '1,40p' "$response_file" >&2
@@ -188,6 +194,7 @@ jq -r '"\(._id)\t\(.text)"' "$DATA/queries.jsonl" > "$TMP/queries.tsv"
 cum_ndcg=0
 cum_recall=0
 processed=0
+empty_pages=0
 while read -r qid; do
   qtext=$(awk -F'\t' -v q="$qid" '$1==q{print $2; exit}' "$TMP/queries.tsv")
   if [ -z "$qtext" ]; then
@@ -203,6 +210,9 @@ while read -r qid; do
   fi
   top10=$(jq -r '.hits.hits[]._id' <<<"$resp")
   if [ -z "$top10" ]; then
+    # Empty page: NDCG 0 for this query, counted in the denominator and
+    # reported separately — never silently dropped.
+    empty_pages=$((empty_pages+1))
     processed=$((processed+1))
     continue
   fi
@@ -287,6 +297,7 @@ avg_recall=$(awk -v c="$cum_recall" -v n="$processed" 'BEGIN { if (n>0) printf "
   echo "## $DATASET-ndcg label=$LABEL  $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "url=$URL bulk_ms=$bulk_ms"
   echo "queries_processed=$processed (out of $total_queries unique test qids)"
+  echo "empty_pages=$empty_pages (out of $total_queries unique test qids)"
   echo "NDCG@10 = $avg_ndcg"
   echo "Recall@10 = $avg_recall"
 } >>"$OUT" 2>&1

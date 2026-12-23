@@ -1,10 +1,20 @@
 # Surch Global Plan
 
-Updated 2026-12-18. Local `main` and `origin/main` are at PR #66
-(`1c965ad`). B0 merged in #57 (`b7c2c8b`). **Production cutover is
-NO-GO.** Run L (`6f21b85`, Lot 7) reached 3.12× ES throughput at P1
-saturation and cleared the 2× `_msearch` target at 2.22× matched rows
-per CPU-second, up from 1.87× in K. The owner’s read-only
+Updated 2026-12-22. Local `main` and `origin/main` are at `2cd74e6`
+(PR #78 merge). Bulk ingestion M0-M6 merged on 2026-12-22: PR #75
+(`f5e3b62453d424c3d0b5a72a01610a72002c822f`, M0-M2), PR #76
+(`70717d4f1d0d3e1b91da98c6d1346fd8536f6144`, M3-M4), PR #77
+(`02e0a3c0a9318bb59becd2081b12d4e684820ddb`, M5) and PR #78
+(`2cd74e6cbb60058429d4e1864cbcdf465346b7bc`, M6). CI on `2cd74e6` is
+green (`ci` run `51167844660`, `docker-build` run `51167844703`).
+Of the intermediate merges, only PR #76 (`ci` run `51167513029`) and
+PR #77 (`ci` run `51167684323`) were cancelled, by design
+(`cancel-in-progress` per ref in `ci.yml`), not failures; PR #75's
+`ci` run `51098903585` and PR #78's `51167844660` succeeded. B0
+merged in #57 (`b7c2c8b`). **Production cutover is NO-GO.** Run L
+(`6f21b85`, Lot 7) reached 3.12× ES throughput at P1 saturation and
+cleared the 2× `_msearch` target at 2.22× matched rows per
+CPU-second, up from 1.87× in K. The owner’s read-only
 [one-hour production replay](plan/mvp-matchid.md#owner-replay)
 will compare the frozen A3 image (`30c85e8`) with `6f21b85`.
 
@@ -17,19 +27,28 @@ to be broken down.
 
 | Track | PLAN.md leaves | Additional finalisation leaves | Open / total | Remaining | Open lots |
 |---|---:|---:|---:|---:|---|
-| A | 36 | 4 | 1 / 40 | ~5% | A4 |
+| A | 37 | 4 | 2 / 41 | ~5% | bulk-ingestion acceptance, A4 |
 | B | 17 | 2 | 1 / 19 | ~5% | B1 |
-| C | 23 | 5 | 4 / 28 | ~15% | C2b, C3b, deps-lock-refresh PR #69 |
+| C | 23 | 10 | 4 / 33 | ~10% | C2b, C3b, deferred deps (2) |
 | D | 21 | 3 | 1 / 24 | ~5% | D3 |
 | E | 38 | 1 | 1 / 39 | ~5% | E1 |
 
-A1 appears in both plans and counts once under Track A. A4 is open,
-so A has 2.5% remaining, rounded up to ~5%. The full-scale A3b check
-belongs to E1. The counts exclude two parent checkboxes each
-in B and C, D's historical note on the obsolete oracle run and E's three
-process and workstation rules. C counts the merged packaging and recovery
-work separately from the signing blocker, the full-scale VM drill and the
-pending-merge dependency lock refresh (PR #69).
+Recounted on 2026-12-22 from the leaf checkboxes in the Track A-E
+sections of this file plus [finalisation.md](plan/finalisation.md):
+parent checkboxes with indented children are excluded (two each in B
+and C), as are D's historical note on the obsolete oracle run and E's
+three process and workstation rules. The Conductor Iteration Contract,
+Objective F and Maintenance sections are outside tracks A-E and are not
+counted. In finalisation.md, A1 is excluded as a duplicate of the
+Track A PR #55 checkbox here, the unassigned ES-root checkbox is
+excluded, and Track C also counts the five dependency-lock-refresh
+leaves in that file, so the Track C summary checkbox here is not
+counted separately. Track A counts the bulk-ingestion pointer checkbox
+(its detailed leaves live in plan/bulk-ingestion.md, outside this
+count): it and A4 are the two open A leaves. The full-scale A3b check
+belongs to E1. The previous table (A 1/40, C 4/28) is superseded by
+this count; its Track A total did not count the bulk-ingestion
+checkbox (36 without it, 37 here).
 
 ## Conductor Iteration Contract
 
@@ -80,8 +99,9 @@ SciFact quality. Recovery and owner acceptance remain open.
 [execution plan](plan/exec-lot.md) records A2 cancellation and ES timeouts
 (#62, `d328736`), A3 cache and scroll lifecycles (#65, `30c85e8`) and
 A3b writes during open scrolls (#66, `1c965ad`). All three merged with
-green `es-oracle` checks. A4 awaits per-route p95 from the production-hour
-replay. E1 owns open-load qualification.
+green `es-oracle` checks. Bulk ingestion lots A/B/C/D0 and M0-M6 merged
+on 2026-12-22 (PR #71-#78; see the checkbox below). A4 awaits per-route
+p95 from the production-hour replay. E1 owns open-load qualification.
 
 - [x] PR #41 (`f4451bd`) merged Lots 5c/5d. Term-at-a-time fuzzy scoring
   cut mean CPU 26% on kiri with 920/920 parity. It supersedes #39.
@@ -96,16 +116,23 @@ replay. E1 owns open-load qualification.
   and 28.9 M documents cut CPU 33% on 292 generated `_msearch` bodies
   and 36% on nested MSM. Median and slow-26 were neutral, frozen Surch
   parity 920/920. Track D records the separate VM run L.
-- [ ] Concurrent `_bulk` ingestion plan: [plan/bulk-ingestion.md](plan/bulk-ingestion.md) (design: [docs/design/bulk-concurrency.md](docs/design/bulk-concurrency.md)); Lot 1 built on branch `bulk-lot1`, pending review/merge.
-  Concurrent writers: M0 to M4b built on `ingest-m4-opus`, review and merge pending;
-  84 199 docs/s over HTTP at 10 M docs, 0 lost (M4 checklist of the plan).
-  M5 (refresh policies, commits beside the writes) built on `ingest-m5-opus`:
-  gates at 10 M not measured yet (M5 checklist).
-  M6 (partial updates prepared off the sequencer, shared background threads,
-  one memory budget, disk reserved as needed) built on `ingest-m6-opus`,
-  measured on the VM: 77 718 docs/s over HTTP at 29.4 M docs (80 000 not met),
-  0 lost; `_refresh` 2.65 to 3.15 s at 10 M (gate 3 s); memory of idle
-  indices not shown to be within its gate (M6 checklist).
+- [ ] Concurrent `_bulk` ingestion plan: [plan/bulk-ingestion.md](plan/bulk-ingestion.md) (design: [docs/design/bulk-concurrency.md](docs/design/bulk-concurrency.md)).
+  Lots A/B/C/D0 merged in PR #71 (`7cb2ce0`), #72 (`25bf57c`), #73
+  (`fb57fcd`) and #74 (`1e8eb55`). M0-M6 merged on 2026-12-22 in PR #75
+  (`f5e3b62`, M0-M2), #76 (`70717d4`, M3-M4), #77 (`02e0a3c`, M5) and #78
+  (`2cd74e6`, M6), with green `ci` and `docker-build` on `2cd74e6`
+  (runs `51167844660` and `51167844703`). Two owner answers on
+  2026-12-22: at 10:40 EST, PR #75 only (conductor handover; PR #75
+  merged at 10:41 EST), and at 15:53 EST, PR #76, #77 and #78
+  (decision record in `.track/events.jsonl`). The 15:53 answer
+  accepted merging with three gates still open, for the VM rerun:
+  sequencer p99, 80 000 docs/s sustained (77 718 measured at 29.4 M
+  docs over HTTP, 0 lost) and peak RSS vs Lot C / jemalloc. Still
+  open, explicitly not met and with no acceptance recorded:
+  `_refresh` 2.65 to 3.15 s at 10 M against a 3 s gate, and memory
+  of idle indices not shown to be within its gate once idle (M6
+  checklist). Production replay on real matchID data also remains
+  open (Track D).
 
 <details>
 <summary>Earlier performance evidence</summary>
@@ -344,8 +371,8 @@ five minutes on the frozen release.
   `_version` and `_seq_no` in META 5 with formats 2–4 readable.
 - [x] [Base images](plan/base-images.md) include #42 and #45, runtime
   digest `f09262d6` in #46 (`23ee7f7`) and curl probes in #47 (`9c770e5`).
-  C2 pinned the remaining base images. Lot 3b done, merge pending
-  PR #68 (branch `base-images-lot3b`, `50f30cf`+`e271ce0`+`1df7b37`):
+  C2 pinned the remaining base images. Lot 3b merged in PR #68
+  (`272c699`, branch `base-images-lot3b`, merged 2026-12-19):
   bench-driver on the pinned `base/toolbox-bash:1@sha256:2ace8196…`
   with `/usr/local/bin` on `PATH`; kiri smoke green, provenance gate
   verified (cosign v3.0.2, 2026-12-19), CI smoke blocker (run
@@ -355,8 +382,9 @@ five minutes on the frozen release.
   digest inside the real `bench-sha` image), candidate=skipped.
 - [x] Persistence (`8504241`), snapshot v2 with restore rename (`a65add8`)
   and release verification (`75a7b35`) shipped on `main`.
-- [ ] Dependency lock refresh 2026-12 (branch `deps-lock-refresh`, base
-  `272c699`, PR #69, pending merge): grouped Dependabot patch/minor
+- [x] Dependency lock refresh 2026-12 merged in PR #69 (`f276d13`,
+  branch `deps-lock-refresh`, base `272c699`, merged 2026-12-20):
+  grouped Dependabot patch/minor
   resolution. Rust `Cargo.lock` (`7fdfa71`): aws-smithy-json 0.62.7,
   quinn-proto 0.11.19, rustls 0.23.46, cmov 0.5.4, serde_with 3.21.0,
   tar 0.4.46. Fix round 1 (`dc9c9f0`): aws-smithy-types pinned
@@ -444,6 +472,29 @@ matchID received the [frozen digest](plan/mvp-matchid.md#owner-replay).
 The replay awaits matchID PR #155 and the production capture. The image
 predates A3b, which covers writes outside the replay.
 The [older Phase 4 queue](plan/wp-d-matchid-phase4.md) is historical.
+
+**Monthly run, 2026-12-22.** Two paid attempts failed before Surch ever
+started (~6 EUR lost in total — about 5.40 EUR for the first attempt
+and 0.60 EUR for the second, per the conductor handover
+`~/src/ubuntu/janitor/log/handover-2212/surch.md`; matchID-side
+causes: the data-access file `s3.env` was not delivered to the
+recreated VMs, then the slot filter `surch-w30` matched no image in
+the manifest for role j). Surch was not at fault. Standing
+requirement: no third paid attempt before a complete, free, reviewed
+rehearsal (30 writers on a small extract, image
+`sha-2cd74e6cbb60058429d4e1864cbcdf465346b7bc`). As of 16:14 EST the
+rehearsal is frozen pending an explicit swarm green light; the
+matchID fix commit `5a75e3eb` was cross-reviewed at 16:02 EST
+(approved with reserves, `REVIEW-FIX-SHUTDOWN-RAPPORT.md`).
+Container test step 1 is not green overall: the priority suites pass
+(`bootstrap.test.sh` exit 0, 85 `ok`; the negative proof is
+obtained), but seven suites are red (run-a, run-c, run-d, run-e,
+run-g, run-i, run-j). They were later attributed to test and
+environment assumptions (container jq 1.6, missing mapping bundles,
+cache under `/tmp`, mawk; the exact causes for run-a, run-g and
+run-c case 14 stay unqualified for lack of logs) and not to
+`5a75e3eb` (`QUALIF-RAPPORT.md` in the matchID lane). The rehearsal
+is postponed to 2026-12-23 after 11:00 EST.
 
 - [x] ES oracle runs `47535237651` (backend 17/17, dynamic mapping
   16/16) and `47930390204` (errors 37/37) passed those suites.
@@ -703,9 +754,9 @@ Paper work is deferred outside release qualification. The
 
 ## Maintenance outside tracks
 
-- [ ] Dependabot demo deps: resolved in the grouped lock refresh on
-  `deps-lock-refresh` PR #69, pending merge (`2004973`, demo lock;
-  `7fdfa71` + `dc9c9f0`, Rust lock).
+- [x] Dependabot demo deps: resolved in the grouped lock refresh merged
+  in PR #69 (`f276d13`; `2004973`, demo lock; `7fdfa71` + `dc9c9f0`,
+  Rust lock).
   Remaining open alerts are the deferred major bumps (@sveltejs/kit 3.x
   #15, csv-parse 7.x #14) and opentelemetry_sdk 0.32.1 (Cargo.toml
   change required). See

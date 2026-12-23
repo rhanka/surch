@@ -1,4 +1,4 @@
-import { demoQueries, getDemoQuery } from '$lib/demoQueries';
+import { demoQueries, getDemoQuery } from '#lib/demoQueries.ts';
 import type {
   BanDocument,
   DemoQuery,
@@ -6,7 +6,7 @@ import type {
   EngineOperationResult,
   EngineResponse,
   QueryId
-} from '$lib/types';
+} from '#lib/types.ts';
 import { loadEngineConfig } from './config';
 import {
   DemoEngineError,
