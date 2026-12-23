@@ -325,6 +325,31 @@ The lot and the real traffic are compared from the fingerprints of
   compares the raw scores (`===`). Two scores less than 1e-9 apart can be a tie
   for the lot and the traffic, and not for the 292 queries.
 
+### Known limits and open questions
+
+- **Digest of Elasticsearch**: matchID confirmed the pinned digest
+  `sha256:159534b0…` on 2026-12-22 (inspect and pull by digest succeed, the
+  manifest list is served with the same children).
+- **Window of the search memory (5b), awaiting a decision of the owner.** The
+  gate judges the highest `anon` reading of the sampler from the start of the
+  step `restore` to the end of the step `traffic`, the time between two steps
+  included. The steps `start` (start of the engine) and `stop` are outside. The
+  protocol says "the whole of stage B" (5.5b): including the start would change
+  the gate. `memory.peak` covers the whole life of the container up to the step
+  `stop`; it is published and not judged.
+- **Completeness of the restore, not checked alike.** For Elasticsearch, an
+  answer without `snapshot.shards.failed` stops the run. For Surch it is read as
+  0, because no real answer of Surch has been seen by the harness yet. In the
+  source of the frozen image the field is there, but always 0: a restore that
+  fails is an HTTP error, which stops the run. What proves the restore of Surch
+  is thus the HTTP status, the health of the index and the exact count.
+
+To check in the rehearsal on real engines (`--rehearsal`), before any machine is
+rented:
+
+- [ ] Does Surch expose `snapshot.shards.failed` in the answer of `_restore`? If
+      so, require it as for Elasticsearch.
+
 Exit codes: `0` every target met, `1` a target missed by a valid measure,
 `2` usage, `3` INVALID or NOT_COVERED somewhere, `4` rehearsal where
 everything was measured.
