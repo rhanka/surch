@@ -222,6 +222,8 @@ async function startEngine(engine, { options, run, host, owned, record, context:
     record.caches_dropped = true;
   }
   owned.containers.push(CONTAINER[engine]);
+  // The memory gate counts from here: before, there is no container to read.
+  record.engine_started_at = iso(host.now());
   await docker(host, dockerRun(engine, { volume, esConfigVolume: options['es-config-volume'], surchEnvFile: options['surch-env-file'], snapshotDir: options['snapshot-dir'] }));
   for (;;) {
     const health = await host.http('GET', `http://127.0.0.1:${PORT[engine]}/_cluster/health`, undefined, 5).catch(() => null);
@@ -278,7 +280,8 @@ async function restoreEngine(engine, { options, run, host, record, timeoutS }) {
   if (problems.length > 0) throw new Error(problems.join('; '));
 }
 
-async function stopEngine(engine, { host, record }) {
+/** Last readings, then the engine is stopped, and its stop dated. */
+async function stopEngine(engine, { host, owned, record, timeoutS }) {
   const container = JSON.parse(await docker(host, ['container', 'inspect', CONTAINER[engine]]))[0];
   const cgroup = host.cgroup(container.Id);
   const field = (file, pattern) => Number(pattern.exec(cgroup.read(file))?.[1] ?? NaN);
@@ -286,6 +289,9 @@ async function stopEngine(engine, { host, record }) {
     count: await count(host, engine), memory_peak_bytes: field('memory.peak', /^(\d+)$/), anon_bytes: field('memory.stat', /^anon (\d+)$/m),
     oom_kill: field('memory.events', /^oom_kill (\d+)$/m), oom_killed: container.State?.OOMKilled, restarts: container.RestartCount, running: container.State?.Running,
   };
+  await docker(host, ['rm', '-f', CONTAINER[engine]], timeoutS);
+  record.engine_stopped_at = iso(host.now());
+  owned.containers.splice(owned.containers.indexOf(CONTAINER[engine]), 1);
 }
 
 /** A matchID series, its exit code, and the caches around the ones that do not watch them. */

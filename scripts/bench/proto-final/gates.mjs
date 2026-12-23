@@ -81,7 +81,7 @@ export const GATES = Object.freeze([
   { id: 'c4-rows', criterion: 4, stage: 'B', better: 'higher', unit: 'rows/s', words: 'speed', title: 'CSV lot, rows per second', target: TWICE_MORE, steps: ['lot'] },
   { id: 'c4-rows-cpu', criterion: 4, stage: 'B', better: 'higher', unit: 'rows/CPU-s', words: 'speed', title: 'CSV lot, matched rows per CPU second', target: TWICE_MORE, steps: ['lot'] },
   { id: 'c5-indexing-memory', criterion: 5, stage: 'A', better: 'lower', unit: 'bytes', words: 'size', title: 'Memory while indexing, memory.peak', target: '<= 46 636 527 616 bytes (2x)' },
-  { id: 'c5-search-memory', criterion: 5, stage: 'B', better: 'lower', unit: 'bytes', words: 'size', title: 'Memory while searching, highest anonymous memory', target: TWICE_FASTER, steps: ['restore', 'lot', 'types', 'search', 'parity', 'traffic'] },
+  { id: 'c5-search-memory', criterion: 5, stage: 'B', better: 'lower', unit: 'bytes', words: 'size', title: 'Memory while searching, highest anonymous memory from the start to the stop of the engine', target: TWICE_FASTER, steps: ['restore', 'lot', 'types', 'search', 'parity', 'traffic'] },
   { id: 'c6-disk', criterion: 6, stage: 'B', better: 'lower', unit: 'bytes', words: 'size', title: 'Disk, du -sb of the restored index before any query', target: TWICE_FASTER, steps: ['restore'] },
   { id: 'c7-queries', criterion: 7, stage: 'B', better: 'none', title: 'Parity, 292 queries', target: '292/292, 0 gap', steps: ['parity'] },
   { id: 'c7-lot', criterion: 7, stage: 'B', better: 'none', title: 'Parity, 10 000 rows of the lot', target: '0 gap', steps: ['lot'] },

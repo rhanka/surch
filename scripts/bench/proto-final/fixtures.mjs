@@ -141,7 +141,13 @@ export function goodEvidence() {
     const record = engineRecord(engine);
     for (const id of ['start', 'restore', 'lot', 'types', 'search', 'parity', 'traffic', 'stop']) {
       steps.push({ engine, id, started_at: iso(t), ended_at: iso(t + 100_000), reasons: [], ...(['lot', 'traffic'].includes(id) ? { cache: cache() } : {}) });
-      for (let at = t; at < t + 100_000; at += 2_000) sampler.push(samplerRow.host(at), samplerRow.container(at, CONTAINER[engine], anon(engine)));
+      // The container lives from 20 s after the beginning of "start" to 10 s before the end of "stop".
+      if (id === 'start') record.engine_started_at = iso(t + 20_000);
+      if (id === 'stop') record.engine_stopped_at = iso(t + 90_000);
+      for (let at = t; at < t + 100_000; at += 2_000) {
+        sampler.push(samplerRow.host(at));
+        if (!(id === 'start' && at < t + 20_000) && !(id === 'stop' && at > t + 90_000)) sampler.push(samplerRow.container(at, CONTAINER[engine], anon(engine)));
+      }
       t += 100_000;
       if (id === 'restore') record.restore.disk_at = iso(t);
     }

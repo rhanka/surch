@@ -201,6 +201,13 @@ test('a whole run: INVALID until the machine is deleted, then judged', async () 
     const order = [new RegExp(`^POST ${engine} .*_restore`), new RegExp(`proto-final-${engine}-.* du `), new RegExp(`^replay-run.mjs .*--engine ${engine} `), new RegExp(`^docker rm -f ${CONTAINER[engine]}`)].map(at);
     assert.ok(order.every((n, i) => n > (order[i - 1] ?? -1)), order.join());
   }
+  // The life of each engine is dated around its container: created after the caches are dropped, removed in the step "stop".
+  for (const engine of ENGINES) {
+    const { engine_started_at: from, engine_stopped_at: to } = read(join(given.out, 'raw', engine, 'engine.json'));
+    const [start, stop] = ['start', 'stop'].map((id) => run.steps.find((s) => s.engine === engine && s.id === id));
+    assert.ok(start.started_at < from && from < start.ended_at && stop.started_at < to && to <= stop.ended_at, engine);
+    assert.equal(host.calls.filter((c) => c === `docker rm -f ${CONTAINER[engine]}`).length, 1);
+  }
   // One engine at a time.
   assert.ok(host.calls.findIndex((c) => c.startsWith('docker rm -f proto-es')) < host.calls.findIndex((c) => c.startsWith('docker run -d --name proto-surch')));
   assert.equal(host.calls.filter((c) => c === 'drop caches').length, 2);
@@ -312,6 +319,17 @@ test('a series that fails is not run again, and voids its gates only', async () 
   assert.equal((await call(['--evaluate', given.out, '--chronology', chronology])).code, 3);
   const found = verdicts(given.out);
   assert.deepEqual([found['c3-fuzzy'], found['c3-no-fuzzy'], found['c4-rows'], found['c6-disk']], ['INVALID', 'INVALID', 'MET', 'MET']);
+});
+
+test('an engine that cannot be stopped has no stop date, and the run is INVALID', async () => {
+  const given = inputs('unstopped');
+  let refused = false;
+  const host = machine({ exec: (file, args) => (file === 'docker' && args[0] === 'rm' && !refused ? (refused = true, { code: 1 }) : null) });
+  assert.equal((await call(given.argv(), host)).code, 3);
+  assert.match(read(join(given.out, 'run.json')).problems.join(), /docker rm failed/);
+  assert.equal(read(join(given.out, 'raw/es/engine.json')).engine_stopped_at, undefined);
+  assert.ok(!host.calls.some((c) => c.startsWith('docker run -d --name proto-surch')));
+  clean(host, given);
 });
 
 test('an active result cache stops the lot before it starts', async () => {

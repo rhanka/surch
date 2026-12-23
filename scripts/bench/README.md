@@ -341,13 +341,22 @@ are not `same`:
 - **Digest of Elasticsearch**: matchID confirmed the pinned digest
   `sha256:159534b0…` on 2026-12-22 (inspect and pull by digest succeed, the
   manifest list is served with the same children).
-- **Window of the search memory (5b), awaiting a decision of the owner.** The
-  gate judges the highest `anon` reading of the sampler from the start of the
-  step `restore` to the end of the step `traffic`, the time between two steps
-  included. The steps `start` (start of the engine) and `stop` are outside. The
-  protocol says "the whole of stage B" (5.5b): including the start would change
-  the gate. `memory.peak` covers the whole life of the container up to the step
-  `stop`; it is published and not judged.
+- **Window of the search memory (5b)**: the whole life of the engine, its start
+  and its stop included, with the same bounds for both engines. This is the
+  reading of "the whole of stage B" (5.5b) by swarm, 2026-12-23 ("lecture du
+  protocole par swarm, 23/12"). Leaving the start and the stop out would need
+  the agreement of the owner before the measure.
+  - The gate judges the highest `anon` reading of the sampler from
+    `engine_started_at` (just before `docker run`) to `engine_stopped_at` (once
+    `docker rm -f` has returned), the time between two steps included. The
+    harness writes both dates in `raw/<engine>/engine.json`.
+  - A date missing or out of order, or more than 10 s without a reading, the
+    start and the stop included, makes the gate INVALID. A run recorded before
+    these dates existed is INVALID on this gate: no narrower window replaces it.
+  - The preparation before `docker run` (volume, `sync`, page cache) is outside:
+    there is no container to read. The stop is a kill, for both engines: an
+    orderly shutdown is not measured.
+  - `memory.peak` is read just before the stop; it is published and not judged.
 - **Completeness of the restore, not checked alike.** For Elasticsearch, an
   answer without `snapshot.shards.failed` stops the run. For Surch it is read as
   0, because no real answer of Surch has been seen by the harness yet. In the
