@@ -176,7 +176,12 @@ writes `summary.json`, `summary.md` and the raw output of each cell.
 - `--candidate-dir D --baseline-dir D` take built binaries: `bulk_bench`,
   `surch-api` and a `COMMIT` file with the full commit id.
 - `--evaluate DIR` computes the summary again from the raw files.
-- Not covered: the real-data production replay and the ES-oracle parity of M7.
+- Every open item (`- [ ]`) of the plan is answered by a gate or declared in
+  `NOT_COVERED` (`OPEN_ITEMS` in `bulk-acceptance-gates.ts`). An item that is
+  neither, or whose threshold changed, makes the run INVALID before any cell.
+- Not covered, and listed in each summary: the real-data production replay and
+  the ES-oracle parity of M7, and the gates that need a build or a measure this
+  run does not have (M3, M4, ES, health endpoint, reopen, writer scaling).
 
 Tests, without an engine or a compilation:
 

@@ -12,7 +12,9 @@
 //     censored: its throughput, latency and memory answer no gate;
 //   - the expected cells come from the plan of the profile, never from the
 //     files found on disk, so a cell that did not run is seen;
-//   - a gate over several runs holds only if each run meets it.
+//   - a gate over several runs holds only if each run meets it;
+//   - every open item of the plan is answered by a gate or declared in
+//     NOT_COVERED (see OPEN_ITEMS). One that is neither makes the run INVALID.
 
 export const KIB = 1024;
 export const BATCH = 500;
@@ -27,6 +29,8 @@ export const THRESHOLDS = {
   g1BulkRatio: 0.85,
   g1SearchP95OverIdle: 1.5,
   g1RefreshIntervalMs: 1_000,
+  /** "No search of several seconds": the plan holds 2.1 s against it. */
+  g1SearchMaxMs: 2_000,
   g2g3OverLotC: 2,
   g2g3P99Ms: 5_000,
   g5Ratio: 0.95,
@@ -83,11 +87,94 @@ export type Summary = {
   not_covered: string[];
 };
 
-export const NOT_COVERED = [
-  'Production replay on real matchID data (M7): separate condition, not run here.',
-  'ES-oracle parity (M7): run by the es-oracle workflow, not here.',
-  'G1 search p95 against the Lot C baseline: Lot C ran out of memory on G1, no baseline exists.',
+/** What the plan leaves open and no gate below evaluates. */
+export const NOT_COVERED = {
+  'production-replay': 'Production replay on real matchID data (M7): separate condition, not run here.',
+  'es-oracle': 'ES-oracle parity (M7): run by the es-oracle workflow, not here.',
+  'g1-p95-lot-c': 'G1 search p95 against the Lot C baseline: Lot C ran out of memory on G1, no baseline exists.',
+  'default-policy-m4': 'Default refresh policy, no loss of throughput against M4 (M5): no M4 build is run.',
+  'reopen-first-write': 'Reopen and first write at Lot C or less (M4): bulk_bench reports reopen_ms and first_write_ms, no Lot C run gives a baseline.',
+  'no-loss-m3': 'No loss of throughput against M3 at 1 M docs (M4): no M3 build is run.',
+  'health-endpoint': 'Health endpoint (/) p99 < 100 ms under 30 writers, and PikeVM absent from the perf top 20 (Lot 1): neither is measured.',
+  'writer-scaling': 'Throughput of 30 writers against 8 and 1, and of one writer against Lot C and M2 (Lot 1, M3): no such load is run.',
+  'store-lock-hold': 'Store-lock hold of a publish, p99 <= 10 ms (M2): bulk_bench reports publish.hold, no gate reads it.',
+  'es-throughput': 'Throughput of ES 8.6.1 at equal CPU (program gate at 28.9 M docs): ES is not run.',
+  'm0-matrix': 'Full-scale M0 matrix of Lot C and its go/no-go on the spikes S1, S3 to S6 (M0): not run here.',
+} as const;
+export type NotCovered = keyof typeof NOT_COVERED;
+
+/**
+ * What answers an open item (`- [ ]`) of plan/bulk-ingestion.md, known by the
+ * start of its text. The start goes as far as the threshold when it has one:
+ * an item whose gate changes is then unknown again.
+ */
+export type OpenItem = { starts: string; gates?: string[]; notCovered?: NotCovered[]; task?: true };
+const G1_GATES = ['g1-bulk', 'g1-visibility', 'g1-search', 'g1-search-max'];
+export const OPEN_ITEMS: OpenItem[] = [
+  // Work to do or known limits: no threshold to meet.
+  { starts: 'Run env fact-check and `perf record -g`', task: true },
+  { starts: 'Off-lock seal/densify handoff', task: true },
+  { starts: 'Per-index writer lock without changing', task: true },
+  { starts: 'Queueing bounded bulk admission', task: true },
+  { starts: 'Known limits, left to later lots', task: true },
+  // Lot 1 and the program.
+  { starts: 'Lot 1 30-writer aggregate >= single-writer aggregate', notCovered: ['writer-scaling'] },
+  { starts: 'Health endpoint (`/`) p99 < 100 ms', notCovered: ['health-endpoint'] },
+  {
+    starts: 'Program-level 28.9 M dataprep gate: 0 dropped sub-chunks, 0 timeouts at 10 s, exact `_count`, >= ES 8.6.1 throughput at equal CPU, peak RSS <= 7.5 GiB',
+    gates: ['zero-loss-29m', 'peak-rss-29m'], notCovered: ['es-throughput'],
+  },
+  // Owner-accepted open gates, and those open without an acceptance.
+  { starts: 'Sequencer p99 <= 8 ms', gates: ['sequencer-p99'] },
+  { starts: '80 000 docs/s sustained at 29.4 M docs', gates: ['throughput-29m'] },
+  { starts: 'Peak RSS vs Lot C / jemalloc', gates: ['peak-rss-lot-c'] },
+  { starts: 'M5 `_refresh` gate: after 10 M docs in 3 s or less', gates: ['refresh-10m'] },
+  { starts: 'G4 memory per idle index within 64 KiB of Lot C', gates: ['g4-idle-memory'] },
+  { starts: 'Production replay on real matchID data', notCovered: ['production-replay'] },
+  // M0, M2, M3.
+  { starts: 'Run full-scale M0 matrix', notCovered: ['m0-matrix'] },
+  { starts: 'Evaluate M0 go/no-go gates', notCovered: ['m0-matrix'] },
+  { starts: 'Gate (`bulk_bench`, production env): NOT MET. Peak RSS', gates: ['peak-rss-lot-c'], notCovered: ['store-lock-hold'] },
+  {
+    starts: 'Gates on the dedicated 32-vCPU VM, 30 writers unless stated, run by the conductor on `1182126`',
+    gates: ['sequencer-p99', 'throughput-29m', 'peak-rss-lot-c'], notCovered: ['writer-scaling'],
+  },
+  // M4.
+  { starts: '80 000 docs/s sustained: met by M4b at 10 M', gates: ['throughput-29m', 'flatness-29m'] },
+  { starts: 'No loss against M3 at 1 M docs', notCovered: ['no-loss-m3'] },
+  { starts: 'Peak RSS ≤ 7.5 GiB', gates: ['peak-rss-29m'] },
+  { starts: 'Reopen and first write ≤ Lot C', notCovered: ['reopen-first-write'] },
+  { starts: 'G1 (searches during writes) and G2 (updates)', gates: [...G1_GATES, 'g2'], notCovered: ['g1-p95-lot-c'] },
+  // M5.
+  { starts: 'Default policy, no loss of throughput against M4', notCovered: ['default-policy-m4'] },
+  { starts: '`_refresh` after 10 M docs in 3 s or less, with an exact `_count`', gates: ['refresh-10m'] },
+  { starts: 'G1 with `refresh_interval`: bulk at 0.85x or more', gates: ['g1-bulk'] },
+  { starts: 'G1, search p95 at 1.5x the idle p95 or less', gates: ['g1-search'] },
+  { starts: 'G1, visibility lag p99 within the interval plus a seal', gates: ['g1-visibility'] },
+  { starts: 'G1, no search of several seconds', gates: ['g1-search-max'] },
+  // M6.
+  { starts: 'G4, memory per idle index within 64 KiB of Lot C', gates: ['g4-idle-memory'] },
+  { starts: '80 000 docs/s at 29.4 M docs', gates: ['throughput-29m'] },
+  { starts: 'M5 gate, `_refresh` after 10 M docs in 3 s or less', gates: ['refresh-10m'] },
 ];
+
+/** Why the open items of the plan are not all accounted for; empty if they are. */
+export function unanswered(plan: string, evaluated: string[], items: OpenItem[] = OPEN_ITEMS, declared: Json = NOT_COVERED): string[] {
+  const open = [...plan.matchAll(/^\s*[-*+] \[ \] +(.*)$/gm)].map((found) => found[1]);
+  // An empty or cut file would otherwise leave nothing to answer.
+  if (open.length === 0) return ['the plan shows no open item: missing, cut, or closed since'];
+  return open.flatMap((text) => {
+    const title = text.length > 100 ? `${text.slice(0, 100)}...` : text;
+    const item = items.find(({ starts }) => text.startsWith(starts));
+    if (!item) return [`open item of the plan neither evaluated nor declared in NOT_COVERED: ${title}`];
+    const { gates = [], notCovered = [], task } = item;
+    if (!task && gates.length + notCovered.length === 0) return [`open item of the plan without an answer: ${title}`];
+    return [
+      ...gates.filter((id) => !evaluated.includes(id)).map((id) => `gate ${id} was not evaluated, for the open item: ${title}`),
+      ...notCovered.filter((id) => !(id in declared)).map((id) => `${id} is not declared in NOT_COVERED, for the open item: ${title}`),
+    ];
+  });
+}
 
 export function buildProfile(name: 'full' | 'smoke'): Profile {
   const full = name === 'full';
@@ -222,7 +309,8 @@ export function parseBench(cell: BenchCell, stdout: string): { results: Json[]; 
 
 type Measured = { ok: boolean; observed: string };
 
-export function evaluate(profile: Profile, found: CellResult[], provenance: Json, problems: string[]): Summary {
+/** `plan` is the text of plan/bulk-ingestion.md: its open items must all be accounted for. */
+export function evaluate(profile: Profile, found: CellResult[], provenance: Json, runProblems: string[], plan: string): Summary {
   const byId = new Map(found.map((c) => [c.id, c]));
   const cells: CellResult[] = profile.cells.map(({ id }) => {
     const cell = byId.get(id);
@@ -387,6 +475,14 @@ export function evaluate(profile: Profile, found: CellResult[], provenance: Json
     const ratio = positive(r, 'search_p95_ms') / positive(r, 'idle_search_p95_ms');
     return [{ ok: ratio <= T.g1SearchP95OverIdle, observed: `${f(ratio)}x (${f(num(r, 'search_p95_ms'))} / ${f(num(r, 'idle_search_p95_ms'))} ms)` }];
   });
+  gate('g1-search-max', 'G1: longest search during the load', 'M5', `< ${T.g1SearchMaxMs / 1_000} s, over HTTP and in bulk_bench`, ['g1-search', 'g1-candidate'], () =>
+    [served('g1-search'), use('g1-candidate')].map((r, i) => {
+      const id = ['g1-search', 'g1-candidate'][i];
+      const searches = num(r, 'search_queries');
+      if (searches < profile.minSearches) throw new Unusable(`${id}: fewer than ${profile.minSearches} searches`);
+      const max = positive(r, 'search_max_ms');
+      return { ok: max < T.g1SearchMaxMs, observed: `${id} ${f(max, 0)} ms (${searches} searches)` };
+    }));
 
   for (const [name, title, rows] of [['g2', 'G2: partial updates', ['50 %', '100 %']], ['g3', 'G3: deletes', ['50 %']]] as const) {
     const ids = [`${name}-baseline`, `${name}-candidate`];
@@ -411,6 +507,7 @@ export function evaluate(profile: Profile, found: CellResult[], provenance: Json
       return { ok: b <= a, observed: `${op} ${f(b)} / ${f(a)} ms` };
     }));
 
+  const problems = [...new Set([...runProblems, ...unanswered(plan, gates.map((g) => g.id))])];
   // A cell no gate read still had to run: M7 asks for the whole matrix.
   const invalid = problems.length > 0 || cells.some((c) => !c.valid) || gates.some((g) => g.verdict === 'INVALID');
   const verdict: Verdict = gates.some((g) => g.verdict === 'NOT_MET') ? 'NOT_MET' : invalid ? 'INVALID' : 'MET';
@@ -419,7 +516,7 @@ export function evaluate(profile: Profile, found: CellResult[], provenance: Json
     verdict,
     acceptance: verdict === 'MET' && !invalid && profile.name === 'full',
     profile: profile.name,
-    provenance, problems, gates, cells, not_covered: NOT_COVERED,
+    provenance, problems, gates, cells, not_covered: Object.values(NOT_COVERED),
   };
 }
 
@@ -442,6 +539,7 @@ export function renderMarkdown(summary: Summary): string {
   lines.push(`Verdict: ${label[summary.verdict]} (profile \`${summary.profile}\`).`);
   if (summary.profile !== 'full') lines.push('', 'A smoke run checks the harness only. It accepts nothing, whatever its gates say.');
   else if (!summary.acceptance) lines.push('', 'The acceptance is not obtained.');
+  lines.push('', `${summary.not_covered.length} open points of the plan are not evaluated by this run, whatever the verdict: see "Not covered".`);
   if (summary.problems.length > 0) lines.push('', '## Problems of the run', '', ...summary.problems.map((p) => `- ${cellText(p)}`));
   lines.push('', '## Gates', '', '| gate | threshold | observed | verdict | source |', '|---|---|---|---|---|');
   for (const g of summary.gates) lines.push(`| ${[g.title, g.threshold, g.observed, label[g.verdict], g.source].map(cellText).join(' | ')} |`);
