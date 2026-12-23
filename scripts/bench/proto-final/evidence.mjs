@@ -476,10 +476,17 @@ export function readings(evidence) {
     const b1 = pair(controlB1);
     return { es: value(es), surch: value(surch), notes: [`matched rows: ES ${es.matched}, Surch ${surch.matched}`, `control B1: ES ${b1.es} rows/s, Surch ${b1.surch} rows/s`] };
   };
-  const anonymous = (engine) => {
-    const [from, to] = [find(engine, 'restore').started_at, find(engine, 'traffic').ended_at].map((t) => Date.parse(t));
+  /** The whole life of the engine, from its start to its stop: the same bounds for both. */
+  const anonymous = (engine, { record }) => {
+    const marks = [
+      find(engine, 'start')?.started_at, record.engine_started_at, find(engine, 'restore').started_at,
+      find(engine, 'traffic').ended_at, record.engine_stopped_at, find(engine, 'stop')?.ended_at,
+    ].map((t) => Date.parse(t ?? ''));
+    // Never a narrower window instead: without these dates the peak of the start or of the stop could be missed.
+    if (!marks.every((t, i) => Number.isFinite(t) && (i === 0 || t >= marks[i - 1]))) refuse(`${engine}: the start and the stop of the engine are not dated, or not in order`);
+    const [from, to] = [marks[1], marks[4]];
     // The steps follow each other: a gap between two of them is a gap too.
-    const gaps = samplingProblems(sampler, CONTAINER[engine], find(engine, 'restore').started_at, find(engine, 'traffic').ended_at, engine).filter((p) => !p.includes('CPU steal'));
+    const gaps = samplingProblems(sampler, CONTAINER[engine], record.engine_started_at, record.engine_stopped_at, engine).filter((p) => !p.includes('CPU steal'));
     if (gaps.length > 0) refuse(list(gaps));
     const rows = sampler.filter((r) => r.kind === 'container' && r.container === CONTAINER[engine] && Date.parse(r.t) >= from && Date.parse(r.t) <= to);
     let most = 0;
@@ -512,7 +519,7 @@ export function readings(evidence) {
       'c5-indexing-memory': stageA((r) => (r.memory_peak_readable === true ? positive(r, 'memory_peak_bytes') : refuse('stage A: memory.peak is not readable')), ES_INDEXING.peakBytes),
       'c5-search-memory': judged(['restore', 'lot', 'types', 'search', 'parity', 'traffic'], () => {
         const peak = pair((engine, { record }) => positive(record, 'final.memory_peak_bytes'));
-        return { es: anonymous('es'), surch: anonymous('surch'), notes: [`memory.peak, published and not judged: ES ${peak.es}, Surch ${peak.surch}`] };
+        return { ...pair(anonymous), notes: [`memory.peak, published and not judged: ES ${peak.es}, Surch ${peak.surch}`] };
       }),
       'c6-disk': judged(['restore'], () => pair((engine, { record }) => {
         if (!(Date.parse(record.restore.disk_at) <= Date.parse(find(engine, 'lot')?.started_at))) refuse(`${engine}: the disk was not measured before the first query`);

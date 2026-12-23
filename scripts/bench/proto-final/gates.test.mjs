@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { FROZEN, GATES, LIMITS, compare, cut, deviations, evaluate, exitCode, renderMarkdown } from './gates.mjs';
 import { readings } from './evidence.mjs';
-import { uncached } from './plan.mjs';
+import { CONTAINER, uncached } from './plan.mjs';
 import { goodEvidence, withCutoffs } from './fixtures.mjs';
 
 const judge = (evidence) => {
@@ -113,8 +113,8 @@ test('OOM and restart void the run', () => {
     allVoid(after((e) => { e.engines.surch.record.final[key] = value; }), /out of memory|restarted/);
   }
   const summary = after((e) => { e.sampler.findLast((r) => r.container === 'proto-surch').oom_kill = 1; });
-  // The last row belongs to the step that stops the engine: it is not a measure.
-  assert.equal(verdict(summary, 'c5-search-memory'), 'MET');
+  // The last reading, while the engine stops, counts for the memory as any other.
+  assert.equal(verdict(summary, 'c5-search-memory'), 'INVALID');
   assert.equal(verdict(after((e) => { e.sampler.filter((r) => r.container === 'proto-surch')[200].oom_kill = 1; }), 'c5-search-memory'), 'INVALID');
 });
 
@@ -193,6 +193,39 @@ test('memory: a missing or zero reading is INVALID, never a small one', () => {
   assert.equal(verdict(after((e) => { delete e.engines.es.record.final.memory_peak_bytes; }), 'c5-search-memory'), 'INVALID');
   // The highest reading is judged, wherever it stands.
   assert.equal(verdict(after((e) => { e.sampler.filter((r) => r.container === 'proto-surch')[200].anon = 1.6e9; }), 'c5-search-memory'), 'NOT_MET');
+});
+
+test('memory: the start and the stop of the engine are inside the window, with the same bounds for both', () => {
+  // A peak in one reading, the first or the last of the life of the engine.
+  const peak = (engine, pick) => gate(after((e) => { pick(e.sampler.filter((r) => r.container === CONTAINER[engine])).anon = 6e9; }), 'c5-search-memory');
+  for (const pick of [(rows) => rows[0], (rows) => rows.at(-1)]) {
+    const [es, surch] = [peak('es', pick), peak('surch', pick)];
+    assert.deepEqual([es.es, es.surch, es.verdict], [6e9, 1.5e9, 'MET']);
+    assert.deepEqual([surch.es, surch.surch, surch.verdict], [3e9, 6e9, 'NOT_MET']);
+  }
+  const step = (e, engine, id) => e.run.steps.find((s) => s.engine === engine && s.id === id);
+  for (const engine of ['es', 'surch']) {
+    const record = (e) => e.engines[engine].record;
+    // Without these dates, or with dates that narrow the window, the former window is not used instead.
+    for (const change of [
+      (e) => { delete record(e).engine_started_at; }, (e) => { delete record(e).engine_stopped_at; }, (e) => { record(e).engine_stopped_at = null; },
+      (e) => { record(e).engine_started_at = step(e, engine, 'lot').started_at; }, (e) => { record(e).engine_stopped_at = step(e, engine, 'traffic').started_at; },
+      (e) => { e.run.steps = e.run.steps.filter((s) => s !== step(e, engine, 'start')); }, (e) => { e.run.steps = e.run.steps.filter((s) => s !== step(e, engine, 'stop')); },
+    ]) {
+      const summary = after(change);
+      assert.match(gate(summary, 'c5-search-memory').observed, new RegExp(`^${engine}: the start and the stop of the engine are not dated`));
+      assert.deepEqual([verdict(summary, 'c5-search-memory'), verdict(summary, 'c4-rows')], ['INVALID', 'MET']);
+    }
+    // The sampler has to cover both phases.
+    for (const id of ['start', 'stop']) {
+      const summary = after((e) => {
+        const { started_at: from, ended_at: to } = step(e, engine, id);
+        e.sampler = e.sampler.filter((r) => !(r.container === CONTAINER[engine] && r.t >= from && r.t < to));
+      });
+      assert.match(gate(summary, 'c5-search-memory').observed, /a gap of \d+ s in the readings/);
+      assert.equal(verdict(summary, 'c4-rows'), 'MET');
+    }
+  }
 });
 
 test('disk: zero, missing or measured after a query is INVALID', () => {
@@ -493,8 +526,9 @@ test('no reading can go missing in silence', () => {
     for (const path of leaves(root(goodEvidence()))) {
       const full = `${name}.${path.join('.')}`;
       if (free.test(full) || path[0] === 'bulk_fail_reasons') continue;
-      // The steps that are not judged may lack anything.
-      if (name === 'run' && path[0] === 'steps' && ['start', 'stop'].includes(goodEvidence().run.steps[path[1]].id)) continue;
+      // The start and the stop are not judged: only the dates that bound the memory window are read.
+      const at = name === 'run' && path[0] === 'steps' ? `${goodEvidence().run.steps[path[1]].id} ${path[2]}` : '';
+      if (/^(start|stop) /.test(at) && !['start started_at', 'stop ended_at'].includes(at)) continue;
       const summary = after((e) => {
         const holder = path.slice(0, -1).reduce((o, key) => o[key], name.split('.').reduce((o, key) => o[key], e));
         delete holder[path.at(-1)];
