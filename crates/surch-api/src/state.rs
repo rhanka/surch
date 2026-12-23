@@ -2320,7 +2320,7 @@ static DENSIFY_FIRINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 static DENSIFY_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WRITE_LOCK_HOLDS: HoldStats = HoldStats::new();
 /// Lot M3: waits of write batches at the gate of their index, and holds of its
-/// sequencer.
+/// sequencer, by a chunk or by the rotation that hands a generation over.
 static GATE_WAITS: HoldStats = HoldStats::new();
 static SEQUENCER_HOLDS: HoldStats = HoldStats::new();
 /// Partial updates done under the sequencer though their batch was prepared:
@@ -4649,6 +4649,7 @@ impl InMemoryIndex {
         let started = Instant::now();
         let index_writer::SealedWrites {
             layer: own_layer,
+            deaths,
             segment,
             value_kinds,
             next_seq_no,
@@ -4661,20 +4662,16 @@ impl InMemoryIndex {
             index.install_joined_segment(&segment, prefixes);
             index.push_empty_active_segment(own_layer.doc_end);
         }
-        let older: Vec<u32> = own_layer
-            .tombstones
-            .iter()
-            .copied()
-            .filter(|&target| target < own_layer.doc_base)
-            .collect();
-        if !older.is_empty() {
+        // Its own dead documents are dead in its segment already.
+        let older = deaths.partition_point(|&target| target < own_layer.doc_base);
+        if older > 0 {
             Arc::make_mut(&mut self.index).tombstone_docs_mode(
-                &older,
+                &deaths[..older],
                 surch_index::document_index::generation::TombstoneMode::Published,
             );
         }
-        if !own_layer.tombstones.is_empty() {
-            Arc::make_mut(&mut self.dead).extend_from_slice(&own_layer.tombstones);
+        if !deaths.is_empty() {
+            Arc::make_mut(&mut self.dead).extend_from_slice(&deaths);
         }
         let kept = self.published_layers.len();
         let kept = kept.checked_sub(layers.replaced.len()).filter(|&kept| {

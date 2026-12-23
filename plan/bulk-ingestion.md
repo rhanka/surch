@@ -66,7 +66,13 @@ See `docs/ops/persistence.md` ("Downgrade safety").
 
 ### Lot 4 — Commit scaling, budget defaults, and admission (gated on Lot 2/3 measurements)
 - [x] Code defaults for `SURCH_FLUSH_BUDGET_BYTES` (256 MiB) and `SURCH_DENSIFY_BUDGET_DOCS` (500 k–1 M), with `0` still disabling.
-- [ ] Off-lock seal/densify handoff or tuned budgets based on measured tail spikes.
+- [x] Off-lock seal/densify handoff or tuned budgets based on measured tail spikes. The handoff itself came with M3 (seal lane) and M4 (fold and merge lanes): seal, fold and merge build with no lock. This item removes what still grew with the generation under the sequencer (branch `lot/l69-offlock-seal-densify`):
+  - The next generation is given room for as many ids as the one just closed, and an eighth more. Its id maps used to grow from nothing, each growth moving every entry under the sequencer. The first generation after the writer starts still grows.
+  - The tombstones are sorted by the seal, off every lock, no longer by the rotation; the install under the store lock no longer filters them.
+  - The rotation is counted in the sequencer holds; it was not measured before.
+  - Budgets unchanged: the seal and the fold hold no lock, so a smaller budget would not shorten a hold, and no measurement supports another value.
+  - Measured on the loaded workstation, trends only. Before, release binary of M6, G2 at 50 % updates, 500 000 ids, 900 000 operations, 4 writers: 3 publishes, store-lock hold 3.5 ms at most; sequencer p99 1.2 ms but max 489 ms. Before and after, debug build, one writer, 300 000 overwrites per generation, median of 10: longest sequencer hold of a chunk 62 to 9 ms, rotation 107 to 0.11 ms.
+- [ ] VM: sequencer max and p99, publish hold and peak RSS of the item above, before and after, on `bulk_bench --mode throughput` and `--mode g2 --scale smoke --id-set 1000000 --docs 1500000` (the G2 default triggers no publish).
 - [ ] Per-index writer lock without changing NRT/refresh visibility semantics.
 - [ ] Queueing bounded bulk admission modeled on `search_executor` (429 only past a hard bound and after verifying dataprep retry handling).
 

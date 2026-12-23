@@ -928,6 +928,99 @@ fn t_pause_background(at: PausePoint) {
     assert_changed_after_every_fold(&app);
 }
 
+/// The seal and the fold work beside everybody else: neither the store nor the
+/// sequencer is held before, nor once their result is ready to install.
+#[test]
+fn the_seal_and_the_fold_hold_no_lock_while_they_work() {
+    for at in [
+        PausePoint::Seal,
+        PausePoint::Publish,
+        PausePoint::FoldInstall,
+    ] {
+        let (app, pause) = paused_app(at);
+        let writer = app.writer_of(DOCS).unwrap();
+        app.apply_document_writes(OLD_IDS.map(old_version).to_vec());
+        let lane = std::thread::spawn({
+            let (app, writer) = (app.clone(), Arc::clone(&writer));
+            move || {
+                publish_only(&app);
+                app.run_folds(DOCS, &writer, true).unwrap();
+            }
+        });
+        pause.reached.recv().unwrap();
+        assert!(app.store.try_write().is_ok(), "{at:?} holds the store");
+        assert!(writer.seq.try_lock().is_ok(), "{at:?} holds the sequencer");
+        change_old_versions(&app);
+        assert_changed_realtime(&app);
+        pause.resume.send(()).unwrap();
+        lane.join().unwrap();
+        assert_changed_after_every_fold(&app);
+    }
+}
+
+/// The rotation reserves what the next generation needs, so that no write of a
+/// steady load waits for a map that grows under the sequencer.
+#[test]
+fn a_rotation_leaves_room_for_the_next_generation() {
+    const DOCUMENTS: usize = 2_000;
+    let app = new_app();
+    let writer = app.writer_of(DOCS).unwrap();
+    let room = || {
+        let seq = writer.lock_seq();
+        let active = seq.active.as_ref().unwrap();
+        (active.builder.room(), active.ops.capacity())
+    };
+    app.apply_document_writes(numbered(0..DOCUMENTS));
+    publish_only(&app);
+    let reserved = room();
+    assert!(reserved.0.iter().all(|&room| room >= DOCUMENTS));
+    assert!(reserved.1 >= DOCUMENTS);
+    // Overwrites and new documents alike.
+    app.apply_document_writes(numbered(DOCUMENTS / 2..DOCUMENTS / 2 + DOCUMENTS));
+    assert_eq!(room(), reserved, "the generation grew");
+    app.ensure_terms_ready(DOCS);
+    assert_eq!(app.count(DOCS) as usize, DOCUMENTS / 2 + DOCUMENTS);
+    let all = hits(&app, json!({"match_all": {}}));
+    assert_eq!(all.len(), DOCUMENTS / 2 + DOCUMENTS);
+}
+
+/// Documents that die in any order, those of older generations mixed with
+/// those of the same one, disappear with the publish that shows the new ones.
+#[test]
+fn deaths_in_any_order_are_published_together() {
+    const IDS: usize = 40;
+    let app = new_app();
+    let write = |id: usize, tag: &str| {
+        let source = json!({"body": "alpha", "tag": tag});
+        index_op(&format!("n{id}"), source)
+    };
+    let dead = || app.store.read().unwrap().indices[DOCS].dead.count();
+    app.apply_document_writes((0..IDS).map(|id| write(id, "red")).collect());
+    publish_only(&app);
+    assert_eq!(dead(), 0);
+
+    // Each document dies newest first; every other one dies twice.
+    let twice = (0..IDS).rev().step_by(2).map(|id| write(id, "grey"));
+    let writes = twice.chain((0..IDS).rev().map(|id| write(id, "blue")));
+    app.apply_document_writes(writes.collect());
+    app.apply_document_writes(vec![delete_op("n7"), delete_op("n30")]);
+    let before = published_view(&app);
+    assert_eq!(tag_counts(&before), BTreeMap::from([("red".into(), 40)]));
+
+    publish_only(&app);
+    assert_eq!(dead(), IDS + IDS / 2 + 2);
+    let blue = BTreeMap::from([("blue".to_owned(), 38)]);
+    assert_eq!(tag_counts(&app), blue);
+    assert_eq!(
+        hits(&app, json!({"term": {"body": "alpha"}})).len(),
+        IDS - 2
+    );
+    assert_eq!(tag_counts(&before), BTreeMap::from([("red".into(), 40)]));
+    app.refresh_index(DOCS).unwrap();
+    assert_eq!(dead(), 0);
+    assert_eq!(tag_counts(&app), blue);
+}
+
 /// T-pause (b): the old version is in a frozen generation nobody sealed yet.
 #[test]
 fn t_pause_old_version_frozen_and_unsealed() {
