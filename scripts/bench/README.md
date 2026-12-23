@@ -276,8 +276,11 @@ node scripts/bench/proto-final/proto-final.mjs --evaluate DIR --chronology chron
   `surch-image.json`, `snapshot.json`, `sampler.ndjson`). Without it, the two
   indexing gates are NOT_COVERED.
 
-`chronology.json` closes the run. Until it is there, no gate can be MET or
-NOT_MET:
+`chronology.json` closes the run. While a date is missing, in stage B or in
+stage A once `--stage-a` is given, the verdict of the run is INVALID (exit 3),
+even when a target is missed. Every gate of the stage that is not dated is
+INVALID too. A stage that is dated keeps its verdicts, by gate and by criterion.
+The file is accepted once, so write it when both stages are deleted:
 
 ```json
 {

@@ -47,15 +47,22 @@ export function loadEvidence(dir) {
 // Rules common to every gate
 
 const DELETED = ['server_deleted_at', 'volume_deleted_at', 'ip_deleted_at'];
+const ORDER = ['created_at', 'started_at', 'measure_started_at', 'measure_ended_at', 'uploaded_at'];
+const dated = (marks, key) => Date.parse(marks?.[key] ?? '');
+
+/** The dates a stage still lacks: until there is none, the run is not closed. */
+function missingDates(stage, marks) {
+  const missing = [...ORDER, ...DELETED].filter((key) => !Number.isFinite(dated(marks, key)));
+  return missing.length > 0 ? [`stage ${stage}: incomplete chronology (${missing.join(', ')})`] : [];
+}
 
 /** Creation, start, measure, upload and deletion, all dated, in order, within the hard bound. */
 export function chronologyProblems(stage, marks) {
-  const order = ['created_at', 'started_at', 'measure_started_at', 'measure_ended_at', 'uploaded_at'];
-  const at = (key) => Date.parse(marks?.[key] ?? '');
-  const missing = [...order, ...DELETED].filter((key) => !Number.isFinite(at(key)));
-  if (missing.length > 0) return [`stage ${stage}: incomplete chronology (${missing.join(', ')})`];
+  const at = (key) => dated(marks, key);
+  const missing = missingDates(stage, marks);
+  if (missing.length > 0) return missing;
   const problems = [];
-  for (const [i, key] of order.slice(1).entries()) if (at(key) < at(order[i])) problems.push(`stage ${stage}: ${key} is before ${order[i]}`);
+  for (const [i, key] of ORDER.slice(1).entries()) if (at(key) < at(ORDER[i])) problems.push(`stage ${stage}: ${key} is before ${ORDER[i]}`);
   for (const key of DELETED) if (at(key) < at('uploaded_at')) problems.push(`stage ${stage}: ${key} is before the upload`);
   const spent = (at('uploaded_at') - at('created_at')) / 1_000;
   if (spent > LIMITS.hardBoundS[stage]) problems.push(`stage ${stage}: ${spent} s from creation to upload, the hard bound is ${LIMITS.hardBoundS[stage]} s`);
@@ -411,6 +418,14 @@ function indexing({ stageA, chronology, run }) {
 
 // ---------------------------------------------------------------------------
 
+const marksOfB = ({ run, chronology }) => ({ ...run.timeline, ...chronology?.stage_b });
+
+/** Why the run is not closed. Stage A counts once its evidence is supplied. A rehearsal has nothing to close. */
+function unclosed(evidence) {
+  if (evidence.run?.mode !== 'protocol') return [];
+  return [...(evidence.stageA ? missingDates('A', evidence.chronology?.stage_a) : []), ...missingDates('B', marksOfB(evidence))];
+}
+
 /** What makes every gate of stage B INVALID. */
 export function stageBProblems({ run, chronology, engines, unreadable }) {
   if (!run) return ['run.json is missing', ...unreadable];
@@ -422,11 +437,11 @@ export function stageBProblems({ run, chronology, engines, unreadable }) {
   if (!Number.isSafeInteger(expected) || expected <= 0) problems.push('no expected count');
   for (const [file, sha] of Object.entries(SERIES)) if (run.series?.[file] !== sha) problems.push(`series ${file} is not the pinned one`);
   for (const engine of ENGINES) problems.push(...engineProblems(engine, engines[engine].record, { expected, rehearsal }));
-  if (!rehearsal) problems.push(...chronologyProblems('B', { ...run.timeline, ...chronology?.stage_b }));
+  if (!rehearsal) problems.push(...chronologyProblems('B', marksOfB({ run, chronology })));
   return problems;
 }
 
-/** The readings gates.mjs judges, and the problems that void stage B. */
+/** The readings gates.mjs judges, the problems that void stage B, and the dates that keep the run open. */
 export function readings(evidence) {
   const { run, engines, sampler, parity } = evidence;
   const problems = stageBProblems(evidence);
@@ -479,6 +494,7 @@ export function readings(evidence) {
 
   return {
     problems,
+    unclosed: unclosed(evidence),
     readings: {
       'c1-indexing': stageA((r) => positive(r, 'wall_s'), ES_INDEXING.wallS),
       'c2-throughput': judged(['search'], search('reqS')),
