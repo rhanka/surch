@@ -71,7 +71,8 @@ pub struct IdLayer {
     /// publish replay). `None` until [`IdLayerBuilder::record_revision`]
     /// fills the slot; slots of superseded documents keep their revision.
     pub revisions: Vec<Option<DocumentRevision>>,
-    /// Doc ids killed by the generation, any age, sorted & deduped at freeze.
+    /// Doc ids killed by the generation, any age, in the order they died. The
+    /// seal sorts its copy, off the sequencer.
     pub tombstones: Vec<u32>,
     /// Live-document delta of the generation (+1 per fresh insert, −1 per
     /// successful delete, 0 per overwrite).
@@ -143,6 +144,18 @@ impl IdLayer {
     }
 }
 
+/// Room for the next generation when the last one held `len` entries: as many,
+/// and an eighth more. Generations closed by the flush budget are about the
+/// same size.
+pub(super) fn room_for_next(len: usize) -> usize {
+    len + len / 8
+}
+
+/// A frozen layer gives back the room it reserved when it uses less than one
+/// part in this many. Few entries are left to move then: the freeze holds the
+/// sequencer.
+const UNUSED_ROOM: usize = 16;
+
 /// The mutable current layer of a writer. Freeze it into an [`IdLayer`] at
 /// rotation; until then lookups see it as the newest layer.
 #[derive(Debug, Default)]
@@ -168,6 +181,31 @@ impl IdLayerBuilder {
             next_doc_id: doc_base,
             ..Self::default()
         }
+    }
+
+    /// The builder of the generation that follows this one, with room for as
+    /// many ids. A map that grows moves every entry it holds, under the
+    /// sequencer: 50 ms at 300 000 ids, 200 ms at a million.
+    pub fn successor(&self) -> Self {
+        let docs = room_for_next(self.reverse.len());
+        Self {
+            forward: HashMap::with_capacity(room_for_next(self.forward.len())),
+            reverse: Vec::with_capacity(docs),
+            documents: Vec::with_capacity(docs),
+            revisions: Vec::with_capacity(docs),
+            ..Self::new(self.generation + 1, self.next_doc_id)
+        }
+    }
+
+    /// Ids and documents this builder can hold before it grows.
+    #[cfg(test)]
+    pub(super) fn room(&self) -> [usize; 4] {
+        [
+            self.forward.capacity(),
+            self.reverse.capacity(),
+            self.documents.capacity(),
+            self.revisions.capacity(),
+        ]
     }
 
     /// First doc id covered by this generation.
@@ -290,13 +328,11 @@ impl IdLayerBuilder {
             .flatten()
     }
 
-    /// Freeze into an immutable [`IdLayer`]. Tombstones are sorted and
-    /// deduplicated; trailing `None` slots beyond `doc_end` are trimmed.
+    /// Freeze into an immutable [`IdLayer`]. Trailing `None` slots beyond
+    /// `doc_end` are trimmed. Runs under the sequencer: nothing here may take a
+    /// time that grows with the generation.
     pub fn freeze(self) -> IdLayer {
         let doc_end = self.next_doc_id;
-        let mut tombstones = self.tombstones;
-        tombstones.sort_unstable();
-        tombstones.dedup();
         let used = (doc_end - self.doc_base) as usize;
         let mut reverse = self.reverse;
         let mut documents = self.documents;
@@ -304,15 +340,24 @@ impl IdLayerBuilder {
         reverse.truncate(used);
         documents.truncate(used);
         revisions.truncate(used);
+        let mut forward = self.forward;
+        if forward.len() < forward.capacity() / UNUSED_ROOM {
+            forward.shrink_to_fit();
+        }
+        if used < reverse.capacity() / UNUSED_ROOM {
+            reverse.shrink_to_fit();
+            documents.shrink_to_fit();
+            revisions.shrink_to_fit();
+        }
         IdLayer {
             generation: self.generation,
             doc_base: self.doc_base,
             doc_end,
-            forward: self.forward,
+            forward,
             reverse,
             documents,
             revisions,
-            tombstones,
+            tombstones: self.tombstones,
             live_delta: self.live_delta,
         }
     }
@@ -1044,6 +1089,62 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn numbered_upserts(builder: &mut IdLayerBuilder, count: usize) {
+        for n in 0..count {
+            let blob = SourceBlob::OnDisk {
+                offset: n as u64,
+                length: 1,
+                codec: 0,
+            };
+            let doc_id = builder.record_upsert(&format!("id-{n}"), blob, None);
+            let revision = DocumentRevision {
+                version: 1,
+                seq_no: n as u64,
+            };
+            builder.record_revision(doc_id, revision);
+        }
+    }
+
+    /// A generation as large as the last one, and up to an eighth larger, never
+    /// grows: growing moves every entry under the sequencer.
+    #[test]
+    fn a_generation_has_room_for_as_many_ids_as_the_last_one() {
+        const DOCS: usize = 10_000;
+        let mut first = IdLayerBuilder::new(3, 40);
+        numbered_upserts(&mut first, DOCS);
+        let mut second = first.successor();
+        assert_eq!((second.generation, second.doc_base()), (4, 40 + 10_000));
+        assert_eq!(second.next_doc_id(), second.doc_base());
+        let room = second.room();
+        assert!(room.iter().all(|&room| room >= DOCS + DOCS / 8), "{room:?}");
+        numbered_upserts(&mut second, DOCS + DOCS / 8);
+        assert_eq!(second.room(), room);
+
+        // The room follows the size of the generations, down too.
+        let mut third = second.successor();
+        numbered_upserts(&mut third, 10);
+        let fourth = third.successor();
+        assert!(fourth.room().iter().all(|&room| room < 100));
+        // A small layer does not keep the room of a large one.
+        let small = third.freeze();
+        assert!(small.forward.capacity() < 100);
+        assert!(small.reverse.capacity() < 100);
+        assert!(small.documents.capacity() < 100);
+        assert!(small.revisions.capacity() < 100);
+        assert_eq!(
+            (small.doc_end - small.doc_base, small.forward.len()),
+            (10, 10)
+        );
+        let live = IdEntry::Live {
+            doc_id: small.doc_base + 7,
+        };
+        assert_eq!(small.forward.get("id-7"), Some(&live));
+        assert_eq!(
+            small.uid(small.doc_base + 7).map(|uid| &**uid),
+            Some("id-7")
+        );
     }
 
     /// Targeted edge cases: empty / deletes-only layers at the start, middle,
