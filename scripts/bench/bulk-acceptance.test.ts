@@ -226,7 +226,20 @@ test('an answer to an open item has to exist', () => {
 
 test('the plan of the repo has no open item left unanswered', () => {
   const plan = readFileSync(new URL('../../plan/bulk-ingestion.md', import.meta.url), 'utf8');
-  assert.deepEqual(unanswered(plan, judge(goodRun()).gates.map((g) => g.id)), []);
+  const gates = judge(goodRun()).gates.map((g) => g.id);
+  assert.deepEqual(unanswered(plan, gates), []);
+  // The M2 gate on bulk_bench has two parts, and no gate reads either: the
+  // server peak RSS is another measure. Both are declared, and reported.
+  const m2 = plan.split('\n').filter((line) => line.startsWith('- [ ] Gate (`bulk_bench`, production env)'));
+  assert.equal(m2.length, 1);
+  assert.match(m2[0], /Peak RSS .* and a publish holds the lock/);
+  assert.deepEqual(unanswered(m2[0], []), []);
+  const report = renderMarkdown(evaluate(full, goodRun(), {}, [], plan));
+  for (const id of ['bulk-bench-peak-rss', 'store-lock-hold'] as const) {
+    const declared = Object.fromEntries(Object.entries(NOT_COVERED).filter(([key]) => key !== id));
+    assert.match(unanswered(m2[0], gates, OPEN_ITEMS, declared).join(), new RegExp(`^${id} is not declared`));
+    assert.ok(report.includes(`- ${NOT_COVERED[id]}`), id);
+  }
 });
 
 test('the report shows each gate and each invalid cell', () => {

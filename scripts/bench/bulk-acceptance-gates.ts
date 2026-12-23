@@ -98,6 +98,7 @@ export const NOT_COVERED = {
   'health-endpoint': 'Health endpoint (/) p99 < 100 ms under 30 writers, and PikeVM absent from the perf top 20 (Lot 1): neither is measured.',
   'writer-scaling': 'Throughput of 30 writers against 8 and 1, and of one writer against Lot C and M2 (Lot 1, M3): no such load is run.',
   'store-lock-hold': 'Store-lock hold of a publish, p99 <= 10 ms (M2): bulk_bench reports publish.hold, no gate reads it.',
+  'bulk-bench-peak-rss': 'Peak RSS of bulk_bench at 1x Lot C or less (M2): bulk_bench reports peak_rss_kib, no gate reads it. The gate peak-rss-lot-c reads the server over HTTP under jemalloc, not bulk_bench.',
   'es-throughput': 'Throughput of ES 8.6.1 at equal CPU (program gate at 28.9 M docs): ES is not run.',
   'm0-matrix': 'Full-scale M0 matrix of Lot C and its go/no-go on the spikes S1, S3 to S6 (M0): not run here.',
 } as const;
@@ -134,7 +135,7 @@ export const OPEN_ITEMS: OpenItem[] = [
   // M0, M2, M3.
   { starts: 'Run full-scale M0 matrix', notCovered: ['m0-matrix'] },
   { starts: 'Evaluate M0 go/no-go gates', notCovered: ['m0-matrix'] },
-  { starts: 'Gate (`bulk_bench`, production env): NOT MET. Peak RSS', gates: ['peak-rss-lot-c'], notCovered: ['store-lock-hold'] },
+  { starts: 'Gate (`bulk_bench`, production env): NOT MET. Peak RSS', notCovered: ['bulk-bench-peak-rss', 'store-lock-hold'] },
   {
     starts: 'Gates on the dedicated 32-vCPU VM, 30 writers unless stated, run by the conductor on `1182126`',
     gates: ['sequencer-p99', 'throughput-29m', 'peak-rss-lot-c'], notCovered: ['writer-scaling'],
