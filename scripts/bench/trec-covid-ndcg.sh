@@ -28,6 +28,12 @@ DATA="$BEIR_ROOT/trec-covid"
 ARCHIVE_URL="https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/trec-covid.zip"
 ARCHIVE="$BEIR_ROOT/trec-covid.zip"
 TMP=$(mktemp -d)
+# Per-request curl timeout (B1): a slow/hung engine must abort the run
+# (curl rc 28 via http_request) instead of hanging or being censored.
+BENCH_HTTP_TIMEOUT="${BENCH_HTTP_TIMEOUT:-120}"
+case "$BENCH_HTTP_TIMEOUT" in
+  ''|*[!0-9]*|0) echo "[trec-covid-ndcg.sh] BENCH_HTTP_TIMEOUT must be a positive integer (got '$BENCH_HTTP_TIMEOUT')" >&2; exit 1 ;;
+esac
 TREC_COVID_BULK_CHUNK_SIZE="${TREC_COVID_BULK_CHUNK_SIZE:-8m}"
 trap 'rm -rf "$TMP"' EXIT
 
@@ -43,7 +49,7 @@ http_request() {
   response_file=$(mktemp "$TMP/http-response.XXXXXX")
   local status
   local curl_rc=0
-  status=$(curl -sS -o "$response_file" -w '%{http_code}' -X "$method" "$@" "$url") || curl_rc=$?
+  status=$(curl -sS --max-time "$BENCH_HTTP_TIMEOUT" -o "$response_file" -w '%{http_code}' -X "$method" "$@" "$url") || curl_rc=$?
 
   if [ "$curl_rc" -ne 0 ]; then
     echo "[$SCRIPT_NAME] curl failed during $label: $method $url (exit $curl_rc)" >&2
@@ -153,17 +159,35 @@ for chunk in "$TMP"/bulk.*; do
     echo "[$SCRIPT_NAME] $(basename "$chunk") has $chunk_lines lines (odd) — refusing to POST" >&2
     exit 22
   fi
-  http_request "bulk ingest $INDEX chunk $(basename "$chunk")" POST "$URL/_bulk" -H 'Content-Type: application/x-ndjson' \
-    --data-binary "@$chunk" >/dev/null
+  bulk_response=$(http_request "bulk ingest $INDEX chunk $(basename "$chunk")" POST "$URL/_bulk" -H 'Content-Type: application/x-ndjson' \
+    --data-binary "@$chunk")
+  if ! jq -e '.errors == false' >/dev/null <<<"$bulk_response"; then
+    echo "[$SCRIPT_NAME] bulk ingest $INDEX chunk $(basename "$chunk") reported item errors" >&2
+    exit 1
+  fi
 done
 t1=${EPOCHREALTIME}
 bulk_ms=$(awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.1f", (b-a)*1000 }')
 http_request "refresh $INDEX" POST "$URL/$INDEX/_refresh" >/dev/null
+corpus_docs=$(awk 'NF { count++ } END { print count + 0 }' "$DATA/corpus.jsonl")
+count_response=$(http_request "count $INDEX" GET "$URL/$INDEX/_count")
+indexed_docs=$(jq -er '.count | if type == "number" and . >= 0 and floor == . then . else error("invalid count") end' <<<"$count_response") || {
+  echo "[$SCRIPT_NAME] malformed count response for $INDEX" >&2
+  exit 1
+}
+if [ "$indexed_docs" -ne "$corpus_docs" ]; then
+  echo "[$SCRIPT_NAME] indexed $indexed_docs documents in $INDEX, expected $corpus_docs" >&2
+  exit 1
+fi
 
 # -- Step 4: prepare qrels + queries ---------------------------------------
 # qrels format: query-id<TAB>corpus-id<TAB>score   (score in {0,1,2}, header line)
 awk -F'\t' 'NR>1 && $3>0 { print $1 }' "$DATA/qrels/test.tsv" | sort -u > "$TMP/test_qids.txt"
 total_queries=$(wc -l < "$TMP/test_qids.txt")
+if [ "$total_queries" -eq 0 ]; then
+  echo "[$SCRIPT_NAME] $DATA/qrels/test.tsv has no positive test qrel" >&2
+  exit 1
+fi
 
 awk -F'\t' 'NR>1 && $3>0 { print $1"\t"$2"\t"$3 }' "$DATA/qrels/test.tsv" \
   | sort -k1,1 > "$TMP/qrels.tsv"
@@ -173,14 +197,21 @@ jq -r '"\(._id)\t\(.text)"' "$DATA/queries.jsonl" > "$TMP/queries.tsv"
 cum_ndcg=0
 cum_recall=0
 processed=0
+empty_pages=0
 while read -r qid; do
   qtext=$(awk -F'\t' -v q="$qid" '$1==q{print $2; exit}' "$TMP/queries.tsv")
-  [ -z "$qtext" ] && continue
+  if [ -z "$qtext" ]; then
+    echo "[$SCRIPT_NAME] missing or empty query text for positive-qrel qid=$qid in $DATA" >&2
+    exit 1
+  fi
   qjson=$(printf '%s' "$qtext" | jq -Rsa . | sed 's/^"//;s/"$//')
   body=$(printf '{"query":{"multi_match":{"query":"%s","fields":["title","text"]}},"size":10,"track_total_hits":true}' "$qjson")
   resp=$(http_request "search $INDEX qid=$qid" POST "$URL/$INDEX/_search" -H 'Content-Type: application/json' --data "$body")
   top10=$(jq -r '.hits.hits[]._id' <<<"$resp")
   if [ -z "$top10" ]; then
+    # Empty page: NDCG 0 for this query, counted in the denominator and
+    # reported separately — never silently dropped.
+    empty_pages=$((empty_pages+1))
     processed=$((processed+1))
     continue
   fi
@@ -265,6 +296,11 @@ while read -r qid; do
   processed=$((processed+1))
 done < "$TMP/test_qids.txt"
 
+if [ "$processed" -ne "$total_queries" ]; then
+  echo "[$SCRIPT_NAME] processed $processed queries but expected $total_queries" >&2
+  exit 1
+fi
+
 avg_ndcg=$(awk -v c="$cum_ndcg" -v n="$processed" 'BEGIN { if (n>0) printf "%.4f", c/n; else print "n/a" }')
 avg_recall=$(awk -v c="$cum_recall" -v n="$processed" 'BEGIN { if (n>0) printf "%.4f", c/n; else print "n/a" }')
 
@@ -272,6 +308,7 @@ avg_recall=$(awk -v c="$cum_recall" -v n="$processed" 'BEGIN { if (n>0) printf "
   echo "## trec-covid-ndcg label=$LABEL  $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "url=$URL bulk_ms=$bulk_ms"
   echo "queries_processed=$processed (out of $total_queries unique test qids)"
+  echo "empty_pages=$empty_pages (out of $total_queries unique test qids)"
   echo "NDCG@10 = $avg_ndcg (Lucene/Anserini baseline: 0.595)"
   echo "Recall@10 = $avg_recall"
 } >>"$OUT" 2>&1

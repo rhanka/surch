@@ -16,6 +16,13 @@
 #   <out_dir>/<workload>-surch.out
 #   <out_dir>/<workload>-os.out
 #   <out_dir>/<workload>-pair.json   (schema surch.bench.pair.v1)
+#
+# Fail closed (B1 gate): the pair is valid only when BOTH legs exit 0 AND
+# both outputs are non-empty reports carrying their "## " header. The pair
+# JSON records "valid", "verdict" and each leg's exit code; run-pair exits
+# non-zero when the pair is invalid. A failed Surch leg does not skip the
+# OpenSearch leg (after engine start failures), so the evidence for both
+# engines is preserved — but the verdict stays fail.
 
 set -u
 set -o pipefail
@@ -31,9 +38,12 @@ OUT_DIR="$2"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
+# shellcheck source=lib-pair-validate.sh
+. "$SCRIPT_DIR/lib-pair-validate.sh"
+
 SURCH_URL="${SURCH_URL:-http://127.0.0.1:7700}"
 OS_URL="${OS_URL:-http://127.0.0.1:9200}"
-SURCH_BIN="$REPO_ROOT/target/release/surch-api"
+SURCH_BIN="${SURCH_BIN:-$REPO_ROOT/target/release/surch-api}"
 SURCH_HEALTH_TIMEOUT="${SURCH_HEALTH_TIMEOUT:-60}"
 SURCH_STOP_TIMEOUT="${SURCH_STOP_TIMEOUT:-15}"
 
@@ -143,15 +153,18 @@ ensure_surch_binary() {
     return 0
   fi
   log "surch-api release binary missing, building"
-  ( cd "$REPO_ROOT" && cargo build --release -p surch-api --locked )
+  if ! ( cd "$REPO_ROOT" && cargo build --release -p surch-api --locked ); then
+    printf 'run-pair: cargo build failed\n' >&2
+    return 1
+  fi
   if [ ! -x "$SURCH_BIN" ]; then
     printf 'run-pair: cargo build did not produce %s\n' "$SURCH_BIN" >&2
-    exit 1
+    return 1
   fi
 }
 
 start_surch() {
-  ensure_surch_binary
+  ensure_surch_binary || return 1
   log "starting surch-api -> $SURCH_URL"
   ( cd "$REPO_ROOT" && RUST_LOG="${RUST_LOG:-warn}" nohup "$SURCH_BIN" >"$OUT_DIR/${WORKLOAD}-surch.server.log" 2>&1 & echo $! >"$OUT_DIR/.surch.pid" )
   SURCH_PID="$(cat "$OUT_DIR/.surch.pid")"
@@ -166,20 +179,20 @@ start_surch() {
     if ! kill -0 "$SURCH_PID" 2>/dev/null; then
       printf 'run-pair: surch-api died before becoming healthy (see %s)\n' "$OUT_DIR/${WORKLOAD}-surch.server.log" >&2
       SURCH_PID=""
-      exit 1
+      return 1
     fi
     sleep 1
     waited=$((waited + 1))
   done
   printf 'run-pair: surch-api did not become healthy within %ss\n' "$SURCH_HEALTH_TIMEOUT" >&2
-  exit 1
+  return 1
 }
 
 start_opensearch() {
   log "starting OpenSearch -> $OS_URL"
-  bash "$SCRIPT_DIR/opensearch-start.sh"
+  bash "$SCRIPT_DIR/opensearch-start.sh" || return 1
   OS_STARTED=1
-  bash "$SCRIPT_DIR/opensearch-wait.sh"
+  bash "$SCRIPT_DIR/opensearch-wait.sh" || return 1
   log "OpenSearch healthy"
 }
 
@@ -194,28 +207,73 @@ run_bench() {
 }
 
 emit_pair_json() {
+  local surch_rc="$1"
+  local os_rc="$2"
+  local valid="$3"
+  local verdict="fail"
+  if [ "$valid" = "true" ]; then
+    verdict="pass"
+  fi
   {
     printf '{'
     printf '"schema":"surch.bench.pair.v1",'
-    printf '"workload":"%s",' "$WORKLOAD"
-    printf '"surch_out":"%s",' "$SURCH_OUT"
-    printf '"os_out":"%s"' "$OS_OUT"
+    printf '"workload":"%s",' "$(bench_json_escape "$WORKLOAD")"
+    printf '"surch_out":"%s",' "$(bench_json_escape "$SURCH_OUT")"
+    printf '"os_out":"%s",' "$(bench_json_escape "$OS_OUT")"
+    printf '"surch_exit_code":%s,' "$surch_rc"
+    printf '"os_exit_code":%s,' "$os_rc"
+    printf '"valid":%s,' "$valid"
+    printf '"verdict":"%s"' "$verdict"
     printf '}\n'
   } > "$PAIR_JSON"
   log "wrote $PAIR_JSON"
 }
 
 # ---------------------------------------------------------------------------
-# Sequence: Surch first, then OpenSearch
+# Sequence: Surch first, then OpenSearch. Every leg's exit code is kept;
+# a failed leg invalidates the pair but does not skip the other engine.
 # ---------------------------------------------------------------------------
-start_surch
-run_bench "${WORKLOAD}-surch" "$SURCH_OUT" "$SURCH_URL"
+SURCH_RC=1
+if start_surch; then
+  run_bench "${WORKLOAD}-surch" "$SURCH_OUT" "$SURCH_URL"
+  SURCH_RC=$?
+else
+  SURCH_RC=$?
+fi
 stop_surch
 
-start_opensearch
-run_bench "${WORKLOAD}-os" "$OS_OUT" "$OS_URL"
+OS_RC=1
+if start_opensearch; then
+  run_bench "${WORKLOAD}-os" "$OS_OUT" "$OS_URL"
+  OS_RC=$?
+else
+  OS_RC=$?
+fi
 stop_opensearch
 
-emit_pair_json
+valid=true
+if [ "$SURCH_RC" -ne 0 ]; then
+  valid=false
+  log "surch leg failed (exit=$SURCH_RC): $SURCH_OUT"
+fi
+if [ "$OS_RC" -ne 0 ]; then
+  valid=false
+  log "os leg failed (exit=$OS_RC): $OS_OUT"
+fi
+if ! bench_output_valid "$SURCH_OUT"; then
+  valid=false
+  log "surch output missing, empty, or without a '## ' report header: $SURCH_OUT"
+fi
+if ! bench_output_valid "$OS_OUT"; then
+  valid=false
+  log "os output missing, empty, or without a '## ' report header: $OS_OUT"
+fi
+
+emit_pair_json "$SURCH_RC" "$OS_RC" "$valid"
+
+if [ "$valid" != "true" ]; then
+  log "run-pair INVALID: $WORKLOAD (surch_exit=$SURCH_RC os_exit=$OS_RC)"
+  exit 1
+fi
 
 log "run-pair done: $WORKLOAD"
