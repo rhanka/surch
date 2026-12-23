@@ -65,8 +65,18 @@ async fn index_with(interval: Option<Value>) -> (Router, AppState) {
     (router, app)
 }
 
-/// Documents each search API sees. They must agree, whatever they see.
+/// Documents the search APIs see. They must agree, whatever they see.
 async fn searchable(router: &Router) -> u64 {
+    let seen = seen_by_each_api(router).await;
+    let (_, first) = seen[0];
+    for (api, count) in seen {
+        assert_eq!(count, first, "{api}");
+    }
+    first
+}
+
+/// Documents each search API sees, one request after the other.
+async fn seen_by_each_api(router: &Router) -> Vec<(&'static str, u64)> {
     let total = |answer: &Value| {
         let total = &answer["hits"]["total"];
         total["value"].as_u64().or(total.as_u64()).expect("a total")
@@ -74,19 +84,16 @@ async fn searchable(router: &Router) -> u64 {
     let search = |query: Value| json!({"track_total_hits": true, "size": 1000, "query": query});
     let all = search(json!({"match_all": {}}));
     let answer = ok(router, Method::POST, "/docs/_search", all.clone()).await;
-    let seen = total(&answer);
-    assert_eq!(
-        answer["hits"]["hits"].as_array().unwrap().len() as u64,
-        seen
-    );
+    let hits = answer["hits"]["hits"].as_array().unwrap().len() as u64;
+    let mut seen = vec![("match_all search", total(&answer)), ("hits", hits)];
 
     let term = json!({"term": {"tag": "a"}});
     let answer = ok(router, Method::POST, "/docs/_search", search(term.clone())).await;
-    assert_eq!(total(&answer), seen, "term search");
+    seen.push(("term search", total(&answer)));
     let answer = ok(router, Method::POST, "/docs/_count", Value::Null).await;
-    assert_eq!(answer["count"], json!(seen), "_count");
+    seen.push(("_count", answer["count"].as_u64().unwrap()));
     let answer = ok(router, Method::POST, "/docs/_count", json!({"query": term})).await;
-    assert_eq!(answer["count"], json!(seen), "_count of a query");
+    seen.push(("_count of a query", answer["count"].as_u64().unwrap()));
     let aggs = json!({"size": 0, "aggs": {"tags": {"terms": {"field": "tag"}}}});
     let answer = ok(router, Method::POST, "/docs/_search", aggs).await;
     let buckets = answer["aggregations"]["tags"]["buckets"]
@@ -96,9 +103,9 @@ async fn searchable(router: &Router) -> u64 {
         .iter()
         .map(|b| b["doc_count"].as_u64().unwrap())
         .sum();
-    assert_eq!(counted, seen, "aggregation");
+    seen.push(("aggregation", counted));
     let answer = ok(router, Method::POST, "/docs/_search?scroll=1m", all).await;
-    assert_eq!(total(&answer), seen, "scroll");
+    seen.push(("scroll", total(&answer)));
     let answer = ok(
         router,
         Method::GET,
@@ -106,7 +113,8 @@ async fn searchable(router: &Router) -> u64 {
         Value::Null,
     )
     .await;
-    assert_eq!(answer[0]["count"], json!(seen.to_string()), "_cat/count");
+    let count = answer[0]["count"].as_str().unwrap().parse().unwrap();
+    seen.push(("_cat/count", count));
     seen
 }
 
@@ -208,6 +216,24 @@ async fn eventually(mut done: impl AsyncFnMut() -> bool) -> bool {
     false
 }
 
+/// Whether every search API ends up seeing `expected` documents, without a
+/// request that publishes them.
+///
+/// One API is not enough to tell: a periodic publish shows the new documents,
+/// then drops the cached answers. In between, `_count`, which is never cached,
+/// is ahead of a `_search` answered from the cache. The others are asked only
+/// once `_count` is there: each round of them opens a scroll.
+async fn eventually_searchable(router: &Router, expected: u64) -> bool {
+    eventually(async || {
+        if searchable_total(router).await != expected {
+            return false;
+        }
+        let seen = seen_by_each_api(router).await;
+        seen.iter().all(|&(_, count)| count == expected)
+    })
+    .await
+}
+
 #[tokio::test]
 async fn an_interval_publishes_periodically() {
     let (router, _app) = index_with(Some(json!("50ms"))).await;
@@ -220,7 +246,7 @@ async fn an_interval_publishes_periodically() {
         )
         .await;
         let expected = (round as u64 + 1) * 10;
-        let shown = eventually(async || searchable_total(&router).await == expected).await;
+        let shown = eventually_searchable(&router, expected).await;
         assert!(shown, "round {round}: never published");
         assert_eq!(searchable(&router).await, expected);
     }
@@ -320,7 +346,7 @@ async fn settings_change_the_policy_of_a_live_index() {
 
     set(json!("50ms")).await;
     ok(&router, Method::POST, "/_bulk", bulk(10..15)).await;
-    assert!(eventually(async || searchable_total(&router).await == 15).await);
+    assert!(eventually_searchable(&router, 15).await);
     assert_eq!(searchable(&router).await, 15);
 
     set(json!(LONG)).await;
