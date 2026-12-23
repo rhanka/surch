@@ -142,3 +142,41 @@ cargo run -p opensearch-oracle --bin ban-to-ndjson -- \
   --index ban_paris_100 \
   --limit 100
 ```
+
+## Fail-closed qualification (B1)
+
+The bench scripts reject invalid runs instead of reporting numbers for
+them (plan/finalisation.md, lot B1):
+
+- `run-pair.sh` records each leg's exit code in the pair JSON
+  (`valid`/`verdict`) and exits non-zero unless both legs exit 0 and both
+  outputs are non-empty reports with their `## ` header
+  (`lib-pair-validate.sh`).
+- `artillery-replay.sh` (open load) accounts every offered request per
+  phase (`offered`/`completed`/`errors`/`timeouts`); HTTP errors and
+  curl timeouts (`REQUEST_TIMEOUT_S`, default 30 s) fail the run. A
+  `_bulk` response with item errors, or an index whose `_count` is not
+  > 0 (after the bulk and with `SKIP_BULK=1` alike), fails before any
+  measured phase. A phase where no response carries a hit (`nonempty=0`)
+  fails the run.
+- `deces-backend-load.ts` counts offered requests at dispatch (warm-up
+  included), aborts requests past `--timeout-ms` as counted timeouts,
+  validates link chunks at exactly 50 rows, and reports nonempty pages
+  separately from offered/completed rows.
+- `rss-sample.sh` measures CPU once per concurrent window
+  (`utime+stime+cutime+cstime` delta in the `surch.bench.rss.v1`
+  envelope); a pid dying mid-window writes `"complete":false` and exits 2.
+- The NDCG scripts (`scifact-ndcg.sh`, `trec-covid-ndcg.sh`,
+  `beir-ndcg.sh`) fail on bulk item errors, `_count` mismatch, missing
+  query text, unprocessed queries, and per-request timeouts
+  (`BENCH_HTTP_TIMEOUT`, default 120 s); empty result pages are counted
+  and reported (`empty_pages=`) instead of dropped.
+- `bench.sh` / `insee-bench.sh` / `insee-bench-multi.sh` run under
+  `set -euo pipefail` and fail on bulk item errors or a zero `_count`.
+
+Regression tests (fake curl shims + local stubs only, no engine build
+or container):
+
+```sh
+bash scripts/bench/tests/fail-closed.sh
+```
