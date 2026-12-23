@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { emptySuggestionMessage } from '$lib/banUiState';
-  import type { BanDocument } from '$lib/types';
+  import { emptySuggestionMessage } from '#lib/banUiState.ts';
+  import type { BanDocument } from '#lib/types.ts';
 
   type Props = {
     suggestions?: BanDocument[];

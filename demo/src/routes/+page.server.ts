@@ -1,6 +1,6 @@
-import { demoQueries } from '$lib/demoQueries';
-import { loadEngineConfig } from '$lib/server/config';
-import { getBanTinyFixture } from '$lib/server/fixture';
+import { demoQueries } from '#lib/demoQueries.ts';
+import { loadEngineConfig } from '#lib/server/config.ts';
+import { getBanTinyFixture } from '#lib/server/fixture.ts';
 
 export function load() {
   const fixture = getBanTinyFixture();

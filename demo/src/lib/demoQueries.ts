@@ -1,4 +1,4 @@
-import type { DemoQuery, QueryId } from '$lib/types';
+import type { DemoQuery, QueryId } from '#lib/types.ts';
 
 export const demoQueries: DemoQuery[] = [
   {
