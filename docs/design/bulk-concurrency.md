@@ -33,7 +33,7 @@ Verdicts: **CONFIRMED** = code shows it as stated; **WRONG** = code contradicts 
 | 10 | One duplicate `_id` per batch ⇒ single-threaded O(N) `rebuild_index()` | CONFIRMED mechanism; WRONG as primary cause | [state.rs:7879](/home/antoinefa/src/surch/crates/surch-api/src/state.rs:7879), [state.rs:3735](/home/antoinefa/src/surch/crates/surch-api/src/state.rs:3735); §1.6 |
 | 11 | `SURCH_FLUSH_BUDGET_BYTES` defaults to ~128–256 MiB when unset (§2.2, Lot 3) | WRONG | Both budgets default to *disabled*; see §1.7 |
 | 12 | `forward_dirty` may be a `BTreeMap` with 1 M entries (Risk 2) | WRONG | `HashMap<Arc<str>, u32>` ([state.rs:3098](/home/antoinefa/src/surch/crates/surch-api/src/state.rs:3098)) |
-| 13 | `elasticsearch-py` retries HTTP 429 automatically (Lot 2/§2d) | UNVERIFIED | Nothing in this repo proves the dataprep's retry policy; do not build on it (§3, Lot 4) |
+| 13 | `elasticsearch-py` retries HTTP 429 automatically (Lot 2/§2d) | WRONG (verified 2026-12-22, lot L71) | The dataprep pins `elasticsearch==7.17.7`: `retry_on_status=(502, 503, 504)` and `helpers.bulk` has `max_retries=0`, so an HTTP 429 raises `TransportError`, which the bulk loop of `recipes.py` gives up at once (the sub-chunk is lost). A 429 on the *items* of a 200 raises `BulkIndexError`, which the loop retries up to `max_tries` when it names `es_rejected_execution_exception`. Rejections must use the item form |
 | 14 | Overwrite = tombstone + new `doc_id` mirrors existing delete-then-insert (§2.3) | CONFIRMED direction | Deleted `doc_id`s are never reused ([state.rs:3596](/home/antoinefa/src/surch/crates/surch-api/src/state.rs:3596)); but reader audit is larger than Carbon states (§1.8) |
 
 ### 1.1 The lock that is actually held (claim 2)

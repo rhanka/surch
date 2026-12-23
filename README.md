@@ -58,6 +58,27 @@ returns the count and shard metadata. Queue depth, wait, rejections,
 active searches, and execution duration are available from
 `/_prometheus_metrics`.
 
+## Bulk admission
+
+A fixed number of `_bulk` requests are applied at once. The next ones wait
+in a FIFO queue and `took` includes that wait. Single-document writes do not
+go through it.
+
+| Environment variable | Default |
+| --- | --- |
+| `SURCH_BULK_THREADS` | Available CPU budget, as for `SURCH_SEARCH_THREADS`. |
+| `SURCH_BULK_QUEUE_CAPACITY` | 10000 waiting requests. Set `0` to reject whenever all slots are taken. |
+| `SURCH_BULK_QUEUE_BYTES` | 256 MiB of waiting request bodies. |
+
+Invalid values use the defaults. A request is rejected only if all slots are
+taken and the queue is past one of its two limits. Nothing of it is written:
+the answer is HTTP 200 with `errors: true`, and each valid item has `status: 429`
+and `error.type: es_rejected_execution_exception`, as when the write thread
+pool of Elasticsearch is full. Clients that check only the HTTP status must
+read `errors`. Dropping a waiting request frees its place and its bytes, and
+none of it is written. Slots, queue, wait and rejections are available from
+`/_prometheus_metrics` (`surch_bulk_*`).
+
 ## Workspace
 
 ```text

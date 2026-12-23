@@ -50,7 +50,7 @@ impl Config {
     }
 }
 
-fn env_number<T: std::str::FromStr>(name: &str) -> Option<T> {
+pub(crate) fn env_number<T: std::str::FromStr>(name: &str) -> Option<T> {
     env::var(name).ok()?.trim().parse().ok()
 }
 

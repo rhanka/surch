@@ -1869,8 +1869,9 @@ async fn run_http_timeout(cfg: &Config) {
                     )
                     .await;
                     lats.push(t0.elapsed().as_nanos() as u64);
-                    if let Ok(Ok((status, _))) = res {
-                        if (200..300).contains(&status) {
+                    if let Ok(Ok((status, answer))) = res {
+                        // A bulk past the queue is a 200 whose items are 429.
+                        if (200..300).contains(&status) && !answer.contains("\"errors\":true") {
                             ok = true;
                             break;
                         }
