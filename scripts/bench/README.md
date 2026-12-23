@@ -226,3 +226,78 @@ or container):
 ```sh
 bash scripts/bench/tests/fail-closed.sh
 ```
+
+## Final protocol, Surch against Elasticsearch
+
+`proto-final/` assembles the series of the single final protocol on the
+dataprep index (29,357,141 documents exactly) restored from its snapshots,
+one engine after the other on one machine, and gives one verdict per
+target: `MET`, `NOT_MET`, `INVALID` or `NOT_COVERED`.
+
+| File | Holds |
+|---|---|
+| `gates.mjs` | frozen versions, limits and count; the 18 targets; the verdicts |
+| `plan.mjs` | order of the steps, commands, pinned sha256 of the matchID series |
+| `evidence.mjs` | reads the raw files; rules that make a phase or the run INVALID |
+| `proto-final.mjs` | command line and orchestration |
+
+It is plain `.mjs`: the measuring machine needs node 22 and docker, no tsx.
+The series are not copied. They are read from
+`matchID/packages/engine-bench/campaign` (`--series`), and a file whose
+sha256 is not the pinned one is refused.
+
+```sh
+# The plan and the gates. Nothing is started.
+node scripts/bench/proto-final/proto-final.mjs --dry-run
+
+# Stage B, as root, on a machine that holds nothing else.
+node scripts/bench/proto-final/proto-final.mjs --run --out DIR --series DIR \
+  --bodies FILE --extra FILE --pack DIR --salt FILE \
+  --es-repository es-repo.json --es-snapshot NAME \
+  --surch-repository surch-repo.json --surch-snapshot NAME \
+  --created-at ISO --expires-at ISO [--stage-a DIR]
+
+# After the upload and the deletion of the machine.
+node scripts/bench/proto-final/proto-final.mjs --evaluate DIR --chronology chronology.json
+```
+
+- `--bodies`, `--extra`, `--pack` and `--salt` are the private inputs of the
+  series; `--*-repository` is the body of `PUT /_snapshot/<name>`. The files
+  given by path must be `0600`. Their content is not copied to `--out`,
+  printed or passed as an argument.
+- Both images must be pulled by digest beforehand. `docker load` keeps no
+  repository digest, and the run is then refused.
+- `--expect-count`, `--surch-image`, `--surch-digest`, `--es-version`,
+  `--cpus`, `--memory-bytes`, `--es-heap-bytes` and `--result-caches` default
+  to the frozen values. Any other value is INVALID and starts nothing.
+- `--rehearsal --expect-count N` runs the same steps on a small index. Its
+  gates are NOT_COVERED at best: a rehearsal accepts nothing.
+- `--stage-a DIR` is the directory of the indexing run (`indexing-surch*.json`,
+  `surch-image.json`, `snapshot.json`, `sampler.ndjson`). Without it, the two
+  indexing gates are NOT_COVERED.
+
+`chronology.json` closes the run. Until it is there, no gate can be MET or
+NOT_MET:
+
+```json
+{
+  "stage_a": { "created_at": "", "started_at": "", "measure_started_at": "", "measure_ended_at": "",
+               "uploaded_at": "", "server_deleted_at": "", "volume_deleted_at": "", "ip_deleted_at": "" },
+  "stage_b": { "uploaded_at": "", "server_deleted_at": "", "volume_deleted_at": "", "ip_deleted_at": "" }
+}
+```
+
+A ratio is never rounded: 1.98x is NOT_MET. Between 1.8x and 2.2x the
+summary adds "within the noise margin", and the verdict does not change.
+A series that fails is not run again.
+
+Exit codes: `0` every target met, `1` a target missed by a valid measure,
+`2` usage, `3` INVALID or NOT_COVERED somewhere, `4` rehearsal where
+everything was measured.
+
+Tests, on made-up outputs and a simulated machine (no engine, container or
+network):
+
+```sh
+node --test scripts/bench/proto-final/*.test.mjs
+```
