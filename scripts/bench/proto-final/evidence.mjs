@@ -303,13 +303,17 @@ const proven = (cut) => typeof cut?.hash === 'string' && cut.hash !== '' && ['cu
  * groups them, in the multiset hash as in the cut-off hash. i-parity.mjs
  * compares the raw scores (===). Two scores less than 1e-9 apart can thus be a
  * tie here and not in the gate of the 292 queries.
+ *
+ * What "same" is: the ordered hash holds the ids alone. The scores are only in
+ * the multiset hash and in the cut-off hash, so both page hashes must be equal.
  */
 function classifyPage(a, b, published) {
-  if (a.ordered === b.ordered) return 'same';
+  // Same documents with the same scores. The ids alone, in the same order, are not enough.
   const sameDocuments = a.multiset === b.multiset;
+  if (sameDocuments && a.ordered === b.ordered) return 'same';
   // The earlier runner. Same documents with the same scores in another order:
   // a tie, on the assumption that both engines sort by decreasing score.
-  // Other documents: a tie at the page cut cannot be told from a real gap.
+  // Other documents or scores: a tie at the page cut cannot be told from a real gap.
   if (!published) return sameDocuments ? 'tie' : 'unproven';
   if (!proven(a.cut) || !proven(b.cut)) return 'unproven';
   const sameCut = a.cut.hash === b.cut.hash;

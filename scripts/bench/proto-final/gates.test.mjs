@@ -366,6 +366,31 @@ test('another order of the same documents: a tie needs equal cut-off hashes when
   assert.match(gate(before, 'c7-traffic').observed, /^1 comparison\(s\) differ and carry no cut-off score to classify them/);
 });
 
+test('the same documents in the same order with other scores are never the same page', () => {
+  const rescored = { multiset: 'other' };
+  // The earlier runner: nothing classifies them.
+  const lot = after((e) => { e.engines.surch.lot[4].itemTopKMultisetHashes[1] = 'other'; });
+  const traffic = after((e) => { e.engines.surch.traffic[4].topKMultisetHash = 'other'; });
+  for (const g of [gate(lot, 'c7-lot'), gate(traffic, 'c7-traffic')]) {
+    assert.equal(g.verdict, 'INVALID');
+    assert.match(g.observed, /^1 comparison\(s\) differ and carry no cut-off score to classify them/);
+  }
+  // The corrected runner: the cut-off hashes do, as for any other page.
+  for (const g of replayed((p) => Object.assign(p, rescored))) assert.deepEqual([g.verdict, /cut_tie 1, real 0/.test(g.observed)], ['MET', true]);
+  for (const g of replayed((p) => Object.assign(p, rescored, { hash: 'other' }))) assert.deepEqual([g.verdict, /cut_tie 0, real 1/.test(g.observed)], ['NOT_MET', true]);
+  for (const cut of [{ hash: null }, { hash: null, state: 'unclassifiable', score: null }, { hash: undefined }, { state: 'new' }]) {
+    for (const g of replayed((p) => Object.assign(p, rescored, cut))) assert.match(`${g.verdict} ${g.observed}`, /^INVALID .*1 without a usable cut-off/);
+  }
+  for (const hash of [{}, { hash: 'other' }]) {
+    for (const g of replayed((p) => Object.assign(p, rescored, { state: 'full_page' }, hash))) assert.match(`${g.verdict} ${g.observed}`, /^INVALID .*1 on a full page/);
+  }
+  // Same ids, same order, same scores: unchanged with either runner.
+  for (const summary of [judge(goodEvidence()), judge(withCutoffs(goodEvidence()))]) {
+    assert.match(gate(summary, 'c7-lot').observed, /^10000\/10000, 0 gap\(s\) \(same 10000,/);
+    assert.equal(verdict(summary, 'c7-traffic'), 'MET');
+  }
+});
+
 test('cut-offs published by one engine, or by a part of the records, are expected everywhere', () => {
   const bare = (r) => { for (const key of Object.keys(r)) if (/cutoff/i.test(key)) delete r[key]; };
   for (const strip of [(e) => e.engines.es.traffic.forEach(bare), (e) => bare(e.engines.surch.traffic[4]), (e) => { for (const x of ['es', 'surch']) e.engines[x].traffic.filter((r) => r.type === 'req').forEach(bare); }]) {

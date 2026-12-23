@@ -297,11 +297,16 @@ A series that fails is not run again.
 ### Parity of the replayed series
 
 The lot and the real traffic are compared from the fingerprints of
-`replay-run.mjs`. When status and total are equal and the pages differ:
+`replay-run.mjs`. The ordered hash holds **the ids alone**, in their order. The
+scores, to 9 decimals, are only in the multiset hash and in the cut-off hash.
+Two pages are thus `same` when both page hashes are equal: same ids, same order
+and same scores to 9 decimals. When status and total are equal and the pages
+are not `same`:
 
 | Pages | Runner without cut-off fields (pinned today) | Runner with cut-off fields |
 |---|---|---|
 | same documents and scores, another order | tie | tie if both cut-off hashes are non-null and equal, else INVALID |
+| same ids in the same order, other scores | INVALID, never accepted in silence | as other documents, below |
 | other documents, a page in state `full_page` | INVALID | INVALID, whatever the hashes |
 | other documents, equal cut-off hashes | INVALID | tie at the page cut |
 | other documents, different cut-off hashes | INVALID | real gap, NOT_MET |
@@ -317,13 +322,19 @@ The lot and the real traffic are compared from the fingerprints of
   checked: the runner gives no cut-off hash to a page that is not sorted by
   decreasing score, a sort on a field included.
 - `full_page` is a full page without a total: that more documents follow is
-  likely, not proven. The rule is not settled, so it is INVALID meanwhile. The
+  likely, not proven. The rule for these batch requests without a total goes to
+  the owner after the result of trial A; it is INVALID meanwhile. The
   captured rows of the CSV lot ask for no total: one full page with other
-  documents makes the parity of the lot INVALID, even with the corrected runner.
+  documents or scores makes the parity of the lot INVALID, even with the
+  corrected runner.
 - Two definitions of a tie coexist. `replay-run.mjs` rounds the scores to 9
   decimals, in the multiset hash and in the cut-off hash; `i-parity.mjs`
   compares the raw scores (`===`). Two scores less than 1e-9 apart can be a tie
   for the lot and the traffic, and not for the 292 queries.
+- The other way round, `i-parity.mjs` classes two pages with the same ids in the
+  same order as `equal` whatever their scores, and the gate of the 292 queries
+  accepts them (it publishes the largest relative score gap). The lot and the
+  traffic are stricter on this point.
 
 ### Known limits and open questions
 
