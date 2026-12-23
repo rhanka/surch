@@ -697,6 +697,8 @@ pub(super) struct SealedWrites {
     /// To drop once the segment is installed.
     _integrity: IntegrityShare,
     pub(super) layer: Arc<IdLayer>,
+    /// The tombstones of `layer`, sorted.
+    pub(super) deaths: Vec<u32>,
     ops: Vec<HistoryOp>,
     pub(super) segment: Option<SealedGeneration>,
     pub(super) value_kinds: doc_values::FieldValueKinds,
@@ -1139,6 +1141,9 @@ impl IndexWriter {
 
     /// Close the generation being written, if it holds anything, and queue it.
     /// Returns the generation below which everything sequenced so far is.
+    ///
+    /// Only hands the content over: what takes a time that grows with it is
+    /// left to [`seal`], which holds no lock.
     fn freeze(&self, seq: &mut Sequencer) -> u64 {
         let Some(active) = &mut seq.active else {
             return 0;
@@ -1146,9 +1151,11 @@ impl IndexWriter {
         if active.ops.is_empty() {
             return active.generation;
         }
+        let hold = Instant::now();
         let generation = active.generation;
         active.generation += 1;
-        let next = IdLayerBuilder::new(active.generation, active.builder.next_doc_id());
+        let next = active.builder.successor();
+        let next_ops = Vec::with_capacity(id_layers::room_for_next(active.ops.len()));
         let layer = Arc::new(std::mem::replace(&mut active.builder, next).freeze());
         let mut layers = active.base.layers.clone();
         layers.push(Arc::clone(&layer));
@@ -1160,7 +1167,7 @@ impl IndexWriter {
         });
         let frozen = FrozenWrites {
             layer,
-            ops: std::mem::take(&mut active.ops),
+            ops: std::mem::replace(&mut active.ops, next_ops),
             slots: std::mem::replace(
                 &mut active.slots,
                 Arc::new(GenerationSlots::new(&self.held)),
@@ -1174,6 +1181,7 @@ impl IndexWriter {
             state: FrozenState::Pending(frozen),
         });
         self.frozen_changed.notify_all();
+        SEQUENCER_HOLDS.record(hold.elapsed());
         generation + 1
     }
 
@@ -1238,16 +1246,15 @@ fn seal(
     let (content, value_kinds) = slots.take_complete();
     let started = Instant::now();
     let (disk_enabled, integrity) = reserve(&content);
+    let mut deaths = layer.tombstones.clone();
+    deaths.sort_unstable();
+    deaths.dedup();
+    let own = deaths.partition_point(|&target| target < layer.doc_base);
     let segment = seal_generation(FrozenGeneration {
         slots: content,
         doc_base: layer.doc_base,
         doc_end: layer.doc_end,
-        intra_tombstones: layer
-            .tombstones
-            .iter()
-            .copied()
-            .filter(|&target| layer.covers(target))
-            .collect(),
+        intra_tombstones: deaths[own..].to_vec(),
         disk_enabled,
         p2_integrity_max_bytes: integrity.max_bytes(),
     });
@@ -1255,6 +1262,7 @@ fn seal(
     SealedWrites {
         _integrity: integrity,
         layer,
+        deaths,
         ops,
         segment,
         value_kinds,
