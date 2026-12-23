@@ -7,7 +7,8 @@
 #   rss-sample.sh        CPU-once-per-window, pid-death -> exit 2 incomplete
 #   lib-pair-validate.sh output validity + JSON escaping (unit)
 #   run-pair.sh          leg exit codes, empty output, verdict pass/fail
-#   artillery-replay.sh  offered accounting, HTTP 500, curl timeout, bulk errors
+#   artillery-replay.sh  offered accounting, HTTP 500, curl timeout, bulk errors,
+#                        empty index (_count gate), HTTP 200 with 0 hits
 #   scifact-ndcg.sh      bulk errors, HTTP 500, missing query text, empty pages
 #   insee-bench.sh       bulk errors fail, clean run passes
 #   bench.sh             clean run passes under set -euo pipefail
@@ -166,18 +167,25 @@ FAKEBIN="$TMP/fakebin-art"
 mkdir -p "$FAKEBIN"
 cat > "$FAKEBIN/curl" <<'FAKEEOF'
 #!/usr/bin/env bash
-# Fake curl for artillery-replay: honor -o/-w, route _bulk, modes via env.
-out=""; has_w=0; bulk=0; prev=""
+# Fake curl for artillery-replay: honor -o/-w, route _bulk/_count, modes via env.
+# FAKE_EMPTY_PHASE=all|phaseN returns 0 hits (the phase is read from -o).
+out=""; has_w=0; bulk=0; count=0; prev=""
 for a in "$@"; do
   case "$prev" in -o) out="$a" ;; -w) has_w=1 ;; esac
-  case "$a" in *_bulk*) bulk=1 ;; esac
+  case "$a" in *_bulk*) bulk=1 ;; */_count) count=1 ;; esac
   prev="$a"
 done
 if [ "$bulk" -eq 1 ]; then
   if [ "${FAKE_BULK_ERRORS:-0}" = "1" ]; then printf '{"errors":true,"took":1}\n'; else printf '{"errors":false,"took":1}\n'; fi
   exit 0
 fi
-[ -n "$out" ] && : > "$out"
+if [ "$count" -eq 1 ]; then printf '%s\n' "$FAKE_COUNT_JSON"; exit 0; fi
+if [ -n "$out" ]; then
+  hits='{"_id":"x1"}'
+  [ "$FAKE_EMPTY_PHASE" = all ] && hits=""
+  case "$out" in */"$FAKE_EMPTY_PHASE".*) hits="" ;; esac
+  printf '{"took":1,"hits":{"hits":[%s]}}' "$hits" > "$out"
+fi
 if [ "$has_w" -eq 1 ]; then
   case "${FAKE_CURL_MODE:-ok}" in
     ok) printf '200' ;;
@@ -192,26 +200,67 @@ chmod +x "$FAKEBIN/curl"
 printf 'Jean\tDupont\t19700101\nMarie\tMartin\t19800203\nPaul\tBernard\t19750607\n' > "$TMP/names.tsv"
 printf '{}\n' > "$TMP/dummy.ndjson"
 
-run_artillery() {
-  # run_artillery <mode> <out> ; sets ART_RC
-  PATH="$FAKEBIN:$PATH" FAKE_CURL_MODE="$1" FAKE_BULK_ERRORS="${2:-0}" SKIP_BULK="${3:-1}" \
-    ARTILLERY_SCALE=0.02 DATASET="$TMP/dummy.ndjson" \
-    bash "$BENCH_DIR/artillery-replay.sh" testlabel "$4" "http://127.0.0.1:9" "$TMP/names.tsv" >"$4.stderr" 2>&1
-  ART_RC=$?
+# start_artillery <case> <mode> <bulk_errors> <skip_bulk> <count_json> <empty_phase>
+# Cases are independent (own output, own mktemp LAT_DIR): run them
+# concurrently, then check each recorded exit code.
+ART_PIDS=""
+start_artillery() {
+  local out="$TMP/art-$1.out"
+  (
+    PATH="$FAKEBIN:$PATH" FAKE_CURL_MODE="$2" FAKE_BULK_ERRORS="$3" SKIP_BULK="$4" \
+      FAKE_COUNT_JSON="$5" FAKE_EMPTY_PHASE="$6" \
+      ARTILLERY_SCALE=0.02 DATASET="$TMP/dummy.ndjson" \
+      bash "$BENCH_DIR/artillery-replay.sh" testlabel "$out" "http://127.0.0.1:9" "$TMP/names.tsv" >"$out.stderr" 2>&1
+    echo $? > "$out.rc"
+  ) &
+  ART_PIDS="$ART_PIDS $!"
 }
-run_artillery ok 0 1 "$TMP/art-ok.out"; check_rc "artillery clean run exits 0" 0 "$ART_RC"
-check_contains "artillery phase6 accounting offered=completed=50" "$TMP/art-ok.out" 'phase6 accounting: offered=50 completed=50 errors=0 timeouts=0'
-check_contains "artillery phase1 stats n=2" "$TMP/art-ok.out" 'phase1: n=2'
+art_rc() { cat "$TMP/art-$1.out.rc" 2>/dev/null || echo 255; }
+check_no_phase() {
+  # check_no_phase <label> <case>: no measured phase may have run
+  if grep -q 'accounting:' "$TMP/art-$2.out" 2>/dev/null; then bad "$1"; else ok "$1"; fi
+}
 
-run_artillery http500 0 1 "$TMP/art-500.out"; check_rc "artillery HTTP 500 exits 1" 1 "$ART_RC"
+start_artillery ok         ok      0 1 '{"count":3}' none
+start_artillery load       ok      0 0 '{"count":3}' none
+start_artillery 500        http500 0 1 '{"count":3}' none
+start_artillery timeout    timeout 0 1 '{"count":3}' none
+start_artillery bulk       ok      1 0 '{"count":3}' none
+start_artillery empty-skip ok      0 1 '{"count":0}' all
+start_artillery empty-load ok      0 0 '{"count":0}' all
+start_artillery badcount   ok      0 1 '{}'          none
+start_artillery nohits     ok      0 1 '{"count":3}' all
+start_artillery onephase   ok      0 1 '{"count":3}' phase3
+wait $ART_PIDS
+
+check_rc "artillery clean run exits 0" 0 "$(art_rc ok)"
+check_contains "artillery phase6 accounting offered=completed=50" "$TMP/art-ok.out" 'phase6 accounting: offered=50 completed=50 errors=0 timeouts=0 nonempty=50'
+check_contains "artillery phase1 stats n=2" "$TMP/art-ok.out" 'phase1: n=2'
+check_rc "artillery clean run with bulk load exits 0" 0 "$(art_rc load)"
+
+check_rc "artillery HTTP 500 exits 1" 1 "$(art_rc 500)"
 check_contains "artillery HTTP 500 accounting errors=50" "$TMP/art-500.out" 'phase6 accounting: offered=50 completed=0 errors=50 timeouts=0'
 check_contains "artillery HTTP 500 verdict on stderr" "$TMP/art-500.out.stderr" 'INVALID run'
 
-run_artillery timeout 0 1 "$TMP/art-timeout.out"; check_rc "artillery curl timeout exits 1" 1 "$ART_RC"
+check_rc "artillery curl timeout exits 1" 1 "$(art_rc timeout)"
 check_contains "artillery timeouts counted (not censored)" "$TMP/art-timeout.out" 'phase6 accounting: offered=50 completed=0 errors=50 timeouts=50'
 
-run_artillery ok 1 0 "$TMP/art-bulk.out"; check_rc "artillery bulk errors exits 1" 1 "$ART_RC"
+check_rc "artillery bulk errors exits 1" 1 "$(art_rc bulk)"
 check_contains "artillery bulk errors message" "$TMP/art-bulk.out.stderr" 'bulk ingest reported item errors'
+
+check_rc "artillery SKIP_BULK empty index exits 1" 1 "$(art_rc empty-skip)"
+check_contains "artillery SKIP_BULK empty index message" "$TMP/art-empty-skip.out.stderr" 'count=0 on index'
+check_no_phase "artillery SKIP_BULK empty index fails before any phase" empty-skip
+check_rc "artillery bulk ok but 0 docs exits 1" 1 "$(art_rc empty-load)"
+check_contains "artillery bulk ok but 0 docs message" "$TMP/art-empty-load.out.stderr" 'count=0 on index'
+check_no_phase "artillery bulk ok but 0 docs fails before any phase" empty-load
+check_rc "artillery unreadable _count exits 1" 1 "$(art_rc badcount)"
+
+check_rc "artillery HTTP 200 with 0 hits exits 1" 1 "$(art_rc nohits)"
+check_contains "artillery 0 hits still accounted as completed" "$TMP/art-nohits.out" 'phase6 accounting: offered=50 completed=50 errors=0 timeouts=0 nonempty=0'
+check_contains "artillery 0 hits verdict" "$TMP/art-nohits.out.stderr" 'empty_phases=6'
+check_rc "artillery single all-empty phase exits 1" 1 "$(art_rc onephase)"
+check_contains "artillery single all-empty phase verdict" "$TMP/art-onephase.out.stderr" 'empty_phases=1'
 
 echo "== scifact-ndcg.sh (fake curl) =="
 FAKEBIN2="$TMP/fakebin-ndcg"

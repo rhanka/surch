@@ -36,7 +36,9 @@
 # completed (HTTP 2xx) et errors (HTTP non-2xx, rc curl, timeouts). Le
 # rapport complet est toujours écrit, mais le script sort en non-zéro si
 # errors > 0 ou completed != offered sur une phase. Un bulk en
-# `"errors":true` sort aussi en échec avant toute phase mesurée.
+# `"errors":true` sort aussi en échec avant toute phase mesurée, de même
+# qu'un index dont `_count` n'est pas > 0 (après bulk ET en SKIP_BULK=1).
+# Une phase dont aucune réponse ne porte de hit (nonempty=0) invalide le run.
 set -u
 export LC_ALL=C   # décimales en point, pas virgule (LC_NUMERIC locale casse awk/sleep sinon, cf fair-ab.sh)
 LABEL="${1:?label}"
@@ -106,13 +108,25 @@ else
   curl -fsS -X POST "$URL/$INDEX/_refresh" >/dev/null
 fi
 
+# Count gate (same contract as bench.sh), for both the fresh load and
+# SKIP_BULK=1: latencies measured against an empty, missing or unreadable
+# index are meaningless, so fail before any measured phase.
+count_resp=$(curl -fsS --max-time "$REQUEST_TIMEOUT_S" "$URL/$INDEX/_count")
+count_val=$(jq -r '.count' <<<"$count_resp")
+if ! [ "$count_val" -gt 0 ] 2>/dev/null; then
+  echo "artillery-replay: count=$count_val on index $INDEX before the measured phases — run invalid" >&2
+  exit 1
+fi
+
 # One request: pick a random line from $NAMES, build a body, time it.
-# Success (HTTP 2xx) appends the latency to $LAT_DIR/<label>.txt; any
+# Success (HTTP 2xx) appends the latency to $LAT_DIR/<label>.txt and keeps
+# the body in $LAT_DIR/<label>.bodies/<seq> for the phase hits gate; any
 # failure appends "<curl_rc> <http_code>" to $LAT_DIR/<label>.err so the
 # phase accounting can count it (curl rc 28 = --max-time timeout).
 single_request() {
   local idx="$1"
   local label="${2:?label}"
+  local body_file="$LAT_DIR/$label.bodies/${3:?seq}"
   local line
   line=$(awk -v n="$idx" 'NR==n' "$NAMES")
   local col1 col2 prenoms nom
@@ -131,7 +145,7 @@ single_request() {
   fi
   local t0 t1 code rc
   t0=$(date +%s.%N)
-  code=$(curl -sS --max-time "$REQUEST_TIMEOUT_S" -o /dev/null -w '%{http_code}' -X POST "$URL/$INDEX/_search" -H 'Content-Type: application/json' --data "$body" 2>/dev/null) && rc=0 || rc=$?
+  code=$(curl -sS --max-time "$REQUEST_TIMEOUT_S" -o "$body_file" -w '%{http_code}' -X POST "$URL/$INDEX/_search" -H 'Content-Type: application/json' --data "$body" 2>/dev/null) && rc=0 || rc=$?
   t1=$(date +%s.%N)
   case "$code" in
     2[0-9][0-9])
@@ -141,6 +155,7 @@ single_request() {
       fi
       ;;
   esac
+  rm -f "$body_file"
   printf '%s %s\n' "$rc" "${code:-000}" >> "$LAT_DIR/$label.err"
 }
 export -f single_request dt_ms
@@ -149,11 +164,13 @@ export URL INDEX NAMES NAMES_ORDER FIELD_NOM FIELD_PRENOMS
 # Drive a phase at <rate> RPS for <duration> seconds (open load: requests
 # are offered at the target instant regardless of completions).
 # Accounting globals PHASE_OFFERED / PHASE_COMPLETED / PHASE_ERRORS /
-# PHASE_TIMEOUTS accumulate across phases for the final verdict.
+# PHASE_TIMEOUTS accumulate across phases for the final verdict;
+# PHASE_EMPTY counts the phases where no response carried any hit.
 PHASE_OFFERED=0
 PHASE_COMPLETED=0
 PHASE_ERRORS=0
 PHASE_TIMEOUTS=0
+PHASE_EMPTY=0
 phase() {
   local rate=$1
   local duration=$2
@@ -164,6 +181,8 @@ phase() {
   local err_file="$LAT_DIR/$label.err"
   : > "$lat_file"
   : > "$err_file"
+  local bodies_dir="$LAT_DIR/$label.bodies"
+  mkdir -p "$bodies_dir"
   local total=$((rate * duration))
   local start=$(date +%s.%N)
   for i in $(seq 1 "$total"); do
@@ -173,18 +192,27 @@ phase() {
     local wait=$(awk -v t="$target" -v n="$now" 'BEGIN { printf "%.4f", (t>n)?(t-n):0 }')
     awk -v w="$wait" 'BEGIN { if (w>0) system("sleep "w) }'
     # Run async; single_request records its own latency or error.
-    ( single_request "$idx" "$label" ) &
+    ( single_request "$idx" "$label" "$i" ) &
   done
   wait
-  local completed errors timeouts
+  local completed errors timeouts nonempty
   completed=$(wc -l < "$lat_file")
   errors=$(wc -l < "$err_file")
   timeouts=$(awk '$1==28 { c++ } END { print c+0 }' "$err_file")
+  # Parsed once the phase is over so jq never competes with the open load.
+  # An unparsable 2xx body aborts jq: nonempty=0, the phase is invalid.
+  nonempty=$(cat "$bodies_dir"/* 2>/dev/null \
+    | jq -n 'reduce inputs as $r (0; if ($r.hits.hits | length) > 0 then . + 1 else . end)') || nonempty=0
+  rm -rf "$bodies_dir"
   PHASE_OFFERED=$((PHASE_OFFERED + total))
   PHASE_COMPLETED=$((PHASE_COMPLETED + completed))
   PHASE_ERRORS=$((PHASE_ERRORS + errors))
   PHASE_TIMEOUTS=$((PHASE_TIMEOUTS + timeouts))
-  echo "$label accounting: offered=$total completed=$completed errors=$errors timeouts=$timeouts"
+  echo "$label accounting: offered=$total completed=$completed errors=$errors timeouts=$timeouts nonempty=$nonempty"
+  if [ "$nonempty" -eq 0 ]; then
+    PHASE_EMPTY=$((PHASE_EMPTY + 1))
+    echo "artillery-replay: phase $label INVALID (no response carried any hit)" >&2
+  fi
   if [ "$errors" -gt 0 ] || [ "$completed" -ne "$total" ]; then
     echo "artillery-replay: phase $label INVALID (offered=$total completed=$completed errors=$errors timeouts=$timeouts)" >&2
   fi
@@ -192,7 +220,7 @@ phase() {
 
 {
   echo "## artillery-replay label=$LABEL  $(date -Iseconds)"
-  echo "url=$URL bulk_client_ms=$bulk_ms bulk_took=$bulk_took"
+  echo "url=$URL bulk_client_ms=$bulk_ms bulk_took=$bulk_took count=$count_val"
 
   : "${ARTILLERY_SCALE:=1}"
   d30=$(awk -v s="$ARTILLERY_SCALE" 'BEGIN { printf "%d", 30*s }')
@@ -215,10 +243,10 @@ phase() {
 } >>"$OUT" 2>&1
 
 # Verdict (B1): the report above is complete either way, but a run with
-# any offered request unaccounted for, any HTTP/curl error, or any
-# timeout is invalid and must fail the caller.
-if [ "$PHASE_ERRORS" -ne 0 ] || [ "$PHASE_COMPLETED" -ne "$PHASE_OFFERED" ]; then
-  echo "artillery-replay: INVALID run (offered=$PHASE_OFFERED completed=$PHASE_COMPLETED errors=$PHASE_ERRORS timeouts=$PHASE_TIMEOUTS) — see $OUT" >&2
+# any offered request unaccounted for, any HTTP/curl error, any timeout,
+# or any phase without a single hit is invalid and must fail the caller.
+if [ "$PHASE_ERRORS" -ne 0 ] || [ "$PHASE_COMPLETED" -ne "$PHASE_OFFERED" ] || [ "$PHASE_EMPTY" -ne 0 ]; then
+  echo "artillery-replay: INVALID run (offered=$PHASE_OFFERED completed=$PHASE_COMPLETED errors=$PHASE_ERRORS timeouts=$PHASE_TIMEOUTS empty_phases=$PHASE_EMPTY) — see $OUT" >&2
   exit 1
 fi
-echo "artillery-replay: valid run (offered=$PHASE_OFFERED completed=$PHASE_COMPLETED errors=0 timeouts=0)" >&2
+echo "artillery-replay: valid run (offered=$PHASE_OFFERED completed=$PHASE_COMPLETED errors=0 timeouts=0 empty_phases=0)" >&2
