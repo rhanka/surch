@@ -1,14 +1,17 @@
 // Tests of the gates, the parsing and the corpus of the acceptance harness: no
 // process, no engine. Run both files: tsx --test scripts/bench/bulk-acceptance*.test.ts
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { buildProfile, evaluate, exitCode, parseBench, renderMarkdown, type BenchCell, type Cell, type CellResult, type Json } from './bulk-acceptance-gates.ts';
+import { NOT_COVERED, OPEN_ITEMS, buildProfile, evaluate, exitCode, parseBench, renderMarkdown, unanswered, type BenchCell, type Cell, type CellResult, type Json } from './bulk-acceptance-gates.ts';
 import { batchBody, expectedCount, pageHasContent, percentile } from './bulk-acceptance-load.ts';
 import { procStatus } from './bulk-acceptance.ts';
 
 const full = buildProfile('full');
 const smoke = buildProfile('smoke');
 const GIB = 1024 * 1024;
+/** A plan with every item the harness knows of. */
+const PLAN = OPEN_ITEMS.map(({ starts }) => `- [ ] ${starts}: unverified.\n`).join('');
 
 // --- A run where every gate is met. It holds only what the gates read, so
 // that taking any value away has to show.
@@ -18,7 +21,7 @@ function goodResults(cell: Cell): Json[] {
     const attested = { count: 1_000, expected_count: 1_000, failed_requests: 0, timed_out_requests: 0 };
     if (cell.scenario === 'idle') return [{ ...attested, indices: 100, rss_before_kib: 50_000, rss_idle_kib: cell.build === 'baseline' ? 250_000 : 256_400 }];
     const served = { ...attested, empty_pages: 0, pages: 5 };
-    if (cell.scenario === 'mixed') return [{ ...served, search_queries: 900, idle_search_queries: 900, search_p95_ms: 15, idle_search_p95_ms: 10 }];
+    if (cell.scenario === 'mixed') return [{ ...served, search_queries: 900, idle_search_queries: 900, search_p95_ms: 15, idle_search_p95_ms: 10, search_max_ms: 1_999 }];
     if (cell.id === 'rss-29m') return [{ ...served, peak_rss_kib: 7.5 * GIB }];
     return [{ ...served, docs: cell.docs, peak_rss_kib: 5 * GIB }];
   }
@@ -33,7 +36,7 @@ function goodResults(cell: Cell): Json[] {
         lost_docs: 0, lost_batches: 0, retried_batches: 0, count: docs, expected_count: docs, publish: sequencer(docs / 500),
       }];
     }
-    case 'g1': return [{ search_queries: 10, bulk_docs_per_s: 85, bulk_alone_docs_per_s: 100, visibility_probes: 20, visibility_lag_p99_ms: 1_500, publish: { seal: { n: 3, max: 500 } } }];
+    case 'g1': return [{ search_queries: 100, search_max_ms: 1_999, bulk_docs_per_s: 85, bulk_alone_docs_per_s: 100, visibility_probes: 20, visibility_lag_p99_ms: 1_500, publish: { seal: { n: 3, max: 500 } } }];
     // Lot C has no lock histogram, and nothing reads its p99.
     case 'g2': return [1, 2].map(() => (cell.build === 'baseline' ? { ops: 200_000, docs_per_s: rate } : { ops: 200_000, docs_per_s: rate, p99_ms: 270, publish: sequencer(400) }));
     case 'g3': return [cell.build === 'baseline' ? { ops: 200_000, docs_per_s: rate } : { ops: 200_000, docs_per_s: rate, p99_ms: 230 }];
@@ -43,7 +46,7 @@ function goodResults(cell: Cell): Json[] {
   }
 }
 const goodRun = (): CellResult[] => full.cells.map((cell) => ({ id: cell.id, valid: true, reasons: [], results: goodResults(cell) }));
-const judge = (cells: CellResult[], problems: string[] = []) => evaluate(full, cells, {}, problems);
+const judge = (cells: CellResult[], problems: string[] = []) => evaluate(full, cells, {}, problems, PLAN);
 const row = (cells: CellResult[], id: string, n = 0) => cells.find((c) => c.id === id)!.results[n];
 const verdictOf = (cells: CellResult[], gate: string) => judge(cells).gates.find((g) => g.id === gate)!.verdict;
 
@@ -114,6 +117,8 @@ test('each gate says NOT MET just past its threshold', () => {
     ['g1-bulk', 'g1-candidate', 0, 'bulk_docs_per_s', 84],
     ['g1-visibility', 'g1-candidate', 0, 'visibility_lag_p99_ms', 1_501],
     ['g1-search', 'g1-search', 0, 'search_p95_ms', 15.1],
+    ['g1-search-max', 'g1-search', 0, 'search_max_ms', 2_000],
+    ['g1-search-max', 'g1-candidate', 0, 'search_max_ms', 2_100],
     ['g2', 'g2-candidate', 1, 'docs_per_s', 9_999],
     ['g2', 'g2-candidate', 0, 'p99_ms', 5_000],
     ['g3', 'g3-candidate', 0, 'docs_per_s', 9_999],
@@ -140,6 +145,9 @@ test('a percentile of nothing is not a pass', () => {
     ['g1-visibility', 'g1-candidate', 'visibility_probes', 4],
     ['g1-visibility', 'g1-candidate', 'publish.seal.n', 0],
     ['g1-search', 'g1-search', 'idle_search_queries', 99],
+    ['g1-search-max', 'g1-search', 'search_max_ms', 0],
+    ['g1-search-max', 'g1-candidate', 'search_max_ms', 0],
+    ['g1-search-max', 'g1-candidate', 'search_queries', 99],
     ['g2', 'g2-candidate', 'p99_ms', 0],
     ['g6', 'g6-candidate', 'put.n', 0],
     ['peak-rss-29m', 'rss-29m', 'peak_rss_kib', 0],
@@ -166,7 +174,7 @@ test('an empty page, a refused or a timed out request voids a server cell', () =
   for (const key of ['empty_pages', 'failed_requests', 'timed_out_requests']) {
     const cells = goodRun();
     for (const id of ['g1-search', 'rss-candidate', 'rss-29m']) put(row(cells, id), [key], 1);
-    for (const gate of ['g1-search', 'peak-rss-lot-c', 'peak-rss-29m']) assert.equal(verdictOf(cells, gate), 'INVALID', `${key} ${gate}`);
+    for (const gate of ['g1-search', 'g1-search-max', 'peak-rss-lot-c', 'peak-rss-29m']) assert.equal(verdictOf(cells, gate), 'INVALID', `${key} ${gate}`);
   }
   const hits = (n: number, extra: Json = {}) => JSON.stringify({ timed_out: false, hits: { total: { value: 9 }, hits: Array(n).fill({}) }, ...extra });
   assert.equal(pageHasContent(hits(1)), true);
@@ -178,11 +186,47 @@ test('an empty page, a refused or a timed out request voids a server cell', () =
 });
 
 test('a smoke run accepts nothing', () => {
-  const summary = evaluate(smoke, smoke.cells.map((cell) => ({ id: cell.id, valid: true, reasons: [], results: goodResults(cell) })), {}, []);
+  const summary = evaluate(smoke, smoke.cells.map((cell) => ({ id: cell.id, valid: true, reasons: [], results: goodResults(cell) })), {}, [], PLAN);
   assert.equal(summary.verdict, 'MET');
   assert.equal(summary.acceptance, false);
   assert.equal(exitCode(summary), 4);
   assert.match(renderMarkdown(summary), /accepts nothing/);
+});
+
+test('an open item of the plan neither evaluated nor declared accepts nothing', () => {
+  const withPlan = (plan: string) => evaluate(full, goodRun(), {}, [], plan);
+  assert.equal(withPlan(PLAN).acceptance, true);
+  // A new item, an indented one, and one whose threshold moved.
+  for (const item of ['- [ ] G7, snapshot in 5 s or less', '  * [ ] G7', '- [ ] Sequencer p99 <= 4 ms (VM)']) {
+    const summary = withPlan(`${PLAN}${item}\n`);
+    assert.deepEqual(summary.gates.filter((g) => g.verdict !== 'MET'), []);
+    assert.equal(summary.verdict, 'INVALID', item);
+    assert.equal(summary.acceptance, false);
+    assert.equal(exitCode(summary), 3);
+    assert.match(renderMarkdown(summary), /neither evaluated nor declared in NOT_COVERED/);
+  }
+  assert.equal(withPlan(`${PLAN}- [x] G7, snapshot in 5 s or less\n`).acceptance, true);
+  // A plan that is missing or cut answers for nothing.
+  for (const plan of ['', '# Plan\n- [x] done\n']) assert.equal(withPlan(plan).verdict, 'INVALID');
+});
+
+test('an answer to an open item has to exist', () => {
+  const gates = judge(goodRun()).gates.map((g) => g.id);
+  assert.deepEqual(unanswered(PLAN, gates), []);
+  // Each gate that goes, and each declaration that goes, leaves its item open.
+  for (const id of new Set(OPEN_ITEMS.flatMap((item) => item.gates ?? []))) {
+    assert.match(unanswered(PLAN, gates.filter((g) => g !== id)).join(), new RegExp(`gate ${id} was not evaluated`));
+  }
+  for (const id of new Set(OPEN_ITEMS.flatMap((item) => item.notCovered ?? []))) {
+    const declared = Object.fromEntries(Object.entries(NOT_COVERED).filter(([key]) => key !== id));
+    assert.match(unanswered(PLAN, gates, OPEN_ITEMS, declared).join(), new RegExp(`${id} is not declared`));
+  }
+  assert.match(unanswered('- [ ] G7', gates, [{ starts: 'G7' }]).join(), /without an answer/);
+});
+
+test('the plan of the repo has no open item left unanswered', () => {
+  const plan = readFileSync(new URL('../../plan/bulk-ingestion.md', import.meta.url), 'utf8');
+  assert.deepEqual(unanswered(plan, judge(goodRun()).gates.map((g) => g.id)), []);
 });
 
 test('the report shows each gate and each invalid cell', () => {
@@ -191,6 +235,7 @@ test('the report shows each gate and each invalid cell', () => {
   for (const g of judge(cells).gates) assert.ok(text.includes(g.title.replace(/\|/g, '\\|')), g.id);
   assert.match(text, /\| rss-29m \| \*\*no\*\* \| unknown \| the cell did not run \|/);
   assert.match(text, /- a \\\| b/);
+  for (const point of Object.values(NOT_COVERED)) assert.ok(text.includes(`- ${point}`), point);
   assert.match(text, /^Verdict: \*\*INVALID\*\*/m);
 });
 

@@ -28,6 +28,7 @@ import { buildProfile, evaluate, exitCode, parseBench, renderMarkdown, type Benc
 import { BATCH, Client, QUERIES, bulkAccepted, expectedCount, pageHasContent, percentile, runLoad, runSearches, smallBody, type LoadReport } from './bulk-acceptance-load.ts';
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+const PLAN = join(REPO, 'plan/bulk-ingestion.md');
 const MAPPING = join(REPO, 'tests/matchid_compat/deces/mapping_dataprep.json');
 /** Lot C with the G1-G6 and HTTP modes of bulk_bench (M0). */
 const LOT_C = '254f22609395a9aa3186e5b8cfd893a63c8d318f';
@@ -376,7 +377,9 @@ function build(rev: string, into: string, work: string): string {
 type Run = { profile: 'full' | 'smoke'; provenance: Json; problems: string[] };
 
 function publish(out: string, run: Run, cells: CellResult[]): Summary {
-  const summary = evaluate(buildProfile(run.profile), cells, run.provenance, run.problems);
+  // A plan that cannot be read shows no open item, which is a problem of the run.
+  const plan = existsSync(PLAN) ? readFileSync(PLAN, 'utf8') : '';
+  const summary = evaluate(buildProfile(run.profile), cells, run.provenance, run.problems, plan);
   writeJson(join(out, 'summary.json'), summary);
   writeFileSync(join(out, 'summary.md'), renderMarkdown(summary));
   return summary;
@@ -468,7 +471,7 @@ export async function main(argv: string[]): Promise<number> {
     return publish(out, run, cells);
   };
   // From here on, whatever stops the run leaves an INVALID summary behind.
-  save();
+  const before = save();
   for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     process.on(signal, () => {
       interrupted = `interrupted by ${signal}`;
@@ -476,7 +479,8 @@ export async function main(argv: string[]): Promise<number> {
     });
   }
 
-  const problems: string[] = [];
+  // An open item of the plan nobody answers for: known now, not hours later.
+  const problems = before.problems.filter((p) => !run.problems.includes(p));
   try {
     const host = hostFacts(work);
     run.provenance = { ...run.provenance, host: host.facts, environment: PRODUCTION, server_environment: SERVER_ENV };
@@ -516,6 +520,7 @@ export async function main(argv: string[]): Promise<number> {
 function report(summary: Summary, out: string): number {
   for (const g of summary.gates) process.stdout.write(`${g.verdict.padEnd(8)} ${g.id}: ${g.observed}\n`);
   for (const p of summary.problems) process.stdout.write(`PROBLEM  ${p}\n`);
+  for (const n of summary.not_covered) process.stdout.write(`NOT COVERED  ${n}\n`);
   process.stdout.write(`${summary.verdict} (${summary.profile}) ${join(out, 'summary.md')}\n`);
   return exitCode(summary);
 }

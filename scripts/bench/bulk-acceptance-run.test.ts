@@ -47,7 +47,7 @@ const out = (o) => console.log(JSON.stringify({ scale: 'smoke', ...o }));
 const seq = { sequencer: { n: 100, p99: 1 }, seal: { n: 1, max: 5 } };
 const mode = at('--mode');
 if (mode === 'throughput') { console.log('bulk_bench: docs=20000 dup_docs=20000'); for (const d of [0, 10]) console.log('  publish (w4-duppm' + d + '): ' + JSON.stringify(seq)); }
-if (mode === 'g1') out({ mode: 'G1', docs: 20000, writers: 2, searchers: 2, refresh_interval: '1s', request_cache: false, search_queries: 5, bulk_docs_per_s: 9, bulk_alone_docs_per_s: 9, visibility_probes: 2, visibility_lag_p99_ms: 9, publish: seq });
+if (mode === 'g1') out({ mode: 'G1', docs: 20000, writers: 2, searchers: 2, refresh_interval: '1s', request_cache: false, search_queries: 5, search_max_ms: 9, bulk_docs_per_s: 9, bulk_alone_docs_per_s: 9, visibility_probes: 2, visibility_lag_p99_ms: 9, publish: seq });
 if (mode === 'g2') for (const p of [50, 100]) out({ mode: 'G2', writers: 4, partial_update_pct: p, ops: 10000, docs_per_s: 9, p99_ms: 9, publish: seq });
 if (mode === 'g3') out({ mode: 'G3', writers: 4, ops: 10000, docs_per_s: 9, p99_ms: 9 });
 if (mode === 'g4') out({ mode: 'G4', indices: 20, threads_before: 9, threads_after: 12, idle_threads: 12 });
@@ -124,7 +124,7 @@ test('each fault of the engine makes its cell INVALID', async () => {
   for (const [fault, reason] of [['empty', /empty page/], ['refuse', /failed or timed out/], ['drop', /count \d+ is not/]] as const) {
     const cell = await run(fault, server);
     assert.equal(cell.valid, true, cell.reasons.join());
-    const summary = evaluate(smoke, [{ ...cell, id: 'rss-29m' }], {}, []);
+    const summary = evaluate(smoke, [{ ...cell, id: 'rss-29m' }], {}, [], '- [ ] Peak RSS ≤ 7.5 GiB');
     const gate = summary.gates.find((g) => g.id === 'peak-rss-29m')!;
     assert.equal(gate.verdict, 'INVALID', fault);
     assert.match(gate.observed, reason);
