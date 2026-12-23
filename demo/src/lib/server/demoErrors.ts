@@ -1,4 +1,4 @@
-import type { EngineId } from '$lib/types';
+import type { EngineId } from '#lib/types.ts';
 
 export type DemoErrorStatus = 502 | 504;
 

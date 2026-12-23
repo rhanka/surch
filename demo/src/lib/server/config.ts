@@ -1,4 +1,4 @@
-import type { EngineConfig } from '$lib/types';
+import type { EngineConfig } from '#lib/types.ts';
 
 type EnvSource = Partial<Record<'SURCH_URL' | 'OPENSEARCH_URL', string | undefined>>;
 
