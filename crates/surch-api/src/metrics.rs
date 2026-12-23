@@ -108,6 +108,28 @@ impl SearchExecutorMetrics {
     }
 }
 
+pub(crate) struct BulkExecutorMetrics {
+    pub workers: metrics::Gauge,
+    pub active: metrics::Gauge,
+    pub queue_depth: metrics::Gauge,
+    pub queue_bytes: metrics::Gauge,
+    pub queue_capacity: metrics::Gauge,
+    pub queue_wait: metrics::Histogram,
+}
+
+impl BulkExecutorMetrics {
+    pub fn new() -> Self {
+        Self {
+            workers: metrics::gauge!("surch_bulk_executor_workers"),
+            active: metrics::gauge!("surch_bulk_executor_active"),
+            queue_depth: metrics::gauge!("surch_bulk_executor_queue_depth"),
+            queue_bytes: metrics::gauge!("surch_bulk_executor_queue_bytes"),
+            queue_capacity: metrics::gauge!("surch_bulk_executor_queue_capacity"),
+            queue_wait: metrics::histogram!("surch_bulk_queue_wait_seconds"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

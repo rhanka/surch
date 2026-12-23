@@ -68,7 +68,10 @@ See `docs/ops/persistence.md` ("Downgrade safety").
 - [x] Code defaults for `SURCH_FLUSH_BUDGET_BYTES` (256 MiB) and `SURCH_DENSIFY_BUDGET_DOCS` (500 k–1 M), with `0` still disabling.
 - [ ] Off-lock seal/densify handoff or tuned budgets based on measured tail spikes.
 - [ ] Per-index writer lock without changing NRT/refresh visibility semantics.
-- [ ] Queueing bounded bulk admission modeled on `search_executor` (429 only past a hard bound and after verifying dataprep retry handling).
+- [x] Queueing bounded bulk admission modeled on `search_executor` (429 only past a hard bound and after verifying dataprep retry handling). Branch `lot/l71-bounded-admission`, not merged.
+  - `crates/surch-api/src/bulk_executor.rs`: `SURCH_BULK_THREADS` slots (available cores), FIFO queue bounded by `SURCH_BULK_QUEUE_CAPACITY` (10,000) and `SURCH_BULK_QUEUE_BYTES` (256 MiB), `surch_bulk_*` metrics.
+  - Dataprep retry handling verified in its source (claim 13 of the design): an HTTP 429 loses the sub-chunk, item 429s are retried. A rejection is therefore a 200 whose items are all 429 `es_rejected_execution_exception`, and writes nothing.
+- [ ] Measure bounded bulk admission on the target VM: throughput and p99 at 1 / 8 / 30 writers against `main`, 0 rejections and 0 lost sub-chunks in the dataprep shape.
 
 ## Gates
 

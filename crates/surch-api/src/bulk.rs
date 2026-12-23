@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 use thiserror::Error;
 
+use crate::bulk_executor::BulkRejection;
 use crate::document::{parse_document_update, DocumentResponse};
 use crate::index::validate_index_name;
 use crate::state::{
@@ -170,10 +171,20 @@ pub async fn bulk_state_handler(
 ) -> impl IntoResponse {
     let started_at = Instant::now();
     let doc_type = state.document_type();
-    match require_any_valid_operation(parse_bulk_ndjson(&body)) {
+    let request_bytes = body.len();
+    let parsed = parse_bulk_ndjson(&body);
+    drop(body);
+    match require_any_valid_operation(parsed) {
         Ok(operations) => {
             let operations = into_owned_or_response_error(operations, doc_type);
-            bulk_response(state, operations, started_at, query.as_deref()).await
+            bulk_response(
+                state,
+                operations,
+                request_bytes,
+                started_at,
+                query.as_deref(),
+            )
+            .await
         }
         Err(error) => bulk_parse_error_response(error),
     }
@@ -192,7 +203,10 @@ pub async fn index_bulk_state_handler(
 
     let started_at = Instant::now();
     let doc_type = state.document_type();
-    match require_any_valid_operation(parse_bulk_ndjson(&body)) {
+    let request_bytes = body.len();
+    let parsed = parse_bulk_ndjson(&body);
+    drop(body);
+    match require_any_valid_operation(parsed) {
         Ok(operations) => {
             let operations = operations
                 .into_iter()
@@ -204,7 +218,14 @@ pub async fn index_bulk_state_handler(
                 })
                 .collect();
 
-            bulk_response(state, operations, started_at, query.as_deref()).await
+            bulk_response(
+                state,
+                operations,
+                request_bytes,
+                started_at,
+                query.as_deref(),
+            )
+            .await
         }
         Err(error) => bulk_parse_error_response(error),
     }
@@ -238,9 +259,11 @@ fn into_owned_or_response_error(
 /// (`BulkRequest.validate`), everything the dispatch reports per item keeps
 /// its own status in a 200 response. Runs the bulk apply on Tokio's blocking
 /// pool so HTTP I/O workers remain responsive during write-lock contention.
+/// It first waits for a slot of the bulk executor.
 async fn bulk_response(
     state: AppState,
     operations: Vec<Result<BulkOperation, BulkResponseItem>>,
+    request_bytes: usize,
     started_at: Instant,
     query: Option<&str>,
 ) -> Response {
@@ -248,24 +271,25 @@ async fn bulk_response(
         Ok(refresh) => refresh,
         Err(error) => return error.into_response(),
     };
+    let slot = match state.bulk_executor().admit(request_bytes).await {
+        Ok(slot) => slot,
+        Err(rejection) => {
+            let items = rejected_bulk_items(operations, &rejection, state.document_type());
+            return bulk_ok_response(started_at, true, items);
+        }
+    };
     let writer = state.clone();
-    let result =
-        tokio::task::spawn_blocking(move || apply_bulk_operations(&writer, operations, refresh))
-            .await;
+    let result = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        apply_bulk_operations(&writer, operations, refresh)
+    })
+    .await;
     match result {
         Ok(Ok((items, errors, awaited))) => {
             for writes in awaited {
                 state.wait_published(writes).await;
             }
-            (
-                StatusCode::OK,
-                Json(BulkResponse {
-                    took: started_at.elapsed().as_millis() as u64,
-                    errors,
-                    items,
-                }),
-            )
-                .into_response()
+            bulk_ok_response(started_at, errors, items)
         }
         Ok(Err(error)) => error.into_response(),
         Err(join_error) => {
@@ -273,6 +297,52 @@ async fn bulk_response(
             OpenSearchError::internal_server_error().into_response()
         }
     }
+}
+
+fn bulk_ok_response(started_at: Instant, errors: bool, items: Vec<BulkResponseItem>) -> Response {
+    let took = started_at.elapsed().as_millis() as u64;
+    let response = BulkResponse {
+        took,
+        errors,
+        items,
+    };
+    (StatusCode::OK, Json(response)).into_response()
+}
+
+/// The answer to a body none of which was applied, for lack of room in the
+/// queue: a 429 on each item in a 200 response, as Elasticsearch reports the
+/// rejections of its write thread pool.
+///
+/// Not a 429 on the request: the matchID dataprep sends a batch again when its
+/// items carry `es_rejected_execution_exception`, but gives it up at once, and
+/// loses its documents, on an HTTP 429 (`helpers.bulk` of elasticsearch-py
+/// 7.17 raises a `TransportError`, which its loop does not retry).
+fn rejected_bulk_items(
+    operations: Vec<Result<BulkOperation, BulkResponseItem>>,
+    rejection: &BulkRejection,
+    doc_type: Option<&'static str>,
+) -> Vec<BulkResponseItem> {
+    let reason = rejection.reason();
+    let reject = |operation| {
+        let (kind, index, id) = match operation {
+            BulkOperation::Index { index, id, .. } => (BulkActionKind::Index, index, id),
+            BulkOperation::Create { index, id, .. } => (BulkActionKind::Create, index, id),
+            BulkOperation::Delete { index, id, .. } => (BulkActionKind::Delete, index, id),
+            BulkOperation::Update { index, id, .. } => (BulkActionKind::Update, index, id),
+        };
+        kind.wrap(item_status_with_error(
+            doc_type,
+            index.as_deref(),
+            id.as_deref(),
+            StatusCode::TOO_MANY_REQUESTS.as_u16(),
+            "es_rejected_execution_exception",
+            &reason,
+        ))
+    };
+    operations
+        .into_iter()
+        .map(|item| item.map_or_else(|unparsed| unparsed, reject))
+        .collect()
 }
 
 fn apply_bulk_operations(
