@@ -15,6 +15,7 @@ pub mod aliases;
 pub mod analyze;
 mod auto_id;
 pub mod bulk;
+mod bulk_executor;
 pub mod cat;
 pub mod cluster;
 pub mod component_template;
@@ -109,6 +110,7 @@ pub fn app_router_with_state(shared: AppRouterState) -> Router {
     let app_state = shared.app;
     let es8 = app_state.elastic_product_compat;
     app_state.search_executor();
+    app_state.bulk_executor();
     let snapshot_registry = shared.snapshot_repositories;
     let slm_policies = shared.slm_policies;
     let snapshot_state = snapshot_es::routes::SnapshotAppState {
