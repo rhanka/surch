@@ -1,7 +1,7 @@
 <script lang="ts">
   import 'leaflet/dist/leaflet.css';
   import { onDestroy, onMount } from 'svelte';
-  import type { BanDocument } from '$lib/types';
+  import type { BanDocument } from '#lib/types.ts';
 
   type Props = {
     selected?: BanDocument | null;

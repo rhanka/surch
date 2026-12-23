@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { MAX_BAN_SUGGESTIONS } from '$lib/server/ban/schema';
+import { MAX_BAN_SUGGESTIONS } from '#lib/server/ban/schema.ts';
 import { POST } from './+server';
 
 const originalBanDataDir = process.env.BAN_DATA_DIR;
