@@ -228,6 +228,24 @@ test('a whole run: INVALID until the machine is deleted, then judged', async () 
   assert.equal((await call(['--evaluate', given.out])).code, 0);
 });
 
+test('a miss of stage A does not settle a run whose machine is not deleted', async () => {
+  const given = inputs('unclosed');
+  await call(given.argv(), machine());
+  const stageA = join(given.dir, 'stage-a');
+  mkdirSync(stageA);
+  const a = fixtures.stageA();
+  for (const [name, value] of [['indexing-surch.json', { ...a.indexing, wall_s: 400 }], ['surch-image.json', a.image], ['snapshot.json', a.snapshot]]) writeFileSync(join(stageA, name), JSON.stringify(value));
+  writeFileSync(join(stageA, 'sampler.ndjson'), ndjson(a.sampler));
+  const chronology = join(given.dir, 'chronology.json');
+  writeFileSync(chronology, JSON.stringify({ stage_a: fixtures.goodEvidence().chronology.stage_a }));
+  const { code, stdout } = await call(['--evaluate', given.out, '--chronology', chronology, '--stage-a', stageA]);
+  assert.equal(code, 3, stdout);
+  assert.match(stdout, /^NOT_MET +c1-indexing/m);
+  assert.match(stdout, /^UNCLOSED +stage B: incomplete chronology/m);
+  assert.match(stdout, /^INVALID \(protocol\)/m);
+  assert.equal(read(join(given.out, 'summary.json')).verdict, 'INVALID');
+});
+
 test('a wrong count stops the run before any measure', async () => {
   const given = inputs('count');
   const host = machine({ count: 28_917_511 });

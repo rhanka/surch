@@ -9,7 +9,7 @@ import { goodEvidence, withCutoffs } from './fixtures.mjs';
 
 const judge = (evidence) => {
   const found = readings(evidence);
-  return evaluate({ mode: evidence.run.mode, readings: found.readings, problems: found.problems });
+  return evaluate({ mode: evidence.run.mode, readings: found.readings, problems: found.problems, unclosed: found.unclosed });
 };
 /** The summary of a good run once "change" was made to it. */
 const after = (change) => {
@@ -127,6 +127,30 @@ test('the chronology must be whole, in order and within the hard bound', () => {
   allVoid(after((e) => { e.run.timeline.created_at = '2026-12-24T08:00:00Z'; }), /hard bound/);
   allVoid(after((e) => { e.run.problems = ['hard bound reached before surch traffic']; }), /hard bound reached/);
   assert.equal(verdict(after((e) => { delete e.chronology.stage_a; }), 'c1-indexing'), 'INVALID');
+});
+
+test('a run that is not closed is INVALID as a whole, a valid miss included', () => {
+  const missA = (e) => { e.stageA.indexing.wall_s = 400; };
+  const missB = (e) => { e.engines.surch.record.restore.disk_bytes = 9e9; };
+  const cases = [
+    [(e) => { missA(e); delete e.chronology.stage_b; }, 'c1-indexing', /stage B: incomplete chronology/],
+    [(e) => { missA(e); delete e.run.timeline.measure_ended_at; }, 'c1-indexing', /stage B: incomplete chronology \(measure_ended_at\)/],
+    [(e) => { missB(e); delete e.chronology.stage_a.ip_deleted_at; }, 'c6-disk', /stage A: incomplete chronology \(ip_deleted_at\)/],
+  ];
+  for (const [change, id, pattern] of cases) {
+    const summary = after(change);
+    // The miss stays published, by gate and by criterion.
+    const { criterion } = gate(summary, id);
+    assert.deepEqual([verdict(summary, id), summary.criteria.find((c) => c.criterion === criterion).verdict], ['NOT_MET', 'NOT_MET']);
+    assert.deepEqual([summary.verdict, summary.twice_everywhere, exitCode(summary)], ['INVALID', false, 3]);
+    assert.match(summary.unclosed.join(), pattern);
+    assert.match(renderMarkdown(summary), /not closed, so it is INVALID whatever/);
+  }
+  // Closed, the same misses settle the run. Stage A is not waited for when it is not supplied.
+  for (const change of [missA, missB, (e) => { missB(e); e.stageA = null; delete e.chronology.stage_a; }]) {
+    const summary = after(change);
+    assert.deepEqual([summary.unclosed, summary.verdict, exitCode(summary)], [[], 'NOT_MET', 1]);
+  }
 });
 
 test('a gap of more than 10 s in the readings is INVALID for the phases it touches', () => {

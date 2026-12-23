@@ -10,7 +10,9 @@
 //   node scripts/bench/proto-final/proto-final.mjs --evaluate DIR [--chronology FILE] [--stage-a DIR]
 //
 // It rents nothing, uploads nothing and deletes no machine. Until the upload and
-// the deletion are dated (--chronology), every verdict of a run is INVALID.
+// the deletion are dated (--chronology), for stage B and for stage A once it is
+// supplied, the verdict of the run is INVALID (exit 3), and so is every gate of
+// the stage that lacks a date. A dated stage keeps its verdicts in the detail.
 //
 // Exit codes: 0 twice as good everywhere; 1 a target is missed by a valid
 // measure; 2 usage; 3 a proof is missing or a criterion was not measured;
@@ -312,7 +314,7 @@ export function publish(out) {
   const found = readings(evidence);
   const { run, engines } = evidence;
   const summary = evaluate({
-    mode: run?.mode ?? 'unknown', readings: found.readings, problems: found.problems,
+    mode: run?.mode ?? 'unknown', readings: found.readings, problems: found.problems, unclosed: found.unclosed,
     provenance: { parameters: run?.parameters, timeline: run?.timeline, chronology: evidence.chronology ?? null, series: run?.series, engines: { es: engines.es.record, surch: engines.surch.record } },
   });
   writeJson(join(out, 'summary.json'), summary);
@@ -445,6 +447,7 @@ const FLAG = { expectCount: 'expect-count', surchImage: 'surch-image', surchDige
 function report(summary, out) {
   for (const g of summary.gates) process.stdout.write(`${g.verdict.padEnd(11)} ${g.id}: ${g.observed}${g.notes.length > 0 ? ` [${g.notes.join('; ')}]` : ''}\n`);
   for (const p of summary.problems) process.stdout.write(`PROBLEM     ${p}\n`);
+  for (const u of summary.unclosed) process.stdout.write(`UNCLOSED    ${u}\n`);
   process.stdout.write(`${summary.verdict} (${summary.mode}) ${join(out, 'summary.md')}\n`);
   return exitCode(summary);
 }

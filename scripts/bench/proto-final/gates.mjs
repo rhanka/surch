@@ -157,15 +157,17 @@ export function deviations(parameters) {
 }
 
 const WORST = ['NOT_MET', 'INVALID', 'NOT_COVERED', 'MET'];
-/** One valid miss settles "2x everywhere"; failing that, a missing proof does. */
+/** One valid miss settles "2x everywhere"; failing that, a missing proof does. evaluate() puts an unclosed run before both. */
 export const worst = (verdicts) => WORST.find((v) => verdicts.includes(v)) ?? 'INVALID';
 
 /**
  * readings: { [gate id]: () => reading }. A reading is { es, surch, notes? },
  * { gaps, observed, notes? } for parity, or { notCovered: reason }.
  * It throws when a proof is missing. A gate without a reading is INVALID.
+ * unclosed: the dates still missing. While there is one the run is INVALID as a
+ * whole, a valid miss included; gates and criteria keep their own verdicts.
  */
-export function evaluate({ mode, readings, problems = [], provenance = {} }) {
+export function evaluate({ mode, readings, problems = [], unclosed = [], provenance = {} }) {
   const rehearsal = mode !== 'protocol';
   const gates = GATES.map((gate) => {
     const base = { id: gate.id, criterion: gate.criterion, title: gate.title, target: gate.target };
@@ -199,10 +201,10 @@ export function evaluate({ mode, readings, problems = [], provenance = {} }) {
     criterion: Number(n), title, verdict: worst(gates.filter((g) => g.criterion === Number(n)).map((g) => g.verdict)),
   }));
   let verdict = worst(criteria.map((c) => c.verdict));
-  if (verdict === 'MET' && problems.length > 0) verdict = 'INVALID';
+  if (unclosed.length > 0 || (verdict === 'MET' && problems.length > 0)) verdict = 'INVALID';
   return {
     schema: 'surch.bench.proto-final.v1', mode, verdict, twice_everywhere: !rehearsal && verdict === 'MET',
-    problems, criteria, gates, not_covered: Object.values(NOT_COVERED), provenance,
+    problems, unclosed, criteria, gates, not_covered: Object.values(NOT_COVERED), provenance,
   };
 }
 
@@ -221,6 +223,7 @@ const LABEL = { MET: 'MET', NOT_MET: '**NOT MET**', INVALID: '**INVALID**', NOT_
 export function renderMarkdown(summary) {
   const lines = ['# Final protocol: Surch against Elasticsearch', '', `Is Surch twice as good on every criterion: ${LABEL[summary.verdict]} (${summary.mode}).`];
   if (summary.mode !== 'protocol') lines.push('', 'A rehearsal checks the harness only. It accepts nothing.');
+  if (summary.unclosed.length > 0) lines.push('', `The run is not closed, so it is INVALID whatever the verdicts below: ${text(summary.unclosed.join('; '))}.`);
   if (summary.problems.length > 0) lines.push('', '## Problems of the run', '', ...summary.problems.map((p) => `- ${text(p)}`));
   lines.push('', '## Criteria', '', '| # | criterion | verdict |', '|---|---|---|');
   for (const c of summary.criteria) lines.push(`| ${c.criterion} | ${c.title} | ${LABEL[c.verdict]} |`);
