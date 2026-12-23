@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
-import type { BanDatasetSummary, BanDocument, BanSourceProfile } from '$lib/types';
+import type { BanDatasetSummary, BanDocument, BanSourceProfile } from '#lib/types.ts';
 import { getBanTinyFixture } from '../fixture';
 import { parseBanCsvText } from './csv';
 import {

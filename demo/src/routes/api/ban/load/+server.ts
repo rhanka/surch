@@ -1,13 +1,13 @@
 import { json } from '@sveltejs/kit';
-import { getBanLoadPayload } from '$lib/server/ban/bulk';
-import { createBanRepository } from '$lib/server/ban/repository';
+import { getBanLoadPayload } from '#lib/server/ban/bulk.ts';
+import { createBanRepository } from '#lib/server/ban/repository.ts';
 import {
   BAN_ACTIVE_INDEX,
   loadBanDocuments,
   parseEngineId
-} from '$lib/server/engines';
-import { toDemoErrorBody, type DemoEngineErrorBody } from '$lib/server/demoErrors';
-import type { EngineId } from '$lib/types';
+} from '#lib/server/engines.ts';
+import { toDemoErrorBody, type DemoEngineErrorBody } from '#lib/server/demoErrors.ts';
+import type { EngineId } from '#lib/types.ts';
 import type { RequestHandler } from './$types';
 
 type EngineLoadResult =

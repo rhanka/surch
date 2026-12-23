@@ -1,17 +1,17 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import type { BanLoadStatus } from '$lib/banUiState';
+  import type { BanLoadStatus } from '#lib/banUiState.ts';
   import {
     banLoadAction,
     datasetStatus,
     extractSuggestionDocuments,
     shouldAutoLoadBanDataset,
     shouldRequestSuggestions
-  } from '$lib/banUiState';
-  import AddressAutocomplete from '$lib/components/AddressAutocomplete.svelte';
-  import AddressMap from '$lib/components/AddressMap.svelte';
-  import ComparisonPanel from '$lib/components/ComparisonPanel.svelte';
-  import type { BanDocument, BanFixture, EngineConfig } from '$lib/types';
+  } from '#lib/banUiState.ts';
+  import AddressAutocomplete from '#lib/components/AddressAutocomplete.svelte';
+  import AddressMap from '#lib/components/AddressMap.svelte';
+  import ComparisonPanel from '#lib/components/ComparisonPanel.svelte';
+  import type { BanDocument, BanFixture, EngineConfig } from '#lib/types.ts';
 
   type PageData = {
     fixture: BanFixture;
