@@ -565,11 +565,17 @@ smaller budgets — choose by §4 spike measurements; (iii) per-index writer loc
 (catalog `RwLock` only for create/delete/alias; searches keep borrowing under a
 per-index read guard) — explicitly *without* Carbon's NRT visibility change and
 without group-commit coalescing unless commit-queue measurements demand it;
-(iv) bounded bulk admission modeled on `search_executor` (dedicated threads, FIFO,
-byte-bounded queue) that **queues** under load; HTTP 429
-`es_rejected_execution_exception` (shape already exists at
-[error.rs:36](/home/antoinefa/src/surch/crates/surch-api/src/error.rs:36), `search_rejected`) only past a hard queue bound,
-and only after verifying in the dataprep source that a 429 is retried, not dropped.
+(iv) bounded bulk admission — **implemented in lot L71 (PR #88)** in
+`crates/surch-api/src/bulk_executor.rs`: modeled on `search_executor`'s admission
+(fixed slots, FIFO wait, rejection past the bounds) but **no dedicated threads** — a
+fair Tokio semaphore (`SURCH_BULK_THREADS`) plus `spawn_blocking` on Tokio's blocking
+pool ([bulk.rs:282](/home/antoinefa/src/surch/crates/surch-api/src/bulk.rs:282)); the
+queue **queues** under load, bounded in requests (`SURCH_BULK_QUEUE_CAPACITY`, default
+10 000) and bytes (`SURCH_BULK_QUEUE_BYTES`, default 256 MiB); rejection only past
+those bounds, as a **per-item 429 `es_rejected_execution_exception` inside an HTTP
+200 response**, not an HTTP 429
+([bulk.rs:320](/home/antoinefa/src/surch/crates/surch-api/src/bulk.rs:320)) — the item
+form the dataprep retries (claim 13, verified lot L71).
 
 **Gate (program-level, closes the incident).** Full dataprep shape on 32 vCPU /
 10 Gi limit: 28.9 M docs, 30 writers, bulk 500, 10 s timeout ⇒ 0 dropped sub-chunks,
