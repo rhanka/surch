@@ -49,7 +49,8 @@ pub struct ExecutionContext {
 }
 
 impl ExecutionContext {
-    /// A live HTTP request has no implicit wall-clock limit. Dropping the
+    /// No wall-clock limit: the search executor adds the server's when the
+    /// request starts to run ([`Self::with_server_deadline`]). Dropping the
     /// pending response still cancels its work, including while queued.
     pub fn cancellable() -> Self {
         Self {
@@ -103,6 +104,16 @@ impl ExecutionContext {
             deadline: Some(deadline),
             ..Self::cancellable()
         }
+    }
+
+    /// Cap the execution at `deadline`, whatever the client asked for: the
+    /// earliest deadline wins, and past this one the request fails with
+    /// [`CancelCause::ServerDeadline`] instead of a partial answer.
+    pub fn with_server_deadline(mut self, deadline: Instant) -> Self {
+        if self.deadline.is_none_or(|(end, _)| deadline < end) {
+            self.deadline = Some((deadline, CancelCause::ServerDeadline));
+        }
+        self
     }
 
     /// Use the same cancellation state with the per-item query deadline.
@@ -276,6 +287,29 @@ mod tests {
             assert!(Stage::Scoring.at(64).is_ok());
             assert!(Stage::Scoring.at(1024).is_err());
         });
+    }
+
+    #[test]
+    fn the_earliest_of_the_server_and_query_deadlines_wins() {
+        let now = Instant::now();
+        let future = now + Duration::from_secs(60);
+        let capped = |cap| ExecutionContext::cancellable().with_server_deadline(cap);
+        assert_eq!(capped(future).checkpoint(), Ok(()));
+        assert_eq!(
+            capped(now).with_query_deadline(future).checkpoint(),
+            Err(CancelCause::ServerDeadline)
+        );
+        assert_eq!(
+            capped(future).with_query_deadline(now).checkpoint(),
+            Err(CancelCause::QueryTimeout)
+        );
+        // The cap never extends a deadline that is already set.
+        assert_eq!(
+            ExecutionContext::query_only(now)
+                .with_server_deadline(future)
+                .checkpoint(),
+            Err(CancelCause::QueryTimeout)
+        );
     }
 
     #[test]
