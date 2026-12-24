@@ -2554,6 +2554,12 @@ impl Default for AppState {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Documents read by [`AppState::scan_documents`] on this thread.
+    pub(crate) static SCANNED_DOCUMENTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 const SEARCH_CACHE_CAPACITY: usize = 256;
 
 /// PR #29 review #14.28 (P1): how many materialise/read rounds
@@ -6183,6 +6189,7 @@ impl InMemoryIndex {
         &self,
         index: &str,
         internal_ids: &[u32],
+        accept: &dyn Fn(&Value) -> bool,
     ) -> Vec<(u32, StoredDocument)> {
         internal_ids
             .iter()
@@ -6190,7 +6197,11 @@ impl InMemoryIndex {
             .filter_map(|&doc_id| {
                 let id = self.uid_for_doc_id(doc_id)?;
                 let blob = self.blob_for_doc_id(doc_id)?;
-                let source = Arc::new(parse_source_blob(&blob, &self.source_store));
+                let source = parse_source_blob(&blob, &self.source_store);
+                if !accept(&source) {
+                    return None;
+                }
+                let source = Arc::new(source);
                 Some((
                     doc_id,
                     StoredDocument {
@@ -8687,31 +8698,103 @@ impl AppState {
     /// explicite (ordre Lucene interne par segment, PAS un tri sur
     /// `_id`) — a reverifier neanmoins via le gate oracle.
     pub fn documents(&self, index: &str) -> Vec<StoredDocument> {
+        self.matching_documents(index, &|_| true)
+    }
+
+    /// The documents of [`Self::documents`] whose `_source` satisfies
+    /// `accept`. Memory follows the matches, not the index: the others are
+    /// freed as the scan advances.
+    /// `accept` runs under the store's read guard: it must not lock it.
+    pub(crate) fn matching_documents(
+        &self,
+        index: &str,
+        accept: &dyn Fn(&Value) -> bool,
+    ) -> Vec<StoredDocument> {
+        self.scan_documents(index, |documents| {
+            documents
+                .filter(|(_, _, source)| accept(source))
+                .filter_map(|(data, doc_id, source)| {
+                    Some(StoredDocument {
+                        index: index.to_owned(),
+                        id: data.uid_for_doc_id(doc_id)?.to_string(),
+                        source: Arc::new(source),
+                    })
+                })
+                .collect()
+        })
+    }
+
+    /// Number of documents whose `_source` satisfies `accept`, counting no
+    /// further than `cap`. Holds one document at a time.
+    /// `accept` runs under the store's read guard: it must not lock it.
+    pub(crate) fn count_matching_documents(
+        &self,
+        index: &str,
+        cap: Option<u64>,
+        accept: &dyn Fn(&Value) -> bool,
+    ) -> u64 {
+        let cap = cap.map_or(usize::MAX, |cap| usize::try_from(cap).unwrap_or(usize::MAX));
+        self.scan_documents(index, |documents| {
+            documents
+                .filter(|(_, _, source)| accept(source))
+                .take(cap)
+                .count() as u64
+        })
+    }
+
+    /// Read every published `_source` in `doc_id` order (#15: each one is
+    /// parsed again), until the search is cancelled.
+    fn scan_documents<T>(
+        &self,
+        index: &str,
+        consume: impl FnOnce(&mut dyn Iterator<Item = (&InMemoryIndex, u32, Value)>) -> T,
+    ) -> T {
         self.ensure_terms_ready(index);
         let store = self
             .store
             .read()
             .expect("in-memory API state lock should not be poisoned");
-        store
-            .indices
-            .get(index)
-            .into_iter()
-            .flat_map(|data| {
-                // #15: full scan re-parses each stored `_source` (admin/agg
-                // path; the hot top-K path parses only the window).
-                data.live_doc_ids()
-                    .take_while(Stage::Hydration.continuing())
-                    .filter_map(move |doc_id| {
-                        let id = data.uid_for_doc_id(doc_id)?;
-                        let blob = data.blob_for_doc_id(doc_id)?;
-                        Some(StoredDocument {
-                            index: index.to_owned(),
-                            id: id.to_string(),
-                            source: Arc::new(parse_source_blob(&blob, &data.source_store)),
-                        })
-                    })
-            })
-            .collect()
+        let mut documents = store.indices.get(index).into_iter().flat_map(|data| {
+            data.live_doc_ids()
+                .take_while(Stage::Hydration.continuing())
+                .filter_map(move |doc_id| {
+                    let blob = data.blob_for_doc_id(doc_id)?;
+                    #[cfg(test)]
+                    SCANNED_DOCUMENTS.with(|scanned| scanned.set(scanned.get() + 1));
+                    Some((data, doc_id, parse_source_blob(&blob, &data.source_store)))
+                })
+        });
+        consume(&mut documents)
+    }
+
+    /// Number of published documents in every posting list of `terms`.
+    pub(crate) fn term_conjunction_count(&self, index: &str, terms: &[(&str, &str)]) -> u64 {
+        self.ensure_terms_ready(index);
+        let store = self
+            .store
+            .read()
+            .expect("in-memory API state lock should not be poisoned");
+        let Some(data) = store.indices.get(index) else {
+            return 0;
+        };
+        let mut matches: Option<DocBitSet> = None;
+        for (field, value) in terms {
+            let mut current = DocBitSet::with_len(data.next_doc_id);
+            for doc_id in data
+                .term_hits_internal(field, value)
+                .into_iter()
+                .take_while(Stage::Decode.continuing())
+            {
+                let kept = matches
+                    .as_ref()
+                    .is_none_or(|previous| previous.contains(doc_id));
+                if kept && data.is_live_document(doc_id) {
+                    current.insert(doc_id);
+                }
+            }
+            matches = Some(current);
+        }
+        matches.map_or(0, |matches| matches.count())
     }
 
     /// Number of stored documents in `index`, or 0 when the index does
@@ -10444,7 +10527,26 @@ impl AppState {
             .read()
             .expect("in-memory API state lock should not be poisoned");
         store.indices.get(index).map_or_else(Vec::new, |data| {
-            data.documents_with_internal_ids(index, internal_ids)
+            data.documents_with_internal_ids(index, internal_ids, &|_| true)
+        })
+    }
+
+    /// [`Self::documents_with_internal_ids`], keeping only the documents
+    /// whose `_source` satisfies `accept`. The others are freed one by one
+    /// instead of being held together until the last one is read.
+    /// `accept` runs under the store's read guard: it must not lock it.
+    pub(crate) fn matching_documents_with_internal_ids(
+        &self,
+        index: &str,
+        internal_ids: &[u32],
+        accept: &dyn Fn(&Value) -> bool,
+    ) -> Vec<(u32, StoredDocument)> {
+        let store = self
+            .store
+            .read()
+            .expect("in-memory API state lock should not be poisoned");
+        store.indices.get(index).map_or_else(Vec::new, |data| {
+            data.documents_with_internal_ids(index, internal_ids, accept)
         })
     }
 

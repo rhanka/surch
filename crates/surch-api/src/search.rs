@@ -8275,28 +8275,23 @@ fn match_documents_for_index_reusing(
                 };
                 if let Some(candidates) = candidates {
                     let ids = candidates.ids;
-                    let pairs = state.documents_with_internal_ids(index, &ids);
-                    let (docs, kept): (Vec<StoredDocument>, Vec<u32>) =
-                        if candidates.exact || pairs.is_empty() {
-                            pairs
-                                .into_iter()
-                                .map(|(id, document)| (document, id))
-                                .unzip()
-                        } else {
-                            let expansions = ctx.fuzzy_expansions_for_verification(query)?;
-                            pairs
-                                .into_iter()
-                                .filter(|(_, document)| {
-                                    query_matches_with_expansions(
-                                        query,
-                                        &document.source,
-                                        &mapping,
-                                        Some(&expansions),
-                                    )
-                                })
-                                .map(|(id, document)| (document, id))
-                                .unzip()
-                        };
+                    let pairs = if candidates.exact || ids.is_empty() {
+                        state.documents_with_internal_ids(index, &ids)
+                    } else {
+                        let expansions = ctx.fuzzy_expansions_for_verification(query)?;
+                        state.matching_documents_with_internal_ids(index, &ids, &|source| {
+                            query_matches_with_expansions(
+                                query,
+                                source,
+                                &mapping,
+                                Some(&expansions),
+                            )
+                        })
+                    };
+                    let (docs, kept): (Vec<StoredDocument>, Vec<u32>) = pairs
+                        .into_iter()
+                        .map(|(id, document)| (document, id))
+                        .unzip();
                     (docs, Some(kept), prepared)
                 } else {
                     (full_scan_documents(&ctx, query, &mapping)?, None, prepared)
@@ -8348,15 +8343,9 @@ fn full_scan_documents(
     #[cfg(test)]
     FULL_SCAN_FALLBACKS.with(|count| count.set(count.get().saturating_add(1)));
     let expansions = ctx.fuzzy_expansions_for_verification(query)?;
-    Ok(ctx
-        .state
-        .documents(ctx.index)
-        .into_iter()
-        .take_while(Stage::Scoring.continuing())
-        .filter(|document| {
-            query_matches_with_expansions(query, &document.source, mapping, Some(&expansions))
-        })
-        .collect())
+    Ok(ctx.state.matching_documents(ctx.index, &|source| {
+        query_matches_with_expansions(query, source, mapping, Some(&expansions))
+    }))
 }
 
 /// Root clause kind, for the full-scan fallback counter label.
