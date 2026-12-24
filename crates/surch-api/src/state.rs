@@ -2562,6 +2562,10 @@ thread_local! {
 
 const SEARCH_CACHE_CAPACITY: usize = 256;
 
+/// Most documents a search reads by id while it holds the store's read guard:
+/// one polling interval of [`Stage::Hydration`]. Beyond, it pins them first.
+const READ_UNDER_GUARD_DOCS: usize = 64;
+
 /// PR #29 review #14.28 (P1): how many materialise/read rounds
 /// [`AppState::with_materialized_terms_reader`] performs before it gives up
 /// on observing a materialised term dictionary under its own read guard.
@@ -6191,28 +6195,85 @@ impl InMemoryIndex {
         internal_ids: &[u32],
         accept: &dyn Fn(&Value) -> bool,
     ) -> Vec<(u32, StoredDocument)> {
-        internal_ids
-            .iter()
-            .take_while(Stage::Hydration.continuing())
-            .filter_map(|&doc_id| {
-                let id = self.uid_for_doc_id(doc_id)?;
-                let blob = self.blob_for_doc_id(doc_id)?;
-                let source = parse_source_blob(&blob, &self.source_store);
-                if !accept(&source) {
-                    return None;
-                }
-                let source = Arc::new(source);
-                Some((
-                    doc_id,
-                    StoredDocument {
-                        index: index.to_owned(),
-                        id: id.to_string(),
-                        source,
-                    },
-                ))
-            })
-            .collect()
+        read_matching_documents(
+            &self.layered(),
+            &self.source_store,
+            index,
+            internal_ids,
+            accept,
+        )
     }
+
+    /// The published documents as they are now, readable once the store's
+    /// guard is released.
+    fn pin_documents(&self) -> PinnedDocuments {
+        PinnedDocuments {
+            dense: self.dense.clone(),
+            layers: self.published_layers.clone(),
+            dead: self.dead.clone(),
+            sources: self.source_store.pin(),
+            next_doc_id: self.next_doc_id,
+        }
+    }
+}
+
+/// The published documents of one index, frozen when the view was taken: ids,
+/// deletions and `_source`, what a scroll pins without its postings. It shares
+/// them by COW, so taking it copies pointers (a thousand for 29 M documents)
+/// and at most one open source block. A write published meanwhile changes nothing
+/// here: no document is missed, seen twice, or read in another version.
+///
+/// Unlike a scroll it does not hold back merges of the id maps: a scan ends
+/// soon, and what it alone still holds is freed with it.
+struct PinnedDocuments {
+    dense: Arc<DenseIdMaps>,
+    layers: Vec<Arc<id_layers::IdLayer>>,
+    dead: Arc<id_layers::DeadBits>,
+    sources: SourceStore,
+    next_doc_id: u32,
+}
+
+impl PinnedDocuments {
+    fn layered(&self) -> id_layers::LayeredIdMap<'_> {
+        id_layers::LayeredIdMap {
+            dense: &self.dense,
+            layers: &self.layers,
+            current: None,
+            dead: &self.dead,
+        }
+    }
+}
+
+/// Read `internal_ids` in order, keeping the live documents whose `_source`
+/// satisfies `accept`, until the search is cancelled.
+fn read_matching_documents(
+    ids: &id_layers::LayeredIdMap<'_>,
+    sources: &SourceStore,
+    index: &str,
+    internal_ids: &[u32],
+    accept: &dyn Fn(&Value) -> bool,
+) -> Vec<(u32, StoredDocument)> {
+    internal_ids
+        .iter()
+        .take_while(Stage::Hydration.continuing())
+        .filter_map(|&doc_id| {
+            let id = ids.uid_for_doc_id(doc_id)?;
+            let blob = ids.blob_for_doc_id(doc_id)?;
+            let source = parse_source_blob(&blob, sources);
+            if !accept(&source) {
+                return None;
+            }
+            let source = Arc::new(source);
+            Some((
+                doc_id,
+                StoredDocument {
+                    index: index.to_owned(),
+                    id: id.to_string(),
+                    source,
+                },
+            ))
+        })
+        .collect()
 }
 
 /// Borrowed read-only view of one index, scoped to a single
@@ -8704,7 +8765,6 @@ impl AppState {
     /// The documents of [`Self::documents`] whose `_source` satisfies
     /// `accept`. Memory follows the matches, not the index: the others are
     /// freed as the scan advances.
-    /// `accept` runs under the store's read guard: it must not lock it.
     pub(crate) fn matching_documents(
         &self,
         index: &str,
@@ -8713,10 +8773,10 @@ impl AppState {
         self.scan_documents(index, |documents| {
             documents
                 .filter(|(_, _, source)| accept(source))
-                .filter_map(|(data, doc_id, source)| {
+                .filter_map(|(view, doc_id, source)| {
                     Some(StoredDocument {
                         index: index.to_owned(),
-                        id: data.uid_for_doc_id(doc_id)?.to_string(),
+                        id: view.layered().uid_for_doc_id(doc_id)?.to_string(),
                         source: Arc::new(source),
                     })
                 })
@@ -8726,7 +8786,6 @@ impl AppState {
 
     /// Number of documents whose `_source` satisfies `accept`, counting no
     /// further than `cap`. Holds one document at a time.
-    /// `accept` runs under the store's read guard: it must not lock it.
     pub(crate) fn count_matching_documents(
         &self,
         index: &str,
@@ -8743,28 +8802,35 @@ impl AppState {
     }
 
     /// Read every published `_source` in `doc_id` order (#15: each one is
-    /// parsed again), until the search is cancelled.
+    /// parsed again), until the search is cancelled. The store is not locked
+    /// meanwhile: writes go on, and the scan does not see them.
     fn scan_documents<T>(
         &self,
         index: &str,
-        consume: impl FnOnce(&mut dyn Iterator<Item = (&InMemoryIndex, u32, Value)>) -> T,
+        consume: impl FnOnce(&mut dyn Iterator<Item = (&PinnedDocuments, u32, Value)>) -> T,
     ) -> T {
         self.ensure_terms_ready(index);
+        let view = self.pin_documents(index);
+        let mut documents = view.iter().flat_map(|view| {
+            (0..view.next_doc_id)
+                .filter(move |&doc_id| view.layered().is_live_document(doc_id))
+                .take_while(Stage::Hydration.continuing())
+                .filter_map(move |doc_id| {
+                    let blob = view.layered().blob_for_doc_id(doc_id)?;
+                    #[cfg(test)]
+                    SCANNED_DOCUMENTS.with(|scanned| scanned.set(scanned.get() + 1));
+                    Some((view, doc_id, parse_source_blob(&blob, &view.sources)))
+                })
+        });
+        consume(&mut documents)
+    }
+
+    fn pin_documents(&self, index: &str) -> Option<PinnedDocuments> {
         let store = self
             .store
             .read()
             .expect("in-memory API state lock should not be poisoned");
-        let mut documents = store.indices.get(index).into_iter().flat_map(|data| {
-            data.live_doc_ids()
-                .take_while(Stage::Hydration.continuing())
-                .filter_map(move |doc_id| {
-                    let blob = data.blob_for_doc_id(doc_id)?;
-                    #[cfg(test)]
-                    SCANNED_DOCUMENTS.with(|scanned| scanned.set(scanned.get() + 1));
-                    Some((data, doc_id, parse_source_blob(&blob, &data.source_store)))
-                })
-        });
-        consume(&mut documents)
+        store.indices.get(index).map(InMemoryIndex::pin_documents)
     }
 
     /// Number of published documents in every posting list of `terms`.
@@ -10522,25 +10588,29 @@ impl AppState {
         index: &str,
         internal_ids: &[u32],
     ) -> Vec<(u32, StoredDocument)> {
-        let store = self
-            .store
-            .read()
-            .expect("in-memory API state lock should not be poisoned");
-        store.indices.get(index).map_or_else(Vec::new, |data| {
-            data.documents_with_internal_ids(index, internal_ids, &|_| true)
-        })
+        self.matching_documents_with_internal_ids(index, internal_ids, &|_| true)
     }
 
     /// [`Self::documents_with_internal_ids`], keeping only the documents
     /// whose `_source` satisfies `accept`. The others are freed one by one
     /// instead of being held together until the last one is read.
-    /// `accept` runs under the store's read guard: it must not lock it.
+    ///
+    /// A long list is read from a pinned view, so that writes do not wait for
+    /// it. A short one is read under the store's read guard, for less than
+    /// the pin costs: `accept` must not lock the store.
     pub(crate) fn matching_documents_with_internal_ids(
         &self,
         index: &str,
         internal_ids: &[u32],
         accept: &dyn Fn(&Value) -> bool,
     ) -> Vec<(u32, StoredDocument)> {
+        if internal_ids.len() > READ_UNDER_GUARD_DOCS {
+            let Some(view) = self.pin_documents(index) else {
+                return Vec::new();
+            };
+            let ids = view.layered();
+            return read_matching_documents(&ids, &view.sources, index, internal_ids, accept);
+        }
         let store = self
             .store
             .read()
@@ -12996,6 +13066,10 @@ mod write_store_for_tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "state_scan_tests.rs"]
+mod scan_tests;
 
 #[cfg(test)]
 pub(crate) fn crash_at(step: &str) {
