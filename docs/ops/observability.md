@@ -12,6 +12,11 @@ Surch exposes three classes of operational signals.
   - `surch_search_duration_seconds{index}`
   - `surch_bulk_documents_total{index,outcome}`
   - `surch_cache_hits_total{index,kind}` (per-index LRU response cache).
+  - `surch_search_cancelled_total{cause}`: searches stopped before their end
+    (`client_disconnected`, `server_deadline`, `memory_limit`).
+  - `surch_search_purge_seconds`: time a search worker spends returning its
+    free pages to the OS after a request that held 64 MiB or more. The
+    response is already sent; the worker is not available meanwhile.
 - Scrape job for `prometheus.yml`:
 
   ```yaml
