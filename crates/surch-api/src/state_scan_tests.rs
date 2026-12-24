@@ -11,7 +11,7 @@ const WAIT: Duration = Duration::from_secs(10);
 const DOCS: usize = 500;
 
 fn source(version: &str, id: usize) -> Value {
-    json!({"version": version, "even": id % 2 == 0})
+    json!({"version": version, "even": id.is_multiple_of(2)})
 }
 
 fn put(id: usize, version: &str) -> DocumentWriteOperation {
