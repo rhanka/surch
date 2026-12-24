@@ -32,6 +32,7 @@ fn executor(workers: usize, queue_capacity: usize, queue_bytes: usize) -> Search
         workers: NonZeroUsize::new(workers).unwrap(),
         queue_capacity: Some(queue_capacity),
         queue_bytes,
+        memory_limit: DEFAULT_MEMORY_LIMIT,
     })
 }
 
@@ -1340,7 +1341,8 @@ fn cancellation_stops_each_stage_before_another_batch_can_complete() {
                     assert!(partial.timed_out);
                     assert_eq!(partial.hits.total.as_ref().unwrap().relation, "gte");
                     if stage == Stage::Hydration {
-                        assert_eq!(partial.hits.hits.len(), 2048);
+                        // Hydration polls every 64 documents.
+                        assert_eq!(partial.hits.hits.len(), 128);
                     }
                 }
                 _ => assert!(result.is_err(), "internal cancellation returned success"),
@@ -1437,7 +1439,13 @@ fn review_abandoned_job_skips_completion_and_wait_metrics() {
     let handle = recorder.handle();
     metrics::with_local_recorder(&recorder, || {
         let exec = executor(1, 2, DEFAULT_QUEUE_BYTES);
-        let (job, pending) = prepare_job::<()>(Endpoint::Search, 0, None, |_| panic!("abandoned"));
+        let (job, pending) = prepare_job::<()>(
+            ExecutionContext::cancellable(),
+            Endpoint::Search,
+            0,
+            None,
+            |_| panic!("abandoned"),
+        );
         drop(pending);
         exec.shared.queue.lock().unwrap().active = 1;
         (job.run)(&exec.shared, job.submitted_at, job.batch);
@@ -1452,4 +1460,111 @@ fn review_abandoned_job_skips_completion_and_wait_metrics() {
         !report.contains("surch_search_queue_wait_seconds_count 1"),
         "{report}"
     );
+}
+
+/// Documents a worker read for one scan of `total` documents whose client
+/// leaves (`disconnect`) or whose request deadline expires at the third poll.
+async fn documents_read_by_an_interrupted_scan(
+    path: &str,
+    body: &str,
+    total: u64,
+    interrupt: Option<CancelCause>,
+) -> u64 {
+    use crate::state::SCANNED_DOCUMENTS;
+    use surch_types::execution::{test_checkpoints, Stage};
+
+    let shared = AppRouterState::default();
+    let state = shared.app.clone();
+    state.set_search_executor_for_test(executor(1, 2, DEFAULT_QUEUE_BYTES));
+    let writes = (0..total)
+        .map(|id| DocumentWriteOperation::Index {
+            index: "products".to_owned(),
+            id: id.to_string(),
+            source: json!({"name": "desk"}),
+        })
+        .collect();
+    state.apply_document_writes(writes);
+    state.refresh_index("products").unwrap();
+    let executor = state.search_executor();
+    let (release, active) = hold_worker(executor);
+    let (client, server) = start_http_request(shared, path, body).await;
+    wait_for_queue(executor, 1, 1).await;
+    let (reached, mid_scan) = oneshot::channel();
+    let (report, scanned) = oneshot::channel();
+    {
+        let mut queue = executor.shared.queue.lock().unwrap();
+        let job = queue.waiting.front_mut().unwrap();
+        let run = std::mem::replace(&mut job.run, Box::new(|_, _, _| unreachable!()));
+        job.run = Box::new(move |shared, submitted, batch| {
+            SCANNED_DOCUMENTS.set(0);
+            let mut reached = Some(reached);
+            let mut polls = 0;
+            test_checkpoints::observe(
+                move |stage, context| {
+                    polls += u32::from(stage == Stage::Hydration);
+                    if interrupt.is_none() || polls != 3 {
+                        return;
+                    }
+                    let Some(reached) = reached.take() else {
+                        return;
+                    };
+                    reached.send(()).unwrap();
+                    if interrupt != Some(CancelCause::ClientDisconnected) {
+                        context.cancel(interrupt.unwrap());
+                    }
+                    // The disconnect comes from the connection itself.
+                    let started = Instant::now();
+                    while !context.is_cancelled() {
+                        assert!(started.elapsed() < WAIT, "disconnect not observed");
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                },
+                || run(shared, submitted, batch),
+            );
+            report.send(SCANNED_DOCUMENTS.get()).unwrap();
+        });
+    }
+    release.send(()).unwrap();
+    active.await;
+    let mut client = Some(client);
+    if interrupt.is_some() {
+        tokio::time::timeout(WAIT, mid_scan).await.unwrap().unwrap();
+        if interrupt == Some(CancelCause::ClientDisconnected) {
+            drop(client.take());
+        }
+    }
+    let scanned = tokio::time::timeout(WAIT, scanned).await.unwrap().unwrap();
+    assert_eq!(executor.job_count(), 0);
+    server.abort();
+    scanned
+}
+
+/// The documents read stop advancing, not only the response: at most one
+/// polling interval (64 documents) after the interruption.
+#[tokio::test]
+async fn cancellation_mid_scan_stops_reading_documents() {
+    const TOTAL: u64 = 5_000;
+    for (path, body) in [
+        (
+            "/products/_search?request_cache=false",
+            r#"{"query":{"wildcard":{"name":{"value":"nothing*"}}}}"#,
+        ),
+        (
+            "/products/_count",
+            r#"{"query":{"exists":{"field":"name"}}}"#,
+        ),
+    ] {
+        assert_eq!(
+            documents_read_by_an_interrupted_scan(path, body, TOTAL, None).await,
+            TOTAL,
+            "{path} scans the whole index when nothing interrupts it"
+        );
+        for cause in [CancelCause::ClientDisconnected, CancelCause::QueryTimeout] {
+            let read = documents_read_by_an_interrupted_scan(path, body, TOTAL, Some(cause)).await;
+            assert!(
+                (128..=192).contains(&read),
+                "{path} read {read} documents of {TOTAL} after {cause:?} at the 128th"
+            );
+        }
+    }
 }

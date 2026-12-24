@@ -6,7 +6,6 @@ use axum::{
 };
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::BTreeSet;
 use surch_index::mapping::IndexMapping;
 
 use crate::{
@@ -173,19 +172,6 @@ fn valeur_rapportee(count: u64, mode: Option<&TrackTotalHits>) -> u64 {
     }
 }
 
-/// Compte les éléments d'un itérateur, en cessant de le tirer dès le plafond
-/// atteint. `None` = comptage exhaustif, le seul comportement autorisé quand
-/// la valeur rapportée n'est pas plafonnée.
-fn compter_avec_plafond<I: Iterator>(iterateur: I, plafond: Option<u64>) -> u64 {
-    match plafond {
-        None => iterateur.count() as u64,
-        Some(plafond) => {
-            let plafond = usize::try_from(plafond).unwrap_or(usize::MAX);
-            iterateur.take(plafond).count() as u64
-        }
-    }
-}
-
 fn count_matches(
     state: &AppState,
     index: &str,
@@ -205,6 +191,13 @@ fn count_query_matches(
     plafond: Option<u64>,
 ) -> Result<u64, OpenSearchError> {
     let mapping = state.index_mapping(index).unwrap_or_default();
+    // C1 : cesse de lire dès le plafond atteint ; `None` = exhaustif, le seul
+    // comportement autorisé quand la valeur rapportée n'est pas plafonnée.
+    let scan = || {
+        state.count_matching_documents(index, plafond, &|source| {
+            query_matches(query, source, &mapping)
+        })
+    };
     match query {
         // Ces deux formes lisent un compteur déjà tenu : il n'y a aucun
         // parcours à interrompre, le plafond n'aurait rien à économiser.
@@ -212,20 +205,10 @@ fn count_query_matches(
         CountQuery::Term { field, value } => {
             Ok(state.term_matches_count(index, field, value) as u64)
         }
-        CountQuery::BoolMust(clauses) => Ok(
-            if let Some(documents) = intersect_term_clauses(state, index, clauses) {
-                documents.len() as u64
-            } else {
-                let documents = state.documents(index);
-                compter_avec_plafond(
-                    documents
-                        .into_iter()
-                        .take_while(surch_types::execution::Stage::Scoring.continuing())
-                        .filter(|document| query_matches(query, &document.source, &mapping)),
-                    plafond,
-                )
-            },
-        ),
+        CountQuery::BoolMust(clauses) => Ok(match term_clauses(clauses) {
+            Some(terms) => state.term_conjunction_count(index, &terms),
+            None => scan(),
+        }),
         // The one departure from `main`: a single root exact prefix
         // (decided by `prefix_is_exact`, in or out of the
         // `index_prefixes` window) counts straight off its checked
@@ -236,14 +219,7 @@ fn count_query_matches(
         CountQuery::Prefix { field, value } => {
             match state.exact_prefix_doc_set(index, field, value) {
                 Ok(Some(set)) => Ok(set.len() as u64),
-                Ok(None) => Ok(compter_avec_plafond(
-                    state
-                        .documents(index)
-                        .into_iter()
-                        .take_while(surch_types::execution::Stage::Scoring.continuing())
-                        .filter(|document| query_matches(query, &document.source, &mapping)),
-                    plafond,
-                )),
+                Ok(None) => Ok(scan()),
                 Err(error) => Err(prefix_read_error(index, field, value, error)),
             }
         }
@@ -251,38 +227,22 @@ fn count_query_matches(
         | CountQuery::Exists { .. }
         | CountQuery::Terms { .. }
         | CountQuery::Wildcard { .. }
-        | CountQuery::MultiMatch { .. } => Ok(compter_avec_plafond(
-            state
-                .documents(index)
-                .into_iter()
-                .take_while(surch_types::execution::Stage::Scoring.continuing())
-                .filter(|document| query_matches(query, &document.source, &mapping)),
-            plafond,
-        )),
+        | CountQuery::MultiMatch { .. } => Ok(scan()),
     }
 }
 
-fn intersect_term_clauses(
-    state: &AppState,
-    index: &str,
-    clauses: &[CountQuery],
-) -> Option<Vec<String>> {
-    let mut matches: Option<BTreeSet<String>> = None;
-    for clause in clauses {
-        match clause {
-            CountQuery::Term { field, value } => {
-                let ids = state.documents_for_term(index, field, value);
-                let current = ids.into_iter().collect::<BTreeSet<_>>();
-                matches = Some(match matches {
-                    Some(previous) => previous.intersection(&current).cloned().collect(),
-                    None => current,
-                });
-            }
-            _ => return None,
-        }
+/// The (field, value) pairs of a conjunction made only of `term` clauses.
+fn term_clauses(clauses: &[CountQuery]) -> Option<Vec<(&str, &str)>> {
+    if clauses.is_empty() {
+        return None;
     }
-
-    matches.map(|ids: BTreeSet<String>| ids.into_iter().collect())
+    clauses
+        .iter()
+        .map(|clause| match clause {
+            CountQuery::Term { field, value } => Some((field.as_str(), value.as_str())),
+            _ => None,
+        })
+        .collect()
 }
 
 fn parse_count_request(body: &str) -> Result<CountRequest, OpenSearchError> {
@@ -773,6 +733,32 @@ mod root_prefix_count_tests {
             .iter()
             .filter(|document| query_matches(query, &document.source, &mapping))
             .count() as u64
+    }
+
+    #[test]
+    fn term_conjunction_counts_match_the_brute_force() {
+        let index = "count-conjunction";
+        let state = etat(index, docs());
+        let term = |field: &str, value: &str| CountQuery::Term {
+            field: field.to_owned(),
+            value: value.to_owned(),
+        };
+        let count = |clauses: &[(&str, &str)]| {
+            let clauses = clauses.iter().map(|(field, value)| term(field, value));
+            let query = CountQuery::BoolMust(clauses.collect());
+            let counted = count_query_matches(&state, index, &query, None).unwrap();
+            assert_eq!(counted, brute_force(&state, index, &query), "{query:?}");
+            counted
+        };
+        let born = ("DATE_NAISSANCE", "19500101");
+        assert_eq!(count(&[("PRENOM", "jean"), born]), 2);
+        assert_eq!(count(&[("PRENOM", "jean")]), 4);
+        assert_eq!(count(&[("PRENOM", "jean"), ("PRENOM", "marie")]), 0);
+        assert_eq!(count(&[]), 6);
+        let id = state.documents(index)[0].id.clone();
+        state.delete_document(index, &id);
+        state.refresh_index(index).unwrap();
+        assert_eq!(count(&[("PRENOM", "jean"), born]), 1);
     }
 
     fn prefix(field: &str, value: &str) -> CountQuery {

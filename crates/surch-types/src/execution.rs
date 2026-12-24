@@ -2,7 +2,7 @@
 
 use std::{
     sync::{
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicU64, AtomicU8, Ordering},
         Arc,
     },
     time::Instant,
@@ -21,6 +21,21 @@ pub enum CancelCause {
     ServerDeadline = 3,
     #[error("search query timed out")]
     QueryTimeout = 4,
+    #[error("search memory limit exceeded")]
+    MemoryLimit = 5,
+}
+
+/// Heap bytes the CURRENT thread has allocated and not freed, relative to an
+/// arbitrary origin. Negative when it freed memory other threads allocated.
+pub type ThreadHeapMeter = fn() -> i64;
+
+/// Heap one request may hold on the thread that executes it.
+#[derive(Debug)]
+struct MemoryBudget {
+    limit: u64,
+    meter: ThreadHeapMeter,
+    /// Highest use seen at a checkpoint.
+    peak: AtomicU64,
 }
 
 /// Shared cancellation state and monotonic deadlines for one request.
@@ -28,6 +43,9 @@ pub enum CancelCause {
 pub struct ExecutionContext {
     status: Arc<AtomicU8>,
     deadline: Option<(Instant, CancelCause)>,
+    memory: Option<Arc<MemoryBudget>>,
+    /// Reading of the meter when the executing thread entered the context.
+    memory_origin: i64,
 }
 
 impl ExecutionContext {
@@ -37,7 +55,43 @@ impl ExecutionContext {
         Self {
             status: Arc::new(AtomicU8::new(RUNNING)),
             deadline: None,
+            memory: None,
+            memory_origin: 0,
         }
+    }
+
+    /// Cancel the request with [`CancelCause::MemoryLimit`] at the first
+    /// checkpoint where it holds more than `limit` bytes of heap. The
+    /// overshoot is what it allocates between two checkpoints.
+    pub fn with_memory_limit(mut self, limit: u64, meter: ThreadHeapMeter) -> Self {
+        self.memory = Some(Arc::new(MemoryBudget {
+            limit,
+            meter,
+            peak: AtomicU64::new(0),
+        }));
+        self
+    }
+
+    /// Highest heap use seen at a checkpoint of this request, in bytes. 0
+    /// without a memory limit.
+    pub fn peak_memory(&self) -> u64 {
+        self.memory
+            .as_ref()
+            .map_or(0, |memory| memory.peak.load(Ordering::Relaxed))
+    }
+
+    fn check_memory(&self) -> Result<(), CancelCause> {
+        let Some(memory) = &self.memory else {
+            return Ok(());
+        };
+        let used = (memory.meter)().saturating_sub(self.memory_origin);
+        let used = u64::try_from(used).unwrap_or(0);
+        memory.peak.fetch_max(used, Ordering::Relaxed);
+        if used > memory.limit {
+            self.cancel(CancelCause::MemoryLimit);
+            return self.cancel_cause().map_or(Ok(()), Err);
+        }
+        Ok(())
     }
 
     pub fn new(server_deadline: Instant, query_deadline: Option<Instant>) -> Self {
@@ -78,7 +132,19 @@ impl ExecutionContext {
                 ACTIVE.set(self.0.take());
             }
         }
-        let _restore = Restore(ACTIVE.replace(Some(self.clone())));
+        let mut entered = self.clone();
+        if let Some(memory) = &self.memory {
+            // Nested phases of one request share a single origin.
+            entered.memory_origin = ACTIVE
+                .with_borrow(|active| {
+                    active
+                        .as_ref()
+                        .filter(|outer| Arc::ptr_eq(&outer.status, &self.status))
+                        .map(|outer| outer.memory_origin)
+                })
+                .unwrap_or_else(|| (memory.meter)());
+        }
+        let _restore = Restore(ACTIVE.replace(Some(entered)));
         work()
     }
 
@@ -129,6 +195,7 @@ impl ExecutionContext {
                 Some(CancelCause::ServerDeadline)
             }
             status if status == CancelCause::QueryTimeout as u8 => Some(CancelCause::QueryTimeout),
+            status if status == CancelCause::MemoryLimit as u8 => Some(CancelCause::MemoryLimit),
             _ => unreachable!("invalid execution state"),
         }
     }
@@ -167,6 +234,48 @@ mod tests {
                 Err(CancelCause::ClientDisconnected)
             },
         );
+    }
+
+    #[test]
+    fn memory_limit_counts_from_entry_and_cancels_every_clone() {
+        thread_local! {
+            static HELD: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+        }
+        // What the thread held before the request is not charged to it.
+        HELD.set(1_000);
+        let context = ExecutionContext::cancellable().with_memory_limit(100, || HELD.get());
+        context.enter(|| {
+            HELD.set(1_100);
+            assert_eq!(Stage::Hydration.check(), Ok(()));
+            // A nested phase keeps the origin of the request.
+            context.enter(|| {
+                HELD.set(1_101);
+                assert_eq!(Stage::Scoring.check(), Err(CancelCause::MemoryLimit));
+            });
+            HELD.set(1_000);
+            assert_eq!(Stage::Scoring.check(), Err(CancelCause::MemoryLimit));
+        });
+        assert_eq!(context.peak_memory(), 101);
+        assert_eq!(context.finish(), Err(CancelCause::MemoryLimit));
+
+        // Freeing what others allocated is not a negative use.
+        let context = ExecutionContext::cancellable().with_memory_limit(100, || HELD.get());
+        context.enter(|| {
+            HELD.set(0);
+            assert_eq!(Stage::Hydration.check(), Ok(()));
+        });
+        assert_eq!(context.peak_memory(), 0);
+    }
+
+    #[test]
+    fn hydration_polls_more_often_than_cheap_stages() {
+        let context = ExecutionContext::cancellable();
+        context.cancel(CancelCause::ClientDisconnected);
+        context.enter(|| {
+            assert!(Stage::Hydration.at(64).is_err());
+            assert!(Stage::Scoring.at(64).is_ok());
+            assert!(Stage::Scoring.at(1024).is_err());
+        });
     }
 
     #[test]
@@ -209,7 +318,14 @@ impl Stage {
     /// between polls. Pass a dense offset, never a sparse document id.
     #[inline]
     pub fn at(self, offset: usize) -> Result<(), CancelCause> {
-        if offset & 1023 == 0 {
+        // Each hydrated document is a disk read, a JSON parse and kilobytes
+        // of heap: poll often enough to bound both delay and overshoot.
+        let mask = if matches!(self, Self::Hydration) {
+            63
+        } else {
+            1023
+        };
+        if offset & mask == 0 {
             self.check()?;
         }
         Ok(())
@@ -219,6 +335,7 @@ impl Stage {
         ACTIVE.with_borrow(|active| {
             if let Some(context) = active {
                 context.checkpoint()?;
+                context.check_memory()?;
                 #[cfg(feature = "test-checkpoints")]
                 test_checkpoints::OBSERVER.with_borrow_mut(|observer| {
                     if let Some(observe) = observer {
