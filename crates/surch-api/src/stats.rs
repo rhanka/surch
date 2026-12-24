@@ -412,6 +412,44 @@ pub fn refresh_jemalloc_purge() {
 #[cfg(not(target_os = "linux"))]
 pub fn refresh_jemalloc_purge() {}
 
+/// Return to the OS the free pages of the calling thread's own arena: what a
+/// heavy search leaves behind on its worker. The other arenas, and the threads
+/// that allocate from them, are left alone, unlike
+/// [`refresh_jemalloc_purge`].
+///
+/// Not covered: pages of another arena that this thread freed, which that
+/// arena's own decay returns. Blocks past jemalloc's `oversize_threshold`
+/// (8 MiB) need nothing: they live in an arena that purges at once.
+///
+/// The gauges are not refreshed: it takes the statistics lock of every arena,
+/// and the periodic refresh does it anyway.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+pub(crate) fn purge_thread_arena() {
+    // SAFETY: `thread.arena` reads an `unsigned`, for which every bit
+    // pattern is valid, and the name is null-terminated.
+    let arena = unsafe { tikv_jemalloc_ctl::raw::read::<libc::c_uint>(b"thread.arena\0") };
+    let Ok(arena) = arena else {
+        return;
+    };
+    let name = format!("arena.{arena}.purge\0");
+    // SAFETY: same call as in `refresh_jemalloc_purge`, on one arena. `name`
+    // is null-terminated and outlives the call. Best effort: a failure leaves
+    // the pages to the decay.
+    unsafe {
+        tikv_jemalloc_sys::mallctl(
+            name.as_ptr() as *const libc::c_char,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn purge_thread_arena() {}
+
 /// Drop the gauges for `index`. Called when an index is deleted so the
 /// scrape body does not keep advertising stale totals.
 pub fn clear_memory_gauges(index: &str) {

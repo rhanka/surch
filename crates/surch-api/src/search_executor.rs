@@ -13,7 +13,7 @@ use std::{
     },
     task::{Context, Poll},
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use axum::response::{IntoResponse, Response};
@@ -29,16 +29,23 @@ pub(crate) const MEMORY_LIMIT: &str = "SURCH_SEARCH_MEMORY_LIMIT_BYTES";
 /// Above the id lists and bitsets of a broad query on 29 M documents (116 MiB
 /// per list of every id, 4 MiB per bitset), far below hydrating them.
 const DEFAULT_MEMORY_LIMIT: u64 = 512 * 1024 * 1024;
-/// A request that held this much returns its pages to the OS when it ends.
+/// A request that held this much returns its pages to the OS once answered.
 /// jemalloc only does so while the arena is in use, and the arena of an idle
 /// worker is not: each worker would keep the pages of its largest request.
 const PURGE_AFTER_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Longest time one search may run on its worker, in milliseconds; `0` removes
+/// the limit. It counts from the start of the execution, like the `timeout` of
+/// the request, and the shorter of the two applies.
+pub(crate) const MAX_DURATION: &str = "SURCH_SEARCH_MAX_DURATION_MS";
+const DEFAULT_MAX_DURATION_MS: u64 = 60_000;
 
 struct Config {
     workers: NonZeroUsize,
     queue_capacity: Option<usize>,
     queue_bytes: usize,
     memory_limit: u64,
+    max_duration: Option<Duration>,
 }
 
 impl Config {
@@ -53,6 +60,7 @@ impl Config {
             queue_capacity: env_number("SURCH_SEARCH_QUEUE_CAPACITY"),
             queue_bytes: env_number("SURCH_SEARCH_QUEUE_BYTES").unwrap_or(DEFAULT_QUEUE_BYTES),
             memory_limit: env_number(MEMORY_LIMIT).unwrap_or(DEFAULT_MEMORY_LIMIT),
+            max_duration: max_duration(env_number(MAX_DURATION)),
         }
     }
 
@@ -68,6 +76,13 @@ impl Config {
     fn queue_capacity(&self) -> usize {
         self.queue_capacity
             .unwrap_or_else(|| self.workers.get().saturating_mul(2))
+    }
+}
+
+fn max_duration(millis: Option<u64>) -> Option<Duration> {
+    match millis.unwrap_or(DEFAULT_MAX_DURATION_MS) {
+        0 => None,
+        millis => Some(Duration::from_millis(millis)),
     }
 }
 
@@ -180,6 +195,7 @@ struct Shared {
     work_available: Condvar,
     slot_available: Notify,
     metrics: SearchExecutorMetrics,
+    max_duration: Option<Duration>,
 }
 
 pub(crate) struct SearchExecutor {
@@ -198,6 +214,7 @@ impl SearchExecutor {
         metrics
             .queue_capacity
             .increment(config.queue_capacity() as f64);
+        let max_duration = config.max_duration;
         Self {
             config,
             shared: Arc::new(Shared {
@@ -205,6 +222,7 @@ impl SearchExecutor {
                 work_available: Condvar::new(),
                 slot_available: Notify::new(),
                 metrics,
+                max_duration,
             }),
         }
     }
@@ -456,6 +474,13 @@ fn prepare_job<T: Send + 'static>(
         .unzip();
     let run: Work = Box::new(move |shared, submitted_at, batch| {
         let started = Instant::now();
+        let deadline = shared
+            .max_duration
+            .and_then(|max_duration| started.checked_add(max_duration));
+        let context = match deadline {
+            Some(deadline) => context.with_server_deadline(deadline),
+            None => context,
+        };
         let mut skipped = false;
         let run = || {
             // Dropping the closure also runs user destructors. Keep this
@@ -491,10 +516,6 @@ fn prepare_job<T: Send + 'static>(
             Err(panic) => (Err(crate::panic_error(panic)), "panic"),
         };
         drop(batch);
-        // The request's own memory is freed by now, whatever its outcome.
-        if executed.peak_memory() >= PURGE_AFTER_BYTES {
-            crate::stats::refresh_jemalloc_purge();
-        }
         if skipped && outcome != "panic" {
             shared.finish_job();
             let _ = result.send(value);
@@ -509,8 +530,19 @@ fn prepare_job<T: Send + 'static>(
             .record(elapsed.as_secs_f64());
         metrics::counter!("surch_search_executor_completed_total", "outcome" => outcome)
             .increment(1);
-        shared.finish_job();
+        if executed.peak_memory() < PURGE_AFTER_BYTES {
+            shared.finish_job();
+            let _ = result.send(value);
+            return;
+        }
+        // The request's own memory is freed by now, whatever its outcome.
+        // Answer first: only this worker waits for the purge, and it keeps its
+        // slot so that the next request goes to a worker that is free.
         let _ = result.send(value);
+        let purge = Instant::now();
+        crate::stats::purge_thread_arena();
+        metrics::histogram!("surch_search_purge_seconds").record(purge.elapsed().as_secs_f64());
+        shared.finish_job();
     });
     (
         Job {

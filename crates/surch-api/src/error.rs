@@ -24,8 +24,18 @@ impl From<surch_types::execution::CancelCause> for OpenSearchError {
             CancelCause::ClientDisconnected => {
                 (StatusCode::REQUEST_TIMEOUT, "task_cancelled_exception")
             }
-            CancelCause::ServerDeadline | CancelCause::QueryTimeout => {
-                (StatusCode::GATEWAY_TIMEOUT, "timeout_exception")
+            CancelCause::QueryTimeout => (StatusCode::GATEWAY_TIMEOUT, "timeout_exception"),
+            // Elasticsearch has no such ceiling. The closest it answers is a
+            // search past its `timeout` that may not return partial results:
+            // `SearchTimeoutException`, 504 in 8.x (429 since 9.1). A partial
+            // 200 would hide a truncated answer from a client that set no
+            // `timeout`.
+            CancelCause::ServerDeadline => {
+                return Self::new(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "timeout_exception",
+                    format!("{cause}, see [{}]", crate::search_executor::MAX_DURATION),
+                );
             }
             // Type and status of the ES `request` circuit breaker.
             CancelCause::MemoryLimit => {

@@ -27,6 +27,13 @@ callers.
 | `SURCH_SEARCH_THREADS` | Available CPU budget, rounded down to at least one worker. On Linux this accounts for CPU affinity and cgroup quota. |
 | `SURCH_SEARCH_QUEUE_CAPACITY` | Twice the worker count. Set `0` to reject whenever all worker slots are reserved. |
 | `SURCH_SEARCH_QUEUE_BYTES` | 16 MiB shared by queued unit request bodies and admitted `_msearch` bodies. |
+| `SURCH_SEARCH_MAX_DURATION_MS` | 60000. Longest time one search runs on its worker, queue wait excluded. Set `0` for no limit. |
+
+A search runs for the shorter of its own `timeout` and
+`SURCH_SEARCH_MAX_DURATION_MS`. Past its `timeout` it returns partial results
+with `timed_out: true`. Past the server limit it is cancelled and returns HTTP
+504 with `timeout_exception`, and `surch_search_cancelled_total` counts it
+under `cause="server_deadline"`. Items of an `_msearch` are limited one by one.
 
 Invalid values use the defaults. When the executor rejects a request, it
 returns HTTP 429 with `es_rejected_execution_exception` and names the

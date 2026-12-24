@@ -28,6 +28,7 @@ Environment:
   SURCH_SEARCH_THREADS         Search workers (default: available CPU budget)
   SURCH_SEARCH_QUEUE_CAPACITY  Waiting requests (default: twice the workers)
   SURCH_SEARCH_QUEUE_BYTES     Queued unit and admitted _msearch body bytes (default: 16777216)
+  SURCH_SEARCH_MAX_DURATION_MS Longest execution of one search, 0 for no limit (default: 60000)
   SURCH_BULK_THREADS           _bulk requests applied at once (default: available CPU budget)
   SURCH_BULK_QUEUE_CAPACITY    Waiting _bulk requests (default: 10000)
   SURCH_BULK_QUEUE_BYTES       Waiting _bulk body bytes (default: 268435456)

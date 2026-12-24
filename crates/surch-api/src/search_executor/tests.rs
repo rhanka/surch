@@ -28,11 +28,21 @@ use crate::{
 const WAIT: Duration = Duration::from_secs(10);
 
 fn executor(workers: usize, queue_capacity: usize, queue_bytes: usize) -> SearchExecutor {
+    executor_with_max_duration(workers, queue_capacity, queue_bytes, None)
+}
+
+fn executor_with_max_duration(
+    workers: usize,
+    queue_capacity: usize,
+    queue_bytes: usize,
+    max_duration: Option<Duration>,
+) -> SearchExecutor {
     SearchExecutor::new(Config {
         workers: NonZeroUsize::new(workers).unwrap(),
         queue_capacity: Some(queue_capacity),
         queue_bytes,
         memory_limit: DEFAULT_MEMORY_LIMIT,
+        max_duration,
     })
 }
 
@@ -1567,4 +1577,101 @@ async fn cancellation_mid_scan_stops_reading_documents() {
             );
         }
     }
+}
+
+#[test]
+fn max_duration_defaults_to_a_minute_and_zero_removes_it() {
+    assert_eq!(max_duration(None), Some(Duration::from_secs(60)));
+    assert_eq!(max_duration(Some(50)), Some(Duration::from_millis(50)));
+    assert_eq!(max_duration(Some(0)), None);
+}
+
+/// A scan that takes 5 ms per polling interval, hence 400 ms at least, on a
+/// server limited to `max_duration`: its response and the documents it read.
+async fn slow_scan(max_duration: Option<Duration>, timeout: Option<&str>) -> (Response, u64) {
+    use crate::state::SCANNED_DOCUMENTS;
+    use surch_types::execution::{test_checkpoints, Stage};
+
+    let state = AppState::default().for_bounded_search();
+    let writes = (0..SLOW_SCAN_DOCS)
+        .map(|id| DocumentWriteOperation::Index {
+            index: "products".to_owned(),
+            id: id.to_string(),
+            source: json!({"name": "desk"}),
+        })
+        .collect();
+    state.apply_document_writes(writes);
+    state.refresh_index("products").unwrap();
+    let mut body = json!({"query": {"wildcard": {"name": {"value": "nothing*"}}}});
+    if let Some(timeout) = timeout {
+        body["timeout"] = json!(timeout);
+    }
+    let request = parse_search_request(&body.to_string()).unwrap();
+    let exec = executor_with_max_duration(1, 2, DEFAULT_QUEUE_BYTES, max_duration);
+    let (report, scanned) = mpsc::channel();
+    let response = exec
+        .submit(
+            Endpoint::Search,
+            0,
+            Box::new(move |context| {
+                SCANNED_DOCUMENTS.set(0);
+                let result = test_checkpoints::observe(
+                    |stage, _| {
+                        if stage == Stage::Hydration {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                    },
+                    || {
+                        run_search_with_context(
+                            &state,
+                            &["products".to_owned()],
+                            &request,
+                            Some(context),
+                        )
+                    },
+                );
+                report.send(SCANNED_DOCUMENTS.get()).unwrap();
+                match result {
+                    Ok(response) => axum::Json(response).into_response(),
+                    Err(error) => error.into_response(),
+                }
+            }),
+        )
+        .unwrap()
+        .await
+        .unwrap_or_else(IntoResponse::into_response);
+    assert_eq!(exec.job_count(), 0);
+    (response, scanned.recv_timeout(WAIT).unwrap())
+}
+
+const SLOW_SCAN_DOCS: u64 = 5_120;
+
+#[tokio::test]
+async fn server_limit_stops_a_search_without_client_timeout() {
+    let limit = Some(Duration::from_millis(50));
+
+    // No limit, no timeout: the scan reads everything.
+    let (response, read) = slow_scan(None, None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(read, SLOW_SCAN_DOCS);
+
+    // The limit applies without a client timeout, and under a longer one.
+    for timeout in [None, Some("1m")] {
+        let (response, read) = slow_scan(limit, timeout).await;
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        let error = read_json(response).await;
+        assert_eq!(error["error"]["type"], "timeout_exception");
+        let reason = error["error"]["reason"].as_str().unwrap();
+        assert!(reason.contains(MAX_DURATION), "{reason}");
+        assert!(
+            read < SLOW_SCAN_DOCS / 2,
+            "timeout {timeout:?}: read {read} documents"
+        );
+    }
+
+    // A shorter client timeout keeps its partial answer.
+    let (response, read) = slow_scan(Some(Duration::from_secs(60)), Some("50ms")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(read_json(response).await["timed_out"], true);
+    assert!(read < SLOW_SCAN_DOCS / 2, "read {read} documents");
 }
