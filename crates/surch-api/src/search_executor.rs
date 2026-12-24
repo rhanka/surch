@@ -23,11 +23,22 @@ use tokio::sync::{oneshot, Notify};
 use crate::{metrics::SearchExecutorMetrics, state::AppState, OpenSearchError};
 
 const DEFAULT_QUEUE_BYTES: usize = 16 * 1024 * 1024;
+/// Heap one search may hold, in bytes; `0` removes the limit. The server can
+/// use up to this much per worker (`SURCH_SEARCH_THREADS`) beside its indices.
+pub(crate) const MEMORY_LIMIT: &str = "SURCH_SEARCH_MEMORY_LIMIT_BYTES";
+/// Above the id lists and bitsets of a broad query on 29 M documents (116 MiB
+/// per list of every id, 4 MiB per bitset), far below hydrating them.
+const DEFAULT_MEMORY_LIMIT: u64 = 512 * 1024 * 1024;
+/// A request that held this much returns its pages to the OS when it ends.
+/// jemalloc only does so while the arena is in use, and the arena of an idle
+/// worker is not: each worker would keep the pages of its largest request.
+const PURGE_AFTER_BYTES: u64 = 64 * 1024 * 1024;
 
 struct Config {
     workers: NonZeroUsize,
     queue_capacity: Option<usize>,
     queue_bytes: usize,
+    memory_limit: u64,
 }
 
 impl Config {
@@ -41,6 +52,16 @@ impl Config {
             workers,
             queue_capacity: env_number("SURCH_SEARCH_QUEUE_CAPACITY"),
             queue_bytes: env_number("SURCH_SEARCH_QUEUE_BYTES").unwrap_or(DEFAULT_QUEUE_BYTES),
+            memory_limit: env_number(MEMORY_LIMIT).unwrap_or(DEFAULT_MEMORY_LIMIT),
+        }
+    }
+
+    /// The token of one request, cancelled past the memory limit.
+    fn execution_context(&self) -> ExecutionContext {
+        let context = ExecutionContext::cancellable();
+        match self.memory_limit {
+            0 => context,
+            limit => context.with_memory_limit(limit, crate::stats::thread_heap_bytes),
         }
     }
 
@@ -300,7 +321,13 @@ impl SearchExecutor {
         request_bytes: usize,
         work: Box<dyn FnOnce(&ExecutionContext) -> Response + Send>,
     ) -> Result<PendingJob<Response>, OpenSearchError> {
-        let (job, mut pending) = prepare_job(endpoint, request_bytes, None, response_work(work));
+        let (job, mut pending) = prepare_job(
+            self.config.execution_context(),
+            endpoint,
+            request_bytes,
+            None,
+            response_work(work),
+        );
         let submission = self.try_submit(endpoint, &mut Some(job), false)?.unwrap();
         pending.reservation = Some((Arc::clone(&self.shared), submission.id));
         Ok(pending)
@@ -312,6 +339,15 @@ fn reject(endpoint: Endpoint, reason: &'static str, limit: String) -> OpenSearch
         .increment(1);
     record_item_admission(endpoint, "rejected");
     OpenSearchError::search_rejected(&limit)
+}
+
+fn cause_label(cause: CancelCause) -> &'static str {
+    match cause {
+        CancelCause::ClientDisconnected => "client_disconnected",
+        CancelCause::ServerDeadline => "server_deadline",
+        CancelCause::QueryTimeout => "query_timeout",
+        CancelCause::MemoryLimit => "memory_limit",
+    }
 }
 
 fn record_item_admission(endpoint: Endpoint, outcome: &'static str) {
@@ -406,14 +442,15 @@ fn worker(shared: &Shared) {
 }
 
 fn prepare_job<T: Send + 'static>(
+    pending_context: ExecutionContext,
     endpoint: Endpoint,
     request_bytes: usize,
     batch_item: Option<BatchItemAdmission>,
     work: impl FnOnce(&ExecutionContext) -> (Result<T, OpenSearchError>, bool) + Send + 'static,
 ) -> (Job, PendingJob<T>) {
     let (result, receiver) = oneshot::channel();
-    let pending_context = ExecutionContext::cancellable();
     let context = pending_context.clone();
+    let executed = pending_context.clone();
     let (abandoned, batch) = batch_item
         .map(|item| (item.abandoned, item.reservation))
         .unzip();
@@ -441,7 +478,11 @@ fn prepare_job<T: Send + 'static>(
             // a flagged partial response. Queue time contributes only to took.
             match context.finish() {
                 Ok(()) | Err(CancelCause::QueryTimeout) => result,
-                Err(cause) => (Err(cause.into()), false),
+                Err(cause) => {
+                    metrics::counter!("surch_search_cancelled_total", "cause" => cause_label(cause))
+                        .increment(1);
+                    (Err(cause.into()), false)
+                }
             }
         };
         let (value, outcome) = match catch_unwind(AssertUnwindSafe(run)) {
@@ -450,6 +491,10 @@ fn prepare_job<T: Send + 'static>(
             Err(panic) => (Err(crate::panic_error(panic)), "panic"),
         };
         drop(batch);
+        // The request's own memory is freed by now, whatever its outcome.
+        if executed.peak_memory() >= PURGE_AFTER_BYTES {
+            crate::stats::refresh_jemalloc_purge();
+        }
         if skipped && outcome != "panic" {
             shared.finish_job();
             let _ = result.send(value);
@@ -561,7 +606,13 @@ async fn execute_job<T: Send + 'static>(
         && batch_item
             .as_ref()
             .is_some_and(|item| item.use_default_concurrency);
-    let (job, mut pending) = prepare_job(endpoint, request_bytes, batch_item, work);
+    let (job, mut pending) = prepare_job(
+        executor.config.execution_context(),
+        endpoint,
+        request_bytes,
+        batch_item,
+        work,
+    );
     let mut job = Some(job);
     loop {
         // notify_waiters also wakes a Notified created before its first poll.

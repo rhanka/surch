@@ -27,6 +27,18 @@ impl From<surch_types::execution::CancelCause> for OpenSearchError {
             CancelCause::ServerDeadline | CancelCause::QueryTimeout => {
                 (StatusCode::GATEWAY_TIMEOUT, "timeout_exception")
             }
+            // Type and status of the ES `request` circuit breaker.
+            CancelCause::MemoryLimit => {
+                return Self::request(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "circuit_breaking_exception",
+                    format!(
+                        "[request] Data too large: {cause}, see [{}]",
+                        crate::search_executor::MEMORY_LIMIT
+                    ),
+                    None,
+                );
+            }
         };
         Self::new(code, kind, cause.to_string())
     }
