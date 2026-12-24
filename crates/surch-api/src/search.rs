@@ -1626,10 +1626,35 @@ fn posting_candidates_inner(
         // numerically) and unions the postings — exact by construction
         // (`range_field_matches` applies the same `RangeTermPlan`).
         SearchQuery::Range { field, bounds } => {
-            let Some(plan) = ctx
-                .mapping()
-                .and_then(|mapping| range_term_plan(mapping, field, bounds))
-            else {
+            let Some(mapping) = ctx.mapping() else {
+                return Ok(None);
+            };
+            // A `date` range has no byte-range plan (its bounds are calendar
+            // values), but its dictionary is small (one term per distinct
+            // day): evaluate the `_source` predicate once per term rather
+            // than once per document of the index.
+            if mapping
+                .field(field)
+                .is_some_and(|mapped| mapped.field_type == FieldType::Date)
+            {
+                let ids = state
+                    .documents_for_date_values_checked(
+                        index,
+                        field,
+                        &|value| range_value_matches(value, field, bounds, mapping),
+                        within,
+                    )
+                    .map_err(|error| term_read_error(index, field, "", error))?;
+                let Some(ids) = ids else {
+                    return Ok(refuse(FallbackReason::CandidatesUnresolved));
+                };
+                if let Some(within) = within {
+                    search_phases::add_restriction(within.len() as u64, ids.len() as u64);
+                }
+                search_phases::add_range_regime(search_phases::RangeRegime::TermWalk);
+                return Ok(Some(Candidates::exact(ids)));
+            }
+            let Some(plan) = range_term_plan(mapping, field, bounds) else {
                 return Ok(None);
             };
             if matches!(plan, RangeTermPlan::Nothing) {
@@ -3079,6 +3104,10 @@ mod l1c_tests;
 mod range_ordinal_tests;
 
 #[cfg(test)]
+#[path = "search_date_range_tests.rs"]
+mod date_range_tests;
+
+#[cfg(test)]
 #[path = "search_cost_led_tests.rs"]
 mod cost_led_tests;
 
@@ -3850,6 +3879,11 @@ fn run_search_paths(
             run_topk_field_sort(state, indices, request, scoring_enabled, started_at)?
         {
             search_phases::served(SearchPath::TopkFieldSort);
+            return Ok(response);
+        }
+        search_phases::enter_path(SearchPath::TopkRootRange);
+        if let Some(response) = run_topk_root_range(state, indices, request, started_at)? {
+            search_phases::served(SearchPath::TopkRootRange);
             return Ok(response);
         }
     }
@@ -5616,6 +5650,63 @@ fn run_topk_exact_prefix(
     }
 }
 
+/// A ROOT `range` at the default score sort, served off its exact id set: the
+/// general path hydrates EVERY matching `_source` before paginating (hundreds
+/// of thousands of documents for one birth year at 29 M). Same answer as that
+/// path: ascending internal ids, no score (`_score` / `max_score` null,
+/// `min_score` not applied to an unscored query), exact total.
+fn run_topk_root_range(
+    state: &AppState,
+    indices: &[String],
+    request: &SearchRequest,
+    started_at: Instant,
+) -> Result<Option<SearchResponse>, OpenSearchError> {
+    #[cfg(test)]
+    if ROOT_RANGE_TOPK_DISABLED.with(std::cell::Cell::get) {
+        return Ok(refuse(FallbackReason::TestDisabled));
+    }
+    let [index] = indices else {
+        return Ok(refuse(FallbackReason::MultipleIndices));
+    };
+    if !is_default_score_sort(&request.sort) {
+        return Ok(refuse(FallbackReason::NonScoreSort));
+    }
+    if request.highlight.is_some() {
+        return Ok(refuse(FallbackReason::Highlight));
+    }
+    let Some(query @ SearchQuery::Range { .. }) = request.query.as_ref() else {
+        return Ok(refuse(FallbackReason::UnsupportedShape));
+    };
+    let ctx = CandidateCtx::new(state, index);
+    let Some(candidates) = posting_candidates(&ctx, query, None)? else {
+        return Ok(refuse(FallbackReason::CandidatesUnresolved));
+    };
+    if !candidates.exact {
+        return Ok(refuse(FallbackReason::CandidatesNotExact));
+    }
+    let from = usize::try_from(request.from.unwrap_or(0)).unwrap_or(usize::MAX);
+    let size = usize::try_from(request.size.unwrap_or(10)).unwrap_or(usize::MAX);
+    let ids = candidates.ids;
+    let window: Vec<u32> = ids.iter().copied().skip(from).take(size).collect();
+    let hydration = PhaseTimer::start(Phase::Hydration);
+    let documents = state.documents_with_internal_ids(index, &window);
+    drop(hydration);
+    // A document deleted since the ids were read: let the general path answer.
+    if documents.len() != window.len() {
+        return Ok(refuse(FallbackReason::DeletedSinceRanking));
+    }
+    let hits = documents
+        .iter()
+        .map(|(_, doc)| build_hit(doc, request.source.as_ref(), None, None, Some(query)))
+        .collect();
+    let total = resolve_total_hits(ids.len() as u64, request.track_total_hits.as_ref());
+    Ok(Some(build_search_response_with_total(
+        hits,
+        total,
+        started_at.elapsed().as_millis() as u64,
+    )))
+}
+
 /// Top-K shortcut for an EXACT `bool`/`function_score` query whose scoring does
 /// not read `_source`. This is the deces `function_score{bool{should msm:2}}`
 /// shape, which `run_topk_search` declines (it carries `min_score` /
@@ -5922,6 +6013,13 @@ fn run_topk_exact_bool(
 
 #[cfg(test)]
 thread_local! {
+    /// Test-only switch of [`run_topk_root_range`]: the general path then
+    /// answers as the parity reference.
+    static ROOT_RANGE_TOPK_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
     /// CPU Lot 3b: what a request really asked the scorers for — the number
     /// of scoring contexts it prepared and the number of documents it
     /// scored. A request whose score demand is [`ScoreDemand::None`] leaves
@@ -6173,12 +6271,17 @@ fn run_topk_field_sort(
     if request.highlight.is_some() {
         return Ok(refuse(FallbackReason::Highlight));
     }
-    if !scoring_enabled {
-        return Ok(refuse(FallbackReason::ScoringDisabled));
-    }
     let Some(query) = request.query.as_ref() else {
         return Ok(refuse(FallbackReason::MissingQuery));
     };
+    // A root `range` is constant-score: served here only when nothing reads
+    // a score, so the page is the one the general path would sort.
+    let unscored_range = matches!(query, SearchQuery::Range { .. })
+        && request.min_score.is_none()
+        && score_demand(request) == ScoreDemand::None;
+    if !scoring_enabled && !unscored_range {
+        return Ok(refuse(FallbackReason::ScoringDisabled));
+    }
     let ctx = CandidateCtx::new(state, &indices[0]);
     // P1-2: a ROOT exact `prefix` takes this path too (its constant score
     // comes from the scoring plan, its sort keys are read in bounded
@@ -6190,7 +6293,8 @@ fn run_topk_field_sort(
             | SearchQuery::FunctionScore { .. }
             | SearchQuery::Fuzzy { .. }
             | SearchQuery::Prefix { .. }
-    ) {
+    ) && !unscored_range
+    {
         return Ok(refuse(FallbackReason::UnsupportedShape));
     }
     if !candidate_set_is_exact(query, &ctx) {
@@ -6199,7 +6303,7 @@ fn run_topk_field_sort(
     if scoring_needs_source(query, &ctx) {
         return Ok(refuse(FallbackReason::ScoringNeedsSource));
     }
-    if !is_scoring_query(query) {
+    if !is_scoring_query(query) && !unscored_range {
         return Ok(refuse(FallbackReason::UnsupportedShape));
     }
     let index = &indices[0];
@@ -14692,9 +14796,19 @@ pub fn range_field_matches(
             .iter()
             .any(|term| plan.accepts(term));
     }
-    let Some(field_value) = source.get(field) else {
-        return false;
-    };
+    source
+        .get(field)
+        .is_some_and(|value| range_value_matches(value, field, bounds, mapping))
+}
+
+/// [`range_field_matches`] on one value of a field without a
+/// [`RangeTermPlan`] (`date`, `boolean`, unmapped).
+fn range_value_matches(
+    field_value: &Value,
+    field: &str,
+    bounds: &RangeBounds,
+    mapping: &IndexMapping,
+) -> bool {
     // A7: a `date` field compares in calendar terms — the stored value and
     // each bound are parsed to a `NaiveDate` via the field's `format`, and
     // bounds may be date-math (`now`, `now-1y/d`, …). Falls back to the

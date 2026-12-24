@@ -305,7 +305,9 @@ fn nested_date_scan_resolves_after_the_broader_sibling() {
                 "a": if id < 2049 { "yes" } else { "no" },
                 "b": if id == 0 || id >= 2049 { "yes" } else { "no" },
                 "label": match id { 0 => "bat", 1 => "cat", _ => "dog" },
-                "timestamp": "2020-01-01",
+                // One array value: the date dictionary is not certified, so
+                // the nested range declines as this case needs.
+                "timestamp": if id == 4097 { json!(["2020-01-01"]) } else { json!("2020-01-01") },
             }),
         })
         .collect();
