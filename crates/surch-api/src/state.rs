@@ -6063,6 +6063,96 @@ impl InMemoryIndex {
         documents
     }
 
+    /// Body of [`AppState::documents_for_term_scan_internal_checked`], under
+    /// the caller's read guard.
+    fn term_scan_internal_checked(
+        &self,
+        field: &str,
+        lower: std::ops::Bound<&[u8]>,
+        upper: std::ops::Bound<&[u8]>,
+        accept: &mut dyn FnMut(&str) -> Option<bool>,
+        within: Option<&[u32]>,
+    ) -> Result<Option<Vec<u32>>, PostingsReadError> {
+        if consume_term_read_error_injection() {
+            return Err(PostingsReadError::Io);
+        }
+        // Lot 0b: how much dictionary the term scan walked, how much of it it
+        // accepted, and how many postings the union then read. The switch is
+        // read ONCE: a production range walk keeps no counter at all, rather
+        // than one register add per dictionary term.
+        let counting = crate::search_phases::counting();
+        let mut accepted = Vec::new();
+        let mut visited = 0_u64;
+        for (offset, term) in self
+            .index
+            .range_terms(field, lower, upper)
+            .into_iter()
+            .enumerate()
+        {
+            Stage::Expansion
+                .at(offset)
+                .map_err(|_| PostingsReadError::Cancelled)?;
+            if counting {
+                visited += 1;
+            }
+            match accept(&term) {
+                None => {
+                    if counting {
+                        crate::search_phases::add_terms_visited(visited);
+                    }
+                    return Ok(None);
+                }
+                Some(true) => accepted.push(term),
+                Some(false) => {}
+            }
+        }
+        if counting {
+            crate::search_phases::add_terms_visited(visited);
+            crate::search_phases::add_terms_accepted(accepted.len() as u64);
+        }
+        let mut bits: Vec<u64> = Vec::new();
+        let mut postings_visited = 0_u64;
+        for (offset, term) in accepted.iter().enumerate() {
+            Stage::Decode
+                .at(offset)
+                .map_err(|_| PostingsReadError::Cancelled)?;
+            self.index
+                .visit_term_doc_ids_checked(field, term, |block| {
+                    if counting {
+                        postings_visited += block.len() as u64;
+                    }
+                    for &doc_id in block {
+                        let word = (doc_id >> 6) as usize;
+                        if word >= bits.len() {
+                            bits.resize(word + 1, 0);
+                        }
+                        bits[word] |= 1_u64 << (doc_id & 63);
+                    }
+                })?;
+        }
+        if counting {
+            crate::search_phases::add_postings_visited(postings_visited);
+            crate::search_phases::record_temp_bytes(bits.capacity() as u64 * 8);
+        }
+        let is_set = |doc_id: u32| {
+            bits.get((doc_id >> 6) as usize)
+                .is_some_and(|word| word & (1_u64 << (doc_id & 63)) != 0)
+        };
+        Ok(Some(match within {
+            Some(within) => within.iter().copied().filter(|&id| is_set(id)).collect(),
+            None => bits
+                .iter()
+                .enumerate()
+                .flat_map(|(word_idx, &word)| {
+                    let base = (word_idx as u32) << 6;
+                    (0..64_u32)
+                        .filter(move |bit| word & (1_u64 << bit) != 0)
+                        .map(move |bit| base + bit)
+                })
+                .collect(),
+        }))
+    }
+
     /// Hydrate documents while CARRYING each one's internal `doc_id`. The
     /// candidate-resolution path already knows the internal ids (postings are
     /// `u32`-keyed), so threading them to scoring avoids re-deriving them with
@@ -9322,84 +9412,45 @@ impl AppState {
         let Some(data) = store.indices.get(index) else {
             return Ok(Some(Vec::new()));
         };
-        if consume_term_read_error_injection() {
-            return Err(PostingsReadError::Io);
-        }
-        // Lot 0b: how much dictionary the term scan walked, how much of it it
-        // accepted, and how many postings the union then read. The switch is
-        // read ONCE: a production range walk keeps no counter at all, rather
-        // than one register add per dictionary term.
-        let counting = crate::search_phases::counting();
-        let mut accepted = Vec::new();
-        let mut visited = 0_u64;
-        for (offset, term) in data
-            .index
-            .range_terms(field, lower, upper)
-            .into_iter()
-            .enumerate()
-        {
-            Stage::Expansion
-                .at(offset)
-                .map_err(|_| PostingsReadError::Cancelled)?;
-            if counting {
-                visited += 1;
-            }
-            match accept(&term) {
-                None => {
-                    if counting {
-                        crate::search_phases::add_terms_visited(visited);
-                    }
-                    return Ok(None);
-                }
-                Some(true) => accepted.push(term),
-                Some(false) => {}
-            }
-        }
-        if counting {
-            crate::search_phases::add_terms_visited(visited);
-            crate::search_phases::add_terms_accepted(accepted.len() as u64);
-        }
-        let mut bits: Vec<u64> = Vec::new();
-        let mut postings_visited = 0_u64;
-        for (offset, term) in accepted.iter().enumerate() {
-            Stage::Decode
-                .at(offset)
-                .map_err(|_| PostingsReadError::Cancelled)?;
-            data.index
-                .visit_term_doc_ids_checked(field, term, |block| {
-                    if counting {
-                        postings_visited += block.len() as u64;
-                    }
-                    for &doc_id in block {
-                        let word = (doc_id >> 6) as usize;
-                        if word >= bits.len() {
-                            bits.resize(word + 1, 0);
-                        }
-                        bits[word] |= 1_u64 << (doc_id & 63);
-                    }
-                })?;
-        }
-        if counting {
-            crate::search_phases::add_postings_visited(postings_visited);
-            crate::search_phases::record_temp_bytes(bits.capacity() as u64 * 8);
-        }
-        let is_set = |doc_id: u32| {
-            bits.get((doc_id >> 6) as usize)
-                .is_some_and(|word| word & (1_u64 << (doc_id & 63)) != 0)
+        data.term_scan_internal_checked(field, lower, upper, accept, within)
+    }
+
+    /// Match set of a predicate on the JSON VALUES of the top-level `date`
+    /// field `field`, evaluated once per distinct term instead of once per
+    /// document. Exact only when every indexed value is one term that
+    /// rebuilds it ([`IndexReader::doc_value_kind`]): `Ok(None)` otherwise,
+    /// and the caller keeps its `_source` path. The certificate and the
+    /// postings are read under ONE guard, so no write lands between them.
+    pub(crate) fn documents_for_date_values_checked(
+        &self,
+        index: &str,
+        field: &str,
+        accept: &dyn Fn(&Value) -> bool,
+        within: Option<&[u32]>,
+    ) -> Result<Option<Vec<u32>>, PostingsReadError> {
+        self.ensure_terms_ready(index);
+        let store = self
+            .store
+            .read()
+            .expect("in-memory API state lock should not be poisoned");
+        let Some(data) = store.indices.get(index) else {
+            return Ok(Some(Vec::new()));
         };
-        Ok(Some(match within {
-            Some(within) => within.iter().copied().filter(|&id| is_set(id)).collect(),
-            None => bits
-                .iter()
-                .enumerate()
-                .flat_map(|(word_idx, &word)| {
-                    let base = (word_idx as u32) << 6;
-                    (0..64_u32)
-                        .filter(move |bit| word & (1_u64 << bit) != 0)
-                        .map(move |bit| base + bit)
-                })
-                .collect(),
-        }))
+        let reader = IndexReader {
+            index,
+            data,
+            bounded_search: self.bounded_search,
+        };
+        let Some(kind) = reader.doc_value_kind(field) else {
+            return Ok(None);
+        };
+        data.term_scan_internal_checked(
+            field,
+            std::ops::Bound::Unbounded,
+            std::ops::Bound::Unbounded,
+            &mut |term| doc_values::value_from_term(term, kind).map(|value| accept(&value)),
+            within,
+        )
     }
 
     /// CPU lot 4a review (P2): the certificate gate of the restricted range

@@ -60,7 +60,7 @@ use surch_index::postings::PostingsDecodeTiming;
 
 /// Number of [`SearchPath`] variants: the per-path phase arrays are keyed by
 /// [`SearchPath::index`].
-pub(crate) const PATH_COUNT: usize = 9;
+pub(crate) const PATH_COUNT: usize = 10;
 
 /// The label value used when a phase is measured with no path entered — it
 /// must never appear in a scrape, and the Lot 0b tests assert it does not.
@@ -77,6 +77,7 @@ pub(crate) enum SearchPath {
     TopkExactBool,
     TopkKeywordSort,
     TopkFieldSort,
+    TopkRootRange,
     General,
 }
 
@@ -91,6 +92,7 @@ impl SearchPath {
         Self::TopkExactBool,
         Self::TopkKeywordSort,
         Self::TopkFieldSort,
+        Self::TopkRootRange,
         Self::General,
     ];
 
@@ -105,7 +107,8 @@ impl SearchPath {
             Self::TopkExactBool => 5,
             Self::TopkKeywordSort => 6,
             Self::TopkFieldSort => 7,
-            Self::General => 8,
+            Self::TopkRootRange => 8,
+            Self::General => 9,
         }
     }
 
@@ -120,6 +123,7 @@ impl SearchPath {
             Self::TopkExactBool => "topk_exact_bool",
             Self::TopkKeywordSort => "topk_keyword_sort",
             Self::TopkFieldSort => "topk_field_sort",
+            Self::TopkRootRange => "topk_root_range",
             Self::General => "general",
         }
     }
