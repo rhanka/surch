@@ -48,7 +48,7 @@ fn park_free_pages() -> std::sync::mpsc::Sender<()> {
         // One block in two stays allocated: jemalloc purges at once the free
         // ranges that reach 8 MiB.
         let blocks = (0..2 * PARKED / MIB).map(|at| (at, vec![1_u8; MIB as usize]));
-        let (freed, held): (Vec<_>, Vec<_>) = blocks.partition(|(at, _)| at % 2 == 0);
+        let (freed, held): (Vec<_>, Vec<_>) = blocks.partition(|(at, _)| at.is_multiple_of(2));
         drop(std::hint::black_box(freed));
         parked.send(()).unwrap();
         let _ = sleep.recv();
