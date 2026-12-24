@@ -29,7 +29,7 @@ pub(crate) const MEMORY_LIMIT: &str = "SURCH_SEARCH_MEMORY_LIMIT_BYTES";
 /// Above the id lists and bitsets of a broad query on 29 M documents (116 MiB
 /// per list of every id, 4 MiB per bitset), far below hydrating them.
 const DEFAULT_MEMORY_LIMIT: u64 = 512 * 1024 * 1024;
-/// A request that held this much returns its pages to the OS when it ends.
+/// A request that held this much returns its pages to the OS once answered.
 /// jemalloc only does so while the arena is in use, and the arena of an idle
 /// worker is not: each worker would keep the pages of its largest request.
 const PURGE_AFTER_BYTES: u64 = 64 * 1024 * 1024;
@@ -516,10 +516,6 @@ fn prepare_job<T: Send + 'static>(
             Err(panic) => (Err(crate::panic_error(panic)), "panic"),
         };
         drop(batch);
-        // The request's own memory is freed by now, whatever its outcome.
-        if executed.peak_memory() >= PURGE_AFTER_BYTES {
-            crate::stats::refresh_jemalloc_purge();
-        }
         if skipped && outcome != "panic" {
             shared.finish_job();
             let _ = result.send(value);
@@ -534,8 +530,19 @@ fn prepare_job<T: Send + 'static>(
             .record(elapsed.as_secs_f64());
         metrics::counter!("surch_search_executor_completed_total", "outcome" => outcome)
             .increment(1);
-        shared.finish_job();
+        if executed.peak_memory() < PURGE_AFTER_BYTES {
+            shared.finish_job();
+            let _ = result.send(value);
+            return;
+        }
+        // The request's own memory is freed by now, whatever its outcome.
+        // Answer first: only this worker waits for the purge, and it keeps its
+        // slot so that the next request goes to a worker that is free.
         let _ = result.send(value);
+        let purge = Instant::now();
+        crate::stats::purge_thread_arena();
+        metrics::histogram!("surch_search_purge_seconds").record(purge.elapsed().as_secs_f64());
+        shared.finish_job();
     });
     (
         Job {
