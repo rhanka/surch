@@ -265,6 +265,29 @@ fn refresh_jemalloc_gauges() -> Result<(), String> {
     Err("rafraîchissement jemalloc non pris en charge hors Linux".to_owned())
 }
 
+/// Heap bytes allocated minus freed by the current thread since it started:
+/// two thread-local reads, for the memory limit of a search. Always 0 where
+/// jemalloc is not the global allocator, hence no limit there.
+#[cfg(target_os = "linux")]
+pub(crate) fn thread_heap_bytes() -> i64 {
+    use tikv_jemalloc_ctl::thread::{allocatedp, deallocatedp, ThreadLocal};
+
+    thread_local! {
+        static COUNTERS: Option<(ThreadLocal<u64>, ThreadLocal<u64>)> =
+            allocatedp::read().ok().zip(deallocatedp::read().ok());
+    }
+    COUNTERS.with(|counters| {
+        counters.map_or(0, |(allocated, freed)| {
+            allocated.get().wrapping_sub(freed.get()) as i64
+        })
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn thread_heap_bytes() -> i64 {
+    0
+}
+
 /// Lot C Phase 1 : purge EXPLICITE et SYNCHRONE des extents jemalloc
 /// libérés par le free-storm du build aplati
 /// (`materialize_terms_and_finalize_postings`, appelé juste avant ceci
