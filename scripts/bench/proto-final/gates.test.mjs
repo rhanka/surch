@@ -4,12 +4,12 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { FROZEN, GATES, LIMITS, compare, cut, deviations, evaluate, exitCode, renderMarkdown } from './gates.mjs';
 import { readings } from './evidence.mjs';
-import { uncached } from './plan.mjs';
-import { goodEvidence } from './fixtures.mjs';
+import { CONTAINER, uncached } from './plan.mjs';
+import { goodEvidence, withCutoffs } from './fixtures.mjs';
 
 const judge = (evidence) => {
   const found = readings(evidence);
-  return evaluate({ mode: evidence.run.mode, readings: found.readings, problems: found.problems });
+  return evaluate({ mode: evidence.run.mode, readings: found.readings, problems: found.problems, unclosed: found.unclosed });
 };
 /** The summary of a good run once "change" was made to it. */
 const after = (change) => {
@@ -113,8 +113,8 @@ test('OOM and restart void the run', () => {
     allVoid(after((e) => { e.engines.surch.record.final[key] = value; }), /out of memory|restarted/);
   }
   const summary = after((e) => { e.sampler.findLast((r) => r.container === 'proto-surch').oom_kill = 1; });
-  // The last row belongs to the step that stops the engine: it is not a measure.
-  assert.equal(verdict(summary, 'c5-search-memory'), 'MET');
+  // The last reading, while the engine stops, counts for the memory as any other.
+  assert.equal(verdict(summary, 'c5-search-memory'), 'INVALID');
   assert.equal(verdict(after((e) => { e.sampler.filter((r) => r.container === 'proto-surch')[200].oom_kill = 1; }), 'c5-search-memory'), 'INVALID');
 });
 
@@ -127,6 +127,30 @@ test('the chronology must be whole, in order and within the hard bound', () => {
   allVoid(after((e) => { e.run.timeline.created_at = '2026-12-24T08:00:00Z'; }), /hard bound/);
   allVoid(after((e) => { e.run.problems = ['hard bound reached before surch traffic']; }), /hard bound reached/);
   assert.equal(verdict(after((e) => { delete e.chronology.stage_a; }), 'c1-indexing'), 'INVALID');
+});
+
+test('a run that is not closed is INVALID as a whole, a valid miss included', () => {
+  const missA = (e) => { e.stageA.indexing.wall_s = 400; };
+  const missB = (e) => { e.engines.surch.record.restore.disk_bytes = 9e9; };
+  const cases = [
+    [(e) => { missA(e); delete e.chronology.stage_b; }, 'c1-indexing', /stage B: incomplete chronology/],
+    [(e) => { missA(e); delete e.run.timeline.measure_ended_at; }, 'c1-indexing', /stage B: incomplete chronology \(measure_ended_at\)/],
+    [(e) => { missB(e); delete e.chronology.stage_a.ip_deleted_at; }, 'c6-disk', /stage A: incomplete chronology \(ip_deleted_at\)/],
+  ];
+  for (const [change, id, pattern] of cases) {
+    const summary = after(change);
+    // The miss stays published, by gate and by criterion.
+    const { criterion } = gate(summary, id);
+    assert.deepEqual([verdict(summary, id), summary.criteria.find((c) => c.criterion === criterion).verdict], ['NOT_MET', 'NOT_MET']);
+    assert.deepEqual([summary.verdict, summary.twice_everywhere, exitCode(summary)], ['INVALID', false, 3]);
+    assert.match(summary.unclosed.join(), pattern);
+    assert.match(renderMarkdown(summary), /not closed, so it is INVALID whatever/);
+  }
+  // Closed, the same misses settle the run. Stage A is not waited for when it is not supplied.
+  for (const change of [missA, missB, (e) => { missB(e); e.stageA = null; delete e.chronology.stage_a; }]) {
+    const summary = after(change);
+    assert.deepEqual([summary.unclosed, summary.verdict, exitCode(summary)], [[], 'NOT_MET', 1]);
+  }
 });
 
 test('a gap of more than 10 s in the readings is INVALID for the phases it touches', () => {
@@ -169,6 +193,39 @@ test('memory: a missing or zero reading is INVALID, never a small one', () => {
   assert.equal(verdict(after((e) => { delete e.engines.es.record.final.memory_peak_bytes; }), 'c5-search-memory'), 'INVALID');
   // The highest reading is judged, wherever it stands.
   assert.equal(verdict(after((e) => { e.sampler.filter((r) => r.container === 'proto-surch')[200].anon = 1.6e9; }), 'c5-search-memory'), 'NOT_MET');
+});
+
+test('memory: the start and the stop of the engine are inside the window, with the same bounds for both', () => {
+  // A peak in one reading, the first or the last of the life of the engine.
+  const peak = (engine, pick) => gate(after((e) => { pick(e.sampler.filter((r) => r.container === CONTAINER[engine])).anon = 6e9; }), 'c5-search-memory');
+  for (const pick of [(rows) => rows[0], (rows) => rows.at(-1)]) {
+    const [es, surch] = [peak('es', pick), peak('surch', pick)];
+    assert.deepEqual([es.es, es.surch, es.verdict], [6e9, 1.5e9, 'MET']);
+    assert.deepEqual([surch.es, surch.surch, surch.verdict], [3e9, 6e9, 'NOT_MET']);
+  }
+  const step = (e, engine, id) => e.run.steps.find((s) => s.engine === engine && s.id === id);
+  for (const engine of ['es', 'surch']) {
+    const record = (e) => e.engines[engine].record;
+    // Without these dates, or with dates that narrow the window, the former window is not used instead.
+    for (const change of [
+      (e) => { delete record(e).engine_started_at; }, (e) => { delete record(e).engine_stopped_at; }, (e) => { record(e).engine_stopped_at = null; },
+      (e) => { record(e).engine_started_at = step(e, engine, 'lot').started_at; }, (e) => { record(e).engine_stopped_at = step(e, engine, 'traffic').started_at; },
+      (e) => { e.run.steps = e.run.steps.filter((s) => s !== step(e, engine, 'start')); }, (e) => { e.run.steps = e.run.steps.filter((s) => s !== step(e, engine, 'stop')); },
+    ]) {
+      const summary = after(change);
+      assert.match(gate(summary, 'c5-search-memory').observed, new RegExp(`^${engine}: the start and the stop of the engine are not dated`));
+      assert.deepEqual([verdict(summary, 'c5-search-memory'), verdict(summary, 'c4-rows')], ['INVALID', 'MET']);
+    }
+    // The sampler has to cover both phases.
+    for (const id of ['start', 'stop']) {
+      const summary = after((e) => {
+        const { started_at: from, ended_at: to } = step(e, engine, id);
+        e.sampler = e.sampler.filter((r) => !(r.container === CONTAINER[engine] && r.t >= from && r.t < to));
+      });
+      assert.match(gate(summary, 'c5-search-memory').observed, /a gap of \d+ s in the readings/);
+      assert.equal(verdict(summary, 'c4-rows'), 'MET');
+    }
+  }
 });
 
 test('disk: zero, missing or measured after a query is INVALID', () => {
@@ -263,6 +320,145 @@ test('parity: a real gap is NOT_MET, a missing answer or cut-off score is INVALI
   assert.equal(real((r) => { r.topKOrderedHash = null; }).verdict, 'INVALID');
 });
 
+/** The gates of the replayed parity once "change" was made to a row of the lot and to a request of the traffic of Surch. */
+const replayed = (change, traffic = change) => {
+  const summary = after((e) => {
+    withCutoffs(e);
+    const r = e.engines.surch.lot[4];
+    // One row of the lot, seen as one page.
+    const names = { ordered: 'itemTopKHashes', multiset: 'itemTopKMultisetHashes', score: 'itemCutoffScores', state: 'itemCutoffStates', hash: 'itemCutoffHashes' };
+    change(new Proxy({}, { set(_, key, value) { r[names[key]][1] = value; return true; } }));
+    const t = e.engines.surch.traffic[4];
+    const fields = { ordered: 'topKOrderedHash', multiset: 'topKMultisetHash', score: 'cutoffScore', state: 'cutoffState', hash: 'cutoffHash' };
+    traffic(new Proxy({}, { set(_, key, value) { t[fields[key]] = value; return true; } }));
+  });
+  return ['c7-lot', 'c7-traffic'].map((id) => gate(summary, id));
+};
+const moved = { ordered: 'other' };
+const others = { ordered: 'other', multiset: 'other' };
+
+test('cut-off hashes: equal is a tie at the cut, different is a real gap, null is INVALID', () => {
+  for (const g of replayed(() => {})) assert.deepEqual([g.verdict, /cut_tie 0, real 0/.test(g.observed)], ['MET', true]);
+  for (const g of replayed((p) => Object.assign(p, others))) {
+    assert.equal(g.verdict, 'MET');
+    assert.match(g.observed, /, 0 gap\(s\) \(.*cut_tie 1, real 0/);
+    assert.match(g.notes.join(), /9 decimals/);
+  }
+  for (const g of replayed((p) => Object.assign(p, others, { hash: 'other' }))) {
+    assert.equal(g.verdict, 'NOT_MET');
+    assert.match(g.observed, /, 1 gap\(s\) \(.*cut_tie 0, real 1/);
+  }
+  // Whatever is missing or unknown in the cut-off, nothing is classified. An equal score alone proves nothing.
+  for (const cut of [{ hash: null }, { hash: null, state: 'unclassifiable', score: null }, { hash: undefined }, { hash: '' }, { score: null }, { state: 'unclassifiable' }, { state: 'new' }, { state: undefined }]) {
+    for (const g of replayed((p) => Object.assign(p, others, cut))) {
+      assert.equal(g.verdict, 'INVALID', JSON.stringify(cut));
+      assert.match(g.observed, /0 on a full page whose cut is not proven, 1 without a usable cut-off/);
+    }
+  }
+  // Identical pages need no cut-off.
+  for (const g of replayed((p) => Object.assign(p, { hash: null, state: 'unclassifiable', score: null }))) assert.equal(g.verdict, 'MET');
+});
+
+test('a full page without a total is never a tie at the cut', () => {
+  const both = (change) => {
+    const summary = after((e) => {
+      withCutoffs(e);
+      for (const engine of ['es', 'surch']) {
+        e.engines[engine].lot[4].itemCutoffStates[1] = 'full_page';
+        e.engines[engine].traffic[4].cutoffState = 'full_page';
+      }
+      const [r, t] = [e.engines.surch.lot[4], e.engines.surch.traffic[4]];
+      r.itemTopKHashes[1] = t.topKOrderedHash = 'other';
+      change(r, t);
+    });
+    return ['c7-lot', 'c7-traffic'].map((id) => gate(summary, id));
+  };
+  const other = (r, t) => { r.itemTopKMultisetHashes[1] = t.topKMultisetHash = 'other'; };
+  for (const g of [...both(other), ...both((r, t) => { other(r, t); r.itemCutoffHashes[1] = t.cutoffHash = 'other'; })]) {
+    assert.equal(g.verdict, 'INVALID');
+    assert.match(g.observed, /1 on a full page whose cut is not proven, 0 without/);
+  }
+  // One engine is enough.
+  for (const g of replayed((p) => Object.assign(p, others, { state: 'full_page' }))) assert.equal(g.verdict, 'INVALID');
+  // The same documents in another order do not depend on what follows the page.
+  for (const g of both(() => {})) assert.equal(g.verdict, 'MET');
+});
+
+test('another order of the same documents: a tie needs equal cut-off hashes when they are published', () => {
+  for (const g of replayed((p) => Object.assign(p, moved))) assert.deepEqual([g.verdict, /, tie 1, cut_tie 0/.test(g.observed)], ['MET', true]);
+  for (const cut of [{ hash: 'other' }, { hash: null, state: 'unclassifiable', score: null }]) {
+    for (const g of replayed((p) => Object.assign(p, moved, cut))) assert.equal(g.verdict, 'INVALID');
+  }
+  // The earlier runner publishes none: nothing changes.
+  const before = after((e) => {
+    Object.assign(e.engines.surch.traffic[4], { topKOrderedHash: 'other' });
+    Object.assign(e.engines.surch.traffic[5], { topKOrderedHash: 'other', topKMultisetHash: 'other' });
+    e.engines.surch.lot[4].itemTopKHashes[1] = 'other';
+  });
+  assert.equal(gate(before, 'c7-lot').observed, '10000/10000, 0 gap(s) (same 9999, tie 1, status 0, total 0, no_content 0)');
+  assert.match(gate(before, 'c7-traffic').observed, /^1 comparison\(s\) differ and carry no cut-off score to classify them/);
+});
+
+test('the same documents in the same order with other scores are never the same page', () => {
+  const rescored = { multiset: 'other' };
+  // The earlier runner: nothing classifies them.
+  const lot = after((e) => { e.engines.surch.lot[4].itemTopKMultisetHashes[1] = 'other'; });
+  const traffic = after((e) => { e.engines.surch.traffic[4].topKMultisetHash = 'other'; });
+  for (const g of [gate(lot, 'c7-lot'), gate(traffic, 'c7-traffic')]) {
+    assert.equal(g.verdict, 'INVALID');
+    assert.match(g.observed, /^1 comparison\(s\) differ and carry no cut-off score to classify them/);
+  }
+  // The corrected runner: the cut-off hashes do, as for any other page.
+  for (const g of replayed((p) => Object.assign(p, rescored))) assert.deepEqual([g.verdict, /cut_tie 1, real 0/.test(g.observed)], ['MET', true]);
+  for (const g of replayed((p) => Object.assign(p, rescored, { hash: 'other' }))) assert.deepEqual([g.verdict, /cut_tie 0, real 1/.test(g.observed)], ['NOT_MET', true]);
+  for (const cut of [{ hash: null }, { hash: null, state: 'unclassifiable', score: null }, { hash: undefined }, { state: 'new' }]) {
+    for (const g of replayed((p) => Object.assign(p, rescored, cut))) assert.match(`${g.verdict} ${g.observed}`, /^INVALID .*1 without a usable cut-off/);
+  }
+  for (const hash of [{}, { hash: 'other' }]) {
+    for (const g of replayed((p) => Object.assign(p, rescored, { state: 'full_page' }, hash))) assert.match(`${g.verdict} ${g.observed}`, /^INVALID .*1 on a full page/);
+  }
+  // Same ids, same order, same scores: unchanged with either runner.
+  for (const summary of [judge(goodEvidence()), judge(withCutoffs(goodEvidence()))]) {
+    assert.match(gate(summary, 'c7-lot').observed, /^10000\/10000, 0 gap\(s\) \(same 10000,/);
+    assert.equal(verdict(summary, 'c7-traffic'), 'MET');
+  }
+});
+
+test('cut-offs published by one engine, or by a part of the records, are expected everywhere', () => {
+  const bare = (r) => { for (const key of Object.keys(r)) if (/cutoff/i.test(key)) delete r[key]; };
+  for (const strip of [(e) => e.engines.es.traffic.forEach(bare), (e) => bare(e.engines.surch.traffic[4]), (e) => { for (const x of ['es', 'surch']) e.engines[x].traffic.filter((r) => r.type === 'req').forEach(bare); }]) {
+    for (const change of [moved, others]) {
+      const summary = after((e) => { withCutoffs(e); strip(e); Object.assign(e.engines.surch.traffic[4], { topKOrderedHash: change.ordered, ...(change.multiset ? { topKMultisetHash: change.multiset } : {}) }); });
+      assert.match(gate(summary, 'c7-traffic').observed, /1 without a usable cut-off/);
+    }
+  }
+});
+
+test('an _msearch of the traffic is classified page by page', () => {
+  const pages = (change) => gate(after((e) => {
+    withCutoffs(e);
+    for (const engine of ['es', 'surch']) {
+      Object.assign(e.engines[engine].traffic.find((r) => r.endpoint === '/_cat/indices/deces'), {
+        endpoint: '/_msearch', totalValue: 8, totalRelation: 'eq', topKOrderedHash: ['a', 'b'], topKMultisetHash: ['a', 'b'],
+        cutoffScore: [2, 2], cutoffState: ['cut', 'cut'], cutoffReason: [null, null], cutoffHash: ['a', 'b'],
+      });
+    }
+    change(e.engines.surch.traffic.find((r) => r.endpoint === '/_msearch'), e.engines.es.traffic.find((r) => r.endpoint === '/_msearch'));
+  }), 'c7-traffic');
+  const second = (r) => { r.topKOrderedHash[1] = r.topKMultisetHash[1] = 'other'; };
+  assert.equal(pages(() => {}).verdict, 'MET');
+  assert.match(pages(second).observed, /cut_tie 1, real 0/);
+  assert.match(pages((r) => { second(r); r.cutoffHash[1] = 'other'; }).observed, /cut_tie 0, real 1/);
+  assert.equal(pages((r) => { second(r); r.cutoffHash[1] = null; }).verdict, 'INVALID');
+  assert.equal(pages((r) => { second(r); r.cutoffState[1] = 'full_page'; }).verdict, 'INVALID');
+  // A page that cannot be classified is not hidden by the real gap of another one.
+  assert.equal(pages((r) => { second(r); r.cutoffHash[1] = null; r.topKOrderedHash[0] = r.topKMultisetHash[0] = r.cutoffHash[0] = 'other'; }).verdict, 'INVALID');
+  // An answer missing on one side, or on both.
+  const short = (r) => { r.topKOrderedHash.pop(); r.topKMultisetHash.pop(); };
+  assert.match(pages(short).observed, /without an answer/);
+  assert.match(pages((r, es) => { short(r); short(es); }).observed, /without an answer/);
+});
+
 test('stage A: not supplied is NOT_COVERED, supplied and incomplete is INVALID', () => {
   const ids = ['c1-indexing', 'c5-indexing-memory'];
   const absent = after((e) => { e.stageA = null; });
@@ -330,8 +526,9 @@ test('no reading can go missing in silence', () => {
     for (const path of leaves(root(goodEvidence()))) {
       const full = `${name}.${path.join('.')}`;
       if (free.test(full) || path[0] === 'bulk_fail_reasons') continue;
-      // The steps that are not judged may lack anything.
-      if (name === 'run' && path[0] === 'steps' && ['start', 'stop'].includes(goodEvidence().run.steps[path[1]].id)) continue;
+      // The start and the stop are not judged: only the dates that bound the memory window are read.
+      const at = name === 'run' && path[0] === 'steps' ? `${goodEvidence().run.steps[path[1]].id} ${path[2]}` : '';
+      if (/^(start|stop) /.test(at) && !['start started_at', 'stop ended_at'].includes(at)) continue;
       const summary = after((e) => {
         const holder = path.slice(0, -1).reduce((o, key) => o[key], name.split('.').reduce((o, key) => o[key], e));
         delete holder[path.at(-1)];
