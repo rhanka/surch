@@ -276,8 +276,11 @@ node scripts/bench/proto-final/proto-final.mjs --evaluate DIR --chronology chron
   `surch-image.json`, `snapshot.json`, `sampler.ndjson`). Without it, the two
   indexing gates are NOT_COVERED.
 
-`chronology.json` closes the run. Until it is there, no gate can be MET or
-NOT_MET:
+`chronology.json` closes the run. While a date is missing, in stage B or in
+stage A once `--stage-a` is given, the verdict of the run is INVALID (exit 3),
+even when a target is missed. Every gate of the stage that is not dated is
+INVALID too. A stage that is dated keeps its verdicts, by gate and by criterion.
+The file is accepted once, so write it when both stages are deleted:
 
 ```json
 {
@@ -290,6 +293,82 @@ NOT_MET:
 A ratio is never rounded: 1.98x is NOT_MET. Between 1.8x and 2.2x the
 summary adds "within the noise margin", and the verdict does not change.
 A series that fails is not run again.
+
+### Parity of the replayed series
+
+The lot and the real traffic are compared from the fingerprints of
+`replay-run.mjs`. The ordered hash holds **the ids alone**, in their order. The
+scores, to 9 decimals, are only in the multiset hash and in the cut-off hash.
+Two pages are thus `same` when both page hashes are equal: same ids, same order
+and same scores to 9 decimals. When status and total are equal and the pages
+are not `same`:
+
+| Pages | Runner without cut-off fields (pinned today) | Runner with cut-off fields |
+|---|---|---|
+| same documents and scores, another order | tie | tie if both cut-off hashes are non-null and equal, else INVALID |
+| same ids in the same order, other scores | INVALID, never accepted in silence | as other documents, below |
+| other documents, a page in state `full_page` | INVALID | INVALID, whatever the hashes |
+| other documents, equal cut-off hashes | INVALID | tie at the page cut |
+| other documents, different cut-off hashes | INVALID | real gap, NOT_MET |
+| other documents, a cut-off null, missing or unknown | INVALID | INVALID |
+
+- The pinned `replay-run.mjs` (matchID `2e152106`) publishes no cut-off. The
+  version that does is refused until its sha256 is pinned in `plan.mjs`.
+  Earlier outputs, stage A included, carry no cut-off and are read as before.
+- One cut-off field in the output of either engine is enough: the fields are
+  then required on both.
+- Without cut-off fields, the tie on another order assumes that **both engines
+  sort by decreasing score**. The fingerprints do not prove it. With them it is
+  checked: the runner gives no cut-off hash to a page that is not sorted by
+  decreasing score, a sort on a field included.
+- `full_page` is a full page without a total: that more documents follow is
+  likely, not proven. The rule for these batch requests without a total goes to
+  the owner after the result of trial A; it is INVALID meanwhile. The
+  captured rows of the CSV lot ask for no total: one full page with other
+  documents or scores makes the parity of the lot INVALID, even with the
+  corrected runner.
+- Two definitions of a tie coexist. `replay-run.mjs` rounds the scores to 9
+  decimals, in the multiset hash and in the cut-off hash; `i-parity.mjs`
+  compares the raw scores (`===`). Two scores less than 1e-9 apart can be a tie
+  for the lot and the traffic, and not for the 292 queries.
+- The other way round, `i-parity.mjs` classes two pages with the same ids in the
+  same order as `equal` whatever their scores, and the gate of the 292 queries
+  accepts them (it publishes the largest relative score gap). The lot and the
+  traffic are stricter on this point.
+
+### Known limits and open questions
+
+- **Digest of Elasticsearch**: matchID confirmed the pinned digest
+  `sha256:159534b0…` on 2026-12-22 (inspect and pull by digest succeed, the
+  manifest list is served with the same children).
+- **Window of the search memory (5b)**: the whole life of the engine, its start
+  and its stop included, with the same bounds for both engines. This is the
+  reading of "the whole of stage B" (5.5b) by swarm, 2026-12-23 ("lecture du
+  protocole par swarm, 23/12"). Leaving the start and the stop out would need
+  the agreement of the owner before the measure.
+  - The gate judges the highest `anon` reading of the sampler from
+    `engine_started_at` (just before `docker run`) to `engine_stopped_at` (once
+    `docker rm -f` has returned), the time between two steps included. The
+    harness writes both dates in `raw/<engine>/engine.json`.
+  - A date missing or out of order, or more than 10 s without a reading, the
+    start and the stop included, makes the gate INVALID. A run recorded before
+    these dates existed is INVALID on this gate: no narrower window replaces it.
+  - The preparation before `docker run` (volume, `sync`, page cache) is outside:
+    there is no container to read. The stop is a kill, for both engines: an
+    orderly shutdown is not measured.
+  - `memory.peak` is read just before the stop; it is published and not judged.
+- **Completeness of the restore, not checked alike.** For Elasticsearch, an
+  answer without `snapshot.shards.failed` stops the run. For Surch it is read as
+  0, because no real answer of Surch has been seen by the harness yet. In the
+  source of the frozen image the field is there, but always 0: a restore that
+  fails is an HTTP error, which stops the run. What proves the restore of Surch
+  is thus the HTTP status, the health of the index and the exact count.
+
+To check in the rehearsal on real engines (`--rehearsal`), before any machine is
+rented:
+
+- [ ] Does Surch expose `snapshot.shards.failed` in the answer of `_restore`? If
+      so, require it as for Elasticsearch.
 
 Exit codes: `0` every target met, `1` a target missed by a valid measure,
 `2` usage, `3` INVALID or NOT_COVERED somewhere, `4` rehearsal where
