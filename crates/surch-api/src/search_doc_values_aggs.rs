@@ -154,6 +154,9 @@ thread_local! {
     /// matched sets take main's dense layout and small sets the
     /// compact one.
     static DOC_ORDINALS_LAYOUTS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    /// Values ranked by [`source_keys`] on this thread since the last take:
+    /// one per value whose key was built, for each composite source.
+    static RANKED_VALUES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -178,6 +181,13 @@ pub(crate) fn take_whole_index_shortcut_served_for_test() -> u64 {
 #[cfg(test)]
 pub(crate) fn take_doc_ordinal_layouts_for_test() -> (u64, u64) {
     DOC_ORDINALS_LAYOUTS.with(|cell| cell.replace((0, 0)))
+}
+
+/// Test hook: values ranked for composite sources on this thread since the
+/// last call.
+#[cfg(test)]
+pub(crate) fn take_ranked_values_for_test() -> u64 {
+    RANKED_VALUES.with(|cell| cell.replace(0))
 }
 
 fn override_mode() -> Option<bool> {
@@ -971,7 +981,7 @@ fn aggregate<'s>(
 struct SourceKeys {
     /// `(TermsKey, response value)` by rank (ascending `TermsKey`).
     keys: Vec<(TermsKey, Value)>,
-    /// Ordinal -> rank plus one (`0`: no key).
+    /// Ordinal -> rank plus one (`0`: no key, or no matched document).
     ordinal_keys: Vec<u32>,
     /// Per-document ordinal plus one (`0`: no value), in the layout
     /// the walk's matched-set size chose ([`DocOrdinals`]).
@@ -1003,16 +1013,23 @@ fn source_keys<'s>(
         return Ok(None);
     };
     let values = &walk.values;
-    // Ordinal -> key id + 1 (`0`: no key, e.g. an unparsable date). Two
-    // ordinals with the same key (dates of one month) share a key id.
+    // Ordinal -> key id + 1 (`0`: no key, e.g. an unparsable date, or no
+    // matched document). Two ordinals with the same key (dates of one
+    // month) share a key id.
     // Key ids are then re-ranked by `TermsKey` order (the walk's ordinal
     // order is the column's, which need not be the composite order for
     // every value kind), so ranks compare in composite order.
     let mut key_ids: BTreeMap<TermsKey, u32> = BTreeMap::new();
     let mut keys: Vec<(TermsKey, Value)> = Vec::new();
     let mut ordinal_keys: Vec<u32> = Vec::with_capacity(values.len());
-    for value in values.iter() {
+    for (value, &count) in values.iter().zip(walk.counts.iter()) {
         Stage::Aggregation.at(ordinal_keys.len())?;
+        if count == 0 {
+            // F17 O3-a: no matched document carries this value, so none
+            // looks its rank up. The entry keeps the ordinals aligned.
+            ordinal_keys.push(0);
+            continue;
+        }
         let key = match &source.kind {
             CompositeSourceKind::Terms { .. } => {
                 (!value.is_null()).then(|| (TermsKey::from_value(value), value.clone()))
@@ -1033,6 +1050,8 @@ fn source_keys<'s>(
         ordinal_keys.push(match key {
             None => 0,
             Some((key, shown)) => {
+                #[cfg(test)]
+                RANKED_VALUES.with(|cell| cell.set(cell.get() + 1));
                 let next = keys.len() as u32;
                 let id = *key_ids.entry(key.clone()).or_insert_with(|| {
                     keys.push((key, shown));
@@ -1211,3 +1230,7 @@ fn composite<'s>(
         after,
     )))
 }
+
+#[cfg(test)]
+#[path = "search_doc_values_aggs_tests.rs"]
+mod search_doc_values_aggs_tests;

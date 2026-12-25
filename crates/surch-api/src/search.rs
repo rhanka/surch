@@ -3099,6 +3099,10 @@ mod doc_values_aggs;
 #[path = "search_l1c_tests.rs"]
 mod l1c_tests;
 
+#[cfg(all(test, unix))]
+#[path = "search_unreadable_column_tests.rs"]
+mod unreadable_column_tests;
+
 #[cfg(test)]
 #[path = "search_range_ordinal_tests.rs"]
 mod range_ordinal_tests;
@@ -3948,7 +3952,7 @@ fn run_search_paths(
             &matched_documents,
         )?
     } else {
-        collect_subfield_projections(state, indices.first().map(String::as_str), request)
+        collect_subfield_projections(state, indices.first().map(String::as_str), request)?
     };
     Stage::Scoring.check()?;
     sort_scored_documents(
@@ -4046,18 +4050,19 @@ impl SubfieldProjections {
 /// the resulting map only holds the paths the query side should resolve
 /// against the A10 storage.
 ///
-/// PR #32 round 3: this whole-index collection is main's path, restored
-/// unchanged for LARGE matched sets (more than
-/// [`SMALL_MATCHED_SET_MAX`]); small sets use
-/// [`collect_matched_subfield_projections`] below.
+/// PR #32 round 3: this whole-index collection serves LARGE matched sets
+/// (more than [`SMALL_MATCHED_SET_MAX`]); small sets use
+/// [`collect_matched_subfield_projections`] below. A column that cannot be
+/// read back, in any segment, is the ES-shaped 500
+/// ([`keyword_column_error`]), never a partial 200.
 fn collect_subfield_projections(
     state: &AppState,
     index: Option<&str>,
     request: &SearchRequest,
-) -> SubfieldProjections {
+) -> Result<SubfieldProjections, OpenSearchError> {
     let mut projections = SubfieldProjections::default();
     let Some(index) = index else {
-        return projections;
+        return Ok(projections);
     };
 
     let mut paths: BTreeSet<&str> = BTreeSet::new();
@@ -4091,12 +4096,15 @@ fn collect_subfield_projections(
         if !path.contains('.') {
             continue;
         }
-        if let Some(projection) = state.subfield_projection(index, path) {
+        let projection = state
+            .subfield_projection(index, path)
+            .map_err(|error| keyword_column_error(index, &error))?;
+        if let Some(projection) = projection {
             projections.by_field.insert(path.to_owned(), projection);
         }
     }
 
-    projections
+    Ok(projections)
 }
 
 /// A10 → A12 (Phase 4): gather the stored projection for every sub-field
@@ -6237,7 +6245,7 @@ struct FieldSortRanked {
 /// id-ascending. `max_score` is `null`, `_score` and `sort` are written by
 /// the same rules as `paginate_hits`.
 /// The ES-shaped 500 of a stored keyword column that cannot be read
-/// back (bounded readers only): a query-phase shard failure, never a
+/// back (bounded and whole-column readers): a query-phase shard failure, never a
 /// partial 200 with silently emptied sort keys.
 pub(crate) fn keyword_column_error(
     index: &str,
