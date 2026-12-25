@@ -104,6 +104,25 @@ jobs:
       - name: Exécuter la télémétrie réelle de fair-ab.sh (bundle P3, sans Docker)
         run: bash deploy/bench-local/test-p3-telemetry.sh
 
+  # Same index, server restarted: same responses, byte for byte. See
+  # `spec/Q748_SCORE_STABILITY.md`.
+  q748-restart-stability:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - name: Cargo cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-q748-release-${{ hashFiles('**/Cargo.lock') }}
+      - run: cargo build --release --locked -p surch-api --bin surch-api
+      - run: bash scripts/bench/q748-restart-stability.sh ./target/release/surch-api tests/matchid_compat/deces/mapping_v2.json
+
   # Manual scoring-side perf regression gate. Kept disabled (`if: false`)
   # because the criterion harness takes 5–10 minutes for the four groups
   # and `ubuntu-22.04` runners are too noisy for sub-millisecond
