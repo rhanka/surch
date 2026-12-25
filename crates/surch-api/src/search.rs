@@ -3099,6 +3099,10 @@ mod doc_values_aggs;
 #[path = "search_l1c_tests.rs"]
 mod l1c_tests;
 
+#[cfg(all(test, unix))]
+#[path = "search_unreadable_column_tests.rs"]
+mod unreadable_column_tests;
+
 #[cfg(test)]
 #[path = "search_range_ordinal_tests.rs"]
 mod range_ordinal_tests;
