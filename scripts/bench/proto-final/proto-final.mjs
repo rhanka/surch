@@ -10,7 +10,9 @@
 //   node scripts/bench/proto-final/proto-final.mjs --evaluate DIR [--chronology FILE] [--stage-a DIR]
 //
 // It rents nothing, uploads nothing and deletes no machine. Until the upload and
-// the deletion are dated (--chronology), every verdict of a run is INVALID.
+// the deletion are dated (--chronology), for stage B and for stage A once it is
+// supplied, the verdict of the run is INVALID (exit 3), and so is every gate of
+// the stage that lacks a date. A dated stage keeps its verdicts in the detail.
 //
 // Exit codes: 0 twice as good everywhere; 1 a target is missed by a valid
 // measure; 2 usage; 3 a proof is missing or a criterion was not measured;
@@ -220,6 +222,8 @@ async function startEngine(engine, { options, run, host, owned, record, context:
     record.caches_dropped = true;
   }
   owned.containers.push(CONTAINER[engine]);
+  // The memory gate counts from here: before, there is no container to read.
+  record.engine_started_at = iso(host.now());
   await docker(host, dockerRun(engine, { volume, esConfigVolume: options['es-config-volume'], surchEnvFile: options['surch-env-file'], snapshotDir: options['snapshot-dir'] }));
   for (;;) {
     const health = await host.http('GET', `http://127.0.0.1:${PORT[engine]}/_cluster/health`, undefined, 5).catch(() => null);
@@ -276,7 +280,8 @@ async function restoreEngine(engine, { options, run, host, record, timeoutS }) {
   if (problems.length > 0) throw new Error(problems.join('; '));
 }
 
-async function stopEngine(engine, { host, record }) {
+/** Last readings, then the engine is stopped, and its stop dated. */
+async function stopEngine(engine, { host, owned, record, timeoutS }) {
   const container = JSON.parse(await docker(host, ['container', 'inspect', CONTAINER[engine]]))[0];
   const cgroup = host.cgroup(container.Id);
   const field = (file, pattern) => Number(pattern.exec(cgroup.read(file))?.[1] ?? NaN);
@@ -284,6 +289,9 @@ async function stopEngine(engine, { host, record }) {
     count: await count(host, engine), memory_peak_bytes: field('memory.peak', /^(\d+)$/), anon_bytes: field('memory.stat', /^anon (\d+)$/m),
     oom_kill: field('memory.events', /^oom_kill (\d+)$/m), oom_killed: container.State?.OOMKilled, restarts: container.RestartCount, running: container.State?.Running,
   };
+  await docker(host, ['rm', '-f', CONTAINER[engine]], timeoutS);
+  record.engine_stopped_at = iso(host.now());
+  owned.containers.splice(owned.containers.indexOf(CONTAINER[engine]), 1);
 }
 
 /** A matchID series, its exit code, and the caches around the ones that do not watch them. */
@@ -312,7 +320,7 @@ export function publish(out) {
   const found = readings(evidence);
   const { run, engines } = evidence;
   const summary = evaluate({
-    mode: run?.mode ?? 'unknown', readings: found.readings, problems: found.problems,
+    mode: run?.mode ?? 'unknown', readings: found.readings, problems: found.problems, unclosed: found.unclosed,
     provenance: { parameters: run?.parameters, timeline: run?.timeline, chronology: evidence.chronology ?? null, series: run?.series, engines: { es: engines.es.record, surch: engines.surch.record } },
   });
   writeJson(join(out, 'summary.json'), summary);
@@ -445,6 +453,7 @@ const FLAG = { expectCount: 'expect-count', surchImage: 'surch-image', surchDige
 function report(summary, out) {
   for (const g of summary.gates) process.stdout.write(`${g.verdict.padEnd(11)} ${g.id}: ${g.observed}${g.notes.length > 0 ? ` [${g.notes.join('; ')}]` : ''}\n`);
   for (const p of summary.problems) process.stdout.write(`PROBLEM     ${p}\n`);
+  for (const u of summary.unclosed) process.stdout.write(`UNCLOSED    ${u}\n`);
   process.stdout.write(`${summary.verdict} (${summary.mode}) ${join(out, 'summary.md')}\n`);
   return exitCode(summary);
 }
