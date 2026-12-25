@@ -510,13 +510,17 @@ fn composite_cardinality_and_terms_on_one_field_in_both_orders() {
     let terms = json!({"terms": {"field": "NOM.raw"}});
     for fixture in fixtures(&corpus(|_, _, _| {})) {
         let expected = fixture.pairs(|_, _| true);
-        let found = fixture.walk_in(NAMES, None, |composite| {
-            json!({"composite": composite, "cardinality": cardinality, "terms": terms})
-        });
+        let found = fixture.walk_in(
+            NAMES,
+            None,
+            |composite| json!({"composite": composite, "cardinality": cardinality, "terms": terms}),
+        );
         assert_eq!(found, expected);
-        let found = fixture.walk_in(NAMES, None, |composite| {
-            json!({"terms": terms, "cardinality": cardinality, "composite": composite})
-        });
+        let found = fixture.walk_in(
+            NAMES,
+            None,
+            |composite| json!({"terms": terms, "cardinality": cardinality, "composite": composite}),
+        );
         assert_eq!(found, expected);
     }
 }
@@ -546,7 +550,7 @@ fn answers_of_the_measurement_report() {
             "UID": format!("r{n:05}"),
             "SEXE": if matched { "F" } else { "M" },
             "DEPARTEMENT_NAISSANCE": if matched { "75" } else { "69" },
-            "NOM": if n % 2 == 0 { "Common" } else { rare.as_str() },
+            "NOM": if n.is_multiple_of(2) { "Common" } else { rare.as_str() },
             "PRENOM": format!("First{}", n % 17),
         })
     };
