@@ -209,7 +209,7 @@ record() {
   mkdir "$dir" "$dir/raw"
   request count "$dir/count.json" -XPOST "$URL/deces/_count" \
     -H "$JSON" --data-binary '{"query":{"match_all":{}}}'
-  check count "$dir/count.json" ".count == $DOCS"
+  check count "$dir/count.json" ".count == $DOCS and ._shards.failed == 0"
   search "$dir" fuzzy-ties "$FUZZY_TIES"
   search "$dir" fuzzy-748 "$FUZZY_748"
   search "$dir" nested-748 "$NESTED_748"
@@ -234,6 +234,8 @@ check_reference() {
     check "$name" "$file" '[.hits.hits[]._score] | length > (unique | length)'
     jq -r --arg name "$name" '"\($name): \(.hits.total.value) matches, \(.hits.hits | length) on the page, \([.hits.hits[]._score] | unique | length) distinct scores"' "$file"
   done
+  # The page ends inside a group of equal scores: the order of ties is compared.
+  check fuzzy-ties "$REF/fuzzy-ties.json" '.hits.hits | length > 1 and .[-1]._score == .[-2]._score'
   jq -es "[.[].aggregations.by_sex_and_place.buckets | select(length > 0)]
     | length > 1 and ([.[][].doc_count] | add) == $DOCS" "$REF"/composite-page-*.json >/dev/null ||
     fail "composite: expected several pages holding $DOCS documents"
@@ -247,11 +249,21 @@ rows() {
   jq -c '(.hits.hits[]? | [._id, ._score]), .aggregations[]?.buckets[]?' "$1"
 }
 
+# list_responses <directory>: writes the names of its normalised responses to
+# <directory>.list. raw/ is left out. No response or a read error is a failure.
+list_responses() {
+  (cd -- "$1" && ls -1 -- *.json) >"$1.list" || fail "cannot list the responses of $1"
+}
+
 # compare <directory>: one pass against the reference. A difference sets
 # IDENTICAL to false, which fails the run once every response was compared.
 compare() {
-  local dir=$1 file name status
-  if ! diff <(ls "$REF") <(ls "$dir"); then
+  local dir=$1 file name status=0
+  list_responses "$REF"
+  list_responses "$dir"
+  diff -- "$REF.list" "$dir.list" || status=$?
+  [ "$status" -le 1 ] || fail "cannot compare the lists of responses"
+  if [ "$status" -eq 1 ]; then
     IDENTICAL=false
     echo "DIFFERENT  list of responses"
   fi

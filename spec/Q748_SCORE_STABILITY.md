@@ -45,7 +45,9 @@ seen. The measured values stay in the unpublished matchID files listed under
 - Envelopes, as cited in the lane directive:
   `efc2676a-d8c0-4339-ada7-db8d105c35cc` (authorization for this page and the
   CI test) and `b5cd6717-23a5-42ef-8388-a20e42fe7ce7` (Elasticsearch evidence
-  and corrected reporting).
+  and corrected reporting). Status: `unverified`. Both identifiers are copied
+  from the directive; the envelopes were not found or checked locally when this
+  page was written.
 - matchID files, under `tmp/matchid-lanes/` in the matchID workspace. They are
   not published. The limits section of `TABLEAU-FINAL.md` lifts the earlier 748
   block.
@@ -83,6 +85,12 @@ release binary and runs `scripts/bench/q748-restart-stability.sh`:
    reference, byte for byte. Only `took` is normalised.
 
 One difference, a dead server or a read error fails the job.
+
+The job then runs `scripts/bench/q748-restart-stability-negative.sh`, which
+repeats the test with one fault at a time: a changed score, two exchanged hits
+of equal score, a missing `composite` page, a server killed with SIGKILL, and an
+unreadable response. Each run must fail with the expected message and leave no
+server process. A run without a fault must pass.
 
 ## Limits
 
