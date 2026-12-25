@@ -122,6 +122,8 @@ jobs:
           key: ${{ runner.os }}-q748-release-${{ hashFiles('**/Cargo.lock') }}
       - run: cargo build --release --locked -p surch-api --bin surch-api
       - run: bash scripts/bench/q748-restart-stability.sh ./target/release/surch-api tests/matchid_compat/deces/mapping_v2.json
+      - name: The same test fails on a changed, missing or unreadable response and on a dead server
+        run: bash scripts/bench/q748-restart-stability-negative.sh ./target/release/surch-api tests/matchid_compat/deces/mapping_v2.json
 
   # Manual scoring-side perf regression gate. Kept disabled (`if: false`)
   # because the criterion harness takes 5–10 minutes for the four groups
