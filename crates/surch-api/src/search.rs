@@ -305,7 +305,9 @@ pub enum SearchQuery {
     /// - a document matches when **all** `must` and `filter` clauses match,
     ///   **none** of the `must_not` clauses match, **and** at least
     ///   `minimum_should_match` of the `should` clauses match (if
-    ///   `should` is non-empty and `minimum_should_match > 0`),
+    ///   `should` is non-empty). The stored value is already effective: it
+    ///   is at least 1 when `should` is not empty and there is no `must`
+    ///   or `filter` clause,
     /// - `filter` and `must_not` clauses do **not** contribute to `_score`,
     /// - `must` and matching `should` clauses sum into `_score`,
     /// - the result `_score` is multiplied by `boost`.
@@ -318,8 +320,9 @@ pub enum SearchQuery {
         /// PR #33: the DSL declared `minimum_should_match` at all. The field
         /// above is the EFFECTIVE value Surch resolves (clamped to `0` when
         /// there is no `should` clause, so a declared `1` is
-        /// indistinguishable from the default there) and stays the only one
-        /// any existing decision reads. Only
+        /// indistinguishable from the default there, and raised to `1` when
+        /// `should` clauses come without a `must` or `filter` clause) and
+        /// stays the only one any existing decision reads. Only
         /// [`whole_index_shortcut_score`] reads this flag, to stay out of a
         /// shape Lucene resolves to no document at all.
         minimum_should_match_declared: bool,
@@ -3126,6 +3129,10 @@ mod fuzzy_union_tests;
 #[cfg(test)]
 #[path = "search_msm_conjunction_tests.rs"]
 mod msm_conjunction_tests;
+
+#[cfg(test)]
+#[path = "search_should_threshold_tests.rs"]
+mod should_threshold_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "search_fuzzy_disk_profile.rs"]
@@ -12434,20 +12441,13 @@ fn parse_bool_query(value: &Value) -> Result<SearchQuery, OpenSearchError> {
         return Ok(SearchQuery::MatchAll { boost });
     }
 
-    let minimum_should_match = match object.get("minimum_should_match") {
+    let resolved = match object.get("minimum_should_match") {
         Some(raw) => parse_minimum_should_match(raw, should.len())?,
-        None => {
-            // ES 7.x rule: when the only non-empty bucket is `should`,
-            // MSM defaults to 1; otherwise it defaults to 0.
-            if must.is_empty() && filter.is_empty() && must_not.is_empty() && !should.is_empty() {
-                1
-            } else {
-                0
-            }
-        }
+        None => 0,
     };
-    // PR #33: recorded for [`whole_index_shortcut_score`] only — the
-    // effective value above is main's, untouched.
+    let has_required = !must.is_empty() || !filter.is_empty();
+    let minimum_should_match = effective_minimum_should_match(resolved, has_required, should.len());
+    // PR #33: recorded for [`whole_index_shortcut_score`] only.
     let minimum_should_match_declared = object.contains_key("minimum_should_match");
 
     let boost = match object.get("boost") {
@@ -12495,7 +12495,7 @@ fn parse_bool_clause_bucket(
 
 /// Parse a `minimum_should_match` token. Supports the integer form
 /// (positive or negative; negative means `should.len() - |n|`) and the
-/// simple percentage form `"N%"` (`"50%"` → `ceil(0.5 * should.len())`).
+/// simple percentage form `"N%"` (`"50%"` → `floor(0.5 * should.len())`).
 /// `should_len == 0` clamps the result to 0.
 fn parse_minimum_should_match(value: &Value, should_len: usize) -> Result<u32, OpenSearchError> {
     match value {
@@ -12529,6 +12529,18 @@ fn resolve_msm_integer(signed: i64, should_len: usize) -> u32 {
         signed.min(len_i)
     };
     resolved.max(0) as u32
+}
+
+/// The threshold that every search path reads. Lucene's `BooleanQuery` needs
+/// at least one matching `should` clause when it has no required clause,
+/// whatever `minimum_should_match` says. `must` and `filter` clauses are
+/// required, even when they match everything. `must_not` clauses are not.
+fn effective_minimum_should_match(resolved: u32, has_required: bool, should_len: usize) -> u32 {
+    if has_required || should_len == 0 {
+        resolved
+    } else {
+        resolved.max(1)
+    }
 }
 
 fn parse_msm_string(text: &str, should_len: usize) -> Result<u32, OpenSearchError> {
@@ -14239,7 +14251,7 @@ fn query_matches_with_expansions(
             if should.is_empty() {
                 return true;
             }
-            // ES 7.x default: when only `should` is present, MSM is 1.
+            // Without a `must` or `filter` clause, MSM is at least 1.
             // When `must`/`filter` are present and MSM was not set, MSM
             // is 0 and `should` only contributes scoring. Both behaviours
             // are encoded in `parse_bool_query` so we trust the field.
