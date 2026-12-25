@@ -1,0 +1,233 @@
+{
+  "name": "should_threshold_gaps",
+  "dataset": "should_threshold",
+  "description": "Known minimum_should_match gaps older than the should_threshold gate. Record only, never a gate.",
+  "requests": [
+    {
+      "name": "G1 3",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                },
+                {
+                  "prefix": {
+                    "area": "71"
+                  }
+                }
+              ],
+              "minimum_should_match": 3
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "G1 \"150%\"",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                },
+                {
+                  "prefix": {
+                    "area": "71"
+                  }
+                }
+              ],
+              "minimum_should_match": "150%"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "G2 \"-25%\"",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                },
+                {
+                  "prefix": {
+                    "code": "42"
+                  }
+                },
+                {
+                  "prefix": {
+                    "area": "71"
+                  }
+                }
+              ],
+              "minimum_should_match": "-25%"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "G3 1",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must": [
+                {
+                  "prefix": {
+                    "area": "71"
+                  }
+                }
+              ],
+              "minimum_should_match": 1
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "G4 1",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must_not": [
+                {
+                  "prefix": {
+                    "area": "71"
+                  }
+                }
+              ],
+              "minimum_should_match": 1
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "G5 null",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                },
+                {
+                  "prefix": {
+                    "area": "71"
+                  }
+                }
+              ],
+              "minimum_should_match": null
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "G5 \"2<75%\"",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                },
+                {
+                  "prefix": {
+                    "area": "71"
+                  }
+                }
+              ],
+              "minimum_should_match": "2<75%"
+            }
+          }
+        }
+      }
+    }
+  ]
+}
