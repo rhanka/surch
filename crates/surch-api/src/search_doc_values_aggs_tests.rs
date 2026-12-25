@@ -231,7 +231,7 @@ impl Fixture {
             columns += usize::from(source.field().contains('.'));
         }
         assert!(matched < distinct, "{matched} of {distinct}");
-        let ranked = distinct;
+        let ranked = matched;
         let expected = Work {
             ranked: ranked as u64,
             whole_column_reads: (columns * self.segments) as u64,

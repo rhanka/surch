@@ -981,7 +981,7 @@ fn aggregate<'s>(
 struct SourceKeys {
     /// `(TermsKey, response value)` by rank (ascending `TermsKey`).
     keys: Vec<(TermsKey, Value)>,
-    /// Ordinal -> rank plus one (`0`: no key).
+    /// Ordinal -> rank plus one (`0`: no key, or no matched document).
     ordinal_keys: Vec<u32>,
     /// Per-document ordinal plus one (`0`: no value), in the layout
     /// the walk's matched-set size chose ([`DocOrdinals`]).
@@ -1013,16 +1013,23 @@ fn source_keys<'s>(
         return Ok(None);
     };
     let values = &walk.values;
-    // Ordinal -> key id + 1 (`0`: no key, e.g. an unparsable date). Two
-    // ordinals with the same key (dates of one month) share a key id.
+    // Ordinal -> key id + 1 (`0`: no key, e.g. an unparsable date, or no
+    // matched document). Two ordinals with the same key (dates of one
+    // month) share a key id.
     // Key ids are then re-ranked by `TermsKey` order (the walk's ordinal
     // order is the column's, which need not be the composite order for
     // every value kind), so ranks compare in composite order.
     let mut key_ids: BTreeMap<TermsKey, u32> = BTreeMap::new();
     let mut keys: Vec<(TermsKey, Value)> = Vec::new();
     let mut ordinal_keys: Vec<u32> = Vec::with_capacity(values.len());
-    for value in values.iter() {
+    for (value, &count) in values.iter().zip(walk.counts.iter()) {
         Stage::Aggregation.at(ordinal_keys.len())?;
+        if count == 0 {
+            // F17 O3-a: no matched document carries this value, so none
+            // looks its rank up. The entry keeps the ordinals aligned.
+            ordinal_keys.push(0);
+            continue;
+        }
         let key = match &source.kind {
             CompositeSourceKind::Terms { .. } => {
                 (!value.is_null()).then(|| (TermsKey::from_value(value), value.clone()))
