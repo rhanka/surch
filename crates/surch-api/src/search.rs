@@ -29,9 +29,9 @@ use crate::{
     scroll::{parse_scroll_ttl, ScrollContext},
     search_executor::{execute, Endpoint},
     state::{
-        intersect_prefix, prefix_in_window, prefix_is_exact, sorted_intersection, AppState,
-        DocValueKind, FieldScoringStats, FuzzyTokenExpansion, IndexReader, ScoringPostingsSnapshot,
-        StoredDocument, TermScoringView, UnionScratch,
+        distinct_subfield_values, intersect_prefix, prefix_in_window, prefix_is_exact,
+        sorted_intersection, AppState, DocValueKind, FieldScoringStats, FuzzyTokenExpansion,
+        IndexReader, ScoringPostingsSnapshot, StoredDocument, TermScoringView, UnionScratch,
     },
     topn::TopN,
     OpenSearchError,
@@ -3655,8 +3655,13 @@ pub fn run_search_with_context(
             // Preserve partial buckets. If scoring stopped before collection,
             // finalize the requested aggregations over zero documents.
             if response.aggregations.is_none() && !request.aggs.is_empty() {
-                response.aggregations =
-                    compute_aggregations(&request.aggs, &[], &SubfieldProjections::default(), None);
+                response.aggregations = compute_aggregations(
+                    &request.aggs,
+                    &[],
+                    &SubfieldProjections::default(),
+                    &BTreeMap::new(),
+                    None,
+                );
             }
             Ok(response)
         }
@@ -3933,15 +3938,24 @@ fn run_search_paths(
             matched_documents.retain(|doc| !below_min_score(doc.score, min));
         }
     }
-    let sort_mapping = indices.first().and_then(|index| state.index_mapping(index));
-    // A10 → A12 (Phase 4): resolve, once per query, the write-time
-    // stored projection of every multi-field sub-field referenced by a
-    // sort clause or an aggregation. When a path is a stored sub-field
-    // (`NOM.raw` / `.norm`), sort + agg read the analysed value directly
-    // from this map instead of re-scanning `_source` via
-    // `lookup_sort_value`. Resolved against the first index, mirroring
-    // `sort_mapping`; non-sub-field paths leave the map empty and fall
-    // back to the legacy alias transparently.
+    let first_index = indices.first().map(String::as_str);
+    let mut mappings = BTreeMap::new();
+    let sort_only_mapping = if request.aggs.is_empty() {
+        first_index.and_then(|index| state.index_mapping(index))
+    } else {
+        mappings.extend(indices.iter().filter_map(|index| {
+            state
+                .index_mapping(index)
+                .map(|mapping| (index.as_str(), mapping))
+        }));
+        None
+    };
+    let sort_mapping = first_index
+        .and_then(|index| mappings.get(index))
+        .or(sort_only_mapping.as_ref());
+    // Resolve stored projections against the first index. Terms and
+    // cardinality recompute declared sub-fields from each document's source.
+    // Keep the projection reads and propagate column read failures as before.
     // An empty match set needs no per-document sort structure at all:
     // building the whole-index projection maps for it was the matchID
     // replay OOM (an empty conjunction sorting by `NOM.raw`).
@@ -3966,7 +3980,7 @@ fn run_search_paths(
         &mut matched_documents,
         &request.sort,
         scoring_enabled,
-        sort_mapping.as_ref(),
+        sort_mapping,
         &subfield_projections,
     );
     // L2b: with a field sort ES does not track `max_score` (`NaN` -> `null`)
@@ -3989,11 +4003,11 @@ fn run_search_paths(
         &request.aggs,
         &matched_documents,
         &subfield_projections,
-        sort_mapping.as_ref(),
+        &mappings,
+        first_index,
     );
-    let sort_values = (!default_sort).then(|| {
-        SortValueContext::new(&request.sort, sort_mapping.as_ref(), &subfield_projections)
-    });
+    let sort_values = (!default_sort)
+        .then(|| SortValueContext::new(&request.sort, sort_mapping, &subfield_projections));
     let hits = paginate_hits(
         request,
         &matched_documents,
@@ -4142,10 +4156,9 @@ fn collect_subfield_projections(
 /// back is the ES-shaped 500 ([`keyword_column_error`]), never a
 /// partial 200.
 ///
-/// Resolved against the first index, mirroring `sort_mapping` (and the
-/// whole-index map it replaces): a matched document from another index
-/// resolves through the first index's public-id map exactly as it used
-/// to look the map up, so colliding ids keep the same answers.
+/// The projection is resolved against the first index. Sort, composite
+/// and date histograms keep their first-index public-id lookup. Terms
+/// and cardinality resolve values using each document's own index.
 fn collect_matched_subfield_projections(
     state: &AppState,
     index: Option<&str>,
@@ -4260,17 +4273,40 @@ fn compute_aggregations(
     specs: &[(String, AggSpec)],
     matched_documents: &[ScoredDocument],
     subfield_projections: &SubfieldProjections,
-    mapping: Option<&IndexMapping>,
+    mappings: &BTreeMap<&str, IndexMapping>,
+    first_index: Option<&str>,
 ) -> Option<AggregationResults> {
     if specs.is_empty() {
         return None;
     }
+    let mapping = first_index.and_then(|index| mappings.get(index));
+    let no_projections = SubfieldProjections::default();
     let mut out: Vec<(String, AggResult)> = Vec::with_capacity(specs.len());
     for (name, spec) in specs {
         let result = match spec {
-            AggSpec::Terms { field, size } => {
-                let view = FieldValueView::new(field, mapping, subfield_projections);
-                compute_terms_aggregation(matched_documents, &view, *size)
+            AggSpec::Terms { field, .. } | AggSpec::Cardinality { field } => {
+                let views = mappings
+                    .iter()
+                    .map(|(&index, mapping)| {
+                        let projections = if Some(index) == first_index {
+                            subfield_projections
+                        } else {
+                            &no_projections
+                        };
+                        (
+                            index,
+                            FieldValueView::new(field, Some(mapping), projections),
+                        )
+                    })
+                    .collect();
+                let unmapped = FieldValueView::new(field, None, &no_projections);
+                let keys =
+                    |scored: &ScoredDocument| document_keys(scored, mappings, &views, &unmapped);
+                if let AggSpec::Terms { size, .. } = spec {
+                    compute_terms_aggregation(matched_documents, keys, *size)
+                } else {
+                    compute_cardinality_aggregation(matched_documents, keys)
+                }
             }
             AggSpec::DateHistogram {
                 field,
@@ -4284,10 +4320,6 @@ fn compute_aggregations(
                     *calendar_interval,
                     format.as_deref(),
                 )
-            }
-            AggSpec::Cardinality { field } => {
-                let view = FieldValueView::new(field, mapping, subfield_projections);
-                compute_cardinality_aggregation(matched_documents, &view)
             }
             AggSpec::Composite {
                 sources,
@@ -4438,6 +4470,39 @@ fn drop_ignored_values(raw: &Value, limit: i32) -> Option<Value> {
     }
 }
 
+/// Resolve the distinct keys of one document against its own index.
+fn document_keys(
+    scored: &ScoredDocument,
+    mappings: &BTreeMap<&str, IndexMapping>,
+    views: &BTreeMap<&str, FieldValueView<'_>>,
+    unmapped: &FieldValueView<'_>,
+) -> BTreeMap<TermsKey, Value> {
+    let index = scored.doc.index.as_str();
+    let view = views.get(index).unwrap_or(unmapped);
+    if let Some(values) = mappings
+        .get(index)
+        .and_then(|mapping| distinct_subfield_values(&scored.doc.source, view.field, mapping))
+    {
+        return values
+            .into_iter()
+            .map(|value| (TermsKey::String(value.clone()), Value::String(value)))
+            .collect();
+    }
+
+    let mut keys = BTreeMap::new();
+    if let Some(value) = view.value(scored) {
+        let items = match &value {
+            Value::Array(items) => items.as_slice(),
+            other => std::slice::from_ref(other),
+        };
+        for item in items.iter().filter(|item| !item.is_null()) {
+            let key = TermsKey::from_value(item);
+            keys.entry(key).or_insert_with(|| item.clone());
+        }
+    }
+    keys
+}
+
 /// A12.1: `terms` aggregation executor. Counts the distinct values of the
 /// field over the matched documents and returns the top `size` buckets
 /// ordered by `doc_count` desc, key asc (ES default `BucketOrder`
@@ -4450,11 +4515,11 @@ fn drop_ignored_values(raw: &Value, limit: i32) -> Option<Value> {
 ///
 /// Behaviour notes:
 /// - `null` and missing values are skipped,
-/// - array-valued fields contribute one increment per element,
+/// - array-valued fields contribute one increment per distinct key,
 /// - `size = 0` returns an empty bucket list (ES rejects it with 400).
 fn compute_terms_aggregation(
     matched_documents: &[ScoredDocument],
-    view: &FieldValueView<'_>,
+    document_keys: impl Fn(&ScoredDocument) -> BTreeMap<TermsKey, Value>,
     size: usize,
 ) -> AggResult {
     let mut counts: BTreeMap<TermsKey, (Value, u64)> = BTreeMap::new();
@@ -4462,16 +4527,8 @@ fn compute_terms_aggregation(
         .iter()
         .take_while(Stage::Aggregation.continuing())
     {
-        let Some(value) = view.value(scored) else {
-            continue;
-        };
-        match &value {
-            Value::Array(items) => {
-                for item in items {
-                    record_terms_value(&mut counts, item);
-                }
-            }
-            other => record_terms_value(&mut counts, other),
+        for (key, value) in document_keys(scored) {
+            counts.entry(key).or_insert((value, 0)).1 += 1;
         }
     }
     finish_terms_aggregation(counts, size)
@@ -4645,38 +4702,18 @@ fn next_interval_start(days: i64, interval: CalendarInterval) -> i64 {
 /// it ES returns an estimate this exact count does not reproduce.
 fn compute_cardinality_aggregation(
     matched_documents: &[ScoredDocument],
-    view: &FieldValueView<'_>,
+    document_keys: impl Fn(&ScoredDocument) -> BTreeMap<TermsKey, Value>,
 ) -> AggResult {
     let mut distinct: BTreeSet<TermsKey> = BTreeSet::new();
     for scored in matched_documents
         .iter()
         .take_while(Stage::Aggregation.continuing())
     {
-        let Some(value) = view.value(scored) else {
-            continue;
-        };
-        match &value {
-            Value::Array(items) => {
-                for item in items {
-                    if !matches!(item, Value::Null) {
-                        distinct.insert(TermsKey::from_value(item));
-                    }
-                }
-            }
-            other => {
-                if !matches!(other, Value::Null) {
-                    distinct.insert(TermsKey::from_value(other));
-                }
-            }
-        }
+        distinct.extend(document_keys(scored).into_keys());
     }
     AggResult::Value {
         value: Value::from(distinct.len() as u64),
     }
-}
-
-fn record_terms_value(counts: &mut BTreeMap<TermsKey, (Value, u64)>, value: &Value) {
-    record_terms_count(counts, value, 1);
 }
 
 /// L1c: `count` occurrences of `value` (the doc-values path counts each

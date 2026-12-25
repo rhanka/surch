@@ -15,8 +15,8 @@ use surch_index::{
     document_index::{
         batch::{AnalyzedBatch, NOT_INSERTED},
         prefix_layers::PrefixJoin,
-        DocumentIndex, MergeError, SegmentPostingsAdvance, SegmentPostingsCursor,
-        SegmentedPostings, SegmentedPostingsError, SubfieldColumnReadError,
+        stored_subfield_value, DocumentIndex, MergeError, SegmentPostingsAdvance,
+        SegmentPostingsCursor, SegmentedPostings, SegmentedPostingsError, SubfieldColumnReadError,
     },
     fuzzy::DamerauLevenshteinAutomaton,
     mapping::{
@@ -6297,6 +6297,13 @@ pub struct IndexReader<'a> {
     bounded_search: bool,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum EveryValue {
+    Column,
+    Postings,
+    Source,
+}
+
 /// Why a whole-column walk of [`IndexReader::for_each_doc_value`] ended early.
 enum ColumnWalkError {
     Read(SubfieldColumnReadError),
@@ -6787,6 +6794,37 @@ impl<'a> IndexReader<'a> {
     /// column (what [`AppState::subfield_projection`] reads).
     pub(crate) fn has_subfield_column(&self, path: &str) -> bool {
         self.data.index.has_subfield_values(path)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn document_index_for_test(&self) -> &DocumentIndex {
+        &self.data.index
+    }
+
+    #[cfg(test)]
+    pub(crate) fn value_kinds_unknown_for_test(&self) -> bool {
+        self.data.value_kinds.is_unknown()
+    }
+
+    pub(crate) fn every_value(&self, field: &str) -> EveryValue {
+        let mapping = self.mapping();
+        let Some((parent, sub)) = mapping.doc_values_subfield(field) else {
+            return EveryValue::Column;
+        };
+        if !sub
+            .index_analyzer(mapping.analysis())
+            .postings_hold_every_value()
+        {
+            return EveryValue::Source;
+        }
+        // A merge can hide missing statistics from legacy segments.
+        if !self.data.value_kinds.is_unknown()
+            && !sub.norms_enabled()
+            && self.data.index.subfield_is_single_valued(parent, field)
+        {
+            return EveryValue::Column;
+        }
+        EveryValue::Postings
     }
 
     /// MVP L1c: how the values of the top-level field `field` rebuild from
@@ -7286,6 +7324,25 @@ fn scalar_values(document: &Value, mapping: &IndexMapping, field: &str) -> Vec<S
         Value::Object(_) => Vec::new(),
         Value::Null => Vec::new(),
     }
+}
+
+/// Every distinct stored value of the sub-field `path` in `source`.
+/// `None` when `path` is not a declared sub-field with doc values.
+pub(crate) fn distinct_subfield_values(
+    source: &Value,
+    path: &str,
+    mapping: &IndexMapping,
+) -> Option<BTreeSet<String>> {
+    let (parent, sub) = mapping.doc_values_subfield(path)?;
+    let Some(value) = source.as_object().and_then(|object| object.get(parent)) else {
+        return Some(BTreeSet::new());
+    };
+    Some(
+        scalar_values(value, mapping, parent)
+            .iter()
+            .filter_map(|scalar| stored_subfield_value(sub, scalar, mapping.analysis()))
+            .collect(),
+    )
 }
 
 impl AppState {
@@ -8025,6 +8082,19 @@ impl AppState {
         if !self.reads_published_only(index) {
             self.publish_now(index);
         }
+    }
+
+    /// Simulate a sealed segment from before sub-field statistics and value kinds.
+    #[cfg(test)]
+    pub(crate) fn make_pre_l7_for_test(&self, index: &str, field_path: &str) -> usize {
+        self.publish_now(index);
+        let mut store = self
+            .store
+            .write()
+            .expect("in-memory API state lock should not be poisoned");
+        let data = store.indices.get_mut(index).expect("test index exists");
+        data.value_kinds = Arc::new(doc_values::FieldValueKinds::unknown());
+        Arc::make_mut(&mut data.index).forget_subfield_stats_for_test(field_path)
     }
 
     /// The memory gauges of `index` miss a write: whoever reads them next has

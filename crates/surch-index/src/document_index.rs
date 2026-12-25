@@ -4937,6 +4937,38 @@ impl DocumentIndex {
             .any(|segment| segment.subfield_values.contains_key(field_path))
     }
 
+    /// Whether the statistics prove that no document holds two values of `path`.
+    /// `false` means "not proven".
+    pub fn subfield_is_single_valued(&self, parent: &str, path: &str) -> bool {
+        self.segments
+            .iter()
+            .all(|segment| match segment.field_stats.get(path) {
+                Some(stats) => {
+                    stats.doc_count > 0
+                        && stats.doc_len_dense().is_empty()
+                        && stats.total_terms == stats.doc_count
+                        && segment
+                            .field_stats
+                            .get(parent)
+                            .is_some_and(|parent| stats.doc_count >= parent.doc_count)
+                }
+                None => !segment.subfield_values.contains_key(path),
+            })
+    }
+
+    /// Cross-crate test hook for simulating sealed segments written without sub-field statistics.
+    #[doc(hidden)]
+    pub fn forget_subfield_stats_for_test(&mut self, field_path: &str) -> usize {
+        let mut forgotten = 0;
+        for segment in &mut self.segments {
+            if segment.field_stats.contains_key(field_path) {
+                Arc::make_mut(segment).field_stats.remove(field_path);
+                forgotten += 1;
+            }
+        }
+        forgotten
+    }
+
     /// A10 (Phase 4): the per-doc stored sub-field projection map of
     /// `segments[0]`. Plan segments S2: kept for the existing
     /// single-segment callers/tests; [`Self::subfield_values_maps`] is the
@@ -6181,6 +6213,18 @@ fn subfield_terms(
     analysis: &AnalysisSettings,
 ) -> BTreeMap<String, Vec<u32>> {
     analyzed_terms(&sub_mapping.index_analyzer(analysis), value)
+}
+
+/// The value `analyze_document` stores in the column for one parent value.
+pub fn stored_subfield_value(
+    sub: &crate::mapping::FieldMapping,
+    value: &str,
+    analysis: &AnalysisSettings,
+) -> Option<String> {
+    if sub.ignores_value(value) {
+        return None;
+    }
+    lowest_position_term(&subfield_terms(sub, value, analysis))
 }
 
 #[cfg(test)]
@@ -9094,5 +9138,179 @@ mod tests {
         ));
         assert_eq!(index.live_doc_count(), 1);
         assert_eq!(index.term_doc_ids("title", "rust"), vec![0]);
+    }
+}
+
+#[cfg(test)]
+mod subfield_aggregation_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn city_mapping(subfield: serde_json::Value) -> IndexMapping {
+        IndexMapping::from_properties_value(&json!({
+            "city": {"type": "text", "fields": {"raw": subfield}}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn subfield_certification_checks_values_coverage_and_norms() {
+        let mapping = city_mapping(json!({"type": "keyword"}));
+        for (values, expected) in [
+            (&["A"][..], true),
+            (&["A", "B"][..], false),
+            (&["A", "A"][..], false),
+            (&["", "A"][..], false),
+            (&["--"][..], false), // No parent statistics.
+        ] {
+            let mut index = DocumentIndex::new();
+            index
+                .add_documents_with_mapping(
+                    [(0, values.iter().map(|&value| ("city", value)))],
+                    &mapping,
+                )
+                .unwrap();
+            assert_eq!(
+                index.subfield_is_single_valued("city", "city.raw"),
+                expected,
+                "{values:?}"
+            );
+        }
+
+        let mut index = DocumentIndex::new();
+        index
+            .add_documents_with_mapping([(0, [("city", "A")])], &mapping)
+            .unwrap();
+        assert!(index.subfield_is_single_valued("city", "city.raw"));
+        let stats = index.segment_mut().field_stats.remove("city.raw").unwrap();
+        assert!(index.has_subfield_values("city.raw"));
+        assert!(!index.subfield_is_single_valued("city", "city.raw"));
+        index
+            .segment_mut()
+            .field_stats
+            .insert("city.raw".into(), stats);
+        index.segment_mut().field_stats.remove("city").unwrap();
+        assert!(!index.subfield_is_single_valued("city", "city.raw"));
+        index
+            .segment_mut()
+            .field_stats
+            .insert("city.raw".into(), FieldLengthStats::default());
+        index
+            .segment_mut()
+            .field_stats
+            .insert("city".into(), FieldLengthStats::default());
+        assert!(!index.subfield_is_single_valued("city", "city.raw"));
+
+        let norms = city_mapping(json!({"type": "keyword", "norms": true}));
+        let mut index = DocumentIndex::new();
+        index
+            .add_documents_with_mapping([(0, [("city", "A")])], &norms)
+            .unwrap();
+        assert!(!index.segment().field_stats["city.raw"]
+            .doc_len_dense()
+            .is_empty());
+        assert!(!index.subfield_is_single_valued("city", "city.raw"));
+    }
+
+    #[test]
+    fn subfield_certification_tracks_active_growth_and_a_purged_merge() {
+        let mapping = city_mapping(json!({"type": "keyword"}));
+        let mut index = DocumentIndex::new();
+        index.set_flush_budget_bytes_override(Some(1));
+        index.set_merge_fanin_override(0);
+        index.set_merge_max_docs_override(None);
+        index
+            .add_documents_with_mapping_deferred([(0, [("city", "A")])], &mapping)
+            .unwrap();
+        index.maybe_flush_by_budget().unwrap();
+        index
+            .add_documents_with_mapping_deferred([(1, [("city", "B")])], &mapping)
+            .unwrap();
+        assert!(index.subfield_is_single_valued("city", "city.raw"));
+        index
+            .add_documents_with_mapping_deferred([(2, [("city", "A"), ("city", "C")])], &mapping)
+            .unwrap();
+        assert!(!index.subfield_is_single_valued("city", "city.raw"));
+        index.maybe_flush_by_budget().unwrap();
+
+        // First purge a scalar document: the surviving multivalued
+        // document still prevents certification.
+        index.tombstone_docs(&[0]);
+        index.merge_segments_run(0, 2).unwrap();
+        assert_eq!(index.live_docs(), [1, 2]);
+        assert!(!index.subfield_is_single_valued("city", "city.raw"));
+
+        // Now drop the multivalued document and keep two scalar documents
+        // in the purged merge.
+        index
+            .add_documents_with_mapping_deferred([(3, [("city", "D")])], &mapping)
+            .unwrap();
+        index.maybe_flush_by_budget().unwrap();
+        index.tombstone_docs(&[2]);
+        index.merge_segments_run(0, 2).unwrap();
+        assert_eq!(index.live_docs(), [1, 3]);
+        assert!(index.subfield_is_single_valued("city", "city.raw"));
+    }
+
+    #[test]
+    fn stored_subfield_value_matches_writer_projection_and_literal_oracle() {
+        for (sub, analysis, value, expected) in [
+            (json!({"type": "keyword"}), json!({}), "AB", Some("AB")),
+            (json!({"type": "keyword"}), json!({}), "", None),
+            (
+                json!({"type": "keyword", "ignore_above": 5}),
+                json!({}),
+                "ABCDEF",
+                None,
+            ),
+            (
+                json!({"type": "keyword", "ignore_above": 5}),
+                json!({}),
+                "ABCDE",
+                Some("ABCDE"),
+            ),
+            (
+                json!({"type": "keyword", "normalizer": "lower"}),
+                json!({"normalizer": {"lower": {"filter": ["lowercase"]}}}),
+                "AB",
+                Some("ab"),
+            ),
+            (
+                json!({"type": "keyword", "normalizer": "trimmed"}),
+                json!({"normalizer": {"trimmed": {"filter": ["trim"]}}}),
+                "  ",
+                Some(""),
+            ),
+            (
+                json!({"type": "keyword", "normalizer": "folded"}),
+                json!({
+                    "filter": {"keep": {"type": "asciifolding", "preserve_original": true}},
+                    "normalizer": {"folded": {"filter": ["keep"]}}
+                }),
+                "é",
+                Some("e"),
+            ),
+            (json!({"type": "integer"}), json!({}), "42", Some("42")),
+        ] {
+            let mut mapping = city_mapping(sub);
+            mapping.set_analysis(AnalysisSettings::from_analysis_value(&analysis).unwrap());
+            let (_, subfield) = mapping.doc_values_subfield("city.raw").unwrap();
+            let projection = stored_subfield_value(subfield, value, mapping.analysis());
+            assert_eq!(projection.as_deref(), expected, "{value:?}");
+            let analyzed = analyze_document(&[("city".into(), value.into())], &mapping).unwrap();
+            let writer_projection: Vec<_> = analyzed
+                .subfield_values
+                .iter()
+                .map(|(path, projected)| (path.as_str(), projected.as_str()))
+                .collect();
+            assert_eq!(
+                writer_projection,
+                expected
+                    .map(|key| ("city.raw", key))
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+                "{value:?}"
+            );
+        }
     }
 }

@@ -40,7 +40,7 @@ use super::{
     CompositeSourceKind, FieldValueView, OpenSearchError, SearchRequest, SearchResponse,
     SearchScoringContext, SubfieldProjections, TermsKey, MILLIS_PER_DAY,
 };
-use crate::state::{AppState, DocBitSet, DocValueKind, IndexReader};
+use crate::state::{AppState, DocBitSet, DocValueKind, EveryValue, IndexReader};
 
 /// Up to this many matched documents the general path (hydrate + read
 /// `_source`) is cheaper than walking a field's whole column / postings
@@ -385,11 +385,23 @@ pub(super) fn run_doc_values_aggregations(
                 return Ok(None);
             }
             let mut sources: BTreeMap<&str, DocValuesSource> = BTreeMap::new();
+            let mut from_postings = BTreeSet::new();
             for (_, spec) in &request.aggs {
                 for field in agg_fields(spec) {
                     let Some(source) = doc_values_source(&reader, field) else {
                         return Ok(None);
                     };
+                    if source.is_none()
+                        && matches!(spec, AggSpec::Terms { .. } | AggSpec::Cardinality { .. })
+                    {
+                        match reader.every_value(field) {
+                            EveryValue::Column => {}
+                            EveryValue::Postings => {
+                                from_postings.insert(field);
+                            }
+                            EveryValue::Source => return Ok(None),
+                        }
+                    }
                     sources.insert(field, source);
                 }
             }
@@ -405,6 +417,14 @@ pub(super) fn run_doc_values_aggregations(
             // Above the threshold this path runs exactly as on main.
             let all_subfield_columns = sources.values().all(|source| source.is_none());
             if !forced && !all_subfield_columns && matched.count() <= DOC_VALUES_MIN_MATCHED {
+                return Ok(None);
+            }
+
+            if !forced
+                && candidates.is_some()
+                && !from_postings.is_empty()
+                && matched.count() <= DOC_VALUES_MIN_MATCHED
+            {
                 return Ok(None);
             }
 
@@ -465,7 +485,8 @@ pub(super) fn run_doc_values_aggregations(
                     && reader.index_covers_live_documents()
                     && !matched.is_empty()
                     && matched.count() == reader.index_live_doc_count(),
-                walks: FieldWalks::for_request(request),
+                walks: FieldWalks::for_request(request, &from_postings),
+                from_postings,
             };
             let mapping = reader.mapping();
             let mut results: Vec<(String, AggResult)> = Vec::with_capacity(request.aggs.len());
@@ -545,9 +566,9 @@ struct Scope<'m> {
     /// `matched` is every document the index holds (checked against
     /// `IndexReader::index_covers_live_documents` upstream).
     whole_index: bool,
-    /// One walk per field for the whole request (a composite source and a
-    /// `cardinality` on the same field read it once).
+    /// Shared walks for readers that use the same values of a field.
     walks: FieldWalks<'m>,
+    from_postings: BTreeSet<&'m str>,
 }
 
 /// Per-document composite ordinals (ordinal plus one, `0` = no value),
@@ -645,11 +666,13 @@ struct FieldWalks<'r> {
 }
 
 impl<'r> FieldWalks<'r> {
-    fn for_request(request: &'r SearchRequest) -> Self {
+    fn for_request(request: &'r SearchRequest, from_postings: &BTreeSet<&str>) -> Self {
         let mut left: BTreeMap<&'r str, FieldReads> = BTreeMap::new();
         let mut max_kept_ordinals = 0;
         for (_, spec) in &request.aggs {
             match spec {
+                AggSpec::Terms { field, .. } | AggSpec::Cardinality { field }
+                    if from_postings.contains(field.as_str()) => {}
                 AggSpec::Terms { field, .. }
                 | AggSpec::DateHistogram { field, .. }
                 | AggSpec::Cardinality { field } => {
@@ -881,6 +904,21 @@ fn walk_field(
     }))
 }
 
+/// A postings walk for multivalued terms stays independent of the column
+/// walk and its memo, even when a composite reads the same field.
+fn every_value_walk<'s>(
+    reader: &IndexReader<'_>,
+    field: &'s str,
+    source: DocValuesSource,
+    scope: &Scope<'s>,
+) -> Result<Option<FieldWalk>, OpenSearchError> {
+    if scope.from_postings.contains(field) {
+        walk_field(reader, field, Some(DocValueKind::String), scope, false)
+    } else {
+        field_walk(reader, field, source, scope, false)
+    }
+}
+
 fn aggregate<'s>(
     reader: &IndexReader<'_>,
     spec: &'s AggSpec,
@@ -894,7 +932,7 @@ fn aggregate<'s>(
             let Some(source) = sources.get(field.as_str()).copied() else {
                 return Ok(None);
             };
-            let Some(walk) = field_walk(reader, field, source, scope, false)? else {
+            let Some(walk) = every_value_walk(reader, field, source, scope)? else {
                 return Ok(None);
             };
             let mut by_key: BTreeMap<TermsKey, (Value, u64)> = BTreeMap::new();
@@ -941,7 +979,7 @@ fn aggregate<'s>(
             let Some(source) = sources.get(field.as_str()).copied() else {
                 return Ok(None);
             };
-            let Some(walk) = field_walk(reader, field, source, scope, false)? else {
+            let Some(walk) = every_value_walk(reader, field, source, scope)? else {
                 return Ok(None);
             };
             let distinct: BTreeSet<TermsKey> = walk
