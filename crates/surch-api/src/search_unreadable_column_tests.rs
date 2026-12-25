@@ -368,6 +368,9 @@ fn expired_timeout_partial_total() {
     assert_eq!(answer["timed_out"], true, "{answer}");
     let total = json!({"value": 0, "relation": "gte"});
     assert_eq!(answer["hits"]["total"], total, "{answer}");
+    // The fallback computes the aggregations over zero documents.
+    let aggregations = json!({"distinct_nom": {"value": 0}});
+    assert_eq!(answer["aggregations"], aggregations, "{answer}");
 }
 
 /// Decision D3: the general path reads every segment, so it fails even when
