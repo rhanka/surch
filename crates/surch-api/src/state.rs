@@ -16,7 +16,7 @@ use surch_index::{
         batch::{AnalyzedBatch, NOT_INSERTED},
         prefix_layers::PrefixJoin,
         DocumentIndex, MergeError, SegmentPostingsAdvance, SegmentPostingsCursor,
-        SegmentedPostings, SegmentedPostingsError,
+        SegmentedPostings, SegmentedPostingsError, SubfieldColumnReadError,
     },
     fuzzy::DamerauLevenshteinAutomaton,
     mapping::{
@@ -31,7 +31,7 @@ use surch_index::{
 use surch_search::fuzzy::{
     fuzzy_token_plan, select_top_fuzzy_terms, FuzzyQueryConfig, FuzzyTermMatch, ScoredFuzzyTerm,
 };
-use surch_types::execution::{ExecutionContext, Stage};
+use surch_types::execution::{CancelCause, ExecutionContext, Stage};
 use zstd::bulk::{Compressor as ZstdCompressor, Decompressor as ZstdDecompressor};
 
 #[cfg(test)]
@@ -6297,6 +6297,24 @@ pub struct IndexReader<'a> {
     bounded_search: bool,
 }
 
+/// Why a whole-column walk of [`IndexReader::for_each_doc_value`] ended early.
+enum ColumnWalkError {
+    Read(SubfieldColumnReadError),
+    Cancelled(CancelCause),
+}
+
+impl From<SubfieldColumnReadError> for ColumnWalkError {
+    fn from(error: SubfieldColumnReadError) -> Self {
+        Self::Read(error)
+    }
+}
+
+impl From<CancelCause> for ColumnWalkError {
+    fn from(cause: CancelCause) -> Self {
+        Self::Cancelled(cause)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ScoringPostingsSnapshot {
     source_epoch: u64,
@@ -6862,35 +6880,42 @@ impl<'a> IndexReader<'a> {
                         .map_err(|error| crate::search::keyword_column_error(self.index, &error))?;
                     return Ok(found.then_some(values));
                 }
-                let found = self.data.index.for_each_subfield_column(
+                let walked = self.data.index.for_each_subfield_column(
                     field,
                     |start, end| matched.any_in(start, end),
-                    |doc_base, column| {
-                        let codes: Vec<u32> = column
-                            .dict()
-                            .iter()
-                            .take_while(Stage::Aggregation.continuing())
-                            .map(|value| {
-                                *ordinals.entry(value.to_string()).or_insert_with(|| {
-                                    values.push(Value::String(value.to_string()));
-                                    (values.len() - 1) as u32
-                                })
-                            })
-                            .collect();
+                    |doc_base, column| -> Result<(), ColumnWalkError> {
+                        let mut codes: Vec<u32> = Vec::new();
+                        for value in column.dict() {
+                            Stage::Aggregation.at(codes.len())?;
+                            let ordinal = *ordinals.entry(value.to_string()).or_insert_with(|| {
+                                values.push(Value::String(value.to_string()));
+                                (values.len() - 1) as u32
+                            });
+                            codes.push(ordinal);
+                        }
                         for (local, &code) in column.codes().iter().enumerate() {
-                            if Stage::Aggregation.at(local).is_err() {
-                                return;
-                            }
+                            Stage::Aggregation.at(local)?;
                             if code == surch_index::document_index::SubfieldColumn::ABSENT {
                                 continue;
                             }
                             let doc = doc_base + local as u32;
                             if matched.contains(doc) {
-                                visit(doc, codes[code as usize]);
+                                let Some(&ordinal) = codes.get(code as usize) else {
+                                    let field_path = field.to_owned();
+                                    return Err(SubfieldColumnReadError { field_path }.into());
+                                };
+                                visit(doc, ordinal);
                             }
                         }
+                        Ok(())
                     },
                 );
+                let found = walked.map_err(|error| match error {
+                    ColumnWalkError::Read(error) => {
+                        crate::search::keyword_column_error(self.index, &error)
+                    }
+                    ColumnWalkError::Cancelled(cause) => cause.into(),
+                })?;
                 Ok(found.then_some(values))
             }
             Some(kind) => {
@@ -8185,7 +8210,7 @@ impl AppState {
     /// A10 → A12 (Phase 4): per-document stored projection of a
     /// multi-field sub-field, keyed by the public `_id`.
     ///
-    /// Returns `Some(map)` iff `field_path` is a declared multi-field
+    /// Returns `Ok(Some(map))` iff `field_path` is a declared multi-field
     /// sub-field (`parent.sub`) that the write-time fan-out
     /// ([`DocumentIndex::index_subfields`]) materialised — i.e. when
     /// [`DocumentIndex::has_subfield_values`] is `true`. Each entry maps a
@@ -8196,10 +8221,12 @@ impl AppState {
     ///
     /// The query side (`sort` / `agg` on `.raw` / `.norm`) uses this to
     /// read the A10 storage directly instead of re-scanning `_source` via
-    /// `lookup_sort_value` and re-normalising on read. Returns `None` for
+    /// `lookup_sort_value` and re-normalising on read. Returns `Ok(None)` for
     /// top-level fields and for sub-fields with no stored projection
     /// (e.g. an index without an explicit multi-field mapping), so the
-    /// caller transparently falls back to the legacy `_source` alias.
+    /// caller transparently falls back to the legacy `_source` alias. A
+    /// column that cannot be read back, or a code outside its dictionary, is
+    /// an error, never a map with missing documents.
     ///
     /// Computed once per query (one read-lock acquisition) so the sort
     /// comparator and the aggregation loop do not re-take the lock per
@@ -8208,7 +8235,7 @@ impl AppState {
         &self,
         index: &str,
         field_path: &str,
-    ) -> Option<BTreeMap<String, String>> {
+    ) -> Result<Option<BTreeMap<String, String>>, SubfieldColumnReadError> {
         #[cfg(test)]
         SUBFIELD_PROJECTIONS_FOR_TEST.with(|cell| cell.set(cell.get().saturating_add(1)));
         // Lot 1.6: the side-table is populated at write time, but a
@@ -8219,7 +8246,9 @@ impl AppState {
             .store
             .read()
             .expect("in-memory API state lock should not be poisoned");
-        let data = store.indices.get(index)?;
+        let Some(data) = store.indices.get(index) else {
+            return Ok(None);
+        };
         // Plan segments S5c (`docs/paper/design-segments-pic-borne-2026-07-05.md`
         // §S5c): `DocumentIndex::subfield_projection` now owns the
         // "walk every sealed segment, materialize a disk-spilled column,
@@ -8228,14 +8257,16 @@ impl AppState {
         // `subfield_values_maps()` never exposed cross-crate) — this
         // layer only maps the GLOBAL doc_id to the public `_id`, exactly
         // as before.
-        let pairs = data.index.subfield_projection(field_path)?;
+        let Some(pairs) = data.index.subfield_projection(field_path)? else {
+            return Ok(None);
+        };
         let mut projection = BTreeMap::new();
         for (doc_id, value) in pairs {
             if let Some(public_id) = data.uid_for_doc_id(doc_id) {
                 projection.insert(public_id.to_string(), value);
             }
         }
-        Some(projection)
+        Ok(Some(projection))
     }
 
     /// Whether `field_path` is a declared multi-field sub-field with a
@@ -14045,14 +14076,16 @@ mod publication_tests {
             state.ensure_terms_ready("docs");
             let store = state.store.read().unwrap();
             let mut column = Vec::new();
-            store.indices["docs"].index.for_each_subfield_column(
+            let walked = store.indices["docs"].index.for_each_subfield_column(
                 "name.raw",
                 |_, _| true,
                 |doc_base, values| {
                     let dict: Vec<String> = values.dict().iter().map(|v| v.to_string()).collect();
                     column.push((doc_base, dict, values.codes().to_vec()));
+                    Ok::<(), SubfieldColumnReadError>(())
                 },
             );
+            walked.expect("a resident column reads");
             column
         };
         let accepted = column(None);
