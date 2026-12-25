@@ -154,6 +154,9 @@ thread_local! {
     /// matched sets take main's dense layout and small sets the
     /// compact one.
     static DOC_ORDINALS_LAYOUTS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    /// Values ranked by [`source_keys`] on this thread since the last take:
+    /// one per value whose key was built, for each composite source.
+    static RANKED_VALUES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -178,6 +181,13 @@ pub(crate) fn take_whole_index_shortcut_served_for_test() -> u64 {
 #[cfg(test)]
 pub(crate) fn take_doc_ordinal_layouts_for_test() -> (u64, u64) {
     DOC_ORDINALS_LAYOUTS.with(|cell| cell.replace((0, 0)))
+}
+
+/// Test hook: values ranked for composite sources on this thread since the
+/// last call.
+#[cfg(test)]
+pub(crate) fn take_ranked_values_for_test() -> u64 {
+    RANKED_VALUES.with(|cell| cell.replace(0))
 }
 
 fn override_mode() -> Option<bool> {
@@ -1033,6 +1043,8 @@ fn source_keys<'s>(
         ordinal_keys.push(match key {
             None => 0,
             Some((key, shown)) => {
+                #[cfg(test)]
+                RANKED_VALUES.with(|cell| cell.set(cell.get() + 1));
                 let next = keys.len() as u32;
                 let id = *key_ids.entry(key.clone()).or_insert_with(|| {
                     keys.push((key, shown));
@@ -1211,3 +1223,7 @@ fn composite<'s>(
         after,
     )))
 }
+
+#[cfg(test)]
+#[path = "search_doc_values_aggs_tests.rs"]
+mod search_doc_values_aggs_tests;
