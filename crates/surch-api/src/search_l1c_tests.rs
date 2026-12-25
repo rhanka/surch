@@ -3823,3 +3823,220 @@ async fn lot0b_switch_on_records_what_the_off_path_omits() {
     );
     lot0b_assert_no_unknown_path(&scrape);
 }
+
+fn bulk_msm0_body(query: Value) -> Value {
+    json!({
+        "query": query, "sort": [{"_score": "desc"}], "size": 20, "_source": ["NOM"]
+    })
+}
+
+/// Submit 50 identical searches so each item's result can be checked against
+/// the same hand-computed oracle.
+async fn bulk_msm0_batch(router: &axum::Router, query: Value) -> Vec<Value> {
+    let body = bulk_msm0_body(query);
+    let response = send(
+        router,
+        Method::POST,
+        &format!("/{INDEX}/_msearch?max_concurrent_searches=2"),
+        format!("{{}}\n{body}\n").repeat(50),
+    )
+    .await;
+    let items = response["responses"]
+        .as_array()
+        .unwrap_or_else(|| panic!("invalid _msearch response: {response}"));
+    assert_eq!(items.len(), 50);
+    items
+        .iter()
+        .map(|item| {
+            let hits = item["hits"]["hits"]
+                .as_array()
+                .unwrap_or_else(|| panic!("_msearch item did not return hits: {item}"));
+            json!({
+                "total": item["hits"]["total"],
+                "hits": hits.iter().map(|hit| json!([
+                    hit["_id"], hit["_score"], hit["_source"]
+                ])).collect::<Vec<_>>()
+            })
+        })
+        .collect()
+}
+
+/// The paths that serve 50 runs of the same search. They run on this thread
+/// with a local recorder: the process-wide counters also move with the tests
+/// that run at the same time.
+fn bulk_msm0_paths(state: &AppState, query: Value) -> BTreeMap<String, u64> {
+    let request = parse_search_request(&bulk_msm0_body(query).to_string()).expect("valid request");
+    let indices = [INDEX.to_owned()];
+    lot0b_scrape(|| {
+        for _ in 0..50 {
+            run_search(state, &indices, &request);
+        }
+    })
+    .lines()
+    .filter_map(|line| {
+        let (path, count) = line
+            .strip_prefix("surch_search_path_total{path=\"")?
+            .split_once("\"} ")?;
+        Some((path.to_owned(), count.parse().expect("path counter")))
+    })
+    .collect()
+}
+
+fn bulk_msm0_matches(item: &Value, expected: &[(&str, &str, f64)], ordered: bool) -> bool {
+    let hits = item["hits"].as_array().expect("observed hits");
+    if item["total"] != json!({"value": expected.len(), "relation": "eq"})
+        || hits.len() != expected.len()
+    {
+        return false;
+    }
+    let mut hits: Vec<_> = hits.iter().collect();
+    if !ordered {
+        hits.sort_by_key(|hit| hit[0].as_str());
+    }
+    hits.iter().zip(expected).all(|(hit, (id, name, score))| {
+        hit[0] == *id
+            && (score.is_nan()
+                || hit[1]
+                    .as_f64()
+                    .is_some_and(|actual| (actual - score).abs() < 1e-6))
+            && hit[2] == json!({"NOM": name})
+    })
+}
+
+fn bulk_msm0_log(label: &str, expected: &[(&str, &str, f64)], items: &[Value]) {
+    let mut counts = BTreeMap::new();
+    for item in items {
+        *counts.entry(item.to_string()).or_insert(0) += 1;
+    }
+    println!(
+        "bulk_msm0 {label} expected_total={} expected_hits={expected:?} observed_counts={counts:?}",
+        expected.len()
+    );
+}
+
+#[tokio::test]
+async fn bulk_msm0_matchid_oracle_and_neighbors() {
+    let docs = [
+        ("a", "zalfune", "vespique"),
+        ("b", "vorlume", "vespique"),
+        ("c", "nerfale", "tulvane"),
+    ]
+    .map(|(id, name, given)| (id.to_owned(), json!({"NOM": name, "PRENOM": given})));
+    let state = build(Layout::SingleRam, &docs, &[]).await;
+    let router = app_router_with_state(AppRouterState {
+        app: state.clone(),
+        ..Default::default()
+    });
+    let name_match = json!({"match": {"NOM": "zalfune"}});
+    // Lucene BM25 with three one-token documents and df=tf=1. At average
+    // field length, the TF multiplier is 1/(1+k1). ES 8.6.1 scores with
+    // `LegacyBM25Similarity` (LegacyBM25Similarity.java:66-67), whose boost
+    // is (1+k1): both factors cancel and the idf remains.
+    let bm25 = (1.0_f64 + 2.5 / 1.5).ln();
+    let name_only = [("a", "zalfune", bm25)];
+    // `match_all` matches the three documents. It adds 1 to each score as a
+    // `must` clause and nothing as a `filter` clause.
+    let required = json!({"match_all": {}});
+    let mut green_failures = Vec::new();
+    for (kind, base) in [("must", 1.0), ("filter", 0.0)] {
+        for threshold in [Some(0), None, Some(1)] {
+            let label = format!("neighbor {kind} threshold={threshold:?}");
+            let mut query = json!({"bool": { (kind): [required], "should": [name_match] }});
+            if let Some(threshold) = threshold {
+                query["bool"]["minimum_should_match"] = json!(threshold);
+            }
+            let expected = [
+                ("a", "zalfune", base + bm25),
+                ("b", "vorlume", base),
+                ("c", "nerfale", base),
+            ];
+            let expected = &expected[..if threshold == Some(1) { 1 } else { 3 }];
+            let items = bulk_msm0_batch(&router, query).await;
+            bulk_msm0_log(&label, expected, &items);
+            if !items
+                .iter()
+                .all(|item| bulk_msm0_matches(item, expected, true))
+            {
+                green_failures.push(label);
+            }
+        }
+    }
+    let empty = json!({"bool": {"should": []}});
+    // The empty-bool witness only requires all documents to match.
+    let all = [
+        ("a", "zalfune", f64::NAN),
+        ("b", "vorlume", f64::NAN),
+        ("c", "nerfale", f64::NAN),
+    ];
+    for (label, query, expected, ordered) in [
+        (
+            "neighbor implicit should",
+            json!({"bool": {"should": [name_match]}}),
+            &name_only[..],
+            true,
+        ),
+        ("neighbor empty bool", empty.clone(), &all[..], false),
+    ] {
+        let items = bulk_msm0_batch(&router, query).await;
+        bulk_msm0_log(label, expected, &items);
+        if !items
+            .iter()
+            .all(|item| bulk_msm0_matches(item, expected, ordered))
+        {
+            green_failures.push(label.to_owned());
+        }
+    }
+    println!("bulk_msm0 neighbor_failures={green_failures:?}");
+
+    let mut red_failures = Vec::new();
+    for (label, wrap) in [("GROUPE", 0), ("BLOC", 1), ("forme complète", 2)] {
+        let query = |threshold| {
+            let group =
+                json!({"bool": {"minimum_should_match": threshold, "should": [name_match]}});
+            if wrap == 0 {
+                return group;
+            }
+            let block = json!({"bool": {"minimum_should_match": 1, "should": [group]}});
+            if wrap == 1 {
+                return block;
+            }
+            json!({"bool": {"must": [{"function_score": {
+                "query": {"bool": {"must": [block, empty]}}
+            }}]}})
+        };
+        // ES compiles the empty bool to a scoring MatchAllDocsQuery in
+        // the inner must. The unconfigured function_score keeps that sum.
+        let expected = [("a", "zalfune", bm25 + if wrap == 2 { 1.0 } else { 0.0 })];
+        let items = bulk_msm0_batch(&router, query(0)).await;
+        let routes = bulk_msm0_paths(&state, query(0));
+        bulk_msm0_log(&format!("{label} seuil=0"), &expected, &items);
+        println!("bulk_msm0 {label} seuil=0 routes={routes:?}");
+        if !items
+            .iter()
+            .all(|item| bulk_msm0_matches(item, &expected, true))
+        {
+            println!("bulk_msm0 RED_ORACLE {label}");
+            red_failures.push(format!("{label}: oracle"));
+        }
+        if routes.values().sum::<u64>() != 50 || routes.contains_key("general") {
+            println!("bulk_msm0 ROUTE_MISMATCH {label} {routes:?}");
+            red_failures.push(format!("{label}: routage"));
+        }
+
+        let threshold_one = bulk_msm0_batch(&router, query(1)).await;
+        bulk_msm0_log(&format!("{label} seuil=1"), &expected, &threshold_one);
+        if !threshold_one
+            .iter()
+            .all(|item| bulk_msm0_matches(item, &expected, true))
+        {
+            green_failures.push(format!("{label}: témoin seuil 1"));
+        }
+        if items != threshold_one {
+            red_failures.push(format!("{label}: écart avec seuil 1"));
+        }
+    }
+    assert!(
+        green_failures.is_empty() && red_failures.is_empty(),
+        "témoins en échec: {green_failures:?} ; écarts seuil 0: {red_failures:?}"
+    );
+}
