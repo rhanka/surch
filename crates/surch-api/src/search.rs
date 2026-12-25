@@ -6245,7 +6245,7 @@ struct FieldSortRanked {
 /// id-ascending. `max_score` is `null`, `_score` and `sort` are written by
 /// the same rules as `paginate_hits`.
 /// The ES-shaped 500 of a stored keyword column that cannot be read
-/// back (bounded readers only): a query-phase shard failure, never a
+/// back (bounded and whole-column readers): a query-phase shard failure, never a
 /// partial 200 with silently emptied sort keys.
 pub(crate) fn keyword_column_error(
     index: &str,
