@@ -8464,6 +8464,94 @@ mod tests {
         assert_eq!(index.subfield_projection("NOM.raw"), Some(BTreeMap::new()));
     }
 
+    /// Two documents per segment, one distinct `NOM.raw` each. The caller
+    /// holds `OwnFiles`, so each segment has its own column file.
+    fn spilled_nom_segments(segments: u32) -> DocumentIndex {
+        let mapping = nom_multi_field_mapping();
+        let mut index = DocumentIndex::new();
+        index.set_flush_budget_bytes_override(Some(1));
+        index.set_merge_fanin_override(0);
+        index.set_postings_disk_enabled(true);
+        for segment in 0..segments {
+            for doc_id in [2 * segment, 2 * segment + 1] {
+                let nom = format!("Name{doc_id}");
+                index
+                    .add_documents_with_mapping_deferred([(doc_id, [("NOM", nom)])], &mapping)
+                    .expect("doc indexes");
+            }
+            index.maybe_flush_by_budget().expect("segment seals");
+        }
+        index.materialize_terms_and_finalize_postings().unwrap();
+        index
+    }
+
+    fn names(ids: [u32; 2]) -> Vec<String> {
+        ids.map(|id| format!("name{id}")).to_vec()
+    }
+
+    /// Really cut the column file of one segment to 4 bytes.
+    fn truncate_nom_column(index: &DocumentIndex, position: usize) {
+        let segment = &index.segments[position];
+        let column = &segment.subfield_values["NOM.raw"];
+        assert!(column.disk.is_some(), "the column must be spilled");
+        let store = segment.subfield_segment.as_ref().expect("column store");
+        let path = store.test_path().expect("a file of its own");
+        assert!(store.test_truncate(4));
+        let length = std::fs::metadata(path).expect("file metadata").len();
+        assert_eq!(length, 4, "the file itself must be cut");
+    }
+
+    /// What the whole-column walk visits: `(doc_base, values)` per segment.
+    fn walked_nom_columns(index: &DocumentIndex) -> Vec<(u32, Vec<String>)> {
+        let mut visited = Vec::new();
+        let found = index.for_each_subfield_column(
+            "NOM.raw",
+            |_, _| true,
+            |doc_base, column| {
+                let values = column.iter().map(|(_, value)| value.to_owned());
+                visited.push((doc_base, values.collect()));
+            },
+        );
+        assert!(found, "the column is declared");
+        visited
+    }
+
+    /// F17 P0.1 reproduction: both whole-column readers hand out an EMPTY
+    /// column, without an error, when its file is truncated. The fallible
+    /// reader sees the same damage.
+    #[test]
+    fn whole_column_readers_hide_a_truncated_column_in_one_segment() {
+        let _own_files = crate::spill::own_files::OwnFiles::new();
+        let index = spilled_nom_segments(1);
+        assert_eq!(walked_nom_columns(&index), [(0, names([0, 1]))]);
+
+        truncate_nom_column(&index, 0);
+        let checked = index.subfield_values_for_ids("NOM.raw", &[0]);
+        assert!(checked.is_err(), "the fallible reader sees the damage");
+        assert_eq!(walked_nom_columns(&index), [(0, Vec::new())]);
+        assert_eq!(index.subfield_projection("NOM.raw"), Some(BTreeMap::new()));
+    }
+
+    /// F17 P0.1 reproduction: with the middle segment of three truncated,
+    /// both whole-column readers keep the other two and drop its documents
+    /// without an error.
+    #[test]
+    fn whole_column_readers_hide_a_truncated_column_in_the_middle_segment() {
+        let _own_files = crate::spill::own_files::OwnFiles::new();
+        let index = spilled_nom_segments(3);
+        let healthy = [(0, names([0, 1])), (2, names([2, 3])), (4, names([4, 5]))];
+        assert_eq!(walked_nom_columns(&index), healthy);
+
+        truncate_nom_column(&index, 1);
+        let checked = index.subfield_values_for_ids("NOM.raw", &[2]);
+        assert!(checked.is_err(), "the fallible reader sees the damage");
+        let damaged = [(0, names([0, 1])), (2, Vec::new()), (4, names([4, 5]))];
+        assert_eq!(walked_nom_columns(&index), damaged);
+        let survivors = [0, 1, 4, 5].map(|id| (id, format!("name{id}")));
+        let projection = index.subfield_projection("NOM.raw");
+        assert_eq!(projection, Some(BTreeMap::from(survivors)));
+    }
+
     /// PR #32 round 3: the selective readers cross the streaming
     /// 8 192-id block and the 16 384-code block boundaries inside one
     /// large segment: sparse ids straddling the code-block boundary
