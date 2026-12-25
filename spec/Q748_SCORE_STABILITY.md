@@ -15,25 +15,30 @@ Elasticsearch was started eight times on the same local index of 2,000,000
 documents, with the request cache off. q748 and q869 are two real matchID
 queries. Their text is not published here.
 
-| Start | Document 90762, q748 | Document 1923957, q869 |
-|---:|---:|---:|
-| 1 | 22.228065 | 34.640182 |
-| 2 | 20.269604 | 25.591763 |
-| 3 | 20.56726 | 15.782718 |
-| 4 | 20.269604 | 15.782718 |
-| 5 | 20.56726 | 34.640182 |
-| 6 | 22.228065 | 34.640182 |
-| 7 | 20.269604 | 15.782718 |
-| 8 | 20.269604 | 25.591763 |
+**The identifiers, scores and totals below are invented.** They only show the
+shape of the finding: which starts agree, and how many different scores were
+seen. The measured values stay in the unpublished matchID files listed under
+"Sources".
 
-- Document 90762: 22.228065 twice, 20.269604 four times, 20.56726 twice.
-- Document 1923957: 34.640182 three times, 25.591763 twice, 15.782718 three
-  times.
-- The totals do not change: q748 = 12385 and q869 = 18108 on every start.
+| Start | Document `example-a`, q748 | Document `example-b`, q869 |
+|---:|---:|---:|
+| 1 | 3.0 | 6.0 |
+| 2 | 1.0 | 5.0 |
+| 3 | 2.0 | 4.0 |
+| 4 | 1.0 | 4.0 |
+| 5 | 2.0 | 6.0 |
+| 6 | 3.0 | 6.0 |
+| 7 | 1.0 | 4.0 |
+| 8 | 1.0 | 5.0 |
+
+- Document `example-a`: 3.0 twice, 1.0 four times, 2.0 twice.
+- Document `example-b`: 6.0 three times, 5.0 twice, 4.0 three times.
+- The totals do not change from one start to the next (for example q748 = 100
+  and q869 = 200 on every start).
 - In the `explain` trees of these starts, the document frequency `n` is the
   only input that changes.
-- In the recorded Surch replay (`replay-surch.json`), document 90762 scores
-  22.228065. This is the Elasticsearch score of starts 1 and 6.
+- In the recorded Surch replay (`replay-surch.json`), document `example-a` has
+  the score that Elasticsearch gives on starts 1 and 6 (3.0 here).
 
 ## Sources
 
@@ -85,7 +90,7 @@ One difference, a dead server or a read error fails the job.
   It does not prove that every score gap is harmless. Gaps are still counted
   and classified in every comparison.
 - Eight starts may not show every score that Elasticsearch can give.
-- The Surch score of document 1923957 is not covered: the document is outside
+- The Surch score of document `example-b` is not covered: the document is outside
   the 10 hits recorded for q869 (`replay1000-surch.json`).
 - The CI test checks Surch against itself, with one binary, one index and a
   synthetic fixture. It does not run Elasticsearch, does not index the
