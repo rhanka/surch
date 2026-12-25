@@ -1708,3 +1708,110 @@ async fn recovery_async_integrity_failure_is_queryable() {
     }
     panic!("background failure unavailable");
 }
+
+#[tokio::test]
+async fn f16_multivalued_terms_survive_physical_snapshot_restore_and_alias() {
+    let root = TestDir::new("f16");
+    let repo = root.sub("repo");
+    let source_dir = root.sub("source");
+    let (source, app) = open(&source_dir);
+    must(
+        &source,
+        Method::PUT,
+        "/deces",
+        json!({"mappings": {"properties": {
+            "city": {"type": "text", "fields": {"raw": {"type": "keyword"}}}
+        }}}),
+    )
+    .await;
+    app.set_postings_disk_enabled("deces", true);
+    app.set_flush_budget_bytes_override("deces", Some(1));
+    app.set_merge_fanin_override("deces", 0);
+    for (id, value) in [json!(["C", "B"]), json!(["A", "B", "A"]), json!("A")]
+        .into_iter()
+        .enumerate()
+    {
+        bulk(
+            &source,
+            format!(
+                "{{\"index\":{{\"_index\":\"deces\",\"_id\":\"{id}\"}}}}\n{}\n",
+                json!({"city": value})
+            ),
+        )
+        .await;
+    }
+    must(&source, Method::POST, "/deces/_refresh", Value::Null).await;
+    assert!(app.index_segment_count("deces") >= 3);
+
+    async fn assert_counts(router: &Router, index_or_alias: &str) {
+        for size in [250, 10_000] {
+            let result = must(
+                router,
+                Method::POST,
+                &format!("/{index_or_alias}/_search"),
+                json!({"size": 0, "aggs": {"cities": {"terms": {"field": "city.raw", "size": size}}}}),
+            )
+            .await;
+            assert_eq!(result["timed_out"], false);
+            assert_eq!(result["aggregations"]["cities"]["sum_other_doc_count"], 0);
+            assert_eq!(
+                result["aggregations"]["cities"]["buckets"],
+                json!([
+                    {"key": "A", "doc_count": 2},
+                    {"key": "B", "doc_count": 2},
+                    {"key": "C", "doc_count": 1}
+                ])
+            );
+        }
+    }
+    assert_counts(&source, "deces").await;
+    must(
+        &source,
+        Method::PUT,
+        "/_snapshot/f16",
+        fs_repo_body(&repo, false),
+    )
+    .await;
+    let snapshot = must(
+        &source,
+        Method::PUT,
+        "/_snapshot/f16/cities?wait_for_completion=true",
+        json!({"indices": "deces", "include_global_state": false}),
+    )
+    .await;
+    assert_eq!(snapshot["snapshot"]["state"], "SUCCESS");
+    assert_eq!(snapshot["snapshot"]["surch"]["format"], "segments-v2");
+    assert!(files_under(&source_dir)
+        .iter()
+        .any(|path| path.extension().is_some_and(|ext| ext == "pst")));
+    drop(source);
+    drop(app);
+
+    let (target, restored_app) = open(&root.sub("target"));
+    must(
+        &target,
+        Method::PUT,
+        "/_snapshot/f16",
+        fs_repo_body(&repo, true),
+    )
+    .await;
+    let restored = must(
+        &target,
+        Method::POST,
+        "/_snapshot/f16/cities/_restore?wait_for_completion=true",
+        job_restore_body("deces-restored"),
+    )
+    .await;
+    assert_eq!(restored["snapshot"]["indices"], json!(["deces-restored"]));
+    assert_eq!(restored["snapshot"]["shards"]["failed"], 0);
+    assert!(restored_app.index_segment_count("deces-restored") >= 3);
+    assert_eq!(restored_app.index_terms_build_count("deces-restored"), 0);
+    must(
+        &target,
+        Method::POST,
+        "/_aliases",
+        json!({"actions": [{"add": {"index": "deces-restored", "alias": "deces"}}]}),
+    )
+    .await;
+    assert_counts(&target, "deces").await;
+}
