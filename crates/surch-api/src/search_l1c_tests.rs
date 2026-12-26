@@ -4412,7 +4412,7 @@ async fn f16_postings_threshold_for_filtered_and_whole_index_requests() {
             let state = build(Layout::SingleRam, &docs, &[]).await;
             for mode in [None, Some(true), Some(false)] {
                 let (response, served) = f16_search(&state, &indices, &request, mode);
-                let expected_served = mode.unwrap_or(!filtered || matched > 2_048);
+                let expected_served = mode.unwrap_or(true);
                 assert_eq!(
                     served,
                     usize::from(expected_served),
@@ -4804,4 +4804,69 @@ async fn f16_pre_l7_value_kinds_survive_commit_merge_and_reopen() {
         assert_eq!(response["hits"]["total"]["value"], 2);
         f16_assert_counts(&response, &[("  ", 1), ("lyon", 1), ("paris", 1)]);
     }
+}
+
+fn f16_measured(state: &AppState, request: &super::SearchRequest) -> (Value, usize, u64) {
+    use surch_index::postings::PostingsDecodeWork;
+
+    let indices = [INDEX.to_owned()];
+    let ((response, served), work) =
+        PostingsDecodeWork::measure(|| f16_search(state, &indices, request, None));
+    (response, served, work.postings)
+}
+
+/// One group of documents per size, selected by a filter. The second request
+/// on the city must decode no more postings than one on a single-valued field.
+async fn f16_check_filtered_route(sizes: &[usize]) {
+    let mut docs = Vec::new();
+    for &size in sizes {
+        for n in 0..size {
+            let cities = if n % 2 == 0 {
+                json!(["A", "B", "A"])
+            } else {
+                json!(["C", "B"])
+            };
+            let name = format!("g{size}");
+            let source = json!({"NOM": name, "PRENOM": "JEAN", "COMMUNE_NAISSANCE": cities});
+            docs.push((format!("g{size}-{n}"), source));
+        }
+    }
+    for layout in [Layout::SingleRam, Layout::DiskMultiSegment] {
+        let state = build(layout, &docs, &[]).await;
+        for &size in sizes {
+            let request = |field: &str| {
+                let mut body = f16_aggs(field, 10);
+                body["query"] = json!({"term": {"NOM.raw": format!("g{size}")}});
+                parse_search_request(&body.to_string()).unwrap()
+            };
+            let (_, _, baseline) = f16_measured(&state, &request("PRENOM.raw"));
+            let count = size as u64;
+            let mut expected = vec![("a", count.div_ceil(2)), ("b", count)];
+            if count > 1 {
+                expected.push(("c", count / 2));
+            }
+            for repeated in [false, true] {
+                let label = format!("{layout:?} {size} repeated={repeated}");
+                let (response, served, decoded) =
+                    f16_measured(&state, &request("COMMUNE_NAISSANCE.raw"));
+                assert_eq!(served, 1, "{label}");
+                assert_eq!(response["hits"]["total"]["value"], count, "{label}");
+                f16_assert_counts(&response, &expected);
+                assert!(
+                    !repeated || decoded <= baseline,
+                    "{label}: {decoded} > {baseline}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn f16_small_filtered_requests_are_served_from_lists() {
+    f16_check_filtered_route(&[1, 2, 1_980, 2_047, 2_048]).await;
+}
+
+#[tokio::test]
+async fn f16_large_filtered_requests_are_served_from_lists() {
+    f16_check_filtered_route(&[2_049, 4_096]).await;
 }
