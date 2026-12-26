@@ -17,6 +17,7 @@ use surch_index::{
         prefix_layers::PrefixJoin,
         stored_subfield_value, DocumentIndex, MergeError, SegmentPostingsAdvance,
         SegmentPostingsCursor, SegmentedPostings, SegmentedPostingsError, SubfieldColumnReadError,
+        SubfieldExtrasError, SubfieldLists,
     },
     fuzzy::DamerauLevenshteinAutomaton,
     mapping::{
@@ -6825,6 +6826,71 @@ impl<'a> IndexReader<'a> {
             return EveryValue::Column;
         }
         EveryValue::Postings
+    }
+
+    pub(crate) fn subfield_lists_servable(
+        &self,
+        field: &str,
+        matched: &DocBitSet,
+        max_build_docs: u32,
+    ) -> bool {
+        self.data.index.subfield_lists_servable(
+            field,
+            |start, end| matched.count_in(start, end),
+            max_build_docs,
+        )
+    }
+
+    /// What counts `field` over `matched` without `_source` and without
+    /// walking its postings, or `None`.
+    pub(crate) fn subfield_lists(
+        &self,
+        field: &str,
+        matched: &DocBitSet,
+        max_build_docs: u32,
+    ) -> Result<Option<SubfieldLists<'a>>, crate::OpenSearchError> {
+        #[cfg(test)]
+        if consume_term_read_error_injection_for_field(field) {
+            return Err(self.lists_error(
+                field,
+                SubfieldExtrasError::Postings {
+                    term: String::new(),
+                    cause: PostingsReadError::Io,
+                },
+            ));
+        }
+        let index: &'a DocumentIndex = &self.data.index;
+        let count_in = |start, end| matched.count_in(start, end);
+        index
+            .subfield_lists(field, count_in, max_build_docs)
+            .map_err(|error| self.lists_error(field, error))
+    }
+
+    pub(crate) fn listed_value_counts(
+        &self,
+        field: &str,
+        lists: &SubfieldLists<'_>,
+        matched: &DocBitSet,
+    ) -> Result<Vec<(String, u64)>, crate::OpenSearchError> {
+        lists
+            .count(
+                matched.iter(),
+                |id| matched.contains(id),
+                |start, end| matched.count_in(start, end),
+            )
+            .map_err(|error| self.lists_error(field, error))
+    }
+
+    fn lists_error(&self, field: &str, error: SubfieldExtrasError) -> crate::OpenSearchError {
+        match error {
+            SubfieldExtrasError::Column(error) => {
+                crate::search::keyword_column_error(self.index, &error)
+            }
+            SubfieldExtrasError::Postings { term, cause } => {
+                crate::search::term_read_error(self.index, field, &term, cause)
+            }
+            SubfieldExtrasError::Cancelled(cause) => cause.into(),
+        }
     }
 
     /// MVP L1c: how the values of the top-level field `field` rebuild from

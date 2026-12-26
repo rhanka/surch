@@ -304,6 +304,9 @@ mod range_ordinal;
 #[cfg(test)]
 mod range_ordinal_tests;
 mod segment_list;
+mod subfield_extras;
+#[cfg(test)]
+mod subfield_extras_tests;
 pub use persist::{
     set_prefix_cache_override, PersistedSegment, SegmentPersistCache, SegmentSync, SyncedSegments,
     SEGMENT_FORMAT_VERSION,
@@ -311,6 +314,8 @@ pub use persist::{
 use range_ordinal::OrdinalSlot;
 pub use range_ordinal::{RangeOrdinalBounds, RangeOrdinalMap};
 use segment_list::SegmentList;
+use subfield_extras::ExtrasSlot;
+pub use subfield_extras::{SubfieldExtrasError, SubfieldLists};
 
 /// Memory lot M3: a prefix posting borrowed from the heap, or shared with
 /// the read cache of postings left on disk (never copied per lookup).
@@ -1231,6 +1236,33 @@ struct Segment {
 }
 
 impl Segment {
+    /// One segment of [`DocumentIndex::visit_term_doc_ids_checked`], dead
+    /// documents included.
+    fn visit_term_doc_ids_checked(
+        &self,
+        field: &str,
+        term: &str,
+        mut emit: impl FnMut(&[u32]),
+    ) -> core::result::Result<(), PostingsReadError> {
+        if self.terms.disk_backed() {
+            return self.terms.visit_term_doc_ids_checked(field, term, emit);
+        }
+        let Some(list) = self.terms.postings_with_block_metas_checked(field, term)? else {
+            return Ok(());
+        };
+        for (i, chunk) in list.doc_ids().chunks(4096).enumerate() {
+            if i > 0 {
+                surch_types::execution::Stage::Decode
+                    .check()
+                    .map_err(|_| PostingsReadError::Cancelled)?;
+            }
+            emit(chunk);
+        }
+        Ok(())
+    }
+}
+
+impl Segment {
     /// Plan segments S5c (`docs/paper/design-segments-pic-borne-2026-07-05.md`
     /// §S5c): finalize (clear write-time interning, matches every other
     /// sealed segment's contract) and, best-effort, disk-back every column
@@ -1345,6 +1377,8 @@ pub struct SubfieldColumn {
     /// [`range_ordinal`](self::range_ordinal). Shared with clones (a
     /// request snapshot reuses the map instead of rebuilding it).
     ordinal: OrdinalSlot,
+    /// Extra values held in the sealed segment's postings.
+    extras: ExtrasSlot,
 }
 
 /// Plan segments S5c: `pread` descriptor for one disk-spilled
@@ -1458,7 +1492,8 @@ fn count_whole_dict_read() {
 /// size plus the distinct values of the requested documents, never by
 /// the segment size. PR #32 round 3: this reader serves the SMALL
 /// matched-set path only (callers gate on at most 2 048 ids); large
-/// sets keep the whole-column readers below, exactly as on main. A
+/// sets keep the whole-column readers below. [`SubfieldLists`] also uses
+/// it at any selection size. A
 /// code outside the dictionary (corrupt column) is a
 /// [`SubfieldColumnReadError`], never a missing value: `ABSENT` stays
 /// strictly distinct from an invalid code.
@@ -2018,6 +2053,7 @@ impl SubfieldColumn {
             intern_index: HashMap::new(),
             disk: None,
             ordinal: OrdinalSlot::default(),
+            extras: ExtrasSlot::default(),
         })
     }
 
@@ -2063,7 +2099,12 @@ impl SubfieldColumn {
         } else {
             0
         };
-        dict_bytes + codes_bytes + intern_bytes + disk_descriptor_bytes + self.ordinal_map_bytes()
+        dict_bytes
+            + codes_bytes
+            + intern_bytes
+            + disk_descriptor_bytes
+            + self.ordinal_map_bytes()
+            + self.extras_bytes()
     }
 }
 
@@ -4549,7 +4590,7 @@ impl DocumentIndex {
         let mut live_buf = Vec::new();
         for (seg_idx, segment) in self.segments.iter().enumerate() {
             let filter = self.has_tombstones.then(|| self.live_filter(seg_idx));
-            let mut emit = |block: &[u32]| {
+            segment.visit_term_doc_ids_checked(field, term, |block| {
                 if let Some(filter) = filter {
                     live_buf.clear();
                     live_buf.extend(block.iter().copied().filter(|&id| filter.is_live(id)));
@@ -4559,24 +4600,7 @@ impl DocumentIndex {
                 } else {
                     visitor(block);
                 }
-            };
-            if segment.terms.disk_backed() {
-                segment
-                    .terms
-                    .visit_term_doc_ids_checked(field, term, &mut emit)?;
-            } else if let Some(list) = segment
-                .terms
-                .postings_with_block_metas_checked(field, term)?
-            {
-                for (i, chunk) in list.doc_ids().chunks(4096).enumerate() {
-                    if i > 0 {
-                        surch_types::execution::Stage::Decode
-                            .check()
-                            .map_err(|_| PostingsReadError::Cancelled)?;
-                    }
-                    emit(chunk);
-                }
-            }
+            })?;
         }
         Ok(())
     }
@@ -5190,6 +5214,7 @@ impl DocumentIndex {
                     intern_index: HashMap::new(),
                     disk: None,
                     ordinal: OrdinalSlot::default(),
+                    extras: ExtrasSlot::default(),
                 },
                 Cow::Owned(owned) => owned,
             };
@@ -5857,6 +5882,7 @@ fn merge_subfield_column_streamed(
             codes_len,
         }),
         ordinal: OrdinalSlot::default(),
+        extras: ExtrasSlot::default(),
     })
 }
 
