@@ -4870,3 +4870,317 @@ async fn f16_small_filtered_requests_are_served_from_lists() {
 async fn f16_large_filtered_requests_are_served_from_lists() {
     f16_check_filtered_route(&[2_049, 4_096]).await;
 }
+
+fn f16_filtered_aggs(field: &str, name: &str, size: usize) -> Value {
+    let mut body = f16_aggs(field, size);
+    body["query"] = json!({"term": {"NOM.raw": name}});
+    body
+}
+
+#[tokio::test]
+async fn f16_lists_match_a_recount_on_every_layout() {
+    use super::doc_values_aggs::set_list_build_max_docs_for_test;
+
+    let mut city_terms = vec![
+        ("Paris".to_owned(), "paris".to_owned()),
+        ("Saint-Étienne".to_owned(), "saint etienne".to_owned()),
+        ("SAINT ETIENNE".to_owned(), "saint etienne".to_owned()),
+        ("--".to_owned(), "  ".to_owned()),
+    ];
+    city_terms.extend((0..40).map(|n| (format!("VILLE {n}"), format!("ville {n}"))));
+    let normalized: BTreeMap<_, _> = city_terms
+        .iter()
+        .map(|(city, term)| (city.as_str(), term.as_str()))
+        .collect();
+    let group = |n| match n {
+        0..499 => "small",
+        499..2_999 => "large",
+        _ => "one",
+    };
+    let mut seed = 0x11c0_2026_1115_0001_u64;
+    let docs: Vec<_> = (0..3_000)
+        .map(|n| {
+            let mut source = json!({"NOM": group(n)});
+            if n % 5 == 0 {
+                match n / 5 % 3 {
+                    0 => source["COMMUNE_NAISSANCE"] = Value::Null,
+                    1 => source["COMMUNE_NAISSANCE"] = json!([]),
+                    _ => {}
+                }
+            } else {
+                let cities: Vec<_> = (0..n % 5)
+                    .map(|at| {
+                        if at != 2 {
+                            seed ^= seed << 13;
+                            seed ^= seed >> 7;
+                            seed ^= seed << 17;
+                        }
+                        &city_terms[seed as usize % city_terms.len()].0
+                    })
+                    .collect();
+                source["COMMUNE_NAISSANCE"] = json!(cities);
+            }
+            (format!("d{n:05}"), source)
+        })
+        .collect();
+
+    let indices = [INDEX.to_owned()];
+    let check = |state: &AppState, live: &BTreeMap<String, Value>, stage| {
+        for name in ["small", "large", "one"] {
+            let mut expected = BTreeMap::new();
+            let mut total = 0;
+            for source in live.values().filter(|source| source["NOM"] == name) {
+                total += 1;
+                if let Some(cities) = source["COMMUNE_NAISSANCE"].as_array() {
+                    let unique: std::collections::BTreeSet<_> = cities
+                        .iter()
+                        .map(|city| normalized[city.as_str().unwrap()])
+                        .collect();
+                    for city in unique {
+                        *expected.entry(city).or_insert(0) += 1;
+                    }
+                }
+            }
+            // General at limit 0 for small selections, postings at limit 0
+            // for wide selections, then warm the lists in automatic mode.
+            let (limit, mode, served) = match stage {
+                0 => (Some(0), None, usize::from(total > 2_048)),
+                1 => (Some(0), Some(true), 1),
+                _ => (None, None, 1),
+            };
+            let req =
+                parse_search_request(&f16_filtered_aggs(F16_RAW, name, 100).to_string()).unwrap();
+            set_list_build_max_docs_for_test(limit);
+            let (response, actual_served) = f16_search(state, &indices, &req, mode);
+            set_list_build_max_docs_for_test(None);
+            assert_eq!(actual_served, served, "{name}, stage {stage}");
+            assert_eq!(response["hits"]["total"]["value"], total);
+            f16_assert_counts(&response, &expected.into_iter().collect::<Vec<_>>());
+        }
+    };
+
+    for layout in LAYOUTS {
+        let state = build(layout, &docs, &[]).await;
+        let mut live: BTreeMap<_, _> = docs.iter().cloned().collect();
+        if matches!(
+            layout,
+            Layout::SingleRamWithDeletes | Layout::DiskBackedWithDeletes
+        ) {
+            for id in ["d00000", "d00001", "d00017", "d00100", "d00333"] {
+                live.remove(id);
+            }
+        }
+        for stage in 0..=2 {
+            check(&state, &live, stage);
+        }
+        let router = app_router_with_state(AppRouterState {
+            app: state.clone(),
+            ..Default::default()
+        });
+        let mut ndjson = String::new();
+        for n in 490..510 {
+            let id = format!("d{n:05}");
+            let source = json!({"NOM": group(n), "COMMUNE_NAISSANCE": ["--", "Paris", "Paris"]});
+            ndjson.push_str(&format!("{{\"index\":{{\"_id\":\"{id}\"}}}}\n{source}\n"));
+            live.insert(id, source);
+        }
+        for n in 510..530 {
+            let id = format!("d{n:05}");
+            ndjson.push_str(&format!("{{\"delete\":{{\"_id\":\"{id}\"}}}}\n"));
+            live.remove(&id);
+        }
+        let response = send(&router, Method::POST, &format!("/{INDEX}/_bulk"), ndjson).await;
+        assert_eq!(response["errors"], false);
+        send(
+            &router,
+            Method::POST,
+            &format!("/{INDEX}/_refresh"),
+            String::new(),
+        )
+        .await;
+        check(&state, &live, 3);
+    }
+}
+
+#[tokio::test]
+async fn f16_cancelled_requests_store_no_partial_list() {
+    use surch_types::execution::{test_checkpoints, CancelCause, ExecutionContext, Stage};
+
+    let indices = [INDEX.to_owned()];
+    let request =
+        parse_search_request(&f16_filtered_aggs(F16_RAW, "dupont", 10).to_string()).unwrap();
+    for cause in [CancelCause::ClientDisconnected, CancelCause::QueryTimeout] {
+        for checkpoint in 1.. {
+            let state = build(Layout::DiskMultiSegment, &f16_city_docs(), &[]).await;
+            let context = ExecutionContext::cancellable();
+            let mut polls = 0;
+            let result = test_checkpoints::observe(
+                move |stage, token| {
+                    if stage == Stage::Aggregation {
+                        polls += 1;
+                        if polls == checkpoint {
+                            assert!(token.cancel(cause));
+                        }
+                    }
+                },
+                || super::run_search_with_context(&state, &indices, &request, Some(&context)),
+            );
+            let cancelled = match cause {
+                CancelCause::ClientDisconnected => result.is_err(),
+                CancelCause::QueryTimeout => result.unwrap().timed_out,
+                _ => unreachable!(),
+            };
+            let (response, served) = f16_search(&state, &indices, &request, None);
+            assert_eq!(served, 1, "checkpoint {checkpoint}");
+            f16_assert_counts(&response, &[("a", 2), ("b", 2), ("c", 1)]);
+            if !cancelled {
+                assert!(checkpoint > 1);
+                break;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn f16_list_faults_answer_500_then_recover() {
+    let body = f16_filtered_aggs(F16_RAW, "dupont", 10);
+    let request = parse_search_request(&body.to_string()).unwrap();
+    for postings_fault in [true, false] {
+        let state = build(Layout::SingleRam, &f16_city_docs(), &[]).await;
+        if postings_fault {
+            crate::state::inject_term_read_error_for_field_for_test(F16_RAW);
+        } else {
+            assert!(state.corrupt_subfield_code_for_test(INDEX, F16_RAW, 0, 9_999));
+        }
+        let response = super::search_with_test_instrumentation(&state, INDEX, &body.to_string());
+        assert_eq!(response.status().as_u16(), 500);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["error"]["type"], "search_phase_execution_exception");
+        assert!(value.get("aggregations").is_none(), "{value}");
+        if !postings_fault {
+            assert!(state.corrupt_subfield_code_for_test(INDEX, F16_RAW, 0, 1));
+        }
+        let (response, served) = f16_search(&state, &[INDEX.to_owned()], &request, None);
+        assert_eq!(served, 1);
+        f16_assert_counts(&response, &[("a", 2), ("b", 2), ("c", 1)]);
+    }
+}
+
+#[tokio::test]
+async fn f16_one_field_without_a_list_decides_the_route() {
+    use super::doc_values_aggs::set_list_build_max_docs_for_test;
+
+    for size in [2_048, 2_049] {
+        let docs: Vec<_> = (0..size).map(|n| {
+            (format!("city-{n}"), json!({
+                "NOM": "DUPONT", "COMMUNE_NAISSANCE": ["A", "B"], "COMMUNE_DECES": ["C", "D"]
+            }))
+        }).collect();
+        let state = build(Layout::SingleRam, &docs, &[]).await;
+        let mut body = f16_filtered_aggs(F16_RAW, "dupont", 10);
+        let request = parse_search_request(&body.to_string()).unwrap();
+        let indices = [INDEX.to_owned()];
+        assert_eq!(f16_search(&state, &indices, &request, None).1, 1);
+        body["aggs"]["death"] = json!({"terms": {"field": "COMMUNE_DECES.raw"}});
+        let request = parse_search_request(&body.to_string()).unwrap();
+        let (expected, _) = f16_search(&state, &indices, &request, Some(false));
+
+        set_list_build_max_docs_for_test(Some(0));
+        let (response, served) = f16_search(&state, &indices, &request, None);
+        set_list_build_max_docs_for_test(None);
+        assert_eq!(served, usize::from(size > 2_048));
+        assert_eq!(response, expected);
+        assert_eq!(f16_search(&state, &indices, &request, None), (expected, 1));
+    }
+}
+
+#[tokio::test]
+async fn f16_small_requests_mixing_aggregations() {
+    let mut docs = f16_city_docs();
+    for (_, source) in &mut docs {
+        source["SEXE"] = json!("M");
+    }
+    let state = build(Layout::SingleRam, &docs, &[]).await;
+    let mut body = f16_filtered_aggs(F16_RAW, "dupont", 10);
+    body["aggs"]["extra"] =
+        json!({"composite": {"sources": [{"city": {"terms": {"field": F16_RAW}}}]}});
+    let (general, fast, served) = both_paths(&state, &body);
+    assert!(served);
+    assert_eq!(general, fast);
+    let request = parse_search_request(&body.to_string()).unwrap();
+    assert_eq!(f16_search(&state, &[INDEX.to_owned()], &request, None).1, 1);
+
+    body["aggs"]["extra"] = json!({"terms": {"field": "SEXE"}});
+    let request = parse_search_request(&body.to_string()).unwrap();
+    let indices = [INDEX.to_owned()];
+    let (expected, _) = f16_search(&state, &indices, &request, Some(false));
+    assert_eq!(f16_search(&state, &indices, &request, None), (expected, 0));
+}
+
+#[tokio::test]
+async fn f16_min_score_applies_after_the_route() {
+    let docs: Vec<_> = (0..2_060)
+        .map(|n| {
+            let first_name = if n < 2_040 { "JEAN" } else { "MARIE" };
+            (
+                format!("city-{n}"),
+                json!({
+                    "NOM": "DUPONT", "PRENOM": first_name, "COMMUNE_NAISSANCE": ["A", "B"]
+                }),
+            )
+        })
+        .collect();
+    let indices = [INDEX.to_owned()];
+    let mut body = f16_aggs(F16_RAW, 10);
+    for must in [
+        json!({"term": {"NOM.raw": "dupont"}}),
+        json!({"match_all": {}}),
+    ] {
+        let state = build(Layout::DiskMultiSegment, &docs, &[]).await;
+        body["query"] = json!({"bool": {
+            "must": [must],
+            "should": [{"match": {"PRENOM": {"query": "jean", "boost": 100000}}}]
+        }});
+        for (min_score, total) in [(5.0, 2_040), (1e9, 0)] {
+            body["min_score"] = json!(min_score);
+            let request = parse_search_request(&body.to_string()).unwrap();
+            let (expected, _) = f16_search(&state, &indices, &request, Some(false));
+            assert_eq!(expected["hits"]["total"]["value"], total);
+            assert_eq!(f16_search(&state, &indices, &request, None), (expected, 1));
+        }
+    }
+}
+
+#[tokio::test]
+async fn f16_only_multivalued_fields_build_a_list() {
+    let mut docs = f16_city_docs();
+    for (_, source) in &mut docs {
+        source["PRENOM"] = json!("JEAN");
+    }
+    let state = build(Layout::SingleRam, &docs, &[]).await;
+    let bytes = || {
+        state.with_search_reader(INDEX, |reader| {
+            surch_index::memory::document_index_memory_usage(
+                reader.unwrap().document_index_for_test(),
+            )
+            .subfield_values_bytes
+        })
+    };
+    let before = bytes();
+    for (field, expected) in [
+        ("PRENOM.raw", &[("jean", 3)][..]),
+        (F16_RAW, &[("a", 2), ("b", 2), ("c", 1)]),
+    ] {
+        let request =
+            parse_search_request(&f16_filtered_aggs(field, "dupont", 10).to_string()).unwrap();
+        let (response, served) = f16_search(&state, &[INDEX.to_owned()], &request, None);
+        assert_eq!(served, 1);
+        f16_assert_counts(&response, expected);
+        if field == F16_RAW {
+            assert!(bytes() > before);
+        } else {
+            assert_eq!(bytes(), before);
+        }
+    }
+}
