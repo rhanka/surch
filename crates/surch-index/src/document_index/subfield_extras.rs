@@ -218,9 +218,7 @@ impl DocumentIndex {
             if count_in(segment.doc_base, end) == 0 {
                 continue;
             }
-            if next.is_none() {
-                return None; // The last segment can still be written.
-            }
+            next?; // The last segment can still be written.
             let Some(column) = segment.subfield_values.get(path) else {
                 if segment.terms.field_fst(path).is_some() {
                     return None;
