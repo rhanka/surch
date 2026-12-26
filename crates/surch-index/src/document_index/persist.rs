@@ -401,6 +401,7 @@ fn decode_segment(dir: &Path, persisted: &PersistedSegment) -> Result<Segment> {
                 intern_index: Default::default(),
                 disk,
                 ordinal: Default::default(),
+                extras: Default::default(),
             },
         );
     }

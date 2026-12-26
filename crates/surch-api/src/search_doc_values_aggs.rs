@@ -9,7 +9,8 @@
 //!
 //! * a multi-field sub-field with a write-time column (`NOM.raw`): the
 //!   column codes, segment by segment (the values `subfield_projection`
-//!   returns);
+//!   returns), plus per-segment lists of extra values for filtered
+//!   multivalued terms and cardinality when those lists are available;
 //! * a top-level scalar field whose every indexed value provably rebuilds
 //!   from its single index term ([`DocValueKind`]): the term dictionary x
 //!   postings.
@@ -27,6 +28,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use serde_json::Value;
+use surch_index::document_index::SubfieldLists;
 use surch_index::mapping::IndexMapping;
 use surch_types::execution::Stage;
 
@@ -46,7 +48,8 @@ use crate::state::{AppState, DocBitSet, DocValueKind, EveryValue, IndexReader};
 /// `_source`) is cheaper than walking a field's whole column / postings
 /// — for fields read from the term dictionary x postings. Aggregations
 /// whose fields ALL have write-time sub-field columns bypass the
-/// threshold: declining them sent small sets to the general path,
+/// threshold if every multivalued field has lists. Declining column
+/// reads sent small sets to the general path,
 /// which built a whole-index projection map per sub-field (28.9 M
 /// entries for the 509-document matchID `/agg` request — the fewer
 /// documents matched, the more memory it cost). The general path now
@@ -62,6 +65,29 @@ const DOC_VALUES_MIN_MATCHED: u64 = super::SMALL_MATCHED_SET_MAX;
 /// Composite sources served here (the tuple of per-source key ids is packed
 /// in a `u128`).
 const MAX_COMPOSITE_SOURCES: usize = 4;
+
+/// Documents one request may read, per field, to build the lists it lacks.
+const LIST_BUILD_MAX_DOCS: u32 = 262_144;
+
+#[cfg(test)]
+thread_local! {
+    static LIST_BUILD_MAX_DOCS_FOR_TEST: std::cell::Cell<Option<u32>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn list_build_max_docs() -> u32 {
+    #[cfg(test)]
+    if let Some(limit) = LIST_BUILD_MAX_DOCS_FOR_TEST.get() {
+        return limit;
+    }
+    LIST_BUILD_MAX_DOCS
+}
+
+/// Test hook: the build limit on this thread (`Some(0)`: build nothing).
+#[cfg(test)]
+pub(crate) fn set_list_build_max_docs_for_test(limit: Option<u32>) {
+    LIST_BUILD_MAX_DOCS_FOR_TEST.set(limit);
+}
 
 /// Re-review P0: bytes the walk memo of one request keeps between
 /// aggregations, all fields together, counting the value and count tables
@@ -350,6 +376,11 @@ pub(super) fn run_doc_values_aggregations(
         };
         reader.published_index_is_complete()
             && request.aggs.iter().all(|(_, spec)| {
+                if matches!(spec, AggSpec::Composite { sources, .. }
+                    if sources.is_empty() || sources.len() > MAX_COMPOSITE_SOURCES)
+                {
+                    return false;
+                }
                 agg_fields(spec)
                     .into_iter()
                     .all(|field| doc_values_source(&reader, field).is_some())
@@ -416,20 +447,59 @@ pub(super) fn run_doc_values_aggregations(
             // declining them used to cost a whole-index projection map.
             // Above the threshold this path runs exactly as on main.
             let all_subfield_columns = sources.values().all(|source| source.is_none());
-            if !forced && !all_subfield_columns && matched.count() <= DOC_VALUES_MIN_MATCHED {
+            let small = matched.count() <= DOC_VALUES_MIN_MATCHED;
+            if !forced && !all_subfield_columns && small {
                 return Ok(None);
             }
 
-            if !forced
-                && candidates.is_some()
-                && !from_postings.is_empty()
-                && matched.count() <= DOC_VALUES_MIN_MATCHED
-            {
-                return Ok(None);
+            // Check that the scorer can serve this request before warming lists.
+            let scoring = if let (Some(_), None, Some(query)) = (min_score, constant_score, query) {
+                let context = SearchScoringContext::new_prepared(
+                    &reader,
+                    query,
+                    Some(&ctx.fuzzy_expansions.borrow()),
+                    Some(&ctx.exact_prefix_terms.borrow()),
+                    candidates.is_some()
+                        && snapshot.is_some()
+                        && snapshot == reader.scoring_postings_snapshot(),
+                )?;
+                // Each side reads the mapping independently. Confirm every
+                // prefix resolved by the candidate path is scorable here.
+                if !context.holds_exact_prefixes(query, &ctx) {
+                    return Ok(None);
+                }
+                Some((query, context))
+            } else {
+                None
+            };
+
+            // Decide the route for every field before scoring changes the
+            // selection and before any aggregation runs.
+            let mut lists = BTreeMap::new();
+            if candidates.is_some() || (min_score.is_some() && constant_score.is_none()) {
+                let limit = list_build_max_docs();
+                let buildable = from_postings
+                    .iter()
+                    .all(|field| reader.subfield_lists_servable(field, &matched, limit));
+                let general_on_refusal = small && !forced && candidates.is_some();
+                if !buildable && general_on_refusal {
+                    return Ok(None);
+                }
+                // If any field declined, use what is already cached.
+                let limit = if buildable { limit } else { 0 };
+                for &field in &from_postings {
+                    match reader.subfield_lists(field, &matched, limit)? {
+                        Some(ready) => {
+                            lists.insert(field, ready);
+                        }
+                        None if general_on_refusal => return Ok(None),
+                        None => {}
+                    }
+                }
             }
 
             if let Some(min) = min_score {
-                match (constant_score, query) {
+                match (constant_score, scoring) {
                     (Some(constant), _) => {
                         // One constant for every live document: the general
                         // path's `retain(|doc| !below_min_score(doc.score,
@@ -444,24 +514,8 @@ pub(super) fn run_doc_values_aggregations(
                             matched = DocBitSet::with_len(matched.len());
                         }
                     }
-                    (None, Some(query)) => {
+                    (None, Some((query, mut scoring_context))) => {
                         let ids: Vec<u32> = matched.iter().collect();
-                        // P1-4: fallible — a failed exact-prefix read is the
-                        // 500, propagated out of this path (no decline + retry).
-                        let mut scoring_context = SearchScoringContext::new_prepared(
-                            &reader,
-                            query,
-                            Some(&ctx.fuzzy_expansions.borrow()),
-                            Some(&ctx.exact_prefix_terms.borrow()),
-                            candidates.is_some()
-                                && snapshot.is_some()
-                                && snapshot == reader.scoring_postings_snapshot(),
-                        )?;
-                        // Link lot 2 (review F3): `ctx` and the reader each read the mapping;
-                        // decline unless every prefix `ctx` declared exact is scorable here.
-                        if !scoring_context.holds_exact_prefixes(query, &ctx) {
-                            return Ok(None);
-                        }
                         scoring_context.prepare_batch(query, &ids);
                         let mut kept = DocBitSet::with_len(matched.len());
                         for (slot, &id) in ids.iter().enumerate() {
@@ -487,6 +541,7 @@ pub(super) fn run_doc_values_aggregations(
                     && matched.count() == reader.index_live_doc_count(),
                 walks: FieldWalks::for_request(request, &from_postings),
                 from_postings,
+                lists,
             };
             let mapping = reader.mapping();
             let mut results: Vec<(String, AggResult)> = Vec::with_capacity(request.aggs.len());
@@ -569,6 +624,7 @@ struct Scope<'m> {
     /// Shared walks for readers that use the same values of a field.
     walks: FieldWalks<'m>,
     from_postings: BTreeSet<&'m str>,
+    lists: BTreeMap<&'m str, SubfieldLists<'m>>,
 }
 
 /// Per-document composite ordinals (ordinal plus one, `0` = no value),
@@ -904,14 +960,33 @@ fn walk_field(
     }))
 }
 
-/// A postings walk for multivalued terms stays independent of the column
-/// walk and its memo, even when a composite reads the same field.
+/// The all-value counts for multivalued terms and cardinality stay
+/// independent of the single-value walk used by composite.
 fn every_value_walk<'s>(
     reader: &IndexReader<'_>,
     field: &'s str,
     source: DocValuesSource,
     scope: &Scope<'s>,
 ) -> Result<Option<FieldWalk>, OpenSearchError> {
+    if scope.matched.is_empty() {
+        return Ok(Some(FieldWalk {
+            values: Rc::new(Vec::new()),
+            counts: Rc::new(Vec::new()),
+            doc_ordinals: None,
+        }));
+    }
+    if let Some(lists) = scope.lists.get(field) {
+        let counted = reader.listed_value_counts(field, lists, scope.matched)?;
+        let (values, counts): (Vec<_>, Vec<_>) = counted
+            .into_iter()
+            .map(|(value, count)| (Value::String(value), count))
+            .unzip();
+        return Ok(Some(FieldWalk {
+            values: Rc::new(values),
+            counts: Rc::new(counts),
+            doc_ordinals: None,
+        }));
+    }
     if scope.from_postings.contains(field) {
         walk_field(reader, field, Some(DocValueKind::String), scope, false)
     } else {
@@ -982,16 +1057,25 @@ fn aggregate<'s>(
             let Some(walk) = every_value_walk(reader, field, source, scope)? else {
                 return Ok(None);
             };
-            let distinct: BTreeSet<TermsKey> = walk
-                .values
-                .iter()
-                .zip(walk.counts.iter())
-                .take_while(Stage::Aggregation.continuing())
-                .filter(|(value, count)| **count > 0 && !value.is_null())
-                .map(|(value, _)| TermsKey::from_value(value))
-                .collect();
+            let distinct = if scope.from_postings.contains(field.as_str()) {
+                // Each value comes once: no need to compare the strings.
+                walk.counts
+                    .iter()
+                    .take_while(Stage::Aggregation.continuing())
+                    .filter(|count| **count > 0)
+                    .count()
+            } else {
+                walk.values
+                    .iter()
+                    .zip(walk.counts.iter())
+                    .take_while(Stage::Aggregation.continuing())
+                    .filter(|(value, count)| **count > 0 && !value.is_null())
+                    .map(|(value, _)| TermsKey::from_value(value))
+                    .collect::<BTreeSet<TermsKey>>()
+                    .len()
+            };
             Ok(Some(AggResult::Value {
-                value: Value::from(distinct.len() as u64),
+                value: Value::from(distinct as u64),
             }))
         }
         AggSpec::Composite {
