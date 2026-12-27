@@ -28,6 +28,7 @@ callers.
 | `SURCH_SEARCH_QUEUE_CAPACITY` | Twice the worker count. Set `0` to reject whenever all worker slots are reserved. |
 | `SURCH_SEARCH_QUEUE_BYTES` | 16 MiB shared by queued unit request bodies and admitted `_msearch` bodies. |
 | `SURCH_SEARCH_MAX_DURATION_MS` | 60000. Longest time one search runs on its worker, queue wait excluded. Set `0` for no limit. |
+| `SURCH_SEARCH_MEMORY_LIMIT_BYTES` | 512 MiB. Heap one search may hold on its worker; past it the search is cancelled with HTTP 429 `circuit_breaking_exception`. Set `0` for no limit. |
 
 A search runs for the shorter of its own `timeout` and
 `SURCH_SEARCH_MAX_DURATION_MS`. Past its `timeout` it returns partial results
