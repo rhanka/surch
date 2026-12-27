@@ -251,11 +251,14 @@ fn a_multi_token_value_refuses_the_certificate() {
 }
 
 #[test]
-fn an_empty_value_is_absent_from_both_sides() {
-    // An empty value indexes no term and stores no column entry, so the two
-    // sides agree on "no match": the certificate still holds, and the empty
-    // document is simply never kept. (A `keyword` parent, where the value is
-    // counted in `sumTotalTermFreq`, is the case that could have diverged.)
+fn an_empty_column_value_refuses_the_certificate() {
+    // The writer stores "" in the column for a keyword value with no token
+    // (Lucene's empty-string term), but the keyword analyzer emits no token
+    // for "", so the parent and the `.raw` field index no term for that
+    // document: the column and the postings disagree, and the certificate
+    // refuses the segment. The caller keeps the term walk, which never
+    // matches the empty document — the same refusal
+    // `lot4a_an_empty_value_keeps_the_term_walk` asserts at the API level.
     let mut subfields = BTreeMap::new();
     subfields.insert(
         "raw".to_owned(),
@@ -274,9 +277,11 @@ fn an_empty_value_is_absent_from_both_sides() {
             &bounds(Bound::Unbounded, Bound::Unbounded),
             &ids,
         )
-        .expect("column reads")
-        .expect("certificate");
-    assert_eq!(kept, vec![1], "the empty value is not a candidate");
+        .expect("column reads");
+    assert!(
+        kept.is_none(),
+        "a column holding the empty value must decline, got {kept:?}"
+    );
 
     let kept = index
         .range_ordinal_candidates(
@@ -285,11 +290,10 @@ fn an_empty_value_is_absent_from_both_sides() {
             &bounds(Bound::Included(b""), Bound::Included(b"")),
             &ids,
         )
-        .expect("column reads")
-        .expect("certificate");
+        .expect("column reads");
     assert!(
-        kept.is_empty(),
-        "an empty range keeps nothing, got {kept:?}"
+        kept.is_none(),
+        "an empty range on a refused column must decline, got {kept:?}"
     );
 }
 
