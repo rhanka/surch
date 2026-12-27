@@ -3,8 +3,10 @@
 //!
 //! Every page is compared byte for byte (`took` at 0) with the general path,
 //! on one and on several segments, from the first page to the empty one. The
-//! work of each page is counted: values ranked, whole columns read, layouts of
-//! the per-document ordinals.
+//! work of each page is counted (O3-b.0): candidate documents, whole columns
+//! read and codes scanned, values examined and ranked by `source_keys`,
+//! documents examined by the bounded-page loop, layouts of the per-document
+//! ordinals, and the duration of each phase.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,11 +17,15 @@ use surch_index::mapping::IndexMapping;
 use super::super::l1c_tests::{serialized, INDEX};
 use super::super::{parse_search_request, run_search};
 use super::{
-    set_doc_values_aggs_override_for_test, take_doc_ordinal_layouts_for_test,
-    take_doc_values_aggs_served_for_test, take_ranked_values_for_test, DOC_VALUES_MIN_MATCHED,
+    set_doc_values_aggs_override_for_test, take_candidate_docs_for_test,
+    take_composite_doc_loop_docs_for_test, take_doc_ordinal_layouts_for_test,
+    take_doc_values_aggs_served_for_test, take_phase_ns_for_test, take_ranked_values_for_test,
+    take_source_keys_values_for_test, DOC_VALUES_MIN_MATCHED,
 };
 use crate::es_json::parse_es_date_days;
-use crate::state::{AppState, DocumentWriteOperation, DocumentWriteResult};
+use crate::state::{
+    take_subfield_codes_scanned_for_test, AppState, DocumentWriteOperation, DocumentWriteResult,
+};
 use crate::test_scratch::Scratch;
 
 const DECES_DEFINITION: &str =
@@ -75,6 +81,19 @@ impl Source {
         };
         texts.filter(has_key).collect()
     }
+
+    /// The distinct values of `docs` for this source, unfiltered: the walk
+    /// interns every distinct value of a touched segment, parsable or not,
+    /// and `source_keys` examines each of them.
+    fn all_values<'d>(self, docs: impl Iterator<Item = &'d Value>) -> BTreeSet<String> {
+        let field = self.field().trim_end_matches(".raw");
+        docs.filter_map(|doc| match &doc[field] {
+            Value::String(text) => Some(text.to_lowercase()),
+            Value::Number(number) => Some(number.to_string()),
+            _ => None,
+        })
+        .collect()
+    }
 }
 
 /// Seven documents out of eight are matched. They share five last names and
@@ -108,19 +127,54 @@ fn is_matched(doc: &Value) -> bool {
     doc["SEXE"] == "F"
 }
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default)]
 struct Work {
     ranked: u64,
     whole_column_reads: u64,
     /// `(dense, compact)`.
     layouts: (u64, u64),
+    /// O3-b.0: codes scanned by the large matched-set column walk.
+    codes_scanned: u64,
+    /// O3-b.0: live candidate documents before `min_score` filtering.
+    candidate_docs: u64,
+    /// O3-b.0: values examined by `source_keys`, ranked or not.
+    source_keys_values: u64,
+    /// O3-b.0: documents examined by the bounded-page loop.
+    composite_doc_loop_docs: u64,
+    /// O3-b.0 phase durations in nanoseconds (excluded from equality:
+    /// counters must match exactly, clock readings cannot).
+    candidates_ns: u128,
+    walk_ns: u128,
+    source_keys_ns: u128,
+    doc_loop_ns: u128,
+}
+
+impl PartialEq for Work {
+    fn eq(&self, other: &Self) -> bool {
+        self.ranked == other.ranked
+            && self.whole_column_reads == other.whole_column_reads
+            && self.layouts == other.layouts
+            && self.codes_scanned == other.codes_scanned
+            && self.candidate_docs == other.candidate_docs
+            && self.source_keys_values == other.source_keys_values
+            && self.composite_doc_loop_docs == other.composite_doc_loop_docs
+    }
 }
 
 fn take_work() -> Work {
+    let (candidates_ns, walk_ns, source_keys_ns, doc_loop_ns) = take_phase_ns_for_test();
     Work {
         ranked: take_ranked_values_for_test(),
         whole_column_reads: take_subfield_whole_column_reads_for_test(),
         layouts: take_doc_ordinal_layouts_for_test(),
+        codes_scanned: take_subfield_codes_scanned_for_test(),
+        candidate_docs: take_candidate_docs_for_test(),
+        source_keys_values: take_source_keys_values_for_test(),
+        composite_doc_loop_docs: take_composite_doc_loop_docs_for_test(),
+        candidates_ns,
+        walk_ns,
+        source_keys_ns,
+        doc_loop_ns,
     }
 }
 
@@ -224,9 +278,11 @@ impl Fixture {
     /// The work of one page of a composite over `sources`.
     fn check_work(&self, work: &Work, sources: &[Source]) {
         assert!(self.matched().count() as u64 > DOC_VALUES_MIN_MATCHED);
-        let (mut distinct, mut matched, mut columns) = (0, 0, 0);
+        let matched_docs = self.matched().count() as u64;
+        let (mut distinct, mut matched, mut columns, mut distinct_raw) = (0, 0, 0, 0);
         for source in sources {
             distinct += source.values(self.docs.iter()).len();
+            distinct_raw += source.all_values(self.docs.iter()).len();
             matched += source.values(self.matched()).len();
             columns += usize::from(source.field().contains('.'));
         }
@@ -236,8 +292,28 @@ impl Fixture {
             ranked: ranked as u64,
             whole_column_reads: (columns * self.segments) as u64,
             layouts: (sources.len() as u64, 0),
+            // One dense code per document of every touched segment, on
+            // every sub-field column; every segment holds a matched
+            // document, so all of them are walked.
+            codes_scanned: (columns * self.docs.len()) as u64,
+            candidate_docs: matched_docs,
+            // Every distinct value of a touched segment is examined,
+            // including those no matched document carries.
+            source_keys_values: distinct_raw as u64,
+            composite_doc_loop_docs: matched_docs,
+            candidates_ns: 0,
+            walk_ns: 0,
+            source_keys_ns: 0,
+            doc_loop_ns: 0,
         };
         assert_eq!(*work, expected);
+        assert!(
+            work.candidates_ns > 0
+                && work.walk_ns > 0
+                && work.source_keys_ns > 0
+                && work.doc_loop_ns > 0,
+            "{work:?}"
+        );
     }
 
     /// The buckets of every page after `after`, up to the empty one. `aggs`
