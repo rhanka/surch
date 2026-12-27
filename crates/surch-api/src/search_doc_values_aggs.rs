@@ -267,6 +267,11 @@ fn record_composite_doc_loop_docs(count: u64) {
 }
 
 #[cfg(test)]
+fn count_composite_doc_loop_doc(count: &mut u64) {
+    *count = count.saturating_add(1);
+}
+
+#[cfg(test)]
 fn record_candidates_ns(started: Instant) {
     PHASE_NS.with(|cell| {
         let (value, walk, source_keys, doc_loop) = cell.get();
@@ -1311,7 +1316,7 @@ fn composite<'s>(
     'docs: for (slot, doc) in matched.iter().enumerate() {
         Stage::Aggregation.at(slot)?;
         #[cfg(test)]
-        doc_loop_docs = doc_loop_docs.saturating_add(1);
+        count_composite_doc_loop_doc(&mut doc_loop_docs);
         let mut packed: u128 = 0;
         let mut greater = !has_cursor;
         for (position, source) in per_source.iter().enumerate() {
