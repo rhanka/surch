@@ -252,13 +252,21 @@ fn a_multi_token_value_refuses_the_certificate() {
 
 #[test]
 fn an_empty_column_value_refuses_the_certificate() {
-    // The writer stores "" in the column for a keyword value with no token
-    // (Lucene's empty-string term), but the keyword analyzer emits no token
-    // for "", so the parent and the `.raw` field index no term for that
-    // document: the column and the postings disagree, and the certificate
-    // refuses the segment. The caller keeps the term walk, which never
-    // matches the empty document — the same refusal
-    // `lot4a_an_empty_value_keeps_the_term_walk` asserts at the API level.
+    // Postings completion changed the premise, not the outcome. The writer
+    // stores "" in the column for a keyword value with no token (Lucene's
+    // empty-string term) and now indexes that same "" term under the
+    // keyword parent and its `.raw` sub-field, so the column dictionary
+    // and the `.raw` field dictionary agree value by value (proof below).
+    // The certificate still refuses this segment, for the remaining
+    // static reason: its value rule requires
+    // `mapping.index_terms(parent, value) == [value]` for every column
+    // value, and the parent analyzer emits NO token for "" even though
+    // the writer indexes the synthesized empty keyword term. The caller
+    // keeps the term walk — which now does match the empty document on
+    // an unbounded or `""`-inclusive range, unlike before completion —
+    // the same refusal `lot4a_an_empty_value_keeps_the_term_walk` asserts
+    // at the API level (there the parent is `text`, whose index holds no
+    // term for the empty document at all).
     let mut subfields = BTreeMap::new();
     subfields.insert(
         "raw".to_owned(),
@@ -269,6 +277,24 @@ fn an_empty_column_value_refuses_the_certificate() {
     mapping.set_field_mapping("CODE", parent);
     let index = build("CODE", &[(0, Some("")), (1, Some("19900101"))], &mapping);
     let ids = all_ids(&index);
+
+    // Code proof of the new premise: the `.raw` dictionary holds the empty
+    // term with its document, exactly the column's pair of values...
+    assert_eq!(
+        index.term_doc_freqs("CODE.raw"),
+        Some(vec![("".to_owned(), 1), ("19900101".to_owned(), 1),]),
+        "the .raw field indexes the empty keyword term"
+    );
+    assert_eq!(
+        index.term_doc_freqs("CODE"),
+        Some(vec![("".to_owned(), 1), ("19900101".to_owned(), 1),]),
+        "the keyword parent indexes the empty term too"
+    );
+    // ...while the certificate's static value rule still sees no token.
+    assert!(
+        mapping.index_terms("CODE", "").is_empty(),
+        "proof: the parent analyzer emits no token for the empty value"
+    );
 
     let kept = index
         .range_ordinal_candidates(

@@ -4342,20 +4342,13 @@ async fn f16_empty_string_city_value_counts_empty_key_on_all_paths() {
                 usize::from(mode != Some(false)),
                 "{layout:?} {mode:?}"
             );
-            if mode == Some(false) {
-                // General path: "" is a stored keyword value (Lucene
-                // parity), so the empty key counts like ES.
-                f16_assert_counts(
-                    &response,
-                    &[("", 1), ("  ", 1), ("aubelune", 2), ("belrivage", 1)],
-                );
-            } else {
-                // Postings path: the empty term never enters the
-                // dictionary (`PostingsBuilder::add` rejects it and the
-                // merge/batch insertions skip it), so "" is still missing
-                // here until the postings layer indexes it.
-                f16_assert_counts(&response, &[("  ", 1), ("aubelune", 2), ("belrivage", 1)]);
-            }
+            // Postings completion: "" is an indexed keyword term now, so
+            // the empty key counts in EVERY mode (cardinality 4) — the
+            // former Postings-only gap is closed.
+            f16_assert_counts(
+                &response,
+                &[("", 1), ("  ", 1), ("aubelune", 2), ("belrivage", 1)],
+            );
         }
     }
 }
@@ -4745,7 +4738,12 @@ async fn f16_norms_after_purged_merge_require_postings() {
             .field_scoring_stats("city.raw")
             .expect("merged field stats");
         assert_eq!(stats.doc_count, 2);
-        assert_eq!(stats.avg_doc_len, 1.0, "purged counts alone would certify");
+        // Postings completion: the purged merge recomputes the stats
+        // from the surviving postings, which now include the "" term —
+        // 3 terms over 2 documents, so the counts alone no longer
+        // (falsely) certify single-valuedness; `every_value` below
+        // still requires Postings.
+        assert_eq!(stats.avg_doc_len, 1.5, "merged stats count the empty term");
         assert_eq!(
             reader.every_value("city.raw"),
             crate::state::EveryValue::Postings
@@ -4756,14 +4754,9 @@ async fn f16_norms_after_purged_merge_require_postings() {
     for mode in [None, Some(true), Some(false)] {
         let (response, served) = f16_search(&state, &[INDEX.to_owned()], &request, mode);
         assert_eq!(served, usize::from(mode != Some(false)));
-        if mode == Some(false) {
-            // General path: the empty keyword value is stored, so ""
-            // counts here. The Postings modes above still lose it (see
-            // `f16_empty_string_city_value_counts_empty_key_on_all_paths`).
-            f16_assert_counts(&response, &[("", 1), ("A", 1), ("B", 1)]);
-        } else {
-            f16_assert_counts(&response, &[("A", 1), ("B", 1)]);
-        }
+        // Postings completion: "" counts in every mode now (see
+        // `f16_empty_string_city_value_counts_empty_key_on_all_paths`).
+        f16_assert_counts(&response, &[("", 1), ("A", 1), ("B", 1)]);
     }
 }
 
