@@ -164,19 +164,29 @@ thread_local! {
     /// O3-b.0 attribution (test only): values examined by
     /// [`source_keys`] since the last take — every walk value iterated,
     /// including those no matched document carries (`count == 0`, never
-    /// ranked), per composite source.
+    /// ranked), per composite source. Charged once per source after
+    /// its iteration loop completes, so a call aborted by
+    /// cancellation/error contributes nothing for that source: totals
+    /// cover completed `source_keys` calls, not partial work before
+    /// an abort.
     static SOURCE_KEYS_VALUES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// O3-b.0 attribution (test only): documents examined by the
     /// bounded-page loop of [`composite`] since the last take, one per
     /// matched document iterated (kept, refused or dropped alike).
+    /// Accumulated locally and charged once after the loop completes,
+    /// so an aborted pass contributes nothing for that pass.
     static COMPOSITE_DOC_LOOP_DOCS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// O3-b.0 attribution (test only): accumulated phase durations in
     /// nanoseconds since the last take, `(candidates, walk,
-    /// source_keys, doc_loop)`. `candidates` covers
-    /// [`super::posting_candidates`] only; `walk` covers each
-    /// `for_each_doc_value` call (memo hits excluded); `source_keys`
-    /// covers the ranking rebuild without its walk; `doc_loop` covers
-    /// the bounded-page pass.
+    /// source_keys, doc_loop)`. `candidates` covers only the
+    /// [`super::posting_candidates`] call itself, recorded when that
+    /// call is made whatever its outcome (`Ok(Some(_))`, `Ok(None)`
+    /// or `Err`): a whole-index request makes no such call and
+    /// contributes nothing, and live-bitset construction, the
+    /// small-set gate and `min_score` filtering are outside it.
+    /// `walk` covers each `for_each_doc_value` call (memo hits
+    /// excluded); `source_keys` covers the ranking rebuild without
+    /// its walk; `doc_loop` covers the bounded-page pass.
     static PHASE_NS: std::cell::Cell<(u128, u128, u128, u128)> =
         const { std::cell::Cell::new((0, 0, 0, 0)) };
 }
@@ -220,14 +230,14 @@ pub(crate) fn take_candidate_docs_for_test() -> u64 {
 }
 
 /// Test hook (O3-b.0): values examined by [`source_keys`] on this thread
-/// since the last call.
+/// since the last call (completed calls only; see `SOURCE_KEYS_VALUES`).
 #[cfg(test)]
 pub(crate) fn take_source_keys_values_for_test() -> u64 {
     SOURCE_KEYS_VALUES.with(|cell| cell.replace(0))
 }
 
 /// Test hook (O3-b.0): documents examined by the bounded-page loop on
-/// this thread since the last call.
+/// this thread since the last call (completed passes only).
 #[cfg(test)]
 pub(crate) fn take_composite_doc_loop_docs_for_test() -> u64 {
     COMPOSITE_DOC_LOOP_DOCS.with(|cell| cell.replace(0))
@@ -252,8 +262,8 @@ fn record_source_keys_values(count: u64) {
 }
 
 #[cfg(test)]
-fn record_composite_doc_loop_doc() {
-    COMPOSITE_DOC_LOOP_DOCS.with(|cell| cell.set(cell.get().saturating_add(1)));
+fn record_composite_doc_loop_docs(count: u64) {
+    COMPOSITE_DOC_LOOP_DOCS.with(|cell| cell.set(cell.get().saturating_add(count)));
 }
 
 #[cfg(test)]
@@ -479,11 +489,18 @@ pub(super) fn run_doc_values_aggregations(
 
     // Candidate ids (internal), `None` = every live document.
     let snapshot = min_score.and_then(|_| state.scoring_postings_snapshot(index));
-    #[cfg(test)]
-    let candidates_started = Instant::now();
     let candidates: Option<Candidates> = match query {
         Some(query) if !every_document => {
-            let Some(candidates) = posting_candidates(&ctx, query, None)? else {
+            // O3-b.0: time only the resolver call (see `PHASE_NS` for
+            // which outcomes contribute); binding its result first
+            // keeps `?` and the early returns below outside the
+            // timed interval.
+            #[cfg(test)]
+            let candidates_started = Instant::now();
+            let resolved_candidates = posting_candidates(&ctx, query, None);
+            #[cfg(test)]
+            record_candidates_ns(candidates_started);
+            let Some(candidates) = resolved_candidates? else {
                 return Ok(None);
             };
             if !candidates.exact {
@@ -494,8 +511,6 @@ pub(super) fn run_doc_values_aggregations(
         }
         _ => None,
     };
-    #[cfg(test)]
-    record_candidates_ns(candidates_started);
 
     let served = state.with_search_reader(
         index,
@@ -1149,8 +1164,6 @@ fn source_keys<'s>(
     // every value kind), so ranks compare in composite order.
     #[cfg(test)]
     let source_keys_started = Instant::now();
-    #[cfg(test)]
-    record_source_keys_values(values.len() as u64);
     let mut key_ids: BTreeMap<TermsKey, u32> = BTreeMap::new();
     let mut keys: Vec<(TermsKey, Value)> = Vec::new();
     let mut ordinal_keys: Vec<u32> = Vec::with_capacity(values.len());
@@ -1208,6 +1221,8 @@ fn source_keys<'s>(
     }
     #[cfg(test)]
     record_source_keys_ns(source_keys_started);
+    #[cfg(test)]
+    record_source_keys_values(values.len() as u64);
     Ok(Some(SourceKeys {
         keys: keys_by_rank,
         ordinal_keys,
@@ -1291,10 +1306,12 @@ fn composite<'s>(
     let mut heap: BinaryHeap<u128> = BinaryHeap::new();
     #[cfg(test)]
     let doc_loop_started = Instant::now();
+    #[cfg(test)]
+    let mut doc_loop_docs: u64 = 0;
     'docs: for (slot, doc) in matched.iter().enumerate() {
         Stage::Aggregation.at(slot)?;
         #[cfg(test)]
-        record_composite_doc_loop_doc();
+        doc_loop_docs = doc_loop_docs.saturating_add(1);
         let mut packed: u128 = 0;
         let mut greater = !has_cursor;
         for (position, source) in per_source.iter().enumerate() {
@@ -1349,6 +1366,8 @@ fn composite<'s>(
     }
     #[cfg(test)]
     record_doc_loop_ns(doc_loop_started);
+    #[cfg(test)]
+    record_composite_doc_loop_docs(doc_loop_docs);
 
     let mut counts: CompositeCounts = BTreeMap::new();
     for (packed, count) in table {
