@@ -1374,11 +1374,10 @@ struct SubfieldColumnDisk {
 }
 
 /// A spilled sub-field column could not be read back (`pread` failure or
-/// a truncated/corrupt segment file). The best-effort readers
-/// ([`SubfieldColumn::materialized`], [`DocumentIndex::subfield_projection`])
-/// degrade such a column to EMPTY; the bounded keyword-sort reader
-/// propagates this error instead so the query side can answer an
-/// Elasticsearch-shaped 500 rather than a partial 200.
+/// a truncated/corrupt segment file). The sort and aggregation readers
+/// propagate this error, so the query side can answer an
+/// Elasticsearch-shaped 500 rather than a partial 200; only
+/// [`SubfieldColumn::materialized`] degrades such a column to EMPTY.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubfieldColumnReadError {
     /// Qualified sub-field path whose column failed to read (`NOM.raw`).
@@ -1875,11 +1874,12 @@ impl SubfieldColumn {
     /// codes — never one `pread` per value): matches the full-column-scan
     /// access pattern of every real consumer
     /// (`DocumentIndex::subfield_projection`'s sort/agg reader and the S3
-    /// merge, see the design doc's §S5c access-pattern study). A `pread`
+    /// merge, see the design doc's §S5c access-pattern study), which all
+    /// read through [`Self::materialized_result`]. Here a `pread`
     /// failure (file gone, truncated…) degrades to an EMPTY column
-    /// (`Cow::Owned(SubfieldColumn::default())`) rather than panicking —
-    /// same best-effort contract as every other disk-backed read in this
-    /// crate. `store` is `None` when the owning segment's file failed to
+    /// (`Cow::Owned(SubfieldColumn::default())`) rather than panicking:
+    /// kept for [`DocumentIndex::subfield_value`] and the tests only.
+    /// `store` is `None` when the owning segment's file failed to
     /// open or disk-back is off, in which case a spilled column cannot
     /// legitimately exist in practice.
     fn materialized(&self, store: Option<&SubfieldSegment>) -> Cow<'_, SubfieldColumn> {
@@ -4968,11 +4968,13 @@ impl DocumentIndex {
     /// §S5c): GLOBAL `(doc_id, value)` pairs for `field_path` across every
     /// sealed segment that declares it, transparently materializing any
     /// disk-spilled [`SubfieldColumn`] (one bulk `pread` per source
-    /// segment via [`SubfieldColumn::materialized`], never one per doc —
+    /// segment via [`SubfieldColumn::materialized_result`], never one per doc —
     /// matches the full-column-scan access pattern the design doc's §S5c
     /// study found for `AppState::subfield_projection`'s sort/agg reader,
-    /// the sole production caller of this method). Returns `None` iff no
+    /// the sole production caller of this method). Returns `Ok(None)` iff no
     /// segment ever declared the path (mirrors [`Self::has_subfield_values`]).
+    /// A column that cannot be read back, or a code outside its dictionary,
+    /// is a [`SubfieldColumnReadError`], never missing pairs.
     ///
     /// Replaces the historical pattern of the caller walking
     /// [`Self::subfield_values_maps`] and calling `SubfieldColumn::iter()`
@@ -4987,18 +4989,21 @@ impl DocumentIndex {
     /// [`Self::subfield_projection`], one segment at a time, and dropped
     /// before the next one). `wanted(start, end)` is asked first with the
     /// segment's GLOBAL doc-id range `[start, end)`; a segment it rejects
-    /// is skipped without any I/O. Returns `false` iff no segment declares
-    /// the path (same contract as [`Self::has_subfield_values`]).
+    /// is skipped without any I/O. Returns `Ok(false)` iff no segment
+    /// declares the path (same contract as [`Self::has_subfield_values`]).
+    /// The first error, a [`SubfieldColumnReadError`] or one returned by
+    /// `visit`, ends the walk: no later segment is asked for, read or
+    /// visited, and the caller must discard what it already visited.
     ///
     /// PR #32 round 3: this whole-column reader is the LARGE matched-set
-    /// path, restored exactly as on main; small sets use
+    /// path; small sets use
     /// [`Self::for_each_subfield_value_streaming`] instead.
-    pub fn for_each_subfield_column(
+    pub fn for_each_subfield_column<E: From<SubfieldColumnReadError>>(
         &self,
         field_path: &str,
         mut wanted: impl FnMut(u32, u32) -> bool,
-        mut visit: impl FnMut(u32, &SubfieldColumn),
-    ) -> bool {
+        mut visit: impl FnMut(u32, &SubfieldColumn) -> std::result::Result<(), E>,
+    ) -> std::result::Result<bool, E> {
         let mut found = false;
         for (position, segment) in self.segments.iter().enumerate() {
             let Some(column) = segment.subfield_values.get(field_path) else {
@@ -5012,10 +5017,11 @@ impl DocumentIndex {
             if !wanted(segment.doc_base, end) {
                 continue;
             }
-            let materialized = column.materialized(segment.subfield_segment.as_deref());
-            visit(segment.doc_base, &materialized);
+            let materialized =
+                column.materialized_result(segment.subfield_segment.as_deref(), field_path)?;
+            visit(segment.doc_base, &materialized)?;
         }
-        found
+        Ok(found)
     }
 
     /// PR #32 round 3 (small matched sets only): stream `field_path`'s
@@ -5089,7 +5095,10 @@ impl DocumentIndex {
         Ok(true)
     }
 
-    pub fn subfield_projection(&self, field_path: &str) -> Option<BTreeMap<u32, String>> {
+    pub fn subfield_projection(
+        &self,
+        field_path: &str,
+    ) -> std::result::Result<Option<BTreeMap<u32, String>>, SubfieldColumnReadError> {
         let mut found = false;
         let mut projection = BTreeMap::new();
         for segment in &self.segments {
@@ -5097,12 +5106,20 @@ impl DocumentIndex {
                 continue;
             };
             found = true;
-            let materialized = column.materialized(segment.subfield_segment.as_deref());
-            for (local_doc_id, value) in materialized.iter() {
-                projection.insert(segment.doc_base + local_doc_id, value.to_owned());
+            let materialized =
+                column.materialized_result(segment.subfield_segment.as_deref(), field_path)?;
+            for (local, &code) in materialized.codes.iter().enumerate() {
+                if code == SubfieldColumn::ABSENT {
+                    continue;
+                }
+                let value = materialized
+                    .dict
+                    .get(code as usize)
+                    .ok_or_else(|| column_error(field_path))?;
+                projection.insert(segment.doc_base + local as u32, value.to_string());
             }
         }
-        found.then_some(projection)
+        Ok(found.then_some(projection))
     }
 
     /// Bounded keyword-sort reader, once per request: an owned
@@ -8099,6 +8116,7 @@ mod tests {
         );
         assert!(
             ram.subfield_projection("NOM.raw")
+                .expect("a resident column reads")
                 .is_some_and(|projection| projection.len() as u32 == DOC_COUNT),
             "sanity: every doc has a NOM.raw value in this fixture"
         );
@@ -8459,9 +8477,188 @@ mod tests {
         assert_eq!(error.field_path, "NOM.raw");
         let streamed = index.for_each_subfield_values(&["NOM.raw"], &[0, 1], |_id, _values| {});
         assert_eq!(streamed.expect_err("streamed reader must error too"), error);
-        // The best-effort contract is unchanged: the historical reader
-        // still degrades to an empty column instead of failing.
-        assert_eq!(index.subfield_projection("NOM.raw"), Some(BTreeMap::new()));
+        // F17 P0.3: the whole-column reader fails too, instead of handing
+        // out an empty column.
+        assert_eq!(index.subfield_projection("NOM.raw"), Err(error));
+    }
+
+    /// Two documents per segment, one distinct `NOM.raw` each. The caller
+    /// holds `OwnFiles`, so each segment has its own column file.
+    fn spilled_nom_segments(segments: u32) -> DocumentIndex {
+        let mapping = nom_multi_field_mapping();
+        let mut index = DocumentIndex::new();
+        index.set_flush_budget_bytes_override(Some(1));
+        index.set_merge_fanin_override(0);
+        index.set_postings_disk_enabled(true);
+        for segment in 0..segments {
+            for doc_id in [2 * segment, 2 * segment + 1] {
+                let nom = format!("Name{doc_id}");
+                index
+                    .add_documents_with_mapping_deferred([(doc_id, [("NOM", nom)])], &mapping)
+                    .expect("doc indexes");
+            }
+            index.maybe_flush_by_budget().expect("segment seals");
+        }
+        index.materialize_terms_and_finalize_postings().unwrap();
+        index
+    }
+
+    fn names(ids: [u32; 2]) -> Vec<String> {
+        ids.map(|id| format!("name{id}")).to_vec()
+    }
+
+    /// Really cut the column file of one segment to 4 bytes.
+    fn truncate_nom_column(index: &DocumentIndex, position: usize) {
+        let segment = &index.segments[position];
+        let column = &segment.subfield_values["NOM.raw"];
+        assert!(column.disk.is_some(), "the column must be spilled");
+        let store = segment.subfield_segment.as_ref().expect("column store");
+        let path = store.test_path().expect("a file of its own");
+        assert!(store.test_truncate(4));
+        let length = std::fs::metadata(path).expect("file metadata").len();
+        assert_eq!(length, 4, "the file itself must be cut");
+    }
+
+    /// `(doc_base, values)` of each segment visited.
+    type WalkedColumns = Vec<(u32, Vec<String>)>;
+
+    /// Walk the whole columns into `visited`, which keeps what came before
+    /// an error.
+    fn walk_nom_columns(
+        index: &DocumentIndex,
+        wanted: impl FnMut(u32, u32) -> bool,
+        visited: &mut WalkedColumns,
+    ) -> std::result::Result<bool, SubfieldColumnReadError> {
+        index.for_each_subfield_column("NOM.raw", wanted, |doc_base, column| {
+            let values = column.iter().map(|(_, value)| value.to_owned());
+            visited.push((doc_base, values.collect()));
+            Ok(())
+        })
+    }
+
+    /// F17 P0.3: both whole-column readers report a truncated column.
+    #[test]
+    fn whole_column_readers_report_a_truncated_column_in_one_segment() {
+        let _own_files = crate::spill::own_files::OwnFiles::new();
+        let index = spilled_nom_segments(1);
+        let mut visited = Vec::new();
+        let walked = walk_nom_columns(&index, |_, _| true, &mut visited);
+        assert_eq!(walked, Ok(true));
+        assert_eq!(visited, [(0, names([0, 1]))]);
+
+        truncate_nom_column(&index, 0);
+        visited.clear();
+        let walked = walk_nom_columns(&index, |_, _| true, &mut visited);
+        let error = column_error("NOM.raw");
+        assert_eq!(walked, Err(error.clone()));
+        assert!(visited.is_empty(), "an unreadable column is not visited");
+        assert_eq!(index.subfield_projection("NOM.raw"), Err(error));
+    }
+
+    /// F17 P0.3: with the middle segment of three truncated, the walk ends
+    /// there and the projection is an error, not the other two segments.
+    #[test]
+    fn whole_column_readers_report_a_truncated_column_in_the_middle_segment() {
+        let _own_files = crate::spill::own_files::OwnFiles::new();
+        let index = spilled_nom_segments(3);
+        let healthy = [(0, names([0, 1])), (2, names([2, 3])), (4, names([4, 5]))];
+        let mut visited = Vec::new();
+        let walked = walk_nom_columns(&index, |_, _| true, &mut visited);
+        assert_eq!(walked, Ok(true));
+        assert_eq!(visited, healthy);
+
+        truncate_nom_column(&index, 1);
+        visited.clear();
+        let walked = walk_nom_columns(&index, |_, _| true, &mut visited);
+        let error = column_error("NOM.raw");
+        assert_eq!(walked, Err(error.clone()));
+        assert_eq!(visited, healthy[..1]);
+        assert_eq!(index.subfield_projection("NOM.raw"), Err(error));
+    }
+
+    /// A segment refused by `wanted` is not read, so its damage is not seen.
+    #[test]
+    fn whole_column_walk_does_not_read_a_refused_segment() {
+        let _own_files = crate::spill::own_files::OwnFiles::new();
+        let index = spilled_nom_segments(3);
+        truncate_nom_column(&index, 1);
+        let mut visited = Vec::new();
+        take_subfield_whole_column_reads_for_test();
+        let walked = walk_nom_columns(&index, |start, _| start != 2, &mut visited);
+        assert_eq!(walked, Ok(true));
+        assert_eq!(take_subfield_whole_column_reads_for_test(), 2);
+        assert_eq!(visited, [(0, names([0, 1])), (4, names([4, 5]))]);
+    }
+
+    /// An error from the visitor ends the walk: no later segment is asked
+    /// for, read or visited.
+    #[test]
+    fn whole_column_walk_stops_at_the_first_visitor_error() {
+        let _own_files = crate::spill::own_files::OwnFiles::new();
+        let index = spilled_nom_segments(3);
+        let mut asked = Vec::new();
+        let mut visited = Vec::new();
+        take_subfield_whole_column_reads_for_test();
+        let walked = index.for_each_subfield_column(
+            "NOM.raw",
+            |start, _| {
+                asked.push(start);
+                true
+            },
+            |doc_base, _| {
+                visited.push(doc_base);
+                Err(column_error("visitor"))
+            },
+        );
+        assert_eq!(walked, Err(column_error("visitor")));
+        assert_eq!(take_subfield_whole_column_reads_for_test(), 1);
+        assert_eq!(asked, [0]);
+        assert_eq!(visited, [0]);
+    }
+
+    /// A code outside the dictionary is an error of the projection, for a
+    /// column held in memory and for a spilled one.
+    #[test]
+    fn subfield_projection_reports_a_code_outside_the_dictionary() {
+        let _own_files = crate::spill::own_files::OwnFiles::new();
+        let healthy = BTreeMap::from([0, 1].map(|id| (id, format!("name{id}"))));
+
+        let mapping = nom_multi_field_mapping();
+        let mut index = DocumentIndex::new();
+        index.set_flush_budget_bytes_override(None);
+        index.set_postings_disk_enabled(false);
+        for (doc_id, nom) in [(0_u32, "Name0"), (1, "Name1")] {
+            index
+                .add_documents_with_mapping_deferred([(doc_id, [("NOM", nom)])], &mapping)
+                .expect("doc indexes");
+        }
+        index.materialize_terms_and_finalize_postings().unwrap();
+        let projection = index.subfield_projection("NOM.raw");
+        assert_eq!(projection, Ok(Some(healthy.clone())));
+        assert!(index.corrupt_subfield_code_for_test("NOM.raw", 0, 9_999));
+        let projection = index.subfield_projection("NOM.raw");
+        assert_eq!(projection, Err(column_error("NOM.raw")));
+
+        let index = spilled_nom_segments(1);
+        let projection = index.subfield_projection("NOM.raw");
+        assert_eq!(projection, Ok(Some(healthy)));
+        overwrite_first_nom_code(&index, 9_999);
+        let projection = index.subfield_projection("NOM.raw");
+        assert_eq!(projection, Err(column_error("NOM.raw")));
+    }
+
+    /// Overwrite the code of the first document in the column file.
+    fn overwrite_first_nom_code(index: &DocumentIndex, code: u32) {
+        use std::os::unix::fs::FileExt;
+        let segment = &index.segments[0];
+        let column = &segment.subfield_values["NOM.raw"];
+        let disk = column.disk.expect("the column must be spilled");
+        let store = segment.subfield_segment.as_ref().expect("column store");
+        let path = store.test_path().expect("a file of its own");
+        let opened = std::fs::File::options().write(true).open(path);
+        let file = opened.expect("column file opens");
+        file.write_all_at(&code.to_le_bytes(), disk.codes_base)
+            .expect("corrupt code lands");
     }
 
     /// PR #32 round 3: the selective readers cross the streaming
