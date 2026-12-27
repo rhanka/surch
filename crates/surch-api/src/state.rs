@@ -6797,6 +6797,70 @@ impl<'a> IndexReader<'a> {
         self.data.index.has_subfield_values(path)
     }
 
+    /// Disposable health probe through the shared guard (429 lot):
+    /// validate every segment declaring `field_path` exactly as
+    /// [`AppState::subfield_projection`] reads it, discarding each column
+    /// after its visit — no map is built or retained. `Ok(false)` iff the
+    /// path has no column; a column that cannot be read back, or a code
+    /// outside its dictionary, in ANY declaring segment is the same error
+    /// the whole-index projection propagates, so the large matched-set
+    /// general path keeps decision D3's surface while streaming only the
+    /// matched documents (see `DocumentIndex::validate_subfield_column`).
+    /// Read through this reader, the probe sees the same published view
+    /// as the id resolution and streaming around it.
+    pub(crate) fn validate_subfield_column(
+        &self,
+        field_path: &str,
+    ) -> Result<bool, SubfieldColumnReadError> {
+        #[cfg(test)]
+        if SUBFIELD_READ_FAIL_FOR_TEST.with(std::cell::Cell::get) {
+            return Err(SubfieldColumnReadError {
+                field_path: field_path.to_owned(),
+            });
+        }
+        self.data.index.validate_subfield_column(field_path)
+    }
+
+    /// Streaming bounded reader through the shared guard: visit
+    /// `(id, value)` for every id of `ids` (ascending, deduplicated — a
+    /// debug-asserted contract of the index-level iterator this wraps)
+    /// that carries a stored `field_path` value, in ascending order,
+    /// through one selective reader per segment for the whole call. The
+    /// guard this reader borrows is held for the whole visit (the
+    /// closure must only record values, never call back into
+    /// `AppState`). A read error aborts with
+    /// [`SubfieldColumnReadError`]; values already visited must be
+    /// discarded. `Ok(false)` iff the path has no column in any segment.
+    pub(crate) fn for_each_subfield_value_streaming(
+        &self,
+        field_path: &str,
+        ids: &[u32],
+        visit: impl FnMut(u32, &str),
+    ) -> Result<bool, SubfieldColumnReadError> {
+        #[cfg(test)]
+        if SUBFIELD_READ_FAIL_FOR_TEST.with(std::cell::Cell::get) {
+            return Err(SubfieldColumnReadError {
+                field_path: field_path.to_owned(),
+            });
+        }
+        #[cfg(test)]
+        SUBFIELD_READS_FOR_TEST.with(|cell| cell.set(cell.get().saturating_add(1)));
+        debug_assert!(
+            ids.windows(2).all(|pair| pair[0] < pair[1]),
+            "for_each_subfield_value_streaming expects ascending unique ids"
+        );
+        self.data.index.for_each_subfield_value_streaming(
+            field_path,
+            |start, end| {
+                let lo = ids.partition_point(|id| *id < start);
+                let hi = ids.partition_point(|id| *id < end);
+                hi - lo
+            },
+            ids.iter().copied(),
+            visit,
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn document_index_for_test(&self) -> &DocumentIndex {
         &self.data.index
@@ -8405,38 +8469,6 @@ impl AppState {
         Ok(Some(projection))
     }
 
-    /// Disposable health probe (429 lot): validate every segment
-    /// declaring `field_path` exactly as [`Self::subfield_projection`]
-    /// reads it, discarding each column after its visit — no map is
-    /// built or retained. `Ok(false)` iff the path has no column; a
-    /// column that cannot be read back, or a code outside its
-    /// dictionary, in ANY declaring segment is the same error the
-    /// whole-index projection propagates, so the large matched-set
-    /// general path keeps decision D3's surface while streaming only
-    /// the matched documents (see
-    /// `DocumentIndex::validate_subfield_column`).
-    pub(crate) fn validate_subfield_column(
-        &self,
-        index: &str,
-        field_path: &str,
-    ) -> Result<bool, SubfieldColumnReadError> {
-        #[cfg(test)]
-        if SUBFIELD_READ_FAIL_FOR_TEST.with(std::cell::Cell::get) {
-            return Err(SubfieldColumnReadError {
-                field_path: field_path.to_owned(),
-            });
-        }
-        self.ensure_terms_ready(index);
-        let store = self
-            .store
-            .read()
-            .expect("in-memory API state lock should not be poisoned");
-        let Some(data) = store.indices.get(index) else {
-            return Ok(false);
-        };
-        data.index.validate_subfield_column(field_path)
-    }
-
     /// Whether `field_path` is a declared multi-field sub-field with a
     /// write-time column (the bounded keyword-sort reader's eligibility
     /// probe, without building the whole-index projection above).
@@ -8564,57 +8596,6 @@ impl AppState {
         } else {
             data.index.for_each_subfield_values(field_paths, ids, visit)
         }
-    }
-
-    /// Streaming bounded reader (PR #32 round 3: SMALL id sets only —
-    /// at most `SMALL_MATCHED_SET_MAX` ids, gated by every caller):
-    /// visit `(id, value)` for every id of
-    /// `ids` (ascending, deduplicated — a debug-asserted contract of
-    /// the index-level iterator this wraps) that carries a stored
-    /// `field_path` value, in ascending order, through one selective
-    /// reader per segment for the whole call. The store read lock is
-    /// held for the whole visit (the closure must only record values,
-    /// never call back into `AppState`). A read error aborts with
-    /// [`surch_index::document_index::SubfieldColumnReadError`]; values
-    /// already visited must be discarded. `Ok(false)` iff the path has
-    /// no column in any segment.
-    pub(crate) fn for_each_subfield_value_streaming(
-        &self,
-        index: &str,
-        field_path: &str,
-        ids: &[u32],
-        visit: impl FnMut(u32, &str),
-    ) -> Result<bool, surch_index::document_index::SubfieldColumnReadError> {
-        #[cfg(test)]
-        if SUBFIELD_READ_FAIL_FOR_TEST.with(std::cell::Cell::get) {
-            return Err(surch_index::document_index::SubfieldColumnReadError {
-                field_path: field_path.to_owned(),
-            });
-        }
-        #[cfg(test)]
-        SUBFIELD_READS_FOR_TEST.with(|cell| cell.set(cell.get().saturating_add(1)));
-        debug_assert!(
-            ids.windows(2).all(|pair| pair[0] < pair[1]),
-            "for_each_subfield_value_streaming expects ascending unique ids"
-        );
-        self.ensure_terms_ready(index);
-        let store = self
-            .store
-            .read()
-            .expect("in-memory API state lock should not be poisoned");
-        let Some(data) = store.indices.get(index) else {
-            return Ok(false);
-        };
-        data.index.for_each_subfield_value_streaming(
-            field_path,
-            |start, end| {
-                let lo = ids.partition_point(|id| *id < start);
-                let hi = ids.partition_point(|id| *id < end);
-                hi - lo
-            },
-            ids.iter().copied(),
-            visit,
-        )
     }
 
     /// Test hook (PR #32 round 3): overwrite the resident code of

@@ -4079,7 +4079,7 @@ impl SubfieldProjections {
 /// the MATCHED documents only (PR #32 round 3).
 ///
 /// Fed directly by the streaming bounded reader
-/// ([`AppState::for_each_subfield_value_streaming`]), ONE pass per
+/// ([`IndexReader::for_each_subfield_value_streaming`]), ONE pass per
 /// distinct dotted path over ALL matched documents, so each path's
 /// reader is built once per segment for the whole projection (no
 /// per-chunk rebuild of readers or dictionary caches — the dense-set
@@ -4105,7 +4105,7 @@ impl SubfieldProjections {
 /// [`SMALL_MATCHED_SET_MAX`], the sets the whole-index collection
 /// used to serve), every stored path is FIRST validated over ALL
 /// segments declaring it by the disposable probe
-/// ([`AppState::validate_subfield_column`]): each column is read
+/// ([`IndexReader::validate_subfield_column`]): each column is read
 /// whole and discarded, so an unreadable segment fails the request
 /// exactly as the whole-index collection failed it — decision D3,
 /// including a segment holding no matched document — while no
@@ -4115,6 +4115,14 @@ impl SubfieldProjections {
 /// The projection is resolved against the first index. Sort, composite
 /// and date histograms keep their first-index public-id lookup. Terms
 /// and cardinality resolve values using each document's own index.
+///
+/// Column detection, the probe, public→internal id resolution and
+/// streaming all read through ONE published view
+/// ([`AppState::with_search_reader`]): a concurrent delete/recreate of
+/// the index waits for that guard, so an internal id can never be
+/// paired with a column value of a different index generation — the
+/// same single-guard discipline the whole-index projection translated
+/// ids under before this streaming form existed.
 fn collect_matched_subfield_projections(
     state: &AppState,
     index: Option<&str>,
@@ -4122,9 +4130,8 @@ fn collect_matched_subfield_projections(
     matched_documents: &[ScoredDocument],
     validate_unmatched_segments: bool,
 ) -> Result<SubfieldProjections, OpenSearchError> {
-    let mut projections = SubfieldProjections::default();
     let Some(index) = index else {
-        return Ok(projections);
+        return Ok(SubfieldProjections::default());
     };
 
     let mut paths: BTreeSet<&str> = BTreeSet::new();
@@ -4152,79 +4159,99 @@ fn collect_matched_subfield_projections(
         }
     }
 
-    // Only dotted paths can be multi-field sub-fields, and only a path
-    // with a write-time column is read at all (the rest keep the legacy
-    // parent `_source` alias); both checks come before any column read.
-    let paths: Vec<&str> = paths
+    // Only dotted paths can be multi-field sub-fields (the rest keep
+    // the legacy parent `_source` alias). The stored-column check is
+    // part of the single published view below and comes before any
+    // column read.
+    let dotted_paths: Vec<&str> = paths
         .into_iter()
         .filter(|path| path.contains('.'))
-        .filter(|path| state.has_subfield_column(index, path))
         .collect();
-    if paths.is_empty() {
-        return Ok(projections);
+    if dotted_paths.is_empty() {
+        return Ok(SubfieldProjections::default());
     }
-    // Every stored path gets its entry up front, even when no matched
-    // document carries a value (the empty-entry distinction above).
-    for path in &paths {
-        projections
-            .by_field
-            .insert((*path).to_owned(), BTreeMap::new());
-    }
-    if validate_unmatched_segments {
-        for path in &paths {
-            state
-                .validate_subfield_column(index, path)
-                .map_err(|error| keyword_column_error(index, &error))?;
-        }
-    }
-    // One pass over the whole matched set — no
-    // chunking, so each path's streaming call below builds exactly one
-    // selective reader per segment for the entire projection.
-    // `(internal id, public id)` pairs are sorted (and deduplicated:
-    // two matched documents sharing a public id resolve to one
-    // internal id and one map entry, exactly as the map-keyed
-    // predecessors behaved) and each path streams its values over
-    // them in ascending order, inserted into the map as they arrive —
-    // no per-path value vector. The streaming reader pulls ids in
-    // blocks and bounds each segment's dictionary decision by the
-    // matched count in that segment, so this serves any set size;
-    // the caller gate only selects whether the probe above runs.
-    let public_ids: Vec<&str> = matched_documents
-        .iter()
-        .map(|document| document.doc.id.as_str())
-        .collect();
-    let internal_ids = state.internal_doc_ids(index, &public_ids);
-    let mut pairs: Vec<(u32, &str)> = public_ids
-        .iter()
-        .zip(&internal_ids)
-        .filter_map(|(&public_id, internal_id)| internal_id.map(|id| (id, public_id)))
-        .collect();
-    if pairs.is_empty() {
-        return Ok(projections);
-    }
-    pairs.sort_unstable_by_key(|pair| pair.0);
-    pairs.dedup_by_key(|pair| pair.0);
-    let ids: Vec<u32> = pairs.iter().map(|pair| pair.0).collect();
-    for path in &paths {
-        let mut slot = 0_usize;
-        let by_public_id = projections
-            .by_field
-            .get_mut(*path)
-            .expect("stored paths were inserted above");
-        state
-            .for_each_subfield_value_streaming(index, path, &ids, |doc, value| {
-                while slot < pairs.len() && pairs[slot].0 < doc {
-                    slot += 1;
+    // One published view for the whole collection: detection, probe,
+    // id resolution and streaming read through the same guard, so a
+    // concurrent replacement of the index cannot split them across
+    // generations. The closure must not call back into `AppState`
+    // lock-taking methods — it reads only through the reader.
+    state.with_search_reader(
+        index,
+        |reader| -> Result<SubfieldProjections, OpenSearchError> {
+            let Some(reader) = reader else {
+                return Ok(SubfieldProjections::default());
+            };
+            let paths: Vec<&str> = dotted_paths
+                .into_iter()
+                .filter(|path| reader.has_subfield_column(path))
+                .collect();
+            if paths.is_empty() {
+                return Ok(SubfieldProjections::default());
+            }
+            let mut projections = SubfieldProjections::default();
+            // Every stored path gets its entry up front, even when no matched
+            // document carries a value (the empty-entry distinction above).
+            for path in &paths {
+                projections
+                    .by_field
+                    .insert((*path).to_owned(), BTreeMap::new());
+            }
+            if validate_unmatched_segments {
+                for path in &paths {
+                    reader
+                        .validate_subfield_column(path)
+                        .map_err(|error| keyword_column_error(index, &error))?;
                 }
-                if slot < pairs.len() && pairs[slot].0 == doc {
-                    by_public_id.insert(pairs[slot].1.to_owned(), value.to_owned());
-                    slot += 1;
-                }
-            })
-            .map_err(|error| keyword_column_error(index, &error))?;
-    }
-
-    Ok(projections)
+            }
+            // One pass over the whole matched set — no
+            // chunking, so each path's streaming call below builds exactly one
+            // selective reader per segment for the entire projection.
+            // `(internal id, public id)` pairs are sorted (and deduplicated:
+            // two matched documents sharing a public id resolve to one
+            // internal id and one map entry, exactly as the map-keyed
+            // predecessors behaved) and each path streams its values over
+            // them in ascending order, inserted into the map as they arrive —
+            // no per-path value vector. The streaming reader pulls ids in
+            // blocks and bounds each segment's dictionary decision by the
+            // matched count in that segment, so this serves any set size;
+            // the caller gate only selects whether the probe above runs.
+            let public_ids: Vec<&str> = matched_documents
+                .iter()
+                .map(|document| document.doc.id.as_str())
+                .collect();
+            let internal_ids = reader.internal_doc_ids(&public_ids);
+            let mut pairs: Vec<(u32, &str)> = public_ids
+                .iter()
+                .zip(&internal_ids)
+                .filter_map(|(&public_id, internal_id)| internal_id.map(|id| (id, public_id)))
+                .collect();
+            if pairs.is_empty() {
+                return Ok(projections);
+            }
+            pairs.sort_unstable_by_key(|pair| pair.0);
+            pairs.dedup_by_key(|pair| pair.0);
+            let ids: Vec<u32> = pairs.iter().map(|pair| pair.0).collect();
+            for path in &paths {
+                let mut slot = 0_usize;
+                let by_public_id = projections
+                    .by_field
+                    .get_mut(*path)
+                    .expect("stored paths were inserted above");
+                reader
+                    .for_each_subfield_value_streaming(path, &ids, |doc, value| {
+                        while slot < pairs.len() && pairs[slot].0 < doc {
+                            slot += 1;
+                        }
+                        if slot < pairs.len() && pairs[slot].0 == doc {
+                            by_public_id.insert(pairs[slot].1.to_owned(), value.to_owned());
+                            slot += 1;
+                        }
+                    })
+                    .map_err(|error| keyword_column_error(index, &error))?;
+            }
+            Ok(projections)
+        },
+    )
 }
 
 /// A12.1+A12.2+A12.3+A12.4: dispatch every declared aggregation against
