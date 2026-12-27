@@ -267,30 +267,39 @@ async fn a_search_stays_within_its_memory_limit_and_gives_it_back() {
 }
 
 /// 429 regression (diagnostic §4): a large filtered aggregation on a
-/// sub-field, answered by the general path, stays within a 1 MiB
-/// memory limit.
+/// sub-field, answered by the general path, stays within its memory
+/// limit. The limit is derived, not picked: at the checkpoint right
+/// after the projections are collected, the live set is the matched
+/// documents plus the projection map held beside them.
 ///
-/// 4 000 documents carry a ~160-byte `ville` value in three groups.
+/// 6 000 documents carry a ~160-byte `ville` value in three groups.
 /// The `must_not` makes the candidate set inexact, so the doc-values
 /// path declines and the general path runs; it retains 2 666
-/// documents (above the 2 048 small-set gate). Before the fix the
-/// general path built whole-index projection maps (4 000 entries of
-/// ~160-byte values, public ids and tree overhead, held beside the
-/// matched documents): at the checkpoint after the projections that
-/// alone exceeds 1 MiB, and the request was refused with
-/// `429 circuit_breaking_exception` although the aggregation only
-/// ever reads the matched documents. The fix streams the matched
-/// projections (2 666 entries) behind a disposable probe that reads
-/// each declaring segment's column whole and discards it, so the
-/// same request answers under the limit with exact buckets. The
-/// peak stays far below the purge threshold, so this test leaves
-/// the purge and cancellation counters the other test reads
-/// untouched.
+/// documents (above the 2 048 small-set gate). Live at that
+/// checkpoint, after the fix: the matched documents
+/// (2 666 × (64-byte `ScoredDocument` slot + 16-byte id bin +
+/// 16-byte index bin) ≈ 250 KiB; sources are `Arc`-shared with the
+/// index, never copied) and the matched projection map
+/// (2 666 × (160-byte value + 16-byte key) ≈ 458 KiB, plus B-tree
+/// nodes ≈ 298 KiB at the ~6/11 leaf occupancy ascending inserts
+/// leave, 576-byte leaf bin) — ≈ 1 022 KiB in all. The disposable
+/// probe (resident column borrowed in place, dropped per segment)
+/// and the streaming temporaries are already dead by then, and no
+/// poll runs inside the collection, so neither ever counts. Before
+/// the probe fix the same checkpoint held a whole-index map of
+/// 6 000 entries (≈ 1 698 KiB by the same arithmetic), for
+/// ≈ 1 964 KiB live — above the 1 280 KiB (5/4 MiB) limit, hence
+/// the `429 circuit_breaking_exception` although the aggregation
+/// only ever reads the matched documents. The fix streams the
+/// matched projections behind that probe, so the request answers
+/// under the limit with exact buckets. The peak stays far below
+/// the purge threshold, so this test leaves the purge and
+/// cancellation counters the other test reads untouched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_large_filtered_aggregation_on_a_subfield_stays_within_its_memory_limit() {
     let _serial = serial().await;
     std::env::set_var("SURCH_SEARCH_THREADS", "1");
-    std::env::set_var("SURCH_SEARCH_MEMORY_LIMIT_BYTES", "1048576");
+    std::env::set_var("SURCH_SEARCH_MEMORY_LIMIT_BYTES", (5 * MIB / 4).to_string());
     let shared = AppRouterState::default();
     let state = shared.app.clone();
 
@@ -303,15 +312,15 @@ async fn a_large_filtered_aggregation_on_a_subfield_stays_within_its_memory_limi
     state.create_index("villes", Some(mapping), json!({}), Default::default());
     let ville = |grp: &str| format!("ville-{grp}-{}", "x".repeat(151));
     let group = |n: usize| {
-        if n < 1334 {
+        if n < 3334 {
             "g0"
-        } else if n < 2667 {
+        } else if n < 4667 {
             "g1"
         } else {
             "g2"
         }
     };
-    for chunk in (0..4_000_usize).collect::<Vec<_>>().chunks(1_000) {
+    for chunk in (0..6_000_usize).collect::<Vec<_>>().chunks(1_000) {
         let writes = chunk
             .iter()
             .map(|&n| {
@@ -356,7 +365,7 @@ async fn a_large_filtered_aggregation_on_a_subfield_stays_within_its_memory_limi
     let expected = BTreeMap::from([(v1.as_str(), 1333_u64), (v2.as_str(), 1333)]);
 
     // The first request warms the worker's caches; the second is the
-    // measured one. Both must answer exactly, under the 1 MiB limit.
+    // measured one. Both must answer exactly, under the limit.
     for attempt in 0..2 {
         let response = search().send().await.unwrap();
         assert_eq!(response.status(), 200, "attempt {attempt}");
