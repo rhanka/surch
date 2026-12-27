@@ -14821,10 +14821,29 @@ fn index_terms_for_source(source: &Value, field: &str, mapping: &IndexMapping) -
     if let Some(value) = source.get(source_path(mapping, field)) {
         scalars(value, &mut values);
     }
-    values
-        .iter()
-        .flat_map(|value| index_terms_for_value(mapping, field, value))
-        .collect()
+    let mut terms = Vec::new();
+    for value in &values {
+        let value_terms = index_terms_for_value(mapping, field, value);
+        if value_terms.is_empty()
+            && !mapping.ignores_value(field, value)
+            && mapping
+                .resolve_field(field)
+                .is_some_and(|m| m.field_type == FieldType::Keyword)
+        {
+            // Postings completion: the indexer synthesizes the `""` term
+            // for a keyword value that analyses to no token (the empty
+            // string), while the analyzer itself emits nothing for it —
+            // so `index_terms` is empty here. Mirror the synthesis or
+            // every `_source` predicate (the `range` of `_count`, the
+            // source verifies) misses the document the FST walk finds.
+            // `mapping.index_terms` stays untouched, so the range-ordinal
+            // certificate keeps refusing the empty column value.
+            terms.push(String::new());
+        } else {
+            terms.extend(value_terms);
+        }
+    }
+    terms
 }
 
 pub fn range_field_matches(

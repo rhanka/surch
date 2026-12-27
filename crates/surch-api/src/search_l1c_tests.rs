@@ -4353,6 +4353,65 @@ async fn f16_empty_string_city_value_counts_empty_key_on_all_paths() {
     }
 }
 
+#[tokio::test]
+async fn f16_empty_keyword_range_search_and_count_agree() {
+    // P1 after postings completion: the empty keyword term is in the
+    // dictionary, so the FST range walk of `_search` finds the document,
+    // while `_count` evaluates the same range on `_source` through
+    // `range_field_matches`, whose index terms for `""` are empty. Both
+    // counters must agree (1) on a top-level keyword (`SEXE`) and on a
+    // keyword sub-field (`COMMUNE_NAISSANCE.raw`).
+    let docs = [
+        ("empty".into(), json!({"SEXE": "", "COMMUNE_NAISSANCE": ""})),
+        (
+            "other".into(),
+            json!({"SEXE": "F", "COMMUNE_NAISSANCE": "Aubelune"}),
+        ),
+        ("absent".into(), json!({})),
+    ];
+    let indices = [INDEX.to_owned()];
+    for layout in [Layout::SingleRam, Layout::DiskMultiSegment] {
+        let state = build(layout, &docs, &[]).await;
+        let router = app_router_with_state(AppRouterState {
+            app: state.clone(),
+            ..Default::default()
+        });
+        for field in ["SEXE", "COMMUNE_NAISSANCE.raw"] {
+            let range = json!({"range": {field: {"gte": "", "lte": ""}}});
+            let request = parse_search_request(
+                &json!({
+                    "query": range.clone(),
+                    "track_total_hits": true,
+                    "size": 10,
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let (response, _) = f16_search(&state, &indices, &request, None);
+            let search_total = response["hits"]["total"]["value"]
+                .as_u64()
+                .expect("search total");
+            let count_response = send(
+                &router,
+                Method::POST,
+                &format!("/{INDEX}/_count"),
+                json!({"query": range}).to_string(),
+            )
+            .await;
+            let count_total = count_response["count"].as_u64().expect("count total");
+            eprintln!(
+                "{layout:?} {field}: _search={search_total} _count={count_total} \
+                 count_response={count_response}"
+            );
+            assert_eq!(search_total, 1, "{layout:?} {field}: _search total");
+            assert_eq!(
+                count_total, search_total,
+                "{layout:?} {field}: _count must agree with _search"
+            );
+        }
+    }
+}
+
 async fn f16_custom_index(
     router: &axum::Router,
     index: &str,
