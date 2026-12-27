@@ -5019,10 +5019,17 @@ async fn f16_literal_field_shadowing_subfield_search_and_count_agree() {
     });
     let created = send(&router, Method::PUT, "/collide", definition.to_string()).await;
     assert_eq!(created["acknowledged"], true, "PUT /collide: {created}");
+    // P2 (6th cross-review of 710c89b): the fixture also carries the
+    // literal key alone and both keys in one document, so the union
+    // of the two writings is probed from every side — the `["",""]`
+    // range then counts obj + literal-only + both (3) and the
+    // `[Hello,Hello]` range counts scalar + both-parent (2).
     let bulk = concat!(
         "{\"index\":{\"_id\":\"obj-doc\"}}\n{\"p\":[[{}]]}\n",
         "{\"index\":{\"_id\":\"scalar-doc\"}}\n{\"p\":\" Hello \"}\n",
         "{\"index\":{\"_id\":\"control-doc\"}}\n{\"p\":\"zzz\"}\n",
+        "{\"index\":{\"_id\":\"literal-doc\"}}\n{\"p.raw\":\"\"}\n",
+        "{\"index\":{\"_id\":\"both-doc\"}}\n{\"p\":\" Hello \",\"p.raw\":\"\"}\n",
     );
     let body = send(&router, Method::POST, "/collide/_bulk", bulk.to_owned()).await;
     assert_eq!(body["errors"], false, "bulk failed: {body:?}");
@@ -5031,23 +5038,233 @@ async fn f16_literal_field_shadowing_subfield_search_and_count_agree() {
     let range = json!({"range": {"p.raw": {"gte": "", "lte": ""}}});
     let (search_total, count_total) = f16_router_totals(&router, "collide", &range).await;
     eprintln!(
-        "collision range [\"\",\"\"]: _search={search_total} _count={count_total} expected=1"
+        "collision range [\"\",\"\"]: _search={search_total} _count={count_total} expected=3"
     );
-    assert_eq!(search_total, 1, "collision empty range: _search total");
+    assert_eq!(search_total, 3, "collision empty range: _search total");
     assert_eq!(
-        count_total, 1,
+        count_total, 3,
         "collision empty range: _count must agree with _search"
     );
 
     let range = json!({"range": {"p.raw": {"gte": "Hello", "lte": "Hello"}}});
     let (search_total, count_total) = f16_router_totals(&router, "collide", &range).await;
     eprintln!(
-        "collision range [Hello,Hello]: _search={search_total} _count={count_total} expected=1"
+        "collision range [Hello,Hello]: _search={search_total} _count={count_total} expected=2"
     );
-    assert_eq!(search_total, 1, "collision scalar range: _search total");
+    assert_eq!(search_total, 2, "collision scalar range: _search total");
+    assert_eq!(
+        count_total, 2,
+        "collision scalar range: _count must agree with _search"
+    );
+}
+
+#[tokio::test]
+async fn f16_dotted_subfield_name_collision_search_and_count_agree() {
+    // P1-1 (6th cross-review of 710c89b): the mapping declares `p`
+    // with a keyword sub-field NAMED `a.raw` AND a literal `p.a.raw`
+    // keyword. The indexer fans the parent value out under the path
+    // `p.a.raw` (`{field}.{sub_name}`), so `{"p":""}` writes the `""`
+    // posting there. The `_source` predicate split the queried field
+    // at its LAST dot (`p.a` + `raw`), found no `p.a` parent, and
+    // read only the absent literal key: `_search=1`, `_count=0` on
+    // `["",""]`. The predicate must try every split point against
+    // the declared sub-fields, mirroring the indexer. The fixture
+    // covers the parent key alone, the literal key alone, both keys
+    // in one document, on the empty range and on a scalar range.
+    let definition = json!({
+        "settings": {},
+        "mappings": {"properties": {
+            "p": {"type": "keyword", "fields": {"a.raw": {"type": "keyword"}}},
+            "p.a.raw": {"type": "keyword"}
+        }}
+    });
+    let state = AppState::default();
+    let router = app_router_with_state(AppRouterState {
+        app: state.clone(),
+        ..Default::default()
+    });
+    let created = send(&router, Method::PUT, "/dotted", definition.to_string()).await;
+    assert_eq!(created["acknowledged"], true, "PUT /dotted: {created}");
+    let bulk = concat!(
+        "{\"index\":{\"_id\":\"parent-empty\"}}\n{\"p\":\"\"}\n",
+        "{\"index\":{\"_id\":\"literal-empty\"}}\n{\"p.a.raw\":\"\"}\n",
+        "{\"index\":{\"_id\":\"both\"}}\n{\"p\":\"x\",\"p.a.raw\":\"\"}\n",
+        "{\"index\":{\"_id\":\"control\"}}\n{\"p\":\"zzz\",\"p.a.raw\":\"yyy\"}\n",
+        "{\"index\":{\"_id\":\"parent-hello\"}}\n{\"p\":\"Hello\"}\n",
+        "{\"index\":{\"_id\":\"literal-hello\"}}\n{\"p.a.raw\":\"Hello\"}\n",
+    );
+    let body = send(&router, Method::POST, "/dotted/_bulk", bulk.to_owned()).await;
+    assert_eq!(body["errors"], false, "bulk failed: {body:?}");
+    send(&router, Method::POST, "/dotted/_refresh", String::new()).await;
+
+    let range = json!({"range": {"p.a.raw": {"gte": "", "lte": ""}}});
+    let (search_total, count_total) = f16_router_totals(&router, "dotted", &range).await;
+    eprintln!(
+        "dotted-subfield range [\"\",\"\"]: _search={search_total} _count={count_total} expected=3"
+    );
+    assert_eq!(search_total, 3, "dotted empty range: _search total");
+    assert_eq!(
+        count_total, 3,
+        "dotted empty range: _count must agree with _search"
+    );
+
+    let range = json!({"range": {"p.a.raw": {"gte": "Hello", "lte": "Hello"}}});
+    let (search_total, count_total) = f16_router_totals(&router, "dotted", &range).await;
+    eprintln!(
+        "dotted-subfield range [Hello,Hello]: _search={search_total} _count={count_total} expected=2"
+    );
+    assert_eq!(search_total, 2, "dotted scalar range: _search total");
+    assert_eq!(
+        count_total, 2,
+        "dotted scalar range: _count must agree with _search"
+    );
+}
+
+#[tokio::test]
+async fn f16_empty_field_name_document_search_and_count_agree() {
+    // P1-2 (6th cross-review of 710c89b): `{"p":"","":"boom"}` is
+    // accepted by the HTTP parse, its `_source` is retained, but
+    // `analyze_document` rejects the WHOLE document
+    // (`EmptyFieldName`), so it carries no posting at all. The
+    // `_source` predicate synthesized the parent's `""` anyway:
+    // `_search=0`, `_count=1` on `["",""]`. A document the analysis
+    // refuses has no index terms on ANY field — the predicate must
+    // mirror that refusal. The plain-keyword index proves the same
+    // false positive without any collision (pre-existing write-side
+    // retention of a retrievable but unindexed document, pinned by
+    // the GET below).
+    let definition = json!({
+        "settings": {},
+        "mappings": {"properties": {
+            "p": {"type": "keyword", "fields": {"raw": {"type": "keyword"}}},
+            "p.raw": {"type": "keyword"},
+            "kw": {"type": "keyword"}
+        }}
+    });
+    let state = AppState::default();
+    let router = app_router_with_state(AppRouterState {
+        app: state.clone(),
+        ..Default::default()
+    });
+    let created = send(&router, Method::PUT, "/poisoned", definition.to_string()).await;
+    assert_eq!(created["acknowledged"], true, "PUT /poisoned: {created}");
+    let bulk = concat!(
+        "{\"index\":{\"_id\":\"poison\"}}\n{\"p\":\"\",\"kw\":\"\",\"\":\"boom\"}\n",
+        "{\"index\":{\"_id\":\"control\"}}\n{\"p\":\"\",\"kw\":\"\"}\n",
+    );
+    let body = send(&router, Method::POST, "/poisoned/_bulk", bulk.to_owned()).await;
+    eprintln!("poisoned bulk: {body}");
+    // Pre-existing write-side behaviour, classified in the PR
+    // comment: the unindexable document is silently accepted
+    // (`created`, no bulk error) and stays retrievable by id; only
+    // its field postings are absent. This lot aligns the `_source`
+    // predicates on that absence; refusing the document at write
+    // time is the separate clean fix the conductor arbitrates.
+    assert_eq!(body["errors"], false, "poisoned bulk acceptance: {body}");
+    send(&router, Method::POST, "/poisoned/_refresh", String::new()).await;
+    let fetched = send(&router, Method::GET, "/poisoned/_doc/poison", String::new()).await;
+    eprintln!(
+        "poisoned doc by id: found={} source={}",
+        fetched["found"], fetched["_source"]
+    );
+    assert_eq!(
+        fetched["found"], true,
+        "poisoned doc stays retrievable: {fetched}"
+    );
+
+    let match_all = json!({"match_all": {}});
+    let (search_total, count_total) = f16_router_totals(&router, "poisoned", &match_all).await;
+    eprintln!("poisoned match_all: _search={search_total} _count={count_total} expected=2/2");
+    assert_eq!(search_total, 2, "poisoned match_all: _search total");
+    assert_eq!(count_total, 2, "poisoned match_all: _count total");
+
+    let range = json!({"range": {"p.raw": {"gte": "", "lte": ""}}});
+    let (search_total, count_total) = f16_router_totals(&router, "poisoned", &range).await;
+    eprintln!(
+        "poisoned collision range [\"\",\"\"]: _search={search_total} _count={count_total} expected=1"
+    );
+    assert_eq!(search_total, 1, "poisoned collision range: _search total");
     assert_eq!(
         count_total, 1,
-        "collision scalar range: _count must agree with _search"
+        "poisoned collision range: _count must agree with _search"
+    );
+
+    let range = json!({"range": {"kw": {"gte": "", "lte": ""}}});
+    let (search_total, count_total) = f16_router_totals(&router, "poisoned", &range).await;
+    eprintln!(
+        "poisoned plain range [\"\",\"\"]: _search={search_total} _count={count_total} expected=1"
+    );
+    assert_eq!(search_total, 1, "poisoned plain range: _search total");
+    assert_eq!(
+        count_total, 1,
+        "poisoned plain range: _count must agree with _search"
+    );
+}
+
+#[tokio::test]
+async fn f16_date_literal_collision_search_and_count_agree() {
+    // P1-3 (6th cross-review of 710c89b): `p` carries a keyword `raw`
+    // sub-field and the literal `p.raw` is a `date`. The postings of
+    // `p.raw` are the UNION of both writings, so the `_search` date
+    // shortcut — which rebuilds a value from every term and applies
+    // the date predicate, lexical fallback included — accepted the
+    // keyword sub-field's `""` term (and a date-looking keyword
+    // term) as date values: `_search=3`, `_count=1` under
+    // `lte:"20000101"` while `_count` reads only the literal date
+    // key. The shortcut's certificate (every term rebuilds a value
+    // OF THE LITERAL FIELD) is void under the collision, so it must
+    // decline and leave the `_source` predicate — the literal
+    // reading `_count` applies — to answer. The plain `d` date field
+    // beside it proves the shortcut still serves without collision.
+    let definition = json!({
+        "settings": {},
+        "mappings": {"properties": {
+            "p": {"type": "keyword", "fields": {"raw": {"type": "keyword"}}},
+            "p.raw": {"type": "date"},
+            "d": {"type": "date"}
+        }}
+    });
+    let state = AppState::default();
+    let router = app_router_with_state(AppRouterState {
+        app: state.clone(),
+        ..Default::default()
+    });
+    let created = send(&router, Method::PUT, "/datecollide", definition.to_string()).await;
+    assert_eq!(created["acknowledged"], true, "PUT /datecollide: {created}");
+    let bulk = concat!(
+        "{\"index\":{\"_id\":\"parent-empty\"}}\n{\"p\":\"\"}\n",
+        "{\"index\":{\"_id\":\"literal-out\"}}\n{\"p.raw\":\"20260101\"}\n",
+        "{\"index\":{\"_id\":\"literal-in\"}}\n{\"p.raw\":\"19990101\"}\n",
+        "{\"index\":{\"_id\":\"parent-date-like\"}}\n{\"p\":\"19990101\"}\n",
+        "{\"index\":{\"_id\":\"plain-in\"}}\n{\"d\":\"19990101\"}\n",
+        "{\"index\":{\"_id\":\"plain-out\"}}\n{\"d\":\"20260101\"}\n",
+    );
+    let body = send(&router, Method::POST, "/datecollide/_bulk", bulk.to_owned()).await;
+    assert_eq!(body["errors"], false, "bulk failed: {body:?}");
+    send(
+        &router,
+        Method::POST,
+        "/datecollide/_refresh",
+        String::new(),
+    )
+    .await;
+
+    let range = json!({"range": {"p.raw": {"lte": "20000101"}}});
+    let (search_total, count_total) = f16_router_totals(&router, "datecollide", &range).await;
+    eprintln!("date collision lte20000101: _search={search_total} _count={count_total} expected=1");
+    assert_eq!(search_total, 1, "date collision range: _search total");
+    assert_eq!(
+        count_total, 1,
+        "date collision range: _count must agree with _search"
+    );
+
+    let range = json!({"range": {"d": {"lte": "20000101"}}});
+    let (search_total, count_total) = f16_router_totals(&router, "datecollide", &range).await;
+    eprintln!("date plain lte20000101: _search={search_total} _count={count_total} expected=1");
+    assert_eq!(search_total, 1, "date plain range: _search total");
+    assert_eq!(
+        count_total, 1,
+        "date plain range: _count must agree with _search"
     );
 }
 

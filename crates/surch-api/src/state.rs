@@ -7564,7 +7564,10 @@ fn normalized_terms_for_field(value: &str, field: &str, mapping: &IndexMapping) 
     mapping.search_terms(field, value)
 }
 
-fn indexed_fields_for_document(document: &Value, mapping: &IndexMapping) -> Vec<(String, String)> {
+pub(crate) fn indexed_fields_for_document(
+    document: &Value,
+    mapping: &IndexMapping,
+) -> Vec<(String, String)> {
     let Some(object) = document.as_object() else {
         return Vec::new();
     };
