@@ -147,9 +147,11 @@ pub enum CompositeSourceKind {
 }
 
 /// PR #32 round 3: matched-set size at and below which the matched-only
-/// (selective) aggregation and sort-projection readers run. Above it,
-/// every path is exactly main's (whole-index projections, whole-column
-/// readers, dense ordinals). This is the pre-existing
+/// (selective) aggregation and sort-projection readers run without the
+/// disposable validation probe. Above it, the remaining whole-column
+/// readers (doc-values walks, per-id sort readers) keep main's
+/// behaviour, while the general path's projections stream the matched
+/// documents behind the probe (429 lot). This is the pre-existing
 /// `DOC_VALUES_MIN_MATCHED` threshold of the doc-values aggregation
 /// path, now the single small-set gate for rounds 1-2 code.
 pub(crate) const SMALL_MATCHED_SET_MAX: u64 = 2_048;
@@ -3961,8 +3963,12 @@ fn run_search_paths(
     // replay OOM (an empty conjunction sorting by `NOM.raw`).
     // PR #32 round 3 gate: small matched sets read only the matched
     // documents (one selective reader per segment and field for the
-    // whole projection); large/dense sets take EXACTLY main's
-    // whole-index projection path.
+    // whole projection). Large sets stream the matched documents the
+    // same way, preceded by the disposable validation probe (429
+    // lot): every segment declaring a projected field is read whole
+    // and discarded, so an unreadable column still fails the request
+    // (decision D3) without retaining the whole-index projection
+    // maps whose O(index) cost tripped the memory limit.
     let subfield_projections = if matched_documents.is_empty() {
         SubfieldProjections::default()
     } else if (matched_documents.len() as u64) <= SMALL_MATCHED_SET_MAX {
@@ -3971,9 +3977,16 @@ fn run_search_paths(
             indices.first().map(String::as_str),
             request,
             &matched_documents,
+            false,
         )?
     } else {
-        collect_subfield_projections(state, indices.first().map(String::as_str), request)?
+        collect_matched_subfield_projections(
+            state,
+            indices.first().map(String::as_str),
+            request,
+            &matched_documents,
+            true,
+        )?
     };
     Stage::Scoring.check()?;
     sort_scored_documents(
@@ -4030,10 +4043,9 @@ fn run_search_paths(
 /// projections, keyed by qualified field path (`"NOM.raw"`). Each inner
 /// map is `public _id -> stored value` (the sub-field's analysed token,
 /// already lowercased/asciifolded for a `.norm`/`.raw` keyword), built
-/// once per query: over the matched documents only for small matched
-/// sets ([`collect_matched_subfield_projections`], PR #32 round 3), or
-/// over the whole index exactly as on main for large sets
-/// ([`collect_subfield_projections`]).
+/// once per query over the matched documents only
+/// ([`collect_matched_subfield_projections`], PR #32 round 3; large
+/// sets add the disposable validation probe described there).
 ///
 /// A path absent from the map (or whose lookup returned `None`) is NOT a
 /// stored sub-field, so sort/agg fall back to the legacy `_source` alias
@@ -4063,89 +4075,22 @@ impl SubfieldProjections {
 }
 
 /// A10 → A12 (Phase 4): gather the stored projection for every sub-field
-/// path referenced by the request's `sort` clauses or aggregations.
-///
-/// One [`AppState::subfield_projection`] call per distinct path; paths
-/// that are not stored sub-fields (top-level fields, or sub-fields on an
-/// index without an explicit multi-field mapping) contribute nothing, so
-/// the resulting map only holds the paths the query side should resolve
-/// against the A10 storage.
-///
-/// PR #32 round 3: this whole-index collection serves LARGE matched sets
-/// (more than [`SMALL_MATCHED_SET_MAX`]); small sets use
-/// [`collect_matched_subfield_projections`] below. A column that cannot be
-/// read back, in any segment, is the ES-shaped 500
-/// ([`keyword_column_error`]), never a partial 200.
-fn collect_subfield_projections(
-    state: &AppState,
-    index: Option<&str>,
-    request: &SearchRequest,
-) -> Result<SubfieldProjections, OpenSearchError> {
-    let mut projections = SubfieldProjections::default();
-    let Some(index) = index else {
-        return Ok(projections);
-    };
-
-    let mut paths: BTreeSet<&str> = BTreeSet::new();
-    for clause in &request.sort {
-        if clause.field != "_score" {
-            paths.insert(clause.field.as_str());
-        }
-    }
-    for (_, spec) in &request.aggs {
-        match spec {
-            AggSpec::Terms { field, .. }
-            | AggSpec::DateHistogram { field, .. }
-            | AggSpec::Cardinality { field } => {
-                paths.insert(field.as_str());
-            }
-            AggSpec::Composite { sources, .. } => {
-                for source in sources {
-                    let field = match &source.kind {
-                        CompositeSourceKind::Terms { field } => field,
-                        CompositeSourceKind::DateHistogram { field, .. } => field,
-                    };
-                    paths.insert(field.as_str());
-                }
-            }
-        }
-    }
-
-    for path in paths {
-        // Only dotted paths can be multi-field sub-fields; skip the
-        // top-level field lookups entirely (they always return `None`).
-        if !path.contains('.') {
-            continue;
-        }
-        let projection = state
-            .subfield_projection(index, path)
-            .map_err(|error| keyword_column_error(index, &error))?;
-        if let Some(projection) = projection {
-            projections.by_field.insert(path.to_owned(), projection);
-        }
-    }
-
-    Ok(projections)
-}
-
-/// A10 → A12 (Phase 4): gather the stored projection for every sub-field
 /// path referenced by the request's `sort` clauses or aggregations, over
-/// the MATCHED documents only (PR #32 round 3: small matched sets —
-/// at most [`SMALL_MATCHED_SET_MAX`] documents — only; the caller
-/// gates).
+/// the MATCHED documents only (PR #32 round 3).
 ///
 /// Fed directly by the streaming bounded reader
 /// ([`AppState::for_each_subfield_value_streaming`]), ONE pass per
-/// distinct dotted path over ALL matched documents: the caller gate
-/// bounds the matched set to [`SMALL_MATCHED_SET_MAX`], so the id
-/// temporaries are O(matched) with a small constant and each path's
+/// distinct dotted path over ALL matched documents, so each path's
 /// reader is built once per segment for the whole projection (no
 /// per-chunk rebuild of readers or dictionary caches — the dense-set
-/// regression of round 2). The only O(matched) structure beyond the
-/// gate is the returned map itself — one entry per matched document
-/// carrying a value. The whole-index map it avoids for small sets
-/// OOMed a 509-document matchID `/agg` request on the 28.9 M deces
-/// index at 4608 MiB (the fewer documents match, the more it cost).
+/// regression of round 2) and the id temporaries stay O(matched)
+/// with a small constant at any size. The only other O(matched)
+/// structure is the returned map itself — one entry per matched
+/// document carrying a value. The whole-index map it replaces OOMed
+/// a 509-document matchID `/agg` request on the 28.9 M deces index
+/// at 4608 MiB (the fewer documents match, the more it cost), and
+/// tripped the per-request memory limit on large filtered
+/// aggregations (429 lot).
 /// Paths that are not stored sub-fields (top-level fields, or
 /// sub-fields on an index without an explicit multi-field mapping)
 /// contribute nothing, so the resulting map only holds the paths the
@@ -4156,6 +4101,17 @@ fn collect_subfield_projections(
 /// back is the ES-shaped 500 ([`keyword_column_error`]), never a
 /// partial 200.
 ///
+/// When `validate_unmatched_segments` holds (matched sets above
+/// [`SMALL_MATCHED_SET_MAX`], the sets the whole-index collection
+/// used to serve), every stored path is FIRST validated over ALL
+/// segments declaring it by the disposable probe
+/// ([`AppState::validate_subfield_column`]): each column is read
+/// whole and discarded, so an unreadable segment fails the request
+/// exactly as the whole-index collection failed it — decision D3,
+/// including a segment holding no matched document — while no
+/// O(index) map is ever retained. Small sets skip the probe, as
+/// before: a segment no matched document reaches is never read.
+///
 /// The projection is resolved against the first index. Sort, composite
 /// and date histograms keep their first-index public-id lookup. Terms
 /// and cardinality resolve values using each document's own index.
@@ -4164,6 +4120,7 @@ fn collect_matched_subfield_projections(
     index: Option<&str>,
     request: &SearchRequest,
     matched_documents: &[ScoredDocument],
+    validate_unmatched_segments: bool,
 ) -> Result<SubfieldProjections, OpenSearchError> {
     let mut projections = SubfieldProjections::default();
     let Some(index) = index else {
@@ -4213,7 +4170,14 @@ fn collect_matched_subfield_projections(
             .by_field
             .insert((*path).to_owned(), BTreeMap::new());
     }
-    // One pass over the whole (gated, small) matched set — no
+    if validate_unmatched_segments {
+        for path in &paths {
+            state
+                .validate_subfield_column(index, path)
+                .map_err(|error| keyword_column_error(index, &error))?;
+        }
+    }
+    // One pass over the whole matched set — no
     // chunking, so each path's streaming call below builds exactly one
     // selective reader per segment for the entire projection.
     // `(internal id, public id)` pairs are sorted (and deduplicated:
@@ -4221,11 +4185,10 @@ fn collect_matched_subfield_projections(
     // internal id and one map entry, exactly as the map-keyed
     // predecessors behaved) and each path streams its values over
     // them in ascending order, inserted into the map as they arrive —
-    // no per-path value vector.
-    debug_assert!(
-        (matched_documents.len() as u64) <= SMALL_MATCHED_SET_MAX,
-        "collect_matched_subfield_projections serves small matched sets only"
-    );
+    // no per-path value vector. The streaming reader pulls ids in
+    // blocks and bounds each segment's dictionary decision by the
+    // matched count in that segment, so this serves any set size;
+    // the caller gate only selects whether the probe above runs.
     let public_ids: Vec<&str> = matched_documents
         .iter()
         .map(|document| document.doc.id.as_str())

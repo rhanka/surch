@@ -5080,6 +5080,45 @@ impl DocumentIndex {
         Ok(found)
     }
 
+    /// Disposable health probe (429 lot): validate every segment
+    /// declaring `field_path` with EXACTLY the error surface of
+    /// [`Self::subfield_projection`] — each column materialised once
+    /// through [`SubfieldColumn::materialized_result`] (a spilled
+    /// column read back whole: dictionary offsets, dictionary bytes
+    /// and codes, so a truncated interior block fails here just as it
+    /// does there; a resident column borrowed in place), then every
+    /// code checked against its dictionary — and dropped before the
+    /// next segment. Nothing is retained: the only extra memory live
+    /// at once is one segment's materialised column, held only for
+    /// the visit. Returns `Ok(false)` iff no segment declares the
+    /// path, and the same [`SubfieldColumnReadError`] naming
+    /// `field_path` as the projection on the first unreadable segment
+    /// or out-of-range code, matched or not. The general search path
+    /// runs this probe before streaming the matched documents'
+    /// values, so a large matched set keeps the whole-index path's
+    /// decision-D3 answer (500 even when the unreadable segment holds
+    /// no matched document) without retaining its O(index) maps.
+    pub fn validate_subfield_column(
+        &self,
+        field_path: &str,
+    ) -> std::result::Result<bool, SubfieldColumnReadError> {
+        self.for_each_subfield_column(
+            field_path,
+            |_, _| true,
+            |_, column| {
+                let dict_len = column.dict().len();
+                if column
+                    .codes()
+                    .iter()
+                    .any(|&code| code != SubfieldColumn::ABSENT && code as usize >= dict_len)
+                {
+                    return Err(column_error(field_path));
+                }
+                Ok(())
+            },
+        )
+    }
+
     /// PR #32 round 3 (small matched sets only): stream `field_path`'s
     /// stored values over an
     /// ascending, unique id iterator, visiting `(global_doc_id, value)`
@@ -8697,6 +8736,49 @@ mod tests {
         assert_eq!(take_subfield_whole_column_reads_for_test(), 1);
         assert_eq!(asked, [0]);
         assert_eq!(visited, [0]);
+    }
+
+    /// 429 lot: the disposable probe answers exactly the projection's
+    /// errors — a truncated spilled segment, an out-of-range code,
+    /// resident or spilled — and nothing for an undeclared path.
+    #[test]
+    fn validate_subfield_column_matches_the_projection_errors() {
+        let _own_files = crate::spill::own_files::OwnFiles::new();
+        let index = spilled_nom_segments(3);
+        assert_eq!(index.validate_subfield_column("NOM.raw"), Ok(true));
+        assert_eq!(index.validate_subfield_column("NOM.absent"), Ok(false));
+
+        truncate_nom_column(&index, 1);
+        let error = column_error("NOM.raw");
+        assert_eq!(
+            index.validate_subfield_column("NOM.raw"),
+            Err(error.clone())
+        );
+        assert_eq!(index.subfield_projection("NOM.raw"), Err(error));
+
+        let index = spilled_nom_segments(1);
+        overwrite_first_nom_code(&index, 9_999);
+        assert_eq!(
+            index.validate_subfield_column("NOM.raw"),
+            Err(column_error("NOM.raw"))
+        );
+
+        let mapping = nom_multi_field_mapping();
+        let mut index = DocumentIndex::new();
+        index.set_flush_budget_bytes_override(None);
+        index.set_postings_disk_enabled(false);
+        for (doc_id, nom) in [(0_u32, "Name0"), (1, "Name1")] {
+            index
+                .add_documents_with_mapping_deferred([(doc_id, [("NOM", nom)])], &mapping)
+                .expect("doc indexes");
+        }
+        index.materialize_terms_and_finalize_postings().unwrap();
+        assert_eq!(index.validate_subfield_column("NOM.raw"), Ok(true));
+        assert!(index.corrupt_subfield_code_for_test("NOM.raw", 0, 9_999));
+        assert_eq!(
+            index.validate_subfield_column("NOM.raw"),
+            Err(column_error("NOM.raw"))
+        );
     }
 
     /// A code outside the dictionary is an error of the projection, for a
