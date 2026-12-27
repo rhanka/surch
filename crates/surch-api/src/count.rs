@@ -6,15 +6,15 @@ use axum::{
 };
 use serde::Serialize;
 use serde_json::Value;
-use surch_index::mapping::IndexMapping;
+use surch_index::mapping::{FieldType, IndexMapping};
 
 use crate::{
     index::validate_index_name,
     search::{
-        exists_field_matches, multi_match_matches_with_mapping, parse_exists_clause,
-        parse_multi_match_clause, parse_prefix_clause, parse_range_bounds, parse_terms_clause,
-        parse_wildcard_clause, prefix_field_matches, prefix_read_error, range_field_matches,
-        wildcard_field_matches, MatchOperator, RangeBounds, TrackTotalHits,
+        exists_field_matches, field_tokens_for_source, multi_match_matches_with_mapping,
+        parse_exists_clause, parse_multi_match_clause, parse_prefix_clause, parse_range_bounds,
+        parse_terms_clause, parse_wildcard_clause, prefix_field_matches, prefix_read_error,
+        range_field_matches, wildcard_field_matches, MatchOperator, RangeBounds, TrackTotalHits,
     },
     search_executor::{execute, Endpoint},
     state::AppState,
@@ -457,7 +457,7 @@ fn parse_term_value(value: &Value) -> Result<String, OpenSearchError> {
 fn query_matches(query: &CountQuery, source: &Value, mapping: &IndexMapping) -> bool {
     match query {
         CountQuery::MatchAll => true,
-        CountQuery::Term { field, value } => term_field_matches(source, field, value),
+        CountQuery::Term { field, value } => term_field_matches(source, field, value, mapping),
         CountQuery::BoolMust(clauses) => clauses
             .iter()
             .all(|clause| query_matches(clause, source, mapping)),
@@ -465,7 +465,7 @@ fn query_matches(query: &CountQuery, source: &Value, mapping: &IndexMapping) -> 
         CountQuery::Exists { field } => exists_field_matches(source, field, mapping),
         CountQuery::Terms { field, values } => values
             .iter()
-            .any(|value| term_field_matches(source, field, value)),
+            .any(|value| term_field_matches(source, field, value, mapping)),
         CountQuery::Prefix { field, value } => prefix_field_matches(source, field, value),
         CountQuery::Wildcard { field, pattern } => wildcard_field_matches(source, field, pattern),
         CountQuery::MultiMatch {
@@ -476,63 +476,41 @@ fn query_matches(query: &CountQuery, source: &Value, mapping: &IndexMapping) -> 
     }
 }
 
-fn term_field_matches(source: &Value, field: &str, query: &str) -> bool {
-    let query = normalize_text(query);
+/// Exact scan predicate for `term`/`terms`: compare the mapped
+/// indexed terms of the document field (`field_tokens_for_source`,
+/// arrays flattened element by element, sub-fields read on their
+/// parent) against the single query term — never a lowercasing
+/// text tokenization of `_source`, which made `["OK"]` match `"ok"`
+/// on a keyword field where the postings keep the exact case.
+///
+/// Query side by field kind: non-text fields use
+/// `mapping.term_query_value` (keyword normalizer or verbatim); text
+/// and unmapped fields (analysed as text) use the search analysis
+/// only when it yields exactly one token — a multi-token `term` on
+/// text counts 0, the `main`/ES behaviour pinned by
+/// `mixed_count_multi_token_term_on_text_counts_zero`.
+fn term_field_matches(source: &Value, field: &str, query: &str, mapping: &IndexMapping) -> bool {
     if query.is_empty() {
         return false;
     }
-
-    // The indexer flattens arrays into one value of the field per
-    // element (`scalar_values`), so the scan must not reject an array
-    // `_source` value the postings hold element by element.
-    scalar_texts(source.get(field)).iter().any(|value| {
-        tokenize_for_search(value)
-            .iter()
-            .any(|field_token| field_token == &query)
-    })
-}
-
-fn scalar_texts(value: Option<&Value>) -> Vec<String> {
-    match value {
-        Some(Value::Array(items)) => items
-            .iter()
-            .flat_map(|item| scalar_texts(Some(item)))
-            .collect(),
-        Some(Value::String(text)) => vec![text.clone()],
-        Some(Value::Number(number)) => vec![number.to_string()],
-        Some(Value::Bool(flag)) => vec![flag.to_string()],
-        _ => Vec::new(),
+    let query_term = match mapping.resolve_field(field) {
+        Some(mapped) if mapped.field_type != FieldType::Text => {
+            mapping.term_query_value(field, query)
+        }
+        _ => {
+            let mut tokens = mapping.search_terms(field, query).into_iter();
+            match (tokens.next(), tokens.next()) {
+                (Some(token), None) => token,
+                _ => return false,
+            }
+        }
+    };
+    if query_term.is_empty() {
+        return false;
     }
-}
-
-fn tokenize_for_search(value: &str) -> Vec<String> {
-    normalize_text(value)
-        .split_whitespace()
-        .map(str::to_owned)
-        .collect()
-}
-
-fn normalize_text(value: &str) -> String {
-    value
-        .chars()
-        .flat_map(char::to_lowercase)
-        .map(fold_search_char)
-        .collect()
-}
-
-fn fold_search_char(character: char) -> char {
-    match character {
-        '\u{00e0}' | '\u{00e1}' | '\u{00e2}' | '\u{00e3}' | '\u{00e4}' | '\u{00e5}' => 'a',
-        '\u{00e7}' => 'c',
-        '\u{00e8}' | '\u{00e9}' | '\u{00ea}' | '\u{00eb}' => 'e',
-        '\u{00ec}' | '\u{00ed}' | '\u{00ee}' | '\u{00ef}' => 'i',
-        '\u{00f1}' => 'n',
-        '\u{00f2}' | '\u{00f3}' | '\u{00f4}' | '\u{00f5}' | '\u{00f6}' => 'o',
-        '\u{00f9}' | '\u{00fa}' | '\u{00fb}' | '\u{00fc}' => 'u',
-        '\u{00fd}' | '\u{00ff}' => 'y',
-        character if character.is_alphanumeric() => character,
-        _ => ' ',
-    }
+    field_tokens_for_source(source, field, mapping)
+        .iter()
+        .any(|field_token| field_token == &query_term)
 }
 
 /// Chantier C1 — terminaison anticipée du COMPTAGE de `_count`.
