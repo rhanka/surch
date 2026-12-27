@@ -12062,6 +12062,23 @@ impl AppState {
         if u64::from(index.live_count) != expected {
             return Err("restored live count disagrees with logical snapshot".into());
         }
+        // 4th cross-review P1-1: `live_count` counts the `_source`
+        // documents the write path accepted, including one the
+        // analysis then discarded (`analyze_sources` keeps a document
+        // whose analysis fails retrievable but unindexed). The
+        // segment live count only holds documents actually indexed
+        // (the live bit is set in `merge_analyzed`), so comparing it
+        // too — the same discipline as the physical restore's
+        // `live_doc_count` check and the startup migration's
+        // reindexed count — refuses a logical restore that would
+        // publish a partial index instead of the archived corpus.
+        if index.index.live_doc_count() as u64 != expected {
+            return Err(
+                "restored indexed count disagrees with logical snapshot: a document \
+                 counts as live but was not indexed, refusing a partial restore"
+                    .into(),
+            );
+        }
         let Some(data_dir) = data_dir else {
             return self
                 .publish_restored_index(target, index, aliases)

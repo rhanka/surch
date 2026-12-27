@@ -14822,18 +14822,33 @@ fn source_path<'f>(mapping: &IndexMapping, field: &'f str) -> &'f str {
 /// — what the postings of that document hold for the field. A sub-field
 /// reads its parent's value.
 fn index_terms_for_source(source: &Value, field: &str, mapping: &IndexMapping) -> Vec<String> {
-    fn scalars(value: &Value, out: &mut Vec<String>) {
+    // Mirror the indexer's `scalar_values` (`state.rs`): an object on
+    // a mapped field is indexed under its JSON serialization, so the
+    // predicate must analyse that same serialized form — not drop
+    // the value. Discarding it made `_count` miss documents
+    // `_search` found whenever the serialized form synthesized the
+    // `""` keyword term below (4th cross-review P1-2: `{"kw":{}}`
+    // under a normalizer erasing `"{}"`). Unmapped objects and nulls
+    // stay dropped, exactly as the indexer drops them.
+    fn scalars(value: &Value, mapped: bool, out: &mut Vec<String>) {
         match value {
             Value::String(text) => out.push(text.clone()),
             Value::Number(number) => out.push(number.to_string()),
             Value::Bool(flag) => out.push(flag.to_string()),
-            Value::Array(items) => items.iter().for_each(|item| scalars(item, out)),
+            Value::Array(items) => items.iter().for_each(|item| scalars(item, mapped, out)),
+            Value::Object(object) if mapped => {
+                if let Ok(encoded) = serde_json::to_string(object) {
+                    out.push(encoded);
+                }
+            }
             Value::Object(_) | Value::Null => {}
         }
     }
+    let parent = source_path(mapping, field);
+    let mapped = mapping.field(parent).is_some();
     let mut values = Vec::new();
-    if let Some(value) = source.get(source_path(mapping, field)) {
-        scalars(value, &mut values);
+    if let Some(value) = source.get(parent) {
+        scalars(value, mapped, &mut values);
     }
     let mut terms = Vec::new();
     for value in &values {

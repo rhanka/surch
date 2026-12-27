@@ -4667,9 +4667,7 @@ async fn f16_legacy_dir_with_poison(poison: bool) -> (crate::test_scratch::Scrat
         } else {
             "{\"index\":{\"_id\":\"1\"}}\n{\"kw\":\"F\",\"city\":\"Aubelune\"}\n"
         };
-        let bulk = concat!("{\"index\":{\"_id\":\"0\"}}\n{\"kw\":\"\",\"city\":\"\"}\n",)
-            .to_owned()
-            + second;
+        let bulk = "{\"index\":{\"_id\":\"0\"}}\n{\"kw\":\"\",\"city\":\"\"}\n".to_owned() + second;
         let body = send(&router, Method::POST, "/hist/_bulk", bulk).await;
         if !poison {
             assert_eq!(body["errors"], false, "bulk: {body}");
@@ -4868,6 +4866,118 @@ async fn f16_exotic_normalizer_empty_multi_match_search_and_count_agree() {
     eprintln!("multi_match control: _search={search_total} _count={count_total} expected=1");
     assert_eq!(search_total, 1, "multi_match control: _search total");
     assert_eq!(count_total, 1, "multi_match control: _count total");
+}
+
+#[test]
+fn f16_logical_restore_refuses_a_document_the_analysis_rejects() {
+    // P1-1 (4th cross-review of 4641464): an archive holding
+    // `{"kw":""}` and `{"kw":"","":"boom"}` counts both `_source`
+    // documents as live on the ordinary write path, but
+    // `analyze_sources` discards the second (`EmptyFieldName`) after
+    // the count. The logical restore checked only `live_count` and
+    // published the partial index (`_search=1` / `_count=2` on the
+    // `["",""]` range). It must refuse — publish nothing — whenever
+    // the documents actually indexed fall short of the archive, the
+    // same discipline as the physical restore's segment
+    // `live_doc_count` check. A complete nominal restore is still
+    // accepted.
+    let definition = json!({
+        "mappings": {"properties": {"kw": {"type": "keyword"}}}
+    });
+    let mapping = surch_index::mapping::IndexMapping::from_properties_value(
+        &definition["mappings"]["properties"],
+    )
+    .expect("fixture mapping parses");
+    let app = AppState::default();
+
+    let restored = app.restore_logical_index(
+        "nominal",
+        mapping.clone(),
+        json!({}),
+        BTreeMap::new(),
+        vec![
+            ("0".into(), json!({"kw": ""})),
+            ("1".into(), json!({"kw": "x"})),
+        ],
+    );
+    eprintln!("logical restore nominal: {restored:?}");
+    assert_eq!(restored.expect("complete restore is accepted"), 2);
+    assert!(app.index_exists("nominal"), "nominal restore published");
+
+    let refused = app.restore_logical_index(
+        "partial",
+        mapping,
+        json!({}),
+        BTreeMap::new(),
+        vec![
+            ("0".into(), json!({"kw": ""})),
+            ("1".into(), json!({"kw": "", "": "boom"})),
+        ],
+    );
+    eprintln!("logical restore with rejected document: {refused:?}");
+    assert!(
+        refused.is_err(),
+        "a restore that cannot index every archived document must refuse, not publish a partial index"
+    );
+    assert!(
+        !app.index_exists("partial"),
+        "the refused restore must publish nothing"
+    );
+}
+
+#[tokio::test]
+async fn f16_object_value_on_erasing_keyword_search_and_count_agree() {
+    // P1-2 (4th cross-review of 4641464): on a `keyword` whose
+    // normalizer erases the exact text `{}` then trims, indexing
+    // `{"kw":{}}` serializes the object to `"{}"` at write time and
+    // synthesizes the `""` posting, while the `_source` predicate
+    // discarded objects outright — `_search=1` / `_count=0` on both
+    // the `["",""]` range and `multi_match` with query `" "`. The
+    // predicate must evaluate the same serialized form the indexer
+    // indexed. The `{"kw":"z"}` control proves neither query is
+    // blanket-accepting.
+    let definition = json!({
+        "settings": {"analysis": {
+            "char_filter": {
+                "erase_empty_object": {"type": "pattern_replace", "pattern": "^\\{\\}$", "replacement": ""}
+            },
+            "normalizer": {"eraser": {"type": "custom",
+                "char_filter": ["erase_empty_object"], "filter": ["trim"]}}
+        }},
+        "mappings": {"properties": {"kw": {"type": "keyword", "normalizer": "eraser"}}}
+    });
+    let state = AppState::default();
+    let router = app_router_with_state(AppRouterState {
+        app: state.clone(),
+        ..Default::default()
+    });
+    let created = send(&router, Method::PUT, "/objkw", definition.to_string()).await;
+    assert_eq!(created["acknowledged"], true, "PUT /objkw: {created}");
+    let bulk = concat!(
+        "{\"index\":{\"_id\":\"obj-doc\"}}\n{\"kw\":{}}\n",
+        "{\"index\":{\"_id\":\"z-doc\"}}\n{\"kw\":\"z\"}\n",
+    );
+    let body = send(&router, Method::POST, "/objkw/_bulk", bulk.to_owned()).await;
+    assert_eq!(body["errors"], false, "bulk failed: {body:?}");
+    send(&router, Method::POST, "/objkw/_refresh", String::new()).await;
+
+    let range = json!({"range": {"kw": {"gte": "", "lte": ""}}});
+    let (search_total, count_total) = f16_router_totals(&router, "objkw", &range).await;
+    eprintln!("object range [\"\",\"\"]: _search={search_total} _count={count_total} expected=1");
+    assert_eq!(search_total, 1, "object range: _search total");
+    assert_eq!(
+        count_total, 1,
+        "object range: _count must agree with _search"
+    );
+
+    let multi = json!({"multi_match": {"query": " ", "fields": ["kw"]}});
+    let (search_total, count_total) = f16_router_totals(&router, "objkw", &multi).await;
+    eprintln!("object multi_match: _search={search_total} _count={count_total} expected=1");
+    assert_eq!(search_total, 1, "object multi_match: _search total");
+    assert_eq!(
+        count_total, 1,
+        "object multi_match: _count must agree with _search"
+    );
 }
 
 async fn f16_custom_index(
