@@ -888,7 +888,7 @@ fn walk_field(
     // built once for the walk), still without a matched-id vector.
     let dense = with_ordinals
         && matched.count() > DOC_VALUES_MIN_MATCHED
-        && matched.len() <= matched.count().saturating_mul(2);
+        && u64::from(matched.len()) <= matched.count().saturating_mul(2);
     #[cfg(test)]
     if with_ordinals {
         DOC_ORDINALS_LAYOUTS.with(|cell| {
