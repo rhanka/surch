@@ -3,11 +3,15 @@
 //! OS once the request completed, was refused, or lost its client. The pages
 //! that other threads keep free for themselves stay theirs.
 //!
-//! Serialized tests in one process: resident memory and the
-//! environment are global, so the tests below never run at once.
+//! This binary holds this single test on purpose: resident memory,
+//! the environment and the process-global metrics (`surch_search_cancelled_total`,
+//! purges) are per-process state, so a second memory test in this binary
+//! would read counters the first one already moved — a mutex cannot
+//! un-count them. The filtered-aggregation regression therefore lives in
+//! its own test binary (`search_memory_limit_agg.rs`), as
+//! `scroll_memory.rs` already did for its RSS samples.
 #![cfg(target_os = "linux")]
 
-use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -20,17 +24,6 @@ use surch_index::mapping::IndexMapping;
 
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
-
-/// Serializes the tests of this file: they share the process
-/// environment (`SURCH_SEARCH_THREADS`, the memory limit) and the
-/// allocator statistics.
-async fn serial() -> tokio::sync::MutexGuard<'static, ()> {
-    static SERIAL: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-    SERIAL
-        .get_or_init(|| tokio::sync::Mutex::new(()))
-        .lock()
-        .await
-}
 
 const MIB: u64 = 1024 * 1024;
 const LIMIT: u64 = 128 * MIB;
@@ -118,7 +111,6 @@ async fn metric(client: &reqwest::Client, base: &str, line: &str) -> f64 {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_search_stays_within_its_memory_limit_and_gives_it_back() {
-    let _serial = serial().await;
     std::env::set_var("SURCH_SEARCH_MEMORY_LIMIT_BYTES", LIMIT.to_string());
     std::env::set_var("SURCH_SEARCH_THREADS", "2");
     let shared = AppRouterState::default();
@@ -264,125 +256,4 @@ async fn a_search_stays_within_its_memory_limit_and_gives_it_back() {
     // The server still answers.
     let after = search(part("none*")).send().await.unwrap();
     assert_eq!(after.status(), 200);
-}
-
-/// 429 regression (diagnostic §4): a large filtered aggregation on a
-/// sub-field, answered by the general path, stays within its memory
-/// limit. The limit is derived, not picked: at the checkpoint right
-/// after the projections are collected, the live set is the matched
-/// documents plus the projection map held beside them.
-///
-/// 6 000 documents carry a ~160-byte `ville` value in three groups.
-/// The `must_not` makes the candidate set inexact, so the doc-values
-/// path declines and the general path runs; it retains 2 666
-/// documents (above the 2 048 small-set gate). Live at that
-/// checkpoint, after the fix: the matched documents
-/// (2 666 × (64-byte `ScoredDocument` slot + 16-byte id bin +
-/// 16-byte index bin) ≈ 250 KiB; sources are `Arc`-shared with the
-/// index, never copied) and the matched projection map
-/// (2 666 × (160-byte value + 16-byte key) ≈ 458 KiB, plus B-tree
-/// nodes ≈ 298 KiB at the ~6/11 leaf occupancy ascending inserts
-/// leave, 576-byte leaf bin) — ≈ 1 022 KiB in all. The disposable
-/// probe (resident column borrowed in place, dropped per segment)
-/// and the streaming temporaries are already dead by then, and no
-/// poll runs inside the collection, so neither ever counts. Before
-/// the probe fix the same checkpoint held a whole-index map of
-/// 6 000 entries (≈ 1 698 KiB by the same arithmetic), for
-/// ≈ 1 964 KiB live — above the 1 280 KiB (5/4 MiB) limit, hence
-/// the `429 circuit_breaking_exception` although the aggregation
-/// only ever reads the matched documents. The fix streams the
-/// matched projections behind that probe, so the request answers
-/// under the limit with exact buckets. The peak stays far below
-/// the purge threshold, so this test leaves the purge and
-/// cancellation counters the other test reads untouched.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_large_filtered_aggregation_on_a_subfield_stays_within_its_memory_limit() {
-    let _serial = serial().await;
-    std::env::set_var("SURCH_SEARCH_THREADS", "1");
-    std::env::set_var("SURCH_SEARCH_MEMORY_LIMIT_BYTES", (5 * MIB / 4).to_string());
-    let shared = AppRouterState::default();
-    let state = shared.app.clone();
-
-    let properties = json!({
-        "ville": {"type": "text", "fields": {"raw": {"type": "keyword"}}},
-        "pays": {"type": "keyword"},
-        "grp": {"type": "keyword"},
-    });
-    let mapping = IndexMapping::from_properties_value(&properties).expect("mapping");
-    state.create_index("villes", Some(mapping), json!({}), Default::default());
-    let ville = |grp: &str| format!("ville-{grp}-{}", "x".repeat(151));
-    let group = |n: usize| {
-        if n < 3334 {
-            "g0"
-        } else if n < 4667 {
-            "g1"
-        } else {
-            "g2"
-        }
-    };
-    for chunk in (0..6_000_usize).collect::<Vec<_>>().chunks(1_000) {
-        let writes = chunk
-            .iter()
-            .map(|&n| {
-                let grp = group(n);
-                DocumentWriteOperation::Index {
-                    index: "villes".to_owned(),
-                    id: format!("d{n:05}"),
-                    source: json!({"ville": ville(grp), "pays": "xx", "grp": grp}),
-                }
-            })
-            .collect();
-        assert!(state
-            .apply_document_writes(writes)
-            .iter()
-            .all(|item| matches!(item, DocumentWriteResult::Applied { .. })));
-    }
-    state.refresh_index("villes").unwrap();
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move {
-        axum::serve(listener, app_router_with_state(shared))
-            .await
-            .unwrap();
-    });
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    let body = json!({
-        "size": 0,
-        "track_total_hits": true,
-        "query": {"bool": {
-            "must": [{"term": {"pays": "xx"}}],
-            "must_not": [{"term": {"grp": "g0"}}],
-        }},
-        "aggs": {"villes": {"terms": {"field": "ville.raw", "size": 10}}},
-    });
-    let search = || {
-        client
-            .post(format!("{base}/villes/_search?request_cache=false"))
-            .body(body.to_string())
-    };
-    let (v1, v2) = (ville("g1"), ville("g2"));
-    let expected = BTreeMap::from([(v1.as_str(), 1333_u64), (v2.as_str(), 1333)]);
-
-    // The first request warms the worker's caches; the second is the
-    // measured one. Both must answer exactly, under the limit.
-    for attempt in 0..2 {
-        let response = search().send().await.unwrap();
-        assert_eq!(response.status(), 200, "attempt {attempt}");
-        let answer: Value = response.json().await.unwrap();
-        assert_eq!(answer["hits"]["total"]["value"], 2666, "{answer}");
-        let buckets = answer["aggregations"]["villes"]["buckets"]
-            .as_array()
-            .expect("terms buckets");
-        let counts: BTreeMap<&str, u64> = buckets
-            .iter()
-            .map(|bucket| {
-                (
-                    bucket["key"].as_str().expect("keyword key"),
-                    bucket["doc_count"].as_u64().expect("document count"),
-                )
-            })
-            .collect();
-        assert_eq!(counts, expected, "{answer}");
-    }
 }
