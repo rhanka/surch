@@ -97,8 +97,12 @@ formats 2 through 4 still open. Format 2 has no aggregation value kinds.
 Formats 2 and 3 have no field `ignore_above`. The next commit writes format 5),
 `SEGM` = 2 (`surch-index::document_index::SEGMENT_FORMAT_VERSION`; format 1
 still opens — its layout is identical, but its dictionaries may lack the
-synthesized `""` keyword term, so the reopen rebuilds the index from
-`_source` and the next commit writes format 2).
+synthesized `""` keyword term, so the first reopen migrates before
+serving: it strictly reindexes every live `_source` document (streamed
+in batches) and commits the format-2 generation in place, refusing
+the open if any document cannot be reindexed or the commit fails —
+no partially rebuilt index is served, and a restart never redoes a
+committed migration).
 
 ### What each file holds
 
