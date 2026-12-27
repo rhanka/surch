@@ -6884,6 +6884,10 @@ impl<'a> IndexReader<'a> {
                     field,
                     |start, end| matched.any_in(start, end),
                     |doc_base, column| -> Result<(), ColumnWalkError> {
+                        #[cfg(test)]
+                        SUBFIELD_CODES_SCANNED_FOR_TEST.with(|cell| {
+                            cell.set(cell.get().saturating_add(column.codes().len() as u64));
+                        });
                         let mut codes: Vec<u32> = Vec::new();
                         for value in column.dict() {
                             Stage::Aggregation.at(codes.len())?;
@@ -12301,6 +12305,11 @@ thread_local! {
     /// Whole-index projections built (test only): a matched-set request
     /// must leave this at zero.
     static SUBFIELD_PROJECTIONS_FOR_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// O3-b.0 attribution (test only): codes scanned by the large
+    /// matched-set branch of `for_each_doc_value` since the last
+    /// take — one per code of every visited column, matched or not.
+    static SUBFIELD_CODES_SCANNED_FOR_TEST: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// Test only: make the bounded sub-field readers fail as a truncated
@@ -12321,6 +12330,13 @@ pub(crate) fn take_subfield_reads_for_test() -> u64 {
 #[cfg(test)]
 pub(crate) fn take_subfield_projections_for_test() -> u64 {
     SUBFIELD_PROJECTIONS_FOR_TEST.with(|cell| cell.replace(0))
+}
+
+/// Test only (O3-b.0): codes scanned by the large matched-set walk
+/// since the last call.
+#[cfg(test)]
+pub(crate) fn take_subfield_codes_scanned_for_test() -> u64 {
+    SUBFIELD_CODES_SCANNED_FOR_TEST.with(|cell| cell.replace(0))
 }
 
 /// Link lot 3 (test only): fuzzy clause expansions computed since the last

@@ -157,6 +157,28 @@ thread_local! {
     /// Values ranked by [`source_keys`] on this thread since the last take:
     /// one per value whose key was built, for each composite source.
     static RANKED_VALUES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// O3-b.0 attribution (test only, zero production cost): live
+    /// candidate documents after posting resolution and the small-set
+    /// gate, before `min_score` filtering, once per served request.
+    static CANDIDATE_DOCS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// O3-b.0 attribution (test only): values examined by
+    /// [`source_keys`] since the last take — every walk value iterated,
+    /// including those no matched document carries (`count == 0`, never
+    /// ranked), per composite source.
+    static SOURCE_KEYS_VALUES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// O3-b.0 attribution (test only): documents examined by the
+    /// bounded-page loop of [`composite`] since the last take, one per
+    /// matched document iterated (kept, refused or dropped alike).
+    static COMPOSITE_DOC_LOOP_DOCS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// O3-b.0 attribution (test only): accumulated phase durations in
+    /// nanoseconds since the last take, `(candidates, walk,
+    /// source_keys, doc_loop)`. `candidates` covers
+    /// [`super::posting_candidates`] only; `walk` covers each
+    /// `for_each_doc_value` call (memo hits excluded); `source_keys`
+    /// covers the ranking rebuild without its walk; `doc_loop` covers
+    /// the bounded-page pass.
+    static PHASE_NS: std::cell::Cell<(u128, u128, u128, u128)> =
+        const { std::cell::Cell::new((0, 0, 0, 0)) };
 }
 
 #[cfg(test)]
@@ -188,6 +210,102 @@ pub(crate) fn take_doc_ordinal_layouts_for_test() -> (u64, u64) {
 #[cfg(test)]
 pub(crate) fn take_ranked_values_for_test() -> u64 {
     RANKED_VALUES.with(|cell| cell.replace(0))
+}
+
+/// Test hook (O3-b.0): live candidate documents counted on this thread
+/// since the last call.
+#[cfg(test)]
+pub(crate) fn take_candidate_docs_for_test() -> u64 {
+    CANDIDATE_DOCS.with(|cell| cell.replace(0))
+}
+
+/// Test hook (O3-b.0): values examined by [`source_keys`] on this thread
+/// since the last call.
+#[cfg(test)]
+pub(crate) fn take_source_keys_values_for_test() -> u64 {
+    SOURCE_KEYS_VALUES.with(|cell| cell.replace(0))
+}
+
+/// Test hook (O3-b.0): documents examined by the bounded-page loop on
+/// this thread since the last call.
+#[cfg(test)]
+pub(crate) fn take_composite_doc_loop_docs_for_test() -> u64 {
+    COMPOSITE_DOC_LOOP_DOCS.with(|cell| cell.replace(0))
+}
+
+/// Test hook (O3-b.0): accumulated phase durations (nanoseconds) on this
+/// thread since the last call, `(candidates, walk, source_keys,
+/// doc_loop)`.
+#[cfg(test)]
+pub(crate) fn take_phase_ns_for_test() -> (u128, u128, u128, u128) {
+    PHASE_NS.with(|cell| cell.replace((0, 0, 0, 0)))
+}
+
+#[cfg(test)]
+fn record_candidate_docs(count: u64) {
+    CANDIDATE_DOCS.with(|cell| cell.set(cell.get().saturating_add(count)));
+}
+
+#[cfg(test)]
+fn record_source_keys_values(count: u64) {
+    SOURCE_KEYS_VALUES.with(|cell| cell.set(cell.get().saturating_add(count)));
+}
+
+#[cfg(test)]
+fn record_composite_doc_loop_doc() {
+    COMPOSITE_DOC_LOOP_DOCS.with(|cell| cell.set(cell.get().saturating_add(1)));
+}
+
+#[cfg(test)]
+fn record_candidates_ns(started: Instant) {
+    PHASE_NS.with(|cell| {
+        let (value, walk, source_keys, doc_loop) = cell.get();
+        cell.set((
+            value.saturating_add(started.elapsed().as_nanos()),
+            walk,
+            source_keys,
+            doc_loop,
+        ));
+    });
+}
+
+#[cfg(test)]
+fn record_walk_ns(started: Instant) {
+    PHASE_NS.with(|cell| {
+        let (candidates, value, source_keys, doc_loop) = cell.get();
+        cell.set((
+            candidates,
+            value.saturating_add(started.elapsed().as_nanos()),
+            source_keys,
+            doc_loop,
+        ));
+    });
+}
+
+#[cfg(test)]
+fn record_source_keys_ns(started: Instant) {
+    PHASE_NS.with(|cell| {
+        let (candidates, walk, value, doc_loop) = cell.get();
+        cell.set((
+            candidates,
+            walk,
+            value.saturating_add(started.elapsed().as_nanos()),
+            doc_loop,
+        ));
+    });
+}
+
+#[cfg(test)]
+fn record_doc_loop_ns(started: Instant) {
+    PHASE_NS.with(|cell| {
+        let (candidates, walk, source_keys, value) = cell.get();
+        cell.set((
+            candidates,
+            walk,
+            source_keys,
+            value.saturating_add(started.elapsed().as_nanos()),
+        ));
+    });
 }
 
 fn override_mode() -> Option<bool> {
@@ -361,6 +479,8 @@ pub(super) fn run_doc_values_aggregations(
 
     // Candidate ids (internal), `None` = every live document.
     let snapshot = min_score.and_then(|_| state.scoring_postings_snapshot(index));
+    #[cfg(test)]
+    let candidates_started = Instant::now();
     let candidates: Option<Candidates> = match query {
         Some(query) if !every_document => {
             let Some(candidates) = posting_candidates(&ctx, query, None)? else {
@@ -374,6 +494,8 @@ pub(super) fn run_doc_values_aggregations(
         }
         _ => None,
     };
+    #[cfg(test)]
+    record_candidates_ns(candidates_started);
 
     let served = state.with_search_reader(
         index,
@@ -407,6 +529,8 @@ pub(super) fn run_doc_values_aggregations(
             if !forced && !all_subfield_columns && matched.count() <= DOC_VALUES_MIN_MATCHED {
                 return Ok(None);
             }
+            #[cfg(test)]
+            record_candidate_docs(matched.count());
 
             if let Some(min) = min_score {
                 match (constant_score, query) {
@@ -827,6 +951,8 @@ fn walk_field(
     let mut cursor_slot = 0_usize;
     let mut last_doc: Option<u32> = None;
     let mut prefix_counts: Option<Vec<u64>> = None;
+    #[cfg(test)]
+    let walk_started = Instant::now();
     let Some(values) = reader.for_each_doc_value(field, source, matched, |doc, ordinal| {
         let slot = ordinal as usize;
         if slot >= counts.len() {
@@ -867,6 +993,8 @@ fn walk_field(
     else {
         return Ok(None);
     };
+    #[cfg(test)]
+    record_walk_ns(walk_started);
     counts.resize(values.len(), 0);
     Ok(Some(FieldWalk {
         values: Rc::new(values),
@@ -1019,6 +1147,10 @@ fn source_keys<'s>(
     // Key ids are then re-ranked by `TermsKey` order (the walk's ordinal
     // order is the column's, which need not be the composite order for
     // every value kind), so ranks compare in composite order.
+    #[cfg(test)]
+    let source_keys_started = Instant::now();
+    #[cfg(test)]
+    record_source_keys_values(values.len() as u64);
     let mut key_ids: BTreeMap<TermsKey, u32> = BTreeMap::new();
     let mut keys: Vec<(TermsKey, Value)> = Vec::new();
     let mut ordinal_keys: Vec<u32> = Vec::with_capacity(values.len());
@@ -1074,6 +1206,8 @@ fn source_keys<'s>(
             *ordinal_key = rank_of_id[(*ordinal_key - 1) as usize] + 1;
         }
     }
+    #[cfg(test)]
+    record_source_keys_ns(source_keys_started);
     Ok(Some(SourceKeys {
         keys: keys_by_rank,
         ordinal_keys,
@@ -1155,8 +1289,12 @@ fn composite<'s>(
     let mut table: PackedCounts =
         HashMap::with_capacity_and_hasher(size.min(4096), BuildHasherDefault::default());
     let mut heap: BinaryHeap<u128> = BinaryHeap::new();
+    #[cfg(test)]
+    let doc_loop_started = Instant::now();
     'docs: for (slot, doc) in matched.iter().enumerate() {
         Stage::Aggregation.at(slot)?;
+        #[cfg(test)]
+        record_composite_doc_loop_doc();
         let mut packed: u128 = 0;
         let mut greater = !has_cursor;
         for (position, source) in per_source.iter().enumerate() {
@@ -1209,6 +1347,8 @@ fn composite<'s>(
             }
         }
     }
+    #[cfg(test)]
+    record_doc_loop_ns(doc_loop_started);
 
     let mut counts: CompositeCounts = BTreeMap::new();
     for (packed, count) in table {
