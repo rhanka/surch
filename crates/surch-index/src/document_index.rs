@@ -308,8 +308,8 @@ mod subfield_extras;
 #[cfg(test)]
 mod subfield_extras_tests;
 pub use persist::{
-    set_prefix_cache_override, PersistedSegment, SegmentPersistCache, SegmentSync, SyncedSegments,
-    SEGMENT_FORMAT_VERSION,
+    set_prefix_cache_override, write_legacy_segment_for_test, PersistedSegment,
+    SegmentPersistCache, SegmentSync, SyncedSegments, SEGMENT_FORMAT_VERSION,
 };
 use range_ordinal::OrdinalSlot;
 pub use range_ordinal::{RangeOrdinalBounds, RangeOrdinalMap};
@@ -489,6 +489,12 @@ pub struct DocumentIndex {
     pub(super) tombstone_epoch: u64,
     /// What the builds in progress may add to the resident integrity proofs.
     integrity_ledger: Arc<integrity_budget::IntegrityLedger>,
+    /// Set only by the persisted reopen path: at least one loaded segment
+    /// is format v1, whose dictionary may lack the synthesized `""`
+    /// keyword term. The server rebuilds such an index from `_source`
+    /// right after reopen ([`Self::has_legacy_segments`]); dictionaries
+    /// built in RAM by this build are always postings-complete.
+    has_legacy_segments: bool,
     #[cfg(test)]
     p2_integrity_max_bytes_override: Option<u64>,
 }
@@ -1119,6 +1125,7 @@ impl Default for DocumentIndex {
             has_tombstones: false,
             tombstone_epoch: 0,
             integrity_ledger: Arc::default(),
+            has_legacy_segments: false,
             #[cfg(test)]
             p2_integrity_max_bytes_override: None,
         }
@@ -3188,6 +3195,7 @@ impl DocumentIndex {
         self.prefix_postings = Arc::default();
         self.frozen_prefixes.clear();
         self.scroll_base = None;
+        self.has_legacy_segments = false;
         // The fresh `TermDictionary::default()` is in sync with the
         // fresh `PostingsBuilder::new()` (both empty), so the index is
         // clean as far as the deferred-rebuild contract is concerned.
@@ -3238,6 +3246,17 @@ impl DocumentIndex {
     /// live-docs hole may leave dead doc ids in postings or prefix sets.
     pub fn has_tombstones(&self) -> bool {
         self.has_tombstones
+    }
+
+    /// Whether the persisted reopen loaded at least one format-v1 segment,
+    /// whose dictionary may lack the synthesized `""` keyword term
+    /// (postings completion). The caller (the server's persisted reopen)
+    /// rebuilds the index from `_source` when this is `true`, which
+    /// re-indexes every document through the current analysis and
+    /// produces postings-complete dictionaries; the flag clears with
+    /// [`Self::clear`], which that rebuild starts with.
+    pub fn has_legacy_segments(&self) -> bool {
+        self.has_legacy_segments
     }
 
     /// Monotonic epoch of the dead-doc-id set: bumped in

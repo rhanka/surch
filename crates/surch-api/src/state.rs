@@ -11505,6 +11505,26 @@ impl InMemoryIndex {
         index.persist = Some(state);
         index.value_kinds = value_kinds.into();
         index.follow_refresh_settings();
+        // Postings completion: a format-v1 segment's dictionary may lack
+        // the synthesized `""` keyword term, which would leave `_search`
+        // (FST walk) and `_count` (`_source` predicate) disagreeing on
+        // the empty-keyword range — per segment, mixed indexes included.
+        // The segment alone cannot identify those documents (keyword
+        // fields record no per-doc lengths), so rebuild the index from
+        // `_source` through the current analysis: every dictionary comes
+        // back postings-complete, and the next persist writes format-2
+        // segments. Cost: one full re-analysis at the first open of a
+        // legacy snapshot (the mapping-change rebuild path).
+        if index.index.has_legacy_segments() {
+            tracing::info!(
+                target: "surch_api",
+                index = %manifest.name,
+                "legacy segment format reopened; rebuilding postings from _source \
+                 so the synthesized empty-keyword term is indexed"
+            );
+            index.rebuild_index();
+            index.terms_finalized = true;
+        }
         Ok((manifest.name, index))
     }
 }
