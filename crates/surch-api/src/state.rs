@@ -6884,10 +6884,6 @@ impl<'a> IndexReader<'a> {
                     field,
                     |start, end| matched.any_in(start, end),
                     |doc_base, column| -> Result<(), ColumnWalkError> {
-                        #[cfg(test)]
-                        SUBFIELD_CODES_SCANNED_FOR_TEST.with(|cell| {
-                            cell.set(cell.get().saturating_add(column.codes().len() as u64));
-                        });
                         let mut codes: Vec<u32> = Vec::new();
                         for value in column.dict() {
                             Stage::Aggregation.at(codes.len())?;
@@ -6911,6 +6907,10 @@ impl<'a> IndexReader<'a> {
                                 visit(doc, ordinal);
                             }
                         }
+                        #[cfg(test)]
+                        SUBFIELD_CODES_SCANNED_FOR_TEST.with(|cell| {
+                            cell.set(cell.get().saturating_add(column.codes().len() as u64));
+                        });
                         Ok(())
                     },
                 );
@@ -12308,6 +12308,10 @@ thread_local! {
     /// O3-b.0 attribution (test only): codes scanned by the large
     /// matched-set branch of `for_each_doc_value` since the last
     /// take — one per code of every visited column, matched or not.
+    /// Charged once per column after its dict and code loops
+    /// complete, so a column aborted by cancellation/error
+    /// contributes nothing: totals cover fully walked columns, not
+    /// partial work before an abort.
     static SUBFIELD_CODES_SCANNED_FOR_TEST: std::cell::Cell<u64> =
         const { std::cell::Cell::new(0) };
 }
@@ -12333,7 +12337,8 @@ pub(crate) fn take_subfield_projections_for_test() -> u64 {
 }
 
 /// Test only (O3-b.0): codes scanned by the large matched-set walk
-/// since the last call.
+/// since the last call (fully walked columns only; see
+/// `SUBFIELD_CODES_SCANNED_FOR_TEST`).
 #[cfg(test)]
 pub(crate) fn take_subfield_codes_scanned_for_test() -> u64 {
     SUBFIELD_CODES_SCANNED_FOR_TEST.with(|cell| cell.replace(0))
