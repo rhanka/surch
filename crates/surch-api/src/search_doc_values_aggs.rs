@@ -628,13 +628,14 @@ struct Scope<'m> {
 }
 
 /// Per-document composite ordinals (ordinal plus one, `0` = no value),
-/// in one of two layouts chosen by matched-set SIZE (PR #32 round 3):
-/// `Dense` is indexed directly by doc id — O(1) per visit, exactly
-/// main's access pattern, used for every matched set above
-/// [`DOC_VALUES_MIN_MATCHED`]; `Compact` is aligned with the ascending
-/// matched ids — one entry per matched document, used only for small
-/// sets (at most `DOC_VALUES_MIN_MATCHED`) where a dense array would
-/// cost O(index) for O(matched) results.
+/// in one of two layouts chosen by matched-set size and density
+/// (PR #32 round 3): `Dense` is indexed directly by doc id — O(1) per
+/// visit, exactly main's access pattern, used for matched sets above
+/// [`DOC_VALUES_MIN_MATCHED`] that cover at least half of the
+/// index-wide range; `Compact` is aligned with the ascending matched
+/// ids — one entry per matched document, used for small sets (at most
+/// `DOC_VALUES_MIN_MATCHED`) and for large sparse ones, where a dense
+/// array would cost O(index) per source for O(matched) results.
 #[derive(Clone)]
 enum DocOrdinals {
     Dense(Vec<u32>),
@@ -871,10 +872,12 @@ fn walk_field(
     }
     let mut counts: Vec<u64> = Vec::new();
     // Per-document ordinals (PR #32 round 3), layout by matched-set
-    // SIZE: large sets (more than `DOC_VALUES_MIN_MATCHED`) keep
-    // main's dense array indexed directly by doc id — O(1) per visit,
-    // no temporary matched-id vector and no per-visit search,
-    // exactly main's pattern. Small sets keep one entry per matched
+    // size and density: large dense sets (more than
+    // `DOC_VALUES_MIN_MATCHED` matched documents covering at least
+    // half of `matched.len()`) keep main's dense array indexed
+    // directly by doc id — O(1) per visit, no temporary matched-id
+    // vector and no per-visit search, exactly main's pattern. Small
+    // and large sparse sets keep one entry per matched
     // document, filled by a synchronized walk of the ascending
     // matched ids against the visits (the sub-field column walk
     // visits in ascending order): the cursor advances monotonically,
@@ -883,7 +886,9 @@ fn walk_field(
     // order — so the first backwards visit switches the filler to
     // O(1) ranking by bitset prefix popcounts (8 bytes per 64 slots,
     // built once for the walk), still without a matched-id vector.
-    let dense = with_ordinals && matched.count() > DOC_VALUES_MIN_MATCHED;
+    let dense = with_ordinals
+        && matched.count() > DOC_VALUES_MIN_MATCHED
+        && matched.len() <= matched.count().saturating_mul(2);
     #[cfg(test)]
     if with_ordinals {
         DOC_ORDINALS_LAYOUTS.with(|cell| {
