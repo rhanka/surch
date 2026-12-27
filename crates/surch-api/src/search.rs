@@ -14805,22 +14805,24 @@ fn index_terms_for_value(mapping: &IndexMapping, field: &str, value: &str) -> Ve
     mapping.index_terms(field, value)
 }
 
-/// The `_source` key holding the values of `field`: the parent for a
-/// derived multi-field sub-field (`NOM.raw` -> `NOM`), the field itself
-/// otherwise.
-fn source_path<'f>(mapping: &IndexMapping, field: &'f str) -> &'f str {
-    if mapping.field(field).is_none() && mapping.resolve_field(field).is_some() {
-        if let Some((parent, _)) = field.rsplit_once('.') {
-            return parent;
-        }
-    }
-    field
-}
-
 /// Every index-time term of `field` for `source`, over all scalar values
 /// (arrays flattened, each value analysed on its own as the indexer does)
 /// — what the postings of that document hold for the field. A sub-field
 /// reads its parent's value.
+///
+/// Resolution mirrors the indexer (`analyze_document`/
+/// `subfield_terms` in `document_index.rs`): the fan-out of a parent
+/// field writes each declared sub-field under the path
+/// `parent.sub` with the SUB-FIELD's own chain and never consults a
+/// literal top-level field of the same dotted name, while a literal
+/// field is written from its own `_source` key with its own chain.
+/// When the mapping declares both — a literal `p.raw` beside `p` with
+/// a `raw` sub-field — the postings of `p.raw` hold the union of the
+/// two writings, so the predicate evaluates both readings (sub-field
+/// first, then literal). The previous literal-first resolution
+/// (`resolve_field`, `source_path`) read only the literal key and
+/// missed every parent-keyed document (`_search=1`, `_count=0` on
+/// `{"p":[[{}]]}` under an erasing sub-field normalizer).
 fn index_terms_for_source(source: &Value, field: &str, mapping: &IndexMapping) -> Vec<String> {
     // Mirror the indexer's `scalar_values` (`state.rs`): an object on
     // a mapped field is indexed under its JSON serialization, so the
@@ -14844,37 +14846,89 @@ fn index_terms_for_source(source: &Value, field: &str, mapping: &IndexMapping) -
             Value::Object(_) | Value::Null => {}
         }
     }
-    let parent = source_path(mapping, field);
-    let mapped = mapping.field(parent).is_some();
-    let mut values = Vec::new();
-    if let Some(value) = source.get(parent) {
-        scalars(value, mapped, &mut values);
-    }
-    let mut terms = Vec::new();
-    for value in &values {
-        let value_terms = index_terms_for_value(mapping, field, value);
-        if value_terms.is_empty()
-            && !mapping.ignores_value(field, value)
-            && mapping
-                .resolve_field(field)
-                .is_some_and(|m| m.field_type == FieldType::Keyword)
-        {
-            // Postings completion: the indexer synthesizes the `""` term
-            // for a keyword value that analyses to no token (the empty
-            // string), while the analyzer itself emits nothing for it —
-            // so `index_terms` is empty here. Mirror the synthesis or
-            // every `_source` predicate (the `range` of `_count`, the
-            // source verifies) misses the document the FST walk finds.
-            // `mapping.index_terms` stays untouched, so the range-ordinal
-            // certificate keeps refusing the empty column value.
-            terms.push(String::new());
-        } else {
-            // An empty term produced by tokenization (a `trim` normalizer
-            // on `" "` yields `[""]`) is never indexed — the indexer
-            // skips it — so it must not survive here either: only the
-            // synthesized keyword-empty term above may contribute `""`.
-            terms.extend(value_terms.into_iter().filter(|term| !term.is_empty()));
+    // One `_source` reading of `field`: scalars under `key` (objects
+    // serialized iff `mapped`, exactly as `scalar_values` in
+    // `state.rs`), each analysed with its own chain.
+    fn terms_for_reading(
+        source: &Value,
+        key: &str,
+        mapped: bool,
+        keyword: bool,
+        ignores: &dyn Fn(&str) -> bool,
+        analyze: &dyn Fn(&str) -> Vec<String>,
+    ) -> Vec<String> {
+        let mut values = Vec::new();
+        if let Some(value) = source.get(key) {
+            scalars(value, mapped, &mut values);
         }
+        let mut terms = Vec::new();
+        for value in &values {
+            let value_terms = analyze(value);
+            if value_terms.is_empty() && !ignores(value) && keyword {
+                // Postings completion: the indexer synthesizes the `""` term
+                // for a keyword value that analyses to no token (the empty
+                // string), while the analyzer itself emits nothing for it —
+                // so `index_terms` is empty here. Mirror the synthesis or
+                // every `_source` predicate (the `range` of `_count`, the
+                // source verifies) misses the document the FST walk finds.
+                // `mapping.index_terms` stays untouched, so the range-ordinal
+                // certificate keeps refusing the empty column value.
+                terms.push(String::new());
+            } else {
+                // An empty term produced by tokenization (a `trim` normalizer
+                // on `" "` yields `[""]`) is never indexed — the indexer
+                // skips it — so it must not survive here either: only the
+                // synthesized keyword-empty term above may contribute `""`.
+                terms.extend(value_terms.into_iter().filter(|term| !term.is_empty()));
+            }
+        }
+        terms
+    }
+
+    let mut terms = Vec::new();
+
+    // Sub-field reading: `parent.sub` reads the parent key with the
+    // sub-field mapping's own chain (`subfield_terms`), regardless of
+    // a literal field of the same name.
+    let subfield = field.rsplit_once('.').and_then(|(parent, sub)| {
+        let parent_mapping = mapping.field(parent)?;
+        let sub_mapping = parent_mapping
+            .subfields()
+            .find(|(name, _)| *name == sub)
+            .map(|(_, sub_mapping)| sub_mapping)?;
+        Some((parent, sub_mapping))
+    });
+    if let Some((parent, sub_mapping)) = subfield {
+        terms.extend(terms_for_reading(
+            source,
+            parent,
+            mapping.field(parent).is_some(),
+            sub_mapping.field_type == FieldType::Keyword,
+            &|value| sub_mapping.ignores_value(value),
+            &|value| {
+                if sub_mapping.ignores_value(value) {
+                    Vec::new()
+                } else {
+                    sub_mapping.index_analyzer(mapping.analysis()).terms(value)
+                }
+            },
+        ));
+    }
+
+    // Literal/plain reading: the field's own key with its mapped
+    // chain. Evaluated when no sub-field reading exists, and also
+    // under a name collision, where the postings hold both writings.
+    if subfield.is_none() || mapping.field(field).is_some() {
+        terms.extend(terms_for_reading(
+            source,
+            field,
+            mapping.field(field).is_some(),
+            mapping
+                .resolve_field(field)
+                .is_some_and(|m| m.field_type == FieldType::Keyword),
+            &|value| mapping.ignores_value(field, value),
+            &|value| index_terms_for_value(mapping, field, value),
+        ));
     }
     terms
 }
