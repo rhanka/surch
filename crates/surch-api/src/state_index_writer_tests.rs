@@ -2634,6 +2634,18 @@ fn generations(app: &AppState) -> u64 {
     app.store.read().unwrap().indices[DOCS].generation_ordinal
 }
 
+/// `(generation, count)` of one published snapshot, read under a single
+/// store lock. Sampling the two values separately pairs a stale
+/// generation with a fresh count when a publish lands between the
+/// reads, which the comparison in `counts_agree_with_hits_under_load`
+/// would misread as a snapshot that changed its count without
+/// changing its generation.
+fn published_snapshot(app: &AppState) -> (u64, u64) {
+    let store = app.store.read().unwrap();
+    let data = &store.indices[DOCS];
+    (data.generation_ordinal, u64::from(data.searchable_count()))
+}
+
 /// However many reads wait for the same writes, one seal cycle answers them.
 #[test]
 fn concurrent_readers_share_one_seal_cycle() {
@@ -2693,7 +2705,7 @@ fn counts_agree_with_hits_under_load() {
         let started = Instant::now();
         let mut compared = 0;
         while started.elapsed() < Duration::from_millis(600) {
-            let before = (generations(&app), app.count(DOCS));
+            let before = published_snapshot(&app);
             let request = json!({"size": 0, "track_total_hits": true,
                 "aggs": {"tags": {"terms": {"field": "tag", "size": 50}}}});
             let answer = search(&app, request);
@@ -2701,7 +2713,7 @@ fn counts_agree_with_hits_under_load() {
             let buckets = answer["aggregations"]["tags"]["buckets"].as_array();
             let counted = buckets.unwrap().iter().map(|b| b["doc_count"].as_u64());
             assert_eq!(counted.map(Option::unwrap).sum::<u64>(), total);
-            let after = (generations(&app), app.count(DOCS));
+            let after = published_snapshot(&app);
             if explicit && before.0 == after.0 {
                 assert_eq!((before.1, after.1), (total, total), "{interval}");
                 compared += 1;
