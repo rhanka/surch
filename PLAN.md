@@ -72,12 +72,12 @@ count: PR #80-#102 close no counted leaf — the harnesses (#80,
 the search fixes (#97/#98) and the CI measurement test (#100)
 leave B1 (matchID campaign side and open-load campaigns), A4,
 the bulk-acceptance gates, D3 and E1 open. The two deferred
-Track C leaves in finalisation.md are closed by the 2026-12-22
-evening merges PR #6 (`5cc0817`, with the Cargo.toml alignment
-`acf0de7`), PR #15 (`ecb5dcb`) and PR #14 (`5bbeac2`), so Track
-C open drops from 4 to 2 here even though finalisation.md still
-shows those two leaves unchecked (that file is outside this
-refresh). Totals are unchanged (A 41, B 19, C 33, D 24, E 39);
+Track C leaves in finalisation.md are now checked there, closed
+by the 2026-12-22 evening merges PR #6 (`5cc0817`, with the
+Cargo.toml alignment `acf0de7`), PR #15 (`ecb5dcb`) and PR #14
+(`5bbeac2`), so the strict checkbox count and the real count
+converge at Track C 2/33. Totals are unchanged (A 41, B 19,
+C 33, D 24, E 39);
 open leaves are A 2, B 1, C 2, D 1, E 1.
 
 ## Conductor Iteration Contract

@@ -291,12 +291,14 @@ demo `demo/package.json` vite patch-range floor.
   vite range floored ^6.4.2 -> ^6.4.6 (patch range only). Gates:
   `npm ci` clean, `npm test` 51/51 passed, `npm run build` OK,
   `npm run check` 0 errors 0 warnings, `NODE_OPTIONS=--max-old-space-size=2048`.
-- [ ] Deferred — opentelemetry_sdk 0.31.0 -> 0.32.1: requires a
+- [x] opentelemetry_sdk 0.31.0 -> 0.32.1: requires a
   Cargo.toml requirement change (0.x semver-breaking), out of the
-  lock-only scope. Needs an explicit owner decision.
-- [ ] Deferred — @sveltejs/kit 3.x (Dependabot #15) and csv-parse 7.x
+  lock-only scope. Merged in PR #6 (`5cc0817`; Cargo.toml alignment
+  `acf0de7`).
+- [x] @sveltejs/kit 3.x (Dependabot #15) and csv-parse 7.x
   (#14): major bumps, out of scope. Remaining `npm audit` after this
   refresh: 1 low (@sveltejs/adapter-node via kit advisories),
   1 moderate (csv-parse), 1 high (@sveltejs/kit 3.x advisories);
   `npm audit --omit=dev`: 1 moderate (csv-parse). All three trace to
-  the two deferred major bumps.
+  the two deferred major bumps. Merged in PR #15 (`ecb5dcb`) and
+  PR #14 (`5bbeac2`).
