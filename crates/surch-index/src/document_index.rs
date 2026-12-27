@@ -6132,8 +6132,15 @@ pub fn analyze_document(
                     }
                     let path = format!("{field}.{sub_name}");
                     let analyzed_sub = subfield_terms(sub_mapping, value, mapping.analysis());
-                    if let Some(stored) = lowest_position_term(&analyzed_sub) {
-                        subfield_values.push((path.clone(), stored));
+                    match lowest_position_term(&analyzed_sub) {
+                        Some(stored) => subfield_values.push((path.clone(), stored)),
+                        // Lucene indexes a keyword field's empty string as a
+                        // term (see `keyword_value_count`): a keyword value
+                        // with no token stores "" in the column, not nothing.
+                        None if sub_mapping.field_type == crate::mapping::FieldType::Keyword => {
+                            subfield_values.push((path.clone(), String::new()));
+                        }
+                        None => {}
                     }
                     // L7: a multi-field sub-field (`NOM.raw`) is its own
                     // Lucene field with its own `CollectionStatistics`
@@ -6250,7 +6257,13 @@ pub fn stored_subfield_value(
     if sub.ignores_value(value) {
         return None;
     }
-    lowest_position_term(&subfield_terms(sub, value, analysis))
+    match lowest_position_term(&subfield_terms(sub, value, analysis)) {
+        Some(stored) => Some(stored),
+        // Mirror of the writer column projection in `analyze_document`:
+        // a keyword value with no token is Lucene's empty-string term.
+        None if sub.field_type == crate::mapping::FieldType::Keyword => Some(String::new()),
+        None => None,
+    }
 }
 
 #[cfg(test)]
@@ -9282,7 +9295,7 @@ mod subfield_aggregation_tests {
     fn stored_subfield_value_matches_writer_projection_and_literal_oracle() {
         for (sub, analysis, value, expected) in [
             (json!({"type": "keyword"}), json!({}), "AB", Some("AB")),
-            (json!({"type": "keyword"}), json!({}), "", None),
+            (json!({"type": "keyword"}), json!({}), "", Some("")),
             (
                 json!({"type": "keyword", "ignore_above": 5}),
                 json!({}),
