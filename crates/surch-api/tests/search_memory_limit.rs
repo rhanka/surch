@@ -20,7 +20,6 @@ use surch_api::{
     state::{DocumentWriteOperation, DocumentWriteResult},
     AppRouterState,
 };
-use surch_index::mapping::IndexMapping;
 
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
