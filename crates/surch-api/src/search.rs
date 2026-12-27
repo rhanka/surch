@@ -14467,6 +14467,20 @@ pub fn multi_match_matches_with_mapping(
     operator: MatchOperator,
     mapping: &IndexMapping,
 ) -> bool {
+    // 3rd cross-review P1-2: `_search` discards the raw empty query
+    // before analysis (`candidate_tokens` in state.rs), but this
+    // predicate analysed `""` — an exotic normalizer (`^$`→space,
+    // trim) turns it into the token `""`, which the synthesized
+    // empty-keyword posting of e.g. `{"kw":"x"}` (erased by the same
+    // normalizer) then matches, so `_count` returned 1 where
+    // `_search` returned 0. The raw-empty guard is shared by both
+    // (`_search` source verification and `_count` scoring route
+    // through here). A raw non-empty query that *analyses* to `""`
+    // (e.g. `" "` under `trim`) still matches, exactly as `_search`
+    // finds it through the postings.
+    if query.is_empty() {
+        return false;
+    }
     fields
         .iter()
         .any(|field| field_matches_with_mapping(source, field, query, operator, mapping))

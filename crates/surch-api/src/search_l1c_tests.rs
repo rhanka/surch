@@ -4630,6 +4630,246 @@ async fn f16_trim_blank_value_range_search_and_count_agree() {
     );
 }
 
+/// Build a persisted data directory whose committed segment is then
+/// swapped for a genuine format-v1 segment (same artefact as
+/// [`f16_historical_segment_range_search_and_count_agree`]), over the
+/// two documents `{"kw":"","city":""}` and `{"kw":"F","city":"Aubelune"}`.
+/// With `poison`, the second document's `_source` additionally carries
+/// an empty field name (`"": "boom"`): the current analysis refuses it
+/// (`EmptyFieldName`), so a migration that re-analyses `_source` must
+/// fail on it — the swapped-in segment describes the unpoisoned
+/// document, which is exactly the injection (a legacy `_source` the
+/// new analysis cannot reindex). Returns the root and the manifest
+/// generation committed before the swap.
+async fn f16_legacy_dir_with_poison(poison: bool) -> (crate::test_scratch::Scratch, u64) {
+    let definition = json!({
+        "settings": {},
+        "mappings": {"properties": {
+            "kw": {"type": "keyword"},
+            "city": {"type": "text", "fields": {"raw": {"type": "keyword"}}}
+        }}
+    });
+    let mapping = surch_index::mapping::IndexMapping::from_properties_value(
+        &definition["mappings"]["properties"],
+    )
+    .expect("fixture mapping parses");
+    let root = crate::test_scratch::Scratch::new("l1c-hist-migration");
+    {
+        let state = AppState::open_with_data_dir(&root).expect("data dir");
+        let router = app_router_with_state(AppRouterState {
+            app: state.clone(),
+            ..Default::default()
+        });
+        let created = send(&router, Method::PUT, "/hist", definition.to_string()).await;
+        assert_eq!(created["acknowledged"], true, "PUT /hist: {created}");
+        let second = if poison {
+            "{\"index\":{\"_id\":\"1\"}}\n{\"kw\":\"F\",\"city\":\"Aubelune\",\"\":\"boom\"}\n"
+        } else {
+            "{\"index\":{\"_id\":\"1\"}}\n{\"kw\":\"F\",\"city\":\"Aubelune\"}\n"
+        };
+        let bulk = concat!("{\"index\":{\"_id\":\"0\"}}\n{\"kw\":\"\",\"city\":\"\"}\n",)
+            .to_owned()
+            + second;
+        let body = send(&router, Method::POST, "/hist/_bulk", bulk).await;
+        if !poison {
+            assert_eq!(body["errors"], false, "bulk: {body}");
+        }
+        // The poisoned document stays retrievable from `_source` even
+        // though the current analysis cannot index it.
+        let fetched = send(&router, Method::GET, "/hist/_doc/1", String::new()).await;
+        assert_eq!(fetched["found"], true, "doc 1 retrievable: {fetched}");
+        send(&router, Method::POST, "/hist/_refresh", String::new()).await;
+    }
+    let dir = root
+        .join("indices")
+        .join(crate::persist::encode_index_dir_name("hist"));
+    let mut manifest = crate::persist::IndexManifest::read(&dir).expect("manifest");
+    assert!(
+        !manifest.segments.is_empty(),
+        "fixture segment count: {:?}",
+        manifest.segments.len()
+    );
+    let generation_before = manifest.generation;
+    let file_id: u64 = manifest.segments[0]
+        .meta
+        .name
+        .trim_start_matches("seg-")
+        .trim_end_matches(".seg")
+        .parse()
+        .expect("segment file id parses");
+    let legacy_docs = vec![
+        (
+            0,
+            vec![
+                ("kw".to_owned(), String::new()),
+                ("city".to_owned(), String::new()),
+            ],
+        ),
+        (
+            1,
+            vec![
+                ("kw".to_owned(), "F".to_owned()),
+                ("city".to_owned(), "Aubelune".to_owned()),
+            ],
+        ),
+    ];
+    manifest.segments[0] = surch_index::document_index::write_legacy_segment_for_test(
+        &dir,
+        file_id,
+        &mapping,
+        &legacy_docs,
+    )
+    .expect("legacy segment writes");
+    manifest.write(&dir).expect("manifest rewritten");
+    (root, generation_before)
+}
+
+#[tokio::test]
+async fn f16_historical_migration_is_committed_before_service() {
+    // P1 (3rd cross-review of 44a324b): the v1→v2 migration used to
+    // rebuild in memory only, so every restart redid it and no disk
+    // state proved it had run. The migration must now be committed
+    // (segment v2 + manifest generation) before the index serves: the
+    // first reopen bumps the generation exactly once, and a second
+    // reopen commits nothing because the on-disk segments are already
+    // format 2. Parity `_search == _count == 1` holds on both opens.
+    let (root, generation_before) = f16_legacy_dir_with_poison(false).await;
+    let dir = root
+        .join("indices")
+        .join(crate::persist::encode_index_dir_name("hist"));
+    for open_number in [1, 2] {
+        let state = AppState::open_with_data_dir(&root).expect("legacy data dir reopens");
+        let router = app_router_with_state(AppRouterState {
+            app: state.clone(),
+            ..Default::default()
+        });
+        for field in ["kw", "city.raw"] {
+            let range = json!({"range": {field: {"gte": "", "lte": ""}}});
+            let (search_total, count_total) = f16_router_totals(&router, "hist", &range).await;
+            eprintln!(
+                "open {open_number} {field}: _search={search_total} _count={count_total} \
+                 expected=1"
+            );
+            assert_eq!(search_total, 1, "open {open_number} {field}: _search total");
+            assert_eq!(
+                count_total, 1,
+                "open {open_number} {field}: _count must agree with _search"
+            );
+        }
+        drop(state);
+        drop(router);
+        let manifest = crate::persist::IndexManifest::read(&dir).expect("manifest after open");
+        eprintln!(
+            "open {open_number}: generation {} (before swap {generation_before})",
+            manifest.generation
+        );
+        assert_eq!(
+            manifest.generation,
+            generation_before + 1,
+            "open {open_number}: the migration commit must be on disk exactly once"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn f16_historical_migration_failure_refuses_the_open() {
+    // P1 (3rd cross-review of 44a324b), fail-closed branch: a live
+    // `_source` document the current analysis rejects sits in the
+    // middle of the migration stream. The reopen must refuse to open
+    // (no generation committed, nothing served) — never serve the
+    // partially rebuilt index with a warning, as the tolerant
+    // mapping-change rebuild does.
+    let (root, generation_before) = f16_legacy_dir_with_poison(true).await;
+    match AppState::open_with_data_dir(&root) {
+        Ok(_) => panic!(
+            "a migration that cannot reindex every live document must refuse the open, \
+             not serve a partially rebuilt index"
+        ),
+        Err(error) => {
+            eprintln!("refused open: {error}");
+        }
+    }
+    let dir = root
+        .join("indices")
+        .join(crate::persist::encode_index_dir_name("hist"));
+    let manifest =
+        crate::persist::IndexManifest::read(&dir).expect("manifest survives the refused open");
+    assert_eq!(
+        manifest.generation, generation_before,
+        "no migration generation may be committed when the rebuild fails"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn f16_exotic_normalizer_empty_multi_match_search_and_count_agree() {
+    // P1 (3rd cross-review of 44a324b): a normalizer that maps `""` to
+    // `" "` (then trims back to `""`) and erases `"x"` gives
+    // `{"kw":"x"}` the synthesized `""` posting, and analyses the
+    // `multi_match` query `""` to `[""]`. `_search` discards the raw
+    // empty query before analysis (0 hits); `_count` analysed it and
+    // counted the document (1, also under `bool.must`). Both must now
+    // apply the same raw-empty guard and agree on 0.
+    let definition = json!({
+        "settings": {"analysis": {
+            "char_filter": {
+                "empty_to_space": {"type": "pattern_replace", "pattern": "^$", "replacement": " "},
+                "erase_x": {"type": "pattern_replace", "pattern": "^x$", "replacement": ""}
+            },
+            "normalizer": {"exotic": {"type": "custom",
+                "char_filter": ["empty_to_space", "erase_x"], "filter": ["trim"]}}
+        }},
+        "mappings": {"properties": {"kw": {"type": "keyword", "normalizer": "exotic"}}}
+    });
+    let state = AppState::default();
+    let router = app_router_with_state(AppRouterState {
+        app: state.clone(),
+        ..Default::default()
+    });
+    let created = send(&router, Method::PUT, "/exotic", definition.to_string()).await;
+    assert_eq!(created["acknowledged"], true, "PUT /exotic: {created}");
+    let bulk = concat!(
+        "{\"index\":{\"_id\":\"x-doc\"}}\n{\"kw\":\"x\"}\n",
+        "{\"index\":{\"_id\":\"y-doc\"}}\n{\"kw\":\"y\"}\n",
+    );
+    let body = send(&router, Method::POST, "/exotic/_bulk", bulk.to_owned()).await;
+    assert_eq!(body["errors"], false, "bulk failed: {body:?}");
+    send(&router, Method::POST, "/exotic/_refresh", String::new()).await;
+
+    let empty = json!({"multi_match": {"query": "", "fields": ["kw"]}});
+    let (search_total, count_total) = f16_router_totals(&router, "exotic", &empty).await;
+    eprintln!(
+        "multi_match raw-empty query: _search={search_total} _count={count_total} expected=0"
+    );
+    assert_eq!(search_total, 0, "multi_match raw-empty: _search total");
+    assert_eq!(
+        count_total, 0,
+        "multi_match raw-empty: _count must agree with _search"
+    );
+
+    let must = json!({"bool": {"must": [empty]}});
+    let (search_total, count_total) = f16_router_totals(&router, "exotic", &must).await;
+    eprintln!(
+        "bool.must multi_match raw-empty: _search={search_total} _count={count_total} expected=0"
+    );
+    assert_eq!(
+        search_total, 0,
+        "bool.must multi_match raw-empty: _search total"
+    );
+    assert_eq!(
+        count_total, 0,
+        "bool.must multi_match raw-empty: _count must agree with _search"
+    );
+
+    // Control: the index itself answers normally.
+    let control = json!({"multi_match": {"query": "y", "fields": ["kw"]}});
+    let (search_total, count_total) = f16_router_totals(&router, "exotic", &control).await;
+    eprintln!("multi_match control: _search={search_total} _count={count_total} expected=1");
+    assert_eq!(search_total, 1, "multi_match control: _search total");
+    assert_eq!(count_total, 1, "multi_match control: _count total");
+}
+
 async fn f16_custom_index(
     router: &axum::Router,
     index: &str,
