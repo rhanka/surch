@@ -12,12 +12,22 @@
 //!
 //! Deterministic orchestration, no sleeps: the
 //! `before_subfield_streaming_for_test` hook parks the search thread
-//! after resolution, still holding its view; the replacer thread
-//! signals it is about to replace the index; the test then proves a
-//! store writer is blocked (the search holds the view) before
-//! resuming the search.
+//! after resolution, before streaming. The replacer thread arms and
+//! then waits on a gate BEFORE its first lock-taking call
+//! (`try_delete_index` reaches store read guards through the
+//! `writer_of` admin path), so while gated it holds no store guard
+//! and cannot be what blocks a writer. The test thread — itself
+//! holding no guard between channel operations — then probes
+//! `store_write_blocked_for_test` while both other threads are
+//! parked: the only reader that can block that independent write
+//! attempt is the search's published view. Only after the probe are
+//! the replacer gate and the search resume opened, replacer first.
+//! Every wait is bounded by [`WAIT`]: on the correct interleaving
+//! each completes in milliseconds, and a deadlock regression fails
+//! the test instead of hanging it.
 
 use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use surch_index::mapping::IndexMapping;
@@ -25,6 +35,13 @@ use surch_index::mapping::IndexMapping;
 use super::l1c_tests::serialized;
 use super::{parse_search_request, run_search};
 use crate::state::{AppState, DocumentWriteOperation, DocumentWriteResult};
+
+/// Bound for every wait in the race test (channel receives in the
+/// test thread, the parked hook, the gated replacer): the correct
+/// interleaving completes each wait in milliseconds, so this only
+/// fires on a deadlock regression, which then fails promptly
+/// instead of hanging the test binary.
+const WAIT: Duration = Duration::from_secs(30);
 
 const INDEX: &str = "deces";
 const DECES_DEFINITION: &str =
@@ -110,27 +127,42 @@ fn index_replacement_between_resolution_and_streaming_never_mixes_sort_values() 
     racing.before_subfield_streaming_for_test = Some(Arc::new(move || {
         if let Some((reached, resume)) = hold.lock().expect("hook lock").take() {
             let _ = reached.send(());
-            let _ = resume.recv();
+            // Bounded park: if the test thread died before resuming,
+            // proceed (releasing any view guard) instead of hanging.
+            let _ = resume.recv_timeout(WAIT);
         }
     }));
 
     let body_text = general_body().to_string();
-    let searcher = std::thread::spawn(move || {
+    let (result_tx, result_rx) = mpsc::channel::<String>();
+    let _searcher = std::thread::spawn(move || {
         let request = parse_search_request(&body_text).expect("valid request");
-        run_search(&racing, &[INDEX.to_owned()], &request)
+        let response = run_search(&racing, &[INDEX.to_owned()], &request);
+        let _ = result_tx.send(serialized(response));
     });
 
     reached_rx
-        .recv()
+        .recv_timeout(WAIT)
         .expect("search reaches streaming after resolving ids");
 
     // Replace the index: delete, recreate, and write `b` into internal
     // slot 0 with sort value "000" — the value a mixed read would
-    // label with `a`'s public id.
-    let (started_tx, started_rx) = mpsc::channel::<()>();
+    // label with `a`'s public id. The replacer arms, then waits on a
+    // gate BEFORE `try_delete_index`: that call reaches the store
+    // through `admin_write`/`writer_of`, which take transient read
+    // guards, so a replacer left free to run could itself make a
+    // `try_write` probe fail and be mistaken for the search's view
+    // (the Codex P2 on the previous orchestration). Gated, it has
+    // made no lock-taking call and holds no guard.
+    let (attempting_tx, attempting_rx) = mpsc::channel::<()>();
+    let (gate_tx, gate_rx) = mpsc::channel::<()>();
+    let (replaced_tx, replaced_rx) = mpsc::channel::<()>();
     let replacer_state = state.clone();
-    let replacer = std::thread::spawn(move || {
-        let _ = started_tx.send(());
+    let _replacer = std::thread::spawn(move || {
+        let _ = attempting_tx.send(());
+        // Bounded gate wait: if the test thread died before opening
+        // it, proceed with the replacement instead of hanging.
+        let _ = gate_rx.recv_timeout(WAIT);
         replacer_state
             .try_delete_index(INDEX)
             .expect("replacement deletes the old index");
@@ -143,23 +175,47 @@ fn index_replacement_between_resolution_and_streaming_never_mixes_sort_values() 
         replacer_state
             .refresh_index(INDEX)
             .expect("replacement refreshes");
+        let _ = replaced_tx.send(());
     });
-    started_rx
-        .recv()
-        .expect("replacer attempts the replacement");
+    attempting_rx
+        .recv_timeout(WAIT)
+        .expect("replacer arms its replacement attempt");
 
-    // The search holds its published view across the attempt: a store
-    // writer cannot land until the collection is done.
-    assert!(
-        state.store_write_blocked_for_test(),
-        "replacement must wait for the search's published view"
-    );
+    // Independent write attempt, made by this thread while the search
+    // is parked in the hook and the replacer is gated before its
+    // first lock-taking call. This thread holds no store guard
+    // between channel operations, so the only reader that can block
+    // the probe is the search's published view guard: on the
+    // single-view collection it is held across the hook; under the
+    // former two-lock collection the resolution guard was already
+    // dropped and the streaming guard not yet taken, so the probe
+    // deterministically succeeds there. Recorded, not asserted yet,
+    // so both parked threads are released and collected first.
+    let blocked_while_parked = state.store_write_blocked_for_test();
+
+    // Release the replacer first, then the search: on the single
+    // view the delete's store write lock waits for the collection;
+    // on the former two-lock code the replacement lands while the
+    // search is parked between its guards, which is exactly the
+    // mix this test exists to catch.
+    let _ = gate_tx.send(());
     resume_tx.send(()).expect("resume the search");
 
-    let response = searcher.join().expect("search thread panicked");
-    replacer.join().expect("replacer thread panicked");
+    let response_text = result_rx
+        .recv_timeout(WAIT)
+        .expect("search completes after resume");
+    replaced_rx
+        .recv_timeout(WAIT)
+        .expect("replacement completes after the search");
 
-    let body: Value = serde_json::from_str(&serialized(response)).expect("json");
+    assert!(
+        blocked_while_parked,
+        "search must hold its published view across streaming: a store \
+         writer is blocked while it is parked, with the replacer gated \
+         before delete (holding no guard) and this thread holding none"
+    );
+
+    let body: Value = serde_json::from_str(&response_text).expect("json");
     assert_eq!(
         body["hits"]["total"],
         json!({"value": 2_050, "relation": "eq"}),
