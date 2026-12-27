@@ -635,6 +635,50 @@ fn composite_cardinality_and_terms_on_one_field_in_both_orders() {
     }
 }
 
+/// The sources of the measurement report, in request order.
+const MEASUREMENT_SOURCES: &[Source] = &[
+    Source::Terms("lastName", "NOM.raw"),
+    Source::Terms("firstName", "PRENOM.raw"),
+];
+
+/// The 3 400 documents of the measurement report: 3 000 matched on
+/// `DEPARTEMENT_NAISSANCE` `"75"`, 400 others.
+fn measurement_docs() -> Vec<Value> {
+    let person = |n: usize| {
+        let matched = n < 3_000;
+        let rare = format!("Rare{n}");
+        json!({
+            "UID": format!("r{n:05}"),
+            "SEXE": if matched { "F" } else { "M" },
+            "DEPARTEMENT_NAISSANCE": if matched { "75" } else { "69" },
+            "NOM": if n.is_multiple_of(2) { "Common" } else { rare.as_str() },
+            "PRENOM": format!("First{}", n % 17),
+        })
+    };
+    (0..3_400).map(person).collect()
+}
+
+/// One request of the measurement report: 1 000 buckets over the
+/// measurement sources, with the two cardinality aggregations on
+/// the first page only.
+fn measurement_body(departement: &str, after: Option<&Value>) -> Value {
+    let mut aggs = json!({"bucketResults": composite(MEASUREMENT_SOURCES, 1_000, after)});
+    if after.is_none() {
+        aggs["lastName_count"] = json!({"cardinality": {"field": "NOM.raw"}});
+        aggs["firstName_count"] = json!({"cardinality": {"field": "PRENOM.raw"}});
+    }
+    let matched = json!({"match": {"DEPARTEMENT_NAISSANCE": departement}});
+    let scored = json!({"function_score": {"query": {"bool": {"must": [matched]}}}});
+    json!({
+        "min_score": 0,
+        "track_total_hits": true,
+        "aggs": aggs,
+        "query": {"bool": {"must": [scored]}},
+        "sort": [{"_score": "desc"}],
+        "size": 0,
+    })
+}
+
 /// The three pages and the negative request of `spec/F17_MEASUREMENT_RESULTS.md`,
 /// over the same matched documents and 400 others instead of 1 997 000. An
 /// answer depends on the matched documents only, so the bytes are the ones of
@@ -649,46 +693,14 @@ fn answers_of_the_measurement_report() {
         "b9c8f9f5328c9ba9f20b5f8774ae8187f331082f3122ca16a08522f0af596667",
     ];
     const NEGATIVE: &str = "3763631076c76f7d26c0b9719dce8045b2f2384b5cb3fe9401bf435da55e9404";
-    const SOURCES: &[Source] = &[
-        Source::Terms("lastName", "NOM.raw"),
-        Source::Terms("firstName", "PRENOM.raw"),
-    ];
-    let person = |n: usize| {
-        let matched = n < 3_000;
-        let rare = format!("Rare{n}");
-        json!({
-            "UID": format!("r{n:05}"),
-            "SEXE": if matched { "F" } else { "M" },
-            "DEPARTEMENT_NAISSANCE": if matched { "75" } else { "69" },
-            "NOM": if n.is_multiple_of(2) { "Common" } else { rare.as_str() },
-            "PRENOM": format!("First{}", n % 17),
-        })
-    };
-    let docs: Vec<Value> = (0..3_400).map(person).collect();
-    let body = |departement: &str, after: Option<&Value>| {
-        let mut aggs = json!({"bucketResults": composite(SOURCES, 1_000, after)});
-        if after.is_none() {
-            aggs["lastName_count"] = json!({"cardinality": {"field": "NOM.raw"}});
-            aggs["firstName_count"] = json!({"cardinality": {"field": "PRENOM.raw"}});
-        }
-        let matched = json!({"match": {"DEPARTEMENT_NAISSANCE": departement}});
-        let scored = json!({"function_score": {"query": {"bool": {"must": [matched]}}}});
-        json!({
-            "min_score": 0,
-            "track_total_hits": true,
-            "aggs": aggs,
-            "query": {"bool": {"must": [scored]}},
-            "sort": [{"_score": "desc"}],
-            "size": 0,
-        })
-    };
+    let docs = measurement_docs();
     let hash = |answer: &str| blake3::hash(answer.as_bytes()).to_hex().to_string();
     for segments in [1, 4] {
         let fixture = Fixture::new(&docs, segments);
         let mut after: Option<Value> = None;
         for (expected, size) in PAGES.into_iter().zip([1_000, 517, 0]) {
-            let (answer, work) = fixture.answer(&body("75", after.as_ref()));
-            fixture.check_work(&work, SOURCES);
+            let (answer, work) = fixture.answer(&measurement_body("75", after.as_ref()));
+            fixture.check_work(&work, MEASUREMENT_SOURCES);
             let parsed: Value = serde_json::from_str(&answer).expect("json");
             let page = &parsed["aggregations"]["bucketResults"];
             assert_eq!(page["buckets"].as_array().map(Vec::len), Some(size));
@@ -696,8 +708,57 @@ fn answers_of_the_measurement_report() {
             after = page.get("after_key").cloned();
         }
         assert_eq!(after, None);
-        let (answer, work) = fixture.answer(&body("00", None));
+        let (answer, work) = fixture.answer(&measurement_body("00", None));
         assert_eq!(hash(&answer), NEGATIVE, "{answer}");
         assert_eq!(work, Work::default());
+    }
+}
+
+/// O3-b.0.1 measurement harness (D5 campaign): prints, without
+/// redefining any expectation, the `Work` counters of the three
+/// pages of `answers_of_the_measurement_report` on their two
+/// segment variants (1 and 4). The only assertions are the ones
+/// `Fixture::answer` and `Fixture::check_work` already make on
+/// those pages; this test adds output, not a contract.
+///
+/// Run it (ignored by default). The counters are `#[cfg(test)]`
+/// thread-locals drained on the test thread, so this single
+/// filtered test measures its own thread only; `--test-threads=1`
+/// additionally keeps the `*_ns` durations free of contention
+/// with tests running in parallel:
+///
+/// `cargo test -p surch-api prints_o3b0_work_counters_for_measurement_report -- --ignored --nocapture --test-threads=1`
+///
+/// One `O3B0MEASURE` line per page is printed to stderr; parse
+/// those lines, not the test output around them.
+#[test]
+#[ignore = "O3-b.0.1 measurement harness (run with --ignored --nocapture)"]
+fn prints_o3b0_work_counters_for_measurement_report() {
+    let docs = measurement_docs();
+    for segments in [1, 4] {
+        let fixture = Fixture::new(&docs, segments);
+        let mut after: Option<Value> = None;
+        for page in 1..=3 {
+            let (answer, work) = fixture.answer(&measurement_body("75", after.as_ref()));
+            fixture.check_work(&work, MEASUREMENT_SOURCES);
+            eprintln!(
+                "O3B0MEASURE page={page} segments={segments} ranked={} whole_column_reads={} layouts_dense={} layouts_compact={} codes_scanned={} candidate_docs={} source_keys_values={} composite_doc_loop_docs={} candidates_ns={} walk_ns={} source_keys_ns={} doc_loop_ns={}",
+                work.ranked,
+                work.whole_column_reads,
+                work.layouts.0,
+                work.layouts.1,
+                work.codes_scanned,
+                work.candidate_docs,
+                work.source_keys_values,
+                work.composite_doc_loop_docs,
+                work.candidates_ns,
+                work.walk_ns,
+                work.source_keys_ns,
+                work.doc_loop_ns,
+            );
+            let parsed: Value = serde_json::from_str(&answer).expect("json");
+            let page_body = &parsed["aggregations"]["bucketResults"];
+            after = page_body.get("after_key").cloned();
+        }
     }
 }
