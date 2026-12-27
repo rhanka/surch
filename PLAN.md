@@ -1,11 +1,12 @@
 # Surch Global Plan
 
-Updated 2026-12-27. Local `main` and `origin/main` are at
-`9e68cdd60224adabf92fb99544e5e469dab92cc3` (PR #102 merge),
-superseding the 2026-12-22 snapshot at `2cd74e6` (PR #78, M6;
-CI runs `51167844660` and `51167844703` on that SHA remain the
-last CI evidence recorded in this file). Merges since that
-snapshot, by track: A — PR #88 L71 bounded `_bulk` admission
+Updated 2026-12-27. `main` is at
+`94f18f997838fc2d3c16c63a3b23ca685f480a4e` (PR #96 merge),
+superseding the 2026-12-27 snapshot at `9e68cdd` (PR #102 merge)
+and the 2026-12-22 snapshot at `2cd74e6` (PR #78, M6; CI runs
+`51167844660` and `51167844703` on that SHA remain historical
+evidence). Merges since the 2026-12-22 snapshot, by track:
+A — PR #88 L71 bounded `_bulk` admission
 (`bf52389`), PR #90 L69 seal/densify off the generation handoff
 (`a2ac99f`), PR #92 bulk-concurrency docs P2-1 (`20b709e`),
 PR #97 date-range, cancellation and per-query memory-limit fixes
@@ -19,17 +20,29 @@ assembly harness (`727db9d`); C — PR #6 opentelemetry_sdk 0.32.1
 7.0.2 (`5bbeac2`), and PR #84 refresh-interval flaky fix
 (`7d77d85`). Conductor journals merged as PR #87 (`18cec6b`),
 #89 (`3615f3b`), #91 (`5264da8`), #94 (`ede8280`), #95 (`fc03f7c`),
-#99 (`c418d9e`) and #101 (`f532641`). No CI run id is claimed
-for `9e68cdd`: this refresh records merges from `git log` only.
-Still open and not counted as merged: PR #103 (`7feb241`),
-#104 (`c3543aa`), #105 (`ac10645`), #96 (`ce0e27c`) and #24
-(`98de8f0`), open list checked on 2026-12-27. B0
+#99 (`c418d9e`) and #101 (`f532641`). On 2026-12-27, under the
+owner GO of that day, three more PRs merged: A — PR #103 F17 P0
+plus O3-a composite ranking (`98ac0d5`; fix `384f688`, composite
+`7feb241`); D — PR #105 Q748 restart-stability CI job and spec
+(`8424d1b`, head `ac10645`); B — PR #96 proto-final consumer
+fixes (`94f18f9`, head `ce0e27c`). CI on `94f18f9` is green:
+runs `52073824838` (`ci`) and `52073824834` (`docker-build`),
+both completed/success. Still open and not counted as merged:
+PR #104 draft (`c3543aa`), left as-is on owner instruction and
+now largely redundant because its F17 (`98ee2d4`, via #103) and
+proto-final (`ce0e27c`, via #96) ingredients merged separately;
+PR #107 draft (`29eb680`, O3-b.0 instrumentation and measurement,
+CI `52088641562` green, Codex reviews on file), not merged and
+closing no counted leaf; and PR #24 (`98de8f0`), open list
+checked on 2026-12-27. B0
 merged in #57 (`b7c2c8b`). **Production cutover is NO-GO and
 production is suspended.** The owner contre-ordre of 2026-12-24
 03:50 EST (PR #102, journal `39e3400`, `.track` decision #15
 `hold-prod` -> `no-go`) replaces the 03:49 GO: no production
 install, release or production step until the indexing gain is
-demonstrated, and nothing was launched in production. Run L
+demonstrated, and nothing was launched in production. The owner
+GO of 2026-12-27 for PRs #103, #105 and #96 excluded production,
+so this freeze is unchanged. Run L
 (`6f21b85`, Lot 7) reached 3.12× ES throughput at P1 saturation and
 cleared the 2× `_msearch` target at 2.22× matched rows per
 CPU-second, up from 1.87× in K. The owner’s read-only
@@ -79,6 +92,19 @@ Cargo.toml alignment `acf0de7`), PR #15 (`ecb5dcb`) and PR #14
 converge at Track C 2/33. Totals are unchanged (A 41, B 19,
 C 33, D 24, E 39);
 open leaves are A 2, B 1, C 2, D 1, E 1.
+
+**2026-12-27 recount check.** Re-verified against the three
+merges above (PR #103 `98ac0d5`, PR #105 `8424d1b`, PR #96
+`94f18f9`) and draft PR #107 (`29eb680`, not merged): none
+closes a counted leaf under the method above. PR #103 leaves
+the bulk-ingestion gates and A4 (per-route p95 from the
+production-hour replay, then a whole-mix ABBA gain) open;
+PR #96 leaves B1 open (matchID campaign side, open-load
+campaigns and SLO undemonstrated); PR #105 leaves D3 open
+(owner replay, signed acceptance report and cutover decision);
+C2b, C3b and E1 are untouched. The table above is therefore
+unchanged — A 2/41, B 1/19, C 2/33, D 1/24, E 1/39, each ~5%
+remaining — and this refresh changes no checkbox.
 
 ## Conductor Iteration Contract
 
@@ -137,9 +163,15 @@ the generation handoff (PR #90, `a2ac99f`), the P2-1 design alignment
 `65a946d`), the date-query fixes (PR #97, `f6a54cd`), the request
 deadline, arena purge and lock-free filtered reads (PR #98, `d59fd77`)
 and the CI read-lock measurement test (PR #100, `8da4914`; commit
-`694cee6`). None closes an acceptance gate. A4 awaits per-route p95
-from the production-hour replay, and production is suspended (Track D).
-E1 owns open-load qualification.
+`694cee6`). On 2026-12-27, PR #103 merged (`98ac0d5`): F17 now
+reports an unreadable sub-field column above 2,048 matches as an
+error (`384f688`, P0) and O3-a ranks only the composite values of
+matched documents (`7feb241`). None of these merges closes an
+acceptance gate: the bulk-ingestion gates and O3-b remain open,
+so the bulk-acceptance pointer leaf and A4 stay open, and draft
+PR #107 (O3-b.0 instrumentation, `29eb680`, not merged) closes no
+leaf. A4 awaits per-route p95 from the production-hour replay, and
+production is suspended (Track D). E1 owns open-load qualification.
 
 - [x] PR #41 (`f4451bd`) merged Lots 5c/5d. Term-at-a-time fuzzy scoring
   cut mean CPU 26% on kiri with 920/920 parity. It supersedes #39.
@@ -332,9 +364,13 @@ the disk threshold. Parity gates now rely on `es-oracle` and the matchID VM.
 Since the 2026-12-22 snapshot, the Surch-side B1 fail-closed changes
 merged in PR #81 (`3054e40`), the bulk acceptance harness merged in
 PR #80 (`65a946d`) and the proto-final assembly tool merged in PR #93
-(`727db9d`; its fixup PR #96, `ce0e27c`, is still open). B1 stays open:
-the matchID campaign side and the open-load replay campaigns are not
-merged or run by these harnesses.
+(`727db9d`). On 2026-12-27, its proto-final consumer fixup PR #96
+merged (`94f18f9`, head `ce0e27c`): same-requires multiset page
+comparison, an unclosed chronology making the whole run INVALID, and
+search memory counted from engine start to stop. B1 stays open: the
+matchID campaign side and the open-load replay campaigns are not
+merged or run by these harnesses, so open load and the SLO remain
+undemonstrated.
 
 - [x] PR #52 (`b326c37`) dropped the flaky wall-clock assertion in the
   reopened disk scoring test and corrected PR #41 status.
@@ -526,6 +562,10 @@ Production is suspended: the owner contre-ordre of 2026-12-24 03:50 EST
 (PR #102, journal `39e3400`, `.track` decision #15 `hold-prod` -> `no-go`)
 replaces the 03:49 GO — no surch production install or release step until
 the indexing gain is demonstrated, and nothing was launched in production.
+On 2026-12-27, PR #105 merged (`8424d1b`, head `ac10645`): the Q748
+restart-stability job, its negative proof (`ac10645`) and the spec in
+`spec/Q748_SCORE_STABILITY.md` are now in CI on `main`. D3
+unchanged-backend acceptance is unchanged and remains open.
 matchID received the [frozen digest](plan/mvp-matchid.md#owner-replay).
 The replay awaits matchID PR #155 and the production capture. The image
 predates A3b, which covers writes outside the replay.
