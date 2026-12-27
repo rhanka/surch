@@ -3109,6 +3109,10 @@ mod l1c_tests;
 mod unreadable_column_tests;
 
 #[cfg(test)]
+#[path = "search_projection_race_tests.rs"]
+mod projection_race_tests;
+
+#[cfg(test)]
 #[path = "search_range_ordinal_tests.rs"]
 mod range_ordinal_tests;
 
@@ -4231,6 +4235,10 @@ fn collect_matched_subfield_projections(
             pairs.sort_unstable_by_key(|pair| pair.0);
             pairs.dedup_by_key(|pair| pair.0);
             let ids: Vec<u32> = pairs.iter().map(|pair| pair.0).collect();
+            #[cfg(test)]
+            if let Some(hook) = &state.before_subfield_streaming_for_test {
+                hook();
+            }
             for path in &paths {
                 let mut slot = 0_usize;
                 let by_public_id = projections
