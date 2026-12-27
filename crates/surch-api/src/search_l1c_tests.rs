@@ -4980,6 +4980,77 @@ async fn f16_object_value_on_erasing_keyword_search_and_count_agree() {
     );
 }
 
+#[tokio::test]
+async fn f16_literal_field_shadowing_subfield_search_and_count_agree() {
+    // P1 (5th cross-review of cde2252): the mapping declares BOTH
+    // `p` with a `raw` keyword sub-field under the `eraser`
+    // normalizer AND a literal top-level `p.raw` keyword without a
+    // normalizer. The indexer resolves the collision toward the
+    // SUB-FIELD: `analyze_document` fans the parent `p` value out
+    // under the path `p.raw` with the sub-field chain
+    // (`document_index.rs`, `subfield_terms`), never consulting the
+    // literal declaration — so `{"p":[[{}]]}` writes the `""`
+    // posting under `p.raw`. The `_source` predicate resolved
+    // toward the LITERAL (`source_path` returns `p.raw` itself
+    // when a literal field exists, and `resolve_field` is
+    // literal-first), found no `p.raw` key in the document, and
+    // `_count` returned 0 where `_search` returned 1. The
+    // predicate must mirror the indexer: parent key, sub-field
+    // chain. The scalar case (`" Hello "` -> `"Hello"` by the
+    // sub-field `trim`, verbatim under the literal) proves the
+    // alignment is not limited to the empty key.
+    let definition = json!({
+        "settings": {"analysis": {
+            "char_filter": {
+                "erase_empty_object": {"type": "pattern_replace", "pattern": "^\\{\\}$", "replacement": ""}
+            },
+            "normalizer": {"eraser": {"type": "custom",
+                "char_filter": ["erase_empty_object"], "filter": ["trim"]}}
+        }},
+        "mappings": {"properties": {
+            "p": {"type": "keyword", "fields": {"raw": {"type": "keyword", "normalizer": "eraser"}}},
+            "p.raw": {"type": "keyword"}
+        }}
+    });
+    let state = AppState::default();
+    let router = app_router_with_state(AppRouterState {
+        app: state.clone(),
+        ..Default::default()
+    });
+    let created = send(&router, Method::PUT, "/collide", definition.to_string()).await;
+    assert_eq!(created["acknowledged"], true, "PUT /collide: {created}");
+    let bulk = concat!(
+        "{\"index\":{\"_id\":\"obj-doc\"}}\n{\"p\":[[{}]]}\n",
+        "{\"index\":{\"_id\":\"scalar-doc\"}}\n{\"p\":\" Hello \"}\n",
+        "{\"index\":{\"_id\":\"control-doc\"}}\n{\"p\":\"zzz\"}\n",
+    );
+    let body = send(&router, Method::POST, "/collide/_bulk", bulk.to_owned()).await;
+    assert_eq!(body["errors"], false, "bulk failed: {body:?}");
+    send(&router, Method::POST, "/collide/_refresh", String::new()).await;
+
+    let range = json!({"range": {"p.raw": {"gte": "", "lte": ""}}});
+    let (search_total, count_total) = f16_router_totals(&router, "collide", &range).await;
+    eprintln!(
+        "collision range [\"\",\"\"]: _search={search_total} _count={count_total} expected=1"
+    );
+    assert_eq!(search_total, 1, "collision empty range: _search total");
+    assert_eq!(
+        count_total, 1,
+        "collision empty range: _count must agree with _search"
+    );
+
+    let range = json!({"range": {"p.raw": {"gte": "Hello", "lte": "Hello"}}});
+    let (search_total, count_total) = f16_router_totals(&router, "collide", &range).await;
+    eprintln!(
+        "collision range [Hello,Hello]: _search={search_total} _count={count_total} expected=1"
+    );
+    assert_eq!(search_total, 1, "collision scalar range: _search total");
+    assert_eq!(
+        count_total, 1,
+        "collision scalar range: _count must agree with _search"
+    );
+}
+
 async fn f16_custom_index(
     router: &axum::Router,
     index: &str,
