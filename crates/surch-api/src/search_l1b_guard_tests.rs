@@ -1724,7 +1724,9 @@ fn birth_year_prefix_is_exact_and_the_link_block_takes_the_topk_path() {
                     serde_json::to_value(run_search(&state, &indices, &request)).expect("json");
                 let expanded = take_fuzzy_expansions_for_test();
                 // The shapes without a first name fall back to the advanced
-                // block (`function_score` over range clauses): out of scope.
+                // block (`function_score`). With range clauses, their path is
+                // out of scope. "no other field" has a year prefix instead and
+                // takes the exact path: only its expansion count is unchecked.
                 if !label.contains("without first name") {
                     assert_eq!(
                         take_exact_bool_topk_served_for_test(),
@@ -1746,6 +1748,12 @@ fn birth_year_prefix_is_exact_and_the_link_block_takes_the_topk_path() {
                         expanded,
                         distinct.len() as u64,
                         "{label} ({layout:?}): fuzzy clauses expanded more than once"
+                    );
+                } else if label.ends_with("no other field") {
+                    assert_eq!(
+                        take_exact_bool_topk_served_for_test(),
+                        1,
+                        "{label} ({layout:?}) not served by the exact top-K path"
                     );
                 }
                 set_exact_bool_topk_disabled_for_test(true);

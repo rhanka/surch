@@ -304,6 +304,9 @@ mod range_ordinal;
 #[cfg(test)]
 mod range_ordinal_tests;
 mod segment_list;
+mod subfield_extras;
+#[cfg(test)]
+mod subfield_extras_tests;
 pub use persist::{
     set_prefix_cache_override, PersistedSegment, SegmentPersistCache, SegmentSync, SyncedSegments,
     SEGMENT_FORMAT_VERSION,
@@ -311,6 +314,8 @@ pub use persist::{
 use range_ordinal::OrdinalSlot;
 pub use range_ordinal::{RangeOrdinalBounds, RangeOrdinalMap};
 use segment_list::SegmentList;
+use subfield_extras::ExtrasSlot;
+pub use subfield_extras::{SubfieldExtrasError, SubfieldLists};
 
 /// Memory lot M3: a prefix posting borrowed from the heap, or shared with
 /// the read cache of postings left on disk (never copied per lookup).
@@ -1231,6 +1236,33 @@ struct Segment {
 }
 
 impl Segment {
+    /// One segment of [`DocumentIndex::visit_term_doc_ids_checked`], dead
+    /// documents included.
+    fn visit_term_doc_ids_checked(
+        &self,
+        field: &str,
+        term: &str,
+        mut emit: impl FnMut(&[u32]),
+    ) -> core::result::Result<(), PostingsReadError> {
+        if self.terms.disk_backed() {
+            return self.terms.visit_term_doc_ids_checked(field, term, emit);
+        }
+        let Some(list) = self.terms.postings_with_block_metas_checked(field, term)? else {
+            return Ok(());
+        };
+        for (i, chunk) in list.doc_ids().chunks(4096).enumerate() {
+            if i > 0 {
+                surch_types::execution::Stage::Decode
+                    .check()
+                    .map_err(|_| PostingsReadError::Cancelled)?;
+            }
+            emit(chunk);
+        }
+        Ok(())
+    }
+}
+
+impl Segment {
     /// Plan segments S5c (`docs/paper/design-segments-pic-borne-2026-07-05.md`
     /// §S5c): finalize (clear write-time interning, matches every other
     /// sealed segment's contract) and, best-effort, disk-back every column
@@ -1345,6 +1377,8 @@ pub struct SubfieldColumn {
     /// [`range_ordinal`](self::range_ordinal). Shared with clones (a
     /// request snapshot reuses the map instead of rebuilding it).
     ordinal: OrdinalSlot,
+    /// Extra values held in the sealed segment's postings.
+    extras: ExtrasSlot,
 }
 
 /// Plan segments S5c: `pread` descriptor for one disk-spilled
@@ -1458,7 +1492,8 @@ fn count_whole_dict_read() {
 /// size plus the distinct values of the requested documents, never by
 /// the segment size. PR #32 round 3: this reader serves the SMALL
 /// matched-set path only (callers gate on at most 2 048 ids); large
-/// sets keep the whole-column readers below, exactly as on main. A
+/// sets keep the whole-column readers below. [`SubfieldLists`] also uses
+/// it at any selection size. A
 /// code outside the dictionary (corrupt column) is a
 /// [`SubfieldColumnReadError`], never a missing value: `ABSENT` stays
 /// strictly distinct from an invalid code.
@@ -2018,6 +2053,7 @@ impl SubfieldColumn {
             intern_index: HashMap::new(),
             disk: None,
             ordinal: OrdinalSlot::default(),
+            extras: ExtrasSlot::default(),
         })
     }
 
@@ -2063,7 +2099,12 @@ impl SubfieldColumn {
         } else {
             0
         };
-        dict_bytes + codes_bytes + intern_bytes + disk_descriptor_bytes + self.ordinal_map_bytes()
+        dict_bytes
+            + codes_bytes
+            + intern_bytes
+            + disk_descriptor_bytes
+            + self.ordinal_map_bytes()
+            + self.extras_bytes()
     }
 }
 
@@ -4549,7 +4590,7 @@ impl DocumentIndex {
         let mut live_buf = Vec::new();
         for (seg_idx, segment) in self.segments.iter().enumerate() {
             let filter = self.has_tombstones.then(|| self.live_filter(seg_idx));
-            let mut emit = |block: &[u32]| {
+            segment.visit_term_doc_ids_checked(field, term, |block| {
                 if let Some(filter) = filter {
                     live_buf.clear();
                     live_buf.extend(block.iter().copied().filter(|&id| filter.is_live(id)));
@@ -4559,24 +4600,7 @@ impl DocumentIndex {
                 } else {
                     visitor(block);
                 }
-            };
-            if segment.terms.disk_backed() {
-                segment
-                    .terms
-                    .visit_term_doc_ids_checked(field, term, &mut emit)?;
-            } else if let Some(list) = segment
-                .terms
-                .postings_with_block_metas_checked(field, term)?
-            {
-                for (i, chunk) in list.doc_ids().chunks(4096).enumerate() {
-                    if i > 0 {
-                        surch_types::execution::Stage::Decode
-                            .check()
-                            .map_err(|_| PostingsReadError::Cancelled)?;
-                    }
-                    emit(chunk);
-                }
-            }
+            })?;
         }
         Ok(())
     }
@@ -4937,6 +4961,38 @@ impl DocumentIndex {
             .any(|segment| segment.subfield_values.contains_key(field_path))
     }
 
+    /// Whether the statistics prove that no document holds two values of `path`.
+    /// `false` means "not proven".
+    pub fn subfield_is_single_valued(&self, parent: &str, path: &str) -> bool {
+        self.segments
+            .iter()
+            .all(|segment| match segment.field_stats.get(path) {
+                Some(stats) => {
+                    stats.doc_count > 0
+                        && stats.doc_len_dense().is_empty()
+                        && stats.total_terms == stats.doc_count
+                        && segment
+                            .field_stats
+                            .get(parent)
+                            .is_some_and(|parent| stats.doc_count >= parent.doc_count)
+                }
+                None => !segment.subfield_values.contains_key(path),
+            })
+    }
+
+    /// Cross-crate test hook for simulating sealed segments written without sub-field statistics.
+    #[doc(hidden)]
+    pub fn forget_subfield_stats_for_test(&mut self, field_path: &str) -> usize {
+        let mut forgotten = 0;
+        for segment in &mut self.segments {
+            if segment.field_stats.contains_key(field_path) {
+                Arc::make_mut(segment).field_stats.remove(field_path);
+                forgotten += 1;
+            }
+        }
+        forgotten
+    }
+
     /// A10 (Phase 4): the per-doc stored sub-field projection map of
     /// `segments[0]`. Plan segments S2: kept for the existing
     /// single-segment callers/tests; [`Self::subfield_values_maps`] is the
@@ -5022,6 +5078,45 @@ impl DocumentIndex {
             visit(segment.doc_base, &materialized)?;
         }
         Ok(found)
+    }
+
+    /// Disposable health probe (429 lot): validate every segment
+    /// declaring `field_path` with EXACTLY the error surface of
+    /// [`Self::subfield_projection`] — each column materialised once
+    /// through [`SubfieldColumn::materialized_result`] (a spilled
+    /// column read back whole: dictionary offsets, dictionary bytes
+    /// and codes, so a truncated interior block fails here just as it
+    /// does there; a resident column borrowed in place), then every
+    /// code checked against its dictionary — and dropped before the
+    /// next segment. Nothing is retained: the only extra memory live
+    /// at once is one segment's materialised column, held only for
+    /// the visit. Returns `Ok(false)` iff no segment declares the
+    /// path, and the same [`SubfieldColumnReadError`] naming
+    /// `field_path` as the projection on the first unreadable segment
+    /// or out-of-range code, matched or not. The general search path
+    /// runs this probe before streaming the matched documents'
+    /// values, so a large matched set keeps the whole-index path's
+    /// decision-D3 answer (500 even when the unreadable segment holds
+    /// no matched document) without retaining its O(index) maps.
+    pub fn validate_subfield_column(
+        &self,
+        field_path: &str,
+    ) -> std::result::Result<bool, SubfieldColumnReadError> {
+        self.for_each_subfield_column(
+            field_path,
+            |_, _| true,
+            |_, column| {
+                let dict_len = column.dict().len();
+                if column
+                    .codes()
+                    .iter()
+                    .any(|&code| code != SubfieldColumn::ABSENT && code as usize >= dict_len)
+                {
+                    return Err(column_error(field_path));
+                }
+                Ok(())
+            },
+        )
     }
 
     /// PR #32 round 3 (small matched sets only): stream `field_path`'s
@@ -5158,6 +5253,7 @@ impl DocumentIndex {
                     intern_index: HashMap::new(),
                     disk: None,
                     ordinal: OrdinalSlot::default(),
+                    extras: ExtrasSlot::default(),
                 },
                 Cow::Owned(owned) => owned,
             };
@@ -5825,6 +5921,7 @@ fn merge_subfield_column_streamed(
             codes_len,
         }),
         ordinal: OrdinalSlot::default(),
+        extras: ExtrasSlot::default(),
     })
 }
 
@@ -6074,8 +6171,15 @@ pub fn analyze_document(
                     }
                     let path = format!("{field}.{sub_name}");
                     let analyzed_sub = subfield_terms(sub_mapping, value, mapping.analysis());
-                    if let Some(stored) = lowest_position_term(&analyzed_sub) {
-                        subfield_values.push((path.clone(), stored));
+                    match lowest_position_term(&analyzed_sub) {
+                        Some(stored) => subfield_values.push((path.clone(), stored)),
+                        // Lucene indexes a keyword field's empty string as a
+                        // term (see `keyword_value_count`): a keyword value
+                        // with no token stores "" in the column, not nothing.
+                        None if sub_mapping.field_type == crate::mapping::FieldType::Keyword => {
+                            subfield_values.push((path.clone(), String::new()));
+                        }
+                        None => {}
                     }
                     // L7: a multi-field sub-field (`NOM.raw`) is its own
                     // Lucene field with its own `CollectionStatistics`
@@ -6181,6 +6285,24 @@ fn subfield_terms(
     analysis: &AnalysisSettings,
 ) -> BTreeMap<String, Vec<u32>> {
     analyzed_terms(&sub_mapping.index_analyzer(analysis), value)
+}
+
+/// The value `analyze_document` stores in the column for one parent value.
+pub fn stored_subfield_value(
+    sub: &crate::mapping::FieldMapping,
+    value: &str,
+    analysis: &AnalysisSettings,
+) -> Option<String> {
+    if sub.ignores_value(value) {
+        return None;
+    }
+    match lowest_position_term(&subfield_terms(sub, value, analysis)) {
+        Some(stored) => Some(stored),
+        // Mirror of the writer column projection in `analyze_document`:
+        // a keyword value with no token is Lucene's empty-string term.
+        None if sub.field_type == crate::mapping::FieldType::Keyword => Some(String::new()),
+        None => None,
+    }
 }
 
 #[cfg(test)]
@@ -8616,6 +8738,49 @@ mod tests {
         assert_eq!(visited, [0]);
     }
 
+    /// 429 lot: the disposable probe answers exactly the projection's
+    /// errors — a truncated spilled segment, an out-of-range code,
+    /// resident or spilled — and nothing for an undeclared path.
+    #[test]
+    fn validate_subfield_column_matches_the_projection_errors() {
+        let _own_files = crate::spill::own_files::OwnFiles::new();
+        let index = spilled_nom_segments(3);
+        assert_eq!(index.validate_subfield_column("NOM.raw"), Ok(true));
+        assert_eq!(index.validate_subfield_column("NOM.absent"), Ok(false));
+
+        truncate_nom_column(&index, 1);
+        let error = column_error("NOM.raw");
+        assert_eq!(
+            index.validate_subfield_column("NOM.raw"),
+            Err(error.clone())
+        );
+        assert_eq!(index.subfield_projection("NOM.raw"), Err(error));
+
+        let index = spilled_nom_segments(1);
+        overwrite_first_nom_code(&index, 9_999);
+        assert_eq!(
+            index.validate_subfield_column("NOM.raw"),
+            Err(column_error("NOM.raw"))
+        );
+
+        let mapping = nom_multi_field_mapping();
+        let mut index = DocumentIndex::new();
+        index.set_flush_budget_bytes_override(None);
+        index.set_postings_disk_enabled(false);
+        for (doc_id, nom) in [(0_u32, "Name0"), (1, "Name1")] {
+            index
+                .add_documents_with_mapping_deferred([(doc_id, [("NOM", nom)])], &mapping)
+                .expect("doc indexes");
+        }
+        index.materialize_terms_and_finalize_postings().unwrap();
+        assert_eq!(index.validate_subfield_column("NOM.raw"), Ok(true));
+        assert!(index.corrupt_subfield_code_for_test("NOM.raw", 0, 9_999));
+        assert_eq!(
+            index.validate_subfield_column("NOM.raw"),
+            Err(column_error("NOM.raw"))
+        );
+    }
+
     /// A code outside the dictionary is an error of the projection, for a
     /// column held in memory and for a spilled one.
     #[test]
@@ -9094,5 +9259,179 @@ mod tests {
         ));
         assert_eq!(index.live_doc_count(), 1);
         assert_eq!(index.term_doc_ids("title", "rust"), vec![0]);
+    }
+}
+
+#[cfg(test)]
+mod subfield_aggregation_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn city_mapping(subfield: serde_json::Value) -> IndexMapping {
+        IndexMapping::from_properties_value(&json!({
+            "city": {"type": "text", "fields": {"raw": subfield}}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn subfield_certification_checks_values_coverage_and_norms() {
+        let mapping = city_mapping(json!({"type": "keyword"}));
+        for (values, expected) in [
+            (&["A"][..], true),
+            (&["A", "B"][..], false),
+            (&["A", "A"][..], false),
+            (&["", "A"][..], false),
+            (&["--"][..], false), // No parent statistics.
+        ] {
+            let mut index = DocumentIndex::new();
+            index
+                .add_documents_with_mapping(
+                    [(0, values.iter().map(|&value| ("city", value)))],
+                    &mapping,
+                )
+                .unwrap();
+            assert_eq!(
+                index.subfield_is_single_valued("city", "city.raw"),
+                expected,
+                "{values:?}"
+            );
+        }
+
+        let mut index = DocumentIndex::new();
+        index
+            .add_documents_with_mapping([(0, [("city", "A")])], &mapping)
+            .unwrap();
+        assert!(index.subfield_is_single_valued("city", "city.raw"));
+        let stats = index.segment_mut().field_stats.remove("city.raw").unwrap();
+        assert!(index.has_subfield_values("city.raw"));
+        assert!(!index.subfield_is_single_valued("city", "city.raw"));
+        index
+            .segment_mut()
+            .field_stats
+            .insert("city.raw".into(), stats);
+        index.segment_mut().field_stats.remove("city").unwrap();
+        assert!(!index.subfield_is_single_valued("city", "city.raw"));
+        index
+            .segment_mut()
+            .field_stats
+            .insert("city.raw".into(), FieldLengthStats::default());
+        index
+            .segment_mut()
+            .field_stats
+            .insert("city".into(), FieldLengthStats::default());
+        assert!(!index.subfield_is_single_valued("city", "city.raw"));
+
+        let norms = city_mapping(json!({"type": "keyword", "norms": true}));
+        let mut index = DocumentIndex::new();
+        index
+            .add_documents_with_mapping([(0, [("city", "A")])], &norms)
+            .unwrap();
+        assert!(!index.segment().field_stats["city.raw"]
+            .doc_len_dense()
+            .is_empty());
+        assert!(!index.subfield_is_single_valued("city", "city.raw"));
+    }
+
+    #[test]
+    fn subfield_certification_tracks_active_growth_and_a_purged_merge() {
+        let mapping = city_mapping(json!({"type": "keyword"}));
+        let mut index = DocumentIndex::new();
+        index.set_flush_budget_bytes_override(Some(1));
+        index.set_merge_fanin_override(0);
+        index.set_merge_max_docs_override(None);
+        index
+            .add_documents_with_mapping_deferred([(0, [("city", "A")])], &mapping)
+            .unwrap();
+        index.maybe_flush_by_budget().unwrap();
+        index
+            .add_documents_with_mapping_deferred([(1, [("city", "B")])], &mapping)
+            .unwrap();
+        assert!(index.subfield_is_single_valued("city", "city.raw"));
+        index
+            .add_documents_with_mapping_deferred([(2, [("city", "A"), ("city", "C")])], &mapping)
+            .unwrap();
+        assert!(!index.subfield_is_single_valued("city", "city.raw"));
+        index.maybe_flush_by_budget().unwrap();
+
+        // First purge a scalar document: the surviving multivalued
+        // document still prevents certification.
+        index.tombstone_docs(&[0]);
+        index.merge_segments_run(0, 2).unwrap();
+        assert_eq!(index.live_docs(), [1, 2]);
+        assert!(!index.subfield_is_single_valued("city", "city.raw"));
+
+        // Now drop the multivalued document and keep two scalar documents
+        // in the purged merge.
+        index
+            .add_documents_with_mapping_deferred([(3, [("city", "D")])], &mapping)
+            .unwrap();
+        index.maybe_flush_by_budget().unwrap();
+        index.tombstone_docs(&[2]);
+        index.merge_segments_run(0, 2).unwrap();
+        assert_eq!(index.live_docs(), [1, 3]);
+        assert!(index.subfield_is_single_valued("city", "city.raw"));
+    }
+
+    #[test]
+    fn stored_subfield_value_matches_writer_projection_and_literal_oracle() {
+        for (sub, analysis, value, expected) in [
+            (json!({"type": "keyword"}), json!({}), "AB", Some("AB")),
+            (json!({"type": "keyword"}), json!({}), "", Some("")),
+            (
+                json!({"type": "keyword", "ignore_above": 5}),
+                json!({}),
+                "ABCDEF",
+                None,
+            ),
+            (
+                json!({"type": "keyword", "ignore_above": 5}),
+                json!({}),
+                "ABCDE",
+                Some("ABCDE"),
+            ),
+            (
+                json!({"type": "keyword", "normalizer": "lower"}),
+                json!({"normalizer": {"lower": {"filter": ["lowercase"]}}}),
+                "AB",
+                Some("ab"),
+            ),
+            (
+                json!({"type": "keyword", "normalizer": "trimmed"}),
+                json!({"normalizer": {"trimmed": {"filter": ["trim"]}}}),
+                "  ",
+                Some(""),
+            ),
+            (
+                json!({"type": "keyword", "normalizer": "folded"}),
+                json!({
+                    "filter": {"keep": {"type": "asciifolding", "preserve_original": true}},
+                    "normalizer": {"folded": {"filter": ["keep"]}}
+                }),
+                "é",
+                Some("e"),
+            ),
+            (json!({"type": "integer"}), json!({}), "42", Some("42")),
+        ] {
+            let mut mapping = city_mapping(sub);
+            mapping.set_analysis(AnalysisSettings::from_analysis_value(&analysis).unwrap());
+            let (_, subfield) = mapping.doc_values_subfield("city.raw").unwrap();
+            let projection = stored_subfield_value(subfield, value, mapping.analysis());
+            assert_eq!(projection.as_deref(), expected, "{value:?}");
+            let analyzed = analyze_document(&[("city".into(), value.into())], &mapping).unwrap();
+            let writer_projection: Vec<_> = analyzed
+                .subfield_values
+                .iter()
+                .map(|(path, projected)| (path.as_str(), projected.as_str()))
+                .collect();
+            assert_eq!(
+                writer_projection,
+                expected
+                    .map(|key| ("city.raw", key))
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+                "{value:?}"
+            );
+        }
     }
 }

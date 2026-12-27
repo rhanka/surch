@@ -983,13 +983,8 @@ mod tests {
 
     fn meta_version_on_disk(root: &Path, index: &str) -> u32 {
         let dir = root.join(INDICES_DIR).join(encode_index_dir_name(index));
-        let meta = read_dir(&dir)
-            .expect("index dir lists")
-            .into_iter()
-            .map(|entry| entry.path())
-            .find(|path| path.extension().is_some_and(|ext| ext == "meta"))
-            .expect("a META file");
-        let bytes = fs::read(&meta).expect("META reads");
+        let manifest = IndexManifest::read(&dir).expect("index manifest reads");
+        let bytes = fs::read(dir.join(manifest.meta.name)).expect("committed META reads");
         assert_eq!(&bytes[4..8], &META_KIND);
         u32::from_le_bytes(bytes[8..12].try_into().expect("version bytes"))
     }
@@ -1066,6 +1061,81 @@ mod tests {
             assert_eq!(reopened.field("CODE").expect("CODE").ignore_above, None);
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn f16_meta_v2_directory_reopens_with_unknown_value_kinds() {
+        use crate::state::{AppState, EveryValue};
+        use serde_json::json;
+        use surch_store::persist::{open_framed_file, write_framed_file};
+
+        struct MetaVersionGuard(u32);
+        impl Drop for MetaVersionGuard {
+            fn drop(&mut self) {
+                META_WRITE_VERSION_FOR_TEST.with(|version| version.set(self.0));
+            }
+        }
+
+        let root = scratch_dir("f16-meta-v2");
+        let doc = json!({"NOM": "martin"});
+        {
+            let _version = MetaVersionGuard(
+                META_WRITE_VERSION_FOR_TEST.with(|version| version.replace(META_FORMAT_VERSION_V3)),
+            );
+            let mapping = IndexMapping::from_properties_value(&json!({
+                "NOM": { "type": "text", "fields": { "raw": { "type": "keyword" } } }
+            }))
+            .unwrap();
+            let app = AppState::open_with_data_dir(&root).unwrap();
+            app.create_index("old", Some(mapping), json!({}), BTreeMap::new());
+            app.index_document("old", "1", doc.clone());
+            app.refresh_index("old").unwrap();
+        }
+        assert_eq!(meta_version_on_disk(&root, "old"), META_FORMAT_VERSION_V3);
+        {
+            let app = AppState::open_with_data_dir(&root).unwrap();
+            app.with_search_reader("old", |reader| {
+                assert_eq!(reader.unwrap().every_value("NOM.raw"), EveryValue::Column);
+            });
+        }
+
+        let dir = root.join(INDICES_DIR).join(encode_index_dir_name("old"));
+        let mut manifest = IndexManifest::read(&dir).unwrap();
+        let mut input =
+            open_framed_file(&dir, &manifest.meta, META_KIND, META_FORMAT_VERSION_V3).unwrap();
+        let mut payload = vec![0; usize::try_from(input.remaining()).unwrap()];
+        input.get_raw(&mut payload).unwrap();
+        input.finish().unwrap();
+        let (v2_payload, value_kinds) = payload.split_at(payload.len() - 5);
+        assert_eq!(value_kinds, [0; 5], "known kinds with an empty table");
+        let old_meta = dir.join(&manifest.meta.name);
+        let legacy_meta_name = "legacy-v2.meta";
+        manifest.meta = write_framed_file(
+            &dir,
+            legacy_meta_name,
+            META_KIND,
+            META_FORMAT_VERSION_V2,
+            |out| out.put_raw(v2_payload),
+        )
+        .unwrap();
+        manifest.write(&dir).unwrap();
+        fs::remove_file(old_meta).unwrap();
+        assert_eq!(meta_version_on_disk(&root, "old"), META_FORMAT_VERSION_V2);
+
+        for version in [META_FORMAT_VERSION_V2, META_FORMAT_VERSION] {
+            let app = AppState::open_with_data_dir(&root).unwrap();
+            assert_eq!(meta_version_on_disk(&root, "old"), version);
+            assert_eq!(app.get_document("old", "1"), Some(doc.clone()));
+            app.with_search_reader("old", |reader| {
+                assert_eq!(reader.unwrap().every_value("NOM.raw"), EveryValue::Postings);
+            });
+            if version == META_FORMAT_VERSION_V2 {
+                app.refresh_index("old").unwrap();
+                assert_eq!(meta_version_on_disk(&root, "old"), META_FORMAT_VERSION);
+                // This fixture name is outside the generation sweep's pattern.
+                fs::remove_file(dir.join(legacy_meta_name)).unwrap();
+            }
+        }
     }
 
     #[test]

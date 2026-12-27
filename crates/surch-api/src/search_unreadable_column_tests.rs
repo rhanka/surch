@@ -209,6 +209,11 @@ fn cardinality_body() -> Value {
 
 /// Work of one in-process request: answers of the doc-values path,
 /// whole-index projections of the general path, whole columns read from disk.
+/// Since the 429 lot the large general leg builds no whole-index
+/// projection either (second component 0 there too): its disposable
+/// probe still reads every spilled column whole and discards it, so
+/// the third component keeps its whole-index value — only the
+/// retained O(index) map build is gone.
 type Work = [u64; 3];
 
 fn take_work() -> Work {
@@ -270,7 +275,7 @@ async fn check_unreadable_segment(batches: Batches, position: usize, form: Form)
     let index = DiskIndex::new(batches);
     let work = match form {
         Form::DocValues => [1, 0, 2 * batches.len() as u64],
-        Form::General => [0, 2, 2 * batches.len() as u64],
+        Form::General => [0, 0, 2 * batches.len() as u64],
     };
     let healthy = healthy_answer(&index.state, &search_body(form), work);
     index.truncate_columns(position);
@@ -314,7 +319,7 @@ async fn code_outside_dictionary_doc_values() {
 
 #[tokio::test]
 async fn code_outside_dictionary_general() {
-    check_code_outside_dictionary(Form::General, [0, 2, 0]).await;
+    check_code_outside_dictionary(Form::General, [0, 0, 0]).await;
 }
 
 /// Cancel at the first aggregation poll that follows the first whole-column
@@ -440,7 +445,7 @@ async fn healthy_columns() {
 
     for (form, work, size) in [
         (Form::DocValues, [1, 0, 6], 0),
-        (Form::General, [0, 2, 6], 10),
+        (Form::General, [0, 0, 6], 10),
     ] {
         let healthy = healthy_answer(&index.state, &search_body(form), work);
         assert_eq!(healthy["hits"]["total"], total, "{form:?}");

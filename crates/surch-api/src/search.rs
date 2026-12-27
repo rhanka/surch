@@ -29,9 +29,9 @@ use crate::{
     scroll::{parse_scroll_ttl, ScrollContext},
     search_executor::{execute, Endpoint},
     state::{
-        intersect_prefix, prefix_in_window, prefix_is_exact, sorted_intersection, AppState,
-        DocValueKind, FieldScoringStats, FuzzyTokenExpansion, IndexReader, ScoringPostingsSnapshot,
-        StoredDocument, TermScoringView, UnionScratch,
+        distinct_subfield_values, intersect_prefix, prefix_in_window, prefix_is_exact,
+        sorted_intersection, AppState, DocValueKind, FieldScoringStats, FuzzyTokenExpansion,
+        IndexReader, ScoringPostingsSnapshot, StoredDocument, TermScoringView, UnionScratch,
     },
     topn::TopN,
     OpenSearchError,
@@ -147,9 +147,11 @@ pub enum CompositeSourceKind {
 }
 
 /// PR #32 round 3: matched-set size at and below which the matched-only
-/// (selective) aggregation and sort-projection readers run. Above it,
-/// every path is exactly main's (whole-index projections, whole-column
-/// readers, dense ordinals). This is the pre-existing
+/// (selective) aggregation and sort-projection readers run without the
+/// disposable validation probe. Above it, the remaining whole-column
+/// readers (doc-values walks, per-id sort readers) keep main's
+/// behaviour, while the general path's projections stream the matched
+/// documents behind the probe (429 lot). This is the pre-existing
 /// `DOC_VALUES_MIN_MATCHED` threshold of the doc-values aggregation
 /// path, now the single small-set gate for rounds 1-2 code.
 pub(crate) const SMALL_MATCHED_SET_MAX: u64 = 2_048;
@@ -305,7 +307,9 @@ pub enum SearchQuery {
     /// - a document matches when **all** `must` and `filter` clauses match,
     ///   **none** of the `must_not` clauses match, **and** at least
     ///   `minimum_should_match` of the `should` clauses match (if
-    ///   `should` is non-empty and `minimum_should_match > 0`),
+    ///   `should` is non-empty). The stored value is already effective: it
+    ///   is at least 1 when `should` is not empty and there is no `must`
+    ///   or `filter` clause,
     /// - `filter` and `must_not` clauses do **not** contribute to `_score`,
     /// - `must` and matching `should` clauses sum into `_score`,
     /// - the result `_score` is multiplied by `boost`.
@@ -318,8 +322,9 @@ pub enum SearchQuery {
         /// PR #33: the DSL declared `minimum_should_match` at all. The field
         /// above is the EFFECTIVE value Surch resolves (clamped to `0` when
         /// there is no `should` clause, so a declared `1` is
-        /// indistinguishable from the default there) and stays the only one
-        /// any existing decision reads. Only
+        /// indistinguishable from the default there, and raised to `1` when
+        /// `should` clauses come without a `must` or `filter` clause) and
+        /// stays the only one any existing decision reads. Only
         /// [`whole_index_shortcut_score`] reads this flag, to stay out of a
         /// shape Lucene resolves to no document at all.
         minimum_should_match_declared: bool,
@@ -3104,6 +3109,10 @@ mod l1c_tests;
 mod unreadable_column_tests;
 
 #[cfg(test)]
+#[path = "search_projection_race_tests.rs"]
+mod projection_race_tests;
+
+#[cfg(test)]
 #[path = "search_range_ordinal_tests.rs"]
 mod range_ordinal_tests;
 
@@ -3126,6 +3135,10 @@ mod fuzzy_union_tests;
 #[cfg(test)]
 #[path = "search_msm_conjunction_tests.rs"]
 mod msm_conjunction_tests;
+
+#[cfg(test)]
+#[path = "search_should_threshold_tests.rs"]
+mod should_threshold_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "search_fuzzy_disk_profile.rs"]
@@ -3648,8 +3661,13 @@ pub fn run_search_with_context(
             // Preserve partial buckets. If scoring stopped before collection,
             // finalize the requested aggregations over zero documents.
             if response.aggregations.is_none() && !request.aggs.is_empty() {
-                response.aggregations =
-                    compute_aggregations(&request.aggs, &[], &SubfieldProjections::default(), None);
+                response.aggregations = compute_aggregations(
+                    &request.aggs,
+                    &[],
+                    &SubfieldProjections::default(),
+                    &BTreeMap::new(),
+                    None,
+                );
             }
             Ok(response)
         }
@@ -3926,22 +3944,35 @@ fn run_search_paths(
             matched_documents.retain(|doc| !below_min_score(doc.score, min));
         }
     }
-    let sort_mapping = indices.first().and_then(|index| state.index_mapping(index));
-    // A10 → A12 (Phase 4): resolve, once per query, the write-time
-    // stored projection of every multi-field sub-field referenced by a
-    // sort clause or an aggregation. When a path is a stored sub-field
-    // (`NOM.raw` / `.norm`), sort + agg read the analysed value directly
-    // from this map instead of re-scanning `_source` via
-    // `lookup_sort_value`. Resolved against the first index, mirroring
-    // `sort_mapping`; non-sub-field paths leave the map empty and fall
-    // back to the legacy alias transparently.
+    let first_index = indices.first().map(String::as_str);
+    let mut mappings = BTreeMap::new();
+    let sort_only_mapping = if request.aggs.is_empty() {
+        first_index.and_then(|index| state.index_mapping(index))
+    } else {
+        mappings.extend(indices.iter().filter_map(|index| {
+            state
+                .index_mapping(index)
+                .map(|mapping| (index.as_str(), mapping))
+        }));
+        None
+    };
+    let sort_mapping = first_index
+        .and_then(|index| mappings.get(index))
+        .or(sort_only_mapping.as_ref());
+    // Resolve stored projections against the first index. Terms and
+    // cardinality recompute declared sub-fields from each document's source.
+    // Keep the projection reads and propagate column read failures as before.
     // An empty match set needs no per-document sort structure at all:
     // building the whole-index projection maps for it was the matchID
     // replay OOM (an empty conjunction sorting by `NOM.raw`).
     // PR #32 round 3 gate: small matched sets read only the matched
     // documents (one selective reader per segment and field for the
-    // whole projection); large/dense sets take EXACTLY main's
-    // whole-index projection path.
+    // whole projection). Large sets stream the matched documents the
+    // same way, preceded by the disposable validation probe (429
+    // lot): every segment declaring a projected field is read whole
+    // and discarded, so an unreadable column still fails the request
+    // (decision D3) without retaining the whole-index projection
+    // maps whose O(index) cost tripped the memory limit.
     let subfield_projections = if matched_documents.is_empty() {
         SubfieldProjections::default()
     } else if (matched_documents.len() as u64) <= SMALL_MATCHED_SET_MAX {
@@ -3950,16 +3981,23 @@ fn run_search_paths(
             indices.first().map(String::as_str),
             request,
             &matched_documents,
+            false,
         )?
     } else {
-        collect_subfield_projections(state, indices.first().map(String::as_str), request)?
+        collect_matched_subfield_projections(
+            state,
+            indices.first().map(String::as_str),
+            request,
+            &matched_documents,
+            true,
+        )?
     };
     Stage::Scoring.check()?;
     sort_scored_documents(
         &mut matched_documents,
         &request.sort,
         scoring_enabled,
-        sort_mapping.as_ref(),
+        sort_mapping,
         &subfield_projections,
     );
     // L2b: with a field sort ES does not track `max_score` (`NaN` -> `null`)
@@ -3982,11 +4020,11 @@ fn run_search_paths(
         &request.aggs,
         &matched_documents,
         &subfield_projections,
-        sort_mapping.as_ref(),
+        &mappings,
+        first_index,
     );
-    let sort_values = (!default_sort).then(|| {
-        SortValueContext::new(&request.sort, sort_mapping.as_ref(), &subfield_projections)
-    });
+    let sort_values = (!default_sort)
+        .then(|| SortValueContext::new(&request.sort, sort_mapping, &subfield_projections));
     let hits = paginate_hits(
         request,
         &matched_documents,
@@ -4009,10 +4047,9 @@ fn run_search_paths(
 /// projections, keyed by qualified field path (`"NOM.raw"`). Each inner
 /// map is `public _id -> stored value` (the sub-field's analysed token,
 /// already lowercased/asciifolded for a `.norm`/`.raw` keyword), built
-/// once per query: over the matched documents only for small matched
-/// sets ([`collect_matched_subfield_projections`], PR #32 round 3), or
-/// over the whole index exactly as on main for large sets
-/// ([`collect_subfield_projections`]).
+/// once per query over the matched documents only
+/// ([`collect_matched_subfield_projections`], PR #32 round 3; large
+/// sets add the disposable validation probe described there).
 ///
 /// A path absent from the map (or whose lookup returned `None`) is NOT a
 /// stored sub-field, so sort/agg fall back to the legacy `_source` alias
@@ -4042,89 +4079,22 @@ impl SubfieldProjections {
 }
 
 /// A10 → A12 (Phase 4): gather the stored projection for every sub-field
-/// path referenced by the request's `sort` clauses or aggregations.
-///
-/// One [`AppState::subfield_projection`] call per distinct path; paths
-/// that are not stored sub-fields (top-level fields, or sub-fields on an
-/// index without an explicit multi-field mapping) contribute nothing, so
-/// the resulting map only holds the paths the query side should resolve
-/// against the A10 storage.
-///
-/// PR #32 round 3: this whole-index collection serves LARGE matched sets
-/// (more than [`SMALL_MATCHED_SET_MAX`]); small sets use
-/// [`collect_matched_subfield_projections`] below. A column that cannot be
-/// read back, in any segment, is the ES-shaped 500
-/// ([`keyword_column_error`]), never a partial 200.
-fn collect_subfield_projections(
-    state: &AppState,
-    index: Option<&str>,
-    request: &SearchRequest,
-) -> Result<SubfieldProjections, OpenSearchError> {
-    let mut projections = SubfieldProjections::default();
-    let Some(index) = index else {
-        return Ok(projections);
-    };
-
-    let mut paths: BTreeSet<&str> = BTreeSet::new();
-    for clause in &request.sort {
-        if clause.field != "_score" {
-            paths.insert(clause.field.as_str());
-        }
-    }
-    for (_, spec) in &request.aggs {
-        match spec {
-            AggSpec::Terms { field, .. }
-            | AggSpec::DateHistogram { field, .. }
-            | AggSpec::Cardinality { field } => {
-                paths.insert(field.as_str());
-            }
-            AggSpec::Composite { sources, .. } => {
-                for source in sources {
-                    let field = match &source.kind {
-                        CompositeSourceKind::Terms { field } => field,
-                        CompositeSourceKind::DateHistogram { field, .. } => field,
-                    };
-                    paths.insert(field.as_str());
-                }
-            }
-        }
-    }
-
-    for path in paths {
-        // Only dotted paths can be multi-field sub-fields; skip the
-        // top-level field lookups entirely (they always return `None`).
-        if !path.contains('.') {
-            continue;
-        }
-        let projection = state
-            .subfield_projection(index, path)
-            .map_err(|error| keyword_column_error(index, &error))?;
-        if let Some(projection) = projection {
-            projections.by_field.insert(path.to_owned(), projection);
-        }
-    }
-
-    Ok(projections)
-}
-
-/// A10 → A12 (Phase 4): gather the stored projection for every sub-field
 /// path referenced by the request's `sort` clauses or aggregations, over
-/// the MATCHED documents only (PR #32 round 3: small matched sets —
-/// at most [`SMALL_MATCHED_SET_MAX`] documents — only; the caller
-/// gates).
+/// the MATCHED documents only (PR #32 round 3).
 ///
 /// Fed directly by the streaming bounded reader
-/// ([`AppState::for_each_subfield_value_streaming`]), ONE pass per
-/// distinct dotted path over ALL matched documents: the caller gate
-/// bounds the matched set to [`SMALL_MATCHED_SET_MAX`], so the id
-/// temporaries are O(matched) with a small constant and each path's
+/// ([`IndexReader::for_each_subfield_value_streaming`]), ONE pass per
+/// distinct dotted path over ALL matched documents, so each path's
 /// reader is built once per segment for the whole projection (no
 /// per-chunk rebuild of readers or dictionary caches — the dense-set
-/// regression of round 2). The only O(matched) structure beyond the
-/// gate is the returned map itself — one entry per matched document
-/// carrying a value. The whole-index map it avoids for small sets
-/// OOMed a 509-document matchID `/agg` request on the 28.9 M deces
-/// index at 4608 MiB (the fewer documents match, the more it cost).
+/// regression of round 2) and the id temporaries stay O(matched)
+/// with a small constant at any size. The only other O(matched)
+/// structure is the returned map itself — one entry per matched
+/// document carrying a value. The whole-index map it replaces OOMed
+/// a 509-document matchID `/agg` request on the 28.9 M deces index
+/// at 4608 MiB (the fewer documents match, the more it cost), and
+/// tripped the per-request memory limit on large filtered
+/// aggregations (429 lot).
 /// Paths that are not stored sub-fields (top-level fields, or
 /// sub-fields on an index without an explicit multi-field mapping)
 /// contribute nothing, so the resulting map only holds the paths the
@@ -4135,19 +4105,37 @@ fn collect_subfield_projections(
 /// back is the ES-shaped 500 ([`keyword_column_error`]), never a
 /// partial 200.
 ///
-/// Resolved against the first index, mirroring `sort_mapping` (and the
-/// whole-index map it replaces): a matched document from another index
-/// resolves through the first index's public-id map exactly as it used
-/// to look the map up, so colliding ids keep the same answers.
+/// When `validate_unmatched_segments` holds (matched sets above
+/// [`SMALL_MATCHED_SET_MAX`], the sets the whole-index collection
+/// used to serve), every stored path is FIRST validated over ALL
+/// segments declaring it by the disposable probe
+/// ([`IndexReader::validate_subfield_column`]): each column is read
+/// whole and discarded, so an unreadable segment fails the request
+/// exactly as the whole-index collection failed it — decision D3,
+/// including a segment holding no matched document — while no
+/// O(index) map is ever retained. Small sets skip the probe, as
+/// before: a segment no matched document reaches is never read.
+///
+/// The projection is resolved against the first index. Sort, composite
+/// and date histograms keep their first-index public-id lookup. Terms
+/// and cardinality resolve values using each document's own index.
+///
+/// Column detection, the probe, public→internal id resolution and
+/// streaming all read through ONE published view
+/// ([`AppState::with_search_reader`]): a concurrent delete/recreate of
+/// the index waits for that guard, so an internal id can never be
+/// paired with a column value of a different index generation — the
+/// same single-guard discipline the whole-index projection translated
+/// ids under before this streaming form existed.
 fn collect_matched_subfield_projections(
     state: &AppState,
     index: Option<&str>,
     request: &SearchRequest,
     matched_documents: &[ScoredDocument],
+    validate_unmatched_segments: bool,
 ) -> Result<SubfieldProjections, OpenSearchError> {
-    let mut projections = SubfieldProjections::default();
     let Some(index) = index else {
-        return Ok(projections);
+        return Ok(SubfieldProjections::default());
     };
 
     let mut paths: BTreeSet<&str> = BTreeSet::new();
@@ -4175,73 +4163,103 @@ fn collect_matched_subfield_projections(
         }
     }
 
-    // Only dotted paths can be multi-field sub-fields, and only a path
-    // with a write-time column is read at all (the rest keep the legacy
-    // parent `_source` alias); both checks come before any column read.
-    let paths: Vec<&str> = paths
+    // Only dotted paths can be multi-field sub-fields (the rest keep
+    // the legacy parent `_source` alias). The stored-column check is
+    // part of the single published view below and comes before any
+    // column read.
+    let dotted_paths: Vec<&str> = paths
         .into_iter()
         .filter(|path| path.contains('.'))
-        .filter(|path| state.has_subfield_column(index, path))
         .collect();
-    if paths.is_empty() {
-        return Ok(projections);
+    if dotted_paths.is_empty() {
+        return Ok(SubfieldProjections::default());
     }
-    // Every stored path gets its entry up front, even when no matched
-    // document carries a value (the empty-entry distinction above).
-    for path in &paths {
-        projections
-            .by_field
-            .insert((*path).to_owned(), BTreeMap::new());
-    }
-    // One pass over the whole (gated, small) matched set — no
-    // chunking, so each path's streaming call below builds exactly one
-    // selective reader per segment for the entire projection.
-    // `(internal id, public id)` pairs are sorted (and deduplicated:
-    // two matched documents sharing a public id resolve to one
-    // internal id and one map entry, exactly as the map-keyed
-    // predecessors behaved) and each path streams its values over
-    // them in ascending order, inserted into the map as they arrive —
-    // no per-path value vector.
-    debug_assert!(
-        (matched_documents.len() as u64) <= SMALL_MATCHED_SET_MAX,
-        "collect_matched_subfield_projections serves small matched sets only"
-    );
-    let public_ids: Vec<&str> = matched_documents
-        .iter()
-        .map(|document| document.doc.id.as_str())
-        .collect();
-    let internal_ids = state.internal_doc_ids(index, &public_ids);
-    let mut pairs: Vec<(u32, &str)> = public_ids
-        .iter()
-        .zip(&internal_ids)
-        .filter_map(|(&public_id, internal_id)| internal_id.map(|id| (id, public_id)))
-        .collect();
-    if pairs.is_empty() {
-        return Ok(projections);
-    }
-    pairs.sort_unstable_by_key(|pair| pair.0);
-    pairs.dedup_by_key(|pair| pair.0);
-    let ids: Vec<u32> = pairs.iter().map(|pair| pair.0).collect();
-    for path in &paths {
-        let mut slot = 0_usize;
-        let by_public_id = projections
-            .by_field
-            .get_mut(*path)
-            .expect("stored paths were inserted above");
-        state
-            .for_each_subfield_value_streaming(index, path, &ids, |doc, value| {
-                while slot < pairs.len() && pairs[slot].0 < doc {
-                    slot += 1;
+    // One published view for the whole collection: detection, probe,
+    // id resolution and streaming read through the same guard, so a
+    // concurrent replacement of the index cannot split them across
+    // generations. The closure must not call back into `AppState`
+    // lock-taking methods — it reads only through the reader.
+    state.with_search_reader(
+        index,
+        |reader| -> Result<SubfieldProjections, OpenSearchError> {
+            let Some(reader) = reader else {
+                return Ok(SubfieldProjections::default());
+            };
+            let paths: Vec<&str> = dotted_paths
+                .into_iter()
+                .filter(|path| reader.has_subfield_column(path))
+                .collect();
+            if paths.is_empty() {
+                return Ok(SubfieldProjections::default());
+            }
+            let mut projections = SubfieldProjections::default();
+            // Every stored path gets its entry up front, even when no matched
+            // document carries a value (the empty-entry distinction above).
+            for path in &paths {
+                projections
+                    .by_field
+                    .insert((*path).to_owned(), BTreeMap::new());
+            }
+            if validate_unmatched_segments {
+                for path in &paths {
+                    reader
+                        .validate_subfield_column(path)
+                        .map_err(|error| keyword_column_error(index, &error))?;
                 }
-                if slot < pairs.len() && pairs[slot].0 == doc {
-                    by_public_id.insert(pairs[slot].1.to_owned(), value.to_owned());
-                    slot += 1;
-                }
-            })
-            .map_err(|error| keyword_column_error(index, &error))?;
-    }
-
-    Ok(projections)
+            }
+            // One pass over the whole matched set — no
+            // chunking, so each path's streaming call below builds exactly one
+            // selective reader per segment for the entire projection.
+            // `(internal id, public id)` pairs are sorted (and deduplicated:
+            // two matched documents sharing a public id resolve to one
+            // internal id and one map entry, exactly as the map-keyed
+            // predecessors behaved) and each path streams its values over
+            // them in ascending order, inserted into the map as they arrive —
+            // no per-path value vector. The streaming reader pulls ids in
+            // blocks and bounds each segment's dictionary decision by the
+            // matched count in that segment, so this serves any set size;
+            // the caller gate only selects whether the probe above runs.
+            let public_ids: Vec<&str> = matched_documents
+                .iter()
+                .map(|document| document.doc.id.as_str())
+                .collect();
+            let internal_ids = reader.internal_doc_ids(&public_ids);
+            let mut pairs: Vec<(u32, &str)> = public_ids
+                .iter()
+                .zip(&internal_ids)
+                .filter_map(|(&public_id, internal_id)| internal_id.map(|id| (id, public_id)))
+                .collect();
+            if pairs.is_empty() {
+                return Ok(projections);
+            }
+            pairs.sort_unstable_by_key(|pair| pair.0);
+            pairs.dedup_by_key(|pair| pair.0);
+            let ids: Vec<u32> = pairs.iter().map(|pair| pair.0).collect();
+            #[cfg(test)]
+            if let Some(hook) = &state.before_subfield_streaming_for_test {
+                hook();
+            }
+            for path in &paths {
+                let mut slot = 0_usize;
+                let by_public_id = projections
+                    .by_field
+                    .get_mut(*path)
+                    .expect("stored paths were inserted above");
+                reader
+                    .for_each_subfield_value_streaming(path, &ids, |doc, value| {
+                        while slot < pairs.len() && pairs[slot].0 < doc {
+                            slot += 1;
+                        }
+                        if slot < pairs.len() && pairs[slot].0 == doc {
+                            by_public_id.insert(pairs[slot].1.to_owned(), value.to_owned());
+                            slot += 1;
+                        }
+                    })
+                    .map_err(|error| keyword_column_error(index, &error))?;
+            }
+            Ok(projections)
+        },
+    )
 }
 
 /// A12.1+A12.2+A12.3+A12.4: dispatch every declared aggregation against
@@ -4253,17 +4271,40 @@ fn compute_aggregations(
     specs: &[(String, AggSpec)],
     matched_documents: &[ScoredDocument],
     subfield_projections: &SubfieldProjections,
-    mapping: Option<&IndexMapping>,
+    mappings: &BTreeMap<&str, IndexMapping>,
+    first_index: Option<&str>,
 ) -> Option<AggregationResults> {
     if specs.is_empty() {
         return None;
     }
+    let mapping = first_index.and_then(|index| mappings.get(index));
+    let no_projections = SubfieldProjections::default();
     let mut out: Vec<(String, AggResult)> = Vec::with_capacity(specs.len());
     for (name, spec) in specs {
         let result = match spec {
-            AggSpec::Terms { field, size } => {
-                let view = FieldValueView::new(field, mapping, subfield_projections);
-                compute_terms_aggregation(matched_documents, &view, *size)
+            AggSpec::Terms { field, .. } | AggSpec::Cardinality { field } => {
+                let views = mappings
+                    .iter()
+                    .map(|(&index, mapping)| {
+                        let projections = if Some(index) == first_index {
+                            subfield_projections
+                        } else {
+                            &no_projections
+                        };
+                        (
+                            index,
+                            FieldValueView::new(field, Some(mapping), projections),
+                        )
+                    })
+                    .collect();
+                let unmapped = FieldValueView::new(field, None, &no_projections);
+                let keys =
+                    |scored: &ScoredDocument| document_keys(scored, mappings, &views, &unmapped);
+                if let AggSpec::Terms { size, .. } = spec {
+                    compute_terms_aggregation(matched_documents, keys, *size)
+                } else {
+                    compute_cardinality_aggregation(matched_documents, keys)
+                }
             }
             AggSpec::DateHistogram {
                 field,
@@ -4277,10 +4318,6 @@ fn compute_aggregations(
                     *calendar_interval,
                     format.as_deref(),
                 )
-            }
-            AggSpec::Cardinality { field } => {
-                let view = FieldValueView::new(field, mapping, subfield_projections);
-                compute_cardinality_aggregation(matched_documents, &view)
             }
             AggSpec::Composite {
                 sources,
@@ -4431,6 +4468,39 @@ fn drop_ignored_values(raw: &Value, limit: i32) -> Option<Value> {
     }
 }
 
+/// Resolve the distinct keys of one document against its own index.
+fn document_keys(
+    scored: &ScoredDocument,
+    mappings: &BTreeMap<&str, IndexMapping>,
+    views: &BTreeMap<&str, FieldValueView<'_>>,
+    unmapped: &FieldValueView<'_>,
+) -> BTreeMap<TermsKey, Value> {
+    let index = scored.doc.index.as_str();
+    let view = views.get(index).unwrap_or(unmapped);
+    if let Some(values) = mappings
+        .get(index)
+        .and_then(|mapping| distinct_subfield_values(&scored.doc.source, view.field, mapping))
+    {
+        return values
+            .into_iter()
+            .map(|value| (TermsKey::String(value.clone()), Value::String(value)))
+            .collect();
+    }
+
+    let mut keys = BTreeMap::new();
+    if let Some(value) = view.value(scored) {
+        let items = match &value {
+            Value::Array(items) => items.as_slice(),
+            other => std::slice::from_ref(other),
+        };
+        for item in items.iter().filter(|item| !item.is_null()) {
+            let key = TermsKey::from_value(item);
+            keys.entry(key).or_insert_with(|| item.clone());
+        }
+    }
+    keys
+}
+
 /// A12.1: `terms` aggregation executor. Counts the distinct values of the
 /// field over the matched documents and returns the top `size` buckets
 /// ordered by `doc_count` desc, key asc (ES default `BucketOrder`
@@ -4443,11 +4513,11 @@ fn drop_ignored_values(raw: &Value, limit: i32) -> Option<Value> {
 ///
 /// Behaviour notes:
 /// - `null` and missing values are skipped,
-/// - array-valued fields contribute one increment per element,
+/// - array-valued fields contribute one increment per distinct key,
 /// - `size = 0` returns an empty bucket list (ES rejects it with 400).
 fn compute_terms_aggregation(
     matched_documents: &[ScoredDocument],
-    view: &FieldValueView<'_>,
+    document_keys: impl Fn(&ScoredDocument) -> BTreeMap<TermsKey, Value>,
     size: usize,
 ) -> AggResult {
     let mut counts: BTreeMap<TermsKey, (Value, u64)> = BTreeMap::new();
@@ -4455,16 +4525,8 @@ fn compute_terms_aggregation(
         .iter()
         .take_while(Stage::Aggregation.continuing())
     {
-        let Some(value) = view.value(scored) else {
-            continue;
-        };
-        match &value {
-            Value::Array(items) => {
-                for item in items {
-                    record_terms_value(&mut counts, item);
-                }
-            }
-            other => record_terms_value(&mut counts, other),
+        for (key, value) in document_keys(scored) {
+            counts.entry(key).or_insert((value, 0)).1 += 1;
         }
     }
     finish_terms_aggregation(counts, size)
@@ -4638,38 +4700,18 @@ fn next_interval_start(days: i64, interval: CalendarInterval) -> i64 {
 /// it ES returns an estimate this exact count does not reproduce.
 fn compute_cardinality_aggregation(
     matched_documents: &[ScoredDocument],
-    view: &FieldValueView<'_>,
+    document_keys: impl Fn(&ScoredDocument) -> BTreeMap<TermsKey, Value>,
 ) -> AggResult {
     let mut distinct: BTreeSet<TermsKey> = BTreeSet::new();
     for scored in matched_documents
         .iter()
         .take_while(Stage::Aggregation.continuing())
     {
-        let Some(value) = view.value(scored) else {
-            continue;
-        };
-        match &value {
-            Value::Array(items) => {
-                for item in items {
-                    if !matches!(item, Value::Null) {
-                        distinct.insert(TermsKey::from_value(item));
-                    }
-                }
-            }
-            other => {
-                if !matches!(other, Value::Null) {
-                    distinct.insert(TermsKey::from_value(other));
-                }
-            }
-        }
+        distinct.extend(document_keys(scored).into_keys());
     }
     AggResult::Value {
         value: Value::from(distinct.len() as u64),
     }
-}
-
-fn record_terms_value(counts: &mut BTreeMap<TermsKey, (Value, u64)>, value: &Value) {
-    record_terms_count(counts, value, 1);
 }
 
 /// L1c: `count` occurrences of `value` (the doc-values path counts each
@@ -12434,20 +12476,13 @@ fn parse_bool_query(value: &Value) -> Result<SearchQuery, OpenSearchError> {
         return Ok(SearchQuery::MatchAll { boost });
     }
 
-    let minimum_should_match = match object.get("minimum_should_match") {
+    let resolved = match object.get("minimum_should_match") {
         Some(raw) => parse_minimum_should_match(raw, should.len())?,
-        None => {
-            // ES 7.x rule: when the only non-empty bucket is `should`,
-            // MSM defaults to 1; otherwise it defaults to 0.
-            if must.is_empty() && filter.is_empty() && must_not.is_empty() && !should.is_empty() {
-                1
-            } else {
-                0
-            }
-        }
+        None => 0,
     };
-    // PR #33: recorded for [`whole_index_shortcut_score`] only — the
-    // effective value above is main's, untouched.
+    let has_required = !must.is_empty() || !filter.is_empty();
+    let minimum_should_match = effective_minimum_should_match(resolved, has_required, should.len());
+    // PR #33: recorded for [`whole_index_shortcut_score`] only.
     let minimum_should_match_declared = object.contains_key("minimum_should_match");
 
     let boost = match object.get("boost") {
@@ -12495,7 +12530,7 @@ fn parse_bool_clause_bucket(
 
 /// Parse a `minimum_should_match` token. Supports the integer form
 /// (positive or negative; negative means `should.len() - |n|`) and the
-/// simple percentage form `"N%"` (`"50%"` → `ceil(0.5 * should.len())`).
+/// simple percentage form `"N%"` (`"50%"` → `floor(0.5 * should.len())`).
 /// `should_len == 0` clamps the result to 0.
 fn parse_minimum_should_match(value: &Value, should_len: usize) -> Result<u32, OpenSearchError> {
     match value {
@@ -12529,6 +12564,18 @@ fn resolve_msm_integer(signed: i64, should_len: usize) -> u32 {
         signed.min(len_i)
     };
     resolved.max(0) as u32
+}
+
+/// The threshold that every search path reads. Lucene's `BooleanQuery` needs
+/// at least one matching `should` clause when it has no required clause,
+/// whatever `minimum_should_match` says. `must` and `filter` clauses are
+/// required, even when they match everything. `must_not` clauses are not.
+fn effective_minimum_should_match(resolved: u32, has_required: bool, should_len: usize) -> u32 {
+    if has_required || should_len == 0 {
+        resolved
+    } else {
+        resolved.max(1)
+    }
 }
 
 fn parse_msm_string(text: &str, should_len: usize) -> Result<u32, OpenSearchError> {
@@ -14239,7 +14286,7 @@ fn query_matches_with_expansions(
             if should.is_empty() {
                 return true;
             }
-            // ES 7.x default: when only `should` is present, MSM is 1.
+            // Without a `must` or `filter` clause, MSM is at least 1.
             // When `must`/`filter` are present and MSM was not set, MSM
             // is 0 and `should` only contributes scoring. Both behaviours
             // are encoded in `parse_bool_query` so we trust the field.

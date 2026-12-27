@@ -125,6 +125,8 @@ pub(super) struct WeakState {
     before_bulk_commit: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     on_pause_point: Option<Arc<dyn Fn(index_writer::PausePoint) + Send + Sync>>,
+    #[cfg(test)]
+    before_subfield_streaming_for_test: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl WeakState {
@@ -148,6 +150,8 @@ impl WeakState {
             before_bulk_commit: state.before_bulk_commit.clone(),
             #[cfg(test)]
             on_pause_point: state.on_pause_point.clone(),
+            #[cfg(test)]
+            before_subfield_streaming_for_test: state.before_subfield_streaming_for_test.clone(),
         }
     }
 
@@ -158,6 +162,7 @@ impl WeakState {
             before_cache_put: None,
             before_bulk_commit: None,
             on_pause_point: None,
+            before_subfield_streaming_for_test: None,
             ..self
         };
         #[cfg(not(test))]
@@ -212,6 +217,8 @@ impl WeakState {
             before_bulk_commit: self.before_bulk_commit.clone(),
             #[cfg(test)]
             on_pause_point: self.on_pause_point.clone(),
+            #[cfg(test)]
+            before_subfield_streaming_for_test: self.before_subfield_streaming_for_test.clone(),
         })
     }
 }

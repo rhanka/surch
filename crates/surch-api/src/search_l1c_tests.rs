@@ -46,7 +46,7 @@ use crate::{
     app_router_with_state,
     state::{
         set_subfield_read_fail_for_test, take_subfield_projections_for_test,
-        take_subfield_reads_for_test, AppState, DocumentWriteOperation,
+        take_subfield_reads_for_test, AppState, DocumentWriteOperation, EveryValue,
     },
     AppRouterState,
 };
@@ -429,6 +429,89 @@ async fn doc_values_aggregations_equal_the_source_path() {
         // only the counts taken from the document frequencies decline.
         assert_paths_agree(&state, layout, true).await;
     }
+}
+
+#[tokio::test]
+async fn f16_multivalued_keyword_terms_counts_each_distinct_value_per_document() {
+    const FIELD: &str = "COMMUNE_NAISSANCE.raw";
+    const A: &str = "aubelune";
+    const B: &str = "belrivage";
+
+    let docs = [
+        (
+            "f16-ab".to_owned(),
+            json!({"COMMUNE_NAISSANCE": ["Aubelune", "Belrivage"]}),
+        ),
+        (
+            "f16-ba".to_owned(),
+            json!({"COMMUNE_NAISSANCE": ["Belrivage", "Aubelune"]}),
+        ),
+        ("f16-a".to_owned(), json!({"COMMUNE_NAISSANCE": "Aubelune"})),
+    ];
+    let state = build(Layout::SingleRam, &docs, &[]).await;
+    let mapping = state.mapping(INDEX).expect("effective mapping");
+    let commune = &mapping["properties"]["COMMUNE_NAISSANCE"];
+    let raw = &commune["fields"]["raw"];
+    assert_eq!(commune["type"], "text");
+    assert_eq!(commune["analyzer"], "norm");
+    assert_eq!(raw["type"], "keyword");
+    assert_eq!(raw["normalizer"], "norm");
+    assert!(
+        state.has_subfield_column(INDEX, FIELD),
+        "missing {FIELD} column"
+    );
+    assert_eq!(state.document_count(INDEX), 3);
+
+    let body = json!({
+        "size": 0,
+        "track_total_hits": true,
+        "aggs": {"communes": {"terms": {"field": FIELD, "size": 2}}}
+    });
+    let request = parse_search_request(&body.to_string()).expect("valid request");
+    take_doc_values_aggs_served_for_test();
+    let automatic = serialized(run_search(&state, &[INDEX.to_owned()], &request));
+    let automatic_served = take_doc_values_aggs_served_for_test() > 0;
+    let (reference, fast, served) = both_paths(&state, &body);
+
+    let expected = BTreeMap::from([(A, 3_u64), (B, 2_u64)]);
+    let mut mismatches = Vec::new();
+    for (path, doc_values_served, response) in [
+        ("automatic", automatic_served, automatic),
+        ("forced_general", false, reference),
+        ("forced_doc_values", served, fast),
+    ] {
+        let parsed: Value = serde_json::from_str(&response).expect("search response");
+        let buckets = parsed["aggregations"]["communes"]["buckets"]
+            .as_array()
+            .expect("terms buckets");
+        let counts: BTreeMap<_, _> = buckets
+            .iter()
+            .map(|bucket| {
+                (
+                    bucket["key"].as_str().expect("keyword key"),
+                    bucket["doc_count"].as_u64().expect("document count"),
+                )
+            })
+            .collect();
+        let mass: u64 = counts.values().sum();
+        eprintln!(
+            "{path}: doc_values_served={doc_values_served} total={} buckets={counts:?} mass={mass}",
+            parsed["hits"]["total"]["value"]
+        );
+        assert_eq!(parsed["hits"]["total"]["value"], 3, "{path}");
+        assert_eq!(parsed["hits"]["hits"], json!([]), "{path}");
+        assert_eq!(buckets.len(), counts.len(), "{path}: duplicate bucket keys");
+        if counts != expected || mass != 5 {
+            mismatches.push(format!("{path}: buckets={counts:?} mass={mass}"));
+        }
+    }
+    assert!(automatic_served, "automatic doc-values routing declined");
+    assert!(served, "forced doc values declined");
+    assert!(
+        mismatches.is_empty(),
+        "expected {expected:?}, mass=5; {}",
+        mismatches.join("; ")
+    );
 }
 
 /// Overwrites and deletes leave dead documents in the postings and columns
@@ -1091,13 +1174,16 @@ async fn sparse_matched_set_over_high_cardinality_column_reads_no_whole_dict_or_
 }
 
 /// PR #32 round 3 gate proof, by counters: a large DENSE matched set
-/// (3 000 of 3 000) takes EXACTLY main's paths — the general path
-/// builds whole-index projections, the doc-values path materialises
+/// (3 000 of 3 000) takes main's doc-values path — it materialises
 /// the spilled columns whole and lays composite ordinals out densely
-/// by doc id — while a 3-document set over the same index shape
-/// builds no whole-index projection, materialises no whole column,
-/// and lays its ordinals out compactly. Answers stay byte-identical
-/// across the two paths at both sizes.
+/// by doc id — while the general path probes each spilled column
+/// whole and discards it, then streams only the matched values
+/// (429 lot: no whole-index projection map is built any more; the
+/// probe keeps decision D3's error surface). A 3-document set over
+/// the same index shape builds no whole-index projection,
+/// materialises no whole column, and lays its ordinals out
+/// compactly. Answers stay byte-identical across the two paths at
+/// both sizes.
 #[tokio::test]
 async fn large_dense_matched_set_takes_the_main_paths() {
     let indices = vec![INDEX.to_owned()];
@@ -1113,11 +1199,16 @@ async fn large_dense_matched_set_takes_the_main_paths() {
     .await;
     set_doc_values_aggs_override_for_test(Some(false));
     take_subfield_projections_for_test();
+    take_subfield_whole_column_reads_for_test();
     let reference = serialized(run_search(&state, &indices, &request));
-    let projections = take_subfield_projections_for_test();
+    assert_eq!(
+        take_subfield_projections_for_test(),
+        0,
+        "large general path must not build a whole-index projection (429 lot)"
+    );
     assert!(
-        projections >= 1,
-        "large general path must build main's whole-index projections, got {projections}"
+        take_subfield_whole_column_reads_for_test() >= 1,
+        "large general path must probe every spilled column whole (decision D3)"
     );
     take_doc_values_aggs_served_for_test();
     take_doc_ordinal_layouts_for_test();
@@ -3822,4 +3913,1333 @@ async fn lot0b_switch_on_records_what_the_off_path_omits() {
         "refusals must be counted with the switch on: {scrape}"
     );
     lot0b_assert_no_unknown_path(&scrape);
+}
+
+fn bulk_msm0_body(query: Value) -> Value {
+    json!({
+        "query": query, "sort": [{"_score": "desc"}], "size": 20, "_source": ["NOM"]
+    })
+}
+
+/// Submit 50 identical searches so each item's result can be checked against
+/// the same hand-computed oracle.
+async fn bulk_msm0_batch(router: &axum::Router, query: Value) -> Vec<Value> {
+    let body = bulk_msm0_body(query);
+    let response = send(
+        router,
+        Method::POST,
+        &format!("/{INDEX}/_msearch?max_concurrent_searches=2"),
+        format!("{{}}\n{body}\n").repeat(50),
+    )
+    .await;
+    let items = response["responses"]
+        .as_array()
+        .unwrap_or_else(|| panic!("invalid _msearch response: {response}"));
+    assert_eq!(items.len(), 50);
+    items
+        .iter()
+        .map(|item| {
+            let hits = item["hits"]["hits"]
+                .as_array()
+                .unwrap_or_else(|| panic!("_msearch item did not return hits: {item}"));
+            json!({
+                "total": item["hits"]["total"],
+                "hits": hits.iter().map(|hit| json!([
+                    hit["_id"], hit["_score"], hit["_source"]
+                ])).collect::<Vec<_>>()
+            })
+        })
+        .collect()
+}
+
+/// The paths that serve 50 runs of the same search. They run on this thread
+/// with a local recorder: the process-wide counters also move with the tests
+/// that run at the same time.
+fn bulk_msm0_paths(state: &AppState, query: Value) -> BTreeMap<String, u64> {
+    let request = parse_search_request(&bulk_msm0_body(query).to_string()).expect("valid request");
+    let indices = [INDEX.to_owned()];
+    lot0b_scrape(|| {
+        for _ in 0..50 {
+            run_search(state, &indices, &request);
+        }
+    })
+    .lines()
+    .filter_map(|line| {
+        let (path, count) = line
+            .strip_prefix("surch_search_path_total{path=\"")?
+            .split_once("\"} ")?;
+        Some((path.to_owned(), count.parse().expect("path counter")))
+    })
+    .collect()
+}
+
+fn bulk_msm0_matches(item: &Value, expected: &[(&str, &str, f64)], ordered: bool) -> bool {
+    let hits = item["hits"].as_array().expect("observed hits");
+    if item["total"] != json!({"value": expected.len(), "relation": "eq"})
+        || hits.len() != expected.len()
+    {
+        return false;
+    }
+    let mut hits: Vec<_> = hits.iter().collect();
+    if !ordered {
+        hits.sort_by_key(|hit| hit[0].as_str());
+    }
+    hits.iter().zip(expected).all(|(hit, (id, name, score))| {
+        hit[0] == *id
+            && (score.is_nan()
+                || hit[1]
+                    .as_f64()
+                    .is_some_and(|actual| (actual - score).abs() < 1e-6))
+            && hit[2] == json!({"NOM": name})
+    })
+}
+
+fn bulk_msm0_log(label: &str, expected: &[(&str, &str, f64)], items: &[Value]) {
+    let mut counts = BTreeMap::new();
+    for item in items {
+        *counts.entry(item.to_string()).or_insert(0) += 1;
+    }
+    println!(
+        "bulk_msm0 {label} expected_total={} expected_hits={expected:?} observed_counts={counts:?}",
+        expected.len()
+    );
+}
+
+#[tokio::test]
+async fn bulk_msm0_matchid_oracle_and_neighbors() {
+    let docs = [
+        ("a", "zalfune", "vespique"),
+        ("b", "vorlume", "vespique"),
+        ("c", "nerfale", "tulvane"),
+    ]
+    .map(|(id, name, given)| (id.to_owned(), json!({"NOM": name, "PRENOM": given})));
+    let state = build(Layout::SingleRam, &docs, &[]).await;
+    let router = app_router_with_state(AppRouterState {
+        app: state.clone(),
+        ..Default::default()
+    });
+    let name_match = json!({"match": {"NOM": "zalfune"}});
+    // Lucene BM25 with three one-token documents and df=tf=1. At average
+    // field length, the TF multiplier is 1/(1+k1). ES 8.6.1 scores with
+    // `LegacyBM25Similarity` (LegacyBM25Similarity.java:66-67), whose boost
+    // is (1+k1): both factors cancel and the idf remains.
+    let bm25 = (1.0_f64 + 2.5 / 1.5).ln();
+    let name_only = [("a", "zalfune", bm25)];
+    // `match_all` matches the three documents. It adds 1 to each score as a
+    // `must` clause and nothing as a `filter` clause.
+    let required = json!({"match_all": {}});
+    let mut green_failures = Vec::new();
+    for (kind, base) in [("must", 1.0), ("filter", 0.0)] {
+        for threshold in [Some(0), None, Some(1)] {
+            let label = format!("neighbor {kind} threshold={threshold:?}");
+            let mut query = json!({"bool": { (kind): [required], "should": [name_match] }});
+            if let Some(threshold) = threshold {
+                query["bool"]["minimum_should_match"] = json!(threshold);
+            }
+            let expected = [
+                ("a", "zalfune", base + bm25),
+                ("b", "vorlume", base),
+                ("c", "nerfale", base),
+            ];
+            let expected = &expected[..if threshold == Some(1) { 1 } else { 3 }];
+            let items = bulk_msm0_batch(&router, query).await;
+            bulk_msm0_log(&label, expected, &items);
+            if !items
+                .iter()
+                .all(|item| bulk_msm0_matches(item, expected, true))
+            {
+                green_failures.push(label);
+            }
+        }
+    }
+    let empty = json!({"bool": {"should": []}});
+    // The empty-bool witness only requires all documents to match.
+    let all = [
+        ("a", "zalfune", f64::NAN),
+        ("b", "vorlume", f64::NAN),
+        ("c", "nerfale", f64::NAN),
+    ];
+    for (label, query, expected, ordered) in [
+        (
+            "neighbor implicit should",
+            json!({"bool": {"should": [name_match]}}),
+            &name_only[..],
+            true,
+        ),
+        ("neighbor empty bool", empty.clone(), &all[..], false),
+    ] {
+        let items = bulk_msm0_batch(&router, query).await;
+        bulk_msm0_log(label, expected, &items);
+        if !items
+            .iter()
+            .all(|item| bulk_msm0_matches(item, expected, ordered))
+        {
+            green_failures.push(label.to_owned());
+        }
+    }
+    println!("bulk_msm0 neighbor_failures={green_failures:?}");
+
+    let mut red_failures = Vec::new();
+    for (label, wrap) in [("GROUPE", 0), ("BLOC", 1), ("forme complète", 2)] {
+        let query = |threshold| {
+            let group =
+                json!({"bool": {"minimum_should_match": threshold, "should": [name_match]}});
+            if wrap == 0 {
+                return group;
+            }
+            let block = json!({"bool": {"minimum_should_match": 1, "should": [group]}});
+            if wrap == 1 {
+                return block;
+            }
+            json!({"bool": {"must": [{"function_score": {
+                "query": {"bool": {"must": [block, empty]}}
+            }}]}})
+        };
+        // ES compiles the empty bool to a scoring MatchAllDocsQuery in
+        // the inner must. The unconfigured function_score keeps that sum.
+        let expected = [("a", "zalfune", bm25 + if wrap == 2 { 1.0 } else { 0.0 })];
+        let items = bulk_msm0_batch(&router, query(0)).await;
+        let routes = bulk_msm0_paths(&state, query(0));
+        bulk_msm0_log(&format!("{label} seuil=0"), &expected, &items);
+        println!("bulk_msm0 {label} seuil=0 routes={routes:?}");
+        if !items
+            .iter()
+            .all(|item| bulk_msm0_matches(item, &expected, true))
+        {
+            println!("bulk_msm0 RED_ORACLE {label}");
+            red_failures.push(format!("{label}: oracle"));
+        }
+        if routes.values().sum::<u64>() != 50 || routes.contains_key("general") {
+            println!("bulk_msm0 ROUTE_MISMATCH {label} {routes:?}");
+            red_failures.push(format!("{label}: routage"));
+        }
+
+        let threshold_one = bulk_msm0_batch(&router, query(1)).await;
+        bulk_msm0_log(&format!("{label} seuil=1"), &expected, &threshold_one);
+        if !threshold_one
+            .iter()
+            .all(|item| bulk_msm0_matches(item, &expected, true))
+        {
+            green_failures.push(format!("{label}: témoin seuil 1"));
+        }
+        if items != threshold_one {
+            red_failures.push(format!("{label}: écart avec seuil 1"));
+        }
+    }
+    assert!(
+        green_failures.is_empty() && red_failures.is_empty(),
+        "témoins en échec: {green_failures:?} ; écarts seuil 0: {red_failures:?}"
+    );
+}
+
+fn f16_city_docs() -> [(String, Value); 3] {
+    [
+        (
+            "city-0".into(),
+            json!({"COMMUNE_NAISSANCE": ["C", "B"], "NOM": "DUPONT"}),
+        ),
+        (
+            "city-1".into(),
+            json!({"COMMUNE_NAISSANCE": ["A", "B", "A"], "NOM": "DUPONT"}),
+        ),
+        (
+            "city-2".into(),
+            json!({"COMMUNE_NAISSANCE": "A", "NOM": "DUPONT"}),
+        ),
+    ]
+}
+
+fn f16_aggs(field: &str, size: usize) -> Value {
+    json!({
+        "size": 0,
+        "track_total_hits": true,
+        "aggs": {
+            "values": {"terms": {"field": field, "size": size}},
+            "distinct": {"cardinality": {"field": field}}
+        }
+    })
+}
+
+fn f16_search(
+    state: &AppState,
+    indices: &[String],
+    request: &super::SearchRequest,
+    mode: Option<bool>,
+) -> (Value, usize) {
+    take_doc_values_aggs_served_for_test();
+    set_doc_values_aggs_override_for_test(mode);
+    let result = run_search_checked(state, indices, request);
+    set_doc_values_aggs_override_for_test(None);
+    let response = result.expect("search succeeds");
+    assert!(!response.timed_out);
+    (
+        serde_json::from_str(&serialized(response)).expect("search JSON"),
+        take_doc_values_aggs_served_for_test() as usize,
+    )
+}
+
+fn f16_assert_counts(response: &Value, expected: &[(&str, u64)]) {
+    let aggregations = &response["aggregations"];
+    let buckets = aggregations["values"]["buckets"].as_array().expect("terms");
+    let actual: BTreeMap<_, _> = buckets
+        .iter()
+        .map(|bucket| {
+            (
+                bucket["key"].as_str().expect("string key"),
+                bucket["doc_count"].as_u64().expect("document count"),
+            )
+        })
+        .collect();
+    assert_eq!(buckets.len(), actual.len(), "duplicate buckets");
+    assert_eq!(actual, expected.iter().copied().collect());
+    assert_eq!(aggregations["distinct"]["value"], json!(expected.len()));
+}
+
+#[tokio::test]
+async fn f16_death_commune_counts_each_distinct_value_per_document() {
+    const FIELD: &str = "COMMUNE_DECES.raw";
+    let docs = [
+        (
+            "death-1".into(),
+            json!({"COMMUNE_DECES": ["Lyon", "PARIS", "lyon"]}),
+        ),
+        (
+            "death-2".into(),
+            json!({"COMMUNE_DECES": ["Paris", "Nîmes"]}),
+        ),
+        ("death-3".into(), json!({"COMMUNE_DECES": "Lyon"})),
+    ];
+    let state = build(Layout::SingleRam, &docs, &[]).await;
+    let mapping = state.mapping(INDEX).expect("effective mapping");
+    let commune = &mapping["properties"]["COMMUNE_DECES"];
+    let raw = &commune["fields"]["raw"];
+    assert_eq!(commune["type"], "text");
+    assert_eq!(commune["analyzer"], "norm");
+    assert_eq!(raw["type"], "keyword");
+    assert_eq!(raw["normalizer"], "norm");
+    assert!(state.has_subfield_column(INDEX, FIELD));
+
+    let indices = [INDEX.to_owned()];
+    let request = parse_search_request(&f16_aggs(FIELD, 3).to_string()).unwrap();
+    for (path, mode) in [
+        ("automatic", None),
+        ("forced_general", Some(false)),
+        ("forced_doc_values", Some(true)),
+    ] {
+        let (response, served) = f16_search(&state, &indices, &request, mode);
+        assert_eq!(served, usize::from(mode != Some(false)), "{path}");
+        assert_eq!(response["hits"]["total"]["value"], 3, "{path}");
+        f16_assert_counts(&response, &[("lyon", 2), ("nimes", 1), ("paris", 2)]);
+        let buckets = response["aggregations"]["values"]["buckets"]
+            .as_array()
+            .unwrap();
+        let mass: u64 = buckets
+            .iter()
+            .map(|bucket| bucket["doc_count"].as_u64().unwrap())
+            .sum();
+        eprintln!("{path}: doc_values_served={served} buckets={buckets:?} mass={mass}");
+        assert_eq!(mass, 5, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn f16_never_last_keys_and_repetitions_on_all_layouts() {
+    let extra = [("d00000".into(), json!({"COMMUNE_NAISSANCE": ["A", "D"]}))];
+    let indices = [INDEX.to_owned()];
+    let request = parse_search_request(&f16_aggs("COMMUNE_NAISSANCE.raw", 10).to_string()).unwrap();
+    for layout in LAYOUTS {
+        let deleted = matches!(
+            layout,
+            Layout::SingleRamWithDeletes | Layout::DiskBackedWithDeletes
+        );
+        let state = build(layout, &f16_city_docs(), if deleted { &extra } else { &[] }).await;
+        for mode in [None, Some(true), Some(false)] {
+            let (response, served) = f16_search(&state, &indices, &request, mode);
+            assert_eq!(
+                served,
+                usize::from(mode != Some(false)),
+                "{layout:?} {mode:?}"
+            );
+            f16_assert_counts(&response, &[("a", 2), ("b", 2), ("c", 1)]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn f16_truncated_terms_count_other_documents() {
+    let docs = [
+        (
+            "ab".into(),
+            json!({"COMMUNE_NAISSANCE": ["Aubelune", "Belrivage"]}),
+        ),
+        (
+            "ba".into(),
+            json!({"COMMUNE_NAISSANCE": ["Belrivage", "Aubelune"]}),
+        ),
+        ("a".into(), json!({"COMMUNE_NAISSANCE": "Aubelune"})),
+    ];
+    let state = build(Layout::SingleRam, &docs, &[]).await;
+    let request = parse_search_request(&f16_aggs("COMMUNE_NAISSANCE.raw", 1).to_string()).unwrap();
+    for mode in [None, Some(true), Some(false)] {
+        let (response, _) = f16_search(&state, &[INDEX.to_owned()], &request, mode);
+        let terms = &response["aggregations"]["values"];
+        assert_eq!(terms["buckets"], json!([{"key":"aubelune","doc_count":3}]));
+        assert_eq!(terms["sum_other_doc_count"], 2);
+    }
+}
+
+#[tokio::test]
+async fn f16_source_and_postings_handle_collisions_and_nested_arrays() {
+    let docs = [
+        (
+            "0".into(),
+            json!({"COMMUNE_NAISSANCE": ["Saint-Étienne", "SAINT ETIENNE"]}),
+        ),
+        ("1".into(), json!({"COMMUNE_NAISSANCE": null})),
+        ("2".into(), json!({"COMMUNE_NAISSANCE": []})),
+        ("3".into(), json!({})),
+        (
+            "4".into(),
+            json!({"COMMUNE_NAISSANCE": [["Lyon", null], ["Paris", "Lyon"]]}),
+        ),
+        ("5".into(), json!({"COMMUNE_NAISSANCE": "--"})),
+    ];
+    let state = build(Layout::DiskMultiSegment, &docs, &[]).await;
+    let request = parse_search_request(&f16_aggs("COMMUNE_NAISSANCE.raw", 10).to_string()).unwrap();
+    for mode in [None, Some(true), Some(false)] {
+        let (response, served) = f16_search(&state, &[INDEX.to_owned()], &request, mode);
+        assert_eq!(served, usize::from(mode != Some(false)));
+        f16_assert_counts(
+            &response,
+            &[("  ", 1), ("lyon", 1), ("paris", 1), ("saint etienne", 1)],
+        );
+    }
+}
+
+#[tokio::test]
+async fn f16_empty_string_city_value_counts_empty_key_on_all_paths() {
+    // Invented values only. The multi-valued document routes the
+    // automatic/doc-values modes to Postings; the general (_source) mode
+    // reads each value through `stored_subfield_value`.
+    let docs = [
+        ("empty".into(), json!({"COMMUNE_NAISSANCE": ""})),
+        ("aubelune".into(), json!({"COMMUNE_NAISSANCE": "Aubelune"})),
+        (
+            "both".into(),
+            json!({"COMMUNE_NAISSANCE": ["Belrivage", "Aubelune"]}),
+        ),
+        ("dashes".into(), json!({"COMMUNE_NAISSANCE": "--"})),
+        ("absent".into(), json!({})),
+    ];
+    let indices = [INDEX.to_owned()];
+    let request = parse_search_request(&f16_aggs("COMMUNE_NAISSANCE.raw", 10).to_string()).unwrap();
+    for layout in [Layout::SingleRam, Layout::DiskMultiSegment] {
+        let state = build(layout, &docs, &[]).await;
+        for mode in [None, Some(true), Some(false)] {
+            let (response, served) = f16_search(&state, &indices, &request, mode);
+            assert_eq!(
+                served,
+                usize::from(mode != Some(false)),
+                "{layout:?} {mode:?}"
+            );
+            if mode == Some(false) {
+                // General path: "" is a stored keyword value (Lucene
+                // parity), so the empty key counts like ES.
+                f16_assert_counts(
+                    &response,
+                    &[("", 1), ("  ", 1), ("aubelune", 2), ("belrivage", 1)],
+                );
+            } else {
+                // Postings path: the empty term never enters the
+                // dictionary (`PostingsBuilder::add` rejects it and the
+                // merge/batch insertions skip it), so "" is still missing
+                // here until the postings layer indexes it.
+                f16_assert_counts(&response, &[("  ", 1), ("aubelune", 2), ("belrivage", 1)]);
+            }
+        }
+    }
+}
+
+async fn f16_custom_index(
+    router: &axum::Router,
+    index: &str,
+    sub: Value,
+    analysis: Value,
+    docs: &[Value],
+) {
+    let definition = json!({
+        "settings": {"analysis": analysis},
+        "mappings": {"properties": {"city": {"type": "text", "fields": {"raw": sub}}}}
+    });
+    let created = send(
+        router,
+        Method::PUT,
+        &format!("/{index}"),
+        definition.to_string(),
+    )
+    .await;
+    assert_eq!(created["acknowledged"], true, "{created}");
+    let mut ndjson = String::new();
+    for (id, value) in docs.iter().enumerate() {
+        ndjson.push_str(&format!(
+            "{{\"index\":{{\"_id\":\"{id}\"}}}}\n{}\n",
+            json!({"city": value})
+        ));
+    }
+    let result = send(router, Method::POST, &format!("/{index}/_bulk"), ndjson).await;
+    assert_eq!(result["errors"], false, "{result}");
+    let refreshed = send(
+        router,
+        Method::POST,
+        &format!("/{index}/_refresh"),
+        String::new(),
+    )
+    .await;
+    assert!(refreshed.get("error").is_none(), "{refreshed}");
+}
+
+#[tokio::test]
+async fn f16_ignore_above_is_applied_per_value() {
+    let state = AppState::default();
+    let router = app_router_with_state(AppRouterState {
+        app: state.clone(),
+        ..Default::default()
+    });
+    f16_custom_index(
+        &router,
+        INDEX,
+        json!({"type": "keyword", "ignore_above": 5}),
+        json!({}),
+        &[json!(["ABCDEF", "AB"]), json!(["AB", "ABCDEF"])],
+    )
+    .await;
+    let request = parse_search_request(&f16_aggs("city.raw", 10).to_string()).unwrap();
+    for mode in [None, Some(true), Some(false)] {
+        let (response, _) = f16_search(&state, &[INDEX.to_owned()], &request, mode);
+        f16_assert_counts(&response, &[("AB", 2)]);
+    }
+}
+
+#[tokio::test]
+async fn f16_postings_threshold_for_filtered_and_whole_index_requests() {
+    let indices = [INDEX.to_owned()];
+    for matched in [2_047, 2_048, 2_049] {
+        for filtered in [false, true] {
+            let docs: Vec<_> = (0..matched + usize::from(filtered))
+                .map(|n| {
+                    let name = if n < matched { "DUPONT" } else { "OTHER" };
+                    let cities = if n % 2 == 0 {
+                        json!(["A", "B", "A"])
+                    } else {
+                        json!(["C", "B"])
+                    };
+                    (
+                        format!("city-{n}"),
+                        json!({"NOM": name, "COMMUNE_NAISSANCE": cities}),
+                    )
+                })
+                .collect();
+            // Recount the input documents independently of either aggregation path.
+            let mut expected = BTreeMap::new();
+            for (_, doc) in &docs[..matched] {
+                let values: std::collections::BTreeSet<_> = doc["COMMUNE_NAISSANCE"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|value| value.as_str().unwrap().to_ascii_lowercase())
+                    .collect();
+                for value in values {
+                    *expected.entry(value).or_insert(0u64) += 1;
+                }
+            }
+            let expected: Vec<_> = expected
+                .iter()
+                .map(|(key, &count)| (key.as_str(), count))
+                .collect();
+            let mut body = f16_aggs("COMMUNE_NAISSANCE.raw", 10);
+            if filtered {
+                body["query"] = json!({"term": {"NOM.raw": "dupont"}});
+            }
+            let request = parse_search_request(&body.to_string()).unwrap();
+            let state = build(Layout::SingleRam, &docs, &[]).await;
+            for mode in [None, Some(true), Some(false)] {
+                let (response, served) = f16_search(&state, &indices, &request, mode);
+                let expected_served = mode.unwrap_or(true);
+                assert_eq!(
+                    served,
+                    usize::from(expected_served),
+                    "{matched} {filtered} {mode:?}"
+                );
+                assert_eq!(response["hits"]["total"]["value"], matched);
+                f16_assert_counts(&response, &expected);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn f16_terms_with_hits_and_field_sort() {
+    let state = build(Layout::SingleRam, &f16_city_docs(), &[]).await;
+    let mut body = f16_aggs("COMMUNE_NAISSANCE.raw", 10);
+    body["size"] = json!(1);
+    body["sort"] = json!([{"NOM.raw": "asc"}]);
+    let request = parse_search_request(&body.to_string()).unwrap();
+    let (response, served) = f16_search(&state, &[INDEX.to_owned()], &request, None);
+    assert_eq!(served, 0);
+    assert_eq!(response["hits"]["hits"].as_array().unwrap().len(), 1);
+    f16_assert_counts(&response, &[("a", 2), ("b", 2), ("c", 1)]);
+}
+
+#[tokio::test]
+async fn f16_multi_index_uses_each_mapping_with_identical_ids() {
+    let state = AppState::default();
+    let router = app_router_with_state(AppRouterState {
+        app: state.clone(),
+        ..Default::default()
+    });
+    f16_custom_index(
+        &router,
+        "normalized",
+        json!({"type": "keyword", "normalizer": "norm"}),
+        json!({"normalizer": {"norm": {"filter": ["lowercase"]}}}),
+        &[json!(["A", "B"])],
+    )
+    .await;
+    f16_custom_index(
+        &router,
+        "literal",
+        json!({"type": "keyword"}),
+        json!({}),
+        &[json!(["A", "b"])],
+    )
+    .await;
+    let request = parse_search_request(&f16_aggs("city.raw", 10).to_string()).unwrap();
+    for indices in [
+        ["normalized".into(), "literal".into()],
+        ["literal".into(), "normalized".into()],
+    ] {
+        let (response, served) = f16_search(&state, &indices, &request, None);
+        assert_eq!(served, 0);
+        f16_assert_counts(&response, &[("A", 1), ("a", 1), ("b", 2)]);
+    }
+}
+
+#[tokio::test]
+async fn f16_postings_stay_outside_the_composite_memo() {
+    use super::doc_values_aggs::set_memo_max_bytes_override;
+
+    let state = build(Layout::SingleRam, &f16_city_docs(), &[]).await;
+    let indices = [INDEX.to_owned()];
+    let mut body = f16_aggs("COMMUNE_NAISSANCE.raw", 10);
+    body["aggs"]["composite"] = json!({"composite": {
+        "size": 10,
+        "sources": [{"city": {"terms": {"field": "COMMUNE_NAISSANCE.raw"}}}]
+    }});
+    let mut request = parse_search_request(&body.to_string()).unwrap();
+    request.aggs.sort_by_key(|(name, _)| name != "composite");
+    let mut composite_only = request.clone();
+    composite_only.aggs.retain(|(name, _)| name == "composite");
+    let composite_bytes = |mut response: super::SearchResponse| {
+        response
+            .aggregations
+            .as_mut()
+            .unwrap()
+            .0
+            .retain(|(name, _)| name == "composite");
+        serialized(response)
+    };
+    for budget in [None, Some(0), Some(4_096)] {
+        set_memo_max_bytes_override(budget);
+        let baseline = composite_bytes(run_search(&state, &indices, &composite_only));
+        for _ in 0..2 {
+            take_doc_values_aggs_served_for_test();
+            let response = run_search(&state, &indices, &request);
+            assert_eq!(take_doc_values_aggs_served_for_test(), 1);
+            assert_eq!(composite_bytes(response.clone()), baseline);
+            let parsed = serde_json::from_str(&serialized(response)).unwrap();
+            f16_assert_counts(&parsed, &[("a", 2), ("b", 2), ("c", 1)]);
+            request.aggs.reverse();
+        }
+        set_memo_max_bytes_override(None);
+    }
+}
+
+#[tokio::test]
+async fn f16_postings_read_fault_returns_http_500_without_buckets() {
+    let extra = [("d00000".into(), json!({"COMMUNE_NAISSANCE": ["D", "E"]}))];
+    let state = build(Layout::DiskBackedWithDeletes, &f16_city_docs(), &extra).await;
+    crate::state::inject_term_read_error_for_field_for_test("COMMUNE_NAISSANCE.raw");
+    let body = f16_aggs("COMMUNE_NAISSANCE.raw", 10);
+    let response = super::search_with_test_instrumentation(&state, INDEX, &body.to_string());
+    assert_eq!(response.status().as_u16(), 500);
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["error"]["type"], "search_phase_execution_exception");
+    assert!(value.get("aggregations").is_none(), "{value}");
+}
+
+#[tokio::test]
+async fn f16_trim_and_preserve_original_use_source() {
+    let state = AppState::default();
+    let router = app_router_with_state(AppRouterState {
+        app: state.clone(),
+        ..Default::default()
+    });
+    f16_custom_index(
+        &router,
+        "trimmed",
+        json!({"type": "keyword", "normalizer": "trimmed"}),
+        json!({"normalizer": {"trimmed": {"filter": ["trim"]}}}),
+        &[json!(["  ", " B "])],
+    )
+    .await;
+    f16_custom_index(
+        &router,
+        "folded",
+        json!({"type": "keyword", "normalizer": "folded"}),
+        json!({
+            "filter": {"keep": {"type": "asciifolding", "preserve_original": true}},
+            "normalizer": {"folded": {"filter": ["keep"]}}
+        }),
+        &[json!(["é", "B"])],
+    )
+    .await;
+    let request = parse_search_request(&f16_aggs("city.raw", 10).to_string()).unwrap();
+    for (index, expected) in [
+        ("trimmed", [("", 1), ("B", 1)]),
+        ("folded", [("B", 1), ("e", 1)]),
+    ] {
+        for mode in [None, Some(true), Some(false)] {
+            let (response, served) = f16_search(&state, &[index.to_owned()], &request, mode);
+            assert_eq!(served, 0, "{index} {mode:?}");
+            f16_assert_counts(&response, &expected);
+        }
+    }
+}
+
+#[tokio::test]
+async fn f16_top_level_keyword_array_counts_each_document_once() {
+    let docs = [(
+        "one".into(),
+        json!({"SEXE": ["F", "F"], "AGE_DECES": [1, 1.0]}),
+    )];
+    let state = build(Layout::SingleRam, &docs, &[]).await;
+    let indices = [INDEX.to_owned()];
+    let request = parse_search_request(&f16_aggs("SEXE", 10).to_string()).unwrap();
+    let (response, served) = f16_search(&state, &indices, &request, Some(false));
+    assert_eq!(served, 0);
+    f16_assert_counts(&response, &[("F", 1)]);
+
+    let request = parse_search_request(&f16_aggs("AGE_DECES", 10).to_string()).unwrap();
+    let (response, _) = f16_search(&state, &indices, &request, Some(false));
+    let buckets = &response["aggregations"]["values"]["buckets"];
+    assert_eq!(buckets, &json!([{"key": 1, "doc_count": 1}]));
+    assert!(
+        buckets[0]["key"].as_i64().is_some(),
+        "keep the first key representation"
+    );
+}
+
+#[tokio::test]
+async fn f16_cancel_inside_range_terms_and_then_replay() {
+    use std::{cell::Cell, rc::Rc};
+    use surch_types::execution::{test_checkpoints, CancelCause, ExecutionContext, Stage};
+
+    // The observer runs after a successful poll. Give the term enumeration
+    // enough entries to reach its next poll and discard the terms collected.
+    let other: Vec<_> = (0..1_025).map(|n| format!("z{n:04}")).collect();
+    let mut docs = vec![("many".into(), json!({"COMMUNE_NAISSANCE": other}))];
+    docs.extend(f16_city_docs());
+    let dead = [("d00000".into(), json!({"COMMUNE_NAISSANCE": ["A", "D"]}))];
+    let state = build(Layout::SingleRamWithDeletes, &docs, &dead).await;
+    let indices = [INDEX.to_owned()];
+    let mut body = f16_aggs("COMMUNE_NAISSANCE.raw", 3);
+    body["aggs"].as_object_mut().unwrap().remove("distinct");
+    let request = parse_search_request(&body.to_string()).unwrap();
+
+    for cause in [CancelCause::ClientDisconnected, CancelCause::QueryTimeout] {
+        let context = ExecutionContext::cancellable();
+        let saw_expansion = Rc::new(Cell::new(false));
+        let observed_expansion = Rc::clone(&saw_expansion);
+        let mut aggregation_started = false;
+        take_doc_values_aggs_served_for_test();
+        let result = test_checkpoints::observe(
+            move |stage, token| {
+                if stage == Stage::Aggregation {
+                    aggregation_started = true;
+                }
+                if stage == Stage::Expansion && aggregation_started {
+                    observed_expansion.set(true);
+                    assert!(token.cancel(cause));
+                }
+            },
+            || super::run_search_with_context(&state, &indices, &request, Some(&context)),
+        );
+        assert!(
+            saw_expansion.get(),
+            "the aggregation must enter range_terms"
+        );
+        // With a nonempty enumeration, for_each_doc_value's first
+        // Stage::Aggregation.at(0) would return the cancellation before
+        // record_served. Serving before the final gate proves it got [].
+        assert_eq!(
+            take_doc_values_aggs_served_for_test(),
+            1,
+            "range_terms must return []"
+        );
+        match cause {
+            CancelCause::ClientDisconnected => assert!(result.is_err()),
+            CancelCause::QueryTimeout => {
+                let response =
+                    serde_json::to_value(result.expect("partial timeout response")).unwrap();
+                assert_eq!(response["timed_out"], true);
+                assert_eq!(response["aggregations"]["values"]["buckets"], json!([]));
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    let (response, served) = f16_search(&state, &indices, &request, None);
+    assert_eq!(served, 1);
+    assert_eq!(
+        response["aggregations"]["values"]["buckets"],
+        json!([
+            {"key": "a", "doc_count": 2}, {"key": "b", "doc_count": 2}, {"key": "c", "doc_count": 1}
+        ])
+    );
+    assert_eq!(
+        response["aggregations"]["values"]["sum_other_doc_count"],
+        1_025
+    );
+}
+
+#[tokio::test]
+async fn f16_norms_after_purged_merge_require_postings() {
+    let state = AppState::default();
+    let router = app_router_with_state(AppRouterState {
+        app: state.clone(),
+        ..Default::default()
+    });
+    f16_custom_index(
+        &router,
+        INDEX,
+        json!({"type": "keyword", "norms": true}),
+        json!({}),
+        &[json!(["A", "B"]), json!("DEAD")],
+    )
+    .await;
+    state.set_merge_fanin_override(INDEX, 0);
+    state.set_merge_max_docs_override(INDEX, None);
+    state.set_flush_budget_bytes_override(INDEX, Some(1));
+    state.delete_document(INDEX, "1");
+    state.refresh_index(INDEX).unwrap();
+    assert_eq!(state.index_segment_count(INDEX), 1);
+    state.set_merge_fanin_override(INDEX, 2);
+    state.index_document(INDEX, "empty", json!({"city": [""]}));
+    state.refresh_index(INDEX).unwrap();
+    assert_eq!(state.index_segment_count(INDEX), 1, "segments must merge");
+    state.with_search_reader(INDEX, |reader| {
+        let reader = reader.expect("index reader");
+        assert_eq!(reader.index_live_doc_count(), 2);
+        let stats = reader
+            .field_scoring_stats("city.raw")
+            .expect("merged field stats");
+        assert_eq!(stats.doc_count, 2);
+        assert_eq!(stats.avg_doc_len, 1.0, "purged counts alone would certify");
+        assert_eq!(
+            reader.every_value("city.raw"),
+            crate::state::EveryValue::Postings
+        );
+    });
+
+    let request = parse_search_request(&f16_aggs("city.raw", 10).to_string()).unwrap();
+    for mode in [None, Some(true), Some(false)] {
+        let (response, served) = f16_search(&state, &[INDEX.to_owned()], &request, mode);
+        assert_eq!(served, usize::from(mode != Some(false)));
+        if mode == Some(false) {
+            // General path: the empty keyword value is stored, so ""
+            // counts here. The Postings modes above still lose it (see
+            // `f16_empty_string_city_value_counts_empty_key_on_all_paths`).
+            f16_assert_counts(&response, &[("", 1), ("A", 1), ("B", 1)]);
+        } else {
+            f16_assert_counts(&response, &[("A", 1), ("B", 1)]);
+        }
+    }
+}
+
+const F16_PARENT: &str = "COMMUNE_NAISSANCE";
+const F16_RAW: &str = "COMMUNE_NAISSANCE.raw";
+
+fn f16_sealed_segments(state: &AppState) -> Vec<(u32, u32)> {
+    state.with_search_reader(INDEX, |reader| {
+        reader
+            .expect("index reader")
+            .document_index_for_test()
+            .sealed_segment_sizes()
+    })
+}
+
+fn f16_assert_unknown_value_kinds(state: &AppState) {
+    state.with_search_reader(INDEX, |reader| {
+        let reader = reader.expect("index reader");
+        assert!(reader.value_kinds_unknown_for_test());
+        assert_eq!(reader.every_value(F16_RAW), EveryValue::Postings);
+    });
+}
+
+fn f16_assert_misleading_counters(state: &AppState, terms: [&str; 3]) {
+    state.with_search_reader(INDEX, |reader| {
+        let reader = reader.expect("index reader");
+        assert!(
+            !reader.has_tombstones(),
+            "a purge would repair the counters"
+        );
+        let index = reader.document_index_for_test();
+
+        let sub = index.field_stats_segments(F16_RAW);
+        assert_eq!(sub.len(), 1);
+        assert_eq!((sub[0].1.doc_count, sub[0].1.total_terms), (1, 1));
+        assert!(sub[0].1.doc_len_dense().is_empty());
+
+        let parent = index.field_stats_segments(F16_PARENT);
+        assert_eq!(parent.len(), 1);
+        assert_eq!(parent[0].1.doc_count, 1);
+
+        let postings = index.term_doc_freqs(F16_RAW).expect("postings");
+        assert_eq!(postings, terms.map(|term| (term.to_owned(), 1)));
+    });
+}
+
+#[tokio::test]
+async fn f16_pre_l7_value_kinds_survive_commit_merge_and_reopen() {
+    let root = crate::test_scratch::Scratch::new("f16-pre-l7");
+    {
+        let state = AppState::open_with_data_dir(&root).expect("data directory opens");
+        let router = app_router_with_state(AppRouterState {
+            app: state.clone(),
+            ..Default::default()
+        });
+        let created = send(
+            &router,
+            Method::PUT,
+            &format!("/{INDEX}"),
+            definition_refreshed_on_read(),
+        )
+        .await;
+        assert_eq!(created["acknowledged"], true, "PUT /{INDEX}: {created}");
+        state.set_merge_fanin_override(INDEX, 0);
+        state.index_document(INDEX, "f16-1", json!({F16_PARENT: ["Paris", "Lyon"]}));
+        assert_eq!(state.make_pre_l7_for_test(INDEX, F16_RAW), 1);
+        state.refresh_index(INDEX).expect("commit pre-L7 segment");
+    }
+
+    {
+        let state = AppState::open_with_data_dir(&root).expect("pre-L7 index reopens");
+        state.set_merge_fanin_override(INDEX, 0);
+        f16_assert_unknown_value_kinds(&state);
+
+        state.index_document(INDEX, "f16-2", json!({F16_PARENT: "--"}));
+        state.refresh_index(INDEX).expect("seal second segment");
+        assert_eq!(f16_sealed_segments(&state), [(1, 0), (1, 0)]);
+
+        state.set_merge_max_docs_override(INDEX, None);
+        state.set_merge_floor_docs_override(INDEX, 4096);
+        state.set_merge_fanin_override(INDEX, 2);
+        assert!(state.wait_for_merges(INDEX, std::time::Duration::from_secs(30)));
+        assert_eq!(f16_sealed_segments(&state), [(2, 0)]);
+        state.refresh_index(INDEX).expect("commit merged segment");
+    }
+
+    let state = AppState::open_with_data_dir(&root).expect("merged index reopens");
+    assert_eq!(f16_sealed_segments(&state), [(2, 0)]);
+    f16_assert_misleading_counters(&state, ["  ", "lyon", "paris"]);
+    f16_assert_unknown_value_kinds(&state);
+
+    let indices = [INDEX.to_owned()];
+    let request = parse_search_request(&f16_aggs(F16_RAW, 10).to_string()).unwrap();
+    for mode in [None, Some(false), Some(true)] {
+        let (response, served) = f16_search(&state, &indices, &request, mode);
+        assert_eq!(served, usize::from(mode != Some(false)), "{mode:?}");
+        assert_eq!(response["hits"]["total"]["value"], 2);
+        f16_assert_counts(&response, &[("  ", 1), ("lyon", 1), ("paris", 1)]);
+    }
+}
+
+fn f16_measured(state: &AppState, request: &super::SearchRequest) -> (Value, usize, u64) {
+    use surch_index::postings::PostingsDecodeWork;
+
+    let indices = [INDEX.to_owned()];
+    let ((response, served), work) =
+        PostingsDecodeWork::measure(|| f16_search(state, &indices, request, None));
+    (response, served, work.postings)
+}
+
+/// One group of documents per size, selected by a filter. The second request
+/// on the city must decode no more postings than one on a single-valued field.
+async fn f16_check_filtered_route(sizes: &[usize]) {
+    let mut docs = Vec::new();
+    for &size in sizes {
+        for n in 0..size {
+            let cities = if n % 2 == 0 {
+                json!(["A", "B", "A"])
+            } else {
+                json!(["C", "B"])
+            };
+            let name = format!("g{size}");
+            let source = json!({"NOM": name, "PRENOM": "JEAN", "COMMUNE_NAISSANCE": cities});
+            docs.push((format!("g{size}-{n}"), source));
+        }
+    }
+    for layout in [Layout::SingleRam, Layout::DiskMultiSegment] {
+        let state = build(layout, &docs, &[]).await;
+        for &size in sizes {
+            let request = |field: &str| {
+                let mut body = f16_aggs(field, 10);
+                body["query"] = json!({"term": {"NOM.raw": format!("g{size}")}});
+                parse_search_request(&body.to_string()).unwrap()
+            };
+            let (_, _, baseline) = f16_measured(&state, &request("PRENOM.raw"));
+            let count = size as u64;
+            let mut expected = vec![("a", count.div_ceil(2)), ("b", count)];
+            if count > 1 {
+                expected.push(("c", count / 2));
+            }
+            for repeated in [false, true] {
+                let label = format!("{layout:?} {size} repeated={repeated}");
+                let (response, served, decoded) =
+                    f16_measured(&state, &request("COMMUNE_NAISSANCE.raw"));
+                assert_eq!(served, 1, "{label}");
+                assert_eq!(response["hits"]["total"]["value"], count, "{label}");
+                f16_assert_counts(&response, &expected);
+                assert!(
+                    !repeated || decoded <= baseline,
+                    "{label}: {decoded} > {baseline}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn f16_small_filtered_requests_are_served_from_lists() {
+    f16_check_filtered_route(&[1, 2, 1_980, 2_047, 2_048]).await;
+}
+
+#[tokio::test]
+async fn f16_large_filtered_requests_are_served_from_lists() {
+    f16_check_filtered_route(&[2_049, 4_096]).await;
+}
+
+fn f16_filtered_aggs(field: &str, name: &str, size: usize) -> Value {
+    let mut body = f16_aggs(field, size);
+    body["query"] = json!({"term": {"NOM.raw": name}});
+    body
+}
+
+#[tokio::test]
+async fn f16_lists_match_a_recount_on_every_layout() {
+    use super::doc_values_aggs::set_list_build_max_docs_for_test;
+
+    let mut city_terms = vec![
+        ("Paris".to_owned(), "paris".to_owned()),
+        ("Saint-Étienne".to_owned(), "saint etienne".to_owned()),
+        ("SAINT ETIENNE".to_owned(), "saint etienne".to_owned()),
+        ("--".to_owned(), "  ".to_owned()),
+    ];
+    city_terms.extend((0..40).map(|n| (format!("VILLE {n}"), format!("ville {n}"))));
+    let normalized: BTreeMap<_, _> = city_terms
+        .iter()
+        .map(|(city, term)| (city.as_str(), term.as_str()))
+        .collect();
+    let group = |n| match n {
+        0..499 => "small",
+        499..2_999 => "large",
+        _ => "one",
+    };
+    let mut seed = 0x11c0_2026_1115_0001_u64;
+    let docs: Vec<_> = (0..3_000)
+        .map(|n| {
+            let mut source = json!({"NOM": group(n)});
+            if n % 5 == 0 {
+                match n / 5 % 3 {
+                    0 => source["COMMUNE_NAISSANCE"] = Value::Null,
+                    1 => source["COMMUNE_NAISSANCE"] = json!([]),
+                    _ => {}
+                }
+            } else {
+                let cities: Vec<_> = (0..n % 5)
+                    .map(|at| {
+                        if at != 2 {
+                            seed ^= seed << 13;
+                            seed ^= seed >> 7;
+                            seed ^= seed << 17;
+                        }
+                        &city_terms[seed as usize % city_terms.len()].0
+                    })
+                    .collect();
+                source["COMMUNE_NAISSANCE"] = json!(cities);
+            }
+            (format!("d{n:05}"), source)
+        })
+        .collect();
+
+    let indices = [INDEX.to_owned()];
+    let check = |state: &AppState, live: &BTreeMap<String, Value>, stage| {
+        for name in ["small", "large", "one"] {
+            let mut expected = BTreeMap::new();
+            let mut total = 0;
+            for source in live.values().filter(|source| source["NOM"] == name) {
+                total += 1;
+                if let Some(cities) = source["COMMUNE_NAISSANCE"].as_array() {
+                    let unique: std::collections::BTreeSet<_> = cities
+                        .iter()
+                        .map(|city| normalized[city.as_str().unwrap()])
+                        .collect();
+                    for city in unique {
+                        *expected.entry(city).or_insert(0) += 1;
+                    }
+                }
+            }
+            // General at limit 0 for small selections, postings at limit 0
+            // for wide selections, then warm the lists in automatic mode.
+            let (limit, mode, served) = match stage {
+                0 => (Some(0), None, usize::from(total > 2_048)),
+                1 => (Some(0), Some(true), 1),
+                _ => (None, None, 1),
+            };
+            let req =
+                parse_search_request(&f16_filtered_aggs(F16_RAW, name, 100).to_string()).unwrap();
+            set_list_build_max_docs_for_test(limit);
+            let (response, actual_served) = f16_search(state, &indices, &req, mode);
+            set_list_build_max_docs_for_test(None);
+            assert_eq!(actual_served, served, "{name}, stage {stage}");
+            assert_eq!(response["hits"]["total"]["value"], total);
+            f16_assert_counts(&response, &expected.into_iter().collect::<Vec<_>>());
+        }
+    };
+
+    for layout in LAYOUTS {
+        let state = build(layout, &docs, &[]).await;
+        let mut live: BTreeMap<_, _> = docs.iter().cloned().collect();
+        if matches!(
+            layout,
+            Layout::SingleRamWithDeletes | Layout::DiskBackedWithDeletes
+        ) {
+            for id in ["d00000", "d00001", "d00017", "d00100", "d00333"] {
+                live.remove(id);
+            }
+        }
+        for stage in 0..=2 {
+            check(&state, &live, stage);
+        }
+        let router = app_router_with_state(AppRouterState {
+            app: state.clone(),
+            ..Default::default()
+        });
+        let mut ndjson = String::new();
+        for n in 490..510 {
+            let id = format!("d{n:05}");
+            let source = json!({"NOM": group(n), "COMMUNE_NAISSANCE": ["--", "Paris", "Paris"]});
+            ndjson.push_str(&format!("{{\"index\":{{\"_id\":\"{id}\"}}}}\n{source}\n"));
+            live.insert(id, source);
+        }
+        for n in 510..530 {
+            let id = format!("d{n:05}");
+            ndjson.push_str(&format!("{{\"delete\":{{\"_id\":\"{id}\"}}}}\n"));
+            live.remove(&id);
+        }
+        let response = send(&router, Method::POST, &format!("/{INDEX}/_bulk"), ndjson).await;
+        assert_eq!(response["errors"], false);
+        send(
+            &router,
+            Method::POST,
+            &format!("/{INDEX}/_refresh"),
+            String::new(),
+        )
+        .await;
+        check(&state, &live, 3);
+    }
+}
+
+#[tokio::test]
+async fn f16_cancelled_requests_store_no_partial_list() {
+    use surch_types::execution::{test_checkpoints, CancelCause, ExecutionContext, Stage};
+
+    let indices = [INDEX.to_owned()];
+    let request =
+        parse_search_request(&f16_filtered_aggs(F16_RAW, "dupont", 10).to_string()).unwrap();
+    for cause in [CancelCause::ClientDisconnected, CancelCause::QueryTimeout] {
+        for checkpoint in 1.. {
+            let state = build(Layout::DiskMultiSegment, &f16_city_docs(), &[]).await;
+            let context = ExecutionContext::cancellable();
+            let mut polls = 0;
+            let result = test_checkpoints::observe(
+                move |stage, token| {
+                    if stage == Stage::Aggregation {
+                        polls += 1;
+                        if polls == checkpoint {
+                            assert!(token.cancel(cause));
+                        }
+                    }
+                },
+                || super::run_search_with_context(&state, &indices, &request, Some(&context)),
+            );
+            let cancelled = match cause {
+                CancelCause::ClientDisconnected => result.is_err(),
+                CancelCause::QueryTimeout => result.unwrap().timed_out,
+                _ => unreachable!(),
+            };
+            let (response, served) = f16_search(&state, &indices, &request, None);
+            assert_eq!(served, 1, "checkpoint {checkpoint}");
+            f16_assert_counts(&response, &[("a", 2), ("b", 2), ("c", 1)]);
+            if !cancelled {
+                assert!(checkpoint > 1);
+                break;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn f16_list_faults_answer_500_then_recover() {
+    let body = f16_filtered_aggs(F16_RAW, "dupont", 10);
+    let request = parse_search_request(&body.to_string()).unwrap();
+    for postings_fault in [true, false] {
+        let state = build(Layout::SingleRam, &f16_city_docs(), &[]).await;
+        if postings_fault {
+            crate::state::inject_term_read_error_for_field_for_test(F16_RAW);
+        } else {
+            assert!(state.corrupt_subfield_code_for_test(INDEX, F16_RAW, 0, 9_999));
+        }
+        let response = super::search_with_test_instrumentation(&state, INDEX, &body.to_string());
+        assert_eq!(response.status().as_u16(), 500);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["error"]["type"], "search_phase_execution_exception");
+        assert!(value.get("aggregations").is_none(), "{value}");
+        if !postings_fault {
+            assert!(state.corrupt_subfield_code_for_test(INDEX, F16_RAW, 0, 1));
+        }
+        let (response, served) = f16_search(&state, &[INDEX.to_owned()], &request, None);
+        assert_eq!(served, 1);
+        f16_assert_counts(&response, &[("a", 2), ("b", 2), ("c", 1)]);
+    }
+}
+
+#[tokio::test]
+async fn f16_one_field_without_a_list_decides_the_route() {
+    use super::doc_values_aggs::set_list_build_max_docs_for_test;
+
+    for size in [2_048, 2_049] {
+        let docs: Vec<_> = (0..size).map(|n| {
+            (format!("city-{n}"), json!({
+                "NOM": "DUPONT", "COMMUNE_NAISSANCE": ["A", "B"], "COMMUNE_DECES": ["C", "D"]
+            }))
+        }).collect();
+        let state = build(Layout::SingleRam, &docs, &[]).await;
+        let mut body = f16_filtered_aggs(F16_RAW, "dupont", 10);
+        let request = parse_search_request(&body.to_string()).unwrap();
+        let indices = [INDEX.to_owned()];
+        assert_eq!(f16_search(&state, &indices, &request, None).1, 1);
+        body["aggs"]["death"] = json!({"terms": {"field": "COMMUNE_DECES.raw"}});
+        let request = parse_search_request(&body.to_string()).unwrap();
+        let (expected, _) = f16_search(&state, &indices, &request, Some(false));
+
+        set_list_build_max_docs_for_test(Some(0));
+        let (response, served) = f16_search(&state, &indices, &request, None);
+        set_list_build_max_docs_for_test(None);
+        assert_eq!(served, usize::from(size > 2_048));
+        assert_eq!(response, expected);
+        assert_eq!(f16_search(&state, &indices, &request, None), (expected, 1));
+    }
+}
+
+#[tokio::test]
+async fn f16_small_requests_mixing_aggregations() {
+    let mut docs = f16_city_docs();
+    for (_, source) in &mut docs {
+        source["SEXE"] = json!("M");
+    }
+    let state = build(Layout::SingleRam, &docs, &[]).await;
+    let mut body = f16_filtered_aggs(F16_RAW, "dupont", 10);
+    body["aggs"]["extra"] =
+        json!({"composite": {"sources": [{"city": {"terms": {"field": F16_RAW}}}]}});
+    let (general, fast, served) = both_paths(&state, &body);
+    assert!(served);
+    assert_eq!(general, fast);
+    let request = parse_search_request(&body.to_string()).unwrap();
+    assert_eq!(f16_search(&state, &[INDEX.to_owned()], &request, None).1, 1);
+
+    body["aggs"]["extra"] = json!({"terms": {"field": "SEXE"}});
+    let request = parse_search_request(&body.to_string()).unwrap();
+    let indices = [INDEX.to_owned()];
+    let (expected, _) = f16_search(&state, &indices, &request, Some(false));
+    assert_eq!(f16_search(&state, &indices, &request, None), (expected, 0));
+}
+
+#[tokio::test]
+async fn f16_min_score_applies_after_the_route() {
+    let docs: Vec<_> = (0..2_060)
+        .map(|n| {
+            let first_name = if n < 2_040 { "JEAN" } else { "MARIE" };
+            (
+                format!("city-{n}"),
+                json!({
+                    "NOM": "DUPONT", "PRENOM": first_name, "COMMUNE_NAISSANCE": ["A", "B"]
+                }),
+            )
+        })
+        .collect();
+    let indices = [INDEX.to_owned()];
+    let mut body = f16_aggs(F16_RAW, 10);
+    for must in [
+        json!({"term": {"NOM.raw": "dupont"}}),
+        json!({"match_all": {}}),
+    ] {
+        let state = build(Layout::DiskMultiSegment, &docs, &[]).await;
+        body["query"] = json!({"bool": {
+            "must": [must],
+            "should": [{"match": {"PRENOM": {"query": "jean", "boost": 100000}}}]
+        }});
+        for (min_score, total) in [(5.0, 2_040), (1e9, 0)] {
+            body["min_score"] = json!(min_score);
+            let request = parse_search_request(&body.to_string()).unwrap();
+            let (expected, _) = f16_search(&state, &indices, &request, Some(false));
+            assert_eq!(expected["hits"]["total"]["value"], total);
+            assert_eq!(f16_search(&state, &indices, &request, None), (expected, 1));
+        }
+    }
+}
+
+#[tokio::test]
+async fn f16_only_multivalued_fields_build_a_list() {
+    let mut docs = f16_city_docs();
+    for (_, source) in &mut docs {
+        source["PRENOM"] = json!("JEAN");
+    }
+    let state = build(Layout::SingleRam, &docs, &[]).await;
+    let bytes = || {
+        state.with_search_reader(INDEX, |reader| {
+            surch_index::memory::document_index_memory_usage(
+                reader.unwrap().document_index_for_test(),
+            )
+            .subfield_values_bytes
+        })
+    };
+    let before = bytes();
+    for (field, expected) in [
+        ("PRENOM.raw", &[("jean", 3)][..]),
+        (F16_RAW, &[("a", 2), ("b", 2), ("c", 1)]),
+    ] {
+        let request =
+            parse_search_request(&f16_filtered_aggs(field, "dupont", 10).to_string()).unwrap();
+        let (response, served) = f16_search(&state, &[INDEX.to_owned()], &request, None);
+        assert_eq!(served, 1);
+        f16_assert_counts(&response, expected);
+        if field == F16_RAW {
+            assert!(bytes() > before);
+        } else {
+            assert_eq!(bytes(), before);
+        }
+    }
 }

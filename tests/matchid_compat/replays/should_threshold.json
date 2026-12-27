@@ -1,0 +1,3451 @@
+{
+  "name": "should_threshold",
+  "dataset": "should_threshold",
+  "description": "Which records a bool matches for every minimum_should_match form: at least one should clause is needed without a must or filter clause. Gate with --strict-hits on should_threshold/mapping.json and slice.ndjson.gz.",
+  "requests": [
+    {
+      "name": "T1",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T2 0",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                }
+              ],
+              "minimum_should_match": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T3 1",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                }
+              ],
+              "minimum_should_match": 1
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T4 \"0\"",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                }
+              ],
+              "minimum_should_match": "0"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T4 \"0%\"",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                }
+              ],
+              "minimum_should_match": "0%"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T4 \"50%\"",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                }
+              ],
+              "minimum_should_match": "50%"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T4 -1",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                }
+              ],
+              "minimum_should_match": -1
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T5 0",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                },
+                {
+                  "prefix": {
+                    "code": "42"
+                  }
+                }
+              ],
+              "minimum_should_match": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T6 2",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                },
+                {
+                  "prefix": {
+                    "area": "71"
+                  }
+                }
+              ],
+              "minimum_should_match": 2
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T6 \"100%\"",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                },
+                {
+                  "prefix": {
+                    "area": "71"
+                  }
+                }
+              ],
+              "minimum_should_match": "100%"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T7 -1",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                },
+                {
+                  "prefix": {
+                    "area": "71"
+                  }
+                }
+              ],
+              "minimum_should_match": -1
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T7 \"50%\"",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                },
+                {
+                  "prefix": {
+                    "area": "71"
+                  }
+                }
+              ],
+              "minimum_should_match": "50%"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T8 -2",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                },
+                {
+                  "prefix": {
+                    "area": "71"
+                  }
+                }
+              ],
+              "minimum_should_match": -2
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T8 -9",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                },
+                {
+                  "prefix": {
+                    "area": "71"
+                  }
+                }
+              ],
+              "minimum_should_match": -9
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T9 \"25%\"",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                },
+                {
+                  "prefix": {
+                    "code": "42"
+                  }
+                },
+                {
+                  "prefix": {
+                    "area": "71"
+                  }
+                }
+              ],
+              "minimum_should_match": "25%"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T10 0",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "should": [
+                {
+                  "prefix": {
+                    "code": "99"
+                  }
+                }
+              ],
+              "minimum_should_match": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T11 0",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "should": [
+                {
+                  "bool": {}
+                }
+              ],
+              "minimum_should_match": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T12 0",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                },
+                {
+                  "bool": {}
+                }
+              ],
+              "minimum_should_match": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T13",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must": [
+                {
+                  "prefix": {
+                    "area": "71"
+                  }
+                }
+              ],
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T13 0",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must": [
+                {
+                  "prefix": {
+                    "area": "71"
+                  }
+                }
+              ],
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                }
+              ],
+              "minimum_should_match": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T14 1",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must": [
+                {
+                  "prefix": {
+                    "area": "71"
+                  }
+                }
+              ],
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                }
+              ],
+              "minimum_should_match": 1
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T15 2",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must": [
+                {
+                  "prefix": {
+                    "area": "71"
+                  }
+                }
+              ],
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                },
+                {
+                  "prefix": {
+                    "code": "42"
+                  }
+                }
+              ],
+              "minimum_should_match": 2
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T16",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must": [
+                {
+                  "bool": {}
+                }
+              ],
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T16 0",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must": [
+                {
+                  "bool": {}
+                }
+              ],
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                }
+              ],
+              "minimum_should_match": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T17 1",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must": [
+                {
+                  "bool": {}
+                }
+              ],
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                }
+              ],
+              "minimum_should_match": 1
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T18 0",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must": [],
+              "filter": [],
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                }
+              ],
+              "minimum_should_match": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T19",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "filter": [
+                {
+                  "prefix": {
+                    "area": "71"
+                  }
+                }
+              ],
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T19 0",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "filter": [
+                {
+                  "prefix": {
+                    "area": "71"
+                  }
+                }
+              ],
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                }
+              ],
+              "minimum_should_match": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T20 1",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "filter": [
+                {
+                  "prefix": {
+                    "area": "71"
+                  }
+                }
+              ],
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                }
+              ],
+              "minimum_should_match": 1
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T21",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "filter": [
+                {
+                  "bool": {}
+                }
+              ],
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T21 0",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "filter": [
+                {
+                  "bool": {}
+                }
+              ],
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                }
+              ],
+              "minimum_should_match": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T22",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must_not": [
+                {
+                  "prefix": {
+                    "area": "71"
+                  }
+                }
+              ],
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                },
+                {
+                  "prefix": {
+                    "code": "42"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T23 0",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must_not": [
+                {
+                  "prefix": {
+                    "area": "71"
+                  }
+                }
+              ],
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                },
+                {
+                  "prefix": {
+                    "code": "42"
+                  }
+                }
+              ],
+              "minimum_should_match": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T24 1",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must_not": [
+                {
+                  "prefix": {
+                    "area": "71"
+                  }
+                }
+              ],
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                },
+                {
+                  "prefix": {
+                    "code": "42"
+                  }
+                }
+              ],
+              "minimum_should_match": 1
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T25",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must_not": [
+                {
+                  "prefix": {
+                    "area": "71"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T25 0",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must_not": [
+                {
+                  "prefix": {
+                    "area": "71"
+                  }
+                }
+              ],
+              "minimum_should_match": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T26 {}",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {}
+          }
+        }
+      }
+    },
+    {
+      "name": "T26 {} 0",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "minimum_should_match": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T26 {} 1",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "minimum_should_match": 1
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T26 {} 5",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "minimum_should_match": 5
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T26 empty arrays",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must": [],
+              "filter": [],
+              "must_not": [],
+              "should": []
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T26 empty arrays 0",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must": [],
+              "filter": [],
+              "must_not": [],
+              "should": [],
+              "minimum_should_match": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T26 empty arrays 1",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must": [],
+              "filter": [],
+              "must_not": [],
+              "should": [],
+              "minimum_should_match": 1
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T26 empty arrays 5",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must": [],
+              "filter": [],
+              "must_not": [],
+              "should": [],
+              "minimum_should_match": 5
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T27 1",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "should": [
+                {
+                  "bool": {
+                    "should": [
+                      {
+                        "prefix": {
+                          "code": "41"
+                        }
+                      }
+                    ],
+                    "minimum_should_match": 0
+                  }
+                },
+                {
+                  "prefix": {
+                    "code": "42"
+                  }
+                }
+              ],
+              "minimum_should_match": 1
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T28 2",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "should": [
+                {
+                  "bool": {
+                    "should": [
+                      {
+                        "prefix": {
+                          "code": "41"
+                        }
+                      }
+                    ],
+                    "minimum_should_match": 0
+                  }
+                },
+                {
+                  "prefix": {
+                    "area": "71"
+                  }
+                }
+              ],
+              "minimum_should_match": 2
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T29",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must": [
+                {
+                  "function_score": {
+                    "query": {
+                      "bool": {
+                        "must": [
+                          {
+                            "bool": {
+                              "minimum_should_match": 1,
+                              "should": [
+                                {
+                                  "bool": {
+                                    "should": [
+                                      {
+                                        "prefix": {
+                                          "code": "41"
+                                        }
+                                      }
+                                    ],
+                                    "minimum_should_match": 0
+                                  }
+                                }
+                              ]
+                            }
+                          },
+                          {
+                            "bool": {
+                              "should": []
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T30",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must": [
+                {
+                  "function_score": {
+                    "query": {
+                      "bool": {
+                        "must": [
+                          {
+                            "bool": {
+                              "minimum_should_match": 1,
+                              "should": [
+                                {
+                                  "bool": {
+                                    "should": [
+                                      {
+                                        "prefix": {
+                                          "code": "41"
+                                        }
+                                      }
+                                    ],
+                                    "minimum_should_match": 0
+                                  }
+                                }
+                              ]
+                            }
+                          },
+                          {
+                            "bool": {
+                              "should": [
+                                {
+                                  "prefix": {
+                                    "area": "71"
+                                  }
+                                }
+                              ]
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T31",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "filter": [
+                {
+                  "bool": {
+                    "should": [
+                      {
+                        "prefix": {
+                          "code": "41"
+                        }
+                      }
+                    ],
+                    "minimum_should_match": 0
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T32",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must": [
+                {
+                  "match_all": {}
+                }
+              ],
+              "filter": [
+                {
+                  "bool": {
+                    "should": [
+                      {
+                        "prefix": {
+                          "code": "41"
+                        }
+                      }
+                    ],
+                    "minimum_should_match": 0
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T33",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must": [
+                {
+                  "match_all": {}
+                }
+              ],
+              "must_not": [
+                {
+                  "bool": {
+                    "should": [
+                      {
+                        "prefix": {
+                          "code": "41"
+                        }
+                      }
+                    ],
+                    "minimum_should_match": 0
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T34",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "function_score": {
+              "query": {
+                "match_all": {}
+              },
+              "functions": [
+                {
+                  "filter": {
+                    "bool": {
+                      "should": [
+                        {
+                          "prefix": {
+                            "code": "41"
+                          }
+                        }
+                      ],
+                      "minimum_should_match": 0
+                    }
+                  },
+                  "weight": 2
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T35 -1",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must": [
+                {
+                  "prefix": {
+                    "area": "71"
+                  }
+                }
+              ],
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                }
+              ],
+              "minimum_should_match": -1
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T35 \"0%\"",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must": [
+                {
+                  "prefix": {
+                    "area": "71"
+                  }
+                }
+              ],
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                }
+              ],
+              "minimum_should_match": "0%"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T35 \"50%\"",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must": [
+                {
+                  "prefix": {
+                    "area": "71"
+                  }
+                }
+              ],
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                }
+              ],
+              "minimum_should_match": "50%"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T36 \"25%\"",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must": [
+                {
+                  "prefix": {
+                    "area": "71"
+                  }
+                }
+              ],
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                },
+                {
+                  "prefix": {
+                    "code": "42"
+                  }
+                },
+                {
+                  "prefix": {
+                    "area": "71"
+                  }
+                }
+              ],
+              "minimum_should_match": "25%"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T5 match",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "should": [
+                {
+                  "match": {
+                    "label": "zulvex"
+                  }
+                },
+                {
+                  "match": {
+                    "label": "mordak"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T5 match 0",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "should": [
+                {
+                  "match": {
+                    "label": "zulvex"
+                  }
+                },
+                {
+                  "match": {
+                    "label": "mordak"
+                  }
+                }
+              ],
+              "minimum_should_match": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T5 term",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "should": [
+                {
+                  "term": {
+                    "zone": "north"
+                  }
+                },
+                {
+                  "term": {
+                    "zone": "south"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T5 term 0",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "should": [
+                {
+                  "term": {
+                    "zone": "north"
+                  }
+                },
+                {
+                  "term": {
+                    "zone": "south"
+                  }
+                }
+              ],
+              "minimum_should_match": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T5 match and term",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "should": [
+                {
+                  "match": {
+                    "label": "zulvex"
+                  }
+                },
+                {
+                  "term": {
+                    "zone": "north"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T5 match and term 0",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "should": [
+                {
+                  "match": {
+                    "label": "zulvex"
+                  }
+                },
+                {
+                  "term": {
+                    "zone": "north"
+                  }
+                }
+              ],
+              "minimum_should_match": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T23 match",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must_not": [
+                {
+                  "prefix": {
+                    "area": "71"
+                  }
+                }
+              ],
+              "should": [
+                {
+                  "match": {
+                    "label": "zulvex"
+                  }
+                },
+                {
+                  "match": {
+                    "label": "quistel"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T23 match 0",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must_not": [
+                {
+                  "prefix": {
+                    "area": "71"
+                  }
+                }
+              ],
+              "should": [
+                {
+                  "match": {
+                    "label": "zulvex"
+                  }
+                },
+                {
+                  "match": {
+                    "label": "quistel"
+                  }
+                }
+              ],
+              "minimum_should_match": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T23 match and term",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must_not": [
+                {
+                  "prefix": {
+                    "area": "71"
+                  }
+                }
+              ],
+              "should": [
+                {
+                  "match": {
+                    "label": "zulvex"
+                  }
+                },
+                {
+                  "term": {
+                    "zone": "north"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T23 match and term 0",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must_not": [
+                {
+                  "prefix": {
+                    "area": "71"
+                  }
+                }
+              ],
+              "should": [
+                {
+                  "match": {
+                    "label": "zulvex"
+                  }
+                },
+                {
+                  "term": {
+                    "zone": "north"
+                  }
+                }
+              ],
+              "minimum_should_match": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T29 match",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must": [
+                {
+                  "function_score": {
+                    "query": {
+                      "bool": {
+                        "must": [
+                          {
+                            "bool": {
+                              "minimum_should_match": 1,
+                              "should": [
+                                {
+                                  "bool": {
+                                    "should": [
+                                      {
+                                        "match": {
+                                          "label": "zulvex"
+                                        }
+                                      }
+                                    ],
+                                    "minimum_should_match": 0
+                                  }
+                                }
+                              ]
+                            }
+                          },
+                          {
+                            "bool": {
+                              "should": []
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T22, filter context",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "filter": [
+                {
+                  "bool": {
+                    "must_not": [
+                      {
+                        "prefix": {
+                          "area": "71"
+                        }
+                      }
+                    ],
+                    "should": [
+                      {
+                        "prefix": {
+                          "code": "41"
+                        }
+                      },
+                      {
+                        "prefix": {
+                          "code": "42"
+                        }
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T22, must_not context",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must": [
+                {
+                  "match_all": {}
+                }
+              ],
+              "must_not": [
+                {
+                  "bool": {
+                    "must_not": [
+                      {
+                        "prefix": {
+                          "area": "71"
+                        }
+                      }
+                    ],
+                    "should": [
+                      {
+                        "prefix": {
+                          "code": "41"
+                        }
+                      },
+                      {
+                        "prefix": {
+                          "code": "42"
+                        }
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T23 0, filter context",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "filter": [
+                {
+                  "bool": {
+                    "must_not": [
+                      {
+                        "prefix": {
+                          "area": "71"
+                        }
+                      }
+                    ],
+                    "should": [
+                      {
+                        "prefix": {
+                          "code": "41"
+                        }
+                      },
+                      {
+                        "prefix": {
+                          "code": "42"
+                        }
+                      }
+                    ],
+                    "minimum_should_match": 0
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T23 0, must_not context",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must": [
+                {
+                  "match_all": {}
+                }
+              ],
+              "must_not": [
+                {
+                  "bool": {
+                    "must_not": [
+                      {
+                        "prefix": {
+                          "area": "71"
+                        }
+                      }
+                    ],
+                    "should": [
+                      {
+                        "prefix": {
+                          "code": "41"
+                        }
+                      },
+                      {
+                        "prefix": {
+                          "code": "42"
+                        }
+                      }
+                    ],
+                    "minimum_should_match": 0
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T23 match 0, filter context",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "filter": [
+                {
+                  "bool": {
+                    "must_not": [
+                      {
+                        "prefix": {
+                          "area": "71"
+                        }
+                      }
+                    ],
+                    "should": [
+                      {
+                        "match": {
+                          "label": "zulvex"
+                        }
+                      },
+                      {
+                        "match": {
+                          "label": "quistel"
+                        }
+                      }
+                    ],
+                    "minimum_should_match": 0
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T23 match 0, must_not context",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must": [
+                {
+                  "match_all": {}
+                }
+              ],
+              "must_not": [
+                {
+                  "bool": {
+                    "must_not": [
+                      {
+                        "prefix": {
+                          "area": "71"
+                        }
+                      }
+                    ],
+                    "should": [
+                      {
+                        "match": {
+                          "label": "zulvex"
+                        }
+                      },
+                      {
+                        "match": {
+                          "label": "quistel"
+                        }
+                      }
+                    ],
+                    "minimum_should_match": 0
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T26 {} 5, filter context",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "filter": [
+                {
+                  "bool": {
+                    "minimum_should_match": 5
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T26 {} 5, must_not context",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must": [
+                {
+                  "match_all": {}
+                }
+              ],
+              "must_not": [
+                {
+                  "bool": {
+                    "minimum_should_match": 5
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T34, filter context",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "filter": [
+                {
+                  "function_score": {
+                    "query": {
+                      "match_all": {}
+                    },
+                    "functions": [
+                      {
+                        "filter": {
+                          "bool": {
+                            "should": [
+                              {
+                                "prefix": {
+                                  "code": "41"
+                                }
+                              }
+                            ],
+                            "minimum_should_match": 0
+                          }
+                        },
+                        "weight": 2
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T34, must_not context",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "_score": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must": [
+                {
+                  "match_all": {}
+                }
+              ],
+              "must_not": [
+                {
+                  "function_score": {
+                    "query": {
+                      "match_all": {}
+                    },
+                    "functions": [
+                      {
+                        "filter": {
+                          "bool": {
+                            "should": [
+                              {
+                                "prefix": {
+                                  "code": "41"
+                                }
+                              }
+                            ],
+                            "minimum_should_match": 0
+                          }
+                        },
+                        "weight": 2
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T2 0, sort label.raw asc",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "label.raw": "asc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                }
+              ],
+              "minimum_should_match": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T2 0, sort rank desc",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "rank": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                }
+              ],
+              "minimum_should_match": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T2 0, terms on zone",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 0,
+          "track_total_hits": true,
+          "query": {
+            "bool": {
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                }
+              ],
+              "minimum_should_match": 0
+            }
+          },
+          "aggs": {
+            "zones": {
+              "terms": {
+                "field": "zone"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T23 0, sort label.raw asc",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "label.raw": "asc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must_not": [
+                {
+                  "prefix": {
+                    "area": "71"
+                  }
+                }
+              ],
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                },
+                {
+                  "prefix": {
+                    "code": "42"
+                  }
+                }
+              ],
+              "minimum_should_match": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T23 0, sort rank desc",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "rank": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must_not": [
+                {
+                  "prefix": {
+                    "area": "71"
+                  }
+                }
+              ],
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                },
+                {
+                  "prefix": {
+                    "code": "42"
+                  }
+                }
+              ],
+              "minimum_should_match": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T23 0, terms on zone",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 0,
+          "track_total_hits": true,
+          "query": {
+            "bool": {
+              "must_not": [
+                {
+                  "prefix": {
+                    "area": "71"
+                  }
+                }
+              ],
+              "should": [
+                {
+                  "prefix": {
+                    "code": "41"
+                  }
+                },
+                {
+                  "prefix": {
+                    "code": "42"
+                  }
+                }
+              ],
+              "minimum_should_match": 0
+            }
+          },
+          "aggs": {
+            "zones": {
+              "terms": {
+                "field": "zone"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T29, sort label.raw asc",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "label.raw": "asc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must": [
+                {
+                  "function_score": {
+                    "query": {
+                      "bool": {
+                        "must": [
+                          {
+                            "bool": {
+                              "minimum_should_match": 1,
+                              "should": [
+                                {
+                                  "bool": {
+                                    "should": [
+                                      {
+                                        "prefix": {
+                                          "code": "41"
+                                        }
+                                      }
+                                    ],
+                                    "minimum_should_match": 0
+                                  }
+                                }
+                              ]
+                            }
+                          },
+                          {
+                            "bool": {
+                              "should": []
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T29, sort rank desc",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "rank": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must": [
+                {
+                  "function_score": {
+                    "query": {
+                      "bool": {
+                        "must": [
+                          {
+                            "bool": {
+                              "minimum_should_match": 1,
+                              "should": [
+                                {
+                                  "bool": {
+                                    "should": [
+                                      {
+                                        "prefix": {
+                                          "code": "41"
+                                        }
+                                      }
+                                    ],
+                                    "minimum_should_match": 0
+                                  }
+                                }
+                              ]
+                            }
+                          },
+                          {
+                            "bool": {
+                              "should": []
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T29, terms on zone",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 0,
+          "track_total_hits": true,
+          "query": {
+            "bool": {
+              "must": [
+                {
+                  "function_score": {
+                    "query": {
+                      "bool": {
+                        "must": [
+                          {
+                            "bool": {
+                              "minimum_should_match": 1,
+                              "should": [
+                                {
+                                  "bool": {
+                                    "should": [
+                                      {
+                                        "prefix": {
+                                          "code": "41"
+                                        }
+                                      }
+                                    ],
+                                    "minimum_should_match": 0
+                                  }
+                                }
+                              ]
+                            }
+                          },
+                          {
+                            "bool": {
+                              "should": []
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "aggs": {
+            "zones": {
+              "terms": {
+                "field": "zone"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T30, sort label.raw asc",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "label.raw": "asc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must": [
+                {
+                  "function_score": {
+                    "query": {
+                      "bool": {
+                        "must": [
+                          {
+                            "bool": {
+                              "minimum_should_match": 1,
+                              "should": [
+                                {
+                                  "bool": {
+                                    "should": [
+                                      {
+                                        "prefix": {
+                                          "code": "41"
+                                        }
+                                      }
+                                    ],
+                                    "minimum_should_match": 0
+                                  }
+                                }
+                              ]
+                            }
+                          },
+                          {
+                            "bool": {
+                              "should": [
+                                {
+                                  "prefix": {
+                                    "area": "71"
+                                  }
+                                }
+                              ]
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T30, sort rank desc",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 10,
+          "track_total_hits": true,
+          "sort": [
+            {
+              "rank": "desc"
+            }
+          ],
+          "query": {
+            "bool": {
+              "must": [
+                {
+                  "function_score": {
+                    "query": {
+                      "bool": {
+                        "must": [
+                          {
+                            "bool": {
+                              "minimum_should_match": 1,
+                              "should": [
+                                {
+                                  "bool": {
+                                    "should": [
+                                      {
+                                        "prefix": {
+                                          "code": "41"
+                                        }
+                                      }
+                                    ],
+                                    "minimum_should_match": 0
+                                  }
+                                }
+                              ]
+                            }
+                          },
+                          {
+                            "bool": {
+                              "should": [
+                                {
+                                  "prefix": {
+                                    "area": "71"
+                                  }
+                                }
+                              ]
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "T30, terms on zone",
+      "request": {
+        "method": "POST",
+        "path": "/deces/_search",
+        "body": {
+          "size": 0,
+          "track_total_hits": true,
+          "query": {
+            "bool": {
+              "must": [
+                {
+                  "function_score": {
+                    "query": {
+                      "bool": {
+                        "must": [
+                          {
+                            "bool": {
+                              "minimum_should_match": 1,
+                              "should": [
+                                {
+                                  "bool": {
+                                    "should": [
+                                      {
+                                        "prefix": {
+                                          "code": "41"
+                                        }
+                                      }
+                                    ],
+                                    "minimum_should_match": 0
+                                  }
+                                }
+                              ]
+                            }
+                          },
+                          {
+                            "bool": {
+                              "should": [
+                                {
+                                  "prefix": {
+                                    "area": "71"
+                                  }
+                                }
+                              ]
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "aggs": {
+            "zones": {
+              "terms": {
+                "field": "zone"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "msearch T2 T23 T29 T30",
+      "request": {
+        "method": "POST",
+        "path": "/_msearch",
+        "body_ndjson": [
+          {
+            "index": "deces"
+          },
+          {
+            "size": 10,
+            "track_total_hits": true,
+            "sort": [
+              {
+                "_score": "desc"
+              }
+            ],
+            "query": {
+              "bool": {
+                "should": [
+                  {
+                    "prefix": {
+                      "code": "41"
+                    }
+                  }
+                ],
+                "minimum_should_match": 0
+              }
+            }
+          },
+          {
+            "index": "deces"
+          },
+          {
+            "size": 10,
+            "track_total_hits": true,
+            "sort": [
+              {
+                "_score": "desc"
+              }
+            ],
+            "query": {
+              "bool": {
+                "must_not": [
+                  {
+                    "prefix": {
+                      "area": "71"
+                    }
+                  }
+                ],
+                "should": [
+                  {
+                    "prefix": {
+                      "code": "41"
+                    }
+                  },
+                  {
+                    "prefix": {
+                      "code": "42"
+                    }
+                  }
+                ],
+                "minimum_should_match": 0
+              }
+            }
+          },
+          {
+            "index": "deces"
+          },
+          {
+            "size": 10,
+            "track_total_hits": true,
+            "sort": [
+              {
+                "_score": "desc"
+              }
+            ],
+            "query": {
+              "bool": {
+                "must": [
+                  {
+                    "function_score": {
+                      "query": {
+                        "bool": {
+                          "must": [
+                            {
+                              "bool": {
+                                "minimum_should_match": 1,
+                                "should": [
+                                  {
+                                    "bool": {
+                                      "should": [
+                                        {
+                                          "prefix": {
+                                            "code": "41"
+                                          }
+                                        }
+                                      ],
+                                      "minimum_should_match": 0
+                                    }
+                                  }
+                                ]
+                              }
+                            },
+                            {
+                              "bool": {
+                                "should": []
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "index": "deces"
+          },
+          {
+            "size": 10,
+            "track_total_hits": true,
+            "sort": [
+              {
+                "_score": "desc"
+              }
+            ],
+            "query": {
+              "bool": {
+                "must": [
+                  {
+                    "function_score": {
+                      "query": {
+                        "bool": {
+                          "must": [
+                            {
+                              "bool": {
+                                "minimum_should_match": 1,
+                                "should": [
+                                  {
+                                    "bool": {
+                                      "should": [
+                                        {
+                                          "prefix": {
+                                            "code": "41"
+                                          }
+                                        }
+                                      ],
+                                      "minimum_should_match": 0
+                                    }
+                                  }
+                                ]
+                              }
+                            },
+                            {
+                              "bool": {
+                                "should": [
+                                  {
+                                    "prefix": {
+                                      "area": "71"
+                                    }
+                                  }
+                                ]
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,38 @@
+{
+  "settings": {
+    "number_of_shards": 1,
+    "number_of_replicas": 0
+  },
+  "mappings": {
+    "properties": {
+      "label": {
+        "type": "text",
+        "fields": {
+          "raw": {
+            "type": "keyword"
+          }
+        }
+      },
+      "code": {
+        "type": "text",
+        "index_prefixes": {
+          "min_chars": 2,
+          "max_chars": 5
+        }
+      },
+      "area": {
+        "type": "text",
+        "index_prefixes": {
+          "min_chars": 2,
+          "max_chars": 5
+        }
+      },
+      "zone": {
+        "type": "keyword"
+      },
+      "rank": {
+        "type": "integer"
+      }
+    }
+  }
+}
