@@ -10,7 +10,9 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::time::Instant;
 use surch_index::document_index::{SubfieldValuesSnapshot, TermFrequencyCursor};
-use surch_index::mapping::{exceeds_ignore_above, FieldType, IndexMapping, ResolvedAnalyzer};
+use surch_index::mapping::{
+    exceeds_ignore_above, FieldMapping, FieldType, IndexMapping, ResolvedAnalyzer,
+};
 use surch_index::postings::{
     for_each_common_doc, BlockMeta, PostingsDecodeWork, PostingsReadError, BLOCK_SIZE,
 };
@@ -1638,9 +1640,21 @@ fn posting_candidates_inner(
             // values), but its dictionary is small (one term per distinct
             // day): evaluate the `_source` predicate once per term rather
             // than once per document of the index.
+            // P1-3 (6th cross-review of 710c89b): under a name collision —
+            // a literal `date` field that is also the write path of a
+            // declared sub-field (`p.raw` beside `p.fields.raw`) — the
+            // postings of `field` are the UNION of both writings, so a
+            // term rebuilt by the shortcut need not be a value of the
+            // literal date field at all (the keyword sub-field's `""`
+            // term passed the lexical fallback). The shortcut's
+            // certificate is void there: decline it and let the
+            // `_source` predicate (the literal reading `_count`
+            // applies) answer. Without a collision the shortcut
+            // serves exactly as before.
             if mapping
                 .field(field)
                 .is_some_and(|mapped| mapped.field_type == FieldType::Date)
+                && subfield_readings(mapping, field).is_empty()
             {
                 let ids = state
                     .documents_for_date_values_checked(
@@ -14805,6 +14819,33 @@ fn index_terms_for_value(mapping: &IndexMapping, field: &str, value: &str) -> Ve
     mapping.index_terms(field, value)
 }
 
+/// Every sub-field reading of `field`: the `(parent, sub-mapping)`
+/// pairs where a declared parent field carries a sub-field whose
+/// write path `{parent}.{sub}` is exactly `field`. A sub-field NAME
+/// may itself contain dots (`p` with sub-field `a.raw` writes under
+/// `p.a.raw`), so every dot of `field` is tried as the split point —
+/// the mirror of the indexer's `format!("{field}.{sub_name}")`
+/// fan-out (`analyze_document`). Splitting at the last dot only
+/// missed every dotted sub-field name (6th cross-review P1-1).
+fn subfield_readings<'m, 'f>(
+    mapping: &'m IndexMapping,
+    field: &'f str,
+) -> Vec<(&'f str, &'m FieldMapping)> {
+    let mut readings = Vec::new();
+    for (index, _) in field.match_indices('.') {
+        let (parent, sub) = field.split_at(index);
+        let sub = &sub[1..];
+        if let Some(sub_mapping) = mapping
+            .field(parent)
+            .and_then(|parent| parent.subfields().find(|(name, _)| *name == sub))
+            .map(|(_, sub_mapping)| sub_mapping)
+        {
+            readings.push((parent, sub_mapping));
+        }
+    }
+    readings
+}
+
 /// Every index-time term of `field` for `source`, over all scalar values
 /// (arrays flattened, each value analysed on its own as the indexer does)
 /// — what the postings of that document hold for the field. A sub-field
@@ -14824,6 +14865,25 @@ fn index_terms_for_value(mapping: &IndexMapping, field: &str, value: &str) -> Ve
 /// missed every parent-keyed document (`_search=1`, `_count=0` on
 /// `{"p":[[{}]]}` under an erasing sub-field normalizer).
 fn index_terms_for_source(source: &Value, field: &str, mapping: &IndexMapping) -> Vec<String> {
+    // P1-2 (6th cross-review of 710c89b): a document the analysis
+    // refuses wholesale — an indexed field name that trims empty,
+    // `analyze_document`'s `EmptyFieldName` pre-check — carries NO
+    // posting on any field, however its retained `_source` reads.
+    // Synthesizing terms for it here counted it in `_count` where
+    // `_search` (postings) never finds it. Mirror the refusal: the
+    // exact `indexed_fields_for_document` field list the indexer
+    // checks (a null-valued empty key yields no indexed field and
+    // does not trigger it), consulted only when a suspicious
+    // top-level key is present at all.
+    if source
+        .as_object()
+        .is_some_and(|object| object.keys().any(|name| name.trim().is_empty()))
+        && crate::state::indexed_fields_for_document(source, mapping)
+            .iter()
+            .any(|(name, _)| name.trim().is_empty())
+    {
+        return Vec::new();
+    }
     // Mirror the indexer's `scalar_values` (`state.rs`): an object on
     // a mapped field is indexed under its JSON serialization, so the
     // predicate must analyse that same serialized form — not drop
@@ -14887,18 +14947,13 @@ fn index_terms_for_source(source: &Value, field: &str, mapping: &IndexMapping) -
 
     let mut terms = Vec::new();
 
-    // Sub-field reading: `parent.sub` reads the parent key with the
-    // sub-field mapping's own chain (`subfield_terms`), regardless of
-    // a literal field of the same name.
-    let subfield = field.rsplit_once('.').and_then(|(parent, sub)| {
-        let parent_mapping = mapping.field(parent)?;
-        let sub_mapping = parent_mapping
-            .subfields()
-            .find(|(name, _)| *name == sub)
-            .map(|(_, sub_mapping)| sub_mapping)?;
-        Some((parent, sub_mapping))
-    });
-    if let Some((parent, sub_mapping)) = subfield {
+    // Sub-field readings: each `parent.sub` reads the parent key
+    // with the sub-field mapping's own chain (`subfield_terms`),
+    // regardless of a literal field of the same name. Every split
+    // point is tried (`subfield_readings`), so a sub-field whose
+    // NAME contains a dot resolves like the indexer writes it.
+    let readings = subfield_readings(mapping, field);
+    for &(parent, sub_mapping) in &readings {
         terms.extend(terms_for_reading(
             source,
             parent,
@@ -14918,7 +14973,7 @@ fn index_terms_for_source(source: &Value, field: &str, mapping: &IndexMapping) -
     // Literal/plain reading: the field's own key with its mapped
     // chain. Evaluated when no sub-field reading exists, and also
     // under a name collision, where the postings hold both writings.
-    if subfield.is_none() || mapping.field(field).is_some() {
+    if readings.is_empty() || mapping.field(field).is_some() {
         terms.extend(terms_for_reading(
             source,
             field,
