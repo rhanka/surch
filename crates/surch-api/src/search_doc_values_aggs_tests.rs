@@ -3,8 +3,10 @@
 //!
 //! Every page is compared byte for byte (`took` at 0) with the general path,
 //! on one and on several segments, from the first page to the empty one. The
-//! work of each page is counted: values ranked, whole columns read, layouts of
-//! the per-document ordinals.
+//! work of each page is counted (O3-b.0): candidate documents, whole columns
+//! read and codes scanned, values examined and ranked by `source_keys`,
+//! documents examined by the bounded-page loop, layouts of the per-document
+//! ordinals, and the duration of each phase.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,11 +17,15 @@ use surch_index::mapping::IndexMapping;
 use super::super::l1c_tests::{serialized, INDEX};
 use super::super::{parse_search_request, run_search};
 use super::{
-    set_doc_values_aggs_override_for_test, take_doc_ordinal_layouts_for_test,
-    take_doc_values_aggs_served_for_test, take_ranked_values_for_test, DOC_VALUES_MIN_MATCHED,
+    set_doc_values_aggs_override_for_test, take_candidate_docs_for_test,
+    take_composite_doc_loop_docs_for_test, take_doc_ordinal_layouts_for_test,
+    take_doc_values_aggs_served_for_test, take_phase_ns_for_test, take_ranked_values_for_test,
+    take_source_keys_values_for_test, DOC_VALUES_MIN_MATCHED,
 };
 use crate::es_json::parse_es_date_days;
-use crate::state::{AppState, DocumentWriteOperation, DocumentWriteResult};
+use crate::state::{
+    take_subfield_codes_scanned_for_test, AppState, DocumentWriteOperation, DocumentWriteResult,
+};
 use crate::test_scratch::Scratch;
 
 const DECES_DEFINITION: &str =
@@ -75,6 +81,19 @@ impl Source {
         };
         texts.filter(has_key).collect()
     }
+
+    /// The distinct values of `docs` for this source, unfiltered: the walk
+    /// interns every distinct value of a touched segment, parsable or not,
+    /// and `source_keys` examines each of them.
+    fn all_values<'d>(self, docs: impl Iterator<Item = &'d Value>) -> BTreeSet<String> {
+        let field = self.field().trim_end_matches(".raw");
+        docs.filter_map(|doc| match &doc[field] {
+            Value::String(text) => Some(text.to_lowercase()),
+            Value::Number(number) => Some(number.to_string()),
+            _ => None,
+        })
+        .collect()
+    }
 }
 
 /// Seven documents out of eight are matched. They share five last names and
@@ -108,20 +127,72 @@ fn is_matched(doc: &Value) -> bool {
     doc["SEXE"] == "F"
 }
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default)]
 struct Work {
     ranked: u64,
     whole_column_reads: u64,
     /// `(dense, compact)`.
     layouts: (u64, u64),
+    /// O3-b.0: codes scanned by the large matched-set column walk.
+    codes_scanned: u64,
+    /// O3-b.0: live candidate documents before `min_score` filtering.
+    candidate_docs: u64,
+    /// O3-b.0: values examined by `source_keys`, ranked or not.
+    source_keys_values: u64,
+    /// O3-b.0: documents examined by the bounded-page loop.
+    composite_doc_loop_docs: u64,
+    /// O3-b.0 phase durations in nanoseconds (excluded from equality:
+    /// counters must match exactly, clock readings cannot).
+    candidates_ns: u128,
+    walk_ns: u128,
+    source_keys_ns: u128,
+    doc_loop_ns: u128,
+}
+
+impl PartialEq for Work {
+    fn eq(&self, other: &Self) -> bool {
+        self.ranked == other.ranked
+            && self.whole_column_reads == other.whole_column_reads
+            && self.layouts == other.layouts
+            && self.codes_scanned == other.codes_scanned
+            && self.candidate_docs == other.candidate_docs
+            && self.source_keys_values == other.source_keys_values
+            && self.composite_doc_loop_docs == other.composite_doc_loop_docs
+    }
 }
 
 fn take_work() -> Work {
+    let (candidates_ns, walk_ns, source_keys_ns, doc_loop_ns) = take_phase_ns_for_test();
     Work {
         ranked: take_ranked_values_for_test(),
         whole_column_reads: take_subfield_whole_column_reads_for_test(),
         layouts: take_doc_ordinal_layouts_for_test(),
+        codes_scanned: take_subfield_codes_scanned_for_test(),
+        candidate_docs: take_candidate_docs_for_test(),
+        source_keys_values: take_source_keys_values_for_test(),
+        composite_doc_loop_docs: take_composite_doc_loop_docs_for_test(),
+        candidates_ns,
+        walk_ns,
+        source_keys_ns,
+        doc_loop_ns,
     }
+}
+
+/// Phase durations are clock readings: `Work` equality compares the
+/// counters exactly and leaves them out; `check_work` asserts them
+/// separately.
+#[test]
+fn work_equality_excludes_phase_durations() {
+    let mut timed = Work {
+        candidates_ns: 1,
+        walk_ns: 2,
+        source_keys_ns: 3,
+        doc_loop_ns: 4,
+        ..Default::default()
+    };
+    assert_eq!(timed, Work::default());
+    timed.ranked = 1;
+    assert_ne!(timed, Work::default());
 }
 
 /// An index written on disk, closed and reopened.
@@ -224,20 +295,59 @@ impl Fixture {
     /// The work of one page of a composite over `sources`.
     fn check_work(&self, work: &Work, sources: &[Source]) {
         assert!(self.matched().count() as u64 > DOC_VALUES_MIN_MATCHED);
-        let (mut distinct, mut matched, mut columns) = (0, 0, 0);
+        let matched_docs = self.matched().count() as u64;
+        let (mut distinct, mut matched, mut columns, mut distinct_raw) = (0, 0, 0, 0);
         for source in sources {
             distinct += source.values(self.docs.iter()).len();
+            distinct_raw += source.all_values(self.docs.iter()).len();
             matched += source.values(self.matched()).len();
             columns += usize::from(source.field().contains('.'));
         }
         assert!(matched < distinct, "{matched} of {distinct}");
         let ranked = matched;
+        // Codes scanned on every sub-field column: `SubfieldColumn::set`
+        // grows `codes` only to the highest local doc id carrying a
+        // value, so a segment contributes one code per doc up to its
+        // last doc with one — trailing docs without the field (absent
+        // or null) add no code. Segments are the chunks `Fixture::new`
+        // wrote; deleted docs keep their codes.
+        let segment_len = self.docs.len().div_ceil(self.segments);
+        let mut codes_scanned = 0_u64;
+        for source in sources {
+            if !source.field().contains('.') {
+                continue;
+            }
+            let field = source.field().trim_end_matches(".raw");
+            for segment in self.docs.chunks(segment_len) {
+                let carrying = segment
+                    .iter()
+                    .rposition(|doc| matches!(&doc[field], Value::String(_) | Value::Number(_)));
+                codes_scanned += carrying.map_or(0, |last| last + 1) as u64;
+            }
+        }
         let expected = Work {
             ranked: ranked as u64,
             whole_column_reads: (columns * self.segments) as u64,
             layouts: (sources.len() as u64, 0),
+            codes_scanned,
+            candidate_docs: matched_docs,
+            // Every distinct value of a touched segment is examined,
+            // including those no matched document carries.
+            source_keys_values: distinct_raw as u64,
+            composite_doc_loop_docs: matched_docs,
+            candidates_ns: 0,
+            walk_ns: 0,
+            source_keys_ns: 0,
+            doc_loop_ns: 0,
         };
         assert_eq!(*work, expected);
+        assert!(
+            work.candidates_ns > 0
+                && work.walk_ns > 0
+                && work.source_keys_ns > 0
+                && work.doc_loop_ns > 0,
+            "{work:?}"
+        );
     }
 
     /// The buckets of every page after `after`, up to the empty one. `aggs`
@@ -525,6 +635,50 @@ fn composite_cardinality_and_terms_on_one_field_in_both_orders() {
     }
 }
 
+/// The sources of the measurement report, in request order.
+const MEASUREMENT_SOURCES: &[Source] = &[
+    Source::Terms("lastName", "NOM.raw"),
+    Source::Terms("firstName", "PRENOM.raw"),
+];
+
+/// The 3 400 documents of the measurement report: 3 000 matched on
+/// `DEPARTEMENT_NAISSANCE` `"75"`, 400 others.
+fn measurement_docs() -> Vec<Value> {
+    let person = |n: usize| {
+        let matched = n < 3_000;
+        let rare = format!("Rare{n}");
+        json!({
+            "UID": format!("r{n:05}"),
+            "SEXE": if matched { "F" } else { "M" },
+            "DEPARTEMENT_NAISSANCE": if matched { "75" } else { "69" },
+            "NOM": if n.is_multiple_of(2) { "Common" } else { rare.as_str() },
+            "PRENOM": format!("First{}", n % 17),
+        })
+    };
+    (0..3_400).map(person).collect()
+}
+
+/// One request of the measurement report: 1 000 buckets over the
+/// measurement sources, with the two cardinality aggregations on
+/// the first page only.
+fn measurement_body(departement: &str, after: Option<&Value>) -> Value {
+    let mut aggs = json!({"bucketResults": composite(MEASUREMENT_SOURCES, 1_000, after)});
+    if after.is_none() {
+        aggs["lastName_count"] = json!({"cardinality": {"field": "NOM.raw"}});
+        aggs["firstName_count"] = json!({"cardinality": {"field": "PRENOM.raw"}});
+    }
+    let matched = json!({"match": {"DEPARTEMENT_NAISSANCE": departement}});
+    let scored = json!({"function_score": {"query": {"bool": {"must": [matched]}}}});
+    json!({
+        "min_score": 0,
+        "track_total_hits": true,
+        "aggs": aggs,
+        "query": {"bool": {"must": [scored]}},
+        "sort": [{"_score": "desc"}],
+        "size": 0,
+    })
+}
+
 /// The three pages and the negative request of `spec/F17_MEASUREMENT_RESULTS.md`,
 /// over the same matched documents and 400 others instead of 1 997 000. An
 /// answer depends on the matched documents only, so the bytes are the ones of
@@ -539,46 +693,14 @@ fn answers_of_the_measurement_report() {
         "b9c8f9f5328c9ba9f20b5f8774ae8187f331082f3122ca16a08522f0af596667",
     ];
     const NEGATIVE: &str = "3763631076c76f7d26c0b9719dce8045b2f2384b5cb3fe9401bf435da55e9404";
-    const SOURCES: &[Source] = &[
-        Source::Terms("lastName", "NOM.raw"),
-        Source::Terms("firstName", "PRENOM.raw"),
-    ];
-    let person = |n: usize| {
-        let matched = n < 3_000;
-        let rare = format!("Rare{n}");
-        json!({
-            "UID": format!("r{n:05}"),
-            "SEXE": if matched { "F" } else { "M" },
-            "DEPARTEMENT_NAISSANCE": if matched { "75" } else { "69" },
-            "NOM": if n.is_multiple_of(2) { "Common" } else { rare.as_str() },
-            "PRENOM": format!("First{}", n % 17),
-        })
-    };
-    let docs: Vec<Value> = (0..3_400).map(person).collect();
-    let body = |departement: &str, after: Option<&Value>| {
-        let mut aggs = json!({"bucketResults": composite(SOURCES, 1_000, after)});
-        if after.is_none() {
-            aggs["lastName_count"] = json!({"cardinality": {"field": "NOM.raw"}});
-            aggs["firstName_count"] = json!({"cardinality": {"field": "PRENOM.raw"}});
-        }
-        let matched = json!({"match": {"DEPARTEMENT_NAISSANCE": departement}});
-        let scored = json!({"function_score": {"query": {"bool": {"must": [matched]}}}});
-        json!({
-            "min_score": 0,
-            "track_total_hits": true,
-            "aggs": aggs,
-            "query": {"bool": {"must": [scored]}},
-            "sort": [{"_score": "desc"}],
-            "size": 0,
-        })
-    };
+    let docs = measurement_docs();
     let hash = |answer: &str| blake3::hash(answer.as_bytes()).to_hex().to_string();
     for segments in [1, 4] {
         let fixture = Fixture::new(&docs, segments);
         let mut after: Option<Value> = None;
         for (expected, size) in PAGES.into_iter().zip([1_000, 517, 0]) {
-            let (answer, work) = fixture.answer(&body("75", after.as_ref()));
-            fixture.check_work(&work, SOURCES);
+            let (answer, work) = fixture.answer(&measurement_body("75", after.as_ref()));
+            fixture.check_work(&work, MEASUREMENT_SOURCES);
             let parsed: Value = serde_json::from_str(&answer).expect("json");
             let page = &parsed["aggregations"]["bucketResults"];
             assert_eq!(page["buckets"].as_array().map(Vec::len), Some(size));
@@ -586,8 +708,57 @@ fn answers_of_the_measurement_report() {
             after = page.get("after_key").cloned();
         }
         assert_eq!(after, None);
-        let (answer, work) = fixture.answer(&body("00", None));
+        let (answer, work) = fixture.answer(&measurement_body("00", None));
         assert_eq!(hash(&answer), NEGATIVE, "{answer}");
         assert_eq!(work, Work::default());
+    }
+}
+
+/// O3-b.0.1 measurement harness (D5 campaign): prints, without
+/// redefining any expectation, the `Work` counters of the three
+/// pages of `answers_of_the_measurement_report` on their two
+/// segment variants (1 and 4). The only assertions are the ones
+/// `Fixture::answer` and `Fixture::check_work` already make on
+/// those pages; this test adds output, not a contract.
+///
+/// Run it (ignored by default). The counters are `#[cfg(test)]`
+/// thread-locals drained on the test thread, so this single
+/// filtered test measures its own thread only; `--test-threads=1`
+/// additionally keeps the `*_ns` durations free of contention
+/// with tests running in parallel:
+///
+/// `cargo test -p surch-api prints_o3b0_work_counters_for_measurement_report -- --ignored --nocapture --test-threads=1`
+///
+/// One `O3B0MEASURE` line per page is printed to stderr; parse
+/// those lines, not the test output around them.
+#[test]
+#[ignore = "O3-b.0.1 measurement harness (run with --ignored --nocapture)"]
+fn prints_o3b0_work_counters_for_measurement_report() {
+    let docs = measurement_docs();
+    for segments in [1, 4] {
+        let fixture = Fixture::new(&docs, segments);
+        let mut after: Option<Value> = None;
+        for page in 1..=3 {
+            let (answer, work) = fixture.answer(&measurement_body("75", after.as_ref()));
+            fixture.check_work(&work, MEASUREMENT_SOURCES);
+            eprintln!(
+                "O3B0MEASURE page={page} segments={segments} ranked={} whole_column_reads={} layouts_dense={} layouts_compact={} codes_scanned={} candidate_docs={} source_keys_values={} composite_doc_loop_docs={} candidates_ns={} walk_ns={} source_keys_ns={} doc_loop_ns={}",
+                work.ranked,
+                work.whole_column_reads,
+                work.layouts.0,
+                work.layouts.1,
+                work.codes_scanned,
+                work.candidate_docs,
+                work.source_keys_values,
+                work.composite_doc_loop_docs,
+                work.candidates_ns,
+                work.walk_ns,
+                work.source_keys_ns,
+                work.doc_loop_ns,
+            );
+            let parsed: Value = serde_json::from_str(&answer).expect("json");
+            let page_body = &parsed["aggregations"]["bucketResults"];
+            after = page_body.get("after_key").cloned();
+        }
     }
 }
