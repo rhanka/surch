@@ -14460,7 +14460,7 @@ pub fn multi_match_matches(
         .any(|field| field_matches(source, field, query, operator))
 }
 
-fn multi_match_matches_with_mapping(
+pub fn multi_match_matches_with_mapping(
     source: &Value,
     fields: &[String],
     query: &str,
@@ -14840,7 +14840,11 @@ fn index_terms_for_source(source: &Value, field: &str, mapping: &IndexMapping) -
             // certificate keeps refusing the empty column value.
             terms.push(String::new());
         } else {
-            terms.extend(value_terms);
+            // An empty term produced by tokenization (a `trim` normalizer
+            // on `" "` yields `[""]`) is never indexed — the indexer
+            // skips it — so it must not survive here either: only the
+            // synthesized keyword-empty term above may contribute `""`.
+            terms.extend(value_terms.into_iter().filter(|term| !term.is_empty()));
         }
     }
     terms

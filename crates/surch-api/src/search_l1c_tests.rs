@@ -4412,6 +4412,224 @@ async fn f16_empty_keyword_range_search_and_count_agree() {
     }
 }
 
+async fn f16_router_totals(router: &axum::Router, index: &str, query: &Value) -> (u64, u64) {
+    let search = send(
+        router,
+        Method::POST,
+        &format!("/{index}/_search"),
+        json!({"query": query, "track_total_hits": true, "size": 10}).to_string(),
+    )
+    .await;
+    let search_total = search["hits"]["total"]["value"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("search total in {search}"));
+    let count = send(
+        router,
+        Method::POST,
+        &format!("/{index}/_count"),
+        json!({"query": query}).to_string(),
+    )
+    .await;
+    let count_total = count["count"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("count total in {count}"));
+    (search_total, count_total)
+}
+
+#[tokio::test]
+async fn f16_historical_segment_range_search_and_count_agree() {
+    // P1 (re-review of 5e5df91): a segment persisted before postings
+    // completion carries no `""` posting for `{"kw":""}`, so the FST
+    // range walk of `_search` missed the document while the `_source`
+    // predicate behind `_count` synthesized it. The reopened historical
+    // segment must agree with a fresh one — alone, and beside a fresh
+    // segment in a mixed index. The fixture segment is genuinely legacy:
+    // persisted at format v1 with the `""` postings stripped (see
+    // `write_legacy_segment_for_test`), swapped into a real data
+    // directory, then reopened through the production path.
+    let definition = json!({
+        "settings": {},
+        "mappings": {"properties": {
+            "kw": {"type": "keyword"},
+            "city": {"type": "text", "fields": {"raw": {"type": "keyword"}}}
+        }}
+    });
+    let mapping = surch_index::mapping::IndexMapping::from_properties_value(
+        &definition["mappings"]["properties"],
+    )
+    .expect("fixture mapping parses");
+    let empty_fields = |kw: &str, city: &str| {
+        vec![
+            ("kw".to_owned(), kw.to_owned()),
+            ("city".to_owned(), city.to_owned()),
+        ]
+    };
+    for mixed in [false, true] {
+        let root =
+            crate::test_scratch::Scratch::new(if mixed { "l1c-hist-mixed" } else { "l1c-hist" });
+        {
+            let state = AppState::open_with_data_dir(&root).expect("data dir");
+            let router = app_router_with_state(AppRouterState {
+                app: state.clone(),
+                ..Default::default()
+            });
+            let created = send(&router, Method::PUT, "/hist", definition.to_string()).await;
+            assert_eq!(created["acknowledged"], true, "PUT /hist: {created}");
+            state.set_merge_fanin_override("hist", 0);
+            if mixed {
+                state.set_flush_budget_bytes_override("hist", Some(1));
+            }
+            let bulk = |ndjson: String| {
+                let router = router.clone();
+                async move { send(&router, Method::POST, "/hist/_bulk", ndjson).await }
+            };
+            let first = if mixed {
+                "{\"index\":{\"_id\":\"0\"}}\n{\"kw\":\"\",\"city\":\"\"}\n".to_owned()
+            } else {
+                concat!(
+                    "{\"index\":{\"_id\":\"0\"}}\n{\"kw\":\"\",\"city\":\"\"}\n",
+                    "{\"index\":{\"_id\":\"1\"}}\n{\"kw\":\"F\",\"city\":\"Aubelune\"}\n",
+                )
+                .to_owned()
+            };
+            assert_eq!(bulk(first).await["errors"], false);
+            if mixed {
+                let second = "{\"index\":{\"_id\":\"1\"}}\n{\"kw\":\"\",\"city\":\"\"}\n";
+                assert_eq!(bulk(second.to_owned()).await["errors"], false);
+            }
+            send(&router, Method::POST, "/hist/_refresh", String::new()).await;
+        }
+        let dir = root
+            .join("indices")
+            .join(crate::persist::encode_index_dir_name("hist"));
+        let mut manifest = crate::persist::IndexManifest::read(&dir).expect("manifest");
+        // Sealed segment(s) plus the empty active segment a `_refresh`
+        // leaves behind; only sealed segments carry documents.
+        assert!(
+            manifest.segments.len() >= if mixed { 2 } else { 1 },
+            "fixture segment count (mixed={mixed}): {:?}",
+            manifest.segments.len()
+        );
+        let legacy_docs = if mixed {
+            vec![(0, empty_fields("", ""))]
+        } else {
+            vec![
+                (0, empty_fields("", "")),
+                (1, empty_fields("F", "Aubelune")),
+            ]
+        };
+        let file_id: u64 = manifest.segments[0]
+            .meta
+            .name
+            .trim_start_matches("seg-")
+            .trim_end_matches(".seg")
+            .parse()
+            .expect("segment file id parses");
+        manifest.segments[0] = surch_index::document_index::write_legacy_segment_for_test(
+            &dir,
+            file_id,
+            &mapping,
+            &legacy_docs,
+        )
+        .expect("legacy segment writes");
+        manifest.write(&dir).expect("manifest rewritten");
+        let state = AppState::open_with_data_dir(&root).expect("data dir reopens");
+        let router = app_router_with_state(AppRouterState {
+            app: state.clone(),
+            ..Default::default()
+        });
+        let expected = if mixed { 2 } else { 1 };
+        for field in ["kw", "city.raw"] {
+            let range = json!({"range": {field: {"gte": "", "lte": ""}}});
+            let (search_total, count_total) = f16_router_totals(&router, "hist", &range).await;
+            eprintln!(
+                "mixed={mixed} {field}: _search={search_total} _count={count_total} \
+                 expected={expected}"
+            );
+            assert_eq!(
+                search_total, expected,
+                "mixed={mixed} {field}: _search total"
+            );
+            assert_eq!(
+                count_total, expected,
+                "mixed={mixed} {field}: _count must agree with _search"
+            );
+        }
+        drop(state);
+        drop(router);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+async fn f16_trim_index(docs: &[(String, Value)]) -> axum::Router {
+    let state = AppState::default();
+    let router = app_router_with_state(AppRouterState {
+        app: state.clone(),
+        ..Default::default()
+    });
+    let definition = json!({
+        "settings": {"analysis": {"normalizer": {"trimmed": {"filter": ["trim"]}}}},
+        "mappings": {"properties": {"kw": {"type": "keyword", "normalizer": "trimmed"}}}
+    });
+    let created = send(&router, Method::PUT, "/trimidx", definition.to_string()).await;
+    assert_eq!(created["acknowledged"], true, "PUT /trimidx: {created}");
+    let mut ndjson = String::new();
+    for (id, source) in docs {
+        ndjson.push_str(&format!("{{\"index\":{{\"_id\":\"{id}\"}}}}\n{source}\n"));
+    }
+    let body = send(&router, Method::POST, "/trimidx/_bulk", ndjson).await;
+    assert_eq!(body["errors"], false, "bulk failed: {body:?}");
+    send(&router, Method::POST, "/trimidx/_refresh", String::new()).await;
+    router
+}
+
+#[tokio::test]
+async fn f16_trim_multi_match_search_and_count_agree() {
+    // P1 (re-review of 5e5df91): with a `trim` normalizer the query `" "`
+    // analyses to the token `""`, which `_search` finds through the
+    // synthesized posting of `{"kw":""}` while `_count` scored the
+    // unmapped predicate (`split_whitespace` yields no token). Both must
+    // count exactly the empty document — not the `" "` document, whose
+    // analysis `[""]` the indexer discards.
+    let router = f16_trim_index(&[
+        ("empty".into(), json!({"kw": ""})),
+        ("blank".into(), json!({"kw": " "})),
+        ("padded".into(), json!({"kw": " a "})),
+    ])
+    .await;
+    let query = json!({"multi_match": {"query": " ", "fields": ["kw"]}});
+    let (search_total, count_total) = f16_router_totals(&router, "trimidx", &query).await;
+    eprintln!("multi_match trim: _search={search_total} _count={count_total} expected=1");
+    assert_eq!(search_total, 1, "multi_match trim: _search total");
+    assert_eq!(
+        count_total, 1,
+        "multi_match trim: _count must agree with _search"
+    );
+}
+
+#[tokio::test]
+async fn f16_trim_blank_value_range_search_and_count_agree() {
+    // P2 (re-review of 5e5df91): `{"kw":" "}` under `trim` analyses to
+    // `[""]`; the indexer discards that tokenization product (only the
+    // synthesized keyword-empty term is indexed), but the range
+    // predicate kept it, so `_count` counted the blank document the
+    // FST walk never finds. The range `["",""]` counts only `{"kw":""}`.
+    let router = f16_trim_index(&[
+        ("empty".into(), json!({"kw": ""})),
+        ("blank".into(), json!({"kw": " "})),
+        ("padded".into(), json!({"kw": " a "})),
+    ])
+    .await;
+    let range = json!({"range": {"kw": {"gte": "", "lte": ""}}});
+    let (search_total, count_total) = f16_router_totals(&router, "trimidx", &range).await;
+    eprintln!("range trim blank: _search={search_total} _count={count_total} expected=1");
+    assert_eq!(search_total, 1, "range trim blank: _search total");
+    assert_eq!(
+        count_total, 1,
+        "range trim blank: _count must agree with _search"
+    );
+}
+
 async fn f16_custom_index(
     router: &axum::Router,
     index: &str,

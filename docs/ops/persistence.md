@@ -95,7 +95,10 @@ hashes the payload while decoding, and refuses a trailing byte. Format
 versions: `MANI`/`IDMP`/`ALIA` = 1, `META` = 5 (`surch-api::persist`;
 formats 2 through 4 still open. Format 2 has no aggregation value kinds.
 Formats 2 and 3 have no field `ignore_above`. The next commit writes format 5),
-`SEGM` = 1 (`surch-index::document_index::SEGMENT_FORMAT_VERSION`).
+`SEGM` = 2 (`surch-index::document_index::SEGMENT_FORMAT_VERSION`; format 1
+still opens — its layout is identical, but its dictionaries may lack the
+synthesized `""` keyword term, so the reopen rebuilds the index from
+`_source` and the next commit writes format 2).
 
 ### What each file holds
 
