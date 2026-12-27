@@ -327,7 +327,7 @@ impl SubfieldColumn {
     }
 
     /// `(distinct values, codes)` lengths whatever the layout.
-    fn column_lengths(&self) -> (u64, u64) {
+    pub(super) fn column_lengths(&self) -> (u64, u64) {
         match self.disk {
             Some(disk) => (u64::from(disk.dict_len), u64::from(disk.codes_len)),
             None => (self.dict.len() as u64, self.codes.len() as u64),
@@ -340,7 +340,7 @@ impl SubfieldColumn {
     /// spilled dictionary is a [`SubfieldColumnReadError`] — the same typed
     /// error the per-id reader reports once a column has been admitted, so
     /// construction-time corruption never masquerades as a refusal.
-    fn dictionary_values(
+    pub(super) fn dictionary_values(
         &self,
         store: Option<&SubfieldSegment>,
         path: &str,

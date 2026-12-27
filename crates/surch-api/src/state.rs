@@ -15,8 +15,9 @@ use surch_index::{
     document_index::{
         batch::{AnalyzedBatch, NOT_INSERTED},
         prefix_layers::PrefixJoin,
-        DocumentIndex, MergeError, SegmentPostingsAdvance, SegmentPostingsCursor,
-        SegmentedPostings, SegmentedPostingsError, SubfieldColumnReadError,
+        stored_subfield_value, DocumentIndex, MergeError, SegmentPostingsAdvance,
+        SegmentPostingsCursor, SegmentedPostings, SegmentedPostingsError, SubfieldColumnReadError,
+        SubfieldExtrasError, SubfieldLists,
     },
     fuzzy::DamerauLevenshteinAutomaton,
     mapping::{
@@ -2507,6 +2508,8 @@ pub struct AppState {
     pub(crate) before_bulk_commit: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     pub(crate) on_pause_point: Option<Arc<dyn Fn(index_writer::PausePoint) + Send + Sync>>,
+    #[cfg(test)]
+    pub(crate) before_subfield_streaming_for_test: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(crate) elastic_product_compat: bool,
     store: Arc<RwLock<MemoryStore>>,
     catalog: Arc<std::sync::Mutex<()>>,
@@ -2542,6 +2545,8 @@ impl Default for AppState {
             before_bulk_commit: None,
             #[cfg(test)]
             on_pause_point: None,
+            #[cfg(test)]
+            before_subfield_streaming_for_test: None,
             search_executor: Arc::default(),
             bulk_executor: Arc::default(),
             bounded_search: false,
@@ -6297,6 +6302,13 @@ pub struct IndexReader<'a> {
     bounded_search: bool,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum EveryValue {
+    Column,
+    Postings,
+    Source,
+}
+
 /// Why a whole-column walk of [`IndexReader::for_each_doc_value`] ended early.
 enum ColumnWalkError {
     Read(SubfieldColumnReadError),
@@ -6787,6 +6799,166 @@ impl<'a> IndexReader<'a> {
     /// column (what [`AppState::subfield_projection`] reads).
     pub(crate) fn has_subfield_column(&self, path: &str) -> bool {
         self.data.index.has_subfield_values(path)
+    }
+
+    /// Disposable health probe through the shared guard (429 lot):
+    /// validate every segment declaring `field_path` exactly as
+    /// [`AppState::subfield_projection`] reads it, discarding each column
+    /// after its visit — no map is built or retained. `Ok(false)` iff the
+    /// path has no column; a column that cannot be read back, or a code
+    /// outside its dictionary, in ANY declaring segment is the same error
+    /// the whole-index projection propagates, so the large matched-set
+    /// general path keeps decision D3's surface while streaming only the
+    /// matched documents (see `DocumentIndex::validate_subfield_column`).
+    /// Read through this reader, the probe sees the same published view
+    /// as the id resolution and streaming around it.
+    pub(crate) fn validate_subfield_column(
+        &self,
+        field_path: &str,
+    ) -> Result<bool, SubfieldColumnReadError> {
+        #[cfg(test)]
+        if SUBFIELD_READ_FAIL_FOR_TEST.with(std::cell::Cell::get) {
+            return Err(SubfieldColumnReadError {
+                field_path: field_path.to_owned(),
+            });
+        }
+        self.data.index.validate_subfield_column(field_path)
+    }
+
+    /// Streaming bounded reader through the shared guard: visit
+    /// `(id, value)` for every id of `ids` (ascending, deduplicated — a
+    /// debug-asserted contract of the index-level iterator this wraps)
+    /// that carries a stored `field_path` value, in ascending order,
+    /// through one selective reader per segment for the whole call. The
+    /// guard this reader borrows is held for the whole visit (the
+    /// closure must only record values, never call back into
+    /// `AppState`). A read error aborts with
+    /// [`SubfieldColumnReadError`]; values already visited must be
+    /// discarded. `Ok(false)` iff the path has no column in any segment.
+    pub(crate) fn for_each_subfield_value_streaming(
+        &self,
+        field_path: &str,
+        ids: &[u32],
+        visit: impl FnMut(u32, &str),
+    ) -> Result<bool, SubfieldColumnReadError> {
+        #[cfg(test)]
+        if SUBFIELD_READ_FAIL_FOR_TEST.with(std::cell::Cell::get) {
+            return Err(SubfieldColumnReadError {
+                field_path: field_path.to_owned(),
+            });
+        }
+        #[cfg(test)]
+        SUBFIELD_READS_FOR_TEST.with(|cell| cell.set(cell.get().saturating_add(1)));
+        debug_assert!(
+            ids.windows(2).all(|pair| pair[0] < pair[1]),
+            "for_each_subfield_value_streaming expects ascending unique ids"
+        );
+        self.data.index.for_each_subfield_value_streaming(
+            field_path,
+            |start, end| {
+                let lo = ids.partition_point(|id| *id < start);
+                let hi = ids.partition_point(|id| *id < end);
+                hi - lo
+            },
+            ids.iter().copied(),
+            visit,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn document_index_for_test(&self) -> &DocumentIndex {
+        &self.data.index
+    }
+
+    #[cfg(test)]
+    pub(crate) fn value_kinds_unknown_for_test(&self) -> bool {
+        self.data.value_kinds.is_unknown()
+    }
+
+    pub(crate) fn every_value(&self, field: &str) -> EveryValue {
+        let mapping = self.mapping();
+        let Some((parent, sub)) = mapping.doc_values_subfield(field) else {
+            return EveryValue::Column;
+        };
+        if !sub
+            .index_analyzer(mapping.analysis())
+            .postings_hold_every_value()
+        {
+            return EveryValue::Source;
+        }
+        // A merge can hide missing statistics from legacy segments.
+        if !self.data.value_kinds.is_unknown()
+            && !sub.norms_enabled()
+            && self.data.index.subfield_is_single_valued(parent, field)
+        {
+            return EveryValue::Column;
+        }
+        EveryValue::Postings
+    }
+
+    pub(crate) fn subfield_lists_servable(
+        &self,
+        field: &str,
+        matched: &DocBitSet,
+        max_build_docs: u32,
+    ) -> bool {
+        self.data.index.subfield_lists_servable(
+            field,
+            |start, end| matched.count_in(start, end),
+            max_build_docs,
+        )
+    }
+
+    /// What counts `field` over `matched` without `_source` and without
+    /// walking its postings, or `None`.
+    pub(crate) fn subfield_lists(
+        &self,
+        field: &str,
+        matched: &DocBitSet,
+        max_build_docs: u32,
+    ) -> Result<Option<SubfieldLists<'a>>, crate::OpenSearchError> {
+        #[cfg(test)]
+        if consume_term_read_error_injection_for_field(field) {
+            return Err(self.lists_error(
+                field,
+                SubfieldExtrasError::Postings {
+                    term: String::new(),
+                    cause: PostingsReadError::Io,
+                },
+            ));
+        }
+        let index: &'a DocumentIndex = &self.data.index;
+        let count_in = |start, end| matched.count_in(start, end);
+        index
+            .subfield_lists(field, count_in, max_build_docs)
+            .map_err(|error| self.lists_error(field, error))
+    }
+
+    pub(crate) fn listed_value_counts(
+        &self,
+        field: &str,
+        lists: &SubfieldLists<'_>,
+        matched: &DocBitSet,
+    ) -> Result<Vec<(String, u64)>, crate::OpenSearchError> {
+        lists
+            .count(
+                matched.iter(),
+                |id| matched.contains(id),
+                |start, end| matched.count_in(start, end),
+            )
+            .map_err(|error| self.lists_error(field, error))
+    }
+
+    fn lists_error(&self, field: &str, error: SubfieldExtrasError) -> crate::OpenSearchError {
+        match error {
+            SubfieldExtrasError::Column(error) => {
+                crate::search::keyword_column_error(self.index, &error)
+            }
+            SubfieldExtrasError::Postings { term, cause } => {
+                crate::search::term_read_error(self.index, field, &term, cause)
+            }
+            SubfieldExtrasError::Cancelled(cause) => cause.into(),
+        }
     }
 
     /// MVP L1c: how the values of the top-level field `field` rebuild from
@@ -7290,6 +7462,25 @@ fn scalar_values(document: &Value, mapping: &IndexMapping, field: &str) -> Vec<S
         Value::Object(_) => Vec::new(),
         Value::Null => Vec::new(),
     }
+}
+
+/// Every distinct stored value of the sub-field `path` in `source`.
+/// `None` when `path` is not a declared sub-field with doc values.
+pub(crate) fn distinct_subfield_values(
+    source: &Value,
+    path: &str,
+    mapping: &IndexMapping,
+) -> Option<BTreeSet<String>> {
+    let (parent, sub) = mapping.doc_values_subfield(path)?;
+    let Some(value) = source.as_object().and_then(|object| object.get(parent)) else {
+        return Some(BTreeSet::new());
+    };
+    Some(
+        scalar_values(value, mapping, parent)
+            .iter()
+            .filter_map(|scalar| stored_subfield_value(sub, scalar, mapping.analysis()))
+            .collect(),
+    )
 }
 
 impl AppState {
@@ -8031,6 +8222,19 @@ impl AppState {
         }
     }
 
+    /// Simulate a sealed segment from before sub-field statistics and value kinds.
+    #[cfg(test)]
+    pub(crate) fn make_pre_l7_for_test(&self, index: &str, field_path: &str) -> usize {
+        self.publish_now(index);
+        let mut store = self
+            .store
+            .write()
+            .expect("in-memory API state lock should not be poisoned");
+        let data = store.indices.get_mut(index).expect("test index exists");
+        data.value_kinds = Arc::new(doc_values::FieldValueKinds::unknown());
+        Arc::make_mut(&mut data.index).forget_subfield_stats_for_test(field_path)
+    }
+
     /// The memory gauges of `index` miss a write: whoever reads them next has
     /// them computed.
     pub(crate) fn note_stale_gauges(&self, index: &str) {
@@ -8402,55 +8606,14 @@ impl AppState {
         }
     }
 
-    /// Streaming bounded reader (PR #32 round 3: SMALL id sets only —
-    /// at most `SMALL_MATCHED_SET_MAX` ids, gated by every caller):
-    /// visit `(id, value)` for every id of
-    /// `ids` (ascending, deduplicated — a debug-asserted contract of
-    /// the index-level iterator this wraps) that carries a stored
-    /// `field_path` value, in ascending order, through one selective
-    /// reader per segment for the whole call. The store read lock is
-    /// held for the whole visit (the closure must only record values,
-    /// never call back into `AppState`). A read error aborts with
-    /// [`surch_index::document_index::SubfieldColumnReadError`]; values
-    /// already visited must be discarded. `Ok(false)` iff the path has
-    /// no column in any segment.
-    pub(crate) fn for_each_subfield_value_streaming(
-        &self,
-        index: &str,
-        field_path: &str,
-        ids: &[u32],
-        visit: impl FnMut(u32, &str),
-    ) -> Result<bool, surch_index::document_index::SubfieldColumnReadError> {
-        #[cfg(test)]
-        if SUBFIELD_READ_FAIL_FOR_TEST.with(std::cell::Cell::get) {
-            return Err(surch_index::document_index::SubfieldColumnReadError {
-                field_path: field_path.to_owned(),
-            });
-        }
-        #[cfg(test)]
-        SUBFIELD_READS_FOR_TEST.with(|cell| cell.set(cell.get().saturating_add(1)));
-        debug_assert!(
-            ids.windows(2).all(|pair| pair[0] < pair[1]),
-            "for_each_subfield_value_streaming expects ascending unique ids"
-        );
-        self.ensure_terms_ready(index);
-        let store = self
-            .store
-            .read()
-            .expect("in-memory API state lock should not be poisoned");
-        let Some(data) = store.indices.get(index) else {
-            return Ok(false);
-        };
-        data.index.for_each_subfield_value_streaming(
-            field_path,
-            |start, end| {
-                let lo = ids.partition_point(|id| *id < start);
-                let hi = ids.partition_point(|id| *id < end);
-                hi - lo
-            },
-            ids.iter().copied(),
-            visit,
-        )
+    /// Test probe (agg429 replacement race): whether a store writer
+    /// would block right now, i.e. some reader holds the store read
+    /// guard. Lets a test prove, without sleeping, that a concurrent
+    /// replacement attempt overlapped a search while it held its
+    /// published view.
+    #[cfg(test)]
+    pub(crate) fn store_write_blocked_for_test(&self) -> bool {
+        self.store.try_write().is_err()
     }
 
     /// Test hook (PR #32 round 3): overwrite the resident code of

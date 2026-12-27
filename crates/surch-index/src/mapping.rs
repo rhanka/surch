@@ -1153,6 +1153,30 @@ impl ResolvedAnalyzer {
             .map(|token| token.term)
             .unwrap_or_default()
     }
+
+    /// Whether the terms indexed for a value are exactly what the column stores:
+    /// at most one term per value, never an empty one.
+    pub fn postings_hold_every_value(&self) -> bool {
+        match self {
+            Self::Builtin(name) => *name == AnalyzerName::Keyword,
+            Self::LegacyNormalizer => true,
+            Self::Custom(chain) => {
+                chain.tokenizer == Tokenizer::Keyword
+                    && chain.filters.iter().all(|filter| match filter {
+                        TokenFilter::Lowercase
+                        | TokenFilter::Uppercase
+                        | TokenFilter::Stop { .. }
+                        | TokenFilter::AsciiFolding {
+                            preserve_original: false,
+                        } => true,
+                        TokenFilter::Trim
+                        | TokenFilter::AsciiFolding {
+                            preserve_original: true,
+                        } => false,
+                    })
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -1268,6 +1292,17 @@ impl IndexMapping {
         }
         let (parent, sub) = path.rsplit_once('.')?;
         self.fields.get(parent)?.fields.get(sub)
+    }
+
+    /// `(parent, sub-field)` when `path` is a declared sub-field of any type but
+    /// `text`. A top-level field with that literal name wins, as in `resolve_field`.
+    pub fn doc_values_subfield<'p>(&self, path: &'p str) -> Option<(&'p str, &FieldMapping)> {
+        if self.fields.contains_key(path) {
+            return None;
+        }
+        let (parent, sub) = path.rsplit_once('.')?;
+        let sub = self.fields.get(parent)?.fields.get(sub)?;
+        (sub.field_type != FieldType::Text).then_some((parent, sub))
     }
 
     /// A10 phase 2: when `path` is a multi-field sub-field (`parent.sub`)

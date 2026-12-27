@@ -3,7 +3,13 @@
 //! OS once the request completed, was refused, or lost its client. The pages
 //! that other threads keep free for themselves stay theirs.
 //!
-//! One test, one process: resident memory and the environment are global.
+//! This binary holds this single test on purpose: resident memory,
+//! the environment and the process-global metrics (`surch_search_cancelled_total`,
+//! purges) are per-process state, so a second memory test in this binary
+//! would read counters the first one already moved — a mutex cannot
+//! un-count them. The filtered-aggregation regression therefore lives in
+//! its own test binary (`search_memory_limit_agg.rs`), as
+//! `scroll_memory.rs` already did for its RSS samples.
 #![cfg(target_os = "linux")]
 
 use std::time::{Duration, Instant};
