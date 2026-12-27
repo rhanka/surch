@@ -2508,6 +2508,8 @@ pub struct AppState {
     pub(crate) before_bulk_commit: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     pub(crate) on_pause_point: Option<Arc<dyn Fn(index_writer::PausePoint) + Send + Sync>>,
+    #[cfg(test)]
+    pub(crate) before_subfield_streaming_for_test: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(crate) elastic_product_compat: bool,
     store: Arc<RwLock<MemoryStore>>,
     catalog: Arc<std::sync::Mutex<()>>,
@@ -2543,6 +2545,8 @@ impl Default for AppState {
             before_bulk_commit: None,
             #[cfg(test)]
             on_pause_point: None,
+            #[cfg(test)]
+            before_subfield_streaming_for_test: None,
             search_executor: Arc::default(),
             bulk_executor: Arc::default(),
             bounded_search: false,
@@ -8596,6 +8600,16 @@ impl AppState {
         } else {
             data.index.for_each_subfield_values(field_paths, ids, visit)
         }
+    }
+
+    /// Test probe (agg429 replacement race): whether a store writer
+    /// would block right now, i.e. some reader holds the store read
+    /// guard. Lets a test prove, without sleeping, that a concurrent
+    /// replacement attempt overlapped a search while it held its
+    /// published view.
+    #[cfg(test)]
+    pub(crate) fn store_write_blocked_for_test(&self) -> bool {
+        self.store.try_write().is_err()
     }
 
     /// Test hook (PR #32 round 3): overwrite the resident code of
