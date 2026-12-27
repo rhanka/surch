@@ -178,6 +178,23 @@ fn take_work() -> Work {
     }
 }
 
+/// Phase durations are clock readings: `Work` equality compares the
+/// counters exactly and leaves them out; `check_work` asserts them
+/// separately.
+#[test]
+fn work_equality_excludes_phase_durations() {
+    let mut timed = Work {
+        candidates_ns: 1,
+        walk_ns: 2,
+        source_keys_ns: 3,
+        doc_loop_ns: 4,
+        ..Default::default()
+    };
+    assert_eq!(timed, Work::default());
+    timed.ranked = 1;
+    assert_ne!(timed, Work::default());
+}
+
 /// An index written on disk, closed and reopened.
 struct Fixture {
     state: AppState,
@@ -288,14 +305,31 @@ impl Fixture {
         }
         assert!(matched < distinct, "{matched} of {distinct}");
         let ranked = matched;
+        // Codes scanned on every sub-field column: `SubfieldColumn::set`
+        // grows `codes` only to the highest local doc id carrying a
+        // value, so a segment contributes one code per doc up to its
+        // last doc with one — trailing docs without the field (absent
+        // or null) add no code. Segments are the chunks `Fixture::new`
+        // wrote; deleted docs keep their codes.
+        let segment_len = self.docs.len().div_ceil(self.segments);
+        let mut codes_scanned = 0_u64;
+        for source in sources {
+            if !source.field().contains('.') {
+                continue;
+            }
+            let field = source.field().trim_end_matches(".raw");
+            for segment in self.docs.chunks(segment_len) {
+                let carrying = segment
+                    .iter()
+                    .rposition(|doc| matches!(&doc[field], Value::String(_) | Value::Number(_)));
+                codes_scanned += carrying.map_or(0, |last| last + 1) as u64;
+            }
+        }
         let expected = Work {
             ranked: ranked as u64,
             whole_column_reads: (columns * self.segments) as u64,
             layouts: (sources.len() as u64, 0),
-            // One dense code per document of every touched segment, on
-            // every sub-field column; every segment holds a matched
-            // document, so all of them are walked.
-            codes_scanned: (columns * self.docs.len()) as u64,
+            codes_scanned,
             candidate_docs: matched_docs,
             // Every distinct value of a touched segment is examined,
             // including those no matched document carries.
