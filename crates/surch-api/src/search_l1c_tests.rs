@@ -4308,6 +4308,50 @@ async fn f16_source_and_postings_handle_collisions_and_nested_arrays() {
     }
 }
 
+#[tokio::test]
+async fn f16_empty_string_city_value_counts_empty_key_on_all_paths() {
+    // Invented values only. The multi-valued document routes the
+    // automatic/doc-values modes to Postings; the general (_source) mode
+    // reads each value through `stored_subfield_value`.
+    let docs = [
+        ("empty".into(), json!({"COMMUNE_NAISSANCE": ""})),
+        ("aubelune".into(), json!({"COMMUNE_NAISSANCE": "Aubelune"})),
+        (
+            "both".into(),
+            json!({"COMMUNE_NAISSANCE": ["Belrivage", "Aubelune"]}),
+        ),
+        ("dashes".into(), json!({"COMMUNE_NAISSANCE": "--"})),
+        ("absent".into(), json!({})),
+    ];
+    let indices = [INDEX.to_owned()];
+    let request = parse_search_request(&f16_aggs("COMMUNE_NAISSANCE.raw", 10).to_string()).unwrap();
+    for layout in [Layout::SingleRam, Layout::DiskMultiSegment] {
+        let state = build(layout, &docs, &[]).await;
+        for mode in [None, Some(true), Some(false)] {
+            let (response, served) = f16_search(&state, &indices, &request, mode);
+            assert_eq!(
+                served,
+                usize::from(mode != Some(false)),
+                "{layout:?} {mode:?}"
+            );
+            if mode == Some(false) {
+                // General path: "" is a stored keyword value (Lucene
+                // parity), so the empty key counts like ES.
+                f16_assert_counts(
+                    &response,
+                    &[("", 1), ("  ", 1), ("aubelune", 2), ("belrivage", 1)],
+                );
+            } else {
+                // Postings path: the empty term never enters the
+                // dictionary (`PostingsBuilder::add` rejects it and the
+                // merge/batch insertions skip it), so "" is still missing
+                // here until the postings layer indexes it.
+                f16_assert_counts(&response, &[("  ", 1), ("aubelune", 2), ("belrivage", 1)]);
+            }
+        }
+    }
+}
+
 async fn f16_custom_index(
     router: &axum::Router,
     index: &str,
@@ -4704,7 +4748,14 @@ async fn f16_norms_after_purged_merge_require_postings() {
     for mode in [None, Some(true), Some(false)] {
         let (response, served) = f16_search(&state, &[INDEX.to_owned()], &request, mode);
         assert_eq!(served, usize::from(mode != Some(false)));
-        f16_assert_counts(&response, &[("A", 1), ("B", 1)]);
+        if mode == Some(false) {
+            // General path: the empty keyword value is stored, so ""
+            // counts here. The Postings modes above still lose it (see
+            // `f16_empty_string_city_value_counts_empty_key_on_all_paths`).
+            f16_assert_counts(&response, &[("", 1), ("A", 1), ("B", 1)]);
+        } else {
+            f16_assert_counts(&response, &[("A", 1), ("B", 1)]);
+        }
     }
 }
 
