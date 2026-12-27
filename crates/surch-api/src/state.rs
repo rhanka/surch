@@ -8405,6 +8405,38 @@ impl AppState {
         Ok(Some(projection))
     }
 
+    /// Disposable health probe (429 lot): validate every segment
+    /// declaring `field_path` exactly as [`Self::subfield_projection`]
+    /// reads it, discarding each column after its visit — no map is
+    /// built or retained. `Ok(false)` iff the path has no column; a
+    /// column that cannot be read back, or a code outside its
+    /// dictionary, in ANY declaring segment is the same error the
+    /// whole-index projection propagates, so the large matched-set
+    /// general path keeps decision D3's surface while streaming only
+    /// the matched documents (see
+    /// `DocumentIndex::validate_subfield_column`).
+    pub(crate) fn validate_subfield_column(
+        &self,
+        index: &str,
+        field_path: &str,
+    ) -> Result<bool, SubfieldColumnReadError> {
+        #[cfg(test)]
+        if SUBFIELD_READ_FAIL_FOR_TEST.with(std::cell::Cell::get) {
+            return Err(SubfieldColumnReadError {
+                field_path: field_path.to_owned(),
+            });
+        }
+        self.ensure_terms_ready(index);
+        let store = self
+            .store
+            .read()
+            .expect("in-memory API state lock should not be poisoned");
+        let Some(data) = store.indices.get(index) else {
+            return Ok(false);
+        };
+        data.index.validate_subfield_column(field_path)
+    }
+
     /// Whether `field_path` is a declared multi-field sub-field with a
     /// write-time column (the bounded keyword-sort reader's eligibility
     /// probe, without building the whole-index projection above).

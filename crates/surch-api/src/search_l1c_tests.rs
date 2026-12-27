@@ -1174,13 +1174,16 @@ async fn sparse_matched_set_over_high_cardinality_column_reads_no_whole_dict_or_
 }
 
 /// PR #32 round 3 gate proof, by counters: a large DENSE matched set
-/// (3 000 of 3 000) takes EXACTLY main's paths — the general path
-/// builds whole-index projections, the doc-values path materialises
+/// (3 000 of 3 000) takes main's doc-values path — it materialises
 /// the spilled columns whole and lays composite ordinals out densely
-/// by doc id — while a 3-document set over the same index shape
-/// builds no whole-index projection, materialises no whole column,
-/// and lays its ordinals out compactly. Answers stay byte-identical
-/// across the two paths at both sizes.
+/// by doc id — while the general path probes each spilled column
+/// whole and discards it, then streams only the matched values
+/// (429 lot: no whole-index projection map is built any more; the
+/// probe keeps decision D3's error surface). A 3-document set over
+/// the same index shape builds no whole-index projection,
+/// materialises no whole column, and lays its ordinals out
+/// compactly. Answers stay byte-identical across the two paths at
+/// both sizes.
 #[tokio::test]
 async fn large_dense_matched_set_takes_the_main_paths() {
     let indices = vec![INDEX.to_owned()];
@@ -1196,11 +1199,16 @@ async fn large_dense_matched_set_takes_the_main_paths() {
     .await;
     set_doc_values_aggs_override_for_test(Some(false));
     take_subfield_projections_for_test();
+    take_subfield_whole_column_reads_for_test();
     let reference = serialized(run_search(&state, &indices, &request));
-    let projections = take_subfield_projections_for_test();
+    assert_eq!(
+        take_subfield_projections_for_test(),
+        0,
+        "large general path must not build a whole-index projection (429 lot)"
+    );
     assert!(
-        projections >= 1,
-        "large general path must build main's whole-index projections, got {projections}"
+        take_subfield_whole_column_reads_for_test() >= 1,
+        "large general path must probe every spilled column whole (decision D3)"
     );
     take_doc_values_aggs_served_for_test();
     take_doc_ordinal_layouts_for_test();
