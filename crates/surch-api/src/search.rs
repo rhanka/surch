@@ -10528,7 +10528,11 @@ fn fuzzy_clause_key(query: &SearchQuery) -> Option<FuzzyClauseKey> {
     }
 }
 
-fn field_tokens_for_source(source: &Value, field: &str, mapping: &IndexMapping) -> Vec<String> {
+pub(crate) fn field_tokens_for_source(
+    source: &Value,
+    field: &str,
+    mapping: &IndexMapping,
+) -> Vec<String> {
     // A1/A13: a derived sub-field (`parent.sub`, e.g. `NOM.autocomplete` or
     // `NOM.raw`) does not exist in `_source` — it is materialised only in the
     // postings at index time. The bool / source-scan match path must analyze
