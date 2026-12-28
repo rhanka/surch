@@ -721,6 +721,13 @@ pub(super) fn run_doc_values_aggregations(
                 results.push((name.clone(), result));
             }
 
+            #[cfg(test)]
+            super::terms_finish_phase_for_test(super::TermsFinishPhase::LastTermsPostSort);
+            // Design revision D5: the last checkpoint arbitrates before
+            // any served counter moves — a refusal raised by the last
+            // aggregation (the fallible finalizer included) serves
+            // nothing on either counter.
+            Stage::Aggregation.check()?;
             record_served();
             if shortcut_served {
                 record_shortcut_served();
@@ -953,6 +960,11 @@ fn run_mustnot_doc_values(
             };
             results.push((name.clone(), result));
         }
+        #[cfg(test)]
+        super::terms_finish_phase_for_test(super::TermsFinishPhase::LastTermsPostSort);
+        // Design revision D5: same last checkpoint before the counter
+        // as the historical branch above.
+        Stage::Aggregation.check()?;
         record_served();
         let total = matched.count();
         let mut response = build_search_response_with_total(
@@ -1382,7 +1394,9 @@ fn aggregate<'s>(
                     record_terms_count(&mut by_key, value, count);
                 }
             }
-            Ok(Some(finish_terms_aggregation(by_key, *size)))
+            // Design revision D5: the fallible finalizer propagates —
+            // a refusal here declines nothing, it cancels the request.
+            Ok(Some(finish_terms_aggregation(by_key, *size)?))
         }
         AggSpec::DateHistogram {
             field,

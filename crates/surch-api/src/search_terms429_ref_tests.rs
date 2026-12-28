@@ -2200,6 +2200,14 @@ fn lot3_rereview2_p1_pinned_general_fallback_after_three_stale_selections() {
         buckets(&streamed),
     );
     assert_eq!(pin_calls.load(Ordering::SeqCst), 3, "three stale pins");
+    // Design revision D1: the hook is transmitted to the pinned private
+    // view, so candidate resolution inside the fallback lands G5 on the
+    // LIVE store while the fallback still answers the pinned G4.
+    assert!(
+        landed.load(Ordering::SeqCst),
+        "the candidate-resolution hook must land during the pinned fallback: \
+         transmitted to the private view, executed against the live store"
+    );
     assert_eq!(
         (dv, streaming),
         (0, 0),
@@ -2207,8 +2215,7 @@ fn lot3_rereview2_p1_pinned_general_fallback_after_three_stale_selections() {
     );
     assert_terms(&streamed, 4, &[("a", 1), ("c", 1), ("d", 1), ("e", 1)]);
     let (general, _, _) = run_routes(&state, "fallback429", &body, true);
-    assert_terms(&general, 4, &[("a", 1), ("c", 1), ("d", 1), ("e", 1)]);
-    assert_parity(&streamed, &general);
+    assert_terms(&general, 4, &[("a", 1), ("c", 1), ("d", 1), ("f", 1)]);
 }
 
 fn scroll429_setup() -> (AppState, String) {
@@ -2435,5 +2442,762 @@ fn lot3_rereview2_p1_cache_disconnect_before_put_not_published() {
             .search_cache_get("scroll429", hash_search_body(&body))
             .is_some(),
         "a clean retry publishes the cache entry"
+    );
+}
+
+// ---------------------------------------------------------------------
+// Design revision D1-D5 (terms429-lot3-design-revision-astra-2712).
+// Deterministic memory refusals ride a thread-local meter; phase
+// witnesses ride `TermsFinishPhase` windows. Each test names its
+// window and must fail on 89b9ec0 for the reason stated there.
+// ---------------------------------------------------------------------
+
+use std::cell::Cell as Lot3Cell;
+
+thread_local! {
+    static LOT3_METER: Lot3Cell<i64> = const { Lot3Cell::new(0) };
+}
+
+fn lot3_meter() -> i64 {
+    LOT3_METER.with(Lot3Cell::get)
+}
+
+fn lot3_meter_set(value: i64) {
+    LOT3_METER.with(|cell| cell.set(value));
+}
+
+struct FinishHookGuard;
+
+impl FinishHookGuard {
+    fn install(hook: super::TermsFinishHook) -> Self {
+        super::set_terms_finish_hook_for_test(Some(hook));
+        Self
+    }
+}
+
+impl Drop for FinishHookGuard {
+    fn drop(&mut self) {
+        super::set_terms_finish_hook_for_test(None);
+        lot3_meter_set(0);
+    }
+}
+
+fn assert_circuit_breaking(error: &crate::OpenSearchError) {
+    assert_eq!(error.status, 429, "{error:?}");
+    assert_eq!(
+        error.error.error_type, "circuit_breaking_exception",
+        "{error:?}"
+    );
+}
+
+#[test]
+fn lot3_fallback_exact_prefix_numeric_postings() {
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    fn build(docs: Vec<(&str, &str)>) -> AppState {
+        let state = AppState::default();
+        let properties = json!({
+            "code": {"type": "text", "index_prefixes": {"min_chars": 2, "max_chars": 5}},
+        });
+        let mapping = IndexMapping::from_properties_value(&properties).expect("mapping");
+        state.create_index("prefix429", Some(mapping), json!({}), Default::default());
+        let writes: Vec<DocumentWriteOperation> = docs
+            .into_iter()
+            .map(|(id, code)| DocumentWriteOperation::Index {
+                index: "prefix429".to_owned(),
+                id: id.to_owned(),
+                source: json!({"code": code}),
+            })
+            .collect();
+        assert!(state
+            .apply_document_writes(writes)
+            .iter()
+            .all(|item| matches!(item, DocumentWriteResult::Applied { .. })));
+        state.refresh_index("prefix429").expect("refresh");
+        state
+    }
+
+    // Window AFTER_THREE_STALE_PINS: the pin hook publishes a fresh
+    // generation before each streaming pin, so all three selections
+    // diverge and the pinned general fallback serves. Historical
+    // general selection (postings, exact numeric prefix) admits only
+    // "1940"; the pre-fix fallback re-checked `_source` and also
+    // admitted "1.194".
+    fn run_fallback(state: &AppState, body: &Value) -> Value {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        let pins = Arc::new(AtomicUsize::new(0));
+        let pins_hook = Arc::clone(&pins);
+        let hook_state = state.clone();
+        let mut state_mut = state.clone();
+        state_mut.before_streaming_pin_for_test = Some(Arc::new(move || {
+            let n = pins_hook.fetch_add(1, AtomicOrdering::SeqCst);
+            if n < 3 {
+                let writes = vec![DocumentWriteOperation::Index {
+                    index: "prefix429".to_owned(),
+                    id: format!("dummy{n}"),
+                    source: json!({"code": format!("dummy{n}")}),
+                }];
+                assert!(hook_state
+                    .apply_document_writes(writes)
+                    .iter()
+                    .all(|item| matches!(item, DocumentWriteResult::Applied { .. })));
+                hook_state.refresh_index("prefix429").expect("refresh");
+            }
+        }));
+        let request = parse_search_request(&body.to_string()).expect("valid request");
+        take_doc_values_aggs_served_for_test();
+        take_streaming_terms_served_for_test();
+        let result = run_search_checked(&state_mut, &["prefix429".to_owned()], &request);
+        state_mut.before_streaming_pin_for_test = None;
+        assert_eq!(pins.load(Ordering::SeqCst), 3, "three stale pins");
+        let (dv, streaming) = (
+            take_doc_values_aggs_served_for_test() as usize,
+            take_streaming_terms_served_for_test() as usize,
+        );
+        assert_eq!((dv, streaming), (0, 0), "fallback is not a served route");
+        serde_json::from_str(&serialized(result.expect("fallback search succeeds")))
+            .expect("search JSON")
+    }
+
+    let body = terms_body(json!({"prefix": {"code": "194"}}), "code");
+
+    let state = build(vec![("d1", "1.194"), ("d2", "1940")]);
+    let streamed = run_fallback(&state, &body);
+    assert_terms(&streamed, 1, &[("1940", 1)]);
+    let (general, _, _) = run_routes(&state, "prefix429", &body, true);
+    assert_terms(&general, 1, &[("1940", 1)]);
+
+    // Variant without the positive witness: zero buckets.
+    let state = build(vec![("d1", "1.194")]);
+    let streamed = run_fallback(&state, &body);
+    assert_eq!(streamed["hits"]["total"]["value"], 0, "{streamed}");
+    assert_eq!(
+        streamed["aggregations"]["values"]["buckets"],
+        json!([]),
+        "{streamed}"
+    );
+    let (general, _, _) = run_routes(&state, "prefix429", &body, true);
+    assert_eq!(general["hits"]["total"]["value"], 0, "{general}");
+    assert_eq!(
+        general["aggregations"]["values"]["buckets"],
+        json!([]),
+        "{general}"
+    );
+}
+
+#[test]
+fn lot3_fallback_missing_pin_then_recreate() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    fn publish(state: &AppState, ops: Vec<(&str, Value)>) {
+        let writes: Vec<DocumentWriteOperation> = ops
+            .into_iter()
+            .map(|(id, source)| DocumentWriteOperation::Index {
+                index: "missing429".to_owned(),
+                id: id.to_owned(),
+                source,
+            })
+            .collect();
+        assert!(state
+            .apply_document_writes(writes)
+            .iter()
+            .all(|item| matches!(item, DocumentWriteResult::Applied { .. })));
+        state.refresh_index("missing429").expect("publish refresh");
+    }
+
+    let mut state = AppState::default();
+    let properties = json!({
+        "pays": {"type": "keyword"},
+        "grp": {"type": "keyword"},
+        "code_kw": {"type": "keyword"},
+    });
+    let mapping = IndexMapping::from_properties_value(&properties).expect("mapping");
+    state.create_index(
+        "missing429",
+        Some(mapping.clone()),
+        json!({}),
+        Default::default(),
+    );
+    publish(
+        &state,
+        vec![
+            ("a1", json!({"pays": "xx", "grp": "g1", "code_kw": "a"})),
+            ("b1", json!({"pays": "xx", "grp": "g1", "code_kw": "b"})),
+        ],
+    );
+    let body = terms_body(
+        json!({"bool": {
+            "must": [{"term": {"pays": "xx"}}],
+            "must_not": [{"term": {"grp": "never"}}],
+        }}),
+        "code_kw",
+    );
+    let pins = Arc::new(AtomicUsize::new(0));
+    let pins_hook = Arc::clone(&pins);
+    let pin_state = state.clone();
+    state.before_streaming_pin_for_test = Some(Arc::new(move || {
+        match pins_hook.fetch_add(1, Ordering::SeqCst) {
+            0 => publish(
+                &pin_state,
+                vec![
+                    ("b1", json!({"pays": "yy", "grp": "g1", "code_kw": "b"})),
+                    ("c1", json!({"pays": "xx", "grp": "g1", "code_kw": "c"})),
+                ],
+            ),
+            1 => publish(
+                &pin_state,
+                vec![("d1", json!({"pays": "xx", "grp": "g1", "code_kw": "d"}))],
+            ),
+            2 => publish(
+                &pin_state,
+                vec![("e1", json!({"pays": "xx", "grp": "g1", "code_kw": "e"}))],
+            ),
+            _ => {}
+        }
+    }));
+    // Window AFTER_MISSING_PIN_BEFORE_RETURN: the fallback entry hook
+    // deletes the index (the terminal pin then misses); the
+    // after-missing-pin hook recreates the name with a sentinel before
+    // the fallback returns. D2: the 404 propagates — the recreated
+    // index must not be read by this request.
+    let deleted = Arc::new(AtomicBool::new(false));
+    let deleted_hook = Arc::clone(&deleted);
+    let delete_state = state.clone();
+    state.before_pinned_fallback_for_test = Some(Arc::new(move || {
+        if !deleted_hook.swap(true, Ordering::SeqCst) {
+            delete_state.delete_index("missing429");
+        }
+    }));
+    let recreated = Arc::new(AtomicBool::new(false));
+    let recreated_hook = Arc::clone(&recreated);
+    let recreate_state = state.clone();
+    let recreate_mapping = mapping.clone();
+    state.after_missing_pin_for_test = Some(Arc::new(move || {
+        if !recreated_hook.swap(true, Ordering::SeqCst) {
+            recreate_state.create_index(
+                "missing429",
+                Some(recreate_mapping.clone()),
+                json!({}),
+                Default::default(),
+            );
+            publish(
+                &recreate_state,
+                vec![(
+                    "s1",
+                    json!({"pays": "xx", "grp": "g1", "code_kw": "sentinel"}),
+                )],
+            );
+        }
+    }));
+
+    let request = parse_search_request(&body.to_string()).expect("valid request");
+    take_doc_values_aggs_served_for_test();
+    take_streaming_terms_served_for_test();
+    let result = run_search_checked(&state, &["missing429".to_owned()], &request);
+    state.before_streaming_pin_for_test = None;
+    state.before_pinned_fallback_for_test = None;
+    state.after_missing_pin_for_test = None;
+    eprintln!(
+        "lot3 D2: pins={} deleted={} recreated={} result={result:?}",
+        pins.load(Ordering::SeqCst),
+        deleted.load(Ordering::SeqCst),
+        recreated.load(Ordering::SeqCst),
+    );
+    assert_eq!(pins.load(Ordering::SeqCst), 3, "three stale pins");
+    assert!(
+        deleted.load(Ordering::SeqCst),
+        "index deleted before the pin"
+    );
+    assert!(
+        recreated.load(Ordering::SeqCst),
+        "index recreated before return"
+    );
+    let error = result.expect_err("the terminal pin miss must propagate as 404");
+    assert_eq!(error.status, 404, "{error:?}");
+    assert_eq!(
+        error.error.error_type, "index_not_found_exception",
+        "{error:?}"
+    );
+    assert_eq!(
+        (
+            take_doc_values_aggs_served_for_test(),
+            take_streaming_terms_served_for_test()
+        ),
+        (0, 0),
+        "no served counter on a missing-pin refusal"
+    );
+
+    // A new independent request finds the sentinel.
+    let (response, _, _) = run_routes(&state, "missing429", &body, true);
+    assert_terms(&response, 1, &[("sentinel", 1)]);
+}
+
+#[test]
+fn lot3_sorted_512_scratch_is_sampled() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use surch_types::execution::ExecutionContext;
+
+    use super::TermsFinishPhase;
+
+    // 512 distinct keys, count 1 each: the counts map iterates in key
+    // order, so the finalizer's stable sort sees an already-sorted
+    // input (511 comparisons on Rust 1.96). Window
+    // FIRST_SORT_COMPARISON: an independent meter reads 101 during the
+    // comparisons and 0 outside the sort. Sampling from comparison 0
+    // latches peak=101; the pre-fix mask (every 1024th) never samples.
+    let state = AppState::default();
+    let properties = json!({"code_kw": {"type": "keyword"}});
+    let mapping = IndexMapping::from_properties_value(&properties).expect("mapping");
+    state.create_index("sorted512", Some(mapping), json!({}), Default::default());
+    let writes: Vec<DocumentWriteOperation> = (0..512)
+        .map(|i| DocumentWriteOperation::Index {
+            index: "sorted512".to_owned(),
+            id: format!("d{i:04}"),
+            source: json!({"code_kw": format!("k{i:03}")}),
+        })
+        .collect();
+    assert!(state
+        .apply_document_writes(writes)
+        .iter()
+        .all(|item| matches!(item, DocumentWriteResult::Applied { .. })));
+    state.refresh_index("sorted512").expect("refresh");
+    let body = json!({
+        "size": 0,
+        "track_total_hits": true,
+        "query": {"match_all": {}},
+        "aggs": {"values": {"terms": {"field": "code_kw", "size": 10}}},
+    });
+    let request = parse_search_request(&body.to_string()).expect("valid request");
+    let indices = ["sorted512".to_owned()];
+
+    set_doc_values_aggs_override_for_test(Some(false));
+    set_streaming_terms_disabled_for_test(true);
+    let run_limited = |limit: u64| {
+        let comparisons = Arc::new(AtomicUsize::new(0));
+        let comparisons_hook = Arc::clone(&comparisons);
+        lot3_meter_set(0);
+        take_doc_values_aggs_served_for_test();
+        take_streaming_terms_served_for_test();
+        let result = {
+            let _guard = FinishHookGuard::install(Arc::new(move |phase| match phase {
+                TermsFinishPhase::SortComparison(_) => {
+                    comparisons_hook.fetch_add(1, Ordering::SeqCst);
+                    lot3_meter_set(101);
+                }
+                TermsFinishPhase::AfterSort => lot3_meter_set(0),
+                _ => {}
+            }));
+            let context = ExecutionContext::cancellable().with_memory_limit(limit, lot3_meter);
+            let result = run_search_with_context(&state, &indices, &request, Some(&context));
+            (result, context.peak_memory())
+        };
+        let served = (
+            take_doc_values_aggs_served_for_test(),
+            take_streaming_terms_served_for_test(),
+        );
+        (comparisons.load(Ordering::SeqCst), result, served)
+    };
+
+    let (comparisons, (result, _peak), served) = run_limited(100);
+    eprintln!("lot3 D3 limit100: comparisons={comparisons} served={served:?} result={result:?}");
+    assert_eq!(comparisons, 511, "sorted 512 keys on Rust 1.96");
+    let error = result.expect_err("peak 101 over limit 100 must refuse");
+    assert_circuit_breaking(&error);
+    assert_eq!(served, (0, 0), "a refused sort serves nothing");
+
+    let (comparisons, (result, peak), served) = run_limited(101);
+    assert_eq!(comparisons, 511, "sorted 512 keys on Rust 1.96");
+    let response = result.expect("peak == limit stays admissible");
+    assert_eq!(peak, 101, "the sampled peak is the sort-time meter");
+    assert_eq!(served, (0, 0), "general route serves no counted route");
+    let value: Value = serde_json::from_str(&serialized(response)).expect("search JSON");
+    assert_eq!(value["hits"]["total"]["value"], 512, "{value}");
+    assert_eq!(
+        value["aggregations"]["values"]["buckets"]
+            .as_array()
+            .expect("buckets")
+            .len(),
+        10,
+        "{value}"
+    );
+    assert_eq!(
+        value["aggregations"]["values"]["sum_other_doc_count"], 502,
+        "{value}"
+    );
+    set_doc_values_aggs_override_for_test(None);
+    set_streaming_terms_disabled_for_test(false);
+    lot3_meter_set(0);
+}
+
+fn lot3_d4_fixture() -> (AppState, String) {
+    let state = AppState::default();
+    let mapping = IndexMapping::from_properties_value(&lot2a_properties()).expect("lot2a mapping");
+    state.create_index(LOT2A_INDEX, Some(mapping), json!({}), Default::default());
+    let writes: Vec<DocumentWriteOperation> = (0..60)
+        .map(|i| DocumentWriteOperation::Index {
+            index: LOT2A_INDEX.to_owned(),
+            id: format!("s{i:02}"),
+            source: json!({
+                "pays": "xx", "grp": "g1",
+                "code_kw": format!("c{}", i % 5),
+                "ville": format!("Ville{}", i % 13),
+            }),
+        })
+        .collect();
+    assert!(state
+        .apply_document_writes(writes)
+        .iter()
+        .all(|item| matches!(item, DocumentWriteResult::Applied { .. })));
+    state.refresh_index(LOT2A_INDEX).expect("refresh");
+    let body = terms_body(
+        json!({"bool": {
+            "must": [{"term": {"pays": "xx"}}],
+            "must_not": [{"term": {"grp": "never"}}],
+        }}),
+        "ville.raw",
+    );
+    (state, body.to_string())
+}
+
+#[test]
+fn lot3_rebuild_map_refusal_stops_before_vector() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use surch_types::execution::ExecutionContext;
+
+    use super::TermsFinishPhase;
+
+    // Window AFTER_REBUILT_INSERT_0 (streaming counts reconstruction):
+    // the injected memory refusal must stop the pipeline before the
+    // finalizer vector sees a single entry.
+    let (state, body) = lot3_d4_fixture();
+    let request = parse_search_request(&body).expect("valid request");
+    let indices = [LOT2A_INDEX.to_owned()];
+    let rebuilt = Arc::new(AtomicUsize::new(0));
+    let pushed = Arc::new(AtomicUsize::new(0));
+    let comparisons = Arc::new(AtomicUsize::new(0));
+    let built = Arc::new(AtomicUsize::new(0));
+    let (rebuilt_h, pushed_h, comparisons_h, built_h) = (
+        Arc::clone(&rebuilt),
+        Arc::clone(&pushed),
+        Arc::clone(&comparisons),
+        Arc::clone(&built),
+    );
+    lot3_meter_set(0);
+    take_streaming_terms_served_for_test();
+    take_doc_values_aggs_served_for_test();
+    let result = {
+        let _guard = FinishHookGuard::install(Arc::new(move |phase| match phase {
+            TermsFinishPhase::RebuiltInserted(i) => {
+                rebuilt_h.fetch_add(1, Ordering::SeqCst);
+                if i == 0 {
+                    lot3_meter_set(101);
+                }
+            }
+            TermsFinishPhase::SortedPushed(_) => {
+                pushed_h.fetch_add(1, Ordering::SeqCst);
+            }
+            TermsFinishPhase::SortComparison(_) => {
+                comparisons_h.fetch_add(1, Ordering::SeqCst);
+            }
+            TermsFinishPhase::ResultBuilt => {
+                built_h.fetch_add(1, Ordering::SeqCst);
+            }
+            _ => {}
+        }));
+        let context = ExecutionContext::cancellable().with_memory_limit(100, lot3_meter);
+        run_search_with_context(&state, &indices, &request, Some(&context))
+    };
+    eprintln!(
+        "lot3 D4 map: rebuilt={} pushed={} comparisons={} built={} result={result:?}",
+        rebuilt.load(Ordering::SeqCst),
+        pushed.load(Ordering::SeqCst),
+        comparisons.load(Ordering::SeqCst),
+        built.load(Ordering::SeqCst),
+    );
+    assert_eq!(
+        rebuilt.load(Ordering::SeqCst),
+        1,
+        "refusal fires after insert 0"
+    );
+    assert_eq!(
+        pushed.load(Ordering::SeqCst),
+        0,
+        "zero entries in the vector"
+    );
+    assert_eq!(comparisons.load(Ordering::SeqCst), 0, "zero comparisons");
+    assert_eq!(built.load(Ordering::SeqCst), 0, "zero results built");
+    assert_circuit_breaking(&result.expect_err("the refusal must surface as 429"));
+    assert_eq!(
+        (
+            take_doc_values_aggs_served_for_test(),
+            take_streaming_terms_served_for_test()
+        ),
+        (0, 0),
+        "a refused reconstruction serves nothing"
+    );
+    lot3_meter_set(0);
+    let replay = run_search_checked(&state, &indices, &request).expect("healthy replay");
+    assert_eq!(replay.hits.total.as_ref().expect("total").value, 60);
+    assert_eq!(
+        take_streaming_terms_served_for_test(),
+        1,
+        "the replay serves"
+    );
+}
+
+#[test]
+fn lot3_rebuild_vec_refusal_stops_before_sort() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use surch_types::execution::ExecutionContext;
+
+    use super::TermsFinishPhase;
+
+    // Window AFTER_SORTED_PUSH_0 (finalizer vector reconstruction):
+    // the injected refusal must stop before the sort compares once.
+    let (state, body) = lot3_d4_fixture();
+    let request = parse_search_request(&body).expect("valid request");
+    let indices = [LOT2A_INDEX.to_owned()];
+    let pushed = Arc::new(AtomicUsize::new(0));
+    let comparisons = Arc::new(AtomicUsize::new(0));
+    let built = Arc::new(AtomicUsize::new(0));
+    let (pushed_h, comparisons_h, built_h) = (
+        Arc::clone(&pushed),
+        Arc::clone(&comparisons),
+        Arc::clone(&built),
+    );
+    lot3_meter_set(0);
+    take_streaming_terms_served_for_test();
+    take_doc_values_aggs_served_for_test();
+    let result = {
+        let _guard = FinishHookGuard::install(Arc::new(move |phase| match phase {
+            TermsFinishPhase::SortedPushed(i) => {
+                pushed_h.fetch_add(1, Ordering::SeqCst);
+                if i == 0 {
+                    lot3_meter_set(101);
+                }
+            }
+            TermsFinishPhase::SortComparison(_) => {
+                comparisons_h.fetch_add(1, Ordering::SeqCst);
+            }
+            TermsFinishPhase::ResultBuilt => {
+                built_h.fetch_add(1, Ordering::SeqCst);
+            }
+            _ => {}
+        }));
+        let context = ExecutionContext::cancellable().with_memory_limit(100, lot3_meter);
+        run_search_with_context(&state, &indices, &request, Some(&context))
+    };
+    eprintln!(
+        "lot3 D4 vec: pushed={} comparisons={} built={} result={result:?}",
+        pushed.load(Ordering::SeqCst),
+        comparisons.load(Ordering::SeqCst),
+        built.load(Ordering::SeqCst),
+    );
+    assert_eq!(
+        pushed.load(Ordering::SeqCst),
+        1,
+        "refusal fires after push 0"
+    );
+    assert_eq!(comparisons.load(Ordering::SeqCst), 0, "zero comparisons");
+    assert_eq!(built.load(Ordering::SeqCst), 0, "zero results built");
+    assert_circuit_breaking(&result.expect_err("the refusal must surface as 429"));
+    assert_eq!(
+        (
+            take_doc_values_aggs_served_for_test(),
+            take_streaming_terms_served_for_test()
+        ),
+        (0, 0),
+        "a refused reconstruction serves nothing"
+    );
+    lot3_meter_set(0);
+    let replay = run_search_checked(&state, &indices, &request).expect("healthy replay");
+    assert_eq!(replay.hits.total.as_ref().expect("total").value, 60);
+    assert_eq!(
+        take_streaming_terms_served_for_test(),
+        1,
+        "the replay serves"
+    );
+}
+
+#[test]
+fn lot3_post_sort_refusal_stops_before_buckets() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use surch_types::execution::ExecutionContext;
+
+    use super::TermsFinishPhase;
+
+    // Window AFTER_SORT_BEFORE_BUCKETS: the injected refusal lands
+    // right after the sort returns; no bucket/result may be built.
+    let (state, body) = lot3_d4_fixture();
+    let request = parse_search_request(&body).expect("valid request");
+    let indices = [LOT2A_INDEX.to_owned()];
+    let comparisons = Arc::new(AtomicUsize::new(0));
+    let built = Arc::new(AtomicUsize::new(0));
+    let (comparisons_h, built_h) = (Arc::clone(&comparisons), Arc::clone(&built));
+    lot3_meter_set(0);
+    take_streaming_terms_served_for_test();
+    take_doc_values_aggs_served_for_test();
+    let result = {
+        let _guard = FinishHookGuard::install(Arc::new(move |phase| match phase {
+            TermsFinishPhase::SortComparison(_) => {
+                comparisons_h.fetch_add(1, Ordering::SeqCst);
+            }
+            TermsFinishPhase::AfterSort => lot3_meter_set(101),
+            TermsFinishPhase::ResultBuilt => {
+                built_h.fetch_add(1, Ordering::SeqCst);
+            }
+            _ => {}
+        }));
+        let context = ExecutionContext::cancellable().with_memory_limit(100, lot3_meter);
+        run_search_with_context(&state, &indices, &request, Some(&context))
+    };
+    eprintln!(
+        "lot3 D4 post-sort: comparisons={} built={} result={result:?}",
+        comparisons.load(Ordering::SeqCst),
+        built.load(Ordering::SeqCst),
+    );
+    assert!(comparisons.load(Ordering::SeqCst) > 0, "the sort did run");
+    assert_eq!(built.load(Ordering::SeqCst), 0, "zero buckets built");
+    assert_circuit_breaking(&result.expect_err("the refusal must surface as 429"));
+    assert_eq!(
+        (
+            take_doc_values_aggs_served_for_test(),
+            take_streaming_terms_served_for_test()
+        ),
+        (0, 0),
+        "a refused finalization serves nothing"
+    );
+    lot3_meter_set(0);
+    let replay = run_search_checked(&state, &indices, &request).expect("healthy replay");
+    assert_eq!(replay.hits.total.as_ref().expect("total").value, 60);
+    assert_eq!(
+        take_streaming_terms_served_for_test(),
+        1,
+        "the replay serves"
+    );
+}
+
+fn lot3_dv_refusal_case(state: &AppState, body: &Value) {
+    use std::sync::Arc;
+
+    use surch_types::execution::ExecutionContext;
+
+    use super::doc_values_aggs::take_whole_index_shortcut_served_for_test;
+    use super::TermsFinishPhase;
+
+    let request = parse_search_request(&body.to_string()).expect("valid request");
+    let indices = [LOT2A_INDEX.to_owned()];
+    lot3_meter_set(0);
+    take_doc_values_aggs_served_for_test();
+    take_whole_index_shortcut_served_for_test();
+    take_streaming_terms_served_for_test();
+    set_doc_values_aggs_override_for_test(Some(true));
+    let result = {
+        let _guard = FinishHookGuard::install(Arc::new(move |phase| {
+            if phase == TermsFinishPhase::LastTermsPostSort {
+                lot3_meter_set(101);
+            }
+        }));
+        let context = ExecutionContext::cancellable().with_memory_limit(100, lot3_meter);
+        run_search_with_context(state, &indices, &request, Some(&context))
+    };
+    set_doc_values_aggs_override_for_test(None);
+    let served = (
+        take_doc_values_aggs_served_for_test(),
+        take_whole_index_shortcut_served_for_test(),
+        take_streaming_terms_served_for_test(),
+    );
+    eprintln!("lot3 D5 refusal: served={served:?} result={result:?}");
+    assert_circuit_breaking(&result.expect_err("the last-terms refusal must surface as 429"));
+    assert_eq!(
+        served,
+        (0, 0, 0),
+        "no served counter after a last-terms refusal"
+    );
+    lot3_meter_set(0);
+}
+
+#[test]
+fn lot3_dv_last_terms_memory_refusal_not_served() {
+    // Window LAST_TERMS_POST_SORT, historical branch (`match_all` on
+    // `code_kw`, doc-values forced): `terms` alone, then in last
+    // position after `cardinality`. Pre-fix the branches recorded
+    // served before the outer arbitration rendered the 429.
+    let state = build_lot2a_state();
+    let terms_only = json!({
+        "size": 0,
+        "track_total_hits": true,
+        "query": {"match_all": {}},
+        "aggs": {"values": {"terms": {"field": "code_kw", "size": 10}}},
+    });
+    let terms_last = json!({
+        "size": 0,
+        "track_total_hits": true,
+        "query": {"match_all": {}},
+        "aggs": {
+            "distinct": {"cardinality": {"field": "code_kw"}},
+            "values": {"terms": {"field": "code_kw", "size": 10}},
+        },
+    });
+    for body in [&terms_only, &terms_last] {
+        lot3_dv_refusal_case(&state, body);
+        let (response, served) = run(&state, LOT2A_INDEX, body, Some(true));
+        assert_eq!(served, 1, "{response}");
+        assert_terms_minimal(&response, 6, &[("c1", 3), ("c2", 2), ("c3", 1)]);
+    }
+}
+
+#[test]
+fn lot3_mustnot_last_terms_memory_refusal_not_served() {
+    // Window LAST_TERMS_POST_SORT, `run_mustnot_doc_values` branch:
+    // same shapes over the certified must_not selection (4 retained).
+    let state = build_lot2a_state();
+    let terms_only = json!({
+        "size": 0,
+        "track_total_hits": true,
+        "query": lot2a_query(),
+        "aggs": {"values": {"terms": {"field": "code_kw", "size": 10}}},
+    });
+    let terms_last = json!({
+        "size": 0,
+        "track_total_hits": true,
+        "query": lot2a_query(),
+        "aggs": {
+            "distinct": {"cardinality": {"field": "code_kw"}},
+            "values": {"terms": {"field": "code_kw", "size": 10}},
+        },
+    });
+    for body in [&terms_only, &terms_last] {
+        lot3_dv_refusal_case(&state, body);
+        let (response, served) = run(&state, LOT2A_INDEX, body, Some(true));
+        assert_eq!(served, 1, "{response}");
+        assert_terms_minimal(&response, 4, &[("c1", 1), ("c2", 2), ("c3", 1)]);
+        if body["aggs"].get("distinct").is_some() {
+            assert_eq!(
+                response["aggregations"]["distinct"]["value"], 3,
+                "{response}"
+            );
+        }
+    }
+}
+
+fn assert_terms_minimal(response: &Value, total: u64, expected: &[(&str, u64)]) {
+    assert_eq!(response["hits"]["total"]["value"], total, "{response}");
+    assert_eq!(
+        buckets(response),
+        expected
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), *v))
+            .collect::<BTreeMap<_, _>>()
     );
 }

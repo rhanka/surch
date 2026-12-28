@@ -566,3 +566,56 @@ fn terms429_intermediate_sort_peak_refused() {
         "the final state fits well inside the refused budget"
     );
 }
+
+/// Design revision D3: jemalloc observation of the real sort scratch
+/// on an isolated sorted input (512 distinct keys, count 1, `size`
+/// 10 — the unit twin `lot3_sorted_512_scratch_is_sampled` pins the
+/// sampling; this pins that the stable sort really allocates its
+/// scratch buffer before the first comparison on this toolchain).
+/// The inactive-`must_not` selection keeps the historical general
+/// selection (the streaming collector serves it and shares the same
+/// finalizer, so the scratch observation holds either way). The
+/// process-allocated delta also carries the counts map / vector
+/// coexistence; only the semantics (total, buckets, sum_other) are
+/// asserted, the bytes are printed for the record.
+#[test]
+#[ignore = "heavy lot-3 sorted-512 scratch probe: run with --ignored --nocapture"]
+fn terms429_sorted512_scratch_observed() {
+    let state = AppState::default();
+    let properties = json!({
+        "code_kw": {"type": "keyword"},
+        "pays": {"type": "keyword"},
+        "grp": {"type": "keyword"},
+    });
+    let mapping = IndexMapping::from_properties_value(&properties).expect("sorted512 mapping");
+    state.create_index("sorted512", Some(mapping), json!({}), Default::default());
+    let writes: Vec<DocumentWriteOperation> = (0..512)
+        .map(|i| DocumentWriteOperation::Index {
+            index: "sorted512".to_owned(),
+            id: format!("d{i:04}"),
+            source: json!({"pays": "xx", "grp": "g1", "code_kw": format!("k{i:03}")}),
+        })
+        .collect();
+    write_all(&state, "sorted512", writes);
+    state.refresh_index("sorted512").expect("sorted512 refresh");
+
+    let scenario = Scenario {
+        name: "sorted512_inactive_codekw_s10",
+        index: "sorted512",
+        body: terms_body(
+            json!({"bool": {
+                "must": [{"term": {"pays": "xx"}}],
+                "must_not": [{"term": {"grp": "never"}}],
+            }}),
+            "code_kw",
+        ),
+        expected: (512, 10, 502),
+    };
+    // Warm-up (unmeasured meter), then the measured run.
+    run_once(&state, &scenario, false);
+    let (peak_thread, peak_alloc, _rss, _hwm, _elapsed) = run_once(&state, &scenario, true);
+    eprintln!(
+        "TERMS429_SORTED512 peak_thread_bytes={peak_thread} peak_alloc_delta_bytes={peak_alloc} meter_calls={}",
+        METER_CALLS.load(Ordering::Relaxed)
+    );
+}

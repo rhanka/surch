@@ -3712,14 +3712,11 @@ pub fn run_search_with_context(
             }
             // Preserve partial buckets. If scoring stopped before collection,
             // finalize the requested aggregations over zero documents.
+            // Design revision D4: that finalization may itself refuse on
+            // the cancelled checkpoint; the empty payloads are then built
+            // directly, without re-entering it.
             if response.aggregations.is_none() && !request.aggs.is_empty() {
-                response.aggregations = compute_aggregations(
-                    &request.aggs,
-                    &[],
-                    &SubfieldProjections::default(),
-                    &BTreeMap::new(),
-                    None,
-                );
+                response.aggregations = empty_aggregation_results(&request.aggs);
             }
             Ok(response)
         }
@@ -4071,6 +4068,35 @@ fn run_search_paths(
     if !streaming_recorded_general {
         record_general_path_traversal();
     }
+    run_general_on_view(
+        state,
+        indices,
+        request,
+        constant_score,
+        scoring_enabled,
+        started_at,
+        resolved_candidates,
+    )
+}
+
+/// Terms429 lot 3 design revision D1: the historical general path over
+/// one view of the state (the live store, or the pinned private view
+/// of the streaming fallback). Candidate resolution
+/// ([`match_documents_for_index_reusing`]), scoring, `min_score`,
+/// stored projections (F17), sort and aggregations all read this one
+/// view, so the answer is one whole generation. The caller owns the
+/// traversal accounting (`record_general_path_traversal`, phase
+/// entry); this function records none.
+#[allow(clippy::too_many_arguments)]
+fn run_general_on_view(
+    state: &AppState,
+    indices: &[String],
+    request: &SearchRequest,
+    constant_score: Option<f64>,
+    scoring_enabled: bool,
+    started_at: Instant,
+    mut resolved_candidates: Option<ResolvedCandidates>,
+) -> Result<SearchResponse, OpenSearchError> {
     let t_general = std::time::Instant::now();
     let mut matched_documents: Vec<ScoredDocument> = Vec::new();
     for index in indices {
@@ -4168,13 +4194,15 @@ fn run_search_paths(
         tracked_max_score(request, page)
     };
     let total = matched_documents.len() as u64;
+    // Design revision D4: a finalizer refusal propagates out of the
+    // general path (the outer arbitration keeps the timeout partial).
     let aggregations = compute_aggregations(
         &request.aggs,
         &matched_documents,
         &subfield_projections,
         &mappings,
         first_index,
-    );
+    )?;
     let sort_values = (!default_sort)
         .then(|| SortValueContext::new(&request.sort, sort_mapping, &subfield_projections));
     let hits = paginate_hits(
@@ -4755,9 +4783,10 @@ fn validate_streaming_subfields(
 /// on the new generation (bounded attempts) — the walk can never count
 /// ids of one generation over the documents of another. When every
 /// attempt diverges, the repli general for THIS request serves from
-/// one pinned view ([`run_pinned_general_fallback`]): resolution and
-/// hydration under the same pinned reader, never the historical path's
-/// separate guards (re-review2 P1-1).
+/// one pinned private view ([`run_pinned_general_fallback`]): the
+/// historical general path over that view, so resolution, hydration,
+/// scoring and aggregations share one generation by construction
+/// (design revision D1, superseding re-review2 P1-1's own walk).
 ///
 /// Re-review P1-2: `surch_aggs_streaming_terms_total` is recorded only
 /// after the terminal arbitration wins — memory/cancellation
@@ -5061,12 +5090,37 @@ fn run_streaming_terms_aggs(
                     // must reach the memory budget before either is
                     // freed (the pre/post-finalization polls bracket
                     // states that no longer hold it).
+                    // Design revision D4: the first refusal stops the
+                    // reconstruction and propagates; only a query
+                    // timeout keeps the partial answer (empty buckets,
+                    // unserved), exactly as the pre-finalization poll
+                    // above arbitrates it.
                     let mut rebuilt: BTreeMap<TermsKey, (Value, u64)> = BTreeMap::new();
+                    let mut refusal: Option<CancelCause> = None;
                     for (i, (key, (value, count, _))) in counts.into_iter().enumerate() {
                         rebuilt.insert(key, (value, count));
-                        let _ = Stage::Aggregation.at(i);
+                        #[cfg(test)]
+                        terms_finish_phase_for_test(TermsFinishPhase::RebuiltInserted(i));
+                        if let Err(cause) = Stage::Aggregation.at(i) {
+                            refusal = Some(cause);
+                            break;
+                        }
                     }
-                    finish_terms_aggregation(rebuilt, size)
+                    match refusal {
+                        Some(CancelCause::QueryTimeout) => {
+                            timed_out_partial = true;
+                            empty_terms_result()
+                        }
+                        Some(cause) => return Err(OpenSearchError::from(cause)),
+                        None => match finish_terms_aggregation(rebuilt, size) {
+                            Ok(result) => result,
+                            Err(CancelCause::QueryTimeout) => {
+                                timed_out_partial = true;
+                                empty_terms_result()
+                            }
+                            Err(cause) => return Err(OpenSearchError::from(cause)),
+                        },
+                    }
                 }
                 StreamingAggKind::Cardinality { distinct } => AggResult::Value {
                     value: Value::from(distinct.len() as u64),
@@ -5120,12 +5174,10 @@ fn run_streaming_terms_aggs(
         return Ok(Some(response));
     }
     // Every attempt met a publication between fingerprint and pin.
-    // Re-review2 P1-1: the repli general for THIS request serves from
-    // one pinned view — candidate resolution (the walk over the pinned
-    // documents) and hydration under the same pinned reader, bounded
-    // by that pin's generation — never the historical general path,
-    // whose resolution and hydration read under separate guards and
-    // could count one generation's ids over another's documents.
+    // Design revision D1/D2: the terminal pinned general fallback
+    // serves this request from one private view (or propagates the
+    // pin's 404 if the index vanished) — never a decline back to the
+    // live general path below.
     run_pinned_general_fallback(
         state,
         index,
@@ -5134,50 +5186,30 @@ fn run_streaming_terms_aggs(
         scoring_enabled,
         started_at,
     )
+    .map(Some)
 }
 
-/// Score one block of the pinned general fallback exactly as
-/// [`streaming_block_scores`] scores a streaming block, over
-/// retained documents instead of bare sources.
-fn pinned_block_scores(
-    reader: &IndexReader<'_>,
-    query: Option<&SearchQuery>,
-    block: &[(u32, StoredDocument)],
-) -> Result<Vec<f64>, OpenSearchError> {
-    let Some(query) = query else {
-        return Ok(vec![1.0; block.len()]);
-    };
-    let mut context = SearchScoringContext::new_prepared(reader, query, None, None, false)?;
-    let ids: Vec<u32> = block.iter().map(|(id, _)| *id).collect();
-    context.prepare_batch(query, &ids);
-    block
-        .iter()
-        .enumerate()
-        .map(|(slot, (id, doc))| {
-            context.set_batch_slot(&ids, slot)?;
-            score_for_query(query, *id, &context, Some(doc.source.as_ref()))
-        })
-        .collect()
-}
-
-/// Terms429 lot 3 re-review2 P1-1: the repli general for a request
-/// whose streaming selections all diverged on fingerprint. Candidate
-/// resolution, hydration, scoring, F17 validation and the mapping all
-/// read through ONE pinned reader/view
-/// (`with_pinned_reader`): the walk over the pinned documents IS the
-/// resolution (full-scan arm, `_source` re-check included, fuzzy
-/// expansions resolved under the same reader), so no publication can
-/// split resolution from hydration — the pin's generation bounds the
-/// whole fallback by construction, and a publication landing meanwhile
-/// installs its generation beside the pin. The retained-document
-/// post-processing (constant score, `min_score`, sort, aggregations,
-/// pagination) is the historical general path's verbatim, so the
-/// answer is a whole generation with full general parity — including
-/// the NaN representative the streaming collector declines. An absent
-/// index declines (`Ok(None)`) to the general path's empty answer: no
-/// generation exists there to mix. This fallback is NOT counted
-/// streaming-served (it is a general answer), and it marks no pending
-/// served flag.
+/// Terms429 lot 3 design revision D1/D2: the terminal fallback for a
+/// request whose three streaming selections all diverged on
+/// fingerprint. Every candidate, prefix, expansion, mapping and
+/// scoring snapshot of the failed attempts is abandoned here: the
+/// historical general path ([`run_general_on_view`]) runs over a
+/// private pinned view of the published generation
+/// ([`AppState::pinned_general_view`], the live store lock released
+/// before resolution, `resolved_candidates = None`), so its
+/// selection is [`match_documents_for_index_reusing`]'s unchanged —
+/// postings decide where they decide, `_source` re-checks only where
+/// the historical path re-checks. No user scroll reservation is made.
+/// The answer is one whole generation with full general parity —
+/// including the NaN representative the streaming collector declines
+/// — counted as a general traversal, never as streaming-served.
+///
+/// D2: terminal, including a vanished index. A pin that misses
+/// propagates its 404 `index_not_found_exception`; there is no
+/// `Ok(None)` after the three attempts (the legitimate earlier
+/// declines — NaN, mapping outside the gate perimeter — stay
+/// distinct in the caller). After the pin miss, nothing re-resolves
+/// on the live store, nothing is published and no counter moves.
 fn run_pinned_general_fallback(
     state: &AppState,
     index: &str,
@@ -5185,162 +5217,41 @@ fn run_pinned_general_fallback(
     constant_score: Option<f64>,
     scoring_enabled: bool,
     started_at: Instant,
-) -> Result<Option<SearchResponse>, OpenSearchError> {
-    let query = request.query.as_ref();
-    let t_general = std::time::Instant::now();
-    let Some(walk) = state.with_pinned_reader(
-        index,
-        |reader, view| -> Result<SearchResponse, OpenSearchError> {
-            let mapping = reader.mapping().clone();
-            let no_projections = SubfieldProjections::default();
-            // Fuzzy verification expansions resolved under THIS reader
-            // (the generation the walk reads), exactly as the
-            // full-scan arm of `match_documents_for_index_reusing`
-            // resolves them.
-            let mut expansions = PreparedFuzzyExpansions::new();
-            if let Some(q) = query {
-                let mut clauses = Vec::new();
-                collect_fuzzy_clauses(q, &mut clauses);
-                for clause in clauses {
-                    if let Some(key) = fuzzy_clause_key(clause) {
-                        if let std::collections::hash_map::Entry::Vacant(entry) =
-                            expansions.entry(key)
-                        {
-                            let expanded = entry.key().expand(reader)?;
-                            entry.insert(std::sync::Arc::new(expanded));
-                        }
-                    }
-                }
+) -> Result<SearchResponse, OpenSearchError> {
+    #[cfg(test)]
+    if let Some(hook) = &state.before_pinned_fallback_for_test {
+        hook();
+    }
+    state.ensure_terms_ready(index);
+    // `mut` only for the #[cfg(test)] hook transmission below.
+    #[allow(unused_mut)]
+    let mut view = match state.pinned_general_view(&[index.to_owned()]) {
+        Ok(view) => view,
+        Err(error) => {
+            #[cfg(test)]
+            if let Some(hook) = &state.after_missing_pin_for_test {
+                hook();
             }
-            let expansions_ref = if expansions.is_empty() {
-                None
-            } else {
-                Some(&expansions)
-            };
-            let accept = |source: &Value| -> bool {
-                match query {
-                    Some(q) => query_matches_with_expansions(q, source, &mapping, expansions_ref),
-                    None => true,
-                }
-            };
-            // Build the scoring context up front on an empty block, as
-            // the streaming walk does: a zero-match fallback surfaces
-            // the same typed error as the general path.
-            if query.is_some() {
-                pinned_block_scores(reader, query, &[])?;
-            }
-            let mut pairs: Vec<(u32, ScoredDocument)> = Vec::new();
-            let mut walk_error: Option<OpenSearchError> = None;
-            let _stopped_early = view.for_each_document_block(
-                index,
-                STREAMING_TERMS_BLOCK_SIZE,
-                &accept,
-                &mut |block| {
-                    let scores = match pinned_block_scores(reader, query, block) {
-                        Ok(scores) => scores,
-                        Err(error) => {
-                            walk_error = Some(error);
-                            return false;
-                        }
-                    };
-                    for ((doc_id, doc), score) in block.iter().zip(scores) {
-                        pairs.push((
-                            *doc_id,
-                            ScoredDocument {
-                                doc: StoredDocument {
-                                    index: doc.index.clone(),
-                                    id: doc.id.clone(),
-                                    source: std::sync::Arc::clone(&doc.source),
-                                },
-                                score,
-                            },
-                        ));
-                    }
-                    true
-                },
-            );
-            if let Some(error) = walk_error.take() {
-                return Err(error);
-            }
-            metrics::histogram!("surch_dbg_general_match_us")
-                .record(t_general.elapsed().as_micros() as f64);
-            metrics::histogram!("surch_dbg_general_matched").record(pairs.len() as f64);
-            if let Some(constant) = constant_score {
-                for (slot, (_, document)) in pairs.iter_mut().enumerate() {
-                    Stage::Scoring.at(slot)?;
-                    document.score = constant;
-                }
-            }
-            if scoring_enabled {
-                if let Some(min) = request.min_score {
-                    pairs.retain(|(_, doc)| !below_min_score(doc.score, min));
-                }
-            }
-            // F17 inheritance under the same pinned reader (dotted
-            // aggregated fields only; the general path's stored
-            // projections are not read live here — their keys are
-            // recomputed from `_source` for this gate's perimeter,
-            // exactly as the streaming collector counts them).
-            let kept_ids: Vec<u32> = if (pairs.len() as u64) <= SMALL_MATCHED_SET_MAX {
-                pairs.iter().map(|(id, _)| *id).collect()
-            } else {
-                Vec::new()
-            };
-            validate_streaming_subfields(state, reader, request, pairs.len() as u64, &kept_ids)?;
-            Stage::Scoring.check()?;
-            let mut matched_documents: Vec<ScoredDocument> =
-                pairs.into_iter().map(|(_, doc)| doc).collect();
-            sort_scored_documents(
-                &mut matched_documents,
-                &request.sort,
-                scoring_enabled,
-                Some(&mapping),
-                &no_projections,
-            );
-            let default_sort = is_default_score_sort(&request.sort);
-            let max_score = if default_sort {
-                compute_max_score(&matched_documents, scoring_enabled)
-            } else {
-                let from = usize::try_from(request.from.unwrap_or(0)).unwrap_or(usize::MAX);
-                let size = usize::try_from(request.size.unwrap_or(10)).unwrap_or(usize::MAX);
-                let page = matched_documents
-                    .iter()
-                    .skip(from)
-                    .take(size)
-                    .map(|document| document.score);
-                tracked_max_score(request, page)
-            };
-            let total = matched_documents.len() as u64;
-            let mut mappings: BTreeMap<&str, IndexMapping> = BTreeMap::new();
-            mappings.insert(index, mapping.clone());
-            let aggregations = compute_aggregations(
-                &request.aggs,
-                &matched_documents,
-                &no_projections,
-                &mappings,
-                Some(index),
-            );
-            let sort_values = (!default_sort)
-                .then(|| SortValueContext::new(&request.sort, Some(&mapping), &no_projections));
-            let hits = paginate_hits(
-                request,
-                &matched_documents,
-                scoring_enabled,
-                sort_values.as_ref(),
-            );
-            let mut response = build_search_response_with_total(
-                hits,
-                resolve_total_hits(total, request.track_total_hits.as_ref()),
-                started_at.elapsed().as_millis() as u64,
-            );
-            response.hits.max_score = max_score;
-            response.aggregations = aggregations;
-            Ok(response)
-        },
-    ) else {
-        return Ok(None);
+            return Err(error);
+        }
     };
-    Ok(Some(walk?))
+    // Transmit the candidate-resolution test window to the private
+    // view explicitly: a publication it lands still hits the LIVE
+    // store (the hook closes over it), while this view stays pinned.
+    #[cfg(test)]
+    {
+        view.after_candidate_resolution_for_test =
+            state.after_candidate_resolution_for_test.clone();
+    }
+    run_general_on_view(
+        &view,
+        &[index.to_owned()],
+        request,
+        constant_score,
+        scoring_enabled,
+        started_at,
+        None,
+    )
 }
 
 /// A12.1+A12.2+A12.3+A12.4: dispatch every declared aggregation against
@@ -5354,9 +5265,9 @@ fn compute_aggregations(
     subfield_projections: &SubfieldProjections,
     mappings: &BTreeMap<&str, IndexMapping>,
     first_index: Option<&str>,
-) -> Option<AggregationResults> {
+) -> Result<Option<AggregationResults>, OpenSearchError> {
     if specs.is_empty() {
-        return None;
+        return Ok(None);
     }
     let mapping = first_index.and_then(|index| mappings.get(index));
     let no_projections = SubfieldProjections::default();
@@ -5382,7 +5293,9 @@ fn compute_aggregations(
                 let keys =
                     |scored: &ScoredDocument| document_keys(scored, mappings, &views, &unmapped);
                 if let AggSpec::Terms { size, .. } = spec {
-                    compute_terms_aggregation(matched_documents, keys, *size)
+                    // Design revision D4: a finalizer refusal stops the
+                    // dispatch here; no later aggregation is computed.
+                    compute_terms_aggregation(matched_documents, keys, *size)?
                 } else {
                     compute_cardinality_aggregation(matched_documents, keys)
                 }
@@ -5415,7 +5328,39 @@ fn compute_aggregations(
         };
         out.push((name.clone(), result));
     }
-    Some(AggregationResults(out))
+    Ok(Some(AggregationResults(out)))
+}
+
+/// The empty payloads [`compute_aggregations`] returns over zero
+/// documents, built without entering any checkpoint: the
+/// timeout-partial answer's aggregations when the finalization itself
+/// refused (design revision D4 — the cancelled checkpoint must not be
+/// re-entered to build them).
+fn empty_aggregation_results(specs: &[(String, AggSpec)]) -> Option<AggregationResults> {
+    if specs.is_empty() {
+        return None;
+    }
+    Some(AggregationResults(
+        specs
+            .iter()
+            .map(|(name, spec)| {
+                let result = match spec {
+                    AggSpec::Terms { .. } => empty_terms_result(),
+                    AggSpec::Cardinality { .. } => AggResult::Value {
+                        value: Value::from(0_u64),
+                    },
+                    AggSpec::DateHistogram { .. } => AggResult::Buckets {
+                        buckets: Vec::new(),
+                    },
+                    AggSpec::Composite { .. } => AggResult::Composite {
+                        after_key: None,
+                        buckets: Vec::new(),
+                    },
+                };
+                (name.clone(), result)
+            })
+            .collect(),
+    ))
 }
 
 /// L2b: how an aggregation / sort reads one field of a matched document,
@@ -5610,6 +5555,50 @@ fn document_keys_from(
     keys
 }
 
+/// Terms429 lot 3 design revision (D3/D4/D5): phase windows inside the
+/// `terms` finalization, observed by tests to prove a refusal stops the
+/// pipeline at the phase that raised it (zero entries at the next phase)
+/// and that the sort scratch is sampled from the first comparison.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TermsFinishPhase {
+    /// Streaming counts reconstruction: entry `i` just inserted.
+    RebuiltInserted(usize),
+    /// Finalizer vector reconstruction: entry `i` just pushed.
+    SortedPushed(usize),
+    /// Finalizer sort: comparison `i` (0-based) is about to run.
+    SortComparison(usize),
+    /// Finalizer sort returned; buckets not built yet.
+    AfterSort,
+    /// Finalizer result built.
+    ResultBuilt,
+    /// Doc-values branches: every aggregation assembled, counters not
+    /// yet incremented (the last `terms` just finished).
+    LastTermsPostSort,
+}
+
+#[cfg(test)]
+pub(crate) type TermsFinishHook = std::sync::Arc<dyn Fn(TermsFinishPhase) + Send + Sync>;
+
+#[cfg(test)]
+thread_local! {
+    static TERMS_FINISH_HOOK: std::cell::RefCell<Option<TermsFinishHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_terms_finish_hook_for_test(hook: Option<TermsFinishHook>) {
+    TERMS_FINISH_HOOK.with(|cell| *cell.borrow_mut() = hook);
+}
+
+#[cfg(test)]
+pub(crate) fn terms_finish_phase_for_test(phase: TermsFinishPhase) {
+    let hook = TERMS_FINISH_HOOK.with(|cell| cell.borrow().clone());
+    if let Some(hook) = hook {
+        hook(phase);
+    }
+}
+
 /// A12.1: `terms` aggregation executor. Counts the distinct values of the
 /// field over the matched documents and returns the top `size` buckets
 /// ordered by `doc_count` desc, key asc (ES default `BucketOrder`
@@ -5628,7 +5617,7 @@ fn compute_terms_aggregation(
     matched_documents: &[ScoredDocument],
     document_keys: impl Fn(&ScoredDocument) -> BTreeMap<TermsKey, Value>,
     size: usize,
-) -> AggResult {
+) -> Result<AggResult, OpenSearchError> {
     let mut counts: BTreeMap<TermsKey, (Value, u64)> = BTreeMap::new();
     for scored in matched_documents
         .iter()
@@ -5638,38 +5627,50 @@ fn compute_terms_aggregation(
             counts.entry(key).or_insert((value, 0)).1 += 1;
         }
     }
-    finish_terms_aggregation(counts, size)
+    // Design revision D4: a refusal raised by the finalization
+    // propagates — the counting truncation above is arbitrated by the
+    // finalizer's own checkpoints, never presented as a complete count.
+    finish_terms_aggregation(counts, size).map_err(OpenSearchError::from)
 }
 
 /// A12.1 / L1c: the `terms` payload from the per-key counts (shared by the
 /// `_source` path above and the doc-values path).
-fn finish_terms_aggregation(counts: BTreeMap<TermsKey, (Value, u64)>, size: usize) -> AggResult {
-    // Two-stage sort: doc_count desc, then key asc as tiebreak.
-    // Re-review2 P1-3: poll (and sample the heap high-water mark)
-    // DURING the reconstruction and the sort — the rebuilt vector and
-    // the stable sort's scratch buffer are the intermediate peak, and
-    // both are freed before the caller's post-finalization poll,
-    // which therefore saw only the small final state and passed a
-    // budget the sort itself had blown through. The comparator
-    // samples without arbitrating (a sort cannot abort mid-call);
-    // the checkpoint right after the sort, and every later one,
-    // compares the sampled peak against the budget and latches the
-    // typed refusal.
+///
+/// Design revision D3/D4: every checkpoint here propagates. The vector
+/// reconstruction polls per entry from `i = 0`; the stable sort samples
+/// the heap high-water mark at comparisons 0, 1024, 2048… (Rust 1.96
+/// allocates the sort scratch before the first comparison, so sampling
+/// from comparison 0 observes every sort that compares at all); the
+/// checkpoint right after the sort arbitrates on the sampled peak
+/// (`peak > limit` refuses, `peak == limit` is admissible) before any
+/// bucket is built, and a last check after the result is built keeps a
+/// refusal raised by the final allocation from escaping as success.
+fn finish_terms_aggregation(
+    counts: BTreeMap<TermsKey, (Value, u64)>,
+    size: usize,
+) -> Result<AggResult, CancelCause> {
+    Stage::Aggregation.check()?;
     let mut sorted: Vec<(TermsKey, Value, u64)> = Vec::with_capacity(counts.len());
     for (i, (key, (value, count))) in counts.into_iter().enumerate() {
         sorted.push((key, value, count));
-        let _ = Stage::Aggregation.at(i);
+        #[cfg(test)]
+        terms_finish_phase_for_test(TermsFinishPhase::SortedPushed(i));
+        Stage::Aggregation.at(i)?;
     }
-    let comparisons = std::cell::Cell::new(0_usize);
+    Stage::Aggregation.check()?;
+    let mut comparisons = 0_usize;
     sorted.sort_by(|left, right| {
-        let n = comparisons.get() + 1;
-        comparisons.set(n);
-        if n & 1023 == 0 {
+        #[cfg(test)]
+        terms_finish_phase_for_test(TermsFinishPhase::SortComparison(comparisons));
+        if comparisons & 1023 == 0 {
             ExecutionContext::sample_active_memory();
         }
+        comparisons += 1;
         right.2.cmp(&left.2).then_with(|| left.0.cmp(&right.0))
     });
-    let _ = Stage::Aggregation.check();
+    #[cfg(test)]
+    terms_finish_phase_for_test(TermsFinishPhase::AfterSort);
+    Stage::Aggregation.check()?;
 
     let total: u64 = sorted.iter().map(|(_, _, count)| *count).sum();
     let buckets: Vec<AggBucket> = sorted
@@ -5682,10 +5683,24 @@ fn finish_terms_aggregation(counts: BTreeMap<TermsKey, (Value, u64)>, size: usiz
         })
         .collect();
     let returned: u64 = buckets.iter().map(|bucket| bucket.doc_count).sum();
-    AggResult::Terms {
+    let result = AggResult::Terms {
         doc_count_error_upper_bound: 0,
         sum_other_doc_count: total - returned,
         buckets,
+    };
+    #[cfg(test)]
+    terms_finish_phase_for_test(TermsFinishPhase::ResultBuilt);
+    Stage::Aggregation.check()?;
+    Ok(result)
+}
+
+/// The empty `terms` payload (no buckets): the timeout-partial answer
+/// of a finalization that itself refused (design revision D4).
+fn empty_terms_result() -> AggResult {
+    AggResult::Terms {
+        doc_count_error_upper_bound: 0,
+        sum_other_doc_count: 0,
+        buckets: Vec::new(),
     }
 }
 
