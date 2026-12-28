@@ -626,8 +626,9 @@ fn terms429_sorted512_scratch_observed() {
 /// no index, no request — while the comparator records the thread
 /// heap at the first comparison. Rust allocates the scratch before
 /// the first comparison, so the during-comparisons reading must
-/// exceed the pre-sort reading by the scratch, and fall back after
-/// the sort frees it. This isolates the buffer the whole-request
+/// exceed the pre-sort reading by the scratch, and return exactly
+/// to the pre-sort reading after the sort frees it. This isolates
+/// the buffer the whole-request
 /// probe above cannot attribute (counts map / vector coexistence).
 #[test]
 #[ignore = "heavy lot-3 sorted-512 isolated scratch probe: run with --ignored --nocapture"]
@@ -668,8 +669,8 @@ fn terms429_sorted512_scratch_isolated() {
         during > before,
         "the sort scratch must be live during the comparisons: before={before} during={during}"
     );
-    assert!(
-        after <= during,
-        "the scratch is freed when the sort returns: during={during} after={after}"
+    assert_eq!(
+        after, before,
+        "the scratch is freed when the sort returns: before={before} during={during} after={after}"
     );
 }
