@@ -3218,22 +3218,47 @@ fn lot3_streaming_pre_finalization_timeout_never_reenters_checkpoint() {
             block_token.cancel(CancelCause::QueryTimeout);
         }
     }));
-    let (phase_cause, phase_post) = (Arc::clone(&cause_seen), Arc::clone(&post_cause));
+    let walk_timeout = Arc::new(AtomicBool::new(false));
+    let (phase_cause, phase_post, phase_walk) = (
+        Arc::clone(&cause_seen),
+        Arc::clone(&post_cause),
+        Arc::clone(&walk_timeout),
+    );
     take_streaming_terms_served_for_test();
     take_doc_values_aggs_served_for_test();
     let result = {
-        let _guard = FinishHookGuard::install(Arc::new(move |_phase: TermsFinishPhase| {
-            if phase_cause.load(Ordering::SeqCst) {
-                phase_post.fetch_add(1, Ordering::SeqCst);
+        let _guard = FinishHookGuard::install(Arc::new(move |phase: TermsFinishPhase| {
+            // Re-review5 D4: the pre-validation checkpoint (:5028)
+            // records the timeout; the pre-finalization checkpoint
+            // (:5076) must then never run — its phase counts as a
+            // post-cause recall like any checkpoint-bearing phase.
+            match phase {
+                TermsFinishPhase::WalkValidationTimeout => {
+                    phase_walk.store(true, Ordering::SeqCst);
+                }
+                TermsFinishPhase::PreFinalizationCheckpoint => {
+                    if phase_walk.load(Ordering::SeqCst) {
+                        phase_post.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                _ if phase_cause.load(Ordering::SeqCst) => {
+                    phase_post.fetch_add(1, Ordering::SeqCst);
+                }
+                _ => {}
             }
         }));
         run_search_with_context(&state, &indices, &request, Some(&context))
     };
     eprintln!(
-        "lot3 D4 arm A: post_cause_phases={} result={result:?}",
-        post_cause.load(Ordering::SeqCst)
+        "lot3 D4 arm A: post_cause_phases={} walk_timeout={} result={result:?}",
+        post_cause.load(Ordering::SeqCst),
+        walk_timeout.load(Ordering::SeqCst)
     );
     assert!(cause_seen.load(Ordering::SeqCst), "the injection must land");
+    assert!(
+        walk_timeout.load(Ordering::SeqCst),
+        "the pre-validation checkpoint must constated the timeout"
+    );
     assert_eq!(
         post_cause.load(Ordering::SeqCst),
         0,
@@ -3314,30 +3339,53 @@ fn lot3_streaming_empty_terms_timeout_skips_finish_entry() {
             block_token.cancel(CancelCause::QueryTimeout);
         }
     }));
-    let (phase_cause, phase_post, phase_finish) = (
+    let walk_timeout = Arc::new(AtomicBool::new(false));
+    let (phase_cause, phase_post, phase_finish, phase_walk) = (
         Arc::clone(&cause_seen),
         Arc::clone(&post_cause),
         Arc::clone(&finish_entered),
+        Arc::clone(&walk_timeout),
     );
     take_streaming_terms_served_for_test();
     take_doc_values_aggs_served_for_test();
     let result = {
         let _guard = FinishHookGuard::install(Arc::new(move |phase: TermsFinishPhase| {
-            if phase == TermsFinishPhase::FinishEntered {
-                phase_finish.fetch_add(1, Ordering::SeqCst);
-            }
-            if phase_cause.load(Ordering::SeqCst) {
-                phase_post.fetch_add(1, Ordering::SeqCst);
+            // Re-review5 D4: same witness as arm A — once the
+            // pre-validation checkpoint records the timeout, the
+            // pre-finalization checkpoint phase is a post-cause
+            // recall and counts into `post_cause`.
+            match phase {
+                TermsFinishPhase::WalkValidationTimeout => {
+                    phase_walk.store(true, Ordering::SeqCst);
+                }
+                TermsFinishPhase::PreFinalizationCheckpoint => {
+                    if phase_walk.load(Ordering::SeqCst) {
+                        phase_post.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                _ => {
+                    if phase == TermsFinishPhase::FinishEntered {
+                        phase_finish.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if phase_cause.load(Ordering::SeqCst) {
+                        phase_post.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
             }
         }));
         run_search_with_context(&state, &indices, &request, Some(&context))
     };
     eprintln!(
-        "lot3 D4 arm B: post_cause_phases={} finish_entered={} result={result:?}",
+        "lot3 D4 arm B: post_cause_phases={} finish_entered={} walk_timeout={} result={result:?}",
         post_cause.load(Ordering::SeqCst),
-        finish_entered.load(Ordering::SeqCst)
+        finish_entered.load(Ordering::SeqCst),
+        walk_timeout.load(Ordering::SeqCst)
     );
     assert!(cause_seen.load(Ordering::SeqCst), "the injection must land");
+    assert!(
+        walk_timeout.load(Ordering::SeqCst),
+        "the pre-validation checkpoint must constated the timeout"
+    );
     assert_eq!(
         finish_entered.load(Ordering::SeqCst),
         0,
