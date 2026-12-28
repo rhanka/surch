@@ -903,6 +903,132 @@ async fn dropping_a_waiting_scroll_leaves_its_next_page_available() {
     assert_eq!(next["hits"]["hits"][0]["_id"], "sku-2");
 }
 
+/// Characterization of the preexisting P1-2 defect on `main` @ `a473fd2`
+/// (classification `.remote/terms429-lot3-classification-codex-2712.md`;
+/// lot 3 is PR #113, untouched by this test — its only new coupling, the
+/// `served` increment after rotation, does not exist on the base).
+/// `PendingJob::drop` closes the receiver BEFORE cancelling the context.
+/// A worker that wins `finish()` in between still runs `advance()`, which
+/// consumes the old scroll id and publishes a new one; the response
+/// carrying the new id is sent to the closed receiver and lost, so
+/// replaying with the old id answers 404. The late cancel lands on an
+/// already-completed context and cannot roll the rotation back.
+///
+/// This test PASSES on the defective base (it demonstrates the loss) and
+/// MUST FAIL once the separate fix lot lands (cancel-before-close or
+/// finish/advance arbitration): the worker would then observe the
+/// cancellation, `advance()` would not consume the old id, and the
+/// replay below would answer 200 instead of 404.
+///
+/// Determinism: the single worker is held at its first engine checkpoint
+/// (after the scroll page checkout, before `finish()`), the pending job
+/// is dropped on a helper thread whose cfg(test) pause suspends `Drop`
+/// exactly between `receiver.close()` and `context.cancel(...)`
+/// (see `arm_drop_pause` in the parent module; test-only, thread-local,
+/// no production behavior change), and only then is the worker
+/// released. Completion while the pause is held proves `finish()` won
+/// inside the window.
+#[tokio::test]
+async fn preexisting_p1_2_scroll_old_id_lost_on_http_abandon_characterization() {
+    let state = AppRouterState::default().app;
+    state.set_search_executor_for_test(executor(1, 2, DEFAULT_QUEUE_BYTES));
+    state.index_document("products", "sku-1", json!({"name": "desk"}));
+    state.index_document("products", "sku-2", json!({"name": "chair"}));
+    state.refresh_index("products").unwrap();
+    let old_id = state.scroll_table.insert(crate::scroll::ScrollContext {
+        indices: vec!["products".into()],
+        snapshot: state.scroll_snapshot(&["products".into()]).unwrap(),
+        request: parse_search_request(r#"{"size":1}"#).unwrap(),
+        cursor: 1,
+        size: 1,
+        expires_at: Instant::now() + WAIT,
+    });
+    let body = json!({"scroll_id": old_id, "scroll": "1m"}).to_string();
+    let executor = state.search_executor();
+    let (release_worker, active) = hold_worker(executor);
+    let mut abandoned = Box::pin(crate::search::scroll_handler(
+        State(state.clone()),
+        body.clone(),
+    ));
+    assert_pending(abandoned.as_mut());
+    assert_eq!(executor.shared.queue.lock().unwrap().waiting.len(), 1);
+
+    // Hold the worker at its first checkpoint, after the page checkout
+    // and before `finish()` (same queue rewrite as
+    // `disconnect_running_request`, gated instead of spinning).
+    let (running_tx, running) = oneshot::channel();
+    let (gate_tx, gate_rx) = mpsc::channel();
+    {
+        let mut queue = executor.shared.queue.lock().unwrap();
+        let job = queue.waiting.front_mut().unwrap();
+        let run = std::mem::replace(&mut job.run, Box::new(|_, _, _| unreachable!()));
+        job.run = Box::new(move |shared, submitted, batch| {
+            let mut started = Some(running_tx);
+            let mut gate = Some(gate_rx);
+            surch_types::execution::test_checkpoints::observe(
+                move |_, context| {
+                    if let Some(tx) = started.take() {
+                        tx.send(context.clone()).unwrap();
+                        gate.take().unwrap().recv_timeout(WAIT).unwrap();
+                    }
+                },
+                || run(shared, submitted, batch),
+            );
+        });
+    }
+    release_worker.send(()).unwrap();
+    assert_eq!(active.await.status(), StatusCode::OK);
+    let context = tokio::time::timeout(WAIT, running).await.unwrap().unwrap();
+
+    // Abandon the request on a helper thread: its `Drop` closes the
+    // receiver, signals `entered`, then suspends before the cancel.
+    let (entered_tx, entered) = mpsc::channel();
+    let (pause_release_tx, pause_release) = mpsc::channel();
+    let pause = DropPause {
+        entered: entered_tx,
+        release: pause_release,
+    };
+    let drop_thread = std::thread::spawn(move || {
+        arm_drop_pause(pause);
+        drop(abandoned);
+    });
+    entered.recv_timeout(WAIT).unwrap();
+    assert_eq!(
+        executor.job_count(),
+        1,
+        "worker must still be running inside the window"
+    );
+
+    // Release the worker: `finish()` wins while the cancel is withheld,
+    // `advance()` consumes the old id, and the response carrying the
+    // new id is discarded by the closed receiver.
+    gate_tx.send(()).unwrap();
+    wait_for_queue(executor, 0, 0).await;
+    assert_eq!(executor.job_count(), 0);
+    assert_eq!(
+        context.checkpoint(),
+        Ok(()),
+        "finish() must have completed the context before the cancel landed"
+    );
+
+    pause_release_tx.send(()).unwrap();
+    drop_thread.join().unwrap();
+
+    // The old entry was consumed by rotation, not restored: replaying
+    // the old id answers 404. The new id only ever existed in the lost
+    // response.
+    assert!(state.scroll_table.take(&old_id).is_none());
+    let replay = crate::search::scroll_handler(State(state), body)
+        .await
+        .into_response();
+    assert_eq!(replay.status(), StatusCode::NOT_FOUND);
+    let replay: Value = read_json(replay).await;
+    assert_eq!(
+        replay["error"]["root_cause"][0]["type"],
+        "search_context_missing_exception"
+    );
+}
+
 #[tokio::test]
 async fn queued_bytes_are_bounded_and_jobs_drain_in_fifo_order() {
     let executor = executor(1, 2, 4);
