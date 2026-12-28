@@ -17,7 +17,7 @@ use crate::{
         range_field_matches, wildcard_field_matches, MatchOperator, RangeBounds, TrackTotalHits,
     },
     search_executor::{execute, Endpoint},
-    state::{accepted_term_token, AppState},
+    state::{accepted_term_token, term_field_is_object, AppState},
     OpenSearchError,
 };
 
@@ -477,6 +477,15 @@ fn query_matches(query: &CountQuery, source: &Value, mapping: &IndexMapping) -> 
 }
 
 fn term_field_matches(source: &Value, field: &str, query: &str, mapping: &IndexMapping) -> bool {
+    // Fix3 P1 (relecture fix2) : meme regle que `_search` — un champ
+    // resolu `object` (`resolve_field`, litterale prioritaire) ne
+    // produit aucun token, quelle que soit la forme stockee. Sans
+    // cette porte, le scan comparait le scalaire `_source` et
+    // comptait `terms meta=["a"]` sur un champ objet alors que
+    // `_search` rend 0.
+    if term_field_is_object(mapping, field) {
+        return false;
+    }
     // Unified term guard (`state::accepted_term_token`): a raw empty
     // query never matches. A raw non-empty query normalizing to the
     // empty token matches the synthesized empty term among the mapped

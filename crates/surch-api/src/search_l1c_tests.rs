@@ -5956,6 +5956,25 @@ async fn f16_cancel_inside_range_terms_and_then_replay() {
     body["aggs"].as_object_mut().unwrap().remove("distinct");
     let request = parse_search_request(&body.to_string()).unwrap();
 
+    // Healthy enumeration reaches past the second Expansion poll
+    // (offset 1024), so a cancellation at the first poll is discarded
+    // by the NEXT poll inside `range_terms` itself.
+    let healthy_terms = state.with_search_reader(INDEX, |reader| {
+        reader
+            .expect("index reader")
+            .document_index_for_test()
+            .range_terms(
+                "COMMUNE_NAISSANCE.raw",
+                std::ops::Bound::Unbounded,
+                std::ops::Bound::Unbounded,
+            )
+    });
+    assert!(
+        healthy_terms.len() > 1_024,
+        "healthy enumeration must reach the second poll: {} terms",
+        healthy_terms.len()
+    );
+
     for cause in [CancelCause::ClientDisconnected, CancelCause::QueryTimeout] {
         let context = ExecutionContext::cancellable();
         let saw_expansion = Rc::new(Cell::new(false));
@@ -5978,13 +5997,53 @@ async fn f16_cancel_inside_range_terms_and_then_replay() {
             saw_expansion.get(),
             "the aggregation must enter range_terms"
         );
-        // With a nonempty enumeration, for_each_doc_value's first
-        // Stage::Aggregation.at(0) would return the cancellation before
-        // record_served. Serving before the final gate proves it got [].
+        // Direct source observation (lot 3 re-review D5): call
+        // `range_terms` itself under the same witness — the returned
+        // list, not the partial response shape, is the proof. Healthy
+        // it returns every term (asserted above); cancelled
+        // mid-enumeration it returns `[]`, discarded at the next poll.
+        let direct_context = ExecutionContext::cancellable();
+        let direct_token = direct_context.clone();
+        let direct_seen = Rc::new(Cell::new(false));
+        let direct_flag = Rc::clone(&direct_seen);
+        let direct_terms = test_checkpoints::observe(
+            move |stage, _| {
+                if stage == Stage::Expansion {
+                    direct_flag.set(true);
+                    assert!(direct_token.cancel(cause));
+                }
+            },
+            || {
+                state.with_search_reader(INDEX, |reader| {
+                    direct_context.enter(|| {
+                        reader
+                            .expect("index reader")
+                            .document_index_for_test()
+                            .range_terms(
+                                "COMMUNE_NAISSANCE.raw",
+                                std::ops::Bound::Unbounded,
+                                std::ops::Bound::Unbounded,
+                            )
+                    })
+                })
+            },
+        );
+        assert!(
+            direct_seen.get(),
+            "the direct call must enter the enumeration"
+        );
+        assert!(
+            direct_terms.is_empty(),
+            "range_terms must return [] under cancellation, got {} terms",
+            direct_terms.len()
+        );
+        // Design revision D5: the last checkpoint now arbitrates
+        // before `record_served`, so a cancelled finalization serves
+        // nothing (served = 0 below, exact replay at the end).
         assert_eq!(
             take_doc_values_aggs_served_for_test(),
-            1,
-            "range_terms must return []"
+            0,
+            "a cancelled finalization is not served"
         );
         match cause {
             CancelCause::ClientDisconnected => assert!(result.is_err()),
