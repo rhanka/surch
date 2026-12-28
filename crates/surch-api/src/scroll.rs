@@ -262,6 +262,8 @@ impl ScrollPage<'_> {
     ) -> Result<Option<String>, surch_types::execution::CancelCause> {
         let mut registry = self.table.shared.lock();
         context.finish()?;
+        #[cfg(test)]
+        crate::search_executor::pause_after_finish_if_armed();
         // A clear wins even if it raced a successful page.
         if let Some(id) = &self.id {
             if registry.entries.remove(id).is_none() {

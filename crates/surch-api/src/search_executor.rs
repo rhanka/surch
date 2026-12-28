@@ -226,6 +226,42 @@ fn pause_before_close_if_armed() {
     }
 }
 
+/// Test-only suspension point inside `ScrollPage::publish_arbitrated`,
+/// after the `finish()` CAS won and before the old scroll id is
+/// removed, armed per thread by [`arm_publish_pause`]. Compiled out of
+/// production. The residual P1-2 window (finish wins, then the handler
+/// is abandoned before any poll reads the response) needs exactly
+/// this suspension: the CAS outcome is already `COMPLETED` while the
+/// rotation has not happened yet.
+#[cfg(test)]
+pub(crate) struct PublishPause {
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static PUBLISH_PAUSE: std::cell::RefCell<Option<PublishPause>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test-only: suspend the next arbitrated scroll publication on this
+/// thread right after its winning `finish()` until `release` fires.
+/// The pause is taken at most once per arming.
+#[cfg(test)]
+pub(crate) fn arm_publish_pause(pause: PublishPause) {
+    PUBLISH_PAUSE.with(|slot| *slot.borrow_mut() = Some(pause));
+}
+
+#[cfg(test)]
+pub(crate) fn pause_after_finish_if_armed() {
+    let pause = PUBLISH_PAUSE.with(|slot| slot.borrow_mut().take());
+    if let Some(pause) = pause {
+        let _ = pause.entered.send(());
+        let _ = pause.release.recv_timeout(Duration::from_secs(10));
+    }
+}
+
 #[derive(Default)]
 struct Queue {
     /// Jobs with a worker slot reserved, even if the worker has yet to wake.
