@@ -2,7 +2,7 @@
 
 use std::{
     sync::{
-        atomic::{AtomicU64, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
         Arc,
     },
     time::Instant,
@@ -46,6 +46,13 @@ pub struct ExecutionContext {
     memory: Option<Arc<MemoryBudget>>,
     /// Reading of the meter when the executing thread entered the context.
     memory_origin: i64,
+    /// A service counter (the streaming terms collector's) whose
+    /// increment is deferred until every service arbitration of the
+    /// request (scroll advance, cache publication, handler exit) has
+    /// passed. Marked by the collector, flushed — terminal finish
+    /// arbitration, then increment — by the outermost search boundary
+    /// that owns those arbitrations (terms429 lot 3 re-review2 P1-2).
+    pending_served: Arc<AtomicBool>,
 }
 
 impl ExecutionContext {
@@ -58,6 +65,7 @@ impl ExecutionContext {
             deadline: None,
             memory: None,
             memory_origin: 0,
+            pending_served: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -81,18 +89,44 @@ impl ExecutionContext {
             .map_or(0, |memory| memory.peak.load(Ordering::Relaxed))
     }
 
-    fn check_memory(&self) -> Result<(), CancelCause> {
+    /// Sample the meter into the budget's high-water mark without
+    /// arbitrating: the peak concurrent heap since the request began,
+    /// including allocations freed again before the next checkpoint
+    /// (terms429 lot 3 re-review2 P1-3 — e.g. a sort's scratch buffer).
+    /// [`Self::check_memory`] compares this peak, not the instantaneous
+    /// reading, against the budget at every checkpoint.
+    fn sample_memory(&self) -> u64 {
         let Some(memory) = &self.memory else {
-            return Ok(());
+            return 0;
         };
         let used = (memory.meter)().saturating_sub(self.memory_origin);
         let used = u64::try_from(used).unwrap_or(0);
         memory.peak.fetch_max(used, Ordering::Relaxed);
-        if used > memory.limit {
+        memory.peak.load(Ordering::Relaxed)
+    }
+
+    fn check_memory(&self) -> Result<(), CancelCause> {
+        let Some(memory) = &self.memory else {
+            return Ok(());
+        };
+        let peak = self.sample_memory();
+        if peak > memory.limit {
             self.cancel(CancelCause::MemoryLimit);
             return self.cancel_cause().map_or(Ok(()), Err);
         }
         Ok(())
+    }
+
+    /// Mark this request's deferred service counter (see
+    /// `pending_served`): the caller flushes it after its own service
+    /// arbitrations pass.
+    pub fn mark_pending_served(&self) {
+        self.pending_served.store(true, Ordering::Relaxed);
+    }
+
+    /// Take (and clear) this request's deferred service mark.
+    pub fn take_pending_served(&self) -> bool {
+        self.pending_served.swap(false, Ordering::Relaxed)
     }
 
     pub fn new(server_deadline: Instant, query_deadline: Option<Instant>) -> Self {
@@ -185,17 +219,44 @@ impl ExecutionContext {
         self.cancel_cause().map_or(Ok(()), Err)
     }
 
-    /// [`Self::finish`] on the executing thread's active context (see
-    /// [`Self::enter`]), or `Ok(())` when no context is active (an
-    /// in-process search nothing can cancel). A collector nested inside
-    /// a search arbitrates its service accounting through here: the
-    /// completion transition is atomic against a concurrent disconnect,
-    /// so a request is counted served only when this arbitration wins.
-    pub fn finish_active() -> Result<(), CancelCause> {
+    /// Non-terminal arbitration on the executing thread's active
+    /// context (see [`Self::enter`]): `None` when no context is active
+    /// (an in-process search nothing can cancel), otherwise the
+    /// context's [`Self::checkpoint`] verdict WITHOUT marking it
+    /// complete. A collector nested inside a search uses this to mark
+    /// its deferred service counter ([`Self::mark_pending_served`])
+    /// instead of completing the request before the enclosing
+    /// handler's scroll/cache arbitrations have run (terms429 lot 3
+    /// re-review2 P1-2).
+    pub fn check_active() -> Option<Result<(), CancelCause>> {
+        ACTIVE.with_borrow(|active| active.as_ref().map(|context| context.checkpoint()))
+    }
+
+    /// Mark the active context's deferred service counter. Returns
+    /// whether a context was active to mark.
+    pub fn mark_active_pending_served() -> bool {
         ACTIVE.with_borrow(|active| match active {
-            Some(context) => context.finish(),
-            None => Ok(()),
+            Some(context) => {
+                context.mark_pending_served();
+                true
+            }
+            None => false,
         })
+    }
+
+    /// Sample the active context's heap meter into its high-water
+    /// mark (see [`Self::sample_memory`]), without arbitrating. A
+    /// long allocation-heavy stretch with no checkpoint of its own
+    /// (a sort, a counts reconstruction) samples through here so the
+    /// next checkpoint compares the budget against the peak actually
+    /// reached, not the heap still live after the stretch freed its
+    /// temporaries (re-review2 P1-3).
+    pub fn sample_active_memory() {
+        ACTIVE.with_borrow(|active| {
+            if let Some(context) = active {
+                context.sample_memory();
+            }
+        });
     }
 
     /// Mark execution complete if no cancellation has been recorded.
@@ -289,6 +350,46 @@ mod tests {
             assert_eq!(Stage::Hydration.check(), Ok(()));
         });
         assert_eq!(context.peak_memory(), 0);
+    }
+
+    #[test]
+    fn sampled_peak_between_checkpoints_is_compared_at_the_next_checkpoint() {
+        thread_local! {
+            static HELD_PEAK: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+        }
+        // Re-review2 P1-3: an allocation-heavy stretch (a sort) samples
+        // its high-water mark while its temporaries are live, then frees
+        // them. The next checkpoint must refuse against the SAMPLED peak
+        // even though the heap still live fits the budget again.
+        HELD_PEAK.set(0);
+        let context = ExecutionContext::cancellable().with_memory_limit(100, || HELD_PEAK.get());
+        context.enter(|| {
+            HELD_PEAK.set(10);
+            assert_eq!(Stage::Aggregation.check(), Ok(()));
+            // The stretch peaks far over the budget, sampled live...
+            HELD_PEAK.set(500);
+            ExecutionContext::sample_active_memory();
+            // ...and frees everything before the next checkpoint.
+            HELD_PEAK.set(10);
+            assert_eq!(context.peak_memory(), 500);
+            assert_eq!(
+                Stage::Aggregation.check(),
+                Err(CancelCause::MemoryLimit),
+                "the checkpoint compares the sampled high-water mark, \
+                 not the heap still live"
+            );
+        });
+        assert_eq!(context.finish(), Err(CancelCause::MemoryLimit));
+
+        // Deferred service marking is take-once per request.
+        let context = ExecutionContext::cancellable();
+        assert!(!context.take_pending_served());
+        context.mark_pending_served();
+        assert!(context.take_pending_served());
+        assert!(!context.take_pending_served());
+        // Clones share the mark (nested phases of one request).
+        context.mark_pending_served();
+        assert!(context.clone().take_pending_served());
     }
 
     #[test]

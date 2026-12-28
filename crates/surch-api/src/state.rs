@@ -2514,6 +2514,10 @@ pub struct AppState {
     pub(crate) after_streaming_block_for_test: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     pub(crate) before_streaming_pin_for_test: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    pub(crate) after_candidate_resolution_for_test: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    pub(crate) before_scroll_advance_for_test: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(crate) elastic_product_compat: bool,
     store: Arc<RwLock<MemoryStore>>,
     catalog: Arc<std::sync::Mutex<()>>,
@@ -2555,6 +2559,10 @@ impl Default for AppState {
             after_streaming_block_for_test: None,
             #[cfg(test)]
             before_streaming_pin_for_test: None,
+            #[cfg(test)]
+            after_candidate_resolution_for_test: None,
+            #[cfg(test)]
+            before_scroll_advance_for_test: None,
             search_executor: Arc::default(),
             bulk_executor: Arc::default(),
             bounded_search: false,
@@ -6274,6 +6282,10 @@ impl InMemoryIndex {
 /// whether the walk continues.
 type PinnedBlockConsumer<'a> = dyn FnMut(&[(u32, Value)]) -> bool + 'a;
 
+/// Consumer of one pinned document block
+/// ([`PinnedDocuments::for_each_document_block`], re-review2 P1-1).
+type PinnedDocumentBlockConsumer<'a> = dyn FnMut(&[(u32, StoredDocument)]) -> bool + 'a;
+
 /// The published documents of one index, frozen when the view was taken: ids,
 /// deletions and `_source`, what a scroll pins without its postings. It shares
 /// them by COW, so taking it copies pointers (a thousand for 29 M documents)
@@ -6345,6 +6357,68 @@ impl PinnedDocuments {
                 continue;
             }
             block.push((doc_id, source));
+            if block.len() >= block_size {
+                if !consume(&block) {
+                    stopped_by_consumer = true;
+                    break;
+                }
+                block.clear();
+            }
+        }
+        if !stopped_early && !stopped_by_consumer && !block.is_empty() {
+            consume(&block);
+        }
+        stopped_early
+    }
+
+    /// Terms429 lot 3 re-review2 P1-1: the retaining twin of
+    /// [`Self::for_each_block`] for the pinned general fallback — walk
+    /// every live document of this pinned view in bounded blocks of
+    /// `(internal id, StoredDocument)`, keeping only those satisfying
+    /// `accept`. Resolution (the walk itself, no candidate ids from
+    /// another guard) and hydration share this one pinned generation,
+    /// so a publication landing meanwhile changes nothing here.
+    pub(crate) fn for_each_document_block(
+        &self,
+        index: &str,
+        block_size: usize,
+        accept: &dyn Fn(&Value) -> bool,
+        consume: &mut PinnedDocumentBlockConsumer<'_>,
+    ) -> bool {
+        let layered = self.layered();
+        let block_size = block_size.max(1);
+        let mut continuing = Stage::Hydration.continuing();
+        let mut stopped_early = false;
+        let mut stopped_by_consumer = false;
+        let mut block: Vec<(u32, StoredDocument)> = Vec::with_capacity(block_size);
+        for doc_id in 0..self.next_doc_id {
+            if !continuing(&doc_id) {
+                stopped_early = true;
+                break;
+            }
+            if !layered.is_live_document(doc_id) {
+                continue;
+            }
+            let Some(blob) = layered.blob_for_doc_id(doc_id) else {
+                continue;
+            };
+            #[cfg(test)]
+            SCANNED_DOCUMENTS.with(|scanned| scanned.set(scanned.get() + 1));
+            let source = parse_source_blob(&blob, &self.sources);
+            if !accept(&source) {
+                continue;
+            }
+            let Some(id) = layered.uid_for_doc_id(doc_id) else {
+                continue;
+            };
+            block.push((
+                doc_id,
+                StoredDocument {
+                    index: index.to_owned(),
+                    id: id.into_owned(),
+                    source: Arc::new(source),
+                },
+            ));
             if block.len() >= block_size {
                 if !consume(&block) {
                     stopped_by_consumer = true;

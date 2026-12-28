@@ -131,6 +131,10 @@ pub(super) struct WeakState {
     after_streaming_block_for_test: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     before_streaming_pin_for_test: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    after_candidate_resolution_for_test: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    before_scroll_advance_for_test: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl WeakState {
@@ -160,6 +164,10 @@ impl WeakState {
             after_streaming_block_for_test: state.after_streaming_block_for_test.clone(),
             #[cfg(test)]
             before_streaming_pin_for_test: state.before_streaming_pin_for_test.clone(),
+            #[cfg(test)]
+            after_candidate_resolution_for_test: state.after_candidate_resolution_for_test.clone(),
+            #[cfg(test)]
+            before_scroll_advance_for_test: state.before_scroll_advance_for_test.clone(),
         }
     }
 
@@ -173,6 +181,8 @@ impl WeakState {
             before_subfield_streaming_for_test: None,
             after_streaming_block_for_test: None,
             before_streaming_pin_for_test: None,
+            after_candidate_resolution_for_test: None,
+            before_scroll_advance_for_test: None,
             ..self
         };
         #[cfg(not(test))]
@@ -233,6 +243,10 @@ impl WeakState {
             after_streaming_block_for_test: self.after_streaming_block_for_test.clone(),
             #[cfg(test)]
             before_streaming_pin_for_test: self.before_streaming_pin_for_test.clone(),
+            #[cfg(test)]
+            after_candidate_resolution_for_test: self.after_candidate_resolution_for_test.clone(),
+            #[cfg(test)]
+            before_scroll_advance_for_test: self.before_scroll_advance_for_test.clone(),
         })
     }
 }

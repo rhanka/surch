@@ -93,6 +93,7 @@ impl Pinned {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct ScrollContext {
     pub indices: Vec<String>,
     pub snapshot: AppState,
@@ -202,6 +203,10 @@ impl ScrollPage<'_> {
         self.original.as_ref().unwrap()
     }
 
+    // Production advances arbitrate terminal completion
+    // (`advance_arbitrated`); the plain form remains for the scroll
+    // unit tests.
+    #[cfg(test)]
     pub(crate) fn advance(mut self, returned: usize, ttl: Duration) -> Option<String> {
         let mut ctx = self.original.take().unwrap();
         ctx.cursor = ctx.cursor.saturating_add(returned);
@@ -209,6 +214,24 @@ impl ScrollPage<'_> {
         self.publish(ctx)
     }
 
+    /// [`Self::advance`] through [`Self::publish_arbitrated`]: the
+    /// advanced context is a CLONE of the original, so a disconnect
+    /// winning the arbitration rolls the page back under its old id
+    /// (drop restores the untouched original), never advancing past a
+    /// page the client never received.
+    pub(crate) fn advance_arbitrated(
+        self,
+        returned: usize,
+        ttl: Duration,
+        context: &surch_types::execution::ExecutionContext,
+    ) -> Result<Option<String>, surch_types::execution::CancelCause> {
+        let mut ctx = self.original.as_ref().unwrap().clone();
+        ctx.cursor = ctx.cursor.saturating_add(returned);
+        ctx.expires_at = Instant::now() + ttl;
+        self.publish_arbitrated(ctx, context)
+    }
+
+    #[cfg(test)]
     pub(crate) fn publish(mut self, ctx: ScrollContext) -> Option<String> {
         let mut registry = self.table.shared.lock();
         // A clear wins even if it raced a successful page.
@@ -222,6 +245,36 @@ impl ScrollPage<'_> {
         self.committed = true;
         self.table.shared.changed.notify_one();
         Some(id)
+    }
+
+    /// [`Self::publish`] arbitrated against the request's terminal
+    /// completion UNDER the registry lock (terms429 lot 3 re-review2
+    /// P1-2): the finish CAS and the publish are one atomic step
+    /// against a concurrent disconnect, mirroring
+    /// `search_cache_put`. A disconnect that wins leaves the page
+    /// uncommitted — its drop restores the original context under the
+    /// old id, so the page can be replayed — and yields its cause. A
+    /// clear that wins yields `Ok(None)`.
+    pub(crate) fn publish_arbitrated(
+        mut self,
+        ctx: ScrollContext,
+        context: &surch_types::execution::ExecutionContext,
+    ) -> Result<Option<String>, surch_types::execution::CancelCause> {
+        let mut registry = self.table.shared.lock();
+        context.finish()?;
+        // A clear wins even if it raced a successful page.
+        if let Some(id) = &self.id {
+            if registry.entries.remove(id).is_none() {
+                return Ok(None);
+            }
+        } else {
+            registry.opening -= 1;
+        }
+        let id = generate_scroll_id();
+        registry.entries.insert(id.clone(), Some(ctx));
+        self.committed = true;
+        self.table.shared.changed.notify_one();
+        Ok(Some(id))
     }
 }
 
@@ -354,7 +407,7 @@ impl ScrollTable {
         })
     }
 
-    fn clear(&self, ids: &[&str]) -> usize {
+    pub(crate) fn clear(&self, ids: &[&str]) -> usize {
         let mut registry = self.shared.live();
         let removed: Vec<_> = if ids == ["_all"] {
             registry
