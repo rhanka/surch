@@ -797,13 +797,21 @@ fn lot2a_exclusion_read_error_propagates_never_partial() {
 // Revue 2a P1-1 (contre-exemple reproduit par la relecture) : `meta`
 // mappe `object`, `_source.meta = {"x":1}`. L'indexeur ecrit le JSON
 // serialise dans les postings (`scalar_values`, state.rs).
-// Changement de semantique #109 (commit cde2252, fusionne sur main,
-// arbre de reference 4e001f2d) : le predicat `_source` serialise
-// desormais l'objet mappe (`scalars`, search.rs) au lieu de l'ignorer,
-// comme sur main. Une clause `term` — positive OU negative — sur
-// cette chaine reste neanmoins non certifiable sous la discipline
-// du champ agrege (`doc_value_kind == String` : type non-doc-value
-// ou valeur objet => `KIND_OTHER`). Decline entier.
+// Oracle ES 8.6.1 (releve brut, `.remote/es86-object-term-oracle-2712.md`) :
+// negatif 5, positif 0, entier 3 — un champ `object` n'a aucun terme
+// indexe sur l'objet entier (seuls ses sous-champs existent), donc un
+// `term` sur le champ lui-meme ne matche AUCUN document.
+// Le commit cde2252 (#109) a borne a tort cet alignement au predicat :
+// il serialisait l'objet mappe comme l'indexeur aussi pour un champ
+// TYPE `object`. Correctif lot 3 : la serialisation ne vaut que si le
+// champ resolu n'est pas de type `object` — l'alignement #109 reste
+// entier pour un objet porte par un champ `keyword` (cas l1c
+// `f16_object_value_on_erasing_keyword_*`, inchanges). Interdiction
+// symetrique cote resolution postings : aucun chemin exact-candidats
+// ni comptage ne sert la chaine serialisee d'un champ `object`.
+// Une clause `term` sur cette chaine reste neanmoins non certifiable
+// sous la discipline du champ agrege (`doc_value_kind == String` :
+// type non-doc-value ou valeur objet => `KIND_OTHER`). Decline entier.
 // ---------------------------------------------------------------------
 
 fn build_lot2a_object_state() -> AppState {
@@ -850,19 +858,19 @@ fn build_lot2a_object_state() -> AppState {
 fn lot2a_object_typed_clauses_decline_whole_migration() {
     let state = build_lot2a_object_state();
     // Negatif : exclusion term sur la chaine serialisee de l'objet.
-    // Depuis #109 (cde2252, main @ 4e001f2d), le predicat `_source`
-    // serialise l'objet mappe comme l'indexeur : les postings et le
-    // predicat retirent b0,b1 — total 3, c2:2 c3:1. Avant #109, le
-    // predicat ignorait l'objet (total general 5). Le declin entier
-    // reste prouve par `served == 0` et la parite general/migree.
+    // Oracle ES 8.6.1 : le champ `object` n'a aucun terme sur l'objet
+    // entier, le `must_not` n'exclut rien — total 5, c1:2 c2:2 c3:1.
+    // (Entre cde2252 et le correctif lot 3, le predicat serialisait
+    // l'objet mappe et retirait b0,b1 — total 3, non conforme ES.)
+    // Le declin entier reste prouve par `served == 0` et la parite
+    // general/migree.
     let negative = json!({"bool": {
         "must": [{"term": {"pays": "xx"}}],
         "must_not": [{"term": {"meta": "{\"x\":1}"}}],
     }});
-    // Positif : meme clause en positif. Depuis #109 (cde2252,
-    // main @ 4e001f2d), le predicat serialise l'objet mappe :
-    // b0,b1 correspondent — total 2, c1:2. Avant #109, le predicat
-    // ignorait l'objet — total general 0.
+    // Positif : meme clause en positif. Oracle ES 8.6.1 : aucun
+    // terme indexe sur l'objet entier — total 0, aucun bucket.
+    // (Entre cde2252 et le correctif lot 3 : b0,b1 — total 2.)
     let positive = json!({"bool": {
         "must": [{"term": {"meta": "{\"x\":1}"}}],
         "must_not": [{"term": {"grp": "never"}}],
@@ -875,8 +883,8 @@ fn lot2a_object_typed_clauses_decline_whole_migration() {
         "must_not": [{"term": {"n": 5}}],
     }});
     for (query, total, expected) in [
-        (negative.clone(), 3, vec![("c2", 2), ("c3", 1)]),
-        (positive.clone(), 2, vec![("c1", 2)]),
+        (negative.clone(), 5, vec![("c1", 2), ("c2", 2), ("c3", 1)]),
+        (positive.clone(), 0, Vec::new()),
         (integer_exclusion.clone(), 3, vec![("c2", 2), ("c3", 1)]),
     ] {
         let (general, served) = run(
