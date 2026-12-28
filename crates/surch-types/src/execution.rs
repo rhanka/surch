@@ -91,6 +91,15 @@ fn run_deferred_action(action: DeferredAction) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(action));
 }
 
+/// Discard deferred actions under the same unwind boundary (fix4
+/// P2): dropping a discarded closure can panic through a captured
+/// payload's destructor (e.g. a scroll snapshot charge reaching the
+/// metrics recorder), and that panic must neither unwind the
+/// settlement nor skip the surviving callbacks/rollbacks.
+fn drop_deferred(actions: Vec<DeferredAction>) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(actions)));
+}
+
 /// Shared cancellation state and monotonic deadlines for one request.
 #[derive(Clone, Debug)]
 pub struct ExecutionContext {
@@ -251,7 +260,7 @@ impl ExecutionContext {
     /// already a fact, and the panic hook has reported the panic.
     pub fn commit_delivered(&self) {
         let (rollbacks, on_delivered) = self.take_deferred();
-        drop(rollbacks);
+        drop_deferred(rollbacks);
         for action in on_delivered {
             run_deferred_action(action);
         }
@@ -265,7 +274,7 @@ impl ExecutionContext {
     /// rollback must not skip the rest.
     pub fn rollback_undelivered(&self) {
         let (rollbacks, on_delivered) = self.take_deferred();
-        drop(on_delivered);
+        drop_deferred(on_delivered);
         for rollback in rollbacks {
             run_deferred_action(rollback);
         }
@@ -278,6 +287,8 @@ impl ExecutionContext {
     }
 
     fn take_deferred(&self) -> (Vec<DeferredAction>, Vec<DeferredAction>) {
+        #[cfg(feature = "test-checkpoints")]
+        test_checkpoints::signal_settle_attempt();
         let mut deferred = self.lock_deferred();
         (
             std::mem::take(&mut deferred.rollbacks),
@@ -583,6 +594,56 @@ mod tests {
     }
 
     #[test]
+    fn commit_delivered_survives_panicking_rollback_destructor() {
+        struct PanicOnDrop;
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("rollback destructor fixture panic");
+            }
+        }
+        let context = ExecutionContext::cancellable();
+        context.arm_deferred_delivery();
+        let payload = PanicOnDrop;
+        context.defer_rollback(move || drop(payload));
+        let delivered = Arc::new(AtomicBool::new(false));
+        let flag = delivered.clone();
+        context.defer_on_delivered(move || flag.store(true, Ordering::Relaxed));
+        // Discarding the rollbacks drops the closure above; its
+        // captured payload panics in Drop. The commit must contain
+        // that panic and still run the on-delivered actions.
+        context.commit_delivered();
+        assert!(
+            delivered.load(Ordering::Relaxed),
+            "a panicking rollback destructor must not skip on-delivered actions"
+        );
+    }
+
+    #[test]
+    fn rollback_undelivered_survives_panicking_on_delivered_destructor() {
+        struct PanicOnDrop;
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("on-delivered destructor fixture panic");
+            }
+        }
+        let context = ExecutionContext::cancellable();
+        context.arm_deferred_delivery();
+        let payload = PanicOnDrop;
+        context.defer_on_delivered(move || drop(payload));
+        let rolled_back = Arc::new(AtomicBool::new(false));
+        let flag = rolled_back.clone();
+        context.defer_rollback(move || flag.store(true, Ordering::Relaxed));
+        // Discarding the on-delivered actions drops the closure
+        // above from the rollback path (which runs under Drop, where
+        // an unwind would abort). Contain it and run the rollbacks.
+        context.rollback_undelivered();
+        assert!(
+            rolled_back.load(Ordering::Relaxed),
+            "a panicking on-delivered destructor must not skip rollbacks"
+        );
+    }
+
+    #[test]
     fn hydration_polls_more_often_than_cheap_stages() {
         let context = ExecutionContext::cancellable();
         context.cancel(CancelCause::ClientDisconnected);
@@ -707,6 +768,30 @@ pub mod test_checkpoints {
     type Observer = Box<dyn FnMut(Stage, &ExecutionContext)>;
     thread_local! {
         pub(super) static OBSERVER: RefCell<Option<Observer>> = const { RefCell::new(None) };
+    }
+
+    thread_local! {
+        static SETTLE_SIGNAL: RefCell<Option<std::sync::mpsc::Sender<()>>> =
+            const { RefCell::new(None) };
+    }
+
+    /// Test-only: arm a one-shot signal fired when this thread next
+    /// attempts a deferred settlement (`take_deferred`, before it
+    /// takes the deferred lock). Lets a fixture release a suspended
+    /// publisher only once the abandoning settlement is known to be
+    /// attempting the lock — with the lock held across publication
+    /// the settlement blocks and then runs the registered rollback;
+    /// without it the settlement takes the still-empty vecs and the
+    /// later registration is lost. Taken at most once per arming.
+    pub fn arm_settle_signal(tx: std::sync::mpsc::Sender<()>) {
+        SETTLE_SIGNAL.with(|slot| *slot.borrow_mut() = Some(tx));
+    }
+
+    pub(super) fn signal_settle_attempt() {
+        let tx = SETTLE_SIGNAL.with(|slot| slot.borrow_mut().take());
+        if let Some(tx) = tx {
+            let _ = tx.send(());
+        }
     }
 
     pub fn observe<T>(

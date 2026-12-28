@@ -298,6 +298,38 @@ pub(crate) fn pause_after_finish_if_armed() {
     }
 }
 
+// Test-only suspension point inside `search_cache_put`, after the
+// abandonment check passed and before the insertion and rollback
+// registration, armed per thread by `arm_cache_pause`. Suspending
+// the worker HERE — inside the deferred-lock region, past the check
+// — is what proves the lock: an abandonment settling meanwhile must
+// block on the deferred lock and then run the registered rollback,
+// so the entry cannot survive. Without the lock the settlement
+// would take the still-empty deferred vecs and the released worker
+// would publish an entry nobody rolls back.
+#[cfg(test)]
+thread_local! {
+    static CACHE_PAUSE: std::cell::RefCell<Option<PublishPause>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test-only: suspend the next cache publication on this thread right
+/// after its abandonment check until `release` fires. Taken at most
+/// once per arming.
+#[cfg(test)]
+pub(crate) fn arm_cache_pause(pause: PublishPause) {
+    CACHE_PAUSE.with(|slot| *slot.borrow_mut() = Some(pause));
+}
+
+#[cfg(test)]
+pub(crate) fn pause_after_abandoned_check_if_armed() {
+    let pause = CACHE_PAUSE.with(|slot| slot.borrow_mut().take());
+    if let Some(pause) = pause {
+        let _ = pause.entered.send(());
+        let _ = pause.release.recv_timeout(Duration::from_secs(10));
+    }
+}
+
 #[derive(Default)]
 struct Queue {
     /// Jobs with a worker slot reserved, even if the worker has yet to wake.
