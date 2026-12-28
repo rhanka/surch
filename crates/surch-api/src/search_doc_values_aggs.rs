@@ -30,7 +30,7 @@ use std::time::Instant;
 use serde_json::Value;
 use surch_index::document_index::SubfieldLists;
 use surch_index::mapping::IndexMapping;
-use surch_types::execution::Stage;
+use surch_types::execution::{ExecutionContext, Stage};
 
 use super::{
     below_min_score, build_hit, build_search_response_with_total, candidate_set_is_exact,
@@ -721,17 +721,6 @@ pub(super) fn run_doc_values_aggregations(
                 results.push((name.clone(), result));
             }
 
-            #[cfg(test)]
-            super::terms_finish_phase_for_test(super::TermsFinishPhase::LastTermsPostSort);
-            // Design revision D5: the last checkpoint arbitrates before
-            // any served counter moves — a refusal raised by the last
-            // aggregation (the fallible finalizer included) serves
-            // nothing on either counter.
-            Stage::Aggregation.check()?;
-            record_served();
-            if shortcut_served {
-                record_shortcut_served();
-            }
             let total = matched.count();
             // Hits (size > 0 gate above): every matched document carries
             // the same constant score, so the general path's stable
@@ -774,6 +763,22 @@ pub(super) fn run_doc_values_aggregations(
                 _ => None,
             };
             response.aggregations = Some(AggregationResults(results));
+            #[cfg(test)]
+            super::terms_finish_phase_for_test(super::TermsFinishPhase::LastTermsPostSort);
+            // Design revision D5 (re-review): the last checkpoint
+            // arbitrates AFTER the response is fully assembled (hits
+            // hydration included), immediately before any served
+            // counter moves, and the active cause is re-verified just
+            // before the increment — a cancellation winning after the
+            // checkpoint's cause read still serves nothing.
+            Stage::Aggregation.check()?;
+            if let Some(Err(cause)) = ExecutionContext::check_active() {
+                return Err(OpenSearchError::from(cause));
+            }
+            record_served();
+            if shortcut_served {
+                record_shortcut_served();
+            }
             Ok(Some(response))
         },
     );
@@ -960,12 +965,6 @@ fn run_mustnot_doc_values(
             };
             results.push((name.clone(), result));
         }
-        #[cfg(test)]
-        super::terms_finish_phase_for_test(super::TermsFinishPhase::LastTermsPostSort);
-        // Design revision D5: same last checkpoint before the counter
-        // as the historical branch above.
-        Stage::Aggregation.check()?;
-        record_served();
         let total = matched.count();
         let mut response = build_search_response_with_total(
             Vec::new(),
@@ -973,6 +972,16 @@ fn run_mustnot_doc_values(
             started_at.elapsed().as_millis() as u64,
         );
         response.aggregations = Some(AggregationResults(results));
+        #[cfg(test)]
+        super::terms_finish_phase_for_test(super::TermsFinishPhase::LastTermsPostSort);
+        // Design revision D5 (re-review): same last checkpoint as the
+        // historical branch — after full assembly, immediately before
+        // the counter, with the active cause re-verified.
+        Stage::Aggregation.check()?;
+        if let Some(Err(cause)) = ExecutionContext::check_active() {
+            return Err(OpenSearchError::from(cause));
+        }
+        record_served();
         Ok(Some(response))
     });
     match served {

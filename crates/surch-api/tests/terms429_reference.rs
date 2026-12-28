@@ -635,9 +635,8 @@ fn terms429_sorted512_scratch_isolated() {
     use std::sync::atomic::AtomicI64;
 
     fn sort_once() -> (i64, i64, i64, usize) {
-        let mut entries: Vec<(u32, String, u64)> = (0..512)
-            .map(|i| (i, format!("k{i:03}"), 1_u64))
-            .collect();
+        let mut entries: Vec<(u32, String, u64)> =
+            (0..512).map(|i| (i, format!("k{i:03}"), 1_u64)).collect();
         let before = thread_heap_bytes();
         let during = AtomicI64::new(i64::MIN);
         let mut comparisons = 0_usize;
@@ -653,12 +652,7 @@ fn terms429_sorted512_scratch_isolated() {
             entries.windows(2).all(|pair| pair[0].0 < pair[1].0),
             "the isolated sort must leave the keys ordered"
         );
-        (
-            during.load(Ordering::Relaxed),
-            before,
-            after,
-            comparisons,
-        )
+        (during.load(Ordering::Relaxed), before, after, comparisons)
     }
 
     // Warm-up (prime the thread counters / allocator bins), then the
