@@ -5080,11 +5080,19 @@ impl DocumentIndex {
     /// PR #32 round 3: this whole-column reader is the LARGE matched-set
     /// path; small sets use
     /// [`Self::for_each_subfield_value_streaming`] instead.
-    pub fn for_each_subfield_column<E: From<SubfieldColumnReadError>>(
+    ///
+    /// Terms429 lot 1 (§5.3): `checkpoint` is polled before each
+    /// wanted segment is materialised and after each visit, so a
+    /// cancellation stops the walk without reading later segments.
+    /// It returns the walk's error type: a cancellation must travel
+    /// as its own error, never as a `false` from `wanted` (which
+    /// would silently skip a segment the caller required).
+    pub fn for_each_subfield_column_checked<E: From<SubfieldColumnReadError>>(
         &self,
         field_path: &str,
         mut wanted: impl FnMut(u32, u32) -> bool,
         mut visit: impl FnMut(u32, &SubfieldColumn) -> std::result::Result<(), E>,
+        mut checkpoint: impl FnMut() -> std::result::Result<(), E>,
     ) -> std::result::Result<bool, E> {
         let mut found = false;
         for (position, segment) in self.segments.iter().enumerate() {
@@ -5099,11 +5107,25 @@ impl DocumentIndex {
             if !wanted(segment.doc_base, end) {
                 continue;
             }
+            checkpoint()?;
             let materialized =
                 column.materialized_result(segment.subfield_segment.as_deref(), field_path)?;
             visit(segment.doc_base, &materialized)?;
+            checkpoint()?;
         }
         Ok(found)
+    }
+
+    /// [`Self::for_each_subfield_column_checked`] without cancellation
+    /// checkpoints: the historical walk, with its exact error surface
+    /// and `found` contract.
+    pub fn for_each_subfield_column<E: From<SubfieldColumnReadError>>(
+        &self,
+        field_path: &str,
+        wanted: impl FnMut(u32, u32) -> bool,
+        visit: impl FnMut(u32, &SubfieldColumn) -> std::result::Result<(), E>,
+    ) -> std::result::Result<bool, E> {
+        self.for_each_subfield_column_checked(field_path, wanted, visit, || Ok(()))
     }
 
     /// Disposable health probe (429 lot): validate every segment
@@ -5128,20 +5150,43 @@ impl DocumentIndex {
         &self,
         field_path: &str,
     ) -> std::result::Result<bool, SubfieldColumnReadError> {
-        self.for_each_subfield_column(
+        self.validate_subfield_column_checked(field_path, || Ok(()))
+    }
+
+    /// Checkpointed form of [`Self::validate_subfield_column`]
+    /// (terms429 lot 1, §5.3): same validation and error surface,
+    /// but `checkpoint` is polled before each segment materialisation
+    /// (via the checked walk), between 1024-code chunks of the code
+    /// scan, and after each segment. A checkpoint error ends the
+    /// probe at once — no later segment is read — and travels as
+    /// `E`, distinct from a [`SubfieldColumnReadError`], so callers
+    /// arbitrate cancellation instead of answering the column 500.
+    pub fn validate_subfield_column_checked<E: From<SubfieldColumnReadError>>(
+        &self,
+        field_path: &str,
+        checkpoint: impl FnMut() -> std::result::Result<(), E>,
+    ) -> std::result::Result<bool, E> {
+        // One checkpoint shared by the walk (segment boundaries) and
+        // the code scan (inside the visit): calls are sequential, so
+        // a RefCell borrow per poll never overlaps.
+        let checkpoint = std::cell::RefCell::new(checkpoint);
+        self.for_each_subfield_column_checked(
             field_path,
             |_, _| true,
             |_, column| {
                 let dict_len = column.dict().len();
-                if column
-                    .codes()
-                    .iter()
-                    .any(|&code| code != SubfieldColumn::ABSENT && code as usize >= dict_len)
-                {
-                    return Err(column_error(field_path));
+                for chunk in column.codes().chunks(1024) {
+                    if chunk
+                        .iter()
+                        .any(|&code| code != SubfieldColumn::ABSENT && code as usize >= dict_len)
+                    {
+                        return Err(column_error(field_path).into());
+                    }
+                    checkpoint.borrow_mut()()?;
                 }
                 Ok(())
             },
+            || checkpoint.borrow_mut()(),
         )
     }
 
@@ -8837,6 +8882,49 @@ mod tests {
         assert_eq!(
             index.validate_subfield_column("NOM.raw"),
             Err(column_error("NOM.raw"))
+        );
+    }
+
+    /// Terms429 lot 1 (§5.3): the checkpointed probe stops at the
+    /// checkpoint error without reading later segments, and an
+    /// always-Ok checkpoint reproduces the plain probe exactly.
+    #[test]
+    fn validate_subfield_column_checked_stops_at_the_checkpoint() {
+        let _own_files = crate::spill::own_files::OwnFiles::new();
+        let index = spilled_nom_segments(3);
+        #[derive(Debug, PartialEq)]
+        enum Stop {
+            Column(SubfieldColumnReadError),
+            Checkpoint,
+        }
+        impl From<SubfieldColumnReadError> for Stop {
+            fn from(error: SubfieldColumnReadError) -> Self {
+                Stop::Column(error)
+            }
+        }
+        assert_eq!(
+            index.validate_subfield_column_checked::<Stop>("NOM.raw", || Ok(())),
+            Ok(true)
+        );
+        assert_eq!(
+            index.validate_subfield_column_checked::<Stop>("NOM.absent", || Ok(())),
+            Ok(false)
+        );
+        let calls = std::cell::Cell::new(0_u32);
+        take_subfield_whole_column_reads_for_test();
+        let result = index.validate_subfield_column_checked::<Stop>("NOM.raw", || {
+            calls.set(calls.get() + 1);
+            if calls.get() >= 2 {
+                Err(Stop::Checkpoint)
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(result, Err(Stop::Checkpoint));
+        assert_eq!(
+            take_subfield_whole_column_reads_for_test(),
+            1,
+            "only the first segment was materialised"
         );
     }
 
