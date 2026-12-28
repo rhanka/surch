@@ -5577,6 +5577,13 @@ fn document_keys_from(
     mapping: Option<&IndexMapping>,
     view: &FieldValueView<'_>,
 ) -> BTreeMap<TermsKey, Value> {
+    // Fix2 P1-2: a terms/cardinality agg on a field resolving to
+    // `object` has no values — whatever `_source` shape is stored
+    // under it (scalar included). The gate is the resolved type of
+    // the agg field itself, mirroring `index_terms_for_source`.
+    if view.field_type == Some(FieldType::Object) {
+        return BTreeMap::new();
+    }
     if let Some(values) =
         mapping.and_then(|mapping| distinct_subfield_values(source, view.field, mapping))
     {
@@ -9937,6 +9944,18 @@ fn lucene_query(query: &SearchQuery, ctx: &SearchScoringContext<'_>) -> PlanQuer
         // 0 in a required sum), while a raw non-empty value normalized
         // to `""` contributes once via the empty posting — exactly the
         // candidate-path semantics of `accepted_term_token`.
+        // Fix2 P1-4: a term leaf on an object-typed field is likewise
+        // unscorable — it builds no BM25 term from the serialized-
+        // object posting, so an optional `should` cannot reach a
+        // positive `min_score` through it.
+        SearchQuery::Term { field, value }
+            if crate::state::term_field_is_object(ctx.mapping(), field) =>
+        {
+            LuceneQuery::Opaque {
+                payload: PlanLeaf::Unscorable,
+                inner: None,
+            }
+        }
         SearchQuery::Term { field, value } => {
             match crate::state::accepted_term_token(field, value, ctx.mapping()) {
                 Some(term) => LuceneQuery::Term {
@@ -11591,7 +11610,11 @@ fn collect_scoring_field_tokens(
         SearchQuery::Fuzzy { .. } => {}
         // L7: a `term` query scores with BM25 on its normalised term —
         // under the unified guard, so a raw-empty leaf registers no
-        // scoring token at all.
+        // scoring token at all. Fix2 P1-4: an object-typed field
+        // registers none either — no stats/posting read for its
+        // serialized-object term.
+        SearchQuery::Term { field, value }
+            if crate::state::term_field_is_object(mapping, field) => {}
         SearchQuery::Term { field, value } => {
             if let Some(token) = crate::state::accepted_term_token(field, value, mapping) {
                 field_tokens.entry(field.clone()).or_default().insert(token);
@@ -16170,10 +16193,19 @@ fn index_terms_for_source(source: &Value, field: &str, mapping: &IndexMapping) -
     // to a field whose resolved mapping type IS `object`. ES indexes
     // no term for the whole object on such a field (only its
     // sub-fields exist), so a `term` on the field itself matches no
-    // document. The `mapped` flags below therefore exclude
-    // object-typed fields: their object values drop here exactly as
-    // in ES, while an object carried by a keyword/text field keeps
-    // the cde2252 serialization above (l1c `kw:{}` cases unchanged).
+    // document. Fix2 P1-2 (relecture codex 2712): the gate is the
+    // resolved type of the TARGET field — `resolve_field` privileges
+    // the literal key, so a literal `object` masking a same-named
+    // multi-field suppresses even the parent contribution — and it
+    // drops every stored shape (object, scalar, array), not only
+    // object serialization. A non-object target keeps the cde2252
+    // serialization (l1c `kw:{}` cases unchanged).
+    if mapping
+        .resolve_field(field)
+        .is_some_and(|resolved| resolved.field_type == FieldType::Object)
+    {
+        return Vec::new();
+    }
     fn scalars(value: &Value, mapped: bool, out: &mut Vec<String>) {
         match value {
             Value::String(text) => out.push(text.clone()),
@@ -16236,12 +16268,18 @@ fn index_terms_for_source(source: &Value, field: &str, mapping: &IndexMapping) -
     // NAME contains a dot resolves like the indexer writes it.
     let readings = subfield_readings(mapping, field);
     for &(parent, sub_mapping) in &readings {
+        // Fix2 P1-3: serialization gates on the TARGET (sub-field)
+        // type, not the parent's — an `object` parent with a keyword
+        // `fields.x` writes the parent's serialized JSON into the
+        // `meta.x` posting, so the predicate must reproduce it. A
+        // sub-field itself resolved `object` contributes nothing.
+        if sub_mapping.field_type == FieldType::Object {
+            continue;
+        }
         terms.extend(terms_for_reading(
             source,
             parent,
-            mapping
-                .field(parent)
-                .is_some_and(|mapped| mapped.field_type != FieldType::Object),
+            true,
             sub_mapping.field_type == FieldType::Keyword,
             &|value| sub_mapping.ignores_value(value),
             &|value| {
