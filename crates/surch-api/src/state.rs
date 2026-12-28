@@ -8082,6 +8082,7 @@ impl AppState {
         if !Arc::ptr_eq(&entry.generation, generation) || context.finish().is_err() {
             return;
         }
+        let rollback_bytes = context.deferred_delivery_armed().then(|| bytes.clone());
         let value = SearchCacheEntry {
             bytes,
             direct_must_fused,
@@ -8094,6 +8095,30 @@ impl AppState {
                 } else {
                     break;
                 }
+            }
+            // Executor path: this publication is optimistic like the
+            // scroll rotation — if the handler future is dropped
+            // before a poll reads the response, remove exactly the
+            // entry this call inserted (an entry another request has
+            // since replaced under the same key stays).
+            if let Some(bytes) = rollback_bytes {
+                let cache = self.search_cache.clone();
+                let index = index.to_owned();
+                context.defer_rollback(move || {
+                    let mut cache = cache
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(entry) = cache.get_mut(&index) {
+                        if entry
+                            .entries
+                            .get(&key)
+                            .is_some_and(|entry| entry.bytes == bytes)
+                        {
+                            entry.entries.remove(&key);
+                            entry.order.retain(|queued| *queued != key);
+                        }
+                    }
+                });
             }
         }
     }

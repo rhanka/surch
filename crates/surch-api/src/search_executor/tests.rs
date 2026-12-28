@@ -1206,13 +1206,16 @@ async fn p1_2_control_cancel_wins_before_finish_preserves_old_id() {
 /// must restore the old id (200 `sku-2` on replay) and count nothing
 /// served for the lost page.
 ///
-/// The stored request carries a `terms` agg so the streaming served
-/// mark is actually set on the worker. The served assertions read the
-/// test thread's counter: on the fixed code the deferred served
-/// record runs at `poll()` on the polling thread, so a lost page
-/// counts 0 here and the successful replay below counts 1; the
-/// worker thread's own counter is not observable from this test, so
-/// the page/replay assertions carry the primary red/green signal.
+/// The stored request carries a `terms` agg. Served-counter
+/// coverage differs by page size: the streaming gate admits only
+/// `size: 0` shapes, so the `size: 1` F1/F2 fixtures never set the
+/// served mark (their `take == 0` assertions only prove no record ran
+/// on this thread) — the restoration assertions carry their signal.
+/// The `size: 0` fixture below does set the mark on the worker; on
+/// the fixed code its record is deferred to settlement, so abandon
+/// counts 0 on this (polling) thread and the delivered replay
+/// counts 1. The worker thread's own counter is never observable
+/// from these tests.
 struct P12FinishWindow {
     state: crate::state::AppState,
     context: surch_types::execution::ExecutionContext,
@@ -1225,7 +1228,7 @@ struct P12FinishWindow {
     abandoned: std::pin::Pin<Box<dyn Future<Output = Response> + Send>>,
 }
 
-async fn open_p12_finish_window() -> P12FinishWindow {
+async fn open_p12_finish_window(size: usize, cursor: usize) -> P12FinishWindow {
     let state = AppRouterState::default().app;
     state.set_search_executor_for_test(executor(1, 2, DEFAULT_QUEUE_BYTES));
     let properties = json!({"name": {"type": "keyword"}});
@@ -1239,19 +1242,20 @@ async fn open_p12_finish_window() -> P12FinishWindow {
     let old_id = state.scroll_table.insert(crate::scroll::ScrollContext {
         indices: vec!["products".into()],
         snapshot: state.scroll_snapshot(&["products".into()]).unwrap(),
-        request: parse_search_request(
-            r#"{"size":1,"aggs":{"names":{"terms":{"field":"name","size":10}}}}"#,
-        )
+        request: parse_search_request(&format!(
+            r#"{{"size":{size},"aggs":{{"names":{{"terms":{{"field":"name","size":10}}}}}}}}"#
+        ))
         .unwrap(),
-        cursor: 1,
-        size: 1,
+        cursor,
+        size,
         expires_at: created_at + P1_2_PAGE_TTL,
     });
     let body = json!({"scroll_id": old_id, "scroll": "1m"}).to_string();
     let executor = state.search_executor();
     let (release_worker, active) = hold_worker(executor);
-    let abandoned: std::pin::Pin<Box<dyn Future<Output = Response> + Send>> =
-        Box::pin(crate::search::scroll_handler(State(state.clone()), body.clone()));
+    let abandoned: std::pin::Pin<Box<dyn Future<Output = Response> + Send>> = Box::pin(
+        crate::search::scroll_handler(State(state.clone()), body.clone()),
+    );
     let mut abandoned = abandoned;
     assert!(abandoned
         .as_mut()
@@ -1319,7 +1323,10 @@ fn assert_p12_finish_restored(window: &P12FinishWindow) {
     );
     let (id, cursor, expires_at) = &published[0];
     assert_eq!(id, &window.old_id, "the old scroll id itself must survive");
-    assert_eq!(*cursor, 1, "the restored page must carry its original cursor");
+    assert_eq!(
+        *cursor, 1,
+        "the restored page must carry its original cursor"
+    );
     assert_eq!(
         *expires_at,
         window.created_at + P1_2_PAGE_TTL,
@@ -1332,7 +1339,7 @@ fn assert_p12_finish_restored(window: &P12FinishWindow) {
 /// during the suspension; only then does the worker resume.
 #[tokio::test]
 async fn p1_2_f1_finish_wins_suspended_abandon_restores_old_id() {
-    let mut window = open_p12_finish_window().await;
+    let mut window = open_p12_finish_window(1, 1).await;
     crate::search::take_streaming_terms_served_for_test();
 
     window.gate_tx.send(()).unwrap();
@@ -1352,10 +1359,7 @@ async fn p1_2_f1_finish_wins_suspended_abandon_restores_old_id() {
     // and the rollback settles. The short wait is not asserted — the
     // restored-page outcome below is the assertion.
     let (drop_done_tx, drop_done) = mpsc::channel();
-    let abandoned = std::mem::replace(
-        &mut window.abandoned,
-        Box::pin(std::future::pending()),
-    );
+    let abandoned = std::mem::replace(&mut window.abandoned, Box::pin(std::future::pending()));
     let drop_thread = std::thread::spawn(move || {
         drop(abandoned);
         let _ = drop_done_tx.send(());
@@ -1378,11 +1382,6 @@ async fn p1_2_f1_finish_wins_suspended_abandon_restores_old_id() {
     assert_eq!(replay.status(), StatusCode::OK);
     let replay: Value = read_json(replay).await;
     assert_eq!(replay["hits"]["hits"][0]["_id"], "sku-2");
-    assert_eq!(
-        crate::search::take_streaming_terms_served_for_test(),
-        1,
-        "the delivered replay commits its deferred served record at poll"
-    );
 }
 
 /// F2: the worker runs to completion and drains (its response is in
@@ -1391,7 +1390,7 @@ async fn p1_2_f1_finish_wins_suspended_abandon_restores_old_id() {
 /// dropping the future must still restore the old id.
 #[tokio::test]
 async fn p1_2_f2_finish_wins_no_poll_reader_restores_old_id() {
-    let mut window = open_p12_finish_window().await;
+    let mut window = open_p12_finish_window(1, 1).await;
     crate::search::take_streaming_terms_served_for_test();
 
     window.gate_tx.send(()).unwrap();
@@ -1424,6 +1423,42 @@ async fn p1_2_f2_finish_wins_no_poll_reader_restores_old_id() {
     assert_eq!(replay.status(), StatusCode::OK);
     let replay: Value = read_json(replay).await;
     assert_eq!(replay["hits"]["hits"][0]["_id"], "sku-2");
+}
+
+/// Served deferral with a marked request: a `size: 0` scroll page
+/// enters the streaming gate, so the worker marks pending-served and
+/// the handler flush defers the record. Abandoning after drain (no
+/// poll) must discard it — nothing served, old id restored — and the
+/// delivered replay must commit it exactly once at poll.
+#[tokio::test]
+async fn p1_2_deferred_served_discarded_on_abandon_committed_at_poll() {
+    let mut window = open_p12_finish_window(0, 0).await;
+    crate::search::take_streaming_terms_served_for_test();
+
+    window.gate_tx.send(()).unwrap();
+    window.publish_entered.recv_timeout(WAIT).unwrap();
+    window.publish_release_tx.send(()).unwrap();
+    wait_for_queue(window.state.search_executor(), 0, 0).await;
+    assert!(window.context.is_completed_for_test());
+
+    drop(std::mem::replace(
+        &mut window.abandoned,
+        Box::pin(std::future::pending()),
+    ));
+    assert_eq!(
+        crate::search::take_streaming_terms_served_for_test(),
+        0,
+        "the deferred served record must be discarded on abandonment"
+    );
+    let published = window.state.scroll_table.published_for_test();
+    assert_eq!(published.len(), 1, "published: {published:?}");
+    assert_eq!(published[0].0, window.old_id);
+    assert_eq!(published[0].1, 0);
+
+    let replay = crate::search::scroll_handler(State(window.state.clone()), window.body.clone())
+        .await
+        .into_response();
+    assert_eq!(replay.status(), StatusCode::OK);
     assert_eq!(
         crate::search::take_streaming_terms_served_for_test(),
         1,

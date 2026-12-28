@@ -255,15 +255,30 @@ impl ScrollPage<'_> {
     /// uncommitted — its drop restores the original context under the
     /// old id, so the page can be replayed — and yields its cause. A
     /// clear that wins yields `Ok(None)`.
+    ///
+    /// Residual P1-2: winning the CAS is not consumption. On the
+    /// executor path the publication is optimistic — the deferred
+    /// lock is held across the CAS, the abandonment check, the
+    /// publication and the rollback registration, and the rollback
+    /// (remove the successor, restore the original under the old id
+    /// at its original expiry) runs only if the handler future is
+    /// dropped before a poll reads the response. A poll obtaining
+    /// the response commits the rotation by discarding the rollback.
+    /// `committed` here only suppresses this page's own drop-restore;
+    /// definitive consumption is the deferred settlement.
     pub(crate) fn publish_arbitrated(
         mut self,
         ctx: ScrollContext,
         context: &surch_types::execution::ExecutionContext,
     ) -> Result<Option<String>, surch_types::execution::CancelCause> {
         let mut registry = self.table.shared.lock();
+        let mut deferred = context.lock_deferred_delivery();
         context.finish()?;
         #[cfg(test)]
         crate::search_executor::pause_after_finish_if_armed();
+        if context.is_abandoned() {
+            return Err(surch_types::execution::CancelCause::ClientDisconnected);
+        }
         // A clear wins even if it raced a successful page.
         if let Some(id) = &self.id {
             if registry.entries.remove(id).is_none() {
@@ -274,6 +289,25 @@ impl ScrollPage<'_> {
         }
         let id = generate_scroll_id();
         registry.entries.insert(id.clone(), Some(ctx));
+        if deferred.is_armed() {
+            let shared = self.table.shared.clone();
+            let successor = id.clone();
+            let old_id = self.id.clone();
+            let original = self.original.clone();
+            deferred.defer_rollback(Box::new(move || {
+                let mut registry = shared.lock();
+                // Restore only if the successor is still published: a
+                // concurrent clear that removed it wins, and the
+                // original must not be resurrected under the old id.
+                if registry.entries.remove(&successor).is_some() {
+                    if let (Some(old_id), Some(original)) = (old_id, original) {
+                        registry.entries.insert(old_id, Some(original));
+                    }
+                }
+                drop(registry);
+                shared.changed.notify_one();
+            }));
+        }
         self.committed = true;
         self.table.shared.changed.notify_one();
         Ok(Some(id))

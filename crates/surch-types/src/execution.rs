@@ -3,7 +3,7 @@
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
-        Arc,
+        Arc, Mutex, MutexGuard,
     },
     time::Instant,
 };
@@ -38,6 +38,52 @@ struct MemoryBudget {
     peak: AtomicU64,
 }
 
+/// Actions deferred until the executor response is settled: rolled
+/// back when the handler future is dropped before any poll reads the
+/// response, committed (rollbacks discarded, `on_delivered` run) when
+/// a poll obtains the response. Scroll rotation and cache publication
+/// register rollbacks here on the executor path; the deferred
+/// streaming-served record registers as `on_delivered`. Without
+/// arming (in-process calls) nothing is deferred.
+pub type DeferredAction = Box<dyn FnOnce() + Send>;
+
+pub struct DeferredDelivery {
+    armed: bool,
+    rollbacks: Vec<DeferredAction>,
+    on_delivered: Vec<DeferredAction>,
+}
+
+impl std::fmt::Debug for DeferredDelivery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeferredDelivery")
+            .field("armed", &self.armed)
+            .field("rollbacks", &self.rollbacks.len())
+            .field("on_delivered", &self.on_delivered.len())
+            .finish()
+    }
+}
+
+/// Handle on the deferred-delivery state, held across a scroll
+/// publication's finish arbitration so the abandonment check, the
+/// publication and the rollback registration are one atomic step
+/// against a concurrent handler drop (which marks abandonment, then
+/// takes the same lock to settle).
+pub struct DeferredDeliveryGuard<'a>(MutexGuard<'a, DeferredDelivery>);
+
+impl DeferredDeliveryGuard<'_> {
+    pub fn is_armed(&self) -> bool {
+        self.0.armed
+    }
+
+    pub fn defer_rollback(&mut self, rollback: DeferredAction) {
+        self.0.rollbacks.push(rollback);
+    }
+
+    pub fn defer_on_delivered(&mut self, on_delivered: DeferredAction) {
+        self.0.on_delivered.push(on_delivered);
+    }
+}
+
 /// Shared cancellation state and monotonic deadlines for one request.
 #[derive(Clone, Debug)]
 pub struct ExecutionContext {
@@ -53,6 +99,17 @@ pub struct ExecutionContext {
     /// arbitration, then increment — by the outermost search boundary
     /// that owns those arbitrations (terms429 lot 3 re-review2 P1-2).
     pending_served: Arc<AtomicBool>,
+    /// Set unconditionally by the executor when the handler future is
+    /// dropped before its response was polled — including when the
+    /// drop's `cancel()` loses against a `finish()` that already won.
+    /// Unlike the status CAS this flag never loses, so a publication
+    /// arbitrating after the abandonment can still stand down (and a
+    /// settlement taking the deferred lock after it can roll back).
+    abandoned: Arc<AtomicBool>,
+    /// Deferred-delivery settlement (see [`DeferredDelivery`]): armed
+    /// by the executor, settled exactly once by the first of poll
+    /// (commit) and drop-without-poll (rollback).
+    deferred: Arc<Mutex<DeferredDelivery>>,
 }
 
 impl ExecutionContext {
@@ -66,6 +123,12 @@ impl ExecutionContext {
             memory: None,
             memory_origin: 0,
             pending_served: Arc::new(AtomicBool::new(false)),
+            abandoned: Arc::new(AtomicBool::new(false)),
+            deferred: Arc::new(Mutex::new(DeferredDelivery {
+                armed: false,
+                rollbacks: Vec::new(),
+                on_delivered: Vec::new(),
+            })),
         }
     }
 
@@ -127,6 +190,82 @@ impl ExecutionContext {
     /// Take (and clear) this request's deferred service mark.
     pub fn take_pending_served(&self) -> bool {
         self.pending_served.swap(false, Ordering::Relaxed)
+    }
+
+    /// Record that the handler future was dropped before its response
+    /// was polled. Unconditional: it lands even when a concurrent
+    /// `finish()` already completed the status CAS.
+    pub fn mark_abandoned(&self) {
+        self.abandoned.store(true, Ordering::Release);
+    }
+
+    pub fn is_abandoned(&self) -> bool {
+        self.abandoned.load(Ordering::Acquire)
+    }
+
+    /// Arm deferred delivery: publications register rollbacks and the
+    /// served flush defers its record until settlement. The executor
+    /// arms every submitted job; in-process contexts stay unarmed and
+    /// settle immediately at their existing arbitration points.
+    pub fn arm_deferred_delivery(&self) {
+        self.lock_deferred().armed = true;
+    }
+
+    pub fn deferred_delivery_armed(&self) -> bool {
+        self.lock_deferred().armed
+    }
+
+    pub fn lock_deferred_delivery(&self) -> DeferredDeliveryGuard<'_> {
+        DeferredDeliveryGuard(self.lock_deferred())
+    }
+
+    /// Register a rollback to run iff the response is abandoned
+    /// before being polled.
+    pub fn defer_rollback(&self, rollback: impl FnOnce() + Send + 'static) {
+        self.lock_deferred().rollbacks.push(Box::new(rollback));
+    }
+
+    /// Register an action to run iff a poll obtains the response.
+    pub fn defer_on_delivered(&self, on_delivered: impl FnOnce() + Send + 'static) {
+        self.lock_deferred()
+            .on_delivered
+            .push(Box::new(on_delivered));
+    }
+
+    /// Settle as delivered (a poll obtained the response): discard
+    /// the rollbacks, run the on-delivered actions. Later settlements
+    /// are no-ops.
+    pub fn commit_delivered(&self) {
+        let (rollbacks, on_delivered) = self.take_deferred();
+        drop(rollbacks);
+        for action in on_delivered {
+            action();
+        }
+    }
+
+    /// Settle as abandoned (the future was dropped without a poll
+    /// obtaining the response): discard the on-delivered actions, run
+    /// the rollbacks. Later settlements are no-ops.
+    pub fn rollback_undelivered(&self) {
+        let (rollbacks, on_delivered) = self.take_deferred();
+        drop(on_delivered);
+        for rollback in rollbacks {
+            rollback();
+        }
+    }
+
+    fn lock_deferred(&self) -> MutexGuard<'_, DeferredDelivery> {
+        self.deferred
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn take_deferred(&self) -> (Vec<DeferredAction>, Vec<DeferredAction>) {
+        let mut deferred = self.lock_deferred();
+        (
+            std::mem::take(&mut deferred.rollbacks),
+            std::mem::take(&mut deferred.on_delivered),
+        )
     }
 
     pub fn new(server_deadline: Instant, query_deadline: Option<Instant>) -> Self {
