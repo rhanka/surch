@@ -303,7 +303,10 @@ fn posting_candidates(
                 if should_all_required {
                     required.extend(should.iter());
                 }
-                let mut pairs: Vec<(&str, &str)> = Vec::with_capacity(required.len());
+                // Frozen main semantics: the leapfrog's third element is
+                // the post-lot term-guard flag; main had no guard, so
+                // every clause passes `false` here.
+                let mut pairs: Vec<(&str, &str, bool)> = Vec::with_capacity(required.len());
                 // (field, value, require_all_terms) for the multi-token fallback,
                 // collected only while every required clause is a `match`.
                 let mut match_clauses: Vec<(&str, &str, bool)> = Vec::with_capacity(required.len());
@@ -316,7 +319,7 @@ fn posting_candidates(
                             value,
                             operator,
                         } => {
-                            pairs.push((field.as_str(), value.as_str()));
+                            pairs.push((field.as_str(), value.as_str(), false));
                             match_clauses.push((
                                 field.as_str(),
                                 value.as_str(),
@@ -324,7 +327,7 @@ fn posting_candidates(
                             ));
                         }
                         SearchQuery::Term { field, value } => {
-                            pairs.push((field.as_str(), value.as_str()));
+                            pairs.push((field.as_str(), value.as_str(), false));
                             all_match = false;
                         }
                         _ => {

@@ -83,11 +83,21 @@ fn lucene_query(query: &SearchQuery, ctx: &SearchScoringContext<'_>) -> PlanQuer
         SearchQuery::MatchPhrase { field, value } => {
             match_lucene_query(ctx, field, value, MatchOperator::And)
         }
-        SearchQuery::Term { field, value } => LuceneQuery::Term {
-            field: field.clone(),
-            term: ctx.mapping().term_query_value(field, value),
-            doc_freq: None,
-        },
+        // Unified term guard, mirrored from the live scorer: a
+        // raw-empty term leaf contributes nothing.
+        SearchQuery::Term { field, value } => {
+            match crate::state::accepted_term_token(field, value, ctx.mapping()) {
+                Some(term) => LuceneQuery::Term {
+                    field: field.clone(),
+                    term,
+                    doc_freq: None,
+                },
+                None => LuceneQuery::Opaque {
+                    payload: PlanLeaf::Unscorable,
+                    inner: None,
+                },
+            }
+        }
         SearchQuery::MultiMatch {
             query: text,
             fields,
