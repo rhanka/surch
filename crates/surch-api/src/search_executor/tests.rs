@@ -1222,13 +1222,20 @@ struct P12FinishWindow {
     gate_tx: mpsc::Sender<()>,
     publish_entered: mpsc::Receiver<()>,
     publish_release_tx: mpsc::Sender<()>,
+    /// Signalled by the queue wrapper AFTER the wrapped job `run`
+    /// returns — i.e. after its `send` was attempted inside `run`
+    /// (finish-before-send ordering inside `run` cannot satisfy this
+    /// signal early). F2-style fixtures drop the future only once
+    /// this fires, so the drop provably happens after the send with
+    /// no poll reader, without relying on an empty queue alone.
+    worker_done: mpsc::Receiver<()>,
     old_id: String,
     body: String,
     created_at: Instant,
     abandoned: std::pin::Pin<Box<dyn Future<Output = Response> + Send>>,
 }
 
-async fn open_p12_finish_window(size: usize, cursor: usize) -> P12FinishWindow {
+async fn open_p12_finish_window(size: usize, cursor: usize, scroll_ttl: &str) -> P12FinishWindow {
     let state = AppRouterState::default().app;
     state.set_search_executor_for_test(executor(1, 2, DEFAULT_QUEUE_BYTES));
     let properties = json!({"name": {"type": "keyword"}});
@@ -1250,7 +1257,7 @@ async fn open_p12_finish_window(size: usize, cursor: usize) -> P12FinishWindow {
         size,
         expires_at: created_at + P1_2_PAGE_TTL,
     });
-    let body = json!({"scroll_id": old_id, "scroll": "1m"}).to_string();
+    let body = json!({"scroll_id": old_id, "scroll": scroll_ttl}).to_string();
     let executor = state.search_executor();
     let (release_worker, active) = hold_worker(executor);
     let abandoned: std::pin::Pin<Box<dyn Future<Output = Response> + Send>> = Box::pin(
@@ -1269,6 +1276,7 @@ async fn open_p12_finish_window(size: usize, cursor: usize) -> P12FinishWindow {
     let (gate_tx, gate_rx) = mpsc::channel();
     let (publish_entered_tx, publish_entered) = mpsc::channel();
     let (publish_release_tx, publish_release) = mpsc::channel();
+    let (worker_done_tx, worker_done) = mpsc::channel();
     {
         let mut queue = executor.shared.queue.lock().unwrap();
         let job = queue.waiting.front_mut().unwrap();
@@ -1278,6 +1286,7 @@ async fn open_p12_finish_window(size: usize, cursor: usize) -> P12FinishWindow {
             let mut gate = Some(gate_rx);
             let mut entered = Some(publish_entered_tx);
             let mut release = Some(publish_release);
+            let mut done = Some(worker_done_tx);
             surch_types::execution::test_checkpoints::observe(
                 move |_, context| {
                     if let Some(tx) = started.take() {
@@ -1291,6 +1300,9 @@ async fn open_p12_finish_window(size: usize, cursor: usize) -> P12FinishWindow {
                 },
                 || run(shared, submitted, batch),
             );
+            if let Some(tx) = done.take() {
+                let _ = tx.send(());
+            }
         });
     }
     release_worker.send(()).unwrap();
@@ -1302,6 +1314,7 @@ async fn open_p12_finish_window(size: usize, cursor: usize) -> P12FinishWindow {
         gate_tx,
         publish_entered,
         publish_release_tx,
+        worker_done,
         old_id,
         body,
         created_at,
@@ -1337,9 +1350,15 @@ fn assert_p12_finish_restored(window: &P12FinishWindow) {
 /// F1: the worker is suspended after the winning `finish()` CAS,
 /// before the old id is removed; the handler future is dropped
 /// during the suspension; only then does the worker resume.
+/// The abandoning `Drop` is entered through its cfg(test) pause
+/// (after `mark_abandoned`/`cancel`, before the receiver close):
+/// the `entered` signal — not a sleep — proves the Drop is inside
+/// the abandon sequence and suspended there while the worker is
+/// released, so the publication+registration must win the deferred
+/// lock ahead of the rollback settlement that follows the close.
 #[tokio::test]
 async fn p1_2_f1_finish_wins_suspended_abandon_restores_old_id() {
-    let mut window = open_p12_finish_window(1, 1).await;
+    let mut window = open_p12_finish_window(1, 1, "1m").await;
     crate::search::take_streaming_terms_served_for_test();
 
     window.gate_tx.send(()).unwrap();
@@ -1353,22 +1372,33 @@ async fn p1_2_f1_finish_wins_suspended_abandon_restores_old_id() {
         "finish() must have won before the suspension"
     );
 
-    // Abandon on a helper thread while the worker is suspended. On the
-    // defective code this Drop completes here (cancel loses, receiver
-    // closes); on the fixed code it blocks until the worker resumes
-    // and the rollback settles. The short wait is not asserted — the
-    // restored-page outcome below is the assertion.
-    let (drop_done_tx, drop_done) = mpsc::channel();
+    // Abandon on a helper thread while the worker is suspended. Arm
+    // the Drop pause so entry into the abandon sequence is signalled
+    // synchronously: `entered` fires after abandonment+cancel are
+    // recorded and before the receiver closes, with the thread then
+    // suspended — the worker is released only after that signal.
+    let (drop_entered_tx, drop_entered) = mpsc::channel();
+    let (drop_release_tx, drop_release) = mpsc::channel();
     let abandoned = std::mem::replace(&mut window.abandoned, Box::pin(std::future::pending()));
     let drop_thread = std::thread::spawn(move || {
+        arm_drop_pause(DropPause {
+            entered: drop_entered_tx,
+            release: drop_release,
+        });
         drop(abandoned);
-        let _ = drop_done_tx.send(());
     });
-    let _ = drop_done.recv_timeout(Duration::from_millis(250));
+    drop_entered
+        .recv_timeout(WAIT)
+        .expect("abandoning Drop must enter its pause on the helper thread");
 
     window.publish_release_tx.send(()).unwrap();
-    wait_for_queue(window.state.search_executor(), 0, 0).await;
+    window
+        .worker_done
+        .recv_timeout(WAIT)
+        .expect("worker must publish, register its rollback and finish its run");
+    drop_release_tx.send(()).unwrap();
     drop_thread.join().unwrap();
+    wait_for_queue(window.state.search_executor(), 0, 0).await;
     assert_eq!(
         crate::search::take_streaming_terms_served_for_test(),
         0,
@@ -1384,13 +1414,14 @@ async fn p1_2_f1_finish_wins_suspended_abandon_restores_old_id() {
     assert_eq!(replay["hits"]["hits"][0]["_id"], "sku-2");
 }
 
-/// F2: the worker runs to completion and drains (its response is in
-/// the oneshot buffer or enters it immediately after; this test does
-/// not prove the exact send instant) but no `poll()` ever reads it;
-/// dropping the future must still restore the old id.
+/// F2: the worker runs to completion and its wrapped `run` returns
+/// (the `worker_done` signal fires only after the send inside `run`
+/// was attempted, so the response provably entered — or was refused
+/// by — the oneshot buffer) but no `poll()` ever reads it; dropping
+/// the future must still restore the old id.
 #[tokio::test]
 async fn p1_2_f2_finish_wins_no_poll_reader_restores_old_id() {
-    let mut window = open_p12_finish_window(1, 1).await;
+    let mut window = open_p12_finish_window(1, 1, "1m").await;
     crate::search::take_streaming_terms_served_for_test();
 
     window.gate_tx.send(()).unwrap();
@@ -1398,7 +1429,10 @@ async fn p1_2_f2_finish_wins_no_poll_reader_restores_old_id() {
     // the no-reader variant, not the suspended-worker variant.
     window.publish_entered.recv_timeout(WAIT).unwrap();
     window.publish_release_tx.send(()).unwrap();
-    wait_for_queue(window.state.search_executor(), 0, 0).await;
+    window
+        .worker_done
+        .recv_timeout(WAIT)
+        .expect("worker run must return, its send already attempted");
     assert_eq!(window.state.search_executor().job_count(), 0);
     assert!(
         window.context.is_completed_for_test(),
@@ -1432,13 +1466,16 @@ async fn p1_2_f2_finish_wins_no_poll_reader_restores_old_id() {
 /// delivered replay must commit it exactly once at poll.
 #[tokio::test]
 async fn p1_2_deferred_served_discarded_on_abandon_committed_at_poll() {
-    let mut window = open_p12_finish_window(0, 0).await;
+    let mut window = open_p12_finish_window(0, 0, "1m").await;
     crate::search::take_streaming_terms_served_for_test();
 
     window.gate_tx.send(()).unwrap();
     window.publish_entered.recv_timeout(WAIT).unwrap();
     window.publish_release_tx.send(()).unwrap();
-    wait_for_queue(window.state.search_executor(), 0, 0).await;
+    window
+        .worker_done
+        .recv_timeout(WAIT)
+        .expect("worker run must return, its send already attempted");
     assert!(window.context.is_completed_for_test());
 
     drop(std::mem::replace(
@@ -1464,6 +1501,352 @@ async fn p1_2_deferred_served_discarded_on_abandon_committed_at_poll() {
         1,
         "the delivered replay commits its deferred served record at poll"
     );
+}
+
+/// Fix3 P1 (scroll): the successor expires (1ms keepalive, purged by
+/// `live()`) before the abandoning rollback runs. Expiry of the
+/// successor must not lose the still-valid original: replaying the
+/// old id answers 200.
+#[tokio::test]
+async fn p1_2_scroll_successor_expiry_restores_old_id() {
+    let mut window = open_p12_finish_window(1, 1, "1ms").await;
+    crate::search::take_streaming_terms_served_for_test();
+
+    window.gate_tx.send(()).unwrap();
+    window.publish_entered.recv_timeout(WAIT).unwrap();
+    window.publish_release_tx.send(()).unwrap();
+    window.worker_done.recv_timeout(WAIT).unwrap();
+
+    // Let the 1ms successor expire and be purged by a live() pass.
+    let deadline = Instant::now() + WAIT;
+    while !window.state.scroll_table.published_for_test().is_empty() {
+        assert!(Instant::now() < deadline, "successor never expired/purged");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    drop(std::mem::replace(
+        &mut window.abandoned,
+        Box::pin(std::future::pending()),
+    ));
+    assert_eq!(crate::search::take_streaming_terms_served_for_test(), 0);
+    assert_p12_finish_restored(&window);
+
+    let replay = crate::search::scroll_handler(State(window.state.clone()), window.body.clone())
+        .await
+        .into_response();
+    assert_eq!(replay.status(), StatusCode::OK);
+    let replay: Value = read_json(replay).await;
+    assert_eq!(replay["hits"]["hits"][0]["_id"], "sku-2");
+}
+
+/// Fix3 P1 (scroll): an explicit clear — of the old id after the
+/// optimistic publication, of the successor, or `_all` — must win
+/// over the rollback: no resurrection, replay 404.
+#[tokio::test]
+async fn p1_2_scroll_explicit_clear_prevents_restore() {
+    for target in ["old", "successor", "_all"] {
+        let mut window = open_p12_finish_window(1, 1, "1m").await;
+        window.gate_tx.send(()).unwrap();
+        window.publish_entered.recv_timeout(WAIT).unwrap();
+        window.publish_release_tx.send(()).unwrap();
+        window.worker_done.recv_timeout(WAIT).unwrap();
+
+        let published = window.state.scroll_table.published_for_test();
+        assert_eq!(published.len(), 1, "published: {published:?}");
+        let successor = published[0].0.clone();
+        assert_ne!(successor, window.old_id);
+        match target {
+            "old" => {
+                window.state.scroll_table.clear(&[&window.old_id]);
+            }
+            "successor" => {
+                window.state.scroll_table.clear(&[&successor]);
+            }
+            _ => {
+                window.state.scroll_table.clear(&["_all"]);
+            }
+        }
+
+        drop(std::mem::replace(
+            &mut window.abandoned,
+            Box::pin(std::future::pending()),
+        ));
+        assert!(
+            window.state.scroll_table.published_for_test().is_empty(),
+            "clear of {target} must not be undone by the rollback"
+        );
+        let replay =
+            crate::search::scroll_handler(State(window.state.clone()), window.body.clone())
+                .await
+                .into_response();
+        assert_eq!(
+            replay.status(),
+            StatusCode::NOT_FOUND,
+            "clear target {target}"
+        );
+    }
+}
+
+/// Fix3 P1 (cache): the worker is suspended inside `search_cache_put`
+/// after its winning `finish()`; the handler is abandoned during the
+/// suspension. The deferred settlement and the publication must be
+/// atomic under the same lock: whichever takes it first, an
+/// abandoned publication is rolled back and no entry survives.
+#[tokio::test]
+async fn p1_2_cache_put_suspended_after_finish_abandon_removes_entry() {
+    let shared = AppRouterState::default();
+    let state = shared.app.clone();
+    state.set_search_executor_for_test(executor(1, 2, DEFAULT_QUEUE_BYTES));
+    state.index_document("products", "sku-1", json!({"name": "desk"}));
+    state.refresh_index("products").unwrap();
+    let executor = state.search_executor();
+    let (release_worker, active) = hold_worker(executor);
+    let mut future: std::pin::Pin<Box<dyn Future<Output = Response> + Send>> = Box::pin(post(
+        &crate::app_router_with_state(shared),
+        "/products/_search",
+        "{}".to_owned(),
+    ));
+    assert!(future
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+        .is_pending());
+    assert_eq!(executor.shared.queue.lock().unwrap().waiting.len(), 1);
+
+    let (running_tx, running) = oneshot::channel();
+    let (publish_entered_tx, publish_entered) = mpsc::channel();
+    let (publish_release_tx, publish_release) = mpsc::channel();
+    {
+        let mut queue = executor.shared.queue.lock().unwrap();
+        let job = queue.waiting.front_mut().unwrap();
+        let run = std::mem::replace(&mut job.run, Box::new(|_, _, _| unreachable!()));
+        job.run = Box::new(move |shared, submitted, batch| {
+            let mut started = Some(running_tx);
+            let mut entered = Some(publish_entered_tx);
+            let mut release = Some(publish_release);
+            surch_types::execution::test_checkpoints::observe(
+                move |_, context| {
+                    if let Some(tx) = started.take() {
+                        arm_publish_pause(PublishPause {
+                            entered: entered.take().unwrap(),
+                            release: release.take().unwrap(),
+                        });
+                        tx.send(context.clone()).unwrap();
+                    }
+                },
+                || run(shared, submitted, batch),
+            );
+        });
+    }
+    release_worker.send(()).unwrap();
+    assert_eq!(active.await.status(), StatusCode::OK);
+    let context = tokio::time::timeout(WAIT, running).await.unwrap().unwrap();
+    publish_entered
+        .recv_timeout(WAIT)
+        .expect("worker must suspend inside search_cache_put after finish()");
+
+    // Abandon during the suspension. Entry into the abandon sequence
+    // is synchronised on `is_abandoned` (its first step); completion
+    // of the Drop distinguishes the old code (settlement already
+    // took the empty deferred vecs) from the fixed code (Drop blocks
+    // on the deferred lock the suspended worker holds). Either way
+    // the post-release assertion below is the same.
+    let (drop_done_tx, drop_done) = mpsc::channel();
+    let abandoned = std::mem::replace(&mut future, Box::pin(std::future::pending()));
+    let drop_thread = std::thread::spawn(move || {
+        drop(abandoned);
+        let _ = drop_done_tx.send(());
+    });
+    let abandon_started = Instant::now();
+    while !context.is_abandoned() {
+        assert!(
+            abandon_started.elapsed() < WAIT,
+            "Drop never recorded abandonment"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let _ = drop_done.recv_timeout(Duration::from_secs(1));
+
+    publish_release_tx.send(()).unwrap();
+    drop_thread.join().unwrap();
+    wait_for_queue(executor, 0, 0).await;
+    assert_eq!(executor.job_count(), 0);
+    assert!(
+        state
+            .search_cache_get("products", crate::search::hash_search_body("{}"))
+            .is_none(),
+        "an abandoned cache publication must not survive its rollback"
+    );
+}
+
+/// Fix3 P1 (cache identity): two armed requests publish byte-identical
+/// entries under the same key (took is zeroed for the cache). The
+/// first request's rollback must not erase the second request's
+/// already-delivered entry: identity is per-insertion, not content.
+#[test]
+fn search_cache_rollback_uses_insertion_identity_not_bytes() {
+    let state = crate::state::AppState::default();
+    let generation = state.search_cache_generation("products");
+    let first = ExecutionContext::cancellable();
+    first.arm_deferred_delivery();
+    let second = ExecutionContext::cancellable();
+    second.arm_deferred_delivery();
+    state.search_cache_put("products", &generation, 7, b"same".to_vec(), false, &first);
+    state.search_cache_put("products", &generation, 7, b"same".to_vec(), false, &second);
+    second.commit_delivered();
+    first.rollback_undelivered();
+    assert_eq!(
+        state.search_cache_get("products", 7),
+        Some((b"same".to_vec(), false)),
+        "the second (delivered) publication survives the first rollback"
+    );
+}
+
+/// Fix3 P1 (cache replacement): rolling back a publication that
+/// replaced an existing entry restores the replaced entry — the
+/// cache returns to its pre-publication state, nothing is erased
+/// that this request did not itself insert.
+#[test]
+fn search_cache_put_replacement_rollback_restores_replaced_entry() {
+    let state = crate::state::AppState::default();
+    let generation = state.search_cache_generation("products");
+    let delivered = ExecutionContext::cancellable();
+    state.search_cache_put(
+        "products",
+        &generation,
+        7,
+        b"old".to_vec(),
+        false,
+        &delivered,
+    );
+    let abandoned = ExecutionContext::cancellable();
+    abandoned.arm_deferred_delivery();
+    state.search_cache_put(
+        "products",
+        &generation,
+        7,
+        b"new".to_vec(),
+        false,
+        &abandoned,
+    );
+    abandoned.rollback_undelivered();
+    assert_eq!(
+        state.search_cache_get("products", 7),
+        Some((b"old".to_vec(), false)),
+        "rollback of the replacement restores the replaced entry"
+    );
+}
+
+/// Fix3 P1 (commit on error): a worker panic after the scroll
+/// publication, converted by the executor into `Err` on the channel,
+/// must roll back at poll, not commit — the old id stays replayable.
+/// The work closure publishes through the real arbitrated advance
+/// and then panics, the most bounded post-publication error lever.
+#[tokio::test]
+async fn p1_2_panic_after_scroll_publication_rolls_back() {
+    let state = AppRouterState::default().app;
+    state.set_search_executor_for_test(executor(1, 2, DEFAULT_QUEUE_BYTES));
+    state.index_document("products", "sku-1", json!({"name": "desk"}));
+    state.index_document("products", "sku-2", json!({"name": "chair"}));
+    state.refresh_index("products").unwrap();
+    let created_at = Instant::now();
+    let old_id = state.scroll_table.insert(crate::scroll::ScrollContext {
+        indices: vec!["products".into()],
+        snapshot: state.scroll_snapshot(&["products".into()]).unwrap(),
+        request: parse_search_request(r#"{"size":1}"#).unwrap(),
+        cursor: 1,
+        size: 1,
+        expires_at: created_at + P1_2_PAGE_TTL,
+    });
+    let body = json!({"scroll_id": old_id.clone(), "scroll": "1m"}).to_string();
+    let page_state = state.clone();
+    let page_id = old_id.clone();
+    let pending = state
+        .search_executor()
+        .submit(
+            Endpoint::Scroll,
+            0,
+            Box::new(move |context| {
+                let slot = page_state.scroll_table.page(&page_id).unwrap();
+                slot.advance_arbitrated(1, Duration::from_secs(60), context)
+                    .unwrap()
+                    .unwrap();
+                panic!("post-publication panic fixture")
+            }),
+        )
+        .unwrap();
+    let error = pending.await.unwrap_err();
+    assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR);
+
+    let published = state.scroll_table.published_for_test();
+    assert_eq!(published.len(), 1, "published: {published:?}");
+    assert_eq!(
+        published[0].0, old_id,
+        "the panic must roll the rotation back"
+    );
+    assert_eq!(published[0].1, 1);
+    assert_eq!(published[0].2, created_at + P1_2_PAGE_TTL);
+
+    let replay = crate::search::scroll_handler(State(state), body)
+        .await
+        .into_response();
+    assert_eq!(replay.status(), StatusCode::OK);
+    let replay: Value = read_json(replay).await;
+    assert_eq!(replay["hits"]["hits"][0]["_id"], "sku-2");
+}
+
+/// Fix3 P1 (commit on error): a 200-classified-bytes response whose
+/// status `response_work` classes as failure (HTTP 500) must roll
+/// back its scroll publication at poll, never commit it.
+#[tokio::test]
+async fn poll_500_response_rolls_back_scroll_publication() {
+    let state = AppRouterState::default().app;
+    state.set_search_executor_for_test(executor(1, 2, DEFAULT_QUEUE_BYTES));
+    state.index_document("products", "sku-1", json!({"name": "desk"}));
+    state.index_document("products", "sku-2", json!({"name": "chair"}));
+    state.refresh_index("products").unwrap();
+    let created_at = Instant::now();
+    let old_id = state.scroll_table.insert(crate::scroll::ScrollContext {
+        indices: vec!["products".into()],
+        snapshot: state.scroll_snapshot(&["products".into()]).unwrap(),
+        request: parse_search_request(r#"{"size":1}"#).unwrap(),
+        cursor: 1,
+        size: 1,
+        expires_at: created_at + P1_2_PAGE_TTL,
+    });
+    let body = json!({"scroll_id": old_id.clone(), "scroll": "1m"}).to_string();
+    let page_state = state.clone();
+    let page_id = old_id.clone();
+    let pending = state
+        .search_executor()
+        .submit(
+            Endpoint::Scroll,
+            0,
+            Box::new(move |context| {
+                let slot = page_state.scroll_table.page(&page_id).unwrap();
+                slot.advance_arbitrated(1, Duration::from_secs(60), context)
+                    .unwrap()
+                    .unwrap();
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            }),
+        )
+        .unwrap();
+    let response = pending.await.unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    let published = state.scroll_table.published_for_test();
+    assert_eq!(published.len(), 1, "published: {published:?}");
+    assert_eq!(
+        published[0].0, old_id,
+        "the 500 must roll the rotation back"
+    );
+    assert_eq!(published[0].1, 1);
+
+    let replay = crate::search::scroll_handler(State(state), body)
+        .await
+        .into_response();
+    assert_eq!(replay.status(), StatusCode::OK);
+    let replay: Value = read_json(replay).await;
+    assert_eq!(replay["hits"]["hits"][0]["_id"], "sku-2");
 }
 
 #[tokio::test]

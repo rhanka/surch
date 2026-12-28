@@ -84,6 +84,13 @@ impl DeferredDeliveryGuard<'_> {
     }
 }
 
+/// Run one deferred settlement action under its own unwind boundary
+/// (fix3 P2, see [`ExecutionContext::commit_delivered`]). The default
+/// panic hook still reports the panic; only its propagation stops.
+fn run_deferred_action(action: DeferredAction) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(action));
+}
+
 /// Shared cancellation state and monotonic deadlines for one request.
 #[derive(Clone, Debug)]
 pub struct ExecutionContext {
@@ -235,22 +242,32 @@ impl ExecutionContext {
     /// Settle as delivered (a poll obtained the response): discard
     /// the rollbacks, run the on-delivered actions. Later settlements
     /// are no-ops.
+    ///
+    /// Fix3 P2: each action runs under its own unwind boundary. The
+    /// reservation is already taken and the rollbacks discarded when
+    /// this runs, so a panicking on-delivered callback (e.g. the
+    /// served record) must not unwind the poll that obtained the
+    /// response nor skip the remaining callbacks — the delivery is
+    /// already a fact, and the panic hook has reported the panic.
     pub fn commit_delivered(&self) {
         let (rollbacks, on_delivered) = self.take_deferred();
         drop(rollbacks);
         for action in on_delivered {
-            action();
+            run_deferred_action(action);
         }
     }
 
     /// Settle as abandoned (the future was dropped without a poll
     /// obtaining the response): discard the on-delivered actions, run
-    /// the rollbacks. Later settlements are no-ops.
+    /// the rollbacks. Later settlements are no-ops. Actions run under
+    /// the same per-action unwind boundary as commit: this path runs
+    /// from `Drop`, where an unwind would abort, and one panicking
+    /// rollback must not skip the rest.
     pub fn rollback_undelivered(&self) {
         let (rollbacks, on_delivered) = self.take_deferred();
         drop(on_delivered);
         for rollback in rollbacks {
-            rollback();
+            run_deferred_action(rollback);
         }
     }
 
@@ -539,6 +556,30 @@ mod tests {
         // Clones share the mark (nested phases of one request).
         context.mark_pending_served();
         assert!(context.clone().take_pending_served());
+    }
+
+    #[test]
+    fn a_panicking_on_delivered_action_neither_unwinds_commit_nor_skips_peers() {
+        let context = ExecutionContext::cancellable();
+        context.arm_deferred_delivery();
+        let rolled_back = Arc::new(AtomicBool::new(false));
+        let after_panic = Arc::new(AtomicBool::new(false));
+        let flag = rolled_back.clone();
+        context.defer_rollback(move || flag.store(true, Ordering::Relaxed));
+        context.defer_on_delivered(|| panic!("on-delivered fixture panic"));
+        let flag = after_panic.clone();
+        context.defer_on_delivered(move || flag.store(true, Ordering::Relaxed));
+        // Must return normally: the poll that obtained the response
+        // still settles as delivered.
+        context.commit_delivered();
+        assert!(
+            !rolled_back.load(Ordering::Relaxed),
+            "commit discards rollbacks"
+        );
+        assert!(
+            after_panic.load(Ordering::Relaxed),
+            "a panicking callback does not skip the remaining callbacks"
+        );
     }
 
     #[test]

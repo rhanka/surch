@@ -2608,6 +2608,10 @@ struct IndexSearchCache {
     generation: Arc<()>,
     entries: HashMap<u64, SearchCacheEntry>,
     order: VecDeque<u64>,
+    /// Monotone per-insertion identity (fix3 P1): a rollback removes
+    /// or restores only the exact insertion it published, never a
+    /// byte-identical entry a later request inserted under the key.
+    next_insertion: u64,
 }
 
 /// Réponse mémorisée avec sa provenance P1a. Le cache ne relance jamais le
@@ -2617,6 +2621,7 @@ struct IndexSearchCache {
 struct SearchCacheEntry {
     bytes: Vec<u8>,
     direct_must_fused: bool,
+    insertion: u64,
 }
 
 #[derive(Default)]
@@ -8079,15 +8084,36 @@ impl AppState {
         // A disconnect can arrive during serialization or while waiting
         // for the write lock. Arbitrate completion here, atomically with
         // respect to cancellation, before making any cache entry visible.
-        if !Arc::ptr_eq(&entry.generation, generation) || context.finish().is_err() {
+        // Fix3 P1: the deferred lock is held across the finish CAS, the
+        // abandonment check, the insertion and the rollback
+        // registration — the same lock order as the scroll publication
+        // (service lock, then deferred). A concurrent Drop either
+        // settles first (the abandoned check below stands this
+        // publication down) or blocks in `take_deferred` until the
+        // rollback is registered and then runs it; it can no longer
+        // empty the deferred vecs and lose a late registration.
+        if !Arc::ptr_eq(&entry.generation, generation) {
             return;
         }
-        let rollback_bytes = context.deferred_delivery_armed().then(|| bytes.clone());
+        let mut deferred = context.lock_deferred_delivery();
+        if context.finish().is_err() {
+            return;
+        }
+        #[cfg(test)]
+        crate::search_executor::pause_after_finish_if_armed();
+        if context.is_abandoned() {
+            return;
+        }
+        let armed = deferred.is_armed();
+        entry.next_insertion += 1;
+        let insertion = entry.next_insertion;
         let value = SearchCacheEntry {
             bytes,
             direct_must_fused,
+            insertion,
         };
-        if entry.entries.insert(key, value).is_none() {
+        let previous = entry.entries.insert(key, value);
+        if previous.is_none() {
             entry.order.push_back(key);
             while entry.entries.len() > SEARCH_CACHE_CAPACITY {
                 if let Some(oldest) = entry.order.pop_front() {
@@ -8096,30 +8122,49 @@ impl AppState {
                     break;
                 }
             }
-            // Executor path: this publication is optimistic like the
-            // scroll rotation — if the handler future is dropped
-            // before a poll reads the response, remove exactly the
-            // entry this call inserted (an entry another request has
-            // since replaced under the same key stays).
-            if let Some(bytes) = rollback_bytes {
-                let cache = self.search_cache.clone();
-                let index = index.to_owned();
-                context.defer_rollback(move || {
-                    let mut cache = cache
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if let Some(entry) = cache.get_mut(&index) {
-                        if entry
-                            .entries
-                            .get(&key)
-                            .is_some_and(|entry| entry.bytes == bytes)
-                        {
-                            entry.entries.remove(&key);
-                            entry.order.retain(|queued| *queued != key);
+        }
+        // Executor path: this publication is optimistic like the
+        // scroll rotation — if the handler future is dropped before
+        // a poll reads the response, undo exactly this insertion:
+        // remove it when nothing replaced it since, or restore the
+        // entry it replaced (chosen cache semantics: a rolled-back
+        // publication leaves the cache as it was before it, so a
+        // previously delivered entry is not lost). An entry another
+        // request has since inserted under the same key — even with
+        // byte-identical content — is a different insertion and
+        // stays. The replacement arm registers a rollback too.
+        if armed {
+            let cache = self.search_cache.clone();
+            let index = index.to_owned();
+            let generation = generation.clone();
+            deferred.defer_rollback(Box::new(move || {
+                let mut cache = cache
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(entry) = cache.get_mut(&index) {
+                    if !Arc::ptr_eq(&entry.generation, &generation) {
+                        return;
+                    }
+                    let mine = entry
+                        .entries
+                        .get(&key)
+                        .is_some_and(|current| current.insertion == insertion);
+                    if mine {
+                        match previous {
+                            Some(previous) => {
+                                entry.entries.insert(key, previous);
+                                if !entry.order.contains(&key) {
+                                    entry.order.push_back(key);
+                                }
+                            }
+                            None => {
+                                entry.entries.remove(&key);
+                                entry.order.retain(|queued| *queued != key);
+                            }
                         }
                     }
-                });
-            }
+                }
+            }));
         }
     }
 

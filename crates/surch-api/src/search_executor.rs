@@ -148,7 +148,11 @@ struct Submission {
 
 struct PendingJob<T> {
     context: ExecutionContext,
-    receiver: oneshot::Receiver<Result<T, OpenSearchError>>,
+    /// The payload pairs the result with the worker's success
+    /// classification (`response_work`: HTTP status class, or
+    /// `Result::is_ok` for typed work). Poll commits deferred
+    /// publications only on a classified success (fix3 P1).
+    receiver: oneshot::Receiver<(Result<T, OpenSearchError>, bool)>,
     reservation: Option<(Arc<Shared>, u64)>,
 }
 
@@ -159,10 +163,17 @@ impl<T> Future for PendingJob<T> {
         let result = std::task::ready!(Pin::new(&mut self.receiver).poll(cx));
         self.reservation = None;
         match result {
-            // The response crossed the executor boundary: deferred
-            // publications commit definitively here, never earlier.
-            Ok(value) => {
-                self.context.commit_delivered();
+            // The response crossed the executor boundary. Commit
+            // only a classified success: an `Err` value (converted
+            // worker panic, cancellation) or a failure-classified
+            // response (e.g. HTTP 500) rolls every deferred
+            // publication back instead of consuming it.
+            Ok((value, success)) => {
+                if success && value.is_ok() {
+                    self.context.commit_delivered();
+                } else {
+                    self.context.rollback_undelivered();
+                }
                 Poll::Ready(value)
             }
             Err(error) => {
@@ -622,15 +633,15 @@ fn prepare_job<T: Send + 'static>(
                 }
             }
         };
-        let (value, outcome) = match catch_unwind(AssertUnwindSafe(run)) {
-            Ok((value, true)) => (value, "success"),
-            Ok((value, false)) => (value, "error"),
-            Err(panic) => (Err(crate::panic_error(panic)), "panic"),
+        let ((value, success), outcome) = match catch_unwind(AssertUnwindSafe(run)) {
+            Ok((value, true)) => ((value, true), "success"),
+            Ok((value, false)) => ((value, false), "error"),
+            Err(panic) => ((Err(crate::panic_error(panic)), false), "panic"),
         };
         drop(batch);
         if skipped && outcome != "panic" {
             shared.finish_job();
-            let _ = result.send(value);
+            let _ = result.send((value, success));
             return;
         }
         let elapsed = started.elapsed();
@@ -644,13 +655,13 @@ fn prepare_job<T: Send + 'static>(
             .increment(1);
         if executed.peak_memory() < PURGE_AFTER_BYTES {
             shared.finish_job();
-            let _ = result.send(value);
+            let _ = result.send((value, success));
             return;
         }
         // The request's own memory is freed by now, whatever its outcome.
         // Answer first: only this worker waits for the purge, and it keeps its
         // slot so that the next request goes to a worker that is free.
-        let _ = result.send(value);
+        let _ = result.send((value, success));
         let purge = Instant::now();
         crate::stats::purge_thread_arena();
         metrics::histogram!("surch_search_purge_seconds").record(purge.elapsed().as_secs_f64());
