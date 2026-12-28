@@ -618,6 +618,25 @@ impl DocBitSet {
         }
     }
 
+    /// AND-NOT the set with `other` word by word (`other` must have the
+    /// same length): every member of `other` leaves the set. The
+    /// subtraction of the terms429 lot 2a exact `must_not` resolution
+    /// runs on it — `other` is one exclusion's certified postings.
+    pub fn difference_with(&mut self, other: &Self) {
+        let (start, end) = self.word_bounds();
+        let mut other_words = other.words.iter().skip(start);
+        for word in &mut self.words[start..end] {
+            *word &= !other_words.next().copied().unwrap_or(0);
+        }
+        if start < end {
+            self.refresh_span_and_count(start..=end - 1);
+        } else {
+            self.first_word = usize::MAX;
+            self.last_word = 0;
+            self.count = 0;
+        }
+    }
+
     /// Bytes the words occupy — the temporary buffer a dense fuzzy union
     /// materialises.
     pub fn bytes(&self) -> u64 {
@@ -783,6 +802,37 @@ mod tests {
         assert_eq!(set.count(), 0);
         assert!(set.iter().next().is_none());
         assert_eq!(set.word_bounds_for_test(), (0, 0));
+    }
+
+    /// Terms429 lot 2a: the AND-NOT subtraction drops exactly the
+    /// exclusion's members, refreshes count and span, and a shorter
+    /// right-hand set leaves the words it does not reach untouched.
+    #[test]
+    fn difference_drops_exactly_the_other_members() {
+        let mut set = DocBitSet::with_len(300);
+        set.insert_block(&[0, 1, 64, 65, 200, 299]);
+        let mut exclusion = DocBitSet::with_len(300);
+        exclusion.insert_block(&[1, 65, 299, 42]);
+        set.difference_with(&exclusion);
+        assert_eq!(set.iter().collect::<Vec<_>>(), vec![0, 64, 200]);
+        assert_eq!(set.count(), 3);
+
+        // Subtracting everything empties the set and its span.
+        let mut all = DocBitSet::with_len(300);
+        all.insert_block(&[0, 64, 200]);
+        set.difference_with(&all);
+        assert_eq!(set.count(), 0);
+        assert!(set.iter().next().is_none());
+        assert_eq!(set.word_bounds_for_test(), (0, 0));
+
+        // A shorter right-hand set covers only the words it holds.
+        let mut set = DocBitSet::with_len(300);
+        set.insert_block(&[0, 63, 64, 200]);
+        let mut shorter = DocBitSet::with_len(64);
+        shorter.insert_block(&[63]);
+        set.difference_with(&shorter);
+        assert_eq!(set.iter().collect::<Vec<_>>(), vec![0, 64, 200]);
+        assert_eq!(set.count(), 3);
     }
 
     /// CPU lot 6b.4: a bitmap over a 28.9 M-doc range that holds a handful of
