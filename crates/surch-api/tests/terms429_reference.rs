@@ -1,0 +1,416 @@
+//! Lot 0 terms429 : reference memoire rejouable (conception clean
+//! §10.1/§11, sonde `11c574c` de la branche `lot/terms429-measure-2712`
+//! adaptee, non redemarree).
+//!
+//! Binaire de test isole (precedent `search_memory_limit_agg.rs`) : il
+//! pose son propre allocateur jemalloc de production, contrairement a
+//! la sonde de mesure qui l'installait dans `lib.rs` sous cfg(test) —
+//! modification volontairement non reprise ici. Aucun server, aucun
+//! conteneur : execution synchrone in-process sur le thread du test.
+//!
+//! Protocole (sonde 11c574c conserve) : a chaque checkpoint memoire
+//! (`ExecutionContext::peak_memory` via un meter de sonde qui retourne
+//! exactement le compteur thread reel) on enregistre aussi le delta
+//! jemalloc `allocated` processus et les deltas VmRSS/VmHWM. Chauffe
+//! non mesuree puis run mesure. Parametres : `TERMS429_N` (defaut
+//! 100000), `TERMS429_ONLY` (sous-chaine du nom de scenario).
+//! Lancer avec `--ignored --nocapture` ; les pics sont imprimes
+//! (`TERMS429_REF ...`), seuls les totaux/buckets oracle sont asserts
+//! (les octets dependent de la machine, la semantique non).
+//!
+//! Limite assumee vs la sonde d'origine : le hook d'override force
+//! doc-values/general est `pub(crate)`, inaccessible depuis ce
+//! binaire. La reference "general a selection constante" est donc
+//! l'exclusion inactive (`must_not` qui ne retire aucun document) :
+//! elle selectionne exactement les memes documents que le `match_all`
+//! doc-values en regard, mais reste servie par le chemin general
+//! aujourd'hui (triple refus du `must_not`, conception §2.3). C'est
+//! le couple que le lot 2 doit faire passer a selection constante.
+
+#![cfg(target_os = "linux")]
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use serde_json::{json, Value};
+use surch_api::search::{parse_search_request, run_search_with_context};
+use surch_api::state::{AppState, DocumentWriteOperation, DocumentWriteResult};
+use surch_index::mapping::IndexMapping;
+use surch_types::execution::ExecutionContext;
+
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+static BASE_ALLOC: AtomicU64 = AtomicU64::new(0);
+static MAX_ALLOC_DELTA: AtomicU64 = AtomicU64::new(0);
+static BASE_RSS_KB: AtomicU64 = AtomicU64::new(0);
+static MAX_RSS_DELTA_KB: AtomicU64 = AtomicU64::new(0);
+static METER_CALLS: AtomicU64 = AtomicU64::new(0);
+
+fn vm_field(kb_name: &str) -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix(kb_name) {
+            return rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+        }
+    }
+    0
+}
+
+fn process_allocated() -> u64 {
+    let _ = tikv_jemalloc_ctl::epoch::advance();
+    tikv_jemalloc_ctl::stats::allocated::read().unwrap_or(0) as u64
+}
+
+fn thread_heap_bytes() -> i64 {
+    use tikv_jemalloc_ctl::thread::{allocatedp, deallocatedp, ThreadLocal};
+    thread_local! {
+        static COUNTERS: Option<(ThreadLocal<u64>, ThreadLocal<u64>)> =
+            allocatedp::read().ok().zip(deallocatedp::read().ok());
+    }
+    COUNTERS.with(|counters| {
+        counters.map_or(0, |(allocated, freed)| {
+            allocated.get().wrapping_sub(freed.get()) as i64
+        })
+    })
+}
+
+/// Meter de sonde : retourne exactement le compteur thread reel et
+/// enregistre, au meme instant, les deltas processus/RSS.
+fn probe_meter() -> i64 {
+    METER_CALLS.fetch_add(1, Ordering::Relaxed);
+    let alloc = process_allocated();
+    let base = BASE_ALLOC.load(Ordering::Relaxed);
+    if alloc > base {
+        MAX_ALLOC_DELTA.fetch_max(alloc - base, Ordering::Relaxed);
+    }
+    let rss = vm_field("VmRSS:");
+    let base_rss = BASE_RSS_KB.load(Ordering::Relaxed);
+    if rss > base_rss {
+        MAX_RSS_DELTA_KB.fetch_max(rss - base_rss, Ordering::Relaxed);
+    }
+    thread_heap_bytes()
+}
+
+fn reset_probe() {
+    BASE_ALLOC.store(process_allocated(), Ordering::Relaxed);
+    BASE_RSS_KB.store(vm_field("VmRSS:"), Ordering::Relaxed);
+    MAX_ALLOC_DELTA.store(0, Ordering::Relaxed);
+    MAX_RSS_DELTA_KB.store(0, Ordering::Relaxed);
+    METER_CALLS.store(0, Ordering::Relaxed);
+}
+
+fn grp_of(i: usize, g0_end: usize, g1_end: usize) -> &'static str {
+    if i < g0_end {
+        "g0"
+    } else if i < g1_end {
+        "g1"
+    } else {
+        "g2"
+    }
+}
+
+fn write_all(state: &AppState, index: &str, writes: Vec<DocumentWriteOperation>) {
+    assert!(
+        state
+            .apply_document_writes(writes)
+            .iter()
+            .all(|item| matches!(item, DocumentWriteResult::Applied { .. })),
+        "write chunk into {index}"
+    );
+}
+
+/// Index `thin` : documents fins (6 champs courts). `code_hi = i/2`
+/// (50 000 distincts a 100k), `ville_kw` cardinalite 100.
+fn build_thin_index(state: &AppState, n: usize) {
+    let properties = json!({
+        "ville": {"type": "text", "fields": {"raw": {"type": "keyword"}}},
+        "ville_kw": {"type": "keyword"},
+        "code_hi": {"type": "keyword"},
+        "pays": {"type": "keyword"},
+        "grp": {"type": "keyword"},
+        "nom": {"type": "keyword"},
+    });
+    let mapping = IndexMapping::from_properties_value(&properties).expect("thin mapping");
+    state.create_index("thin", Some(mapping), json!({}), Default::default());
+    let g0_end = n * 7_778 / 10_000;
+    let g1_end = n * 8_889 / 10_000;
+    for chunk_start in (0..n).step_by(1_000) {
+        let chunk_end = (chunk_start + 1_000).min(n);
+        let writes = (chunk_start..chunk_end)
+            .map(|i| DocumentWriteOperation::Index {
+                index: "thin".to_owned(),
+                id: format!("d{i:06}"),
+                source: json!({
+                    "ville": format!("ville-{}", grp_of(i, g0_end, g1_end)),
+                    "ville_kw": format!("ville-{:03}", i % 100),
+                    "code_hi": format!("code-{:06}-abcd", i / 2),
+                    "pays": "xx",
+                    "grp": grp_of(i, g0_end, g1_end),
+                    "nom": format!("NOM{:05}", i % 5_000),
+                }),
+            })
+            .collect();
+        write_all(state, "thin", writes);
+    }
+    state.refresh_index("thin").expect("thin refresh");
+}
+
+/// Index `fat` : documents au format deces (~24 champs, champ `ville`
+/// de 512 o herite de la sonde 11c574c). Le chemin general reparse
+/// chaque `_source` en arbre `Value` retenu pendant toute la requete :
+/// c'est ce volume qui dimensionne le pic de reference.
+fn build_fat_index(state: &AppState, n: usize) {
+    let properties = json!({
+        "COMMUNE_NAISSANCE": {"type": "text", "fields": {"raw": {"type": "keyword"}}},
+        "code_hi": {"type": "keyword"},
+        "ville_kw": {"type": "keyword"},
+        "pays": {"type": "keyword"},
+        "grp": {"type": "keyword"},
+        "NOM": {"type": "text", "fields": {"raw": {"type": "keyword"}}},
+    });
+    let mapping = IndexMapping::from_properties_value(&properties).expect("fat mapping");
+    state.create_index("fat", Some(mapping), json!({}), Default::default());
+    let g0_end = n * 7_778 / 10_000;
+    let g1_end = n * 8_889 / 10_000;
+    for chunk_start in (0..n).step_by(1_000) {
+        let chunk_end = (chunk_start + 1_000).min(n);
+        let writes = (chunk_start..chunk_end)
+            .map(|i| {
+                let grp = grp_of(i, g0_end, g1_end);
+                let year = 1920 + (i % 100);
+                DocumentWriteOperation::Index {
+                    index: "fat".to_owned(),
+                    id: format!("f{i:06}"),
+                    source: json!({
+                        "SOURCE": format!("deces-{}", i % 97),
+                        "PRENOM": format!("Prenom{:03}", i % 400),
+                        "NOM": format!("NOM{:05}", i % 5_000),
+                        "PRENOMS": format!("Prenom{:03} Autre{:03} Trois{:03}", i % 400, i % 300, i % 200),
+                        "SEXE": if i % 2 == 0 { "M" } else { "F" },
+                        "DATE_NAISSANCE_NORM": format!("{year}0307"),
+                        "DATE_NAISSANCE": format!("07/03/{year}"),
+                        "COMMUNE_NAISSANCE": format!("Commune{:03}", i % 100),
+                        "DEPARTEMENT_NAISSANCE": format!("{:02}", i % 95 + 1),
+                        "PAYS_NAISSANCE": "FRANCE",
+                        "DATE_DECES_NORM": "20150102",
+                        "DATE_DECES": "02/01/2015",
+                        "COMMUNE_DECES": format!("Commune{:03}", (i * 7) % 100),
+                        "DEPARTEMENT_DECES": format!("{:02}", i % 95 + 1),
+                        "PAYS_DECES": "FRANCE",
+                        "AGE_DECES": 20 + (i % 80),
+                        "LIEU_DECES": format!("Lieu{:04}", i % 2_000),
+                        "DATE_MAJ": "20240101",
+                        "ETAT": "VALIDE",
+                        "code_hi": format!("code-{:06}-abcd", i / 2),
+                        "ville_kw": format!("ville-{:03}", i % 100),
+                        "pays": "xx",
+                        "grp": grp,
+                        "ville": format!("ville-{grp}-{}", "x".repeat(503)),
+                    }),
+                }
+            })
+            .collect();
+        write_all(state, "fat", writes);
+    }
+    state.refresh_index("fat").expect("fat refresh");
+}
+
+/// Oracle independant construit depuis la generation synthetique :
+/// coupes sur les valeurs du champ agrege pour la selection donnee.
+/// Retourne `(total, buckets_a_size_10, sum_other_doc_count)`.
+fn oracle(values: impl Iterator<Item = String>) -> (u64, usize, u64) {
+    let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+    let mut total = 0_u64;
+    for value in values {
+        *counts.entry(value).or_default() += 1;
+        total += 1;
+    }
+    let mut sorted: Vec<u64> = counts.values().copied().collect();
+    sorted.sort_unstable_by(|a, b| b.cmp(a));
+    let returned: usize = sorted.len().min(10);
+    let mass_returned: u64 = sorted[..returned].iter().sum();
+    (total, returned, total - mass_returned)
+}
+
+fn code_hi(i: usize) -> String {
+    format!("code-{:06}-abcd", i / 2)
+}
+
+fn terms_body(query: Value, field: &str) -> Value {
+    json!({
+        "size": 0,
+        "track_total_hits": true,
+        "query": query,
+        "aggs": {"v": {"terms": {"field": field, "size": 10}}},
+    })
+}
+
+struct Scenario {
+    name: &'static str,
+    index: &'static str,
+    body: Value,
+    expected: (u64, usize, u64),
+}
+
+fn run_once(state: &AppState, scenario: &Scenario, measured: bool) -> (u64, u64, u64, u64, u64) {
+    let request = parse_search_request(&scenario.body.to_string()).expect("valid request");
+    let hwm_before = vm_field("VmHWM:");
+    let context = if measured {
+        reset_probe();
+        ExecutionContext::cancellable().with_memory_limit(u64::MAX, probe_meter)
+    } else {
+        ExecutionContext::cancellable().with_memory_limit(u64::MAX, thread_heap_bytes)
+    };
+    let started = Instant::now();
+    let result = run_search_with_context(
+        state,
+        &[scenario.index.to_owned()],
+        &request,
+        Some(&context),
+    );
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let response = result.expect("search ok");
+    let answer = serde_json::to_value(&response).expect("response serializes");
+    let terms = &answer["aggregations"]["v"];
+    let total = answer["hits"]["total"]["value"].as_u64().unwrap_or(0);
+    let buckets = terms["buckets"].as_array().map_or(0, Vec::len) as u64;
+    let sum_other = terms["sum_other_doc_count"].as_u64().unwrap_or(u64::MAX);
+    let (exp_total, exp_buckets, exp_sum_other) = scenario.expected;
+    assert_eq!(
+        (total, buckets as usize, sum_other),
+        (exp_total, exp_buckets, exp_sum_other),
+        "{}: frozen semantics drifted",
+        scenario.name
+    );
+    assert_eq!(answer["timed_out"], false, "{}", scenario.name);
+    eprintln!(
+        "TERMS429_REF scenario={} measured={measured} total={total} buckets={buckets} sum_other={sum_other} elapsed_ms={elapsed_ms} peak_thread={} peak_alloc_delta={} peak_rss_delta_kb={} meter_calls={} hwm_delta_kb={}",
+        scenario.name,
+        context.peak_memory(),
+        MAX_ALLOC_DELTA.load(Ordering::Relaxed),
+        MAX_RSS_DELTA_KB.load(Ordering::Relaxed),
+        METER_CALLS.load(Ordering::Relaxed),
+        vm_field("VmHWM:").saturating_sub(hwm_before),
+    );
+    (
+        context.peak_memory(),
+        MAX_ALLOC_DELTA.load(Ordering::Relaxed),
+        MAX_RSS_DELTA_KB.load(Ordering::Relaxed),
+        vm_field("VmHWM:").saturating_sub(hwm_before),
+        elapsed_ms,
+    )
+}
+
+#[test]
+#[ignore = "heavy lot-0 reference probe: builds TERMS429_N docs in two indexes; run with --ignored --nocapture"]
+fn terms429_memory_reference() {
+    let n: usize = std::env::var("TERMS429_N")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100_000);
+    let only = std::env::var("TERMS429_ONLY").unwrap_or_default();
+    let started = Instant::now();
+    let state = AppState::default();
+    build_thin_index(&state, n);
+    build_fat_index(&state, n);
+    eprintln!(
+        "TERMS429_REF_INDEX n={n} build_ms={} rss_kb={} hwm_kb={} alloc={}",
+        started.elapsed().as_millis(),
+        vm_field("VmRSS:"),
+        vm_field("VmHWM:"),
+        process_allocated(),
+    );
+
+    let g0_end = n * 7_778 / 10_000;
+    let match_all = json!({"match_all": {}});
+    // Exclusion inactive : meme selection que match_all (les documents
+    // pays=xx sont tous les documents), mais servie par le general
+    // aujourd'hui — le couple a selection constante du lot 2.
+    let inactive = json!({"bool": {
+        "must": [{"term": {"pays": "xx"}}],
+        "must_not": [{"term": {"grp": "never"}}],
+    }});
+    let mustnot_g0 = json!({"bool": {
+        "must": [{"term": {"pays": "xx"}}],
+        "must_not": [{"term": {"grp": "g0"}}],
+    }});
+    let all_code_hi = oracle((0..n).map(code_hi));
+    let kept_code_hi = oracle((g0_end..n).map(code_hi));
+    let all_ville_kw = oracle((0..n).map(|i| format!("ville-{:03}", i % 100)));
+    let kept_commune = oracle((g0_end..n).map(|i| format!("Commune{:03}", i % 100)));
+    let scenarios = vec![
+        Scenario {
+            name: "thin_dv_matchall_codehi_s10",
+            index: "thin",
+            body: terms_body(match_all.clone(), "code_hi"),
+            expected: all_code_hi,
+        },
+        Scenario {
+            name: "thin_gen_inactive_codehi_s10",
+            index: "thin",
+            body: terms_body(inactive.clone(), "code_hi"),
+            expected: all_code_hi,
+        },
+        Scenario {
+            name: "thin_gen_mustnot_g0_codehi_s10",
+            index: "thin",
+            body: terms_body(mustnot_g0.clone(), "code_hi"),
+            expected: kept_code_hi,
+        },
+        Scenario {
+            name: "thin_dv_matchall_villekw_s10",
+            index: "thin",
+            body: terms_body(match_all.clone(), "ville_kw"),
+            expected: all_ville_kw,
+        },
+        Scenario {
+            name: "fat_dv_matchall_codehi_s10",
+            index: "fat",
+            body: terms_body(match_all.clone(), "code_hi"),
+            expected: all_code_hi,
+        },
+        Scenario {
+            name: "fat_gen_inactive_codehi_s10",
+            index: "fat",
+            body: terms_body(inactive.clone(), "code_hi"),
+            expected: all_code_hi,
+        },
+        Scenario {
+            name: "fat_gen_mustnot_g0_codehi_s10",
+            index: "fat",
+            body: terms_body(mustnot_g0.clone(), "code_hi"),
+            expected: kept_code_hi,
+        },
+        Scenario {
+            name: "fat_gen_mustnot_g0_commune_raw_s10",
+            index: "fat",
+            body: terms_body(mustnot_g0.clone(), "COMMUNE_NAISSANCE.raw"),
+            expected: kept_commune,
+        },
+        Scenario {
+            name: "fat_gen_inactive_villekw_s10",
+            index: "fat",
+            body: terms_body(inactive, "ville_kw"),
+            expected: all_ville_kw,
+        },
+    ];
+    for scenario in scenarios
+        .iter()
+        .filter(|s| only.is_empty() || s.name.contains(&only))
+    {
+        // Chauffe non mesuree (init paresseuse du worker + caches).
+        run_once(&state, scenario, false);
+        let (peak_thread, peak_alloc, peak_rss_kb, hwm_delta_kb, elapsed_ms) =
+            run_once(&state, scenario, true);
+        println!(
+            "TERMS429_REF n={} scenario={} peak_thread_bytes={} peak_alloc_delta_bytes={} peak_rss_delta_kb={} hwm_delta_kb={} elapsed_ms={}",
+            n, scenario.name, peak_thread, peak_alloc, peak_rss_kb, hwm_delta_kb, elapsed_ms,
+        );
+    }
+}

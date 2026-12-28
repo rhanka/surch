@@ -6427,8 +6427,11 @@ pub(crate) enum EveryValue {
     Source,
 }
 
-/// Why a whole-column walk of [`IndexReader::for_each_doc_value`] ended early.
-enum ColumnWalkError {
+/// Why a whole-column walk (`for_each_doc_value`, the validation
+/// probe) ended early: unreadable column vs request cancellation,
+/// kept distinct so callers arbitrate the cancellation (terms429
+/// lot 1, §5.3) instead of answering the column 500.
+pub(crate) enum ColumnWalkError {
     Read(SubfieldColumnReadError),
     Cancelled(CancelCause),
 }
@@ -6934,17 +6937,30 @@ impl<'a> IndexReader<'a> {
     /// matched documents (see `DocumentIndex::validate_subfield_column`).
     /// Read through this reader, the probe sees the same published view
     /// as the id resolution and streaming around it.
+    ///
+    /// Terms429 lot 1 (§5.3): the probe polls `Stage::Aggregation`
+    /// before each segment materialisation, between code chunks and
+    /// after each segment. A cancellation therefore stops the probe
+    /// without reading later segments and returns
+    /// [`ColumnWalkError::Cancelled`], distinct from the unreadable
+    /// column's [`ColumnWalkError::Read`] — the caller arbitrates it
+    /// through `run_search_with_context`, never as a 500.
     pub(crate) fn validate_subfield_column(
         &self,
         field_path: &str,
-    ) -> Result<bool, SubfieldColumnReadError> {
+    ) -> Result<bool, ColumnWalkError> {
         #[cfg(test)]
         if SUBFIELD_READ_FAIL_FOR_TEST.with(std::cell::Cell::get) {
             return Err(SubfieldColumnReadError {
                 field_path: field_path.to_owned(),
-            });
+            }
+            .into());
         }
-        self.data.index.validate_subfield_column(field_path)
+        self.data
+            .index
+            .validate_subfield_column_checked(field_path, || {
+                Stage::Aggregation.check().map_err(ColumnWalkError::from)
+            })
     }
 
     /// Streaming bounded reader through the shared guard: visit
