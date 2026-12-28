@@ -170,9 +170,45 @@ impl<T> Drop for PendingJob<T> {
         // Close first so a worker taking the job concurrently sees the disconnect.
         self.receiver.close();
         if let Some((shared, id)) = self.reservation.take() {
+            #[cfg(test)]
+            pause_before_cancel_if_armed();
             self.context.cancel(CancelCause::ClientDisconnected);
             shared.cancel_pending(id);
         }
+    }
+}
+
+/// Test-only suspension point inside `PendingJob::drop`, between closing
+/// the receiver and cancelling the context, armed per thread by
+/// [`arm_drop_pause`]. Compiled out of production. The P1-2
+/// characterization test needs this exact window to prove the worker can
+/// win `finish()` after the close but before the cancel lands.
+#[cfg(test)]
+pub(crate) struct DropPause {
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static DROP_PAUSE: std::cell::RefCell<Option<DropPause>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test-only: suspend the next `PendingJob::drop` on this thread between
+/// `receiver.close()` and `context.cancel(...)` until `release` fires.
+/// The pause is taken at most once per arming.
+#[cfg(test)]
+pub(crate) fn arm_drop_pause(pause: DropPause) {
+    DROP_PAUSE.with(|slot| *slot.borrow_mut() = Some(pause));
+}
+
+#[cfg(test)]
+fn pause_before_cancel_if_armed() {
+    let pause = DROP_PAUSE.with(|slot| slot.borrow_mut().take());
+    if let Some(pause) = pause {
+        let _ = pause.entered.send(());
+        let _ = pause.release.recv_timeout(Duration::from_secs(10));
     }
 }
 

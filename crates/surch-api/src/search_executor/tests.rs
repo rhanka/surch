@@ -903,6 +903,296 @@ async fn dropping_a_waiting_scroll_leaves_its_next_page_available() {
     assert_eq!(next["hits"]["hits"][0]["_id"], "sku-2");
 }
 
+/// Page TTL of the two P1-2 tests below: 10x `WAIT`. Every wait in the
+/// window is bounded by a `WAIT` timeout that panics on expiry (worker
+/// hold, gate, `entered`, running signal, queue drain), so the
+/// cumulative wait budget stays under `P1_2_PAGE_TTL` by construction —
+/// and both tests additionally assert the elapsed time since page
+/// creation is still below the TTL at the registry observation. The
+/// original `WAIT` TTL let a restored-but-unrotated page expire during
+/// cumulative waits, so expiry alone could explain the replay 404 and
+/// the test could stay green without `advance()` ever consuming the id
+/// (review NO-GO on the first version of this test).
+const P1_2_PAGE_TTL: Duration = Duration::from_secs(100);
+
+/// One open P1-2 window: the scroll worker is gated at its first engine
+/// checkpoint and the abandoning `Drop` is suspended between
+/// `receiver.close()` and `context.cancel(...)` on `drop_thread`.
+/// Releasing `gate_tx` first lets `finish()` win; releasing
+/// `pause_release_tx` first lets the cancel win.
+struct P12Window {
+    state: crate::state::AppState,
+    context: surch_types::execution::ExecutionContext,
+    gate_tx: mpsc::Sender<()>,
+    pause_release_tx: mpsc::Sender<()>,
+    drop_thread: std::thread::JoinHandle<()>,
+    old_id: String,
+    body: String,
+    created_at: Instant,
+}
+
+async fn open_p12_window() -> P12Window {
+    let state = AppRouterState::default().app;
+    state.set_search_executor_for_test(executor(1, 2, DEFAULT_QUEUE_BYTES));
+    state.index_document("products", "sku-1", json!({"name": "desk"}));
+    state.index_document("products", "sku-2", json!({"name": "chair"}));
+    state.refresh_index("products").unwrap();
+    let created_at = Instant::now();
+    let old_id = state.scroll_table.insert(crate::scroll::ScrollContext {
+        indices: vec!["products".into()],
+        snapshot: state.scroll_snapshot(&["products".into()]).unwrap(),
+        request: parse_search_request(r#"{"size":1}"#).unwrap(),
+        cursor: 1,
+        size: 1,
+        expires_at: created_at + P1_2_PAGE_TTL,
+    });
+    let body = json!({"scroll_id": old_id, "scroll": "1m"}).to_string();
+    let executor = state.search_executor();
+    let (release_worker, active) = hold_worker(executor);
+    let mut abandoned = Box::pin(crate::search::scroll_handler(
+        State(state.clone()),
+        body.clone(),
+    ));
+    assert_pending(abandoned.as_mut());
+    assert_eq!(executor.shared.queue.lock().unwrap().waiting.len(), 1);
+
+    // Hold the worker at its first checkpoint, after the page checkout
+    // and before `finish()` (same queue rewrite as
+    // `disconnect_running_request`, gated instead of spinning).
+    let (running_tx, running) = oneshot::channel();
+    let (gate_tx, gate_rx) = mpsc::channel();
+    {
+        let mut queue = executor.shared.queue.lock().unwrap();
+        let job = queue.waiting.front_mut().unwrap();
+        let run = std::mem::replace(&mut job.run, Box::new(|_, _, _| unreachable!()));
+        job.run = Box::new(move |shared, submitted, batch| {
+            let mut started = Some(running_tx);
+            let mut gate = Some(gate_rx);
+            surch_types::execution::test_checkpoints::observe(
+                move |_, context| {
+                    if let Some(tx) = started.take() {
+                        tx.send(context.clone()).unwrap();
+                        gate.take().unwrap().recv_timeout(WAIT).unwrap();
+                    }
+                },
+                || run(shared, submitted, batch),
+            );
+        });
+    }
+    release_worker.send(()).unwrap();
+    assert_eq!(active.await.status(), StatusCode::OK);
+    let context = tokio::time::timeout(WAIT, running).await.unwrap().unwrap();
+
+    // Abandon the request on a helper thread: its `Drop` closes the
+    // receiver, signals `entered`, then suspends before the cancel.
+    let (entered_tx, entered) = mpsc::channel();
+    let (pause_release_tx, pause_release) = mpsc::channel();
+    let pause = DropPause {
+        entered: entered_tx,
+        release: pause_release,
+    };
+    let drop_thread = std::thread::spawn(move || {
+        arm_drop_pause(pause);
+        drop(abandoned);
+    });
+    entered.recv_timeout(WAIT).unwrap();
+    assert_eq!(
+        executor.job_count(),
+        1,
+        "worker must still be running inside the window"
+    );
+    P12Window {
+        state,
+        context,
+        gate_tx,
+        pause_release_tx,
+        drop_thread,
+        old_id,
+        body,
+        created_at,
+    }
+}
+
+/// Regression test for the preexisting P1-2 defect on `main` @ `a473fd2`
+/// (classification `.remote/terms429-lot3-classification-codex-2712.md`,
+/// demonstrated by PR #114; lot 3 is PR #113, whose `finish()` arbitration
+/// under the registry lock this test must not weaken).
+/// `PendingJob::drop` used to close the receiver BEFORE cancelling the
+/// context. A worker that won `finish()` in between still ran `advance()`,
+/// which consumed the old scroll id and published a new one; the response
+/// carrying the new id was sent to the closed receiver and lost, so
+/// replaying with the old id answered 404 although no page had ever been
+/// delivered. The late cancel landed on an already-completed context and
+/// could not roll the rotation back.
+///
+/// Same window and release order as the #114 characterization (worker
+/// released while the abandoning `Drop` is suspended), opposite
+/// expectation: the cancellation must be recorded before the receiver is
+/// closed, so the released worker observes it, `advance()` arbitrates
+/// against it and rolls the page back under the old id, and the replay
+/// below answers 200. This test FAILS on the defective close-before-cancel
+/// order (replay 404, `search_context_missing_exception`) and passes once
+/// the cancel precedes the close. The control test
+/// `p1_2_control_cancel_wins_before_finish_preserves_old_id` asserts the
+/// same preserved outcome with the opposite release order.
+///
+/// Determinism: the single worker is held at its first engine checkpoint
+/// (after the scroll page checkout, before `finish()`), the pending job
+/// is dropped on a helper thread whose cfg(test) pause suspends `Drop`
+/// inside the abandon sequence (see `arm_drop_pause` in the parent
+/// module; test-only, thread-local, no production behavior change), and
+/// only then is the worker released. Preservation is observed DIRECTLY
+/// in the registry (`published_for_test`) while still inside the page
+/// TTL: the old id itself, at its original cursor and expiry. Expiry
+/// cannot explain either outcome — a rotated page would publish a
+/// successor id at the advanced cursor, an expired one nothing at all.
+/// The 200 replay is only the final consequence.
+#[tokio::test]
+async fn preexisting_p1_2_scroll_old_id_preserved_on_http_abandon() {
+    let window = open_p12_window().await;
+
+    // Release the worker while the abandoning Drop is suspended: the
+    // cancellation recorded by Drop must win the arbitration, the
+    // worker must not complete, and `advance()` must roll back instead
+    // of consuming the old id for a response that will never be read.
+    window.gate_tx.send(()).unwrap();
+    wait_for_queue(window.state.search_executor(), 0, 0).await;
+    assert_eq!(window.state.search_executor().job_count(), 0);
+    assert_eq!(
+        window.context.checkpoint(),
+        Err(surch_types::execution::CancelCause::ClientDisconnected),
+        "the disconnect cancel must have landed before the worker was released"
+    );
+    assert!(
+        !window.context.is_completed_for_test(),
+        "a cancelled context must not read COMPLETED \
+         (checkpoint Ok alone accepts both RUNNING and COMPLETED)"
+    );
+
+    window.pause_release_tx.send(()).unwrap();
+    window.drop_thread.join().unwrap();
+    assert!(
+        window.context.is_cancelled() && !window.context.is_completed_for_test(),
+        "the abandoning Drop must leave the context cancelled, never completed"
+    );
+
+    // Direct preservation observation, after the window closed (worker
+    // released, queue drained, Drop released) and still inside the
+    // page TTL — expiry is causally excluded at this point.
+    let elapsed = window.created_at.elapsed();
+    assert!(
+        elapsed < P1_2_PAGE_TTL,
+        "registry observation at {elapsed:?} must precede page expiry \
+         ({P1_2_PAGE_TTL:?}) for the survival below to prove preservation"
+    );
+    let published = window.state.scroll_table.published_for_test();
+    assert_eq!(
+        published.len(),
+        1,
+        "exactly the restored page may be published (a rotation would \
+         publish a successor, an expired page none), published: {published:?}"
+    );
+    let (id, cursor, expires_at) = &published[0];
+    assert_eq!(
+        id, &window.old_id,
+        "the old scroll id itself must survive (no rotation on abandon)"
+    );
+    assert_eq!(
+        *cursor, 1,
+        "the restored page must carry its original cursor (advance rolled back)"
+    );
+    assert_eq!(
+        *expires_at,
+        window.created_at + P1_2_PAGE_TTL,
+        "the restored page must carry its original expiry, untouched"
+    );
+
+    // Final consequence of the preserved page: replaying the old id
+    // answers 200 with the next hit instead of 404.
+    let replay = crate::search::scroll_handler(State(window.state), window.body)
+        .await
+        .into_response();
+    assert_eq!(replay.status(), StatusCode::OK);
+    let replay: Value = read_json(replay).await;
+    assert_eq!(replay["hits"]["hits"][0]["_id"], "sku-2");
+}
+
+/// Control for the regression test above: same window, opposite release
+/// order — the withheld cancel lands BEFORE the gated worker runs, so
+/// cancellation wins, `finish()` never completes, `advance()` never
+/// consumes the old id, and the page drop restores it. The registry
+/// observation below (old id still published at cursor 1, inside the
+/// TTL) and the 200 replay are exactly the preserved outcome the
+/// regression test asserts on its own release order; together they pin
+/// that preservation comes from the cancel arbitration, not from the
+/// worker merely being slow.
+#[tokio::test]
+async fn p1_2_control_cancel_wins_before_finish_preserves_old_id() {
+    let window = open_p12_window().await;
+
+    // Let the cancel win: release the suspended Drop while the worker
+    // is still gated at its first checkpoint.
+    window.pause_release_tx.send(()).unwrap();
+    window.drop_thread.join().unwrap();
+    assert_eq!(
+        window.context.checkpoint(),
+        Err(surch_types::execution::CancelCause::ClientDisconnected),
+        "the cancel must have won before finish()"
+    );
+    assert!(
+        !window.context.is_completed_for_test(),
+        "a cancelled context must not read COMPLETED"
+    );
+    assert_eq!(
+        window.state.search_executor().job_count(),
+        1,
+        "worker must still be gated when the cancel lands"
+    );
+
+    window.gate_tx.send(()).unwrap();
+    wait_for_queue(window.state.search_executor(), 0, 0).await;
+    assert_eq!(window.state.search_executor().job_count(), 0);
+
+    // No rotation: inside the TTL, the restored page still publishes
+    // the OLD id at its ORIGINAL cursor — the exact negation of the
+    // characterization's registry assertions.
+    let elapsed = window.created_at.elapsed();
+    assert!(
+        elapsed < P1_2_PAGE_TTL,
+        "registry observation at {elapsed:?} must precede page expiry \
+         ({P1_2_PAGE_TTL:?})"
+    );
+    let published = window.state.scroll_table.published_for_test();
+    assert_eq!(
+        published.len(),
+        1,
+        "the restored page must still be published, published: {published:?}"
+    );
+    let (id, cursor, expires_at) = &published[0];
+    assert_eq!(
+        id, &window.old_id,
+        "without rotation the old id itself must survive"
+    );
+    assert_eq!(
+        *cursor, 1,
+        "the restored page must carry its original cursor (advance never ran)"
+    );
+    assert_eq!(
+        *expires_at,
+        window.created_at + P1_2_PAGE_TTL,
+        "the restored page must carry its original expiry, untouched"
+    );
+
+    // Replay therefore still works — 200 with the next hit — which is
+    // what the characterization must stop answering once fixed.
+    let replay = crate::search::scroll_handler(State(window.state), window.body)
+        .await
+        .into_response();
+    assert_eq!(replay.status(), StatusCode::OK);
+    let replay: Value = read_json(replay).await;
+    assert_eq!(replay["hits"]["hits"][0]["_id"], "sku-2");
+}
+
 #[tokio::test]
 async fn queued_bytes_are_bounded_and_jobs_drain_in_fifo_order() {
     let executor = executor(1, 2, 4);

@@ -202,6 +202,16 @@ impl ExecutionContext {
         self.cancel_cause().is_some()
     }
 
+    /// Test-only state read (feature `test-checkpoints`, compiled out of
+    /// production like [`test_checkpoints`]): whether the status is
+    /// `COMPLETED`, as opposed to still `RUNNING`. `checkpoint() == Ok(())`
+    /// cannot tell the two apart (both carry no cancellation cause), so a
+    /// test proving `finish()` won a race needs this direct observation.
+    #[cfg(feature = "test-checkpoints")]
+    pub fn is_completed_for_test(&self) -> bool {
+        self.status.load(Ordering::Relaxed) == COMPLETED
+    }
+
     /// Observe the first cancellation cause, checking applicable deadlines.
     pub fn checkpoint(&self) -> Result<(), CancelCause> {
         if let Some((deadline, cause)) = self.deadline {
