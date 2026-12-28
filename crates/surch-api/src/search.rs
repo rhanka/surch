@@ -5084,42 +5084,52 @@ fn run_streaming_terms_aggs(
         for ((name, _), agg) in request.aggs.iter().zip(collector.aggs) {
             let result = match agg.kind {
                 StreamingAggKind::Terms { size, counts } => {
-                    // Re-review2 P1-3: poll during the reconstruction
-                    // itself — the collector's map and this rebuilt map
-                    // are both live here, and that intermediate peak
-                    // must reach the memory budget before either is
-                    // freed (the pre/post-finalization polls bracket
-                    // states that no longer hold it).
-                    // Design revision D4: the first refusal stops the
-                    // reconstruction and propagates; only a query
-                    // timeout keeps the partial answer (empty buckets,
-                    // unserved), exactly as the pre-finalization poll
-                    // above arbitrates it.
-                    let mut rebuilt: BTreeMap<TermsKey, (Value, u64)> = BTreeMap::new();
-                    let mut refusal: Option<CancelCause> = None;
-                    for (i, (key, (value, count, _))) in counts.into_iter().enumerate() {
-                        rebuilt.insert(key, (value, count));
-                        #[cfg(test)]
-                        terms_finish_phase_for_test(TermsFinishPhase::RebuiltInserted(i));
-                        if let Err(cause) = Stage::Aggregation.at(i) {
-                            refusal = Some(cause);
-                            break;
+                    // Re-review D4: once the terminal cause is recorded
+                    // (`timed_out_partial`), no rebuild insert, `at(i)`
+                    // poll or finalizer entry may re-enter the cancelled
+                    // checkpoint — the partial payload is built directly
+                    // and the outer arbitration flags the timeout. The
+                    // first recorded cause (the timeout) is preserved.
+                    if timed_out_partial {
+                        empty_terms_result()
+                    } else {
+                        // Re-review2 P1-3: poll during the reconstruction
+                        // itself — the collector's map and this rebuilt map
+                        // are both live here, and that intermediate peak
+                        // must reach the memory budget before either is
+                        // freed (the pre/post-finalization polls bracket
+                        // states that no longer hold it).
+                        // Design revision D4: the first refusal stops the
+                        // reconstruction and propagates; only a query
+                        // timeout keeps the partial answer (empty buckets,
+                        // unserved), exactly as the pre-finalization poll
+                        // above arbitrates it.
+                        let mut rebuilt: BTreeMap<TermsKey, (Value, u64)> = BTreeMap::new();
+                        let mut refusal: Option<CancelCause> = None;
+                        for (i, (key, (value, count, _))) in counts.into_iter().enumerate() {
+                            rebuilt.insert(key, (value, count));
+                            #[cfg(test)]
+                            terms_finish_phase_for_test(TermsFinishPhase::RebuiltInserted(i));
+                            if let Err(cause) = Stage::Aggregation.at(i) {
+                                refusal = Some(cause);
+                                break;
+                            }
                         }
-                    }
-                    match refusal {
-                        Some(CancelCause::QueryTimeout) => {
-                            timed_out_partial = true;
-                            empty_terms_result()
-                        }
-                        Some(cause) => return Err(OpenSearchError::from(cause)),
-                        None => match finish_terms_aggregation(rebuilt, size) {
-                            Ok(result) => result,
-                            Err(CancelCause::QueryTimeout) => {
+                        match refusal {
+                            Some(CancelCause::QueryTimeout) => {
                                 timed_out_partial = true;
                                 empty_terms_result()
                             }
-                            Err(cause) => return Err(OpenSearchError::from(cause)),
-                        },
+                            Some(cause) => return Err(OpenSearchError::from(cause)),
+                            None => match finish_terms_aggregation(rebuilt, size) {
+                                Ok(result) => result,
+                                Err(CancelCause::QueryTimeout) => {
+                                    timed_out_partial = true;
+                                    empty_terms_result()
+                                }
+                                Err(cause) => return Err(OpenSearchError::from(cause)),
+                            },
+                        }
                     }
                 }
                 StreamingAggKind::Cardinality { distinct } => AggResult::Value {
@@ -5574,8 +5584,9 @@ pub(crate) enum TermsFinishPhase {
     AfterSort,
     /// Finalizer result built.
     ResultBuilt,
-    /// Doc-values branches: every aggregation assembled, counters not
-    /// yet incremented (the last `terms` just finished).
+    /// Doc-values branches: the response is fully assembled (hits
+    /// hydration included), counters not yet incremented — the last
+    /// checkpoint arbitrates right after this phase.
     LastTermsPostSort,
 }
 

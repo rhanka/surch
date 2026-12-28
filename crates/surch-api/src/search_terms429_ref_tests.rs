@@ -3243,7 +3243,11 @@ fn lot3_streaming_pre_finalization_timeout_never_reenters_checkpoint() {
     assert!(response.timed_out, "{response:?}");
     let value: Value = serde_json::from_str(&serialized(response)).expect("search JSON");
     assert_eq!(value["hits"]["total"]["relation"], "gte", "{value}");
-    assert_eq!(value["aggregations"]["values"]["buckets"], json!([]), "{value}");
+    assert_eq!(
+        value["aggregations"]["values"]["buckets"],
+        json!([]),
+        "{value}"
+    );
     assert_eq!(
         (
             take_doc_values_aggs_served_for_test(),
@@ -3255,7 +3259,11 @@ fn lot3_streaming_pre_finalization_timeout_never_reenters_checkpoint() {
     state.after_streaming_block_for_test = None;
     let replay = run_search_checked(&state, &indices, &request).expect("healthy replay");
     assert_eq!(replay.hits.total.as_ref().expect("total").value, 60);
-    assert_eq!(take_streaming_terms_served_for_test(), 1, "the replay serves");
+    assert_eq!(
+        take_streaming_terms_served_for_test(),
+        1,
+        "the replay serves"
+    );
 }
 
 #[test]
@@ -3344,7 +3352,11 @@ fn lot3_streaming_empty_terms_timeout_skips_finish_entry() {
     assert!(response.timed_out, "{response:?}");
     let value: Value = serde_json::from_str(&serialized(response)).expect("search JSON");
     assert_eq!(value["hits"]["total"]["relation"], "gte", "{value}");
-    assert_eq!(value["aggregations"]["values"]["buckets"], json!([]), "{value}");
+    assert_eq!(
+        value["aggregations"]["values"]["buckets"],
+        json!([]),
+        "{value}"
+    );
     assert_eq!(
         (
             take_doc_values_aggs_served_for_test(),
@@ -3356,7 +3368,11 @@ fn lot3_streaming_empty_terms_timeout_skips_finish_entry() {
     state.after_streaming_block_for_test = None;
     let replay = run_search_checked(&state, &indices, &request).expect("healthy replay");
     assert_eq!(replay.hits.total.as_ref().expect("total").value, 60);
-    assert_eq!(take_streaming_terms_served_for_test(), 1, "the replay serves");
+    assert_eq!(
+        take_streaming_terms_served_for_test(),
+        1,
+        "the replay serves"
+    );
 }
 
 #[test]
@@ -3436,8 +3452,16 @@ fn lot3_streaming_first_terms_timeout_skips_second_terms() {
     assert!(response.timed_out, "{response:?}");
     let value: Value = serde_json::from_str(&serialized(response)).expect("search JSON");
     assert_eq!(value["hits"]["total"]["relation"], "gte", "{value}");
-    assert_eq!(value["aggregations"]["values"]["buckets"], json!([]), "{value}");
-    assert_eq!(value["aggregations"]["again"]["buckets"], json!([]), "{value}");
+    assert_eq!(
+        value["aggregations"]["values"]["buckets"],
+        json!([]),
+        "{value}"
+    );
+    assert_eq!(
+        value["aggregations"]["again"]["buckets"],
+        json!([]),
+        "{value}"
+    );
     assert_eq!(
         (
             take_doc_values_aggs_served_for_test(),
@@ -3448,7 +3472,11 @@ fn lot3_streaming_first_terms_timeout_skips_second_terms() {
     );
     let replay = run_search_checked(&state, &indices, &request).expect("healthy replay");
     assert_eq!(replay.hits.total.as_ref().expect("total").value, 60);
-    assert_eq!(take_streaming_terms_served_for_test(), 1, "the replay serves");
+    assert_eq!(
+        take_streaming_terms_served_for_test(),
+        1,
+        "the replay serves"
+    );
 }
 
 /// Healthy Aggregation-poll count of one doc-values run (the observer
@@ -3511,9 +3539,7 @@ fn lot3_cancel_at_last_aggregation_poll(
                 }
             }
         },
-        || {
-            run_search_with_context(state, &[LOT2A_INDEX.to_owned()], request, Some(&context))
-        },
+        || run_search_with_context(state, &[LOT2A_INDEX.to_owned()], request, Some(&context)),
     );
     set_doc_values_aggs_override_for_test(None);
     result
@@ -3578,8 +3604,15 @@ fn lot3_dv_cancel_at_last_check_not_served() {
             take_whole_index_shortcut_served_for_test(),
             take_streaming_terms_served_for_test(),
         );
-        eprintln!("lot3 D5 historical {cause:?}: served={served:?} result_is_err={}", result.is_err());
-        assert_eq!(served, (0, 0, 0), "{cause:?}: no counter after the last-check refusal");
+        eprintln!(
+            "lot3 D5 historical {cause:?}: served={served:?} result_is_err={}",
+            result.is_err()
+        );
+        assert_eq!(
+            served,
+            (0, 0, 0),
+            "{cause:?}: no counter after the last-check refusal"
+        );
         match cause {
             CancelCause::ClientDisconnected => {
                 assert!(result.is_err(), "the external refusal must surface");
@@ -3591,8 +3624,8 @@ fn lot3_dv_cancel_at_last_check_not_served() {
             _ => unreachable!(),
         }
     }
-    let replay = run_search_checked(&state, &[LOT2A_INDEX.to_owned()], &request)
-        .expect("healthy replay");
+    let replay =
+        run_search_checked(&state, &[LOT2A_INDEX.to_owned()], &request).expect("healthy replay");
     assert!(!replay.timed_out);
 }
 
@@ -3626,8 +3659,15 @@ fn lot3_mustnot_cancel_at_last_check_not_served() {
             take_whole_index_shortcut_served_for_test(),
             take_streaming_terms_served_for_test(),
         );
-        eprintln!("lot3 D5 must_not {cause:?}: served={served:?} result_is_err={}", result.is_err());
-        assert_eq!(served, (0, 0, 0), "{cause:?}: no counter after the last-check refusal");
+        eprintln!(
+            "lot3 D5 must_not {cause:?}: served={served:?} result_is_err={}",
+            result.is_err()
+        );
+        assert_eq!(
+            served,
+            (0, 0, 0),
+            "{cause:?}: no counter after the last-check refusal"
+        );
         match cause {
             CancelCause::ClientDisconnected => {
                 assert!(result.is_err(), "the external refusal must surface");
@@ -3639,8 +3679,8 @@ fn lot3_mustnot_cancel_at_last_check_not_served() {
             _ => unreachable!(),
         }
     }
-    let replay = run_search_checked(&state, &[LOT2A_INDEX.to_owned()], &request)
-        .expect("healthy replay");
+    let replay =
+        run_search_checked(&state, &[LOT2A_INDEX.to_owned()], &request).expect("healthy replay");
     assert!(!replay.timed_out);
 }
 
