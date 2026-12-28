@@ -208,18 +208,24 @@ fn drop_extracted_isolated(mut extracted: Vec<(String, Option<ScrollContext>)>) 
     }
 }
 
-// Test-only: force the next actual reaper spawn attempt to fail, so
-// a fixture can exercise the spawn-failure degradation path. Consumed
-// by that attempt; `reaping` stays false and the following attempt
-// spawns normally.
+// Test-only: force the next actual reaper spawn attempts to fail,
+// so a fixture can exercise the spawn-failure degradation path.
+// Counted (A4): each actual spawn attempt consumes one programmed
+// failure; `reaping` stays false and attempts past the programmed
+// count spawn normally.
 #[cfg(test)]
 thread_local! {
-    static FAIL_NEXT_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_NEXT_SPAWNS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 fn fail_next_reaper_spawn_for_test() {
-    FAIL_NEXT_SPAWN.with(|flag| flag.set(true));
+    fail_next_n_spawns_for_test(1);
+}
+
+#[cfg(test)]
+fn fail_next_n_spawns_for_test(n: u32) {
+    FAIL_NEXT_SPAWNS.with(|count| count.set(n));
 }
 
 #[derive(Default)]
@@ -283,7 +289,11 @@ impl Shared {
             return true;
         }
         #[cfg(test)]
-        if FAIL_NEXT_SPAWN.with(|flag| flag.take()) {
+        if FAIL_NEXT_SPAWNS.with(|count| {
+            let remaining = count.get();
+            count.set(remaining.saturating_sub(1));
+            remaining > 0
+        }) {
             return false;
         }
         let shared = shared.clone();
@@ -767,6 +777,72 @@ impl ScrollTable {
     #[cfg(test)]
     pub(crate) fn cleared_capacity_for_test(&self) -> usize {
         self.shared.lock().cleared.capacity()
+    }
+
+    /// Test-only count of pending deferred rotations (D1 table:
+    /// active cases; pre-D1 shim over `pending_rollbacks`).
+    #[cfg(test)]
+    pub(crate) fn pending_len_for_test(&self) -> usize {
+        self.shared.lock().pending_rollbacks.len()
+    }
+
+    /// Test-only address of the pending storage allocation, if any
+    /// (D1: the fixed table block; pre-D1 shim: the vec buffer).
+    #[cfg(test)]
+    pub(crate) fn pending_ptr_for_test(&self) -> Option<usize> {
+        let registry = self.shared.lock();
+        let pending = &registry.pending_rollbacks;
+        if pending.capacity() == 0 {
+            None
+        } else {
+            Some(pending.as_ptr() as usize)
+        }
+    }
+
+    /// Test-only cleared flag of the pending rotation whose
+    /// successor is `successor` (D1 case flag; pre-D1 shim derives
+    /// it from the tombstone sequences).
+    #[cfg(test)]
+    pub(crate) fn pending_cleared_for_test(&self, successor: &str) -> Option<bool> {
+        let registry = self.shared.lock();
+        registry.pending_rollbacks.iter().find_map(|pending| {
+            (pending.successor == successor).then(|| {
+                registry.clear_all_seq > pending.clear_seq
+                    || pending.old_id.as_ref().is_some_and(|old| {
+                        registry
+                            .cleared
+                            .get(old)
+                            .is_some_and(|seq| *seq > pending.clear_seq)
+                    })
+                    || registry
+                        .cleared
+                        .get(successor)
+                        .is_some_and(|seq| *seq > pending.clear_seq)
+            })
+        })
+    }
+
+    /// Test-only count of pending rotations marked cleared.
+    #[cfg(test)]
+    pub(crate) fn pending_cleared_count_for_test(&self) -> usize {
+        let registry = self.shared.lock();
+        registry
+            .pending_rollbacks
+            .iter()
+            .filter(|pending| {
+                registry.clear_all_seq > pending.clear_seq
+                    || pending.old_id.as_ref().is_some_and(|old| {
+                        registry
+                            .cleared
+                            .get(old)
+                            .is_some_and(|seq| *seq > pending.clear_seq)
+                    })
+                    || registry
+                        .cleared
+                        .get(&pending.successor)
+                        .is_some_and(|seq| *seq > pending.clear_seq)
+            })
+            .count()
     }
 
     /// Test-only snapshot of the published entries after the `live()`
@@ -1605,5 +1681,283 @@ mod tests {
                 "a failed spawn stays retryable: the reaping flag must stay false"
             );
         }
+    }
+
+    fn wait_reaper_stopped(table: &ScrollTable) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            {
+                let registry = table.shared.lock();
+                if registry.entries.is_empty() && !registry.reaping {
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "reaper never purged the entries and stopped"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn wait_entries_empty(table: &ScrollTable) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            {
+                let registry = table.shared.lock();
+                if registry.entries.is_empty() {
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "entries were never purged without another registry access"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn armed_ctx() -> surch_types::execution::ExecutionContext {
+        let ctx = surch_types::execution::ExecutionContext::cancellable();
+        ctx.arm_deferred_delivery();
+        ctx
+    }
+
+    fn rotate(
+        table: &ScrollTable,
+        old: &str,
+        successor_ttl: Duration,
+    ) -> (String, surch_types::execution::ExecutionContext) {
+        let ctx = armed_ctx();
+        let page = table.page(old).unwrap();
+        let successor = page
+            .advance_arbitrated(1, successor_ttl, &ctx)
+            .unwrap()
+            .unwrap();
+        (successor, ctx)
+    }
+
+    fn saturate_pending(
+        table: &ScrollTable,
+        n: usize,
+    ) -> (
+        Vec<(String, String)>,
+        Vec<surch_types::execution::ExecutionContext>,
+    ) {
+        table.shared.lock().transient = Some(100_000);
+        let mut pairs = Vec::with_capacity(n);
+        let mut contexts = Vec::with_capacity(n);
+        for _ in 0..n {
+            let old = table.insert(context(Duration::from_secs(60)));
+            let (successor, ctx) = rotate(table, &old, Duration::from_secs(60));
+            pairs.push((old, successor));
+            contexts.push(ctx);
+        }
+        (pairs, contexts)
+    }
+
+    /// D8 (red on 3e4cced): 1 000 unsettled deferred rotations must
+    /// occupy a fixed physical budget — one marker per rotation at
+    /// most, pointer-stable until the last case settles.
+    #[test]
+    fn scroll_pending_table_has_fixed_physical_budget() {
+        let table = ScrollTable::new();
+        assert_eq!(table.pending_ptr_for_test(), None);
+        let (pairs, contexts) = saturate_pending(&table, 1000);
+        assert_eq!(table.pending_len_for_test(), 1000);
+        let ptr = table.pending_ptr_for_test();
+        assert!(ptr.is_some(), "the pending storage must be allocated");
+        for (old, successor) in &pairs {
+            table.clear(&[old]);
+            assert_eq!(table.clear(&[successor]), 1);
+        }
+        assert_eq!(table.pending_len_for_test(), 1000);
+        assert_eq!(table.pending_ptr_for_test(), ptr);
+        assert_eq!(table.pending_cleared_count_for_test(), 1000);
+        assert!(
+            table.cleared_capacity_for_test() <= 1000,
+            "variable tombstone storage must not exceed one marker per \
+             pending rotation, capacity={}",
+            table.cleared_capacity_for_test()
+        );
+        for ctx in &contexts[..999] {
+            ctx.commit_delivered();
+        }
+        assert_eq!(table.pending_len_for_test(), 1);
+        assert_eq!(table.pending_ptr_for_test(), ptr);
+        contexts[999].rollback_undelivered();
+        assert_eq!(table.pending_len_for_test(), 0);
+        assert_eq!(table.pending_ptr_for_test(), ptr);
+    }
+
+    /// D8 (red on 3e4cced): the 1 001st deferred rotation is
+    /// rejected before publication without consuming the old id;
+    /// after one settlement the replay succeeds.
+    #[test]
+    fn scroll_pending_table_full_rejects_rotation_without_consuming_old_id() {
+        let table = ScrollTable::new();
+        let (_pairs, contexts) = saturate_pending(&table, 1000);
+        assert_eq!(table.pending_len_for_test(), 1000);
+        let victim = table.insert(context(Duration::from_secs(60)));
+        let (cursor, expires_at) = {
+            let page = table.page(&victim).unwrap();
+            (page.context().cursor, page.context().expires_at)
+        };
+        let ctx = armed_ctx();
+        let page = table.page(&victim).unwrap();
+        let result = page.advance_arbitrated(1, Duration::from_secs(60), &ctx);
+        assert!(
+            result.is_err(),
+            "the 1001st rotation must be rejected, got {result:?} \
+             pending_len={}",
+            table.pending_len_for_test()
+        );
+        assert_eq!(table.pending_len_for_test(), 1000);
+        // The rejected page dropped above restored the original:
+        // old id, cursor and expiry intact.
+        let page = table
+            .page(&victim)
+            .expect("the old id must survive a saturation rejection");
+        assert_eq!(page.context().cursor, cursor);
+        assert_eq!(page.context().expires_at, expires_at);
+        drop(page);
+        contexts[0].commit_delivered();
+        assert_eq!(table.pending_len_for_test(), 999);
+        let ctx = armed_ctx();
+        let page = table.page(&victim).unwrap();
+        let successor = page
+            .advance_arbitrated(1, Duration::from_secs(60), &ctx)
+            .unwrap()
+            .unwrap();
+        assert_eq!(table.pending_len_for_test(), 1000);
+        assert!(table.page(&successor).is_some());
+    }
+
+    /// D8 (red on 3e4cced): a single spawn failure during a
+    /// rollback reinsertion is retried immediately after the
+    /// synchronous purge pass, so the reaper restarts and purges
+    /// the future-dated restored original with no further activity.
+    #[test]
+    fn scroll_rollback_single_spawn_failure_recovers_without_activity() {
+        let table = ScrollTable::new();
+        let original = table.insert(context(Duration::from_millis(500)));
+        let (_successor, ctx) = rotate(&table, &original, Duration::from_millis(20));
+        wait_reaper_stopped(&table);
+        fail_next_n_spawns_for_test(1);
+        ctx.rollback_undelivered();
+        {
+            let registry = table.shared.lock();
+            assert_eq!(registry.entries.len(), 1);
+            assert!(
+                registry.reaping,
+                "a single spawn failure must be retried at once, not \
+                 left pinned until the next access"
+            );
+        }
+        wait_entries_empty(&table);
+    }
+
+    /// D8 (red on 3e4cced): after a double spawn failure left the
+    /// reaper disarmed (`reaping == false`, restored entry present),
+    /// settling a pending rotation by COMMIT is the next mutation
+    /// event: it must restart the reaper, which then purges the
+    /// restored entry autonomously.
+    #[test]
+    fn scroll_reaper_retry_on_pending_commit() {
+        let table = ScrollTable::new();
+        let original_a = table.insert(context(Duration::from_millis(800)));
+        let (_succ_a, ctx_a) = rotate(&table, &original_a, Duration::from_millis(20));
+        let original_b = table.insert(context(Duration::from_millis(800)));
+        let (_succ_b, ctx_b) = rotate(&table, &original_b, Duration::from_millis(20));
+        wait_reaper_stopped(&table);
+        fail_next_n_spawns_for_test(2);
+        ctx_a.rollback_undelivered();
+        {
+            let registry = table.shared.lock();
+            assert!(
+                !registry.reaping,
+                "preparation: double spawn failure must leave the reaper disarmed"
+            );
+            assert_eq!(
+                registry.entries.len(),
+                1,
+                "preparation: the restored entry must be present"
+            );
+        }
+        ctx_b.commit_delivered();
+        {
+            let registry = table.shared.lock();
+            assert!(
+                registry.reaping,
+                "the pending commit must retry the reaper spawn"
+            );
+        }
+        wait_entries_empty(&table);
+    }
+
+    /// D8 (red on 3e4cced): same preparation; taking a page is the
+    /// next mutation event and must restart the reaper before the
+    /// page is dropped.
+    #[test]
+    fn scroll_reaper_retry_on_page_checkout() {
+        let table = ScrollTable::new();
+        let original = table.insert(context(Duration::from_millis(800)));
+        let (_successor, ctx) = rotate(&table, &original, Duration::from_millis(20));
+        wait_reaper_stopped(&table);
+        fail_next_n_spawns_for_test(2);
+        ctx.rollback_undelivered();
+        {
+            let registry = table.shared.lock();
+            assert!(
+                !registry.reaping,
+                "preparation: double spawn failure must leave the reaper disarmed"
+            );
+            assert_eq!(registry.entries.len(), 1);
+        }
+        let page = table.page(&original).expect("the restored entry must page");
+        {
+            let registry = table.shared.lock();
+            assert!(
+                registry.reaping,
+                "the page checkout must retry the reaper spawn"
+            );
+        }
+        drop(page);
+        wait_entries_empty(&table);
+    }
+
+    /// D8 (red on 3e4cced): same preparation; a settings update is
+    /// the next mutation event and must restart the reaper.
+    #[tokio::test]
+    async fn scroll_reaper_retry_on_settings_update() {
+        let app = AppState::default();
+        let table = &app.scroll_table;
+        let original = table.insert(context(Duration::from_millis(800)));
+        let (_successor, ctx) = rotate(table, &original, Duration::from_millis(20));
+        wait_reaper_stopped(table);
+        fail_next_n_spawns_for_test(2);
+        ctx.rollback_undelivered();
+        {
+            let registry = table.shared.lock();
+            assert!(
+                !registry.reaping,
+                "preparation: double spawn failure must leave the reaper disarmed"
+            );
+            assert_eq!(registry.entries.len(), 1);
+        }
+        let _ = update_settings(
+            State(app.clone()),
+            r#"{"transient":{"search.max_open_scroll_context":"500"}}"#.to_owned(),
+        )
+        .await
+        .unwrap();
+        {
+            let registry = table.shared.lock();
+            assert!(
+                registry.reaping,
+                "the settings update must retry the reaper spawn"
+            );
+        }
+        wait_entries_empty(table);
     }
 }
