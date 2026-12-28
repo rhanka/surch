@@ -34,8 +34,8 @@ use super::doc_values_aggs::{
 use super::l1c_tests::{build, serialized, Layout};
 use super::{
     parse_search_request, run_search_checked, run_search_with_context,
-    set_streaming_terms_disabled_for_test, take_full_scan_fallbacks_for_test,
-    take_streaming_terms_served_for_test,
+    set_streaming_terms_disabled_for_test, take_dbg_general_path_total_for_test,
+    take_full_scan_fallbacks_for_test, take_streaming_terms_served_for_test,
 };
 use crate::state::{
     arm_terms_ready_transition_op_for_test, arm_terms_ready_transitions_for_test,
@@ -1663,8 +1663,12 @@ fn lot3_p1_nan_representative_declines_to_general() {
         "query": query,
         "aggs": {"values": {"terms": {"field": "n", "size": 10}}},
     });
+    take_dbg_general_path_total_for_test();
     let (streamed, dv, streaming) = run_routes(&state, "nan429", &body, false);
+    let streamed_general_paths = take_dbg_general_path_total_for_test();
+    take_dbg_general_path_total_for_test();
     let (general, dv_g, streaming_g) = run_routes(&state, "nan429", &body, true);
+    let general_general_paths = take_dbg_general_path_total_for_test();
     let key_of = |response: &Value| {
         response["aggregations"]["values"]["buckets"]
             .as_array()
@@ -1685,6 +1689,15 @@ fn lot3_p1_nan_representative_declines_to_general() {
         (dv, streaming),
         (0, 0),
         "a NaN score must decline the streaming collector to the general path: {streamed}"
+    );
+    eprintln!(
+        "lot3 P2 counter: streamed general_path_total={streamed_general_paths} \
+         general general_path_total={general_general_paths}"
+    );
+    assert_eq!(
+        (streamed_general_paths, general_general_paths),
+        (1, 1),
+        "one general-family traversal per request, however it is served"
     );
 }
 
@@ -1803,4 +1816,240 @@ async fn lot3_p2_fuzzy_disk_differential_across_blocks() {
     });
     let (response, _, _) = assert_streaming_parity(&state, "deces", &body);
     assert_terms(&response, 600, &[("beta", 600)]);
+}
+
+// ---------------------------------------------------------------------
+// Re-revue Codex PR #113 (2 P1 + 2 P2 residuels sur 3ba2701).
+// ---------------------------------------------------------------------
+
+#[test]
+fn lot3_rereview_p1_selection_resolved_after_publish_is_one_generation() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc, Mutex};
+
+    // G1 matche {a1, b1} (pays=xx, grp != never). Le hook avant le pin
+    // laisse une publication G2 atterrir APRES la resolution des IDs
+    // (positifs et negatifs) et AVANT le parcours epingle : b1 passe
+    // pays=yy, c1 (pays=xx) apparait. G2 matche {a1, c1}. Un parcours
+    // des ids G1 sur la vue G2 compterait {a1} seul — absent des deux
+    // generations. Le flux doit repondre integralement d'une
+    // generation : ici G2, en parite avec le general post-publication.
+    let mut state = AppState::default();
+    let properties = json!({
+        "pays": {"type": "keyword"},
+        "grp": {"type": "keyword"},
+        "code_kw": {"type": "keyword"},
+    });
+    let mapping = IndexMapping::from_properties_value(&properties).expect("mapping");
+    state.create_index("sel429", Some(mapping), json!({}), Default::default());
+    let writes: Vec<DocumentWriteOperation> = [
+        ("a1", json!({"pays": "xx", "grp": "g1", "code_kw": "a"})),
+        ("b1", json!({"pays": "xx", "grp": "g1", "code_kw": "b"})),
+    ]
+    .into_iter()
+    .map(|(id, source)| DocumentWriteOperation::Index {
+        index: "sel429".to_owned(),
+        id: id.to_owned(),
+        source,
+    })
+    .collect();
+    assert!(state
+        .apply_document_writes(writes)
+        .iter()
+        .all(|item| matches!(item, DocumentWriteResult::Applied { .. })));
+    state.refresh_index("sel429").expect("refresh G1");
+
+    let body = terms_body(
+        json!({"bool": {
+            "must": [{"term": {"pays": "xx"}}],
+            "must_not": [{"term": {"grp": "never"}}],
+        }}),
+        "code_kw",
+    );
+    // Reference G1 (avant publication) : total 2, buckets a/b.
+    let (gen1, _, _) = run_routes(&state, "sel429", &body, true);
+    assert_terms(&gen1, 2, &[("a", 1), ("b", 1)]);
+
+    let (start_tx, start_rx) = mpsc::channel::<()>();
+    let (ack_tx, ack_rx) = mpsc::channel::<()>();
+    let writer_state = state.clone();
+    let landed = Arc::new(AtomicBool::new(false));
+    let writer_landed = Arc::clone(&landed);
+    let writer = std::thread::spawn(move || {
+        if start_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .is_err()
+        {
+            return;
+        }
+        let writes: Vec<DocumentWriteOperation> = vec![
+            DocumentWriteOperation::Index {
+                index: "sel429".to_owned(),
+                id: "b1".to_owned(),
+                source: json!({"pays": "yy", "grp": "g1", "code_kw": "b"}),
+            },
+            DocumentWriteOperation::Index {
+                index: "sel429".to_owned(),
+                id: "c1".to_owned(),
+                source: json!({"pays": "xx", "grp": "g1", "code_kw": "c"}),
+            },
+        ];
+        let _ = writer_state.apply_document_writes(writes);
+        let _ = writer_state.refresh_index("sel429");
+        writer_landed.store(true, Ordering::SeqCst);
+        let _ = ack_tx.send(());
+    });
+    let armed = Arc::new(AtomicBool::new(true));
+    let ack_rx = Arc::new(Mutex::new(ack_rx));
+    state.before_streaming_pin_for_test = Some(Arc::new(move || {
+        if armed.swap(false, Ordering::SeqCst) {
+            let _ = start_tx.send(());
+            let ack = ack_rx
+                .lock()
+                .expect("ack lock")
+                .recv_timeout(std::time::Duration::from_secs(30));
+            assert!(
+                ack.is_ok(),
+                "concurrent publish must complete before the pin"
+            );
+        }
+    }));
+    let (streamed, dv, streaming) = run_routes(&state, "sel429", &body, false);
+    state.before_streaming_pin_for_test = None;
+    writer.join().expect("writer thread");
+    assert!(
+        landed.load(Ordering::SeqCst),
+        "publish landed before the pin"
+    );
+    // Reference G2 : le general apres publication.
+    let (general_g2, _, _) = run_routes(&state, "sel429", &body, true);
+    eprintln!(
+        "lot3 rereview P1-1: streamed total={} buckets={:?} (dv={dv} streaming={streaming})\n\
+         lot3 rereview P1-1: general-G2 total={} buckets={:?}\n\
+         lot3 rereview P1-1: general-G1 total={} buckets={:?}",
+        streamed["hits"]["total"]["value"],
+        buckets(&streamed),
+        general_g2["hits"]["total"]["value"],
+        buckets(&general_g2),
+        gen1["hits"]["total"]["value"],
+        buckets(&gen1),
+    );
+    assert_terms(&general_g2, 2, &[("a", 1), ("c", 1)]);
+    assert_parity(&streamed, &general_g2);
+    assert_eq!(
+        (dv, streaming),
+        (0, 1),
+        "the retried selection is served by the streaming collector: {streamed}"
+    );
+}
+
+#[test]
+fn lot3_rereview_p1_cancel_during_selective_f17_is_not_served() {
+    use std::sync::Arc;
+
+    use surch_types::execution::{CancelCause, ExecutionContext};
+
+    // Meme fixture que `lot3_p1_cancellation_after_last_scoring_poll`
+    // (1 000 documents, agregat sous-champ ville.raw, branche F17
+    // SELECTIVE car kept <= SMALL_MATCHED_SET_MAX), mais la
+    // deconnexion est injectee PENDANT la validation F17 selective
+    // (hook), apres le dernier poll de scoring et de comptage. La
+    // validation rend Ok : le compteur de service ne doit pas monter
+    // et la requete doit porter l'erreur typee 408.
+    let state = AppState::default();
+    let mapping = IndexMapping::from_properties_value(&lot2a_properties()).expect("lot2a mapping");
+    state.create_index(LOT2A_INDEX, Some(mapping), json!({}), Default::default());
+    let writes: Vec<DocumentWriteOperation> = (0..1_000)
+        .map(|i| DocumentWriteOperation::Index {
+            index: LOT2A_INDEX.to_owned(),
+            id: format!("s{i:04}"),
+            source: json!({
+                "pays": "xx", "grp": "g1",
+                "code_kw": format!("c{}", i % 7),
+                "ville": format!("Ville{}", i % 50),
+            }),
+        })
+        .collect();
+    assert!(state
+        .apply_document_writes(writes)
+        .iter()
+        .all(|item| matches!(item, DocumentWriteResult::Applied { .. })));
+    state.refresh_index(LOT2A_INDEX).expect("refresh");
+
+    let body = terms_body(
+        json!({"bool": {
+            "must": [{"term": {"pays": "xx"}}],
+            "must_not": [{"term": {"grp": "never"}}],
+        }}),
+        "ville.raw",
+    );
+    let request = parse_search_request(&body.to_string()).expect("valid request");
+    let indices = [LOT2A_INDEX.to_owned()];
+    let context = ExecutionContext::cancellable();
+    let token = context.clone();
+    let mut state = state;
+    state.before_subfield_streaming_for_test = Some(Arc::new(move || {
+        token.cancel(CancelCause::ClientDisconnected);
+    }));
+    take_streaming_terms_served_for_test();
+    let result = run_search_with_context(&state, &indices, &request, Some(&context));
+    state.before_subfield_streaming_for_test = None;
+    let served = take_streaming_terms_served_for_test();
+    let error = result.expect_err("disconnect during selective F17 must be a typed error");
+    eprintln!(
+        "lot3 rereview P1-2: status={} streaming_served={served} error={error:?}",
+        error.status
+    );
+    assert!(context.is_cancelled(), "the hook must have cancelled");
+    assert_eq!(error.status, 408, "{error:?}");
+    assert_eq!(
+        served, 0,
+        "a disconnect during selective F17 validation is not a served request"
+    );
+    // L'etat n'est pas laisse dans un residu : la meme requete non
+    // annulee repond ensuite integralement, en parite avec le general.
+    let (response, _, _) = assert_streaming_parity(&state, LOT2A_INDEX, &body);
+    assert_eq!(response["hits"]["total"]["value"], 1_000, "{response}");
+}
+
+#[tokio::test]
+async fn lot3_rereview_p2_fuzzy_disk_tail_of_63() {
+    // Differentiel disque, queue de 63 : 575 matches = deux blocs de
+    // 256 puis un dernier bloc de 63 (< 64, le seuil du batch disque),
+    // `min_score` exactement sur le score observe. Couvre le retour
+    // au scoring sans batch sur la queue, en parite terms/cardinality.
+    let docs: Vec<(String, Value)> = (0..575)
+        .map(|i| {
+            (
+                format!("d{i:04}"),
+                json!({"SEXE": "F", "COMMUNE_NAISSANCE": "Beta", "PRENOM": "Jean"}),
+            )
+        })
+        .collect();
+    let state = build(Layout::DiskMultiSegment, &docs, &[]).await;
+
+    let fuzzy = json!({"fuzzy": {"COMMUNE_NAISSANCE": {"value": "betta", "fuzziness": 1}}});
+    let probe = json!({"size": 1, "query": fuzzy.clone()});
+    let probe_request = parse_search_request(&probe.to_string()).expect("probe request");
+    let probe_response =
+        run_search_checked(&state, &["deces".to_owned()], &probe_request).expect("probe search");
+    let probe_json: Value = serde_json::from_str(&serialized(probe_response)).expect("probe JSON");
+    let observed = probe_json["hits"]["hits"][0]["_score"]
+        .as_f64()
+        .expect("observed fuzzy score");
+    eprintln!("lot3 rereview P2 fuzzy63: observed fuzzy score = {observed}");
+
+    let body = json!({
+        "size": 0, "track_total_hits": true, "min_score": observed,
+        "query": {"bool": {
+            "must": [fuzzy],
+            "must_not": [{"term": {"SEXE": "never"}}],
+        }},
+        "aggs": {
+            "values": {"terms": {"field": "COMMUNE_NAISSANCE.raw", "size": 10}},
+            "distinct": {"cardinality": {"field": "COMMUNE_NAISSANCE.raw"}},
+        },
+    });
+    let (response, _, _) = assert_streaming_parity(&state, "deces", &body);
+    assert_terms(&response, 575, &[("beta", 575)]);
 }

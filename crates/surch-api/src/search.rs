@@ -31,8 +31,8 @@ use crate::{
     state::{
         distinct_subfield_values, intersect_prefix, prefix_in_window, prefix_is_exact,
         sorted_intersection, AppState, ColumnWalkError, DocValueKind, FieldScoringStats,
-        FuzzyTokenExpansion, IndexReader, ScoringPostingsSnapshot, StoredDocument, TermScoringView,
-        UnionScratch,
+        FuzzyTokenExpansion, IndexGenerationFingerprint, IndexReader, ScoringPostingsSnapshot,
+        StoredDocument, TermScoringView, UnionScratch,
     },
     topn::TopN,
     OpenSearchError,
@@ -3806,6 +3806,20 @@ fn run_search_paths(
         }
     }
 
+    // Terms429 lot 3 re-review P1-1: identity of the published
+    // generation BEFORE any candidate resolution below (the doc-values
+    // path's reuse included), so the streaming collector can validate
+    // its selection against the generation it pins. Captured only on
+    // the streaming gate's prescreen perimeter (single index, hitsless,
+    // default sort, no highlight, aggregations present); the outer
+    // `None` means "not applicable", the inner one "index absent".
+    let selection_fingerprint: Option<Option<IndexGenerationFingerprint>> = (indices.len() == 1
+        && request.size == Some(0)
+        && is_default_score_sort(&request.sort)
+        && request.highlight.is_none()
+        && !request.aggs.is_empty())
+    .then(|| state.index_generation_fingerprint(&indices[0]));
+
     // MVP L1c: `size: 0` aggregations (deces-backend `/agg`) counted from
     // the index (sub-field columns, term dictionary x postings) over the
     // matched ids, without hydrating a single `_source`. A candidate set it
@@ -3833,9 +3847,14 @@ fn run_search_paths(
     // same keys, same F17 validation, but no `_source` retention. The
     // gate admits only that perimeter; everything else keeps the
     // historical general path below untouched.
+    // Re-review P2: the streaming entry already recorded this request's
+    // one general-family traversal; a decline falling through to the
+    // historical general path below must not record it a second time.
+    let mut streaming_recorded_general = false;
     if streaming_terms_gate(state, indices, request) {
         search_phases::enter_path(SearchPath::General);
         search_phases::served(SearchPath::General);
+        streaming_recorded_general = true;
         if let Some(response) = run_streaming_terms_aggs(
             state,
             indices,
@@ -3844,6 +3863,7 @@ fn run_search_paths(
             scoring_enabled,
             started_at,
             resolved_candidates.take(),
+            selection_fingerprint,
         )? {
             return Ok(response);
         }
@@ -3946,8 +3966,11 @@ fn run_search_paths(
     // bool/full tail (~10ms) is suspected to land here — count it, time the
     // match materialisation, and record how many docs it scans, to confirm
     // before fixing (the 5 conjunction levers all missed because the tail
-    // never reached them).
-    metrics::counter!("surch_dbg_general_path_total").increment(1);
+    // never reached them). Re-review P2: a streaming decline already
+    // recorded this request's traversal at the collector entry.
+    if !streaming_recorded_general {
+        record_general_path_traversal();
+    }
     let t_general = std::time::Instant::now();
     let mut matched_documents: Vec<ScoredDocument> = Vec::new();
     for index in indices {
@@ -4303,6 +4326,12 @@ fn collect_matched_subfield_projections(
 /// before the next block is read (§6.2 initial block).
 const STREAMING_TERMS_BLOCK_SIZE: usize = 256;
 
+/// Terms429 lot 3 re-review P1-1: bounded re-resolutions when a
+/// publication lands between the selection fingerprint and the pin
+/// (then the request declines to the general path, never a mixed
+/// generation).
+const STREAMING_SELECTION_ATTEMPTS: usize = 3;
+
 /// Terms429 lot 3 gate: the exact perimeter in which the general path
 /// can be replaced by the streaming collector without changing the
 /// response. Single index, no hits (`size: 0`), default `_score`
@@ -4616,6 +4645,24 @@ fn validate_streaming_subfields(
 /// exception (review P1-3): a NaN score met mid-stream declines the
 /// whole collector (`Ok(None)`) and the caller falls through to the
 /// historical general path, whose ordering of NaN it cannot reproduce.
+///
+/// Re-review P1-1: the selection itself (positive/negative ids,
+/// fuzzy verification expansions, prepared prefixes, mapping) is
+/// resolved under the generation fingerprint captured before any
+/// resolution (`selection_fingerprint`, the doc-values reuse
+/// included) and validated against the pinned reader before the walk
+/// consumes a block: a publication in between restarts the resolution
+/// on the new generation (bounded attempts, then decline to the
+/// general path) — the walk can never count ids of one generation
+/// over the documents of another.
+///
+/// Re-review P1-2: `surch_aggs_streaming_terms_total` is recorded only
+/// after the terminal arbitration wins — memory/cancellation
+/// checkpoints bracket the finalization (counts reconstruction and
+/// sort), and the service increment follows the atomic
+/// `finish` on the active execution context, on every arm (absent
+/// index included).
+#[allow(clippy::too_many_arguments)]
 fn run_streaming_terms_aggs(
     state: &AppState,
     indices: &[String],
@@ -4624,243 +4671,331 @@ fn run_streaming_terms_aggs(
     scoring_enabled: bool,
     started_at: Instant,
     resolved_candidates: Option<ResolvedCandidates>,
+    selection_fingerprint: Option<Option<IndexGenerationFingerprint>>,
 ) -> Result<Option<SearchResponse>, OpenSearchError> {
     let index = indices[0].as_str();
     let query = request.query.as_ref();
-    metrics::counter!("surch_dbg_general_path_total").increment(1);
+    record_general_path_traversal();
     let t_general = std::time::Instant::now();
-    // The verification mapping of `match_documents_for_index_reusing`.
-    let mapping_default = state.index_mapping(index).unwrap_or_default();
-    let mapping_opt = state.index_mapping(index);
-
-    // Candidate plan, arm by arm as in `match_documents_for_index_reusing`:
-    // `ids = None` walks the whole pinned view (match_all / no query /
-    // full-scan fallback); verification expansions are owned clones of
-    // the candidate context's prepared fuzzy expansions.
-    let mut snapshot: Option<ScoringPostingsSnapshot> = None;
-    let mut prepared: Option<PreparedExactPrefixes> = None;
-    let mut ids: Option<Vec<u32>> = None;
-    let mut filter_expansions: Option<PreparedFuzzyExpansions> = None;
-    match query {
-        None => {}
-        Some(SearchQuery::Term { field, value }) => {
-            snapshot = state.scoring_postings_snapshot(index);
-            ids = Some(
-                state
-                    .documents_for_term_internal_checked(index, field, value)
-                    .map_err(|error| term_read_error(index, field, value, error))?,
-            );
-        }
-        Some(q) if matches_every_document(q) => {}
-        Some(q) => {
-            let ctx = CandidateCtx::new(state, index);
-            let (candidates, prepared_prefixes) = match resolved_candidates {
-                Some((candidates, prepared)) => (Some(candidates), Some(prepared)),
-                None => {
-                    let before_recall = state.scoring_postings_snapshot(index);
-                    let candidates = posting_candidates(&ctx, q, None)?;
-                    if candidates
-                        .as_ref()
-                        .is_some_and(|candidates| candidates.exact)
-                    {
-                        snapshot = before_recall;
+    let mut resolved_candidates = resolved_candidates;
+    for attempt in 0..STREAMING_SELECTION_ATTEMPTS {
+        // First attempt: the generation captured before the doc-values
+        // resolution (its reused candidates are bound to it). Retries:
+        // a fresh fingerprint and a fresh resolution.
+        let fingerprint = match selection_fingerprint {
+            Some(fingerprint) if attempt == 0 => fingerprint,
+            _ => state.index_generation_fingerprint(index),
+        };
+        // The verification mapping of `match_documents_for_index_reusing`.
+        let mapping_default = state.index_mapping(index).unwrap_or_default();
+        let mapping_opt = state.index_mapping(index);
+        let has_dotted = request.aggs.iter().any(|(_, spec)| {
+            matches!(
+                spec,
+                AggSpec::Terms { field, .. } | AggSpec::Cardinality { field }
+                if field.contains('.')
+            )
+        });
+        // The gate's dotted-field proof, revalidated against THIS
+        // attempt's mapping (a retry's generation may differ from the
+        // gate's): without it the historical general path serves.
+        if has_dotted
+            && !mapping_opt.as_ref().is_some_and(|mapping| {
+                request.aggs.iter().all(|(_, spec)| match spec {
+                    AggSpec::Terms { field, .. } | AggSpec::Cardinality { field } => {
+                        !field.contains('.') || mapping.doc_values_subfield(field).is_some()
                     }
-                    (candidates, Some(ctx.exact_prefix_terms.borrow().clone()))
-                }
-            };
-            prepared = prepared_prefixes;
-            match candidates {
-                Some(candidates) => {
-                    let candidate_ids = candidates.ids;
-                    if !(candidates.exact || candidate_ids.is_empty()) {
+                    AggSpec::DateHistogram { .. } | AggSpec::Composite { .. } => true,
+                })
+            })
+        {
+            return Ok(None);
+        }
+
+        // Candidate plan, arm by arm as in `match_documents_for_index_reusing`:
+        // `ids = None` walks the whole pinned view (match_all / no query /
+        // full-scan fallback); verification expansions are owned clones of
+        // the candidate context's prepared fuzzy expansions.
+        let mut snapshot: Option<ScoringPostingsSnapshot> = None;
+        let mut prepared: Option<PreparedExactPrefixes> = None;
+        let mut ids: Option<Vec<u32>> = None;
+        let mut filter_expansions: Option<PreparedFuzzyExpansions> = None;
+        match query {
+            None => {}
+            Some(SearchQuery::Term { field, value }) => {
+                snapshot = state.scoring_postings_snapshot(index);
+                ids = Some(
+                    state
+                        .documents_for_term_internal_checked(index, field, value)
+                        .map_err(|error| term_read_error(index, field, value, error))?,
+                );
+            }
+            Some(q) if matches_every_document(q) => {}
+            Some(q) => {
+                let ctx = CandidateCtx::new(state, index);
+                let (candidates, prepared_prefixes) = match resolved_candidates.take() {
+                    Some((candidates, prepared)) => (Some(candidates), Some(prepared)),
+                    None => {
+                        let before_recall = state.scoring_postings_snapshot(index);
+                        let candidates = posting_candidates(&ctx, q, None)?;
+                        if candidates
+                            .as_ref()
+                            .is_some_and(|candidates| candidates.exact)
+                        {
+                            snapshot = before_recall;
+                        }
+                        (candidates, Some(ctx.exact_prefix_terms.borrow().clone()))
+                    }
+                };
+                prepared = prepared_prefixes;
+                match candidates {
+                    Some(candidates) => {
+                        let candidate_ids = candidates.ids;
+                        if !(candidates.exact || candidate_ids.is_empty()) {
+                            filter_expansions =
+                                Some(ctx.fuzzy_expansions_for_verification(q)?.clone());
+                        }
+                        ids = Some(candidate_ids);
+                    }
+                    None => {
+                        metrics::counter!(
+                            "surch_dbg_full_scan_fallback_total",
+                            "query_type" => query_kind(q),
+                        )
+                        .increment(1);
+                        #[cfg(test)]
+                        FULL_SCAN_FALLBACKS.with(|count| count.set(count.get().saturating_add(1)));
                         filter_expansions = Some(ctx.fuzzy_expansions_for_verification(q)?.clone());
                     }
-                    ids = Some(candidate_ids);
-                }
-                None => {
-                    metrics::counter!(
-                        "surch_dbg_full_scan_fallback_total",
-                        "query_type" => query_kind(q),
-                    )
-                    .increment(1);
-                    #[cfg(test)]
-                    FULL_SCAN_FALLBACKS.with(|count| count.set(count.get().saturating_add(1)));
-                    filter_expansions = Some(ctx.fuzzy_expansions_for_verification(q)?.clone());
                 }
             }
         }
-    }
 
-    let no_projections = SubfieldProjections::default();
-    let has_dotted = request.aggs.iter().any(|(_, spec)| {
-        matches!(
-            spec,
-            AggSpec::Terms { field, .. } | AggSpec::Cardinality { field }
-            if field.contains('.')
-        )
-    });
-    // The gate admits only the default sort: empty (the `_score` sort
-    // applies only when scoring is enabled) or explicit `_score desc`.
-    let score_order_desc = if request.sort.is_empty() {
-        scoring_enabled
-    } else {
-        true
-    };
-    let mut collector = StreamingTermsCollector {
-        query,
-        prepared_prefixes: prepared.as_ref(),
-        snapshot,
-        constant_score,
-        scoring_enabled,
-        score_order_desc,
-        min_score: if scoring_enabled {
-            request.min_score
+        let no_projections = SubfieldProjections::default();
+        // The gate admits only the default sort: empty (the `_score` sort
+        // applies only when scoring is enabled) or explicit `_score desc`.
+        let score_order_desc = if request.sort.is_empty() {
+            scoring_enabled
         } else {
-            None
-        },
-        mapping: mapping_opt.as_ref(),
-        aggs: request
-            .aggs
-            .iter()
-            .map(|(_, spec)| match spec {
-                AggSpec::Terms { field, size } => StreamingAgg {
-                    view: FieldValueView::new(field, mapping_opt.as_ref(), &no_projections),
-                    kind: StreamingAggKind::Terms {
-                        size: *size,
-                        counts: BTreeMap::new(),
+            true
+        };
+        let mut collector = StreamingTermsCollector {
+            query,
+            prepared_prefixes: prepared.as_ref(),
+            snapshot,
+            constant_score,
+            scoring_enabled,
+            score_order_desc,
+            min_score: if scoring_enabled {
+                request.min_score
+            } else {
+                None
+            },
+            mapping: mapping_opt.as_ref(),
+            aggs: request
+                .aggs
+                .iter()
+                .map(|(_, spec)| match spec {
+                    AggSpec::Terms { field, size } => StreamingAgg {
+                        view: FieldValueView::new(field, mapping_opt.as_ref(), &no_projections),
+                        kind: StreamingAggKind::Terms {
+                            size: *size,
+                            counts: BTreeMap::new(),
+                        },
                     },
-                },
-                AggSpec::Cardinality { field } => StreamingAgg {
-                    view: FieldValueView::new(field, mapping_opt.as_ref(), &no_projections),
-                    kind: StreamingAggKind::Cardinality {
-                        distinct: BTreeSet::new(),
+                    AggSpec::Cardinality { field } => StreamingAgg {
+                        view: FieldValueView::new(field, mapping_opt.as_ref(), &no_projections),
+                        kind: StreamingAggKind::Cardinality {
+                            distinct: BTreeSet::new(),
+                        },
                     },
-                },
-                // The gate admitted only Terms / Cardinality.
-                AggSpec::DateHistogram { .. } | AggSpec::Composite { .. } => {
-                    unreachable!("streaming_terms_gate admits only terms/cardinality aggregations")
+                    // The gate admitted only Terms / Cardinality.
+                    AggSpec::DateHistogram { .. } | AggSpec::Composite { .. } => {
+                        unreachable!(
+                            "streaming_terms_gate admits only terms/cardinality aggregations"
+                        )
+                    }
+                })
+                .collect(),
+            seen: 0,
+            total: 0,
+            max_score: None,
+            kept_ids: Vec::new(),
+            collect_kept_ids: has_dotted,
+            error: None,
+            saw_nan: false,
+            counted: 0,
+            incomplete: false,
+        };
+        let accept = |source: &Value| -> bool {
+            match (&filter_expansions, query) {
+                (Some(expansions), Some(q)) => {
+                    query_matches_with_expansions(q, source, &mapping_default, Some(expansions))
                 }
-            })
-            .collect(),
-        seen: 0,
-        total: 0,
-        max_score: None,
-        kept_ids: Vec::new(),
-        collect_kept_ids: has_dotted,
-        error: None,
-        saw_nan: false,
-        counted: 0,
-        incomplete: false,
-    };
-    let accept = |source: &Value| -> bool {
-        match (&filter_expansions, query) {
-            (Some(expansions), Some(q)) => {
-                query_matches_with_expansions(q, source, &mapping_default, Some(expansions))
+                _ => true,
             }
-            _ => true,
+        };
+        // Review P1-1/P1-2/P1-4: the whole walk — scoring-context
+        // construction, block scoring, counting and F17 validation — reads
+        // ONE pinned generation (`with_pinned_reader`). The context is
+        // built up front even if no block is ever consumed, exactly as
+        // `score_documents` builds it over the whole matched set. Counting
+        // polls per document (`consume`) and a terminal checkpoint below
+        // arbitrates before validation, service and finalization.
+        enum StreamedWalk {
+            Complete,
+            Declined,
+            /// Re-review P1-1: the pinned generation is not the generation
+            /// the selection was resolved under — discard and retry.
+            StaleSelection,
         }
-    };
-    // Review P1-1/P1-2/P1-4: the whole walk — scoring-context
-    // construction, block scoring, counting and F17 validation — reads
-    // ONE pinned generation (`with_pinned_reader`). The context is
-    // built up front even if no block is ever consumed, exactly as
-    // `score_documents` builds it over the whole matched set. Counting
-    // polls per document (`consume`) and a terminal checkpoint below
-    // arbitrates before validation, service and finalization.
-    enum StreamedWalk {
-        Complete,
-        Declined,
-    }
-    let walk = state.with_pinned_reader(
-        index,
-        |reader, view| -> Result<StreamedWalk, OpenSearchError> {
-            if query.is_some() {
-                streaming_block_scores(reader, query, prepared.as_ref(), snapshot, &[])?;
-            }
-            let stopped_early = view.for_each_block(
-                ids.as_deref(),
-                STREAMING_TERMS_BLOCK_SIZE,
-                &accept,
-                &mut |block| {
-                    let continuing = collector.consume(reader, block);
-                    #[cfg(test)]
-                    if continuing {
-                        if let Some(hook) = &state.after_streaming_block_for_test {
-                            hook();
+        #[cfg(test)]
+        if let Some(hook) = &state.before_streaming_pin_for_test {
+            hook();
+        }
+        let walk = state.with_pinned_reader(
+            index,
+            |reader, view| -> Result<StreamedWalk, OpenSearchError> {
+                // Re-review P1-1: the selection above (ids, expansions,
+                // prepared prefixes, mapping) is valid only for the
+                // generation it was resolved under. A publication between
+                // that fingerprint and this pin discards the attempt
+                // before any block is consumed.
+                if Some(reader.generation_fingerprint()) != fingerprint {
+                    return Ok(StreamedWalk::StaleSelection);
+                }
+                if query.is_some() {
+                    streaming_block_scores(reader, query, prepared.as_ref(), snapshot, &[])?;
+                }
+                let stopped_early = view.for_each_block(
+                    ids.as_deref(),
+                    STREAMING_TERMS_BLOCK_SIZE,
+                    &accept,
+                    &mut |block| {
+                        let continuing = collector.consume(reader, block);
+                        #[cfg(test)]
+                        if continuing {
+                            if let Some(hook) = &state.after_streaming_block_for_test {
+                                hook();
+                            }
                         }
+                        continuing
+                    },
+                );
+                if collector.saw_nan {
+                    return Ok(StreamedWalk::Declined);
+                }
+                if let Some(error) = collector.error.take() {
+                    return Err(error);
+                }
+                if !stopped_early && !collector.incomplete {
+                    match Stage::Aggregation.check() {
+                        Ok(()) => {
+                            validate_streaming_subfields(
+                                state,
+                                reader,
+                                request,
+                                collector.total,
+                                &collector.kept_ids,
+                            )?;
+                        }
+                        // Partial buckets stand; the terminal checkpoint in
+                        // `run_search_with_context` arbitrates the timeout,
+                        // as it does for a hydration-stopped walk.
+                        Err(CancelCause::QueryTimeout) => {}
+                        Err(cause) => return Err(OpenSearchError::from(cause)),
                     }
-                    continuing
+                }
+                Ok(StreamedWalk::Complete)
+            },
+        );
+        match walk {
+            // Absent index: the pin-less empty answer (validation over
+            // zero kept documents is a no-op); it arbitrates below
+            // exactly like a present-index walk.
+            None => {}
+            Some(Ok(StreamedWalk::Declined)) => return Ok(None),
+            Some(Ok(StreamedWalk::StaleSelection)) => {
+                // Re-review P1-1: a publication landed between the
+                // fingerprint and the pin. The doc-values reuse is bound
+                // to the stale generation; re-resolve from scratch.
+                resolved_candidates = None;
+                continue;
+            }
+            Some(Ok(StreamedWalk::Complete)) => {}
+            Some(Err(error)) => return Err(error),
+        }
+        metrics::histogram!("surch_dbg_general_match_us")
+            .record(t_general.elapsed().as_micros() as f64);
+        metrics::histogram!("surch_dbg_general_matched").record(collector.seen as f64);
+        // Re-review P1-2: memory/cancellation checkpoint BEFORE the
+        // finalization below allocates the counts reconstruction and its
+        // sort (the terminal `checkpoint` in `run_search_with_context`
+        // verifies cause and deadline only, never the heap). A query
+        // timeout keeps the historical partial-buckets answer (the outer
+        // arbitration flags it timed_out); any other cause is the typed
+        // error and nothing is served. The absent-index arm arbitrates
+        // identically.
+        let mut timed_out_partial = false;
+        match Stage::Aggregation.check() {
+            Ok(()) => {}
+            Err(CancelCause::QueryTimeout) => timed_out_partial = true,
+            Err(cause) => return Err(OpenSearchError::from(cause)),
+        }
+        let total = collector.total;
+        let max_score = collector.max_score;
+        let mut results: Vec<(String, AggResult)> = Vec::with_capacity(request.aggs.len());
+        for ((name, _), agg) in request.aggs.iter().zip(collector.aggs) {
+            let result = match agg.kind {
+                StreamingAggKind::Terms { size, counts } => finish_terms_aggregation(
+                    counts
+                        .into_iter()
+                        .map(|(key, (value, count, _))| (key, (value, count)))
+                        .collect(),
+                    size,
+                ),
+                StreamingAggKind::Cardinality { distinct } => AggResult::Value {
+                    value: Value::from(distinct.len() as u64),
                 },
-            );
-            if collector.saw_nan {
-                return Ok(StreamedWalk::Declined);
+            };
+            results.push((name.clone(), result));
+        }
+        let mut response = build_search_response_with_total(
+            Vec::new(),
+            resolve_total_hits(total, request.track_total_hits.as_ref()),
+            started_at.elapsed().as_millis() as u64,
+        );
+        response.hits.max_score = max_score;
+        response.aggregations = Some(AggregationResults(results));
+        if !timed_out_partial {
+            // Re-review P1-2: post-finalization memory checkpoint (the
+            // reconstruction above allocated after the pre-finalization
+            // poll), then the atomic terminal arbitration. The service
+            // counter (`terms` and `cardinality` share it) increments
+            // only once the finish wins — a disconnect landing during
+            // finalization, or after the last poll, answers the typed
+            // cancellation with the counter still at zero. A recorded
+            // query timeout keeps the partial answer unserved, exactly
+            // as the outer checkpoint flags it.
+            match Stage::Aggregation.check() {
+                Ok(()) => {}
+                Err(CancelCause::QueryTimeout) => timed_out_partial = true,
+                Err(cause) => return Err(OpenSearchError::from(cause)),
             }
-            if let Some(error) = collector.error.take() {
-                return Err(error);
-            }
-            if !stopped_early && !collector.incomplete {
-                match Stage::Aggregation.check() {
-                    Ok(()) => {
-                        validate_streaming_subfields(
-                            state,
-                            reader,
-                            request,
-                            collector.total,
-                            &collector.kept_ids,
-                        )?;
-                        record_streaming_terms_served();
-                    }
-                    // Partial buckets stand; the terminal checkpoint in
-                    // `run_search_with_context` arbitrates the timeout,
-                    // as it does for a hydration-stopped walk.
+            if !timed_out_partial {
+                match ExecutionContext::finish_active() {
+                    Ok(()) => record_streaming_terms_served(),
                     Err(CancelCause::QueryTimeout) => {}
                     Err(cause) => return Err(OpenSearchError::from(cause)),
                 }
             }
-            Ok(StreamedWalk::Complete)
-        },
-    );
-    let mut absent_index = false;
-    match walk {
-        None => absent_index = true,
-        Some(Ok(StreamedWalk::Declined)) => return Ok(None),
-        Some(Ok(StreamedWalk::Complete)) => {}
-        Some(Err(error)) => return Err(error),
+        }
+        return Ok(Some(response));
     }
-    metrics::histogram!("surch_dbg_general_match_us")
-        .record(t_general.elapsed().as_micros() as f64);
-    metrics::histogram!("surch_dbg_general_matched").record(collector.seen as f64);
-    if absent_index {
-        // No index: the pin-less empty answer served before this
-        // restructuring (validation over zero kept documents is a no-op).
-        record_streaming_terms_served();
-    }
-    let total = collector.total;
-    let max_score = collector.max_score;
-    let mut results: Vec<(String, AggResult)> = Vec::with_capacity(request.aggs.len());
-    for ((name, _), agg) in request.aggs.iter().zip(collector.aggs) {
-        let result = match agg.kind {
-            StreamingAggKind::Terms { size, counts } => finish_terms_aggregation(
-                counts
-                    .into_iter()
-                    .map(|(key, (value, count, _))| (key, (value, count)))
-                    .collect(),
-                size,
-            ),
-            StreamingAggKind::Cardinality { distinct } => AggResult::Value {
-                value: Value::from(distinct.len() as u64),
-            },
-        };
-        results.push((name.clone(), result));
-    }
-    let mut response = build_search_response_with_total(
-        Vec::new(),
-        resolve_total_hits(total, request.track_total_hits.as_ref()),
-        started_at.elapsed().as_millis() as u64,
-    );
-    response.hits.max_score = max_score;
-    response.aggregations = Some(AggregationResults(results));
-    Ok(Some(response))
+    // Every attempt met a publication between fingerprint and pin:
+    // decline to the historical general path (single generation,
+    // resolved after the last publication seen).
+    Ok(None)
 }
 
 /// A12.1+A12.2+A12.3+A12.4: dispatch every declared aggregation against
@@ -6833,6 +6968,25 @@ fn record_streaming_terms_served() {
     metrics::counter!("surch_aggs_streaming_terms_total").increment(1);
     #[cfg(test)]
     STREAMING_TERMS_SERVED.with(|cell| cell.set(cell.get() + 1));
+}
+
+/// One general-family traversal of a request (`surch_dbg_general_path_total`):
+/// the streaming entry and the historical general fallback both record
+/// through here so a request is counted exactly once however it is served.
+fn record_general_path_traversal() {
+    metrics::counter!("surch_dbg_general_path_total").increment(1);
+    #[cfg(test)]
+    DBG_GENERAL_PATH_TOTAL.with(|cell| cell.set(cell.get() + 1));
+}
+
+#[cfg(test)]
+thread_local! {
+    static DBG_GENERAL_PATH_TOTAL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_dbg_general_path_total_for_test() -> u64 {
+    DBG_GENERAL_PATH_TOTAL.with(|cell| cell.replace(0))
 }
 
 #[cfg(test)]
