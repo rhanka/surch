@@ -916,10 +916,11 @@ async fn dropping_a_waiting_scroll_leaves_its_next_page_available() {
 const P1_2_PAGE_TTL: Duration = Duration::from_secs(100);
 
 /// One open P1-2 window: the scroll worker is gated at its first engine
-/// checkpoint and the abandoning `Drop` is suspended between
-/// `receiver.close()` and `context.cancel(...)` on `drop_thread`.
-/// Releasing `gate_tx` first lets `finish()` win; releasing
-/// `pause_release_tx` first lets the cancel win.
+/// checkpoint and the abandoning `Drop` is suspended after recording
+/// the cancellation, before closing the receiver, on `drop_thread`.
+/// Releasing `gate_tx` now exposes the worker to the landed cancel;
+/// releasing `pause_release_tx` first lets `Drop` finish closing while
+/// the worker is still gated. Both orders must preserve the old id.
 struct P12Window {
     state: crate::state::AppState,
     context: surch_types::execution::ExecutionContext,
@@ -983,8 +984,8 @@ async fn open_p12_window() -> P12Window {
     assert_eq!(active.await.status(), StatusCode::OK);
     let context = tokio::time::timeout(WAIT, running).await.unwrap().unwrap();
 
-    // Abandon the request on a helper thread: its `Drop` closes the
-    // receiver, signals `entered`, then suspends before the cancel.
+    // Abandon the request on a helper thread: its `Drop` records the
+    // cancellation, signals `entered`, then suspends before the close.
     let (entered_tx, entered) = mpsc::channel();
     let (pause_release_tx, pause_release) = mpsc::channel();
     let pause = DropPause {

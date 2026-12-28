@@ -167,22 +167,36 @@ impl<T> Future for PendingJob<T> {
 
 impl<T> Drop for PendingJob<T> {
     fn drop(&mut self) {
-        // Close first so a worker taking the job concurrently sees the disconnect.
-        self.receiver.close();
         if let Some((shared, id)) = self.reservation.take() {
-            #[cfg(test)]
-            pause_before_cancel_if_armed();
+            // Record the cancellation BEFORE closing the receiver. Once
+            // the receiver is closed no response can be delivered, so a
+            // worker must no longer be able to win `finish()` and commit
+            // a scroll rotation whose new id would only exist in the
+            // undeliverable response (preexisting P1-2: replaying the old
+            // id then answered 404). Cancelling first makes the disconnect
+            // visible to every finish arbitration (scroll advance under
+            // the registry lock, cache publication, pending-served flush)
+            // before delivery becomes impossible; the worker observes the
+            // cancellation and rolls its page back under the old id. A
+            // worker taking the job concurrently still sees the disconnect,
+            // through `checkpoint()` instead of `is_closed()`.
             self.context.cancel(CancelCause::ClientDisconnected);
+            #[cfg(test)]
+            pause_before_close_if_armed();
+            self.receiver.close();
             shared.cancel_pending(id);
+        } else {
+            self.receiver.close();
         }
     }
 }
 
-/// Test-only suspension point inside `PendingJob::drop`, between closing
-/// the receiver and cancelling the context, armed per thread by
-/// [`arm_drop_pause`]. Compiled out of production. The P1-2
-/// characterization test needs this exact window to prove the worker can
-/// win `finish()` after the close but before the cancel lands.
+/// Test-only suspension point inside `PendingJob::drop`, between
+/// recording the cancellation and closing the receiver, armed per
+/// thread by [`arm_drop_pause`]. Compiled out of production. The P1-2
+/// regression test needs this exact window: the worker is released
+/// after the cancel landed but before the close, and must observe the
+/// cancellation instead of winning `finish()`.
 #[cfg(test)]
 pub(crate) struct DropPause {
     entered: std::sync::mpsc::Sender<()>,
@@ -196,7 +210,7 @@ thread_local! {
 }
 
 /// Test-only: suspend the next `PendingJob::drop` on this thread between
-/// `receiver.close()` and `context.cancel(...)` until `release` fires.
+/// `context.cancel(...)` and `receiver.close()` until `release` fires.
 /// The pause is taken at most once per arming.
 #[cfg(test)]
 pub(crate) fn arm_drop_pause(pause: DropPause) {
@@ -204,7 +218,7 @@ pub(crate) fn arm_drop_pause(pause: DropPause) {
 }
 
 #[cfg(test)]
-fn pause_before_cancel_if_armed() {
+fn pause_before_close_if_armed() {
     let pause = DROP_PAUSE.with(|slot| slot.borrow_mut().take());
     if let Some(pause) = pause {
         let _ = pause.entered.send(());
