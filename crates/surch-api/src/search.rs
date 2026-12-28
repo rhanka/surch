@@ -4984,6 +4984,11 @@ fn run_streaming_terms_aggs(
             /// Re-review P1-1: the pinned generation is not the generation
             /// the selection was resolved under — discard and retry.
             StaleSelection,
+            /// Re-review5 D4: the pre-validation checkpoint constated a
+            /// query timeout — validation is skipped and the partial
+            /// answer is built with no further checkpoint on this
+            /// path (the outer terminal checkpoint arbitrates).
+            TimedOut,
         }
         #[cfg(test)]
         if let Some(hook) = &state.before_streaming_pin_for_test {
@@ -5035,16 +5040,23 @@ fn run_streaming_terms_aggs(
                                 &collector.kept_ids,
                             )?;
                         }
-                        // Partial buckets stand; the terminal checkpoint in
-                        // `run_search_with_context` arbitrates the timeout,
-                        // as it does for a hydration-stopped walk.
-                        Err(CancelCause::QueryTimeout) => {}
+                        // Re-review5 D4: partial buckets stand. The
+                        // timeout is propagated as-is — no later
+                        // checkpoint on this path recalls it; the
+                        // terminal checkpoint in `run_search_with_context`
+                        // arbitrates, as for a hydration-stopped walk.
+                        Err(CancelCause::QueryTimeout) => {
+                            #[cfg(test)]
+                            terms_finish_phase_for_test(TermsFinishPhase::WalkValidationTimeout);
+                            return Ok(StreamedWalk::TimedOut);
+                        }
                         Err(cause) => return Err(OpenSearchError::from(cause)),
                     }
                 }
                 Ok(StreamedWalk::Complete)
             },
         );
+        let mut walk_timed_out = false;
         match walk {
             // Absent index: the pin-less empty answer (validation over
             // zero kept documents is a no-op); it arbitrates below
@@ -5059,6 +5071,7 @@ fn run_streaming_terms_aggs(
                 continue;
             }
             Some(Ok(StreamedWalk::Complete)) => {}
+            Some(Ok(StreamedWalk::TimedOut)) => walk_timed_out = true,
             Some(Err(error)) => return Err(error),
         }
         metrics::histogram!("surch_dbg_general_match_us")
@@ -5071,12 +5084,18 @@ fn run_streaming_terms_aggs(
         // timeout keeps the historical partial-buckets answer (the outer
         // arbitration flags it timed_out); any other cause is the typed
         // error and nothing is served. The absent-index arm arbitrates
-        // identically.
-        let mut timed_out_partial = false;
-        match Stage::Aggregation.check() {
-            Ok(()) => {}
-            Err(CancelCause::QueryTimeout) => timed_out_partial = true,
-            Err(cause) => return Err(OpenSearchError::from(cause)),
+        // identically. Re-review5 D4: when the walk already recorded
+        // the timeout, this checkpoint is skipped entirely — recalling
+        // it would re-enter the cancelled context after the cause.
+        let mut timed_out_partial = walk_timed_out;
+        if !timed_out_partial {
+            #[cfg(test)]
+            terms_finish_phase_for_test(TermsFinishPhase::PreFinalizationCheckpoint);
+            match Stage::Aggregation.check() {
+                Ok(()) => {}
+                Err(CancelCause::QueryTimeout) => timed_out_partial = true,
+                Err(cause) => return Err(OpenSearchError::from(cause)),
+            }
         }
         let total = collector.total;
         let max_score = collector.max_score;
@@ -5588,6 +5607,13 @@ pub(crate) enum TermsFinishPhase {
     /// hydration included), counters not yet incremented — the last
     /// checkpoint arbitrates right after this phase.
     LastTermsPostSort,
+    /// Streaming walk: the pre-validation checkpoint constated a
+    /// query timeout; the walk timeout is recorded and validation
+    /// is skipped.
+    WalkValidationTimeout,
+    /// Streaming walk: the pre-finalization checkpoint is about to
+    /// run. Fires only while no walk timeout is recorded.
+    PreFinalizationCheckpoint,
 }
 
 #[cfg(test)]
