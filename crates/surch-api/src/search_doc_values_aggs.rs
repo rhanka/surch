@@ -37,10 +37,10 @@ use super::{
     composite_after_terms, date_value_epoch_days, finish_composite_aggregation,
     finish_date_histogram_aggregation, finish_terms_aggregation, is_default_score_sort,
     matches_every_document, posting_candidates, record_terms_count, resolve_total_hits,
-    round_days_to_interval, score_for_query, scoring_needs_source, AggResult, AggSpec,
-    AggregationResults, CandidateCtx, Candidates, CompositeCounts, CompositeSource,
-    CompositeSourceKind, FieldValueView, OpenSearchError, SearchRequest, SearchResponse,
-    SearchScoringContext, SubfieldProjections, TermsKey, MILLIS_PER_DAY,
+    round_days_to_interval, score_for_query, scoring_needs_source, term_read_error, AggResult,
+    AggSpec, AggregationResults, CandidateCtx, Candidates, CompositeCounts, CompositeSource,
+    CompositeSourceKind, FieldValueView, OpenSearchError, SearchQuery, SearchRequest,
+    SearchResponse, SearchScoringContext, SubfieldProjections, TermsKey, MILLIS_PER_DAY,
 };
 use crate::state::{AppState, DocBitSet, DocValueKind, EveryValue, IndexReader};
 
@@ -488,6 +488,25 @@ pub(super) fn run_doc_values_aggregations(
     {
         return Ok(None);
     }
+    // Terms429 lot 2a (architect review P1-1/P1-2): a root bool carrying
+    // exact `term` exclusions migrates here when every clause and every
+    // aggregated field is certified — resolved and counted under ONE
+    // `with_materialized_terms_reader` guard. Any other shape keeps the
+    // historical routes below untouched (`resolved` is never set: the
+    // intermediate candidates of a declined migration are abandoned).
+    if request.size == Some(0) && min_score.is_none_or(|min| (min as f32) <= 0.0) {
+        if let Some((positives, exclusions)) = query.and_then(mustnot_plan) {
+            return run_mustnot_doc_values(
+                state,
+                index,
+                request,
+                &positives,
+                &exclusions,
+                forced,
+                started_at,
+            );
+        }
+    }
     let ctx = CandidateCtx::new(state, index);
     if !every_document && !query.is_some_and(|query| candidate_set_is_exact(query, &ctx)) {
         return Ok(None);
@@ -757,6 +776,157 @@ pub(super) fn run_doc_values_aggregations(
             candidates.map(|candidates| (candidates, ctx.exact_prefix_terms.borrow().clone()));
     }
     Ok(served)
+}
+
+/// `(field, value)` term clauses extracted from one bool (lot 2a plan).
+type TermClauses<'q> = Vec<(&'q str, &'q str)>;
+
+/// Terms429 lot 2a: the certified clause shape of a root bool carrying
+/// `must_not` exclusions — positives (`must`/`filter`) and exclusions as
+/// `(field, value)` term clauses resolvable exactly from the postings of
+/// the SAME reader that counts. `None` declines the whole migration to
+/// the general path: a `should` clause (first increment, clean §4.1), a
+/// non-`term` clause anywhere, or a blank value (the postings hold no
+/// blank term while a keyword `_source` check would match one — the
+/// asymmetry must never be subtracted nor intersected).
+fn mustnot_plan(query: &SearchQuery) -> Option<(TermClauses<'_>, TermClauses<'_>)> {
+    let SearchQuery::Bool {
+        must,
+        filter,
+        should,
+        must_not,
+        ..
+    } = query
+    else {
+        return None;
+    };
+    if must_not.is_empty() || !should.is_empty() {
+        return None;
+    }
+    fn term_clause(clause: &SearchQuery) -> Option<Option<(&str, &str)>> {
+        match clause {
+            SearchQuery::Term { field, value } if !value.trim().is_empty() => {
+                Some(Some((field.as_str(), value.as_str())))
+            }
+            SearchQuery::MatchAll { .. } => Some(None),
+            _ => None,
+        }
+    }
+    let mut positives = Vec::new();
+    for clause in must.iter().chain(filter.iter()) {
+        positives.push(term_clause(clause)?);
+    }
+    let mut exclusions = Vec::new();
+    for clause in must_not {
+        match term_clause(clause)? {
+            Some(term) => exclusions.push(term),
+            // A `match_all` exclusion removes every document: certified
+            // by construction, but it is not a term read — decline.
+            None => return None,
+        }
+    }
+    Some((positives.into_iter().flatten().collect(), exclusions))
+}
+
+/// Terms429 lot 2a (architect review P1-1): resolve the certified
+/// positives and exclusions and count the aggregations under ONE
+/// [`AppState::with_materialized_terms_reader`] guard — the same
+/// `IndexReader` builds the live mask, subtracts the exclusions and
+/// walks the aggregated fields, so a concurrent publication answers
+/// entirely from one generation or retries. No `CandidateCtx`/
+/// `AppState` callback runs inside the guard. Declines (`Ok(None)`,
+/// intermediate candidates abandoned, `resolved` untouched) when a
+/// retry round is exhausted, the index is missing or incomplete, or
+/// any aggregated field is not a certified top-level keyword
+/// (`doc_value_kind == Some(String)` — P1-2: dotted sub-fields wait
+/// for lot 2b, every other proof declines). A failed postings read
+/// propagates as the typed 500 (`term_read_error`), never a partial
+/// 200; cancellation checkpoints precede every clause read.
+fn run_mustnot_doc_values(
+    state: &AppState,
+    index: &str,
+    request: &SearchRequest,
+    positives: &[(&str, &str)],
+    exclusions: &[(&str, &str)],
+    forced: bool,
+    started_at: Instant,
+) -> Result<Option<SearchResponse>, OpenSearchError> {
+    let served = state.with_materialized_terms_reader(index, |reader| {
+        let Some(reader) = reader else {
+            return Ok(None);
+        };
+        if !reader.published_index_is_complete() {
+            return Ok(None);
+        }
+        let mut sources: BTreeMap<&str, DocValuesSource> = BTreeMap::new();
+        for (_, spec) in &request.aggs {
+            let field = match spec {
+                AggSpec::Terms { field, .. } | AggSpec::Cardinality { field } => field.as_str(),
+                // DateHistogram / Composite sources are lot 2b territory.
+                _ => return Ok(None),
+            };
+            if field.contains('.') || reader.doc_value_kind(field) != Some(DocValueKind::String) {
+                return Ok(None);
+            }
+            sources.insert(field, Some(DocValueKind::String));
+        }
+        let mut matched = reader.live_doc_bitset();
+        for &(field, value) in positives {
+            Stage::Expansion.check()?;
+            let ids = reader
+                .candidate_term_hits(field, value, None, None)
+                .map_err(|error| term_read_error(index, field, value, error))?;
+            matched.intersect_with(&reader.live_bitset_of(ids));
+        }
+        for &(field, value) in exclusions {
+            Stage::Expansion.check()?;
+            let ids = reader
+                .candidate_term_hits(field, value, None, None)
+                .map_err(|error| term_read_error(index, field, value, error))?;
+            matched.difference_with(&reader.live_bitset_of(ids));
+        }
+        // The historical small-set gate, unchanged: at or below the
+        // threshold the general path answers (same response, other route).
+        if !forced && matched.count() <= DOC_VALUES_MIN_MATCHED {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        record_candidate_docs(matched.count());
+        let no_postings: BTreeSet<&str> = BTreeSet::new();
+        let scope = Scope {
+            matched: &matched,
+            // A filtered selection is never the whole-index shortcut,
+            // even when an exclusion turned out inactive (clean §4.3).
+            whole_index: false,
+            walks: FieldWalks::for_request(request, &no_postings),
+            from_postings: no_postings,
+            lists: BTreeMap::new(),
+        };
+        let mapping = reader.mapping();
+        let mut results: Vec<(String, AggResult)> = Vec::with_capacity(request.aggs.len());
+        for (name, spec) in &request.aggs {
+            Stage::Aggregation.check()?;
+            let Some(result) = aggregate(&reader, spec, &sources, &scope, mapping)? else {
+                return Ok(None);
+            };
+            results.push((name.clone(), result));
+        }
+        record_served();
+        let total = matched.count();
+        let mut response = build_search_response_with_total(
+            Vec::new(),
+            resolve_total_hits(total, request.track_total_hits.as_ref()),
+            started_at.elapsed().as_millis() as u64,
+        );
+        response.aggregations = Some(AggregationResults(results));
+        Ok(Some(response))
+    });
+    match served {
+        // Every retry round lost its race: decline cleanly — the
+        // general path re-resolves from scratch on a fresh view.
+        None => Ok(None),
+        Some(served) => served,
+    }
 }
 
 /// The matched documents of one request.

@@ -32,7 +32,11 @@ use super::doc_values_aggs::{
 };
 use super::l1c_tests::{build, serialized, Layout};
 use super::{parse_search_request, run_search_checked};
-use crate::state::{AppState, DocumentWriteOperation, DocumentWriteResult};
+use crate::state::{
+    arm_terms_ready_transition_op_for_test, arm_terms_ready_transitions_for_test,
+    inject_term_read_error_for_field_for_test, AppState, DocumentWriteOperation,
+    DocumentWriteResult,
+};
 
 fn buckets(response: &Value) -> BTreeMap<String, u64> {
     response["aggregations"]["values"]["buckets"]
@@ -345,4 +349,412 @@ async fn subfield_postings_mustnot_empty_string_pinned_divergence() {
         expected_dv.remove("");
         assert_eq!(expected_dv, buckets(&dv));
     }
+}
+
+// ---------------------------------------------------------------------
+// Lot 2a terms429 (revision architecte P1-1/P1-2) : les exclusions
+// `term` exactes sur champs certifies sont servies par les doc-values
+// sous garde unique (`with_materialized_terms_reader`) ; tout le reste
+// decline vers le general sans resultat partiel. Admission par champ
+// agrege : keyword top-level `doc_value_kind == Some(String)` seulement
+// (un `""` classe le champ KIND_OTHER, donc le bucket "" top-level
+// reste conserve par le DECLIN — epingles lot 0 ci-dessus inchangees) ;
+// sous-champ (Postings ou colonne) : declin 2a (2b viendra).
+// ---------------------------------------------------------------------
+
+const LOT2A_INDEX: &str = "lot2a";
+
+fn lot2a_properties() -> Value {
+    json!({
+        "ville": {"type": "text", "fields": {"raw": {"type": "keyword"}}},
+        "code_kw": {"type": "keyword"},
+        "grp": {"type": "keyword"},
+        "pays": {"type": "keyword"},
+    })
+}
+
+fn lot2a_docs() -> Vec<(String, Value)> {
+    [
+        (
+            "a0",
+            json!({"pays": "xx", "grp": "g0", "code_kw": "c1", "ville": "Excluded"}),
+        ),
+        (
+            "a1",
+            json!({"pays": "xx", "grp": "g1", "code_kw": "c1", "ville": "Alpha"}),
+        ),
+        (
+            "a2",
+            json!({"pays": "xx", "grp": "g1", "code_kw": "c2", "ville": "Beta"}),
+        ),
+        (
+            "a3",
+            json!({"pays": "xx", "grp": "g1", "code_kw": "c2", "ville": ["Beta", "Gamma"]}),
+        ),
+        (
+            "a4",
+            json!({"pays": "yy", "grp": "g1", "code_kw": "c1", "ville": "Alpha"}),
+        ),
+        ("a5", json!({"pays": "xx", "grp": "g2", "code_kw": "c3"})),
+    ]
+    .into_iter()
+    .map(|(id, source)| (id.to_owned(), source))
+    .collect()
+}
+
+fn write_lot2a_docs(state: &AppState, docs: Vec<(String, Value)>) {
+    let writes: Vec<DocumentWriteOperation> = docs
+        .into_iter()
+        .map(|(id, source)| DocumentWriteOperation::Index {
+            index: LOT2A_INDEX.to_owned(),
+            id,
+            source,
+        })
+        .collect();
+    assert!(state
+        .apply_document_writes(writes)
+        .iter()
+        .all(|item| matches!(item, DocumentWriteResult::Applied { .. })));
+    state.refresh_index(LOT2A_INDEX).expect("refresh");
+}
+
+fn build_lot2a_state() -> AppState {
+    let state = AppState::default();
+    let mapping = IndexMapping::from_properties_value(&lot2a_properties()).expect("lot2a mapping");
+    state.create_index(LOT2A_INDEX, Some(mapping), json!({}), Default::default());
+    write_lot2a_docs(&state, lot2a_docs());
+    state
+}
+
+fn without_took(mut response: Value) -> Value {
+    response
+        .as_object_mut()
+        .expect("response object")
+        .remove("took");
+    response
+}
+
+fn assert_parity(doc_values: &Value, general: &Value) {
+    assert_eq!(
+        without_took(doc_values.clone()),
+        without_took(general.clone()),
+        "full response parity (took aside)"
+    );
+}
+
+fn sum_other(response: &Value) -> u64 {
+    response["aggregations"]["values"]["sum_other_doc_count"]
+        .as_u64()
+        .expect("sum_other_doc_count")
+}
+
+/// must pays=xx + must_not grp=g0 sur le fixture lot2a :
+/// selection a1,a2,a3,a5 (total 4) ; code_kw c1:1 c2:2 c3:1.
+fn lot2a_query() -> Value {
+    json!({"bool": {
+        "must": [{"term": {"pays": "xx"}}],
+        "must_not": [{"term": {"grp": "g0"}}],
+    }})
+}
+
+#[test]
+fn lot2a_certified_mustnot_served_by_doc_values_with_full_parity() {
+    let state = build_lot2a_state();
+    let (dv, served) = run(
+        &state,
+        LOT2A_INDEX,
+        &terms_body(lot2a_query(), "code_kw"),
+        Some(true),
+    );
+    assert_eq!(
+        served, 1,
+        "certified must_not must migrate to doc-values: {dv}"
+    );
+    assert_terms(&dv, 4, &[("c1", 1), ("c2", 2), ("c3", 1)]);
+    assert_eq!(sum_other(&dv), 0);
+    let (general, served) = run(
+        &state,
+        LOT2A_INDEX,
+        &terms_body(lot2a_query(), "code_kw"),
+        Some(false),
+    );
+    assert_eq!(served, 0);
+    assert_parity(&dv, &general);
+    // Petit ensemble en auto : le seuil historique decline toujours
+    // (route inchangee), reponse identique.
+    let (auto, served) = run(
+        &state,
+        LOT2A_INDEX,
+        &terms_body(lot2a_query(), "code_kw"),
+        None,
+    );
+    assert_eq!(served, 0);
+    assert_parity(&auto, &general);
+    // sum_other_doc_count sous size borne, des deux routes.
+    let small_body = json!({
+        "size": 0, "track_total_hits": true, "query": lot2a_query(),
+        "aggs": {"values": {"terms": {"field": "code_kw", "size": 2}}},
+    });
+    let (dv2, served) = run(&state, LOT2A_INDEX, &small_body, Some(true));
+    assert_eq!(served, 1);
+    assert_eq!(
+        buckets(&dv2),
+        BTreeMap::from([("c1".to_owned(), 1), ("c2".to_owned(), 2)])
+    );
+    assert_eq!(sum_other(&dv2), 1, "{dv2}");
+    let (gen2, _) = run(&state, LOT2A_INDEX, &small_body, Some(false));
+    assert_parity(&dv2, &gen2);
+}
+
+#[test]
+fn lot2a_inactive_pure_negative_and_overlapping_exclusions() {
+    let state = build_lot2a_state();
+    type Case = (Value, u64, Vec<(&'static str, u64)>);
+    let cases: Vec<Case> = vec![
+        // Exclusion inactive : selection constante (5 documents pays=xx).
+        (
+            json!({"bool": {
+                "must": [{"term": {"pays": "xx"}}],
+                "must_not": [{"term": {"grp": "never"}}],
+            }}),
+            5,
+            vec![("c1", 2), ("c2", 2), ("c3", 1)],
+        ),
+        // Bool purement negatif : depart des documents vivants.
+        (
+            json!({"bool": {"must_not": [{"term": {"grp": "g0"}}]}}),
+            5,
+            vec![("c1", 2), ("c2", 2), ("c3", 1)],
+        ),
+        // Exclusions repetees et recouvrantes.
+        (
+            json!({"bool": {
+                "must": [{"term": {"pays": "xx"}}],
+                "must_not": [{"term": {"grp": "g0"}}, {"term": {"grp": "g0"}}, {"term": {"grp": "g1"}}],
+            }}),
+            1,
+            vec![("c3", 1)],
+        ),
+        // Exclusion totale de la selection positive.
+        (
+            json!({"bool": {
+                "must": [{"term": {"pays": "xx"}}],
+                "must_not": [{"term": {"pays": "xx"}}],
+            }}),
+            0,
+            vec![],
+        ),
+        // filter positif + match_all dans must.
+        (
+            json!({"bool": {
+                "filter": [{"term": {"pays": "xx"}}],
+                "must": [{"match_all": {}}],
+                "must_not": [{"term": {"grp": "g0"}}],
+            }}),
+            4,
+            vec![("c1", 1), ("c2", 2), ("c3", 1)],
+        ),
+    ];
+    for (query, total, expected) in cases {
+        let (dv, served) = run(
+            &state,
+            LOT2A_INDEX,
+            &terms_body(query.clone(), "code_kw"),
+            Some(true),
+        );
+        assert_eq!(served, 1, "query={query}");
+        assert_terms(&dv, total, &expected);
+        let (general, served) = run(
+            &state,
+            LOT2A_INDEX,
+            &terms_body(query, "code_kw"),
+            Some(false),
+        );
+        assert_eq!(served, 0);
+        assert_parity(&dv, &general);
+    }
+}
+
+#[test]
+fn lot2a_decline_matrix_keeps_general_route() {
+    let state = build_lot2a_state();
+    // (i) Exclusion non-term (match) : non certifiee en 2a.
+    let match_exclusion = json!({"bool": {
+        "must": [{"term": {"pays": "xx"}}],
+        "must_not": [{"match": {"grp": "g0"}}],
+    }});
+    // (ii) Positif non-term (match) : non resolu en 2a.
+    let match_positive = json!({"bool": {
+        "must": [{"match": {"pays": "xx"}}],
+        "must_not": [{"term": {"grp": "g0"}}],
+    }});
+    // (iii) should present : hors perimetre 2a (§4.1).
+    let with_should = json!({"bool": {
+        "must": [{"term": {"pays": "xx"}}],
+        "should": [{"term": {"code_kw": "c1"}}],
+        "must_not": [{"term": {"grp": "g0"}}],
+    }});
+    // (iv) Exclusion par valeur vide : postings vides mais _source
+    // keyword signerait le "" — declin obligatoire.
+    let empty_exclusion = json!({"bool": {
+        "must": [{"term": {"pays": "xx"}}],
+        "must_not": [{"term": {"grp": ""}}],
+    }});
+    // (iv) retire aucun document au general (aucun grp="") : total 5.
+    for (query, total) in [
+        (match_exclusion, 4),
+        (match_positive, 4),
+        (with_should, 4),
+        (empty_exclusion, 5),
+    ] {
+        for mode in [None, Some(true)] {
+            let (response, served) = run(
+                &state,
+                LOT2A_INDEX,
+                &terms_body(query.clone(), "code_kw"),
+                mode,
+            );
+            assert_eq!(served, 0, "query={query} mode={mode:?}");
+            assert_eq!(response["hits"]["total"]["value"], total, "{response}");
+        }
+    }
+    // Requete mixte : un champ certifie + un sous-champ agrege —
+    // le declin est entier (P1-2 : chaque champ doit etre certifie).
+    let mixed = json!({
+        "size": 0, "track_total_hits": true, "query": lot2a_query(),
+        "aggs": {
+            "values": {"terms": {"field": "code_kw", "size": 10}},
+            "sub": {"terms": {"field": "ville.raw", "size": 10}},
+        },
+    });
+    let (response, served) = run(&state, LOT2A_INDEX, &mixed, Some(true));
+    assert_eq!(
+        served, 0,
+        "mixed request must decline as a whole: {response}"
+    );
+    let (general, _) = run(&state, LOT2A_INDEX, &mixed, Some(false));
+    assert_parity(&response, &general);
+}
+
+#[test]
+fn lot2a_concurrent_delete_transition_answers_one_generation() {
+    let state = build_lot2a_state();
+    // Publication concurrente deterministe : la suppression de a2
+    // (document retenu) atterrit entre la materialisation du dictionnaire
+    // et la garde de lecture. La reponse doit etre integralement celle
+    // de la generation apres suppression, servie par la voie migree.
+    arm_terms_ready_transitions_for_test(&["a2"]);
+    let (dv, served) = run(
+        &state,
+        LOT2A_INDEX,
+        &terms_body(lot2a_query(), "code_kw"),
+        Some(true),
+    );
+    assert_eq!(served, 1, "{dv}");
+    assert_eq!(state.count(LOT2A_INDEX), 5, "the transition delete landed");
+    assert_terms(&dv, 3, &[("c1", 1), ("c2", 1), ("c3", 1)]);
+    let (general, _) = run(
+        &state,
+        LOT2A_INDEX,
+        &terms_body(lot2a_query(), "code_kw"),
+        Some(false),
+    );
+    assert_parity(&dv, &general);
+}
+
+#[test]
+fn lot2a_index_replacement_transition_answers_one_generation() {
+    let state = build_lot2a_state();
+    // Remplacement complet de l'index (mêmes ids reutilises, valeurs
+    // inversees) entre materialisation et garde : la reponse doit etre
+    // integralement celle de la NOUVELLE generation.
+    let replacement: Vec<(String, Value)> = [
+        (
+            "a0",
+            json!({"pays": "xx", "grp": "g1", "code_kw": "n1", "ville": "Nova"}),
+        ),
+        (
+            "a1",
+            json!({"pays": "xx", "grp": "g0", "code_kw": "n2", "ville": "Nova"}),
+        ),
+        (
+            "a2",
+            json!({"pays": "yy", "grp": "g1", "code_kw": "n3", "ville": "Nova"}),
+        ),
+        (
+            "a3",
+            json!({"pays": "xx", "grp": "g1", "code_kw": "n3", "ville": "Nova"}),
+        ),
+        (
+            "a4",
+            json!({"pays": "xx", "grp": "g2", "code_kw": "n1", "ville": "Nova"}),
+        ),
+        (
+            "a5",
+            json!({"pays": "xx", "grp": "g1", "code_kw": "n2", "ville": "Nova"}),
+        ),
+    ]
+    .into_iter()
+    .map(|(id, source)| (id.to_owned(), source))
+    .collect();
+    arm_terms_ready_transition_op_for_test(move |state: &AppState| {
+        state.delete_index(LOT2A_INDEX);
+        let mapping = IndexMapping::from_properties_value(&lot2a_properties()).expect("mapping");
+        state.create_index(LOT2A_INDEX, Some(mapping), json!({}), Default::default());
+        write_lot2a_docs(state, replacement);
+    });
+    let (dv, served) = run(
+        &state,
+        LOT2A_INDEX,
+        &terms_body(lot2a_query(), "code_kw"),
+        Some(true),
+    );
+    assert_eq!(served, 1, "{dv}");
+    assert_terms(&dv, 4, &[("n1", 2), ("n2", 1), ("n3", 1)]);
+    let (general, _) = run(
+        &state,
+        LOT2A_INDEX,
+        &terms_body(lot2a_query(), "code_kw"),
+        Some(false),
+    );
+    assert_parity(&dv, &general);
+}
+
+#[test]
+fn lot2a_exhausted_retries_decline_to_general() {
+    let state = build_lot2a_state();
+    // Trois suppressions armees = la borne de reprises : la voie migree
+    // decline proprement, le general repond sur la generation finale.
+    arm_terms_ready_transitions_for_test(&["a1", "a2", "a3"]);
+    let (response, served) = run(
+        &state,
+        LOT2A_INDEX,
+        &terms_body(lot2a_query(), "code_kw"),
+        Some(true),
+    );
+    assert_eq!(
+        served, 0,
+        "exhausted retries must decline, never a stale answer: {response}"
+    );
+    assert_eq!(state.count(LOT2A_INDEX), 3, "all armed deletes landed");
+    // Restants a0 (pays=xx grp=g0), a4 (pays=yy), a5 (pays=xx grp=g2) :
+    // selection = {a5}.
+    assert_terms(&response, 1, &[("c3", 1)]);
+}
+
+#[test]
+fn lot2a_exclusion_read_error_propagates_never_partial() {
+    let state = build_lot2a_state();
+    inject_term_read_error_for_field_for_test("grp");
+    let request = parse_search_request(&terms_body(lot2a_query(), "code_kw").to_string())
+        .expect("valid request");
+    set_doc_values_aggs_override_for_test(Some(true));
+    let result = run_search_checked(&state, &[LOT2A_INDEX.to_owned()], &request);
+    set_doc_values_aggs_override_for_test(None);
+    let error = result.expect_err("unreadable exclusion postings must propagate");
+    assert_eq!(error.status, 500, "{error:?}");
+    assert!(
+        format!("{error:?}").contains("failed to read postings for term [grp=g0]"),
+        "unexpected error: {error:?}"
+    );
 }
