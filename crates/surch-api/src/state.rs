@@ -7221,6 +7221,13 @@ impl<'a> IndexReader<'a> {
     }
 
     pub(crate) fn every_value(&self, field: &str) -> EveryValue {
+        // Fix3 P1 (relecture fix2) : meme priorite litterale que
+        // `resolve_field` — un champ vise resolu `object` (litterale
+        // masquant le multi-champ comprise) n'est jamais servi par la
+        // colonne du multi-champ ; `Source` decline vers le general.
+        if term_field_is_object(self.mapping(), field) {
+            return EveryValue::Source;
+        }
         let mapping = self.mapping();
         let Some((parent, sub)) = mapping.doc_values_subfield(field) else {
             return EveryValue::Column;
