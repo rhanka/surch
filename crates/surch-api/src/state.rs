@@ -4984,14 +4984,9 @@ impl InMemoryIndex {
     }
 
     fn term_hits(&self, field: &str, value: &str) -> Vec<String> {
-        if field.trim().is_empty() || value.is_empty() {
+        let Some(token) = accepted_term_token(field, value, &self.mapping) else {
             return Vec::new();
-        }
-
-        let token = normalized_term_for_field(value, field, &self.mapping);
-        if token.is_empty() {
-            return Vec::new();
-        }
+        };
 
         // Lot C `C1b` sous-pas 2: disk-backed path — `self.index.postings`
         // reads the RAM `doc_ids_flat` channel, intentionally empty when
@@ -5038,13 +5033,9 @@ impl InMemoryIndex {
     /// resolution intersects these dense ints; public ids are resolved only for
     /// the final top-K window. Same doc set as `term_hits` (parity-safe).
     fn term_hits_internal(&self, field: &str, value: &str) -> Vec<u32> {
-        if field.trim().is_empty() || value.is_empty() {
+        let Some(token) = accepted_term_token(field, value, &self.mapping) else {
             return Vec::new();
-        }
-        let token = normalized_term_for_field(value, field, &self.mapping);
-        if token.is_empty() {
-            return Vec::new();
-        }
+        };
         // Lot C `C1b` sous-pas 2: see `term_hits`'s disk branch above —
         // same rationale, this method already returns owned `Vec<u32>`.
         if self.index.postings_disk_backed() {
@@ -5072,13 +5063,9 @@ impl InMemoryIndex {
         field: &str,
         value: &str,
     ) -> Result<Vec<u32>, PostingsReadError> {
-        if field.trim().is_empty() || value.is_empty() {
+        let Some(token) = accepted_term_token(field, value, &self.mapping) else {
             return Ok(Vec::new());
-        }
-        let token = normalized_term_for_field(value, field, &self.mapping);
-        if token.is_empty() {
-            return Ok(Vec::new());
-        }
+        };
         if consume_term_read_error_injection() {
             return Err(PostingsReadError::Io);
         }
@@ -6696,8 +6683,9 @@ impl<'a> IndexReader<'a> {
         if is_match {
             normalized_terms_for_field(value, field, self.mapping())
         } else {
-            let term = normalized_term_for_field(value, field, self.mapping());
-            (!term.is_empty()).then_some(term).into_iter().collect()
+            accepted_term_token(field, value, self.mapping())
+                .into_iter()
+                .collect()
         }
     }
 
@@ -7554,6 +7542,30 @@ mod generated_document_id_tests {
 /// including multi-field sub-fields such as `NOM.raw`.
 fn normalized_term_for_field(value: &str, field: &str, mapping: &IndexMapping) -> String {
     mapping.term_query_value(field, value)
+}
+
+/// The raw-value guard shared by every `term`/`terms` acceptance path
+/// (postings lookups, candidate tokens, leapfrog conjunctions and both
+/// `_source` predicates): a blank field name or a raw empty value is
+/// rejected — even when an exotic normalizer would analyse `""` to a
+/// token — while a raw non-empty value is accepted whatever it
+/// normalizes to.
+pub(crate) fn term_raw_value_accepted(field: &str, raw_value: &str) -> bool {
+    !field.trim().is_empty() && !raw_value.is_empty()
+}
+
+/// The token a `term`/`terms` query addresses on `field`, under
+/// [`term_raw_value_accepted`]: `None` for a rejected raw value,
+/// otherwise the normalized term — which may be `""` (e.g. `" "` under
+/// a `trim` normalizer), addressing the synthesized `""` posting of an
+/// empty keyword value instead of being rejected for normalizing empty.
+pub(crate) fn accepted_term_token(
+    field: &str,
+    raw_value: &str,
+    mapping: &IndexMapping,
+) -> Option<String> {
+    term_raw_value_accepted(field, raw_value)
+        .then(|| normalized_term_for_field(raw_value, field, mapping))
 }
 
 /// L2: the terms a full-text query (`match` & co) looks up — the field's ES
@@ -10041,6 +10053,12 @@ impl AppState {
         let data = store.indices.get(index)?;
         let mut terms: Vec<(String, String)> = Vec::with_capacity(clauses.len());
         for &(field, value) in clauses {
+            // Unified term guard: a raw empty clause declines to the
+            // generic path (which rejects it) instead of analysing it
+            // to an empty token and reading the empty posting.
+            if !term_raw_value_accepted(field, value) {
+                return None;
+            }
             let mut toks = normalized_terms_for_field(value, field, &data.mapping);
             // Single-token only: a multi-token match is a per-token OR/AND that
             // does not reduce to one posting list — let the caller fall back.

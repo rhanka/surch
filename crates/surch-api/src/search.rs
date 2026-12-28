@@ -10528,7 +10528,11 @@ fn fuzzy_clause_key(query: &SearchQuery) -> Option<FuzzyClauseKey> {
     }
 }
 
-fn field_tokens_for_source(source: &Value, field: &str, mapping: &IndexMapping) -> Vec<String> {
+pub(crate) fn field_tokens_for_source(
+    source: &Value,
+    field: &str,
+    mapping: &IndexMapping,
+) -> Vec<String> {
     // A1/A13: a derived sub-field (`parent.sub`, e.g. `NOM.autocomplete` or
     // `NOM.raw`) does not exist in `_source` — it is materialised only in the
     // postings at index time. The bool / source-scan match path must analyze
@@ -14451,12 +14455,12 @@ fn term_field_matches_with_mapping(
     query: &str,
     mapping: &IndexMapping,
 ) -> bool {
-    // L2: term-level semantics — the keyword normalizer (or the value
-    // verbatim) on keyword fields, as the postings path does.
-    let query = mapping.term_query_value(field, query);
-    if query.is_empty() {
+    // Unified term guard (`state::accepted_term_token`): a raw empty
+    // query never matches; a raw non-empty query normalizing to `""`
+    // matches the synthesized empty term of `field_tokens_for_source`.
+    let Some(query) = crate::state::accepted_term_token(field, query, mapping) else {
         return false;
-    }
+    };
 
     field_tokens_for_source(source, field, mapping)
         .iter()
