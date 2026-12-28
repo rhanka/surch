@@ -5041,12 +5041,10 @@ impl InMemoryIndex {
         if field.trim().is_empty() || value.is_empty() {
             return Vec::new();
         }
-        // Raw-empty guard above stays: a raw non-empty value that
-        // normalizes to `""` (trim on `" "`) addresses the synthesized
-        // `""` posting, exactly as `conjunction_leapfrog` accepts that
-        // single token in `_search`. Rejecting the normalized-empty
-        // token here made `_count`'s term conjunction diverge (1/0).
         let token = normalized_term_for_field(value, field, &self.mapping);
+        if token.is_empty() {
+            return Vec::new();
+        }
         // Lot C `C1b` sous-pas 2: see `term_hits`'s disk branch above —
         // same rationale, this method already returns owned `Vec<u32>`.
         if self.index.postings_disk_backed() {
