@@ -1769,7 +1769,9 @@ fn posting_candidates_inner(
                 if should_all_required {
                     required.extend(should.iter());
                 }
-                let mut pairs: Vec<(&str, &str)> = Vec::with_capacity(required.len());
+                // (field, value, is_term) for the leapfrog: the unified
+                // guard applies to TERM clauses only, never to `match`.
+                let mut pairs: Vec<(&str, &str, bool)> = Vec::with_capacity(required.len());
                 // (field, value, require_all_terms) for the multi-token fallback,
                 // collected only while every required clause is a `match`.
                 let mut match_clauses: Vec<(&str, &str, bool)> = Vec::with_capacity(required.len());
@@ -1782,7 +1784,7 @@ fn posting_candidates_inner(
                             value,
                             operator,
                         } => {
-                            pairs.push((field.as_str(), value.as_str()));
+                            pairs.push((field.as_str(), value.as_str(), false));
                             match_clauses.push((
                                 field.as_str(),
                                 value.as_str(),
@@ -1790,7 +1792,7 @@ fn posting_candidates_inner(
                             ));
                         }
                         SearchQuery::Term { field, value } => {
-                            pairs.push((field.as_str(), value.as_str()));
+                            pairs.push((field.as_str(), value.as_str(), true));
                             all_match = false;
                         }
                         _ => {
@@ -8681,11 +8683,24 @@ fn lucene_query(query: &SearchQuery, ctx: &SearchScoringContext<'_>) -> PlanQuer
         SearchQuery::MatchPhrase { field, value } => {
             match_lucene_query(ctx, field, value, MatchOperator::And)
         }
-        SearchQuery::Term { field, value } => LuceneQuery::Term {
-            field: field.clone(),
-            term: ctx.mapping().term_query_value(field, value),
-            doc_freq: None,
-        },
+        // Unified term guard in the scorer: a raw-empty term leaf
+        // contributes NOTHING (unscorable, dropped from SHOULD clauses,
+        // 0 in a required sum), while a raw non-empty value normalized
+        // to `""` contributes once via the empty posting — exactly the
+        // candidate-path semantics of `accepted_term_token`.
+        SearchQuery::Term { field, value } => {
+            match crate::state::accepted_term_token(field, value, ctx.mapping()) {
+                Some(term) => LuceneQuery::Term {
+                    field: field.clone(),
+                    term,
+                    doc_freq: None,
+                },
+                None => LuceneQuery::Opaque {
+                    payload: PlanLeaf::Unscorable,
+                    inner: None,
+                },
+            }
+        }
         SearchQuery::MultiMatch {
             query: text,
             fields,
@@ -10016,7 +10031,11 @@ impl<'a> SearchScoringContext<'a> {
                 return;
             }
             SearchQuery::Term { field, value } => {
-                (field, vec![self.mapping().term_query_value(field, value)])
+                let Some(token) = crate::state::accepted_term_token(field, value, self.mapping())
+                else {
+                    return;
+                };
+                (field, vec![token])
             }
             SearchQuery::Match {
                 field,
@@ -10321,12 +10340,13 @@ fn collect_scoring_field_tokens(
         // MVP L1: fuzzy clauses register their EXPANDED terms instead (see
         // `SearchScoringContext::new` / `collect_fuzzy_clauses`).
         SearchQuery::Fuzzy { .. } => {}
-        // L7: a `term` query scores with BM25 on its normalised term.
+        // L7: a `term` query scores with BM25 on its normalised term —
+        // under the unified guard, so a raw-empty leaf registers no
+        // scoring token at all.
         SearchQuery::Term { field, value } => {
-            field_tokens
-                .entry(field.clone())
-                .or_default()
-                .insert(mapping.term_query_value(field, value));
+            if let Some(token) = crate::state::accepted_term_token(field, value, mapping) {
+                field_tokens.entry(field.clone()).or_default().insert(token);
+            }
         }
         SearchQuery::MultiMatch { query, fields, .. } => {
             for field in fields {
@@ -10528,7 +10548,11 @@ fn fuzzy_clause_key(query: &SearchQuery) -> Option<FuzzyClauseKey> {
     }
 }
 
-fn field_tokens_for_source(source: &Value, field: &str, mapping: &IndexMapping) -> Vec<String> {
+pub(crate) fn field_tokens_for_source(
+    source: &Value,
+    field: &str,
+    mapping: &IndexMapping,
+) -> Vec<String> {
     // A1/A13: a derived sub-field (`parent.sub`, e.g. `NOM.autocomplete` or
     // `NOM.raw`) does not exist in `_source` — it is materialised only in the
     // postings at index time. The bool / source-scan match path must analyze
@@ -14451,12 +14475,12 @@ fn term_field_matches_with_mapping(
     query: &str,
     mapping: &IndexMapping,
 ) -> bool {
-    // L2: term-level semantics — the keyword normalizer (or the value
-    // verbatim) on keyword fields, as the postings path does.
-    let query = mapping.term_query_value(field, query);
-    if query.is_empty() {
+    // Unified term guard (`state::accepted_term_token`): a raw empty
+    // query never matches; a raw non-empty query normalizing to `""`
+    // matches the synthesized empty term of `field_tokens_for_source`.
+    let Some(query) = crate::state::accepted_term_token(field, query, mapping) else {
         return false;
-    }
+    };
 
     field_tokens_for_source(source, field, mapping)
         .iter()
