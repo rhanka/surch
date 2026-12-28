@@ -158,32 +158,57 @@ impl<T> Future for PendingJob<T> {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let result = std::task::ready!(Pin::new(&mut self.receiver).poll(cx));
         self.reservation = None;
-        Poll::Ready(result.unwrap_or_else(|error| {
-            tracing::error!(%error, "search worker dropped its response");
-            Err(OpenSearchError::internal_server_error())
-        }))
+        match result {
+            // The response crossed the executor boundary: deferred
+            // publications commit definitively here, never earlier.
+            Ok(value) => {
+                self.context.commit_delivered();
+                Poll::Ready(value)
+            }
+            Err(error) => {
+                self.context.rollback_undelivered();
+                tracing::error!(%error, "search worker dropped its response");
+                Poll::Ready(Err(OpenSearchError::internal_server_error()))
+            }
+        }
     }
 }
 
 impl<T> Drop for PendingJob<T> {
     fn drop(&mut self) {
         if let Some((shared, id)) = self.reservation.take() {
-            // Record the cancellation BEFORE closing the receiver. Once
-            // the receiver is closed no response can be delivered, so a
-            // worker must no longer be able to win `finish()` and commit
-            // a scroll rotation whose new id would only exist in the
-            // undeliverable response (preexisting P1-2: replaying the old
-            // id then answered 404). Cancelling first makes the disconnect
+            // No poll ever obtained the response. Record abandonment
+            // unconditionally — it lands even when `finish()` already
+            // won the CAS (the residual P1-2 window) — and cancel
+            // BEFORE closing the receiver. Once the receiver is closed
+            // no response can be delivered, so a worker must no longer
+            // be able to win `finish()` and commit a scroll rotation
+            // whose new id would only exist in the undeliverable
+            // response (preexisting P1-2: replaying the old id then
+            // answered 404). Cancelling first makes the disconnect
             // visible to every finish arbitration (scroll advance under
             // the registry lock, cache publication, pending-served flush)
             // before delivery becomes impossible; the worker observes the
             // cancellation and rolls its page back under the old id. A
             // worker taking the job concurrently still sees the disconnect,
             // through `checkpoint()` instead of `is_closed()`.
+            //
+            // If `finish()` already won, cancel loses — the deferred
+            // settlement below is then the rollback path: publications
+            // the worker already made (scroll successor, cache entry)
+            // are undone and the deferred served record discarded, so
+            // the old scroll id stays replayable and nothing counts as
+            // served for a response nobody read. The settlement takes
+            // the deferred lock, which a publishing worker holds across
+            // its finish arbitration, abandonment check, publication
+            // and rollback registration — so check+publish+register is
+            // atomic against this rollback.
+            self.context.mark_abandoned();
             self.context.cancel(CancelCause::ClientDisconnected);
             #[cfg(test)]
             pause_before_close_if_armed();
             self.receiver.close();
+            self.context.rollback_undelivered();
             shared.cancel_pending(id);
         } else {
             self.receiver.close();
@@ -552,6 +577,7 @@ fn prepare_job<T: Send + 'static>(
     batch_item: Option<BatchItemAdmission>,
     work: impl FnOnce(&ExecutionContext) -> (Result<T, OpenSearchError>, bool) + Send + 'static,
 ) -> (Job, PendingJob<T>) {
+    pending_context.arm_deferred_delivery();
     let (result, receiver) = oneshot::channel();
     let context = pending_context.clone();
     let executed = pending_context.clone();
