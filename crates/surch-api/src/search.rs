@@ -2720,7 +2720,7 @@ fn handle_search(
                 match slot.publish_arbitrated(ctx, context) {
                     Ok(Some(scroll_id)) => response.scroll_id = Some(scroll_id),
                     Ok(None) => return missing_scroll("cleared"),
-                    Err(cause) => return OpenSearchError::from(cause).into_response(),
+                    Err(error) => return error.into_response(),
                 }
             }
             response.took = received_at.elapsed().as_millis() as u64;
@@ -2939,7 +2939,7 @@ fn handle_scroll(
     match page.advance_arbitrated(returned, ttl, context) {
         Ok(Some(scroll_id)) => response.scroll_id = Some(scroll_id),
         Ok(None) => return missing_scroll(&request.scroll_id),
-        Err(cause) => return OpenSearchError::from(cause).into_response(),
+        Err(error) => return error.into_response(),
     }
     match flush_streaming_terms_served(context) {
         Ok(()) | Err(CancelCause::QueryTimeout) => {}

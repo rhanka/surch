@@ -108,34 +108,18 @@ struct Registry {
     // Only published IDs are clearable. None marks a checked-out page.
     opening: usize,
     entries: HashMap<String, Option<ScrollContext>>,
-    // Explicit-clear tombstones (fix3 P1): `clear()` records the
-    // clear sequence per targeted id, and for `_all`. Expiry purges
-    // in `live()` never touch these, so a rollback can tell an
-    // expired successor (restore the original) from an explicit
-    // clear of the old id, the successor, or `_all` (never restore).
-    // Bounded (fix4 P1, tightened fix5 P1): a rollback captured at
-    // seq `s` consults only the tombstones of ITS old id and ITS
-    // successor with seq `> s`. `clear()` therefore records a
-    // tombstone only for an id watched by at least one pending
-    // rollback (the union of their old/successor pairs), and
-    // `purge_cleared` retains only tombstones some pending rollback
-    // can still observe — all of them go when none is pending, since
-    // any future rollback captures a sequence at least as recent.
-    // The map thus stays ≤ 2 × pending rollbacks however much
-    // unrelated clear traffic (404s of never-published ids) arrives,
-    // and `purge_cleared` returns capacity when the load falls well
-    // below the allocation (emptied map included). Publications register
-    // their watched pair in `pending_rollbacks` under the registry
-    // lock and `PendingRollbackGuard` unregisters it when the
-    // rollback closure settles or is discarded at commit, so a late
-    // rollback is never defeated by an early purge while its
-    // tombstone can still matter. `clear_all_seq` is a single scalar
-    // and needs no history: the latest `_all` clear defeats every
-    // older capture.
-    clear_seq: u64,
-    clear_all_seq: u64,
-    cleared: HashMap<String, u64>,
-    pending_rollbacks: Vec<PendingRollback>,
+    // Fixed pending-rotation table (D1/D2, P1-2): one case per
+    // deferred rotation published WITH an old id, reserved under
+    // the registry lock at publication. `clear()` only flips the
+    // `cleared` flag inside the cases matching its target (old id,
+    // successor, or every case for `_all`) — it never needs new
+    // storage, so no targeted clear can be lost, even at
+    // saturation, and expiry (which never marks) stays
+    // distinguishable from an explicit clear. The block allocates
+    // lazily on first use and lives until the registry itself is
+    // destroyed (last `Arc<Shared>` drop, A7): 65_016 structural
+    // bytes per live registry at most.
+    pending: Option<Box<PendingTable>>,
     persistent: Option<usize>,
     transient: Option<usize>,
     persistent_bytes: Option<u64>,
@@ -143,52 +127,144 @@ struct Registry {
     reaping: bool,
 }
 
-/// One arbitrated publication whose deferred rollback has not
-/// settled yet: the sequence captured at publication and the only
-/// two ids that rollback ever consults (its old id, when the page
-/// advanced an existing scroll, and its successor). The successor
-/// is unique per publication, so it identifies the slot.
+/// Fixed capacity of the pending table (D2): twice the default
+/// `search.max_open_scroll_context` limit of 500. A budget choice,
+/// not a value derivable from workers, queue, or the configurable
+/// open limit.
+const PENDING_CAPACITY: usize = 1000;
+
+/// Fixed-layout pending table (D1): active cases are the prefix
+/// `rows[..len]`, insertion appends, settlement swap-removes with
+/// the last active case and zeroes the freed slot. `repr(C)` with
+/// the length prefix puts the structural budget at 8 + 1000 * 65
+/// bytes for the block, plus 8 for the `Option<Box<_>>` —
+/// 65_016 bytes per live registry, allocator overhead excluded.
+#[repr(C)]
+struct PendingTable {
+    len: usize,
+    rows: [PendingRollback; PENDING_CAPACITY],
+}
+
+impl PendingTable {
+    /// Allocate the one fixed block on the heap, zeroed, without
+    /// ever materializing it on the stack (A5; this crate denies
+    /// `unsafe_code`, so the raw-pointer route is unavailable):
+    /// the rows come from a `vec![...; PENDING_CAPACITY]`
+    /// converted into a boxed slice, then into a boxed array, and
+    /// the table struct literal is boxed directly — the only
+    /// stack temporary is one 65-byte zero case.
+    fn allocate() -> Box<Self> {
+        let rows: Box<[PendingRollback; PENDING_CAPACITY]> =
+            vec![PendingRollback::ZERO; PENDING_CAPACITY]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap_or_else(|_| panic!("vec length is PENDING_CAPACITY by construction"));
+        Box::new(Self {
+            len: 0,
+            rows: *rows,
+        })
+    }
+}
+
+/// One deferred rotation with an old id, not yet settled: both
+/// 32-byte ids it can be cleared by, and whether any such clear
+/// (or `_all`) landed since publication. The successor is unique
+/// per publication and identifies the case at settlement; no case
+/// index is kept, since swap-removal moves cases (D5).
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct PendingRollback {
-    clear_seq: u64,
-    old_id: Option<String>,
-    successor: String,
+    old_id: [u8; 32],
+    successor: [u8; 32],
+    cleared: bool,
 }
 
 impl PendingRollback {
-    fn watches(&self, id: &str) -> bool {
-        self.successor == id || self.old_id.as_deref() == Some(id)
-    }
+    const ZERO: Self = Self {
+        old_id: [0; 32],
+        successor: [0; 32],
+        cleared: false,
+    };
+}
+
+/// Verified 32-byte id conversion (A5): generated scroll ids are
+/// 32 hex bytes by construction (`generate_scroll_id` /
+/// `is_surch_scroll_id`); any other input converts to `None` and
+/// callers skip it instead of panicking.
+fn pending_id_bytes(id: &str) -> Option<[u8; 32]> {
+    <[u8; 32]>::try_from(id.as_bytes()).ok()
 }
 
 impl Registry {
-    fn watches_pending(&self, id: &str) -> bool {
-        self.pending_rollbacks
-            .iter()
-            .any(|pending| pending.watches(id))
+    fn pending_len(&self) -> usize {
+        self.pending.as_ref().map_or(0, |table| table.len)
     }
 
-    fn purge_cleared(&mut self) {
-        let pending = &self.pending_rollbacks;
-        self.cleared.retain(|id, seq| {
-            pending
-                .iter()
-                .any(|rollback| rollback.clear_seq < *seq && rollback.watches(id))
-        });
-        // Return capacity when the load falls well below the
-        // allocation (fix6 P1; the emptied map is the len == 0 case
-        // of fix5 P1): shrink_to_fit when len * 4 <= capacity, above
-        // a small capacity floor. Triggered here, at purges (clears,
-        // `live()` passes, rollback settlements), never on the
-        // insertion path: during growth len stays above capacity / 4,
-        // and after a shrink the capacity fits the load again, so
-        // shrinks are geometrically spaced on the way down —
-        // amortized, never one per clear — while a collapsed load
-        // (e.g. one still-useful tombstone after N-1 settlements) no
-        // longer retains the historical peak allocation.
-        if self.cleared.capacity() > 8
-            && self.cleared.len().saturating_mul(4) <= self.cleared.capacity()
-        {
-            self.cleared.shrink_to_fit();
+    /// Explicit `work_pending` for the spawn-only primitive (A3a):
+    /// entries present or an admission in flight. Pending cases
+    /// alone are NOT work — the reaper may exit with cases
+    /// outstanding (D6).
+    fn work_pending(&self) -> bool {
+        !self.entries.is_empty() || self.opening > 0
+    }
+
+    /// Saturation check WITHOUT allocating: a `None` table has
+    /// every case free.
+    fn pending_has_capacity(&self) -> bool {
+        self.pending_len() < PENDING_CAPACITY
+    }
+
+    /// Append one case at `rows[len]`, allocating the fixed block
+    /// on first use. Returns `false` when full (caller checks
+    /// saturation first under the same lock, D4/A1).
+    fn pending_insert(&mut self, case: PendingRollback) -> bool {
+        let table = self.pending.get_or_insert_with(PendingTable::allocate);
+        if table.len >= PENDING_CAPACITY {
+            return false;
+        }
+        table.rows[table.len] = case;
+        table.len += 1;
+        true
+    }
+
+    /// Swap-remove the case identified by its successor and return
+    /// it: settlement (rollback read or commit discard) frees
+    /// exactly its own case, the last active case moves into the
+    /// hole keeping its own marker, and the freed tail slot is
+    /// zeroed so a reused case starts virgin (I7/I8). A `None`
+    /// table allocates nothing (A5, guard on an unarbed path).
+    fn pending_remove_by_successor(&mut self, successor: &[u8; 32]) -> Option<PendingRollback> {
+        let table = self.pending.as_mut()?;
+        let position = table.rows[..table.len]
+            .iter()
+            .position(|case| &case.successor == successor)?;
+        let removed = table.rows[position];
+        table.len -= 1;
+        let last = table.len;
+        table.rows[position] = table.rows[last];
+        table.rows[last] = PendingRollback::ZERO;
+        Some(removed)
+    }
+
+    /// Mark every case whose old id or successor is `target`
+    /// (I3): chains mark both neighbouring rotations. Unknown or
+    /// non-32-byte targets match nothing and leave no trace (I6).
+    fn pending_mark_cleared(&mut self, target: &[u8; 32]) {
+        if let Some(table) = &mut self.pending {
+            for case in &mut table.rows[..table.len] {
+                if &case.old_id == target || &case.successor == target {
+                    case.cleared = true;
+                }
+            }
+        }
+    }
+
+    /// `_all`: mark every active case (D4).
+    fn pending_mark_all_cleared(&mut self) {
+        if let Some(table) = &mut self.pending {
+            for case in &mut table.rows[..table.len] {
+                case.cleared = true;
+            }
         }
     }
 }
@@ -250,7 +326,6 @@ impl Shared {
                 .extract_if(|_, ctx| ctx.as_ref().is_some_and(|c| c.expires_at <= now))
                 .collect();
             if expired.is_empty() {
-                registry.purge_cleared();
                 return registry;
             }
             // The last reader can free an entire retired generation.
@@ -260,33 +335,50 @@ impl Shared {
         }
     }
 
-    // Arm the expiry sleeper when the registry holds work and none
-    // is running (fix4 P1): every empty -> nonempty transition —
-    // reservation, publication, rollback reinsertion — goes through
-    // here, so a reaper that stopped on an empty registry is rearmed
-    // instead of leaving a restored entry pinned past its expiry
-    // until the next access. False only when the thread cannot be
-    // spawned; `reaping` then stays false, so EVERY later call
-    // retries the spawn instead of latching the failure — and every
-    // registry mutation goes through here (reservation, publication,
-    // clear, rollback reinsertion, page-drop restore), so the retry
-    // happens at the next mutation. A successful rollback spawns at
-    // most this one shared reaper, never a thread per rollback.
+    // Spawn-only reaper arming primitive (A3a), called under the
+    // registry lock: it NEVER purges expired entries and NEVER
+    // releases the lock — expiry extraction belongs to the safe
+    // post-mutation points (`live()`, the rollback fallback, A3b).
+    // `work_pending` is explicit by contract: entries present OR
+    // `opening > 0` at the call site, OR admission imminent in
+    // `reserve()` (where no entry exists yet). With no work and no
+    // running reaper it spawns nothing and reports `false`.
     //
-    // Bounded degradation (fix6 P2): the rollback's synchronous
-    // fallback on spawn failure is a single pass at a fixed instant,
-    // so a restored original expiring AFTER that pass is not purged
-    // by it. If the spawn keeps failing (e.g. OS thread exhaustion)
-    // and no further registry activity occurs, such entries stay
-    // pinned past their expiry until the next access (`live()`
-    // purges on access) — the same semantics as a registry with no
-    // reaper at all. This is accepted and bounded: the pin lasts
-    // only until the next mutation retries the spawn, and a
-    // successful retry rearms the reaper, which then purges at the
-    // untouched expiry without needing a `live()` access.
-    fn ensure_reaping(shared: &Arc<Shared>, registry: &mut Registry) -> bool {
+    // Retry contract (D6): this is the single spawn path shared by
+    // every mutation event — `reserve()`, page checkout,
+    // arbitrated publication, `clear()` (even on 404), pending
+    // commit, pending rollback, `ScrollPage::drop`, and
+    // `update_settings()` — so a reaper that stopped on an empty
+    // registry, or whose spawn failed, is rearmed at the next such
+    // event instead of leaving a restored entry pinned past its
+    // expiry until the next access. `reaping` is written `true`
+    // only after a successful spawn; on failure it stays `false`
+    // and the next event retries. At most this one shared reaper
+    // is ever spawned, never a thread per mutation.
+    //
+    // Admission rule ("regle chaude", A3a): `reserve()` calls this
+    // twice with `work_pending = true` and REFUSES admission
+    // (`internal_server_error`, `opening` untouched) only after
+    // both attempts fail — a first admission with no thread
+    // budget may not silently proceed unsleepered, and a single
+    // transient failure must not refuse either. Every other event
+    // is non-refusing: `publish_arbitrated` ignores the result.
+    //
+    // Bounded degradation (D7/A3): after two failed attempts (the
+    // rollback pairs its attempt with a synchronous purge pass and
+    // ONE immediate second attempt if work remains, A3b) and no
+    // further registry activity, future-dated entries stay pinned
+    // past their expiry until the next access (`live()` purges on
+    // access) or the next mutation event retries the spawn — the
+    // same semantics as a registry with no reaper at all. There is
+    // deliberately NO active retry loop: silence plus two spawn
+    // refusals pins until the next event, by design.
+    fn ensure_reaping(shared: &Arc<Shared>, registry: &mut Registry, work_pending: bool) -> bool {
         if registry.reaping {
             return true;
+        }
+        if !work_pending {
+            return false;
         }
         #[cfg(test)]
         if FAIL_NEXT_SPAWNS.with(|count| {
@@ -337,11 +429,21 @@ impl Shared {
     }
 }
 
-/// Unregisters one pending deferred rollback when its closure leaves
+/// Settles one pending deferred rotation when its closure leaves
 /// the deferred vecs — after the rollback ran, or when commit
-/// discards it without running (fix4 P1). Captured by the rollback
-/// closure registered in `publish_arbitrated`; dropping it purges
-/// the tombstones that closure was the last to observe.
+/// discards it without running (D5/A2). Captured by the rollback
+/// closure registered in `publish_arbitrated`.
+///
+/// Sequencing (A2, no disarming): on the rollback path the closure
+/// itself swap-removes the case under the registry lock and reads
+/// its `cleared` flag in the same critical section, releases the
+/// lock, and only then drops this guard — whose search by
+/// successor then finds nothing and no-ops. On the commit path
+/// this drop IS the settlement: it swap-removes the case without
+/// restoration. Either way the drop is a D6 mutation event for
+/// the reaper: it retries the spawn-only primitive when work
+/// remains (the rollback closure's post-purge second attempt is
+/// the other half of its two-attempt budget, A3b).
 struct PendingRollbackGuard {
     shared: Arc<Shared>,
     successor: String,
@@ -350,14 +452,13 @@ struct PendingRollbackGuard {
 impl Drop for PendingRollbackGuard {
     fn drop(&mut self) {
         let mut registry = self.shared.lock();
-        if let Some(position) = registry
-            .pending_rollbacks
-            .iter()
-            .position(|pending| pending.successor == self.successor)
-        {
-            registry.pending_rollbacks.swap_remove(position);
+        if let Some(successor) = pending_id_bytes(&self.successor) {
+            registry.pending_remove_by_successor(&successor);
         }
-        registry.purge_cleared();
+        let work = registry.work_pending();
+        let _ = Shared::ensure_reaping(&self.shared, &mut registry, work);
+        drop(registry);
+        self.shared.changed.notify_one();
     }
 }
 
@@ -409,7 +510,7 @@ impl ScrollPage<'_> {
         returned: usize,
         ttl: Duration,
         context: &surch_types::execution::ExecutionContext,
-    ) -> Result<Option<String>, surch_types::execution::CancelCause> {
+    ) -> Result<Option<String>, OpenSearchError> {
         let mut ctx = self.original.as_ref().unwrap().clone();
         ctx.cursor = ctx.cursor.saturating_add(returned);
         ctx.expires_at = Instant::now() + ttl;
@@ -451,47 +552,88 @@ impl ScrollPage<'_> {
     /// the response commits the rotation by discarding the rollback.
     /// `committed` here only suppresses this page's own drop-restore;
     /// definitive consumption is the deferred settlement.
+    ///
+    /// Saturation (D4): an armed rotation WITH an old id needs a
+    /// pending case, reserved here under both locks before
+    /// anything is consumed. A full table rejects with 429
+    /// (`es_rejected_execution_exception`) BEFORE the old entry is
+    /// removed and before `opening` is decremented — the page
+    /// drops uncommitted, restoring the original under its old
+    /// id, cursor and expiry untouched, and the rotation replays
+    /// once a case settles. Initial openings (no old id) and
+    /// unarmed publications use no case (D3).
     pub(crate) fn publish_arbitrated(
         mut self,
         ctx: ScrollContext,
         context: &surch_types::execution::ExecutionContext,
-    ) -> Result<Option<String>, surch_types::execution::CancelCause> {
+    ) -> Result<Option<String>, OpenSearchError> {
         let mut registry = self.table.shared.lock();
         let mut deferred = context.lock_deferred_delivery();
-        context.finish()?;
+        context.finish().map_err(OpenSearchError::from)?;
         #[cfg(test)]
         crate::search_executor::pause_after_finish_if_armed();
         if context.is_abandoned() {
-            return Err(surch_types::execution::CancelCause::ClientDisconnected);
+            return Err(OpenSearchError::from(
+                surch_types::execution::CancelCause::ClientDisconnected,
+            ));
         }
-        // A clear wins even if it raced a successful page.
+        // A1 order under both locks, no relaxation: finish() /
+        // abandonment above unchanged, then PRESENCE WITHOUT
+        // REMOVAL — a clear that already won yields the existing
+        // `Ok(None)` (404) with nothing consumed here (this page's
+        // drop finds no slot to restore into).
         if let Some(id) = &self.id {
-            if registry.entries.remove(id).is_none() {
+            if !registry.entries.contains_key(id) {
                 return Ok(None);
             }
+        }
+        let id = generate_scroll_id();
+        // Saturation next, still before any removal or the
+        // `opening` decrement: only an armed rotation carrying an
+        // old id reserves a case. Ids are 32-byte by construction;
+        // a non-convertible old id (unreachable in production)
+        // needs no case and keeps its caseless rollback.
+        let case = match (&self.id, deferred.is_armed()) {
+            (Some(old_id), true) => match (pending_id_bytes(old_id), pending_id_bytes(&id)) {
+                (Some(old), Some(successor)) => Some(PendingRollback {
+                    old_id: old,
+                    successor,
+                    cleared: false,
+                }),
+                _ => None,
+            },
+            _ => None,
+        };
+        if case.is_some() && !registry.pending_has_capacity() {
+            return Err(OpenSearchError::search_rejected(
+                "pending scroll rotations limit [1000]",
+            ));
+        }
+        // Removal, successor insertion, case reservation and
+        // rollback registration all happen in this same critical
+        // section, so a concurrent clear of either id either
+        // precedes publication (presence check / 404 above) or
+        // lands on the already-registered case (D5).
+        if let Some(old_id) = &self.id {
+            registry.entries.remove(old_id);
         } else {
             registry.opening -= 1;
         }
-        let id = generate_scroll_id();
         registry.entries.insert(id.clone(), Some(ctx));
+        if let Some(case) = case {
+            registry.pending_insert(case);
+        }
         if deferred.is_armed() {
             let shared = self.table.shared.clone();
             let successor = id.clone();
             let old_id = self.id.clone();
             let original = self.original.clone();
-            let clear_seq = registry.clear_seq;
-            // Keep the tombstones this rollback can still observe
-            // alive: register the watched (old, successor) pair and
-            // the captured sequence as pending until the closure
-            // settles or is discarded (fix4 P1, fix5 P1). Registration
-            // happens under the same registry lock as the insertion,
-            // so any later clear of either id reaches `clear()` with
-            // this pair already watched.
-            registry.pending_rollbacks.push(PendingRollback {
-                clear_seq,
-                old_id: old_id.clone(),
-                successor: successor.clone(),
-            });
+            // The pending case (when this rotation carries an old
+            // id) was reserved above in this same critical section:
+            // any later clear of either id lands on it. Initial
+            // openings register no case and keep the caseless
+            // rollback below (remove the successor, nothing to
+            // restore), as do non-convertible old ids.
             let guard = PendingRollbackGuard {
                 shared: self.table.shared.clone(),
                 successor: successor.clone(),
@@ -499,77 +641,72 @@ impl ScrollPage<'_> {
             deferred.defer_rollback(Box::new(move || {
                 let mut registry = shared.lock();
                 registry.entries.remove(&successor);
-                // An explicit clear of the old id, of the successor,
-                // or `_all` after this publication wins: the original
-                // must not be resurrected. Mere expiry of the
-                // successor (purged by `live()`/reaper, tombstone-free)
-                // also leaves the successor absent here, but restores
-                // the original at its untouched expiry.
-                let explicitly_cleared = registry.clear_all_seq > clear_seq
-                    || old_id.as_ref().is_some_and(|id| {
-                        registry.cleared.get(id).is_some_and(|seq| *seq > clear_seq)
-                    })
-                    || registry
-                        .cleared
-                        .get(&successor)
-                        .is_some_and(|seq| *seq > clear_seq);
+                // A2 sequencing: read the marker and swap-remove
+                // THIS case under the same lock as the successor
+                // removal and the restore decision. An explicit
+                // clear of the old id, of the successor, or `_all`
+                // after publication wins: the original must not be
+                // resurrected (I3/I5). Mere expiry of the successor
+                // (purged by `live()`/reaper; expiry never marks)
+                // leaves the flag false, so the original restores
+                // at its untouched expiry (I4). A caseless rollback
+                // (initial opening) finds no case and restores
+                // nothing, `original`/`old_id` being `None` there.
+                let explicitly_cleared = match pending_id_bytes(&successor)
+                    .and_then(|successor| registry.pending_remove_by_successor(&successor))
+                {
+                    Some(case) => case.cleared,
+                    None => false,
+                };
                 if !explicitly_cleared {
                     if let (Some(old_id), Some(original)) = (old_id, original) {
                         registry.entries.entry(old_id).or_insert(Some(original));
                     }
                 }
-                // The reinsertion above may be an empty -> nonempty
-                // transition after the reaper stopped on an expired
-                // successor: re-arm it through the same path as
-                // every other insertion (fix4 P1), under the same
-                // lock that decides the reaper's exit.
-                if !Shared::ensure_reaping(&shared, &mut registry) {
-                    // Fix5 P2 (spawn failure): no reaper is running and
-                    // none will be until the next insertion retries
-                    // (`reaping` stays false, so the failure is
-                    // recoverable there rather than lost). Degrade
-                    // explicitly instead of leaving the restored
-                    // original pinned past its expiry until that next
-                    // access: synchronously purge the currently
-                    // expired entries — including the just-restored
-                    // original when its untouched expiry has already
-                    // passed — under the same discipline as `live()`
-                    // (extract under the lock, drop the contexts only
-                    // after releasing it, since a context drop can
-                    // re-enter the registry). This runs only on the
-                    // spawn-failure path; a successful rollback spawns
-                    // at most the one shared reaper, never a thread
-                    // per rollback. Entries expiring AFTER this fixed
-                    // instant (a future-dated restored original) are
-                    // not purged here: they rely on the next registry
-                    // mutation retrying the spawn through
-                    // `ensure_reaping` — see its bounded-degradation
-                    // note. Extracted contexts are destroyed one by
-                    // one under isolated unwind boundaries (fix6 P2),
-                    // never as a block (double-panic abort).
-                    let now = Instant::now();
-                    let expired: Vec<_> = registry
-                        .entries
-                        .extract_if(|_, ctx| ctx.as_ref().is_some_and(|c| c.expires_at <= now))
-                        .collect();
-                    drop(registry);
-                    drop_extracted_isolated(expired);
-                    registry = shared.lock();
-                    registry.purge_cleared();
-                }
                 drop(registry);
                 shared.changed.notify_one();
-                // Unregister this pending rollback (and purge the
-                // tombstones only it could observe) now that the
-                // registry lock is released.
+                // A2: only now drop the guard, lock released. Its
+                // successor search finds no case (removed above)
+                // and no-ops; its drop is also this event's FIRST
+                // reaper spawn attempt (D6 rollback event).
                 drop(guard);
+                // A3b post-mutation purge point (rollback only;
+                // `live()` purges at every other access): extract
+                // the entries expired at a fixed instant —
+                // including a just-restored original whose untouched
+                // expiry already passed — under the `live()`
+                // discipline: extract under the lock, destroy the
+                // contexts only after releasing it (a context drop
+                // can re-enter the registry), each under its own
+                // unwind boundary via `drop_extracted_isolated`
+                // (fix6 P2, never a block double-panic).
+                let expired = {
+                    let mut registry = shared.lock();
+                    let now = Instant::now();
+                    registry
+                        .entries
+                        .extract_if(|_, ctx| ctx.as_ref().is_some_and(|c| c.expires_at <= now))
+                        .collect::<Vec<_>>()
+                };
+                drop_extracted_isolated(expired);
+                // Second and last attempt of this event, ONLY if
+                // work subsists after the purge (A3b): a single
+                // transient spawn failure recovers here with no
+                // further activity; two failures leave `reaping`
+                // false for the next D6 event (D7 degradation, no
+                // active loop).
+                let mut registry = shared.lock();
+                let work = registry.work_pending();
+                let _ = Shared::ensure_reaping(&shared, &mut registry, work);
             }));
         }
-        // Publication is a registry mutation: retry a previously
-        // failed reaper spawn here too (fix6 P2), as at every other
-        // mutation. Failure degrades as documented on
-        // `ensure_reaping` (pinned until the next access/mutation).
-        let _ = Shared::ensure_reaping(&self.table.shared, &mut registry);
+        // Publication is a D6 mutation event: retry a previously
+        // failed reaper spawn, non-refusing (A3a) — failure
+        // degrades as documented on `ensure_reaping` (pinned
+        // until the next access/event). Work is explicit: the
+        // successor was just inserted.
+        let work = registry.work_pending();
+        let _ = Shared::ensure_reaping(&self.table.shared, &mut registry, work);
         self.committed = true;
         self.table.shared.changed.notify_one();
         Ok(Some(id))
@@ -589,11 +726,10 @@ impl Drop for ScrollPage<'_> {
         } else {
             registry.opening = registry.opening.saturating_sub(1);
         }
-        // Restoring the original is a registry mutation: retry a
-        // previously failed reaper spawn here too (fix6 P2).
-        if !registry.entries.is_empty() || registry.opening > 0 {
-            let _ = Shared::ensure_reaping(&self.table.shared, &mut registry);
-        }
+        // Restoring the original is a D6 mutation event: retry a
+        // previously failed reaper spawn when work remains.
+        let work = registry.work_pending();
+        let _ = Shared::ensure_reaping(&self.table.shared, &mut registry, work);
         self.table.shared.changed.notify_one();
     }
 }
@@ -683,7 +819,14 @@ impl ScrollTable {
                 &format!("Trying to create too many scroll contexts. Must be less than or equal to: [{limit}]. This limit can be set by changing the [{MAX_OPEN}] setting."),
             ));
         }
-        if !Shared::ensure_reaping(&self.shared, &mut registry) {
+        // Hot admission rule (A3a): TWO spawn-only attempts with
+        // admission imminent (`work_pending = true` even though no
+        // entry exists yet); refuse only after both fail, leaving
+        // `opening` untouched. One transient failure must not
+        // refuse admission.
+        if !Shared::ensure_reaping(&self.shared, &mut registry, true)
+            && !Shared::ensure_reaping(&self.shared, &mut registry, true)
+        {
             return Err(OpenSearchError::internal_server_error());
         }
         registry.opening += 1;
@@ -697,37 +840,45 @@ impl ScrollTable {
 
     pub(crate) fn page(&self, id: &str) -> Option<ScrollPage<'_>> {
         let mut registry = self.shared.live();
-        Some(ScrollPage {
+        let original = registry.entries.get_mut(id).and_then(|slot| slot.take());
+        // Page checkout is a D6 mutation event (production `page`;
+        // the cfg(test) `take` helper below is excluded, A7):
+        // retry the reaper spawn now — on a hit while the page is
+        // held, not only when it drops; on a miss likewise, the
+        // `live()` purge above already ran. The checked-out slot
+        // keeps `entries` nonempty, so work is explicit.
+        let work = registry.work_pending();
+        let _ = Shared::ensure_reaping(&self.shared, &mut registry, work);
+        original.map(|original| ScrollPage {
             table: self,
             id: Some(id.to_owned()),
-            original: Some(registry.entries.get_mut(id)?.take()?),
+            original: Some(original),
             committed: false,
         })
     }
 
     pub(crate) fn clear(&self, ids: &[&str]) -> usize {
+        // `live()` first: expired entries purge here, but expiry
+        // never marks a case (I4) — marking below runs regardless
+        // of whether the entry is still present, so a clear of an
+        // already-expired successor still defeats its rollback.
         let mut registry = self.shared.live();
-        registry.clear_seq += 1;
-        let seq = registry.clear_seq;
+        // D4 marking ONLY: flipping `cleared` inside existing
+        // fixed cases needs no new storage, so every targeted
+        // clear is honored even at saturation and even when it
+        // answers 404 (`num_freed` below counts only entries
+        // actually removed, I6). `_all` marks every active case.
+        // Non-32-byte ids are skipped without panicking (A5) and
+        // unwatched ids match no case: no trace either way.
         if ids == ["_all"] {
-            registry.clear_all_seq = seq;
+            registry.pending_mark_all_cleared();
         } else {
             for id in ids {
-                // Fix5 P1: only a pending rollback can ever observe
-                // this tombstone, and only for its own old id or
-                // successor. Clears of any other id — including 404s
-                // of never-published ids — leave no trace, so the map
-                // stays bounded by 2 × pending rollbacks under
-                // arbitrary unrelated clear traffic.
-                if registry.watches_pending(id) {
-                    registry.cleared.insert((*id).to_owned(), seq);
+                if let Some(target) = pending_id_bytes(id) {
+                    registry.pending_mark_cleared(&target);
                 }
             }
         }
-        // Reclaim tombstones no pending rollback can observe
-        // (fix4 P1); the ones just written predate no pending
-        // capture only when no rollback is pending at all.
-        registry.purge_cleared();
         let removed: Vec<_> = if ids == ["_all"] {
             registry
                 .entries
@@ -739,12 +890,12 @@ impl ScrollTable {
                 .filter_map(|id| registry.entries.remove(*id))
                 .collect()
         };
-        // Registry mutation (fix6 P2): retry a previously failed
-        // reaper spawn while work remains, so expiry supervision
-        // resumes at the next activity instead of latching dead.
-        if !registry.entries.is_empty() || registry.opening > 0 {
-            let _ = Shared::ensure_reaping(&self.shared, &mut registry);
-        }
+        // Clear is a D6 mutation event — retry even on a 404
+        // (`removed` empty): expiry supervision resumes at the
+        // next activity instead of latching dead. The primitive
+        // itself decides on explicit work.
+        let work = registry.work_pending();
+        let _ = Shared::ensure_reaping(&self.shared, &mut registry, work);
         drop(registry);
         self.shared.changed.notify_one();
         removed.len()
@@ -755,6 +906,9 @@ impl ScrollTable {
         self.reserve(&ctx.indices[0]).unwrap().publish(ctx).unwrap()
     }
 
+    // cfg(test) helpers `publish`/`take` are NOT D6 mutation
+    // events (A7): no reaper retry here — fixtures that need the
+    // event use the production paths (`page`, `publish_arbitrated`).
     #[cfg(test)]
     pub(crate) fn take(&self, id: &str) -> Option<ScrollContext> {
         let mut registry = self.shared.live();
@@ -762,87 +916,49 @@ impl ScrollTable {
         registry.entries.remove(id).flatten()
     }
 
-    /// Test-only count of explicit-clear tombstones retained in the
-    /// registry (fix4 P1: the map must stay bounded over the registry
-    /// lifetime, including clears of unknown ids that answer 404).
-    #[cfg(test)]
-    pub(crate) fn cleared_len_for_test(&self) -> usize {
-        self.shared.lock().cleared.len()
-    }
-
-    /// Test-only allocated capacity of the tombstone map: a map whose
-    /// load fell well below its peak allocation must return capacity
-    /// near the residual load, not retain the peak for the registry's
-    /// lifetime.
-    #[cfg(test)]
-    pub(crate) fn cleared_capacity_for_test(&self) -> usize {
-        self.shared.lock().cleared.capacity()
-    }
-
-    /// Test-only count of pending deferred rotations (D1 table:
-    /// active cases; pre-D1 shim over `pending_rollbacks`).
+    /// Test-only count of active pending cases (D1 table length).
+    /// Replaces the pre-D1 tombstone-map observations: the fixed
+    /// block is the only clear-related storage left.
     #[cfg(test)]
     pub(crate) fn pending_len_for_test(&self) -> usize {
-        self.shared.lock().pending_rollbacks.len()
+        self.shared.lock().pending_len()
     }
 
-    /// Test-only address of the pending storage allocation, if any
-    /// (D1: the fixed table block; pre-D1 shim: the vec buffer).
+    /// Test-only address of the fixed pending block, if allocated
+    /// (A6: the living allocation — pointer must stay stable
+    /// through 1000 -> 1 -> 0 -> reuse transitions).
     #[cfg(test)]
     pub(crate) fn pending_ptr_for_test(&self) -> Option<usize> {
-        let registry = self.shared.lock();
-        let pending = &registry.pending_rollbacks;
-        if pending.capacity() == 0 {
-            None
-        } else {
-            Some(pending.as_ptr() as usize)
-        }
+        self.shared
+            .lock()
+            .pending
+            .as_ref()
+            .map(|table| std::ptr::addr_of!(**table) as usize)
     }
 
-    /// Test-only cleared flag of the pending rotation whose
-    /// successor is `successor` (D1 case flag; pre-D1 shim derives
-    /// it from the tombstone sequences).
+    /// Test-only cleared flag of the pending case whose successor
+    /// is `successor`; `None` when no such case is active.
     #[cfg(test)]
     pub(crate) fn pending_cleared_for_test(&self, successor: &str) -> Option<bool> {
         let registry = self.shared.lock();
-        registry.pending_rollbacks.iter().find_map(|pending| {
-            (pending.successor == successor).then(|| {
-                registry.clear_all_seq > pending.clear_seq
-                    || pending.old_id.as_ref().is_some_and(|old| {
-                        registry
-                            .cleared
-                            .get(old)
-                            .is_some_and(|seq| *seq > pending.clear_seq)
-                    })
-                    || registry
-                        .cleared
-                        .get(successor)
-                        .is_some_and(|seq| *seq > pending.clear_seq)
-            })
-        })
+        let successor = pending_id_bytes(successor)?;
+        let table = registry.pending.as_ref()?;
+        table.rows[..table.len]
+            .iter()
+            .find(|case| case.successor == successor)
+            .map(|case| case.cleared)
     }
 
-    /// Test-only count of pending rotations marked cleared.
+    /// Test-only count of active pending cases marked cleared.
     #[cfg(test)]
     pub(crate) fn pending_cleared_count_for_test(&self) -> usize {
         let registry = self.shared.lock();
-        registry
-            .pending_rollbacks
-            .iter()
-            .filter(|pending| {
-                registry.clear_all_seq > pending.clear_seq
-                    || pending.old_id.as_ref().is_some_and(|old| {
-                        registry
-                            .cleared
-                            .get(old)
-                            .is_some_and(|seq| *seq > pending.clear_seq)
-                    })
-                    || registry
-                        .cleared
-                        .get(&pending.successor)
-                        .is_some_and(|seq| *seq > pending.clear_seq)
-            })
-            .count()
+        registry.pending.as_ref().map_or(0, |table| {
+            table.rows[..table.len]
+                .iter()
+                .filter(|case| case.cleared)
+                .count()
+        })
     }
 
     /// Test-only snapshot of the published entries after the `live()`
@@ -982,6 +1098,13 @@ pub(crate) async fn update_settings(
             (_, false) => registry.transient = limit.map(|n| n as usize),
         }
     }
+    // Settings application is a D6 mutation event: retry the
+    // reaper spawn after the parameters are in, then wake a
+    // running sleeper to recompute its wake-up.
+    let work = registry.work_pending();
+    let _ = Shared::ensure_reaping(&state.scroll_table.shared, &mut registry, work);
+    drop(registry);
+    state.scroll_table.shared.changed.notify_one();
     Ok(Json(output))
 }
 
@@ -1249,11 +1372,10 @@ mod tests {
         }
     }
 
-    /// Fix4 P1 (tombstones): repeated clears — including of unknown
-    /// ids answering 404 — must not grow the `cleared` map without
-    /// bound. With no deferred rollback pending, every tombstone is
-    /// already irrelevant to any future rollback (whose captured
-    /// clear sequence is at least as recent), so the map must drain.
+    /// Fix4 P1 (tombstones), D1 form: repeated clears — including
+    /// of unknown ids answering 404 — must leave no trace at all.
+    /// With no deferred rollback pending there is no case to mark,
+    /// and clearing alone must never allocate the fixed block.
     #[test]
     fn scroll_cleared_tombstones_stay_bounded_without_pending_rollback() {
         let table = ScrollTable::new();
@@ -1261,9 +1383,14 @@ mod tests {
             table.clear(&[&format!("{i:032x}")]);
         }
         assert_eq!(
-            table.cleared_len_for_test(),
+            table.pending_len_for_test(),
             0,
-            "tombstones with no pending rollback must be purged, not retained"
+            "clears with no pending rollback must leave no case behind"
+        );
+        assert_eq!(
+            table.pending_ptr_for_test(),
+            None,
+            "clearing alone must not allocate the pending block"
         );
     }
 
@@ -1291,6 +1418,20 @@ mod tests {
         assert!(
             table.published_for_test().is_empty(),
             "the late clear of the successor must defeat the pending rollback"
+        );
+        // Inverse order (D8): the targeted clear lands FIRST, then
+        // unrelated clears intervene — the marker must survive the
+        // later traffic exactly the same.
+        let old_id = table.insert(context(Duration::from_secs(60)));
+        let (successor, ctx) = rotate(&table, &old_id, Duration::from_secs(60));
+        assert_eq!(table.clear(&[&successor]), 1);
+        for i in 0..64 {
+            table.clear(&[&format!("{i:032x}")]);
+        }
+        ctx.rollback_undelivered();
+        assert!(
+            table.published_for_test().is_empty(),
+            "a clear preceding unrelated clears must still defeat the rollback"
         );
     }
 
@@ -1362,13 +1503,14 @@ mod tests {
         }
     }
 
-    /// Fix5 P1 (tombstone bound): while a rollback is pending, clears
-    /// of ids it does not watch — here 512 never-published ids whose
-    /// clears answer 404 — must leave no tombstone at all. A rollback
-    /// captured at seq `s` consults only its own old id and its own
-    /// successor, so the map stays bounded by twice the number of
-    /// pending rollbacks however much unrelated clear traffic arrives.
-    /// After settlement the emptied map also returns its capacity.
+    /// Fix5 P1 (tombstone bound), D1 form: while a rollback is
+    /// pending, clears of ids it does not watch — here 512
+    /// never-published ids whose clears answer 404 — must mark
+    /// nothing and consume nothing. The one real case and its
+    /// fixed block stay put, and after settlement the block is
+    /// retained at the same address with length zero (the D1
+    /// replacement for the old capacity-return assertions: the
+    /// physical budget never grows with clear traffic).
     #[test]
     fn scroll_pending_rollback_does_not_retain_unrelated_clears() {
         use surch_types::execution::ExecutionContext;
@@ -1381,20 +1523,24 @@ mod tests {
             .advance_arbitrated(1, Duration::from_secs(60), &ctx)
             .unwrap()
             .unwrap();
+        let ptr = table.pending_ptr_for_test();
+        assert_eq!(table.pending_len_for_test(), 1);
         for i in 0..512 {
             table.clear(&[&format!("{i:032x}")]);
         }
         assert_eq!(
-            table.cleared_len_for_test(),
+            table.pending_cleared_count_for_test(),
             0,
-            "clears of ids no pending rollback watches must leave no tombstone"
+            "clears of unwatched ids must mark no case"
         );
+        assert_eq!(table.pending_len_for_test(), 1);
+        assert_eq!(table.pending_ptr_for_test(), ptr);
         ctx.rollback_undelivered();
-        assert_eq!(table.cleared_len_for_test(), 0);
+        assert_eq!(table.pending_len_for_test(), 0);
         assert_eq!(
-            table.cleared_capacity_for_test(),
-            0,
-            "an emptied tombstone map must return its capacity"
+            table.pending_ptr_for_test(),
+            ptr,
+            "the fixed block must be retained, pointer-stable, at load zero"
         );
     }
 
@@ -1450,22 +1596,23 @@ mod tests {
             );
         }
         // The failure was not lost: the next ensure retries the spawn
-        // and succeeds.
+        // and succeeds. Explicit work_pending=true (A3a primitive):
+        // the registry is empty here, so this manual retry stands
+        // in for an imminent admission.
         {
             let mut registry = table.shared.lock();
-            assert!(Shared::ensure_reaping(&table.shared, &mut registry));
+            assert!(Shared::ensure_reaping(&table.shared, &mut registry, true));
             assert!(registry.reaping);
         }
     }
 
-    /// Fix6 P1 (tombstone capacity): allocating N targeted tombstones
-    /// grows the `cleared` map to its peak allocation; settling N-1 of
-    /// the pending rollbacks (keeping the last marker useful) must
-    /// return the capacity near the residual load (1), not retain the
-    /// peak for the registry's lifetime. The emptied-map shrink of
-    /// fix5 does not cover this case, and the fix5 fixture (512
-    /// unrelated clears) never allocates a tombstone at all. The last
-    /// tombstone must still defeat its rollback (nominal guard).
+    /// Fix6 P1 (tombstone capacity), D1 physical form: N targeted
+    /// clears mark N cases inside the ONE fixed block; settling
+    /// N-1 of the pending rollbacks (keeping the last marker
+    /// useful) drops the physical load 64 -> 1 -> 0 at a CONSTANT
+    /// block address — no variable storage ever grew, so there is
+    /// no peak allocation to return. The last marker must still
+    /// defeat its rollback (nominal guard).
     #[test]
     fn scroll_cleared_capacity_returns_when_load_falls() {
         use surch_types::execution::ExecutionContext;
@@ -1485,45 +1632,53 @@ mod tests {
             successors.push(successor);
             contexts.push(ctx);
         }
-        // Targeted clears of watched successors allocate N real
-        // tombstones (one per pending rollback).
         for successor in &successors {
             assert_eq!(table.clear(&[successor]), 1);
         }
         assert_eq!(
-            table.cleared_len_for_test(),
+            table.pending_len_for_test(),
             N,
-            "each watched clear must leave a real tombstone"
+            "each watched clear must mark its existing case"
         );
-        let peak = table.cleared_capacity_for_test();
-        assert!(peak >= N, "peak capacity {peak} must cover {N} tombstones");
+        assert_eq!(table.pending_cleared_count_for_test(), N);
+        let ptr = table.pending_ptr_for_test();
+        assert!(ptr.is_some());
         // Settle N-1 rollbacks, keeping the last marker useful.
         for ctx in &contexts[..N - 1] {
             ctx.commit_delivered();
         }
-        assert_eq!(table.cleared_len_for_test(), 1);
-        let residual = table.cleared_capacity_for_test();
-        assert!(
-            residual <= 16,
-            "capacity must fall back near the residual load (1), peak={peak} residual={residual}"
+        assert_eq!(table.pending_len_for_test(), 1);
+        assert_eq!(table.pending_cleared_count_for_test(), 1);
+        assert_eq!(
+            table.pending_ptr_for_test(),
+            ptr,
+            "the physical block must not move or shrink at load 1"
         );
-        // Nominal guard: the last useful tombstone still blocks the
+        // Nominal guard: the last useful marker still blocks the
         // restoration of its original.
         contexts[N - 1].rollback_undelivered();
         assert!(
             table.published_for_test().is_empty(),
-            "the last useful tombstone must still defeat the rollback"
+            "the last useful marker must still defeat the rollback"
         );
-        assert_eq!(table.cleared_len_for_test(), 0);
+        assert_eq!(table.pending_len_for_test(), 0);
+        assert_eq!(
+            table.pending_ptr_for_test(),
+            ptr,
+            "the physical block must be retained at load 0"
+        );
     }
 
-    /// Fix6 P2 (future expiry after spawn failure): when the
-    /// rollback's spawn fails, the synchronous fallback is a single
-    /// pass at a fixed instant — a restored original expiring AFTER
-    /// that pass survives it. The next registry mutation retries the
-    /// spawn through `ensure_reaping`; once it succeeds, the reaper
-    /// alone (raw lock only below, no further `live()`) purges the
-    /// original at its untouched expiry.
+    /// Fix6 P2 (future expiry after spawn failure), D7/A4 form:
+    /// TWO counted spawn failures are injected so BOTH rollback
+    /// attempts miss (guard attempt + post-purge second attempt,
+    /// A3b) — the degraded case. The synchronous fallback is a
+    /// single pass at a fixed instant — a restored original
+    /// expiring AFTER that pass survives it. The next registry
+    /// mutation retries the spawn through `ensure_reaping`; once
+    /// it succeeds, the reaper alone (raw lock only below, no
+    /// further `live()`) purges the original at its untouched
+    /// expiry.
     #[test]
     fn scroll_rollback_spawn_failure_future_expiry_purged_after_next_ensure() {
         use surch_types::execution::ExecutionContext;
@@ -1554,7 +1709,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
 
-        fail_next_reaper_spawn_for_test();
+        fail_next_n_spawns_for_test(2);
         ctx.rollback_undelivered();
         {
             let registry = table.shared.lock();
@@ -1756,11 +1911,22 @@ mod tests {
         (pairs, contexts)
     }
 
-    /// D8 (red on 3e4cced): 1 000 unsettled deferred rotations must
-    /// occupy a fixed physical budget — one marker per rotation at
-    /// most, pointer-stable until the last case settles.
+    /// D8: 1 000 unsettled deferred rotations occupy the fixed
+    /// physical budget — 65_016 structural bytes (D2), one living
+    /// allocation whose address is stable through the
+    /// 1000 -> 1 -> 0 -> reuse transitions (A6), and clearing both
+    /// ids of every rotation marks cases in place without moving
+    /// or growing anything.
     #[test]
     fn scroll_pending_table_has_fixed_physical_budget() {
+        assert_eq!(std::mem::size_of::<PendingRollback>(), 65);
+        assert_eq!(std::mem::size_of::<PendingTable>(), 65_008);
+        assert_eq!(std::mem::size_of::<Option<Box<PendingTable>>>(), 8);
+        assert_eq!(
+            std::mem::size_of::<PendingTable>() + std::mem::size_of::<Option<Box<PendingTable>>>(),
+            65_016,
+            "structural budget per live registry (D2)"
+        );
         let table = ScrollTable::new();
         assert_eq!(table.pending_ptr_for_test(), None);
         let (pairs, contexts) = saturate_pending(&table, 1000);
@@ -1774,12 +1940,6 @@ mod tests {
         assert_eq!(table.pending_len_for_test(), 1000);
         assert_eq!(table.pending_ptr_for_test(), ptr);
         assert_eq!(table.pending_cleared_count_for_test(), 1000);
-        assert!(
-            table.cleared_capacity_for_test() <= 1000,
-            "variable tombstone storage must not exceed one marker per \
-             pending rotation, capacity={}",
-            table.cleared_capacity_for_test()
-        );
         for ctx in &contexts[..999] {
             ctx.commit_delivered();
         }
@@ -1788,11 +1948,20 @@ mod tests {
         contexts[999].rollback_undelivered();
         assert_eq!(table.pending_len_for_test(), 0);
         assert_eq!(table.pending_ptr_for_test(), ptr);
+        // Reuse after full settlement: same living block, and the
+        // recycled case starts virgin (cleared=false, I7).
+        let old = table.insert(context(Duration::from_secs(60)));
+        let (successor, ctx) = rotate(&table, &old, Duration::from_secs(60));
+        assert_eq!(table.pending_len_for_test(), 1);
+        assert_eq!(table.pending_ptr_for_test(), ptr);
+        assert_eq!(table.pending_cleared_for_test(&successor), Some(false));
+        ctx.commit_delivered();
     }
 
-    /// D8 (red on 3e4cced): the 1 001st deferred rotation is
-    /// rejected before publication without consuming the old id;
-    /// after one settlement the replay succeeds.
+    /// D8: the 1 001st deferred rotation is rejected 429 before
+    /// publication without consuming the old id, cursor, or
+    /// expiry (A1: saturation precedes every consumption); after
+    /// one settlement the replay succeeds.
     #[test]
     fn scroll_pending_table_full_rejects_rotation_without_consuming_old_id() {
         let table = ScrollTable::new();
@@ -1806,12 +1975,25 @@ mod tests {
         let ctx = armed_ctx();
         let page = table.page(&victim).unwrap();
         let result = page.advance_arbitrated(1, Duration::from_secs(60), &ctx);
-        assert!(
-            result.is_err(),
-            "the 1001st rotation must be rejected, got {result:?} \
-             pending_len={}",
-            table.pending_len_for_test()
-        );
+        match result {
+            Err(error) => {
+                assert_eq!(error.status, 429);
+                assert_eq!(error.error.error_type, "es_rejected_execution_exception");
+                assert!(
+                    error
+                        .error
+                        .reason
+                        .contains("pending scroll rotations limit [1000]"),
+                    "unexpected rejection reason: {}",
+                    error.error.reason
+                );
+            }
+            Ok(successor) => panic!(
+                "the 1001st rotation must be rejected, got {successor:?} \
+                 pending_len={}",
+                table.pending_len_for_test()
+            ),
+        }
         assert_eq!(table.pending_len_for_test(), 1000);
         // The rejected page dropped above restored the original:
         // old id, cursor and expiry intact.
@@ -1833,7 +2015,7 @@ mod tests {
         assert!(table.page(&successor).is_some());
     }
 
-    /// D8 (red on 3e4cced): a single spawn failure during a
+    /// D8: a single spawn failure during a
     /// rollback reinsertion is retried immediately after the
     /// synchronous purge pass, so the reaper restarts and purges
     /// the future-dated restored original with no further activity.
@@ -1857,7 +2039,7 @@ mod tests {
         wait_entries_empty(&table);
     }
 
-    /// D8 (red on 3e4cced): after a double spawn failure left the
+    /// D8: after a double spawn failure left the
     /// reaper disarmed (`reaping == false`, restored entry present),
     /// settling a pending rotation by COMMIT is the next mutation
     /// event: it must restart the reaper, which then purges the
@@ -1895,7 +2077,7 @@ mod tests {
         wait_entries_empty(&table);
     }
 
-    /// D8 (red on 3e4cced): same preparation; taking a page is the
+    /// D8: same preparation; taking a page is the
     /// next mutation event and must restart the reaper before the
     /// page is dropped.
     #[test]
@@ -1926,7 +2108,7 @@ mod tests {
         wait_entries_empty(&table);
     }
 
-    /// D8 (red on 3e4cced): same preparation; a settings update is
+    /// D8: same preparation; a settings update is
     /// the next mutation event and must restart the reaper.
     #[tokio::test]
     async fn scroll_reaper_retry_on_settings_update() {
@@ -1959,5 +2141,292 @@ mod tests {
             );
         }
         wait_entries_empty(table);
+    }
+
+    /// Garde-fou D4: at a FULL table, targeted clears are still
+    /// honored in every form — old id, successor, already-expired
+    /// successor, and `_all` — with no resurrection anywhere (I5).
+    #[test]
+    fn scroll_pending_table_full_honors_targeted_clear() {
+        let table = ScrollTable::new();
+        let (pairs, contexts) = saturate_pending(&table, 999);
+        let old_expired = table.insert(context(Duration::from_secs(60)));
+        let (succ_expired, ctx_expired) = rotate(&table, &old_expired, Duration::from_millis(20));
+        assert_eq!(table.pending_len_for_test(), 1000);
+        let published_contains = |id: &str| {
+            table
+                .published_for_test()
+                .iter()
+                .any(|(published, _, _)| published == id)
+        };
+
+        // Old-id clear (404: the entry was replaced by the successor).
+        let (old0, succ0) = &pairs[0];
+        assert_eq!(table.clear(&[old0]), 0);
+        assert_eq!(table.pending_cleared_for_test(succ0), Some(true));
+        contexts[0].rollback_undelivered();
+        assert!(!published_contains(old0), "old-id clear must block restore");
+        assert_eq!(table.pending_len_for_test(), 999);
+
+        // Successor clear.
+        let (old1, succ1) = &pairs[1];
+        assert_eq!(table.clear(&[succ1]), 1);
+        assert_eq!(table.pending_cleared_for_test(succ1), Some(true));
+        contexts[1].rollback_undelivered();
+        assert!(
+            !published_contains(old1),
+            "successor clear must block restore"
+        );
+        assert_eq!(table.pending_len_for_test(), 998);
+
+        // Already-expired successor: expiry alone never marks (I4),
+        // but a clear landing after expiry still marks (I5).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if !table.shared.lock().entries.contains_key(&succ_expired) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "successor never expired out");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(table.pending_cleared_for_test(&succ_expired), Some(false));
+        assert_eq!(table.clear(&[&old_expired]), 0);
+        assert_eq!(table.pending_cleared_for_test(&succ_expired), Some(true));
+        ctx_expired.rollback_undelivered();
+        assert!(
+            !published_contains(&old_expired),
+            "clear after successor expiry must block restore"
+        );
+        assert_eq!(table.pending_len_for_test(), 997);
+
+        // `_all` marks every remaining case and drains the entries.
+        assert_eq!(table.clear(&["_all"]), 997);
+        assert_eq!(table.pending_cleared_count_for_test(), 997);
+        contexts[2].rollback_undelivered();
+        assert!(
+            !published_contains(&pairs[2].0),
+            "_all clear must block restore"
+        );
+    }
+
+    /// Garde-fou D4/I6: at a full table, 512 unknown clears before
+    /// AND after a targeted clear change neither the occupation,
+    /// the block address, nor the marker count beyond the target.
+    #[test]
+    fn scroll_pending_table_full_ignores_unrelated_clears() {
+        let table = ScrollTable::new();
+        let (pairs, _contexts) = saturate_pending(&table, 1000);
+        let ptr = table.pending_ptr_for_test();
+        assert_eq!(table.pending_len_for_test(), 1000);
+        assert_eq!(table.pending_cleared_count_for_test(), 0);
+        for i in 0..512 {
+            assert_eq!(table.clear(&[&format!("{i:032x}")]), 0);
+        }
+        assert_eq!(table.pending_len_for_test(), 1000);
+        assert_eq!(table.pending_ptr_for_test(), ptr);
+        assert_eq!(table.pending_cleared_count_for_test(), 0);
+        let (old0, succ0) = &pairs[0];
+        assert_eq!(table.clear(&[old0]), 0);
+        assert_eq!(table.pending_cleared_for_test(succ0), Some(true));
+        for i in 1000..1512 {
+            assert_eq!(table.clear(&[&format!("{i:032x}")]), 0);
+        }
+        assert_eq!(table.pending_len_for_test(), 1000);
+        assert_eq!(table.pending_ptr_for_test(), ptr);
+        assert_eq!(table.pending_cleared_count_for_test(), 1);
+        assert_eq!(table.pending_cleared_for_test(succ0), Some(true));
+    }
+
+    /// Garde-fous D5/A6: swap-removal preserves the moved case's
+    /// marker (explicit sequence: mark the last case, commit the
+    /// middle one, roll back the marked last one), the freed slot
+    /// is reused without inheriting its marker (I7/I8), and a
+    /// chained clear of B marks both A->B and B->C (I3).
+    #[test]
+    fn scroll_pending_swap_remove_preserves_other_markers() {
+        let table = ScrollTable::new();
+        let published_contains = |id: &str| {
+            table
+                .published_for_test()
+                .iter()
+                .any(|(published, _, _)| published == id)
+        };
+
+        // Chain I3: A -> B -> C, clear(B) marks both cases.
+        let a = table.insert(context(Duration::from_secs(60)));
+        let (b, ctx_ab) = rotate(&table, &a, Duration::from_secs(60));
+        let (c, ctx_bc) = rotate(&table, &b, Duration::from_secs(60));
+        assert_eq!(table.pending_len_for_test(), 2);
+        assert_eq!(table.clear(&[&b]), 0);
+        assert_eq!(table.pending_cleared_for_test(&b), Some(true));
+        assert_eq!(table.pending_cleared_for_test(&c), Some(true));
+        ctx_bc.rollback_undelivered();
+        assert!(!published_contains(&b), "clear(B) must block B->C restore");
+        assert_eq!(table.pending_cleared_for_test(&b), Some(true));
+        ctx_ab.rollback_undelivered();
+        assert!(!published_contains(&a), "clear(B) must block A->B restore");
+        assert_eq!(table.pending_len_for_test(), 0);
+
+        // Explicit swap sequence over three independent cases.
+        let x = table.insert(context(Duration::from_secs(60)));
+        let (sx, ctx_x) = rotate(&table, &x, Duration::from_secs(60));
+        let y = table.insert(context(Duration::from_secs(60)));
+        let (sy, ctx_y) = rotate(&table, &y, Duration::from_secs(60));
+        let z = table.insert(context(Duration::from_secs(60)));
+        let (sz, ctx_z) = rotate(&table, &z, Duration::from_secs(60));
+        assert_eq!(table.clear(&[&sz]), 1);
+        assert_eq!(table.pending_cleared_for_test(&sz), Some(true));
+        // Commit the MIDDLE case: the last case (marked Z) moves
+        // into its hole and must keep its marker.
+        ctx_y.commit_delivered();
+        assert_eq!(table.pending_len_for_test(), 2);
+        assert_eq!(table.pending_cleared_for_test(&sz), Some(true));
+        assert_eq!(table.pending_cleared_for_test(&sx), Some(false));
+        assert_eq!(table.pending_cleared_for_test(&sy), None);
+        ctx_z.rollback_undelivered();
+        assert!(!published_contains(&z), "the moved marker must still win");
+        assert!(published_contains(&sx));
+        // Reuse: a fresh rotation in a recycled case starts virgin.
+        let w = table.insert(context(Duration::from_secs(60)));
+        let (sw, ctx_w) = rotate(&table, &w, Duration::from_secs(60));
+        assert_eq!(table.pending_cleared_for_test(&sw), Some(false));
+        ctx_w.rollback_undelivered();
+        assert!(
+            published_contains(&w),
+            "a reused case must not inherit a stale marker"
+        );
+        ctx_x.commit_delivered();
+    }
+
+    /// Garde-fou D1/I7: a clear landing BEFORE a rotation's
+    /// publication leaves no trace that can poison a later,
+    /// unrelated rotation — temporal separation without any
+    /// sequence counter.
+    #[test]
+    fn scroll_pending_clear_before_publication_does_not_poison_future_rotation() {
+        let table = ScrollTable::new();
+        let id = table.insert(context(Duration::from_secs(60)));
+        let page = table.page(&id).unwrap();
+        assert_eq!(table.clear(&[&id]), 1);
+        assert!(page.advance(1, Duration::from_secs(60)).is_none());
+        assert_eq!(table.pending_len_for_test(), 0);
+        assert_eq!(table.pending_ptr_for_test(), None);
+        assert_eq!(table.clear(&["ffffffffffffffffffffffffffffffff"]), 0);
+        let later = table.insert(context(Duration::from_secs(60)));
+        let (successor, ctx) = rotate(&table, &later, Duration::from_secs(60));
+        assert_eq!(table.pending_cleared_for_test(&successor), Some(false));
+        ctx.rollback_undelivered();
+        assert!(
+            table
+                .published_for_test()
+                .iter()
+                .any(|(published, _, _)| published == &later),
+            "the pre-publication clear must not poison this rollback"
+        );
+    }
+
+    /// Garde-fou D7: after two counted spawn failures there is NO
+    /// active retry loop (`reaping` stays false in silence); the
+    /// next mutation event retries and re-arms autonomously.
+    #[test]
+    fn scroll_reaper_repeated_spawn_failure_retries_on_next_event() {
+        let table = ScrollTable::new();
+        let original = table.insert(context(Duration::from_millis(1500)));
+        let (_successor, ctx) = rotate(&table, &original, Duration::from_millis(20));
+        wait_reaper_stopped(&table);
+        fail_next_n_spawns_for_test(2);
+        ctx.rollback_undelivered();
+        {
+            let registry = table.shared.lock();
+            assert!(!registry.reaping);
+            assert_eq!(registry.entries.len(), 1);
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        {
+            let registry = table.shared.lock();
+            assert!(
+                !registry.reaping,
+                "two failures must not spin an active retry loop"
+            );
+            assert!(registry.entries.contains_key(&original));
+        }
+        assert_eq!(table.clear(&["ffffffffffffffffffffffffffffffff"]), 0);
+        assert!(table.shared.lock().reaping);
+        wait_entries_empty(&table);
+    }
+
+    /// Garde-fou D3/A4: an initial arbitrated publication (no old
+    /// id) uses NO pending case and allocates no block; its
+    /// caseless rollback removes the successor, its commit keeps
+    /// it.
+    #[test]
+    fn scroll_initial_arbitrated_publication_uses_no_pending_case() {
+        let table = ScrollTable::new();
+        let ctx = armed_ctx();
+        let slot = table.reserve("docs").unwrap();
+        let _successor = slot
+            .publish_arbitrated(context(Duration::from_secs(60)), &ctx)
+            .unwrap()
+            .unwrap();
+        assert_eq!(table.pending_len_for_test(), 0);
+        assert_eq!(table.pending_ptr_for_test(), None);
+        ctx.rollback_undelivered();
+        assert!(
+            table.published_for_test().is_empty(),
+            "the caseless rollback must remove the successor"
+        );
+        assert_eq!(table.pending_len_for_test(), 0);
+        assert_eq!(table.pending_ptr_for_test(), None);
+
+        let ctx = armed_ctx();
+        let slot = table.reserve("docs").unwrap();
+        let successor = slot
+            .publish_arbitrated(context(Duration::from_secs(60)), &ctx)
+            .unwrap()
+            .unwrap();
+        assert_eq!(table.pending_len_for_test(), 0);
+        assert_eq!(table.pending_ptr_for_test(), None);
+        ctx.commit_delivered();
+        assert!(
+            table
+                .published_for_test()
+                .iter()
+                .any(|(published, _, _)| published == &successor),
+            "the commit must keep the initial successor"
+        );
+        assert_eq!(table.pending_len_for_test(), 0);
+        assert_eq!(table.pending_ptr_for_test(), None);
+    }
+
+    /// Garde-fou regle chaude (A3a): `reserve()` retries the spawn
+    /// ONCE — a single transient failure admits, two failures
+    /// refuse with the opening count untouched, and the next
+    /// reserve after the injected failures admits again.
+    #[test]
+    fn scroll_reserve_retries_spawn_once_before_refusing() {
+        let table = ScrollTable::new();
+        fail_next_n_spawns_for_test(1);
+        let slot = table
+            .reserve("docs")
+            .expect("one transient spawn failure must not refuse admission");
+        assert!(table.shared.lock().reaping);
+        drop(slot);
+        wait_reaper_stopped(&table);
+
+        fail_next_n_spawns_for_test(2);
+        match table.reserve("docs") {
+            Err(error) => assert_eq!(error.status, 500),
+            Ok(_) => panic!("two spawn failures must refuse admission"),
+        }
+        {
+            let registry = table.shared.lock();
+            assert_eq!(registry.opening, 0, "a refused reserve consumes no opening");
+            assert!(registry.entries.is_empty());
+            assert!(!registry.reaping);
+        }
+        let slot = table
+            .reserve("docs")
+            .expect("admission must succeed once injected failures are consumed");
+        drop(slot);
     }
 }
