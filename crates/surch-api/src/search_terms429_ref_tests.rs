@@ -28,10 +28,15 @@ use serde_json::{json, Value};
 use surch_index::mapping::IndexMapping;
 
 use super::doc_values_aggs::{
-    set_doc_values_aggs_override_for_test, take_doc_values_aggs_served_for_test,
+    set_doc_values_aggs_override_for_test, set_list_build_max_docs_for_test,
+    take_doc_values_aggs_served_for_test,
 };
 use super::l1c_tests::{build, serialized, Layout};
-use super::{parse_search_request, run_search_checked};
+use super::{
+    parse_search_request, run_search_checked, run_search_with_context,
+    set_streaming_terms_disabled_for_test, take_full_scan_fallbacks_for_test,
+    take_streaming_terms_served_for_test,
+};
 use crate::state::{
     arm_terms_ready_transition_op_for_test, arm_terms_ready_transitions_for_test,
     inject_term_read_error_for_field_for_test, AppState, DocumentWriteOperation,
@@ -1006,4 +1011,419 @@ async fn lot2a_concurrent_writer_on_disk_during_resolution_one_generation() {
     let (general, served) = run(&state, "deces", &body, Some(false));
     assert_eq!(served, 0);
     assert_terms(&general, 4, &[("F", 4)]);
+}
+
+// ---------------------------------------------------------------------
+// Lot 3 terms429 (conception clean §6) : collecteur streaming sur le
+// chemin GENERAL pour les agregations `terms`/`cardinality` sans hits
+// (`size: 0`) que les doc-values ont declinees. Reference de parite :
+// le chemin general historique, obtenu en desactivant le collecteur
+// (`set_streaming_terms_disabled_for_test`) — jamais les doc-values.
+// Perimetre declin explicite : hits demandes, tri de champ, autre
+// agregation (date_histogram, composite), multi-index, champ agrege
+// en pointille non declare comme sous-champ a doc values.
+// ---------------------------------------------------------------------
+
+/// `(response, doc_values_served, streaming_served)` : compteurs par
+/// thread remis a zero avant la requete.
+fn run_routes(
+    state: &AppState,
+    index: &str,
+    body: &Value,
+    streaming_disabled: bool,
+) -> (Value, usize, usize) {
+    let request = parse_search_request(&body.to_string()).expect("valid request");
+    take_doc_values_aggs_served_for_test();
+    take_streaming_terms_served_for_test();
+    set_streaming_terms_disabled_for_test(streaming_disabled);
+    let result = run_search_checked(state, &[index.to_owned()], &request);
+    set_streaming_terms_disabled_for_test(false);
+    let dv = take_doc_values_aggs_served_for_test() as usize;
+    let streaming = take_streaming_terms_served_for_test() as usize;
+    let response = result.expect("search succeeds");
+    assert!(!response.timed_out, "{response:?}");
+    (
+        serde_json::from_str(&serialized(response)).expect("search JSON"),
+        dv,
+        streaming,
+    )
+}
+
+fn assert_streaming_parity(state: &AppState, index: &str, body: &Value) -> (Value, usize, usize) {
+    let (streamed, dv, streaming) = run_routes(state, index, body, false);
+    let (general, dv_general, streaming_general) = run_routes(state, index, body, true);
+    assert_eq!(
+        (dv, streaming),
+        (0, 1),
+        "expected a streaming general answer, not doc-values: {streamed}"
+    );
+    assert_eq!(
+        (dv_general, streaming_general),
+        (0, 0),
+        "the disabled reference must be the historical general path"
+    );
+    assert_parity(&streamed, &general);
+    (streamed, dv, streaming)
+}
+
+#[test]
+fn lot3_declined_mustnot_shapes_stream_with_full_general_parity() {
+    let state = build_lot2a_state();
+    // (i) must_not term + agregat sous-champ ville.raw : le lot 2a
+    // decline (champ agrege en pointille ; 2b viendra) et les
+    // doc-values historiques declinent le must_not ; la valeur ""
+    // comme les collisions de normalisation restent celles du
+    // general (cles recalculees depuis _source).
+    let (response, _, _) =
+        assert_streaming_parity(&state, LOT2A_INDEX, &terms_body(lot2a_query(), "ville.raw"));
+    assert_terms(&response, 4, &[("Alpha", 1), ("Beta", 2), ("Gamma", 1)]);
+    assert_eq!(sum_other(&response), 0);
+    // (ii) Exclusion non-term (match) : non certifiee en 2a, mais le
+    // streaming la verifie par _source comme le general.
+    let match_exclusion = json!({"bool": {
+        "must": [{"term": {"pays": "xx"}}],
+        "must_not": [{"match": {"grp": "g0"}}],
+    }});
+    let (response, _, _) = assert_streaming_parity(
+        &state,
+        LOT2A_INDEX,
+        &terms_body(match_exclusion.clone(), "code_kw"),
+    );
+    assert_terms(&response, 4, &[("c1", 1), ("c2", 2), ("c3", 1)]);
+    // (iii) Bool purement negatif sur le sous-champ.
+    let pure_negative = json!({"bool": {"must_not": [{"term": {"grp": "g0"}}]}});
+    let (response, _, _) =
+        assert_streaming_parity(&state, LOT2A_INDEX, &terms_body(pure_negative, "ville.raw"));
+    assert_terms(&response, 5, &[("Alpha", 2), ("Beta", 2), ("Gamma", 1)]);
+    // (iv) Cardinality seule sur un champ top-level decline du lot 2a
+    // par l'exclusion match (meme mecanisme de cles que terms).
+    let cardinality_only = json!({
+        "size": 0, "track_total_hits": true, "query": match_exclusion,
+        "aggs": {"distinct": {"cardinality": {"field": "code_kw"}}},
+    });
+    let (response, _, _) = assert_streaming_parity(&state, LOT2A_INDEX, &cardinality_only);
+    assert_eq!(response["hits"]["total"]["value"], 4, "{response}");
+    assert_eq!(
+        response["aggregations"]["distinct"]["value"], 3,
+        "{response}"
+    );
+}
+
+#[test]
+fn lot3_preserves_empty_string_bucket_served_from_source() {
+    // Meme fixture que le lot 0 : ville.raw "" conserve par le general
+    // ; le collecteur lit _source, donc meme bucket, sans jamais
+    // passer par la marche vocabulaire des doc-values.
+    let state = build_ref_state();
+    let (response, _, _) = assert_streaming_parity(
+        &state,
+        REF_INDEX,
+        &terms_body(ref_general_query(), "ville.raw"),
+    );
+    assert_terms(&response, 4, &[("", 2), ("Lyon", 2)]);
+    let (response, _, _) = assert_streaming_parity(
+        &state,
+        REF_INDEX,
+        &terms_body(ref_general_query(), "ville_kw"),
+    );
+    assert_terms(&response, 4, &[("", 2), ("lyon", 2)]);
+}
+
+#[test]
+fn lot3_scoring_min_score_and_query_arms_match_general() {
+    let state = build_lot2a_state();
+    // match (scoring BM25) + min_score positif, puis tout filtrant.
+    for min_score in [0.5_f64, 100.0] {
+        let body = json!({
+            "size": 0, "track_total_hits": true, "min_score": min_score,
+            "query": {"match": {"ville": "beta"}},
+            "aggs": {"values": {"terms": {"field": "code_kw", "size": 10}}},
+        });
+        // Le declin des doc-values vient du min_score sur une requete
+        // filtree par match : si les doc-values servaient, le compteur
+        // le dirait dans assert_streaming_parity.
+        let (response, _, _) = assert_streaming_parity(&state, LOT2A_INDEX, &body);
+        if min_score > 50.0 {
+            assert_eq!(response["hits"]["total"]["value"], 0, "{response}");
+            assert_eq!(
+                response["aggregations"]["values"]["buckets"],
+                json!([]),
+                "{response}"
+            );
+        }
+    }
+    // fuzzy dans un bool avec must_not : verification _source avec les
+    // expansions fuzzy et scoring par blocs (remise a zero du lot).
+    let fuzzy_body = json!({
+        "size": 0, "track_total_hits": true,
+        "query": {"bool": {
+            "must": [{"fuzzy": {"ville": {"value": "betta", "fuzziness": 1}}}],
+            "must_not": [{"term": {"grp": "g0"}}],
+        }},
+        "aggs": {
+            "values": {"terms": {"field": "code_kw", "size": 10}},
+            "distinct": {"cardinality": {"field": "code_kw"}},
+        },
+    });
+    let (response, _, _) = assert_streaming_parity(&state, LOT2A_INDEX, &fuzzy_body);
+    assert!(
+        response["hits"]["total"]["value"].as_u64().unwrap_or(0) >= 2,
+        "{response}"
+    );
+}
+
+#[test]
+fn lot3_root_term_arm_matches_general_when_doc_values_lists_declined() {
+    let state = build_lot2a_state();
+    // Terme racine (bras dedie du chemin general) sur pays=xx, agregat
+    // ville.raw multivalue (Postings) : listes doc-values interdites
+    // par le hook, donc declin des doc-values ; le collecteur sert le
+    // bras racine.
+    let body = json!({
+        "size": 0, "track_total_hits": true,
+        "query": {"term": {"pays": "xx"}},
+        "aggs": {
+            "values": {"terms": {"field": "ville.raw", "size": 10}},
+            "distinct": {"cardinality": {"field": "ville.raw"}},
+        },
+    });
+    set_list_build_max_docs_for_test(Some(0));
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_streaming_parity(&state, LOT2A_INDEX, &body)
+    }));
+    set_list_build_max_docs_for_test(None);
+    let (response, _, _) = outcome.expect("streaming parity holds");
+    assert_terms(
+        &response,
+        5,
+        &[("Alpha", 1), ("Beta", 2), ("Excluded", 1), ("Gamma", 1)],
+    );
+}
+
+#[test]
+fn lot3_full_scan_arm_matches_general_and_keeps_counter() {
+    let state = build_lot2a_state();
+    // match_phrase : aucun ensemble de candidats postings — le chemin
+    // general scanne la vue publiee. Le collecteur doit compter le
+    // meme repli et repondre a l'identique.
+    let body = json!({
+        "size": 0, "track_total_hits": true,
+        "query": {"match_phrase": {"ville": "beta"}},
+        "aggs": {
+            "values": {"terms": {"field": "code_kw", "size": 10}},
+            "distinct": {"cardinality": {"field": "code_kw"}},
+        },
+    });
+    for disabled in [false, true] {
+        take_full_scan_fallbacks_for_test();
+        let (response, dv, streaming) = run_routes(&state, LOT2A_INDEX, &body, disabled);
+        assert_eq!(
+            (dv, streaming),
+            (0, usize::from(!disabled)),
+            "disabled={disabled}: {response}"
+        );
+        assert_eq!(
+            take_full_scan_fallbacks_for_test(),
+            1,
+            "disabled={disabled}: the full-scan fallback must be counted once"
+        );
+        assert_terms(&response, 2, &[("c2", 2)]);
+    }
+}
+
+#[test]
+fn lot3_numeric_representative_follows_historical_score_order() {
+    // [1, 1.0] sur des documents distincts : une seule cle TermsKey,
+    // le representant JSON est celui du premier document dans l'ordre
+    // historique (tri _score stable du general). Le collecteur doit
+    // reproduire ce choix sans retenir les documents.
+    let state = AppState::default();
+    let properties = json!({
+        "txt": {"type": "text"},
+        "n": {"type": "integer"},
+    });
+    let mapping = IndexMapping::from_properties_value(&properties).expect("mapping");
+    state.create_index("num429", Some(mapping), json!({}), Default::default());
+    let docs = [
+        ("low", json!({"txt": "common", "n": 1})),
+        ("high", json!({"txt": "common common rare", "n": 1.0})),
+        ("other", json!({"txt": "common", "n": 2})),
+    ];
+    let writes: Vec<DocumentWriteOperation> = docs
+        .into_iter()
+        .map(|(id, source)| DocumentWriteOperation::Index {
+            index: "num429".to_owned(),
+            id: id.to_owned(),
+            source,
+        })
+        .collect();
+    assert!(state
+        .apply_document_writes(writes)
+        .iter()
+        .all(|item| matches!(item, DocumentWriteResult::Applied { .. })));
+    state.refresh_index("num429").expect("refresh");
+    let body = json!({
+        "size": 0, "track_total_hits": true,
+        "query": {"match": {"txt": "common"}},
+        "aggs": {"values": {"terms": {"field": "n", "size": 10}}},
+    });
+    let (streamed, _, _) = run_routes(&state, "num429", &body, false);
+    let (general, _, _) = run_routes(&state, "num429", &body, true);
+    assert_parity(&streamed, &general);
+    let general_key = general["aggregations"]["values"]["buckets"]
+        .as_array()
+        .expect("buckets")
+        .iter()
+        .find(|bucket| bucket["doc_count"] == 2)
+        .map(|bucket| bucket["key"].to_string())
+        .expect("the merged 1/1.0 bucket");
+    let streamed_key = streamed["aggregations"]["values"]["buckets"]
+        .as_array()
+        .expect("buckets")
+        .iter()
+        .find(|bucket| bucket["doc_count"] == 2)
+        .map(|bucket| bucket["key"].to_string())
+        .expect("the merged 1/1.0 bucket");
+    assert_eq!(
+        streamed_key, general_key,
+        "representative must be identical"
+    );
+    eprintln!("lot3 numeric representative (historical order): {general_key}");
+}
+
+#[test]
+fn lot3_out_of_perimeter_shapes_decline_to_general_unchanged() {
+    let state = build_lot2a_state();
+    let composite_body = json!({
+        "size": 0, "track_total_hits": true, "query": lot2a_query(),
+        "aggs": {"comp": {"composite": {"size": 10, "sources": [
+            {"v": {"terms": {"field": "ville.raw"}}},
+        ]}}},
+    });
+    let datehist_body = json!({
+        "size": 0, "track_total_hits": true, "query": lot2a_query(),
+        "aggs": {"h": {"date_histogram": {"field": "ville.raw", "calendar_interval": "day"}}},
+    });
+    let hits_body = {
+        let mut body = terms_body(lot2a_query(), "ville.raw");
+        body["size"] = json!(10);
+        body
+    };
+    let sort_body = {
+        let mut body = terms_body(lot2a_query(), "code_kw");
+        body["sort"] = json!([{"ville.raw": "asc"}]);
+        body
+    };
+    let undeclared_dotted = terms_body(lot2a_query(), "ville.nope");
+    for body in [
+        composite_body,
+        datehist_body,
+        hits_body,
+        sort_body,
+        undeclared_dotted,
+    ] {
+        let (response, dv, streaming) = run_routes(&state, LOT2A_INDEX, &body, false);
+        assert_eq!(
+            (dv, streaming),
+            (0, 0),
+            "out-of-perimeter shapes keep the historical general path: {body}\n{response}"
+        );
+    }
+    // Multi-index : declin explicite (le general multi-index reste
+    // en place, ses projections premier-index comprises).
+    let (response, dv, streaming): (Value, usize, usize) = {
+        let request = parse_search_request(&terms_body(lot2a_query(), "code_kw").to_string())
+            .expect("valid request");
+        take_doc_values_aggs_served_for_test();
+        take_streaming_terms_served_for_test();
+        let result = run_search_checked(
+            &state,
+            &[LOT2A_INDEX.to_owned(), LOT2A_INDEX.to_owned()],
+            &request,
+        );
+        let response = result.expect("multi-index search succeeds");
+        (
+            serde_json::from_str(&serialized(response)).expect("search JSON"),
+            take_doc_values_aggs_served_for_test() as usize,
+            take_streaming_terms_served_for_test() as usize,
+        )
+    };
+    assert_eq!(
+        (dv, streaming),
+        (0, 0),
+        "multi-index must decline: {response}"
+    );
+}
+
+#[test]
+fn lot3_cancellation_mid_stream_is_a_clean_stop() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use surch_types::execution::{test_checkpoints, CancelCause, ExecutionContext, Stage};
+
+    // 1 000 documents, agregat sous-champ (declin lot 2a) : le flux
+    // couvre plusieurs blocs ; l'observateur annule au 3e poll de
+    // scoring. Aucune reponse complete ne peut sortir, et le compteur
+    // de service reste a zero (collecte abandonee, pas servie).
+    let state = AppState::default();
+    let mapping = IndexMapping::from_properties_value(&lot2a_properties()).expect("lot2a mapping");
+    state.create_index(LOT2A_INDEX, Some(mapping), json!({}), Default::default());
+    let writes: Vec<DocumentWriteOperation> = (0..1_000)
+        .map(|i| DocumentWriteOperation::Index {
+            index: LOT2A_INDEX.to_owned(),
+            id: format!("s{i:04}"),
+            source: json!({
+                "pays": "xx", "grp": "g1",
+                "code_kw": format!("c{}", i % 7),
+                "ville": format!("Ville{}", i % 50),
+            }),
+        })
+        .collect();
+    assert!(state
+        .apply_document_writes(writes)
+        .iter()
+        .all(|item| matches!(item, DocumentWriteResult::Applied { .. })));
+    state.refresh_index(LOT2A_INDEX).expect("refresh");
+
+    let body = terms_body(
+        json!({"bool": {
+            "must": [{"term": {"pays": "xx"}}],
+            "must_not": [{"term": {"grp": "never"}}],
+        }}),
+        "ville.raw",
+    );
+    let request = parse_search_request(&body.to_string()).expect("valid request");
+    let indices = [LOT2A_INDEX.to_owned()];
+    let context = ExecutionContext::cancellable();
+    let token = context.clone();
+    let polls = Rc::new(Cell::new(0_u64));
+    let seen = Rc::clone(&polls);
+    take_streaming_terms_served_for_test();
+    let result = test_checkpoints::observe(
+        move |stage, _| {
+            if stage == Stage::Scoring {
+                seen.set(seen.get() + 1);
+                if seen.get() >= 3 {
+                    token.cancel(CancelCause::ClientDisconnected);
+                }
+            }
+        },
+        || run_search_with_context(&state, &indices, &request, Some(&context)),
+    );
+    assert!(context.is_cancelled(), "the observer must have cancelled");
+    let cancelled = result.as_ref().map_or(true, |response| response.timed_out);
+    assert!(
+        result.is_err() || cancelled,
+        "a cancelled stream must never answer as a complete 200: {result:?}"
+    );
+    assert_eq!(
+        take_streaming_terms_served_for_test(),
+        0,
+        "an abandoned collection is not a served request"
+    );
+    // L'etat n'est pas laisse dans un residu : la meme requete non
+    // annulee repond ensuite integralement, en parite avec le general.
+    let (response, _, _) = assert_streaming_parity(&state, LOT2A_INDEX, &body);
+    assert_eq!(response["hits"]["total"]["value"], 1_000, "{response}");
 }

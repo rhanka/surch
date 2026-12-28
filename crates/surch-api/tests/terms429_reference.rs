@@ -344,6 +344,14 @@ fn terms429_memory_reference() {
     let kept_code_hi = oracle((g0_end..n).map(code_hi));
     let all_ville_kw = oracle((0..n).map(|i| format!("ville-{:03}", i % 100)));
     let kept_commune = oracle((g0_end..n).map(|i| format!("Commune{:03}", i % 100)));
+    // Lot 3 : meme selection constante (100 000 conserves) que
+    // `fat_gen_inactive_codehi_s10`, mais le champ agrege
+    // `COMMUNE_NAISSANCE.raw` (sous-champ) declinerait la voie
+    // doc-values migree du lot 2a : avant le lot 3, ce scenario
+    // retenait donc les arbres _source gras sur le chemin general
+    // (pic de la classe 482 276 216 o du lot 0) ; apres, il mesure
+    // le collecteur en streaming sur la meme selection.
+    let all_commune = oracle((0..n).map(|i| format!("Commune{:03}", i % 100)));
     let scenarios = vec![
         Scenario {
             name: "thin_dv_matchall_codehi_s10",
@@ -396,8 +404,14 @@ fn terms429_memory_reference() {
         Scenario {
             name: "fat_gen_inactive_villekw_s10",
             index: "fat",
-            body: terms_body(inactive, "ville_kw"),
+            body: terms_body(inactive.clone(), "ville_kw"),
             expected: all_ville_kw,
+        },
+        Scenario {
+            name: "fat_gen_inactive_commune_raw_s10",
+            index: "fat",
+            body: terms_body(inactive, "COMMUNE_NAISSANCE.raw"),
+            expected: all_commune,
         },
     ];
     for scenario in scenarios

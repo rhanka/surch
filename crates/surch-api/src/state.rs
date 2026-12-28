@@ -6222,6 +6222,11 @@ impl InMemoryIndex {
     }
 }
 
+/// Consumer of one pinned block ([`AppState::for_each_pinned_block`]):
+/// receives the block's `(internal id, _source)` pairs and decides
+/// whether the walk continues.
+type PinnedBlockConsumer<'a> = dyn FnMut(&[(u32, Value)]) -> bool + 'a;
+
 /// The published documents of one index, frozen when the view was taken: ids,
 /// deletions and `_source`, what a scroll pins without its postings. It shares
 /// them by COW, so taking it copies pointers (a thousand for 29 M documents)
@@ -9045,6 +9050,78 @@ impl AppState {
             .read()
             .expect("in-memory API state lock should not be poisoned");
         store.indices.get(index).map(InMemoryIndex::pin_documents)
+    }
+
+    /// Terms429 lot 3 (§6.2): stream the published documents in bounded
+    /// blocks from ONE pinned view, without retaining them. `ids`
+    /// restricts the walk to those internal ids (in the given order,
+    /// live ones only, as [`Self::matching_documents_with_internal_ids`]
+    /// would return them); `None` walks every live document in
+    /// `doc_id` order, as [`Self::scan_documents`] does. Only documents
+    /// satisfying `accept` reach `consume`, which decides whether the
+    /// walk continues (`false` stops it, e.g. on a consumer-recorded
+    /// error). The view is pinned once for the whole walk: a write
+    /// published meanwhile changes nothing here — no document is
+    /// missed, seen twice, or read in another version. Returns whether
+    /// the walk stopped early on a hydration-stage cancellation (the
+    /// blocks consumed so far are a prefix of the full walk, exactly
+    /// what the retaining readers' `take_while(continuing)` produced).
+    pub(crate) fn for_each_pinned_block(
+        &self,
+        index: &str,
+        ids: Option<&[u32]>,
+        block_size: usize,
+        accept: &dyn Fn(&Value) -> bool,
+        consume: &mut PinnedBlockConsumer<'_>,
+    ) -> bool {
+        self.ensure_terms_ready(index);
+        let Some(view) = self.pin_documents(index) else {
+            return false;
+        };
+        let layered = view.layered();
+        let candidates: Box<dyn Iterator<Item = u32> + '_> = match ids {
+            Some(ids) => Box::new(ids.iter().copied()),
+            None => {
+                Box::new((0..view.next_doc_id).filter(|&doc_id| layered.is_live_document(doc_id)))
+            }
+        };
+        let block_size = block_size.max(1);
+        let mut continuing = Stage::Hydration.continuing();
+        let mut stopped_early = false;
+        let mut stopped_by_consumer = false;
+        let mut block: Vec<(u32, Value)> = Vec::with_capacity(block_size);
+        for doc_id in candidates {
+            if !continuing(&doc_id) {
+                stopped_early = true;
+                break;
+            }
+            if ids.is_some() && !layered.is_live_document(doc_id) {
+                continue;
+            }
+            let Some(blob) = layered.blob_for_doc_id(doc_id) else {
+                continue;
+            };
+            #[cfg(test)]
+            if ids.is_none() {
+                SCANNED_DOCUMENTS.with(|scanned| scanned.set(scanned.get() + 1));
+            }
+            let source = parse_source_blob(&blob, &view.sources);
+            if !accept(&source) {
+                continue;
+            }
+            block.push((doc_id, source));
+            if block.len() >= block_size {
+                if !consume(&block) {
+                    stopped_by_consumer = true;
+                    break;
+                }
+                block.clear();
+            }
+        }
+        if !stopped_early && !stopped_by_consumer && !block.is_empty() {
+            consume(&block);
+        }
+        stopped_early
     }
 
     /// Number of published documents in every posting list of `terms`.
