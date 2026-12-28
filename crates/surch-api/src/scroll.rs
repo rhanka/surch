@@ -108,6 +108,16 @@ struct Registry {
     // Only published IDs are clearable. None marks a checked-out page.
     opening: usize,
     entries: HashMap<String, Option<ScrollContext>>,
+    // Explicit-clear tombstones (fix3 P1): `clear()` records the
+    // clear sequence per targeted id, and for `_all`. Expiry purges
+    // in `live()` never touch these, so a rollback can tell an
+    // expired successor (restore the original) from an explicit
+    // clear of the old id, the successor, or `_all` (never restore).
+    // One entry per explicitly cleared id; scroll ids are random
+    // and clears are rare next to publications.
+    clear_seq: u64,
+    clear_all_seq: u64,
+    cleared: HashMap<String, u64>,
     persistent: Option<usize>,
     transient: Option<usize>,
     persistent_bytes: Option<u64>,
@@ -294,14 +304,30 @@ impl ScrollPage<'_> {
             let successor = id.clone();
             let old_id = self.id.clone();
             let original = self.original.clone();
+            let clear_seq = registry.clear_seq;
             deferred.defer_rollback(Box::new(move || {
                 let mut registry = shared.lock();
-                // Restore only if the successor is still published: a
-                // concurrent clear that removed it wins, and the
-                // original must not be resurrected under the old id.
-                if registry.entries.remove(&successor).is_some() {
+                registry.entries.remove(&successor);
+                // An explicit clear of the old id, of the successor,
+                // or `_all` after this publication wins: the original
+                // must not be resurrected. Mere expiry of the
+                // successor (purged by `live()`/reaper, tombstone-free)
+                // also leaves the successor absent here, but restores
+                // the original at its untouched expiry.
+                let explicitly_cleared = registry.clear_all_seq > clear_seq
+                    || old_id.as_ref().is_some_and(|id| {
+                        registry.cleared.get(id).is_some_and(|seq| *seq > clear_seq)
+                    })
+                    || registry
+                        .cleared
+                        .get(&successor)
+                        .is_some_and(|seq| *seq > clear_seq);
+                if !explicitly_cleared {
                     if let (Some(old_id), Some(original)) = (old_id, original) {
-                        registry.entries.insert(old_id, Some(original));
+                        registry
+                            .entries
+                            .entry(old_id)
+                            .or_insert(Some(original));
                     }
                 }
                 drop(registry);
@@ -445,6 +471,15 @@ impl ScrollTable {
 
     pub(crate) fn clear(&self, ids: &[&str]) -> usize {
         let mut registry = self.shared.live();
+        registry.clear_seq += 1;
+        let seq = registry.clear_seq;
+        if ids == ["_all"] {
+            registry.clear_all_seq = seq;
+        } else {
+            for id in ids {
+                registry.cleared.insert((*id).to_owned(), seq);
+            }
+        }
         let removed: Vec<_> = if ids == ["_all"] {
             registry
                 .entries
