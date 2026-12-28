@@ -11163,6 +11163,11 @@ impl AppState {
     /// write guard as it would in production.
     #[cfg(test)]
     fn run_terms_ready_transition_for_test(&self, index: &str) {
+        let op = TERMS_READY_TRANSITION_OPS.with(|cell| cell.borrow_mut().pop_front());
+        if let Some(op) = op {
+            op(self);
+            return;
+        }
         let Some(id) = TERMS_READY_TRANSITION.with(|cell| cell.borrow_mut().pop_front()) else {
             return;
         };
@@ -12761,6 +12766,10 @@ pub(crate) fn take_fuzzy_expansions_for_test() -> u64 {
     FUZZY_EXPANSIONS.with(|cell| cell.replace(0))
 }
 
+/// One armed whole-transition of the materialise/read window (test only).
+#[cfg(test)]
+type TermsReadyTransitionOp = Box<dyn FnOnce(&AppState)>;
+
 #[cfg(test)]
 thread_local! {
     /// PR #29 re-review (P1-4, test only): the next exact-prefix term
@@ -12787,6 +12796,11 @@ thread_local! {
     /// guard, one per materialise/read round — the exact window
     /// [`AppState::with_materialized_terms_reader`] closes. Empty disarms.
     static TERMS_READY_TRANSITION: RefCell<VecDeque<String>> = const { RefCell::new(VecDeque::new()) };
+    /// Lot 2a terms429 (test only): whole transitions (e.g. an index
+    /// replacement reusing the same ids) landing in the same window, one
+    /// per materialise/read round. Drained before the delete queue.
+    static TERMS_READY_TRANSITION_OPS: RefCell<VecDeque<TermsReadyTransitionOp>> =
+        const { RefCell::new(VecDeque::new()) };
 }
 
 /// Test hook: let a delete of each id land between the materialisation and
@@ -12801,6 +12815,14 @@ pub(crate) fn arm_terms_ready_transitions_for_test(ids: &[&str]) {
         cell.borrow_mut()
             .extend(ids.iter().map(|id| (*id).to_owned()))
     });
+}
+
+/// Test hook: land a whole transition (index replacement, ...) in the
+/// same materialise/read window, one per round. Drained before the
+/// delete ids of [`arm_terms_ready_transitions_for_test`].
+#[cfg(test)]
+pub(crate) fn arm_terms_ready_transition_op_for_test(op: impl FnOnce(&AppState) + 'static) {
+    TERMS_READY_TRANSITION_OPS.with(|cell| cell.borrow_mut().push_back(Box::new(op)));
 }
 
 /// Test hook: make the next checked term postings read on this thread fail.
