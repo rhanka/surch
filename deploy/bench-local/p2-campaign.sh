@@ -12,9 +12,9 @@ ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 FAIR_AB="${FAIR_AB:-$ROOT_DIR/deploy/bench-local/fair-ab.sh}"
 PAIR_REPORT="${PAIR_REPORT:-$ROOT_DIR/deploy/bench-local/p2-report.sh}"
 GATE_REPORT="${GATE_REPORT:-$ROOT_DIR/deploy/bench-local/p2-gate.sh}"
-P3_A_SHA="4af08c76161a4f004fd0683fc930f369e808e2de"
-P3_B_SHA="3036a3566a9e92faf6a50c13080d1ba913e16803"
-P3_C_SHA="9c4257d134374a30528c368720ba98a7d5451835"
+P3_A_SHA="78b872f13dd1ccca32ca498996edc02cbbda2420"
+P3_B_SHA="a0cb7dc8658652a2c7ec1db6311b75e14b8d23b8"
+P3_C_SHA="8e66795922fe2eb52dd0c151f3545649fc6d7ba2"
 P3_PROTOCOL_VERSION="p2-segmented-postings-v4-termes-analyses"
 # Les trois variantes sont celles du protocole pré-engagé. Une surcharge qui
 # change un SHA est un autre protocole, donc un refus plutôt qu'un replay
