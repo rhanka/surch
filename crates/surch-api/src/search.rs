@@ -3827,6 +3827,26 @@ fn run_search_paths(
         }
     }
 
+    // Terms429 lot 3 (§6): `size: 0` terms/cardinality shapes the
+    // doc-values path declined are counted by the streaming collector
+    // over the general path's candidate resolution — same matched set,
+    // same keys, same F17 validation, but no `_source` retention. The
+    // gate admits only that perimeter; everything else keeps the
+    // historical general path below untouched.
+    if streaming_terms_gate(state, indices, request) {
+        search_phases::enter_path(SearchPath::General);
+        search_phases::served(SearchPath::General);
+        return run_streaming_terms_aggs(
+            state,
+            indices,
+            request,
+            constant_score,
+            scoring_enabled,
+            started_at,
+            resolved_candidates.take(),
+        );
+    }
+
     // A12.1: when aggregations are requested we must walk every matched
     // document (not just the top-K window) so the bucket counts cover
     // the full match set. Skip the top-K shortcut in that case.
@@ -4274,6 +4294,491 @@ fn collect_matched_subfield_projections(
     )
 }
 
+/// Terms429 lot 3 (§6): documents held at once by the streaming
+/// collector — one bounded block of parsed `_source` trees, freed
+/// before the next block is read (§6.2 initial block).
+const STREAMING_TERMS_BLOCK_SIZE: usize = 256;
+
+/// Terms429 lot 3 gate: the exact perimeter in which the general path
+/// can be replaced by the streaming collector without changing the
+/// response. Single index, no hits (`size: 0`), default `_score`
+/// sort, no highlight, only `terms` / `cardinality` aggregations, and
+/// every dotted aggregated field a declared doc-values sub-field (so
+/// its keys are recomputed from `_source` by
+/// [`document_keys_from`]'s `distinct_subfield_values` branch exactly
+/// as on the general path — a dotted field without that proof keeps
+/// the historical path, §6.5). Everything else declines here, before
+/// any candidate is consumed, and keeps today's behaviour.
+fn streaming_terms_gate(state: &AppState, indices: &[String], request: &SearchRequest) -> bool {
+    if streaming_terms_disabled()
+        || indices.len() != 1
+        || request.size != Some(0)
+        || !is_default_score_sort(&request.sort)
+        || request.highlight.is_some()
+        || request.aggs.is_empty()
+    {
+        return false;
+    }
+    let mut dotted_fields: Vec<&str> = Vec::new();
+    for (_, spec) in &request.aggs {
+        match spec {
+            AggSpec::Terms { field, .. } | AggSpec::Cardinality { field } => {
+                if field.contains('.') {
+                    dotted_fields.push(field.as_str());
+                }
+            }
+            AggSpec::DateHistogram { .. } | AggSpec::Composite { .. } => return false,
+        }
+    }
+    if dotted_fields.is_empty() {
+        return true;
+    }
+    let Some(mapping) = state.index_mapping(&indices[0]) else {
+        return false;
+    };
+    dotted_fields
+        .iter()
+        .all(|field| mapping.doc_values_subfield(field).is_some())
+}
+
+/// Per-aggregation state of the streaming collector: the same counts
+/// the general path builds over its retained documents, plus the
+/// winning score per `terms` key (see [`StreamingTermsCollector`]).
+enum StreamingAggKind {
+    Terms {
+        size: usize,
+        counts: BTreeMap<TermsKey, (Value, u64, f64)>,
+    },
+    Cardinality {
+        distinct: BTreeSet<TermsKey>,
+    },
+}
+
+struct StreamingAgg<'a> {
+    view: FieldValueView<'a>,
+    kind: StreamingAggKind,
+}
+
+/// The streaming collector (terms429 lot 3, §6): counts `terms` /
+/// `cardinality` keys over the matched documents one bounded block at
+/// a time, freeing each document's `_source` tree before the next.
+/// Retained across the walk: the per-key counts (the response itself),
+/// the kept total / max score, and — only when a dotted aggregated
+/// field exists — the kept internal ids capped at the small-set gate
+/// (the selective F17 validation below needs them only at or below
+/// [`SMALL_MATCHED_SET_MAX`], §6.5). The candidate ids themselves stay
+/// with the caller: that O(ids) residue is the honest bound of §6.6.
+struct StreamingTermsCollector<'a> {
+    state: &'a AppState,
+    index: &'a str,
+    query: Option<&'a SearchQuery>,
+    prepared_prefixes: Option<&'a PreparedExactPrefixes>,
+    snapshot: Option<ScoringPostingsSnapshot>,
+    constant_score: Option<f64>,
+    scoring_enabled: bool,
+    /// Whether the historical order feeding the aggregations is the
+    /// `_score`-descending stable sort (empty sort with scoring, or an
+    /// explicit `_score desc` clause): the first representative of a
+    /// key in that order — highest score, earliest position on ties —
+    /// is the bucket key the general path emits (§6.4).
+    score_order_desc: bool,
+    min_score: Option<f64>,
+    mapping: Option<&'a IndexMapping>,
+    aggs: Vec<StreamingAgg<'a>>,
+    /// Documents scored (before `min_score`), for the general path's
+    /// `surch_dbg_general_matched` histogram, recorded pre-filter.
+    seen: u64,
+    total: u64,
+    max_score: Option<f64>,
+    kept_ids: Vec<u32>,
+    collect_kept_ids: bool,
+    error: Option<OpenSearchError>,
+}
+
+impl StreamingTermsCollector<'_> {
+    /// Score and count one pinned block. Returns `false` when scoring
+    /// failed (the error is recorded and the walk stops): a failed
+    /// scoring read is the typed 500 / cancellation cause, never a
+    /// partial count presented as complete.
+    fn consume(&mut self, block: &[(u32, Value)]) -> bool {
+        let scores = match streaming_block_scores(
+            self.state,
+            self.index,
+            self.query,
+            self.prepared_prefixes,
+            self.snapshot,
+            block,
+        ) {
+            Ok(scores) => scores,
+            Err(error) => {
+                self.error = Some(error);
+                return false;
+            }
+        };
+        for ((doc_id, source), score) in block.iter().zip(scores) {
+            self.seen += 1;
+            let effective = self.constant_score.unwrap_or(score);
+            if let Some(min) = self.min_score {
+                if below_min_score(effective, min) {
+                    continue;
+                }
+            }
+            self.total += 1;
+            if self.scoring_enabled {
+                self.max_score = Some(match self.max_score {
+                    None => effective,
+                    Some(current) if effective > current => effective,
+                    Some(current) => current,
+                });
+            }
+            if self.collect_kept_ids && self.kept_ids.len() <= SMALL_MATCHED_SET_MAX as usize {
+                self.kept_ids.push(*doc_id);
+            }
+            for agg in &mut self.aggs {
+                let keys = document_keys_from(source, "", self.mapping, &agg.view);
+                match &mut agg.kind {
+                    StreamingAggKind::Terms { counts, .. } => {
+                        for (key, value) in keys {
+                            match counts.get_mut(&key) {
+                                Some(entry) => {
+                                    entry.1 += 1;
+                                    if self.score_order_desc
+                                        && effective.partial_cmp(&entry.2)
+                                            == Some(std::cmp::Ordering::Greater)
+                                    {
+                                        entry.0 = value;
+                                        entry.2 = effective;
+                                    }
+                                }
+                                None => {
+                                    counts.insert(key, (value, 1, effective));
+                                }
+                            }
+                        }
+                    }
+                    StreamingAggKind::Cardinality { distinct } => {
+                        distinct.extend(keys.into_keys());
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Score one pinned block exactly as `score_documents` scores the
+/// whole matched set on its known-ids branch: a FRESH
+/// [`SearchScoringContext`] per block (the fuzzy/disk batch state is
+/// never carried across blocks — §6.3's reset contract), the batch
+/// announced over this block's ascending ids, then per-document
+/// scoring with the document's own `_source`.
+fn streaming_block_scores(
+    state: &AppState,
+    index: &str,
+    query: Option<&SearchQuery>,
+    prepared_prefixes: Option<&PreparedExactPrefixes>,
+    snapshot: Option<ScoringPostingsSnapshot>,
+    block: &[(u32, Value)],
+) -> Result<Vec<f64>, OpenSearchError> {
+    let Some(query) = query else {
+        return Ok(vec![1.0; block.len()]);
+    };
+    state.with_search_reader(index, |reader| -> Result<Vec<f64>, OpenSearchError> {
+        let Some(reader) = reader else {
+            return Ok(vec![1.0; block.len()]);
+        };
+        let mut context = SearchScoringContext::new_prepared(
+            &reader,
+            query,
+            None,
+            prepared_prefixes,
+            snapshot.is_some_and(|before| reader.scoring_postings_snapshot() == Some(before)),
+        )?;
+        let ids: Vec<u32> = block.iter().map(|(id, _)| *id).collect();
+        context.prepare_batch(query, &ids);
+        block
+            .iter()
+            .enumerate()
+            .map(|(slot, (id, source))| {
+                context.set_batch_slot(&ids, slot)?;
+                score_for_query(query, *id, &context, Some(source))
+            })
+            .collect()
+    })
+}
+
+/// Terms429 lot 3 F17 inheritance (§5, §6.5): after counting, validate
+/// the stored columns of the dotted aggregated fields exactly as the
+/// general path's [`collect_matched_subfield_projections`] does —
+/// above the small-set gate the disposable probe over EVERY segment
+/// declaring the column (decision D3), at or below it the selective
+/// streaming read over the kept ids. No kept document: no column is
+/// read. A cancellation keeps its own cause; an unreadable column is
+/// the same typed 500, and the counted buckets are discarded with it.
+fn validate_streaming_subfields(
+    state: &AppState,
+    index: &str,
+    request: &SearchRequest,
+    kept: u64,
+    kept_ids: &[u32],
+) -> Result<(), OpenSearchError> {
+    if kept == 0 {
+        return Ok(());
+    }
+    let dotted: BTreeSet<&str> = request
+        .aggs
+        .iter()
+        .filter_map(|(_, spec)| match spec {
+            AggSpec::Terms { field, .. } | AggSpec::Cardinality { field }
+                if field.contains('.') =>
+            {
+                Some(field.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    if dotted.is_empty() {
+        return Ok(());
+    }
+    state.with_search_reader(index, |reader| -> Result<(), OpenSearchError> {
+        let Some(reader) = reader else {
+            return Ok(());
+        };
+        let stored: Vec<&str> = dotted
+            .iter()
+            .copied()
+            .filter(|path| reader.has_subfield_column(path))
+            .collect();
+        if stored.is_empty() {
+            return Ok(());
+        }
+        if kept > SMALL_MATCHED_SET_MAX {
+            for path in &stored {
+                reader
+                    .validate_subfield_column(path)
+                    .map_err(|error| match error {
+                        ColumnWalkError::Read(error) => keyword_column_error(index, &error),
+                        ColumnWalkError::Cancelled(cause) => cause.into(),
+                    })?;
+            }
+        } else {
+            #[cfg(test)]
+            if let Some(hook) = &state.before_subfield_streaming_for_test {
+                hook();
+            }
+            let mut ids: Vec<u32> = kept_ids.to_vec();
+            ids.sort_unstable();
+            ids.dedup();
+            for path in &stored {
+                reader
+                    .for_each_subfield_value_streaming(path, &ids, |_, _| {})
+                    .map_err(|error| keyword_column_error(index, &error))?;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Terms429 lot 3 (§6): serve a `size: 0` `terms` / `cardinality`
+/// request the doc-values path declined, over the general path's own
+/// candidate resolution (mirroring
+/// [`match_documents_for_index_reusing`] arm by arm: root `term`,
+/// whole-index shapes, exact/inexact postings candidates with the
+/// `_source` re-check, and the full-scan fallback) — but streaming
+/// the pinned documents in bounded blocks instead of retaining every
+/// `_source` tree until the aggregations run. Scoring (`min_score`
+/// included), key extraction, totals and the F17 column validation
+/// are the general path's; only the retention changes. The caller
+/// (the gate) has already admitted the perimeter, so every arm here
+/// either serves or propagates its error — nothing declines halfway.
+fn run_streaming_terms_aggs(
+    state: &AppState,
+    indices: &[String],
+    request: &SearchRequest,
+    constant_score: Option<f64>,
+    scoring_enabled: bool,
+    started_at: Instant,
+    resolved_candidates: Option<ResolvedCandidates>,
+) -> Result<SearchResponse, OpenSearchError> {
+    let index = indices[0].as_str();
+    let query = request.query.as_ref();
+    metrics::counter!("surch_dbg_general_path_total").increment(1);
+    let t_general = std::time::Instant::now();
+    // The verification mapping of `match_documents_for_index_reusing`.
+    let mapping_default = state.index_mapping(index).unwrap_or_default();
+    let mapping_opt = state.index_mapping(index);
+
+    // Candidate plan, arm by arm as in `match_documents_for_index_reusing`:
+    // `ids = None` walks the whole pinned view (match_all / no query /
+    // full-scan fallback); verification expansions are owned clones of
+    // the candidate context's prepared fuzzy expansions.
+    let mut snapshot: Option<ScoringPostingsSnapshot> = None;
+    let mut prepared: Option<PreparedExactPrefixes> = None;
+    let mut ids: Option<Vec<u32>> = None;
+    let mut filter_expansions: Option<PreparedFuzzyExpansions> = None;
+    match query {
+        None => {}
+        Some(SearchQuery::Term { field, value }) => {
+            snapshot = state.scoring_postings_snapshot(index);
+            ids = Some(
+                state
+                    .documents_for_term_internal_checked(index, field, value)
+                    .map_err(|error| term_read_error(index, field, value, error))?,
+            );
+        }
+        Some(q) if matches_every_document(q) => {}
+        Some(q) => {
+            let ctx = CandidateCtx::new(state, index);
+            let (candidates, prepared_prefixes) = match resolved_candidates {
+                Some((candidates, prepared)) => (Some(candidates), Some(prepared)),
+                None => {
+                    let before_recall = state.scoring_postings_snapshot(index);
+                    let candidates = posting_candidates(&ctx, q, None)?;
+                    if candidates
+                        .as_ref()
+                        .is_some_and(|candidates| candidates.exact)
+                    {
+                        snapshot = before_recall;
+                    }
+                    (candidates, Some(ctx.exact_prefix_terms.borrow().clone()))
+                }
+            };
+            prepared = prepared_prefixes;
+            match candidates {
+                Some(candidates) => {
+                    let candidate_ids = candidates.ids;
+                    if !(candidates.exact || candidate_ids.is_empty()) {
+                        filter_expansions = Some(ctx.fuzzy_expansions_for_verification(q)?.clone());
+                    }
+                    ids = Some(candidate_ids);
+                }
+                None => {
+                    metrics::counter!(
+                        "surch_dbg_full_scan_fallback_total",
+                        "query_type" => query_kind(q),
+                    )
+                    .increment(1);
+                    #[cfg(test)]
+                    FULL_SCAN_FALLBACKS.with(|count| count.set(count.get().saturating_add(1)));
+                    filter_expansions = Some(ctx.fuzzy_expansions_for_verification(q)?.clone());
+                }
+            }
+        }
+    }
+
+    let no_projections = SubfieldProjections::default();
+    let has_dotted = request.aggs.iter().any(|(_, spec)| {
+        matches!(
+            spec,
+            AggSpec::Terms { field, .. } | AggSpec::Cardinality { field }
+            if field.contains('.')
+        )
+    });
+    // The gate admits only the default sort: empty (the `_score` sort
+    // applies only when scoring is enabled) or explicit `_score desc`.
+    let score_order_desc = if request.sort.is_empty() {
+        scoring_enabled
+    } else {
+        true
+    };
+    let mut collector = StreamingTermsCollector {
+        state,
+        index,
+        query,
+        prepared_prefixes: prepared.as_ref(),
+        snapshot,
+        constant_score,
+        scoring_enabled,
+        score_order_desc,
+        min_score: if scoring_enabled {
+            request.min_score
+        } else {
+            None
+        },
+        mapping: mapping_opt.as_ref(),
+        aggs: request
+            .aggs
+            .iter()
+            .map(|(_, spec)| match spec {
+                AggSpec::Terms { field, size } => StreamingAgg {
+                    view: FieldValueView::new(field, mapping_opt.as_ref(), &no_projections),
+                    kind: StreamingAggKind::Terms {
+                        size: *size,
+                        counts: BTreeMap::new(),
+                    },
+                },
+                AggSpec::Cardinality { field } => StreamingAgg {
+                    view: FieldValueView::new(field, mapping_opt.as_ref(), &no_projections),
+                    kind: StreamingAggKind::Cardinality {
+                        distinct: BTreeSet::new(),
+                    },
+                },
+                // The gate admitted only Terms / Cardinality.
+                AggSpec::DateHistogram { .. } | AggSpec::Composite { .. } => {
+                    unreachable!("streaming_terms_gate admits only terms/cardinality aggregations")
+                }
+            })
+            .collect(),
+        seen: 0,
+        total: 0,
+        max_score: None,
+        kept_ids: Vec::new(),
+        collect_kept_ids: has_dotted,
+        error: None,
+    };
+    let accept = |source: &Value| -> bool {
+        match (&filter_expansions, query) {
+            (Some(expansions), Some(q)) => {
+                query_matches_with_expansions(q, source, &mapping_default, Some(expansions))
+            }
+            _ => true,
+        }
+    };
+    let stopped_early = state.for_each_pinned_block(
+        index,
+        ids.as_deref(),
+        STREAMING_TERMS_BLOCK_SIZE,
+        &accept,
+        &mut |block| collector.consume(block),
+    );
+    if let Some(error) = collector.error.take() {
+        return Err(error);
+    }
+    metrics::histogram!("surch_dbg_general_match_us")
+        .record(t_general.elapsed().as_micros() as f64);
+    metrics::histogram!("surch_dbg_general_matched").record(collector.seen as f64);
+    if !stopped_early {
+        validate_streaming_subfields(state, index, request, collector.total, &collector.kept_ids)?;
+        record_streaming_terms_served();
+    }
+    let total = collector.total;
+    let max_score = collector.max_score;
+    let mut results: Vec<(String, AggResult)> = Vec::with_capacity(request.aggs.len());
+    for ((name, _), agg) in request.aggs.iter().zip(collector.aggs) {
+        let result = match agg.kind {
+            StreamingAggKind::Terms { size, counts } => finish_terms_aggregation(
+                counts
+                    .into_iter()
+                    .map(|(key, (value, count, _))| (key, (value, count)))
+                    .collect(),
+                size,
+            ),
+            StreamingAggKind::Cardinality { distinct } => AggResult::Value {
+                value: Value::from(distinct.len() as u64),
+            },
+        };
+        results.push((name.clone(), result));
+    }
+    let mut response = build_search_response_with_total(
+        Vec::new(),
+        resolve_total_hits(total, request.track_total_hits.as_ref()),
+        started_at.elapsed().as_millis() as u64,
+    );
+    response.hits.max_score = max_score;
+    response.aggregations = Some(AggregationResults(results));
+    Ok(response)
+}
+
 /// A12.1+A12.2+A12.3+A12.4: dispatch every declared aggregation against
 /// the post-filter matched-document set. Returns `None` when no aggs
 /// are declared so the response stays shape-compatible with zero-agg
@@ -4395,10 +4900,18 @@ impl<'a> FieldValueView<'a> {
     /// The document's value for the field, as ES doc values expose it for
     /// keyword fields (normalised), else the `_source` JSON value.
     fn value(&self, scored: &ScoredDocument) -> Option<Value> {
+        self.value_from(&scored.doc.source, &scored.doc.id)
+    }
+
+    /// [`Self::value`] over a bare `(source, public id)` pair, for the
+    /// streaming collector (terms429 lot 3), whose documents never
+    /// become [`ScoredDocument`]s. The public id is consulted only for
+    /// a stored sub-field projection lookup.
+    fn value_from(&self, source: &Value, public_id: &str) -> Option<Value> {
         if self.projections.is_stored_subfield(self.field) {
-            return self.projections.value(self.field, &scored.doc.id);
+            return self.projections.value(self.field, public_id);
         }
-        let raw = lookup_sort_value(&scored.doc.source, self.field)?;
+        let raw = lookup_sort_value(source, self.field)?;
         let kept;
         let raw = match self.ignore_above {
             Some(limit) => {
@@ -4489,9 +5002,29 @@ fn document_keys(
 ) -> BTreeMap<TermsKey, Value> {
     let index = scored.doc.index.as_str();
     let view = views.get(index).unwrap_or(unmapped);
-    if let Some(values) = mappings
-        .get(index)
-        .and_then(|mapping| distinct_subfield_values(&scored.doc.source, view.field, mapping))
+    document_keys_from(
+        &scored.doc.source,
+        &scored.doc.id,
+        mappings.get(index),
+        view,
+    )
+}
+
+/// [`document_keys`] over a bare `(source, public id)` pair: the
+/// streaming collector (terms429 lot 3) feeds it one document at a
+/// time. The public id is consulted only through `view`'s stored
+/// sub-field projection, which the collector leaves empty (its gate
+/// admits only declared doc-values sub-fields, whose keys the
+/// `distinct_subfield_values` branch below recomputes from `_source`
+/// exactly as the general path does).
+fn document_keys_from(
+    source: &Value,
+    public_id: &str,
+    mapping: Option<&IndexMapping>,
+    view: &FieldValueView<'_>,
+) -> BTreeMap<TermsKey, Value> {
+    if let Some(values) =
+        mapping.and_then(|mapping| distinct_subfield_values(source, view.field, mapping))
     {
         return values
             .into_iter()
@@ -4500,7 +5033,7 @@ fn document_keys(
     }
 
     let mut keys = BTreeMap::new();
-    if let Some(value) = view.value(scored) {
+    if let Some(value) = view.value_from(source, public_id) {
         let items = match &value {
             Value::Array(items) => items.as_slice(),
             other => std::slice::from_ref(other),
@@ -6179,6 +6712,43 @@ pub(crate) fn set_exact_bool_topk_disabled_for_test(disabled: bool) {
 #[cfg(test)]
 pub(crate) fn take_exact_bool_topk_served_for_test() -> u64 {
     EXACT_BOOL_TOPK_SERVED.with(|cell| cell.replace(0))
+}
+
+// Terms429 lot 3: test switches of the streaming general `terms` /
+// `cardinality` collector (`run_streaming_terms_aggs`): disable it
+// (historical general path as parity reference) and count the
+// requests it served (a completed, non-cancelled collection).
+#[cfg(test)]
+thread_local! {
+    static STREAMING_TERMS_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static STREAMING_TERMS_SERVED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_streaming_terms_disabled_for_test(disabled: bool) {
+    STREAMING_TERMS_DISABLED.with(|cell| cell.set(disabled));
+}
+
+#[cfg(test)]
+pub(crate) fn take_streaming_terms_served_for_test() -> u64 {
+    STREAMING_TERMS_SERVED.with(|cell| cell.replace(0))
+}
+
+fn streaming_terms_disabled() -> bool {
+    #[cfg(test)]
+    {
+        STREAMING_TERMS_DISABLED.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+fn record_streaming_terms_served() {
+    metrics::counter!("surch_aggs_streaming_terms_total").increment(1);
+    #[cfg(test)]
+    STREAMING_TERMS_SERVED.with(|cell| cell.set(cell.get() + 1));
 }
 
 #[cfg(test)]
