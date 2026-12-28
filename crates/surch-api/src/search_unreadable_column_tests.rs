@@ -378,6 +378,108 @@ fn expired_timeout_partial_total() {
     assert_eq!(answer["aggregations"], aggregations, "{answer}");
 }
 
+/// Lot 1 terms429 (§5.3) : cancel at the first Aggregation poll that
+/// follows the first whole-column read of the GENERAL path's disposable
+/// validation probe (matched set above 2 048, so the probe runs). The
+/// general body is the historical-D3 form (sorted hits + aggs).
+fn cancel_general_after_first_read(
+    state: &AppState,
+    cause: CancelCause,
+) -> (Result<SearchResponse, OpenSearchError>, u64, bool) {
+    let body = search_body(Form::General).to_string();
+    let request = parse_search_request(&body).expect("valid request");
+    let indices = [INDEX.to_owned()];
+    let context = ExecutionContext::cancellable();
+    let token = context.clone();
+    let reads = Rc::new(Cell::new(0));
+    let seen = Rc::clone(&reads);
+    take_work();
+    let result = test_checkpoints::observe(
+        move |stage, _| {
+            if stage == Stage::Aggregation {
+                seen.set(seen.get() + take_subfield_whole_column_reads_for_test());
+                if seen.get() > 0 {
+                    token.cancel(cause);
+                }
+            }
+        },
+        || run_search_with_context(state, &indices, &request, Some(&context)),
+    );
+    let cancelled = context.is_cancelled();
+    let after = take_subfield_whole_column_reads_for_test();
+    (result, reads.get() + after, cancelled)
+}
+
+/// §5.3 precedence, proved against the unreadable column behind the
+/// cancellation point: the validation walk stops at the checkpoint
+/// after the first segment (1 whole column read) and the terminal
+/// cause is the cancellation, not the 500 of the last segment. Before
+/// the lot-1 checkpoints the probe read on to the truncated segment
+/// and answered 500 without ever observing the cancellation.
+#[test]
+fn cancelled_validation_stops_before_unreadable_segment() {
+    let index = DiskIndex::new(THREE_SEGMENTS);
+    healthy_answer(&index.state, &search_body(Form::General), [0, 0, 6]);
+    index.truncate_columns(2);
+    let (result, reads, cancelled) =
+        cancel_general_after_first_read(&index.state, CancelCause::ClientDisconnected);
+    assert!(
+        cancelled,
+        "a poll after the first read must observe the cancel"
+    );
+    assert!(
+        result.is_err(),
+        "a cancelled search has no answer: {result:?}"
+    );
+    assert_eq!(reads, 1, "whole columns read by the cancelled validation");
+}
+
+/// Same stop, query-timeout cause: `run_search_with_context` arbitrates
+/// to the partial answer (§5.3), never the 500 behind the checkpoint.
+#[test]
+fn timeout_during_general_validation_is_partial_not_500() {
+    let index = DiskIndex::new(THREE_SEGMENTS);
+    healthy_answer(&index.state, &search_body(Form::General), [0, 0, 6]);
+    index.truncate_columns(2);
+    let (result, reads, cancelled) =
+        cancel_general_after_first_read(&index.state, CancelCause::QueryTimeout);
+    assert!(cancelled);
+    assert_eq!(reads, 1, "whole columns read by the timed-out validation");
+    let response = result.expect("an expired timeout is a partial answer");
+    let answer = serde_json::to_value(&response).expect("json");
+    assert_eq!(answer["timed_out"], true, "{answer}");
+    let total = json!({"value": 0, "relation": "gte"});
+    assert_eq!(answer["hits"]["total"], total, "{answer}");
+    assert_eq!(
+        answer["aggregations"]["distinct_nom"],
+        json!({"value": 0}),
+        "{answer}"
+    );
+}
+
+/// Opposite precedence pin (unchanged by lot 1): when the unreadable
+/// segment is read before any checkpoint can observe a cancellation,
+/// the 500 still wins and the context was never cancelled.
+#[test]
+fn unreadable_first_segment_still_500_before_any_cancel() {
+    let index = DiskIndex::new(ONE_SEGMENT);
+    healthy_answer(&index.state, &search_body(Form::General), [0, 0, 2]);
+    index.truncate_columns(0);
+    let (result, _reads, cancelled) =
+        cancel_general_after_first_read(&index.state, CancelCause::ClientDisconnected);
+    assert!(!cancelled, "no poll follows the first (failing) read");
+    let error = result.expect_err("the unreadable column fails the search");
+    assert_eq!(error.status, 500, "{error:?}");
+    assert_eq!(error.error.error_type, QUERY_FAILURE, "{error:?}");
+    let caused_by = &error
+        .error
+        .details
+        .as_deref()
+        .expect("shard failure details")
+        .caused_by;
+    assert_eq!(caused_by["reason"], UNREADABLE, "{error:?}");
+}
+
 /// Decision D3: the general path reads every segment, so it fails even when
 /// the unreadable one holds no matched document.
 #[tokio::test]

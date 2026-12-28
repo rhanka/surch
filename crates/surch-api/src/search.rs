@@ -30,8 +30,9 @@ use crate::{
     search_executor::{execute, Endpoint},
     state::{
         distinct_subfield_values, intersect_prefix, prefix_in_window, prefix_is_exact,
-        sorted_intersection, AppState, DocValueKind, FieldScoringStats, FuzzyTokenExpansion,
-        IndexReader, ScoringPostingsSnapshot, StoredDocument, TermScoringView, UnionScratch,
+        sorted_intersection, AppState, ColumnWalkError, DocValueKind, FieldScoringStats,
+        FuzzyTokenExpansion, IndexReader, ScoringPostingsSnapshot, StoredDocument, TermScoringView,
+        UnionScratch,
     },
     topn::TopN,
     OpenSearchError,
@@ -4206,9 +4207,16 @@ fn collect_matched_subfield_projections(
             }
             if validate_unmatched_segments {
                 for path in &paths {
+                    // Terms429 lot 1 (§5.3): a cancellation observed by
+                    // the probe's checkpoints is not the column 500 —
+                    // it propagates as its own cause for
+                    // `run_search_with_context` to arbitrate.
                     reader
                         .validate_subfield_column(path)
-                        .map_err(|error| keyword_column_error(index, &error))?;
+                        .map_err(|error| match error {
+                            ColumnWalkError::Read(error) => keyword_column_error(index, &error),
+                            ColumnWalkError::Cancelled(cause) => cause.into(),
+                        })?;
                 }
             }
             // One pass over the whole matched set — no
