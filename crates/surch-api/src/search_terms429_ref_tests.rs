@@ -33,9 +33,10 @@ use super::doc_values_aggs::{
 };
 use super::l1c_tests::{build, serialized, Layout};
 use super::{
-    parse_search_request, run_search_checked, run_search_with_context,
-    set_streaming_terms_disabled_for_test, take_dbg_general_path_total_for_test,
-    take_full_scan_fallbacks_for_test, take_streaming_terms_served_for_test,
+    handle_scroll, handle_search, hash_search_body, parse_search_request, run_search_checked,
+    run_search_with_context, set_streaming_terms_disabled_for_test,
+    take_dbg_general_path_total_for_test, take_full_scan_fallbacks_for_test,
+    take_streaming_terms_served_for_test, DISK_SCORE_BATCHES,
 };
 use crate::state::{
     arm_terms_ready_transition_op_for_test, arm_terms_ready_transitions_for_test,
@@ -2014,30 +2015,44 @@ fn lot3_rereview_p1_cancel_during_selective_f17_is_not_served() {
 
 #[tokio::test]
 async fn lot3_rereview_p2_fuzzy_disk_tail_of_63() {
-    // Differentiel disque, queue de 63 : 575 matches = deux blocs de
-    // 256 puis un dernier bloc de 63 (< 64, le seuil du batch disque),
-    // `min_score` exactement sur le score observe. Couvre le retour
-    // au scoring sans batch sur la queue, en parite terms/cardinality.
+    // Re-revue2 P2: the previous differential held a single dictionary
+    // term (`beta`), so the fuzzy expansion produced ONE should term and
+    // the scorer never assigned a batch group (a group requires >= 2
+    // should terms): the disk batch path stayed unexercised. This
+    // fixture carries two dictionary terms within fuzziness 2 of
+    // `betta` (`beta` at distance 1, `beth` at distance 2), interleaved
+    // over 575 matches = two collector blocks of 256 then a tail of 63
+    // (< `FUZZY_BATCH_MIN_IDS` = 64). The streaming run must therefore
+    // fill exactly 2 disk batches and score the tail with the
+    // per-document scorer, at `min_score` exactly on the minimum score
+    // observed over the probe hits (every document survives).
     let docs: Vec<(String, Value)> = (0..575)
         .map(|i| {
             (
                 format!("d{i:04}"),
-                json!({"SEXE": "F", "COMMUNE_NAISSANCE": "Beta", "PRENOM": "Jean"}),
+                json!({
+                    "SEXE": "F",
+                    "COMMUNE_NAISSANCE": if i % 2 == 0 { "beta" } else { "beth" },
+                    "PRENOM": "Jean",
+                }),
             )
         })
         .collect();
     let state = build(Layout::DiskMultiSegment, &docs, &[]).await;
 
-    let fuzzy = json!({"fuzzy": {"COMMUNE_NAISSANCE": {"value": "betta", "fuzziness": 1}}});
-    let probe = json!({"size": 1, "query": fuzzy.clone()});
+    let fuzzy = json!({"fuzzy": {"COMMUNE_NAISSANCE": {"value": "betta", "fuzziness": 2}}});
+    let probe = json!({"size": 600, "query": fuzzy.clone()});
     let probe_request = parse_search_request(&probe.to_string()).expect("probe request");
     let probe_response =
         run_search_checked(&state, &["deces".to_owned()], &probe_request).expect("probe search");
     let probe_json: Value = serde_json::from_str(&serialized(probe_response)).expect("probe JSON");
-    let observed = probe_json["hits"]["hits"][0]["_score"]
-        .as_f64()
-        .expect("observed fuzzy score");
-    eprintln!("lot3 rereview P2 fuzzy63: observed fuzzy score = {observed}");
+    let hits = probe_json["hits"]["hits"].as_array().expect("probe hits");
+    assert_eq!(hits.len(), 575, "probe matches beta+beth: {probe_json}");
+    let observed = hits
+        .iter()
+        .map(|hit| hit["_score"].as_f64().expect("observed fuzzy score"))
+        .fold(f64::INFINITY, f64::min);
+    eprintln!("lot3 rereview2 P2 fuzzy63: observed min fuzzy score = {observed}");
 
     let body = json!({
         "size": 0, "track_total_hits": true, "min_score": observed,
@@ -2050,6 +2065,375 @@ async fn lot3_rereview_p2_fuzzy_disk_tail_of_63() {
             "distinct": {"cardinality": {"field": "COMMUNE_NAISSANCE.raw"}},
         },
     });
-    let (response, _, _) = assert_streaming_parity(&state, "deces", &body);
-    assert_terms(&response, 575, &[("beta", 575)]);
+    DISK_SCORE_BATCHES.set(0);
+    let (response, dv, streaming) = run_routes(&state, "deces", &body, false);
+    let batches = DISK_SCORE_BATCHES.get();
+    eprintln!("lot3 rereview2 P2 fuzzy63: disk batches on streaming run = {batches}");
+    assert_eq!(
+        (dv, streaming),
+        (0, 1),
+        "expected a streaming answer: {response}"
+    );
+    assert_eq!(
+        batches, 2,
+        "two full 256 blocks scored via the disk batch, the 63 tail via \
+         the per-document scorer: {response}"
+    );
+    assert_terms(&response, 575, &[("beta", 288), ("beth", 287)]);
+    let (general, dv_general, streaming_general) = run_routes(&state, "deces", &body, true);
+    assert_eq!((dv_general, streaming_general), (0, 0));
+    assert_parity(&response, &general);
+}
+
+// ---------------------------------------------------------------------
+// Re-revue2 Codex PR #113 (3 P1 + 1 P2 residuels sur 051ba03).
+// ---------------------------------------------------------------------
+
+#[test]
+fn lot3_rereview2_p1_pinned_general_fallback_after_three_stale_selections() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    fn publish(state: &AppState, ops: Vec<(&str, Value)>) {
+        let writes: Vec<DocumentWriteOperation> = ops
+            .into_iter()
+            .map(|(id, source)| DocumentWriteOperation::Index {
+                index: "fallback429".to_owned(),
+                id: id.to_owned(),
+                source,
+            })
+            .collect();
+        assert!(state
+            .apply_document_writes(writes)
+            .iter()
+            .all(|item| matches!(item, DocumentWriteResult::Applied { .. })));
+        state.refresh_index("fallback429").expect("publish refresh");
+    }
+
+    // Generations (query: pays=xx AND grp != never, agg code_kw):
+    //   G1 {a,b} --pin1--> G2 {a,c} --pin2--> G3 {a,c,d} --pin3--> G4 {a,c,d,e}
+    //   G4 --after candidate resolution--> G5 {a,c,d,f}
+    // The pin hook publishes before each of the three streaming pins, so
+    // every selection fingerprint is stale at its pin. The repli general
+    // must then answer ONE whole generation (G4 here, pinned before any
+    // resolution): on the pre-fix code it re-resolved candidates under
+    // G4, the after-resolution hook published G5, hydration by internal
+    // id under G5 with the _source re-check dropped `e` and missed `f`:
+    // {a,c,d}, a generation that never existed.
+    let mut state = AppState::default();
+    let properties = json!({
+        "pays": {"type": "keyword"},
+        "grp": {"type": "keyword"},
+        "code_kw": {"type": "keyword"},
+    });
+    let mapping = IndexMapping::from_properties_value(&properties).expect("mapping");
+    state.create_index("fallback429", Some(mapping), json!({}), Default::default());
+    publish(
+        &state,
+        vec![
+            ("a1", json!({"pays": "xx", "grp": "g1", "code_kw": "a"})),
+            ("b1", json!({"pays": "xx", "grp": "g1", "code_kw": "b"})),
+        ],
+    );
+    let body = terms_body(
+        json!({"bool": {
+            "must": [{"term": {"pays": "xx"}}],
+            "must_not": [{"term": {"grp": "never"}}],
+        }}),
+        "code_kw",
+    );
+    let pin_calls = Arc::new(AtomicUsize::new(0));
+    let pin_state = state.clone();
+    let pin_calls_hook = Arc::clone(&pin_calls);
+    state.before_streaming_pin_for_test = Some(Arc::new(move || {
+        match pin_calls_hook.fetch_add(1, Ordering::SeqCst) {
+            0 => publish(
+                &pin_state,
+                vec![
+                    ("b1", json!({"pays": "yy", "grp": "g1", "code_kw": "b"})),
+                    ("c1", json!({"pays": "xx", "grp": "g1", "code_kw": "c"})),
+                ],
+            ),
+            1 => publish(
+                &pin_state,
+                vec![("d1", json!({"pays": "xx", "grp": "g1", "code_kw": "d"}))],
+            ),
+            2 => publish(
+                &pin_state,
+                vec![("e1", json!({"pays": "xx", "grp": "g1", "code_kw": "e"}))],
+            ),
+            _ => {}
+        }
+    }));
+    let landed = Arc::new(AtomicBool::new(false));
+    let landed_hook = Arc::clone(&landed);
+    let resolve_state = state.clone();
+    state.after_candidate_resolution_for_test = Some(Arc::new(move || {
+        if !landed_hook.swap(true, Ordering::SeqCst) {
+            publish(
+                &resolve_state,
+                vec![
+                    ("e1", json!({"pays": "yy", "grp": "g1", "code_kw": "e"})),
+                    ("f1", json!({"pays": "xx", "grp": "g1", "code_kw": "f"})),
+                ],
+            );
+        }
+    }));
+
+    let request = parse_search_request(&body.to_string()).expect("valid request");
+    take_doc_values_aggs_served_for_test();
+    take_streaming_terms_served_for_test();
+    let result = run_search_checked(&state, &["fallback429".to_owned()], &request);
+    state.before_streaming_pin_for_test = None;
+    state.after_candidate_resolution_for_test = None;
+    let dv = take_doc_values_aggs_served_for_test() as usize;
+    let streaming = take_streaming_terms_served_for_test() as usize;
+    let streamed: Value =
+        serde_json::from_str(&serialized(result.expect("fallback search succeeds")))
+            .expect("search JSON");
+    eprintln!(
+        "lot3 rereview2 P1-1: pins={} landed_between_resolution_and_hydration={} \
+         dv={dv} streaming={streaming} streamed_total={} streamed_buckets={:?}",
+        pin_calls.load(Ordering::SeqCst),
+        landed.load(Ordering::SeqCst),
+        streamed["hits"]["total"]["value"],
+        buckets(&streamed),
+    );
+    assert_eq!(pin_calls.load(Ordering::SeqCst), 3, "three stale pins");
+    assert_eq!(
+        (dv, streaming),
+        (0, 0),
+        "the pinned general fallback is not a streaming serve: {streamed}"
+    );
+    assert_terms(&streamed, 4, &[("a", 1), ("c", 1), ("d", 1), ("e", 1)]);
+    let (general, _, _) = run_routes(&state, "fallback429", &body, true);
+    assert_terms(&general, 4, &[("a", 1), ("c", 1), ("d", 1), ("e", 1)]);
+    assert_parity(&streamed, &general);
+}
+
+fn scroll429_setup() -> (AppState, String) {
+    let state = AppState::default();
+    let properties = json!({
+        "pays": {"type": "keyword"},
+        "grp": {"type": "keyword"},
+        "code_kw": {"type": "keyword"},
+    });
+    let mapping = IndexMapping::from_properties_value(&properties).expect("mapping");
+    state.create_index("scroll429", Some(mapping), json!({}), Default::default());
+    let writes: Vec<DocumentWriteOperation> = (0..30)
+        .map(|i| DocumentWriteOperation::Index {
+            index: "scroll429".to_owned(),
+            id: format!("s{i:02}"),
+            source: json!({"pays": "xx", "grp": "g1", "code_kw": format!("c{}", i % 3)}),
+        })
+        .collect();
+    assert!(state
+        .apply_document_writes(writes)
+        .iter()
+        .all(|item| matches!(item, DocumentWriteResult::Applied { .. })));
+    state.refresh_index("scroll429").expect("refresh");
+    let body = terms_body(
+        json!({"bool": {
+            "must": [{"term": {"pays": "xx"}}],
+            "must_not": [{"term": {"grp": "never"}}],
+        }}),
+        "code_kw",
+    );
+    (state, body.to_string())
+}
+
+async fn axum_status_json(response: axum::response::Response) -> (u16, Value) {
+    let status = response.status().as_u16();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("response body");
+    let value: Value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+    (status, value)
+}
+
+#[tokio::test]
+async fn lot3_rereview2_p1_scroll_disconnect_before_advance_replays_old_id() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use surch_types::execution::{CancelCause, ExecutionContext};
+
+    // Initial scroll (size 0 streaming shape) publishes scroll id1. On
+    // the next page, the hook disconnects AFTER the search ran and
+    // BEFORE the cursor advances: pre-fix, `finish()` had already won
+    // the CAS inside the collector, so the advance replaced id1 anyway
+    // and a reconnect with id1 got 404 (replay impossible). Post-fix
+    // the advance arbitrates the terminal completion itself: the
+    // disconnect wins, the page rolls back under id1, and replaying id1
+    // answers the same page again. The cancelled page is not served.
+    let (mut state, body) = scroll429_setup();
+    let params: HashMap<String, String> = HashMap::from([
+        ("scroll".to_owned(), "1m".to_owned()),
+        ("request_cache".to_owned(), "false".to_owned()),
+    ]);
+    take_streaming_terms_served_for_test();
+    let initial_context = ExecutionContext::cancellable();
+    let (status, initial) = axum_status_json(handle_search(
+        &state,
+        "scroll429",
+        &params,
+        &body,
+        &initial_context,
+        std::time::Instant::now(),
+    ))
+    .await;
+    assert_eq!(status, 200, "{initial}");
+    assert_eq!(take_streaming_terms_served_for_test(), 1, "{initial}");
+    let scroll_id = initial["_scroll_id"]
+        .as_str()
+        .expect("scroll id")
+        .to_owned();
+
+    let context = ExecutionContext::cancellable();
+    let token = context.clone();
+    state.before_scroll_advance_for_test = Some(Arc::new(move || {
+        token.cancel(CancelCause::ClientDisconnected);
+    }));
+    let page_body = json!({"scroll": "1m", "scroll_id": scroll_id}).to_string();
+    take_streaming_terms_served_for_test();
+    let (status, page) = axum_status_json(handle_scroll(
+        &state,
+        &page_body,
+        &context,
+        std::time::Instant::now(),
+    ))
+    .await;
+    let served = take_streaming_terms_served_for_test();
+    state.before_scroll_advance_for_test = None;
+    eprintln!("lot3 rereview2 P1-2 scroll-disconnect: status={status} served={served} page={page}");
+    assert_eq!(status, 408, "{page}");
+    assert_eq!(served, 0, "a page lost to disconnect is not served");
+
+    let replay_context = ExecutionContext::cancellable();
+    take_streaming_terms_served_for_test();
+    let (status, replay) = axum_status_json(handle_scroll(
+        &state,
+        &page_body,
+        &replay_context,
+        std::time::Instant::now(),
+    ))
+    .await;
+    let served = take_streaming_terms_served_for_test();
+    eprintln!("lot3 rereview2 P1-2 scroll-replay: status={status} served={served} replay={replay}");
+    assert_eq!(status, 200, "old scroll id must replay: {replay}");
+    assert_eq!(served, 1, "{replay}");
+    assert_terms(&replay, 30, &[("c0", 10), ("c1", 10), ("c2", 10)]);
+    let new_id = replay["_scroll_id"].as_str().expect("next scroll id");
+    assert_ne!(new_id, scroll_id, "the replay advances to a fresh id");
+}
+
+#[tokio::test]
+async fn lot3_rereview2_p1_scroll_clear_before_advance_not_served() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use surch_types::execution::ExecutionContext;
+
+    // Concurrent clear between the search and the cursor advance:
+    // pre-fix the advance answered 404 AFTER the collector had already
+    // counted the request served. Post-fix the 404 stands (the clear
+    // wins) but nothing was served.
+    let (mut state, body) = scroll429_setup();
+    let params: HashMap<String, String> = HashMap::from([
+        ("scroll".to_owned(), "1m".to_owned()),
+        ("request_cache".to_owned(), "false".to_owned()),
+    ]);
+    let (status, initial) = axum_status_json(handle_search(
+        &state,
+        "scroll429",
+        &params,
+        &body,
+        &ExecutionContext::cancellable(),
+        std::time::Instant::now(),
+    ))
+    .await;
+    assert_eq!(status, 200, "{initial}");
+    let scroll_id = initial["_scroll_id"]
+        .as_str()
+        .expect("scroll id")
+        .to_owned();
+
+    let clearer = state.clone();
+    let cleared_id = scroll_id.clone();
+    state.before_scroll_advance_for_test = Some(Arc::new(move || {
+        clearer.scroll_table.clear(&[&cleared_id]);
+    }));
+    let page_body = json!({"scroll": "1m", "scroll_id": scroll_id}).to_string();
+    take_streaming_terms_served_for_test();
+    let (status, page) = axum_status_json(handle_scroll(
+        &state,
+        &page_body,
+        &ExecutionContext::cancellable(),
+        std::time::Instant::now(),
+    ))
+    .await;
+    let served = take_streaming_terms_served_for_test();
+    state.before_scroll_advance_for_test = None;
+    eprintln!("lot3 rereview2 P1-2 scroll-clear: status={status} served={served} page={page}");
+    assert_eq!(status, 404, "the clear wins over the advance: {page}");
+    assert_eq!(served, 0, "no 404-after-served");
+}
+
+#[test]
+fn lot3_rereview2_p1_cache_disconnect_before_put_not_published() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use surch_types::execution::{CancelCause, ExecutionContext};
+
+    // Disconnect landing during serialization (before_cache_put hook),
+    // before the cache publication arbitrates: pre-fix the collector's
+    // early `finish` had already completed the context, so both the
+    // checkpoint gate and the publish-time finish read Ok and the
+    // entry was published (and counted served) for a disconnected
+    // client. Post-fix neither the publication nor the served count
+    // happens; a clean retry publishes normally.
+    let (mut state, body) = scroll429_setup();
+    let context = ExecutionContext::cancellable();
+    let token = context.clone();
+    state.before_cache_put = Some(Arc::new(move || {
+        token.cancel(CancelCause::ClientDisconnected);
+    }));
+    take_streaming_terms_served_for_test();
+    let response = handle_search(
+        &state,
+        "scroll429",
+        &HashMap::new(),
+        &body,
+        &context,
+        std::time::Instant::now(),
+    );
+    let served = take_streaming_terms_served_for_test();
+    let cached = state.search_cache_get("scroll429", hash_search_body(&body));
+    eprintln!(
+        "lot3 rereview2 P1-2 cache-disconnect: status={} served={served} cached={}",
+        response.status().as_u16(),
+        cached.is_some(),
+    );
+    assert_eq!(response.status().as_u16(), 408);
+    assert_eq!(served, 0, "a disconnected request is not served");
+    assert!(cached.is_none(), "cache must not publish on disconnect");
+
+    state.before_cache_put = None;
+    let retry = handle_search(
+        &state,
+        "scroll429",
+        &HashMap::new(),
+        &body,
+        &ExecutionContext::cancellable(),
+        std::time::Instant::now(),
+    );
+    assert_eq!(retry.status().as_u16(), 200);
+    assert!(
+        state
+            .search_cache_get("scroll429", hash_search_body(&body))
+            .is_some(),
+        "a clean retry publishes the cache entry"
+    );
 }

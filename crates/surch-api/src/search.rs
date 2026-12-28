@@ -2673,6 +2673,11 @@ fn handle_search(
             }
             let query_type = classify_query(request.query.as_ref());
             let t_run = std::time::Instant::now();
+            // Re-review2 P1-2: hold the streaming served flush across
+            // this handler's scroll publication and cache publication
+            // below; flushed at the end of the handler, discarded by
+            // the guard on every early return.
+            let _served_hold = StreamingServedHold::new(context);
             let mut response =
                 match run_search_with_context(reader, &indices, &request, Some(context)) {
                     Ok(response) => response,
@@ -2690,12 +2695,16 @@ fn handle_search(
                     size,
                     expires_at: Instant::now() + ttl,
                 };
-                if let Err(cause) = context.finish() {
-                    return OpenSearchError::from(cause).into_response();
-                }
-                response.scroll_id = slot.publish(ctx);
-                if response.scroll_id.is_none() {
-                    return missing_scroll("cleared");
+                // Re-review2 P1-2: the publication arbitrates the
+                // terminal completion under the registry lock — a
+                // disconnect landing before it wins here, publishes
+                // nothing, and (via the hold guard) counts nothing
+                // served. No early `finish` completes the context
+                // before this point any more.
+                match slot.publish_arbitrated(ctx, context) {
+                    Ok(Some(scroll_id)) => response.scroll_id = Some(scroll_id),
+                    Ok(None) => return missing_scroll("cleared"),
+                    Err(cause) => return OpenSearchError::from(cause).into_response(),
                 }
             }
             response.took = received_at.elapsed().as_millis() as u64;
@@ -2737,6 +2746,19 @@ fn handle_search(
                         context,
                     );
                 }
+            }
+            // Re-review2 P1-2: every service arbitration of this
+            // request is behind us (scroll publication arbitrated
+            // above, cache publication arbitrated inside
+            // `search_cache_put`'s finish). Flush the deferred
+            // streaming served mark now: a disconnect that landed
+            // during serialization wins the finish here and the
+            // request answers the typed cancellation unserved. A
+            // query timeout keeps the response (executor semantics),
+            // also unserved.
+            match flush_streaming_terms_served(context) {
+                Ok(()) | Err(CancelCause::QueryTimeout) => {}
+                Err(cause) => return OpenSearchError::from(cause).into_response(),
             }
             metrics::counter!(
                 "surch_search_total",
@@ -2853,6 +2875,10 @@ fn handle_scroll(
     paged.timeout = None;
     paged.from = Some(ctx.cursor as u64);
     paged.size = Some(ctx.size as u64);
+    // Re-review2 P1-2: hold the deferred streaming served flush across
+    // the cursor advance below (discarded by the guard on the error
+    // and clear paths, flushed after a successful advance).
+    let _served_hold = StreamingServedHold::new(context);
     let mut response =
         match run_search_with_context(&ctx.snapshot, &ctx.indices, &paged, Some(context)) {
             // A truncated candidate set cannot establish the next offset.
@@ -2886,12 +2912,22 @@ fn handle_scroll(
     // (SearchResponse.java:275-277). Re-install the context with a fresh
     // expiry on every page; an exhausted context answers empty pages.
     let ttl = parse_scroll_ttl(&request.scroll);
-    if let Err(cause) = context.finish() {
-        return OpenSearchError::from(cause).into_response();
+    #[cfg(test)]
+    if let Some(hook) = &state.before_scroll_advance_for_test {
+        hook();
     }
-    response.scroll_id = page.advance(returned, ttl);
-    if response.scroll_id.is_none() {
-        return missing_scroll(&request.scroll_id);
+    // Re-review2 P1-2: the advance arbitrates the terminal completion
+    // under the registry lock. A disconnect winning there rolls the
+    // page back under the old id (replayable) instead of replacing it;
+    // a clear winning answers 404 unserved. No early `finish` here.
+    match page.advance_arbitrated(returned, ttl, context) {
+        Ok(Some(scroll_id)) => response.scroll_id = Some(scroll_id),
+        Ok(None) => return missing_scroll(&request.scroll_id),
+        Err(cause) => return OpenSearchError::from(cause).into_response(),
+    }
+    match flush_streaming_terms_served(context) {
+        Ok(()) | Err(CancelCause::QueryTimeout) => {}
+        Err(cause) => return OpenSearchError::from(cause).into_response(),
     }
     response.took = received_at.elapsed().as_millis() as u64;
     crate::es_json::es_json_response(&response)
@@ -3647,9 +3683,20 @@ pub fn run_search_with_context(
         .checkpoint()
         .map_err(OpenSearchError::from)
         .and_then(|()| context.enter(|| measure_search(state, indices, request)));
-    match context.checkpoint() {
-        Ok(()) => result,
-        Err(CancelCause::QueryTimeout) => {
+    // Terms429 lot 3 re-review2 P1-2: a streaming collector marks its
+    // served counter pending instead of completing the context. Flush
+    // it here (terminal arbitration, then increment) only when no
+    // handler holds it (`StreamingServedHold`): handlers with scroll /
+    // cache arbitrations of their own flush after those, so a
+    // disconnect landing anywhere before them is never counted served.
+    let flushed = if streaming_served_flush_held() {
+        Ok(())
+    } else {
+        flush_streaming_terms_served(context)
+    };
+    match (context.checkpoint(), flushed) {
+        (Ok(()), Ok(())) => result,
+        (Ok(()), Err(CancelCause::QueryTimeout)) | (Err(CancelCause::QueryTimeout), _) => {
             let mut response = result.unwrap_or_else(|_| {
                 build_search_response_with_total(
                     Vec::new(),
@@ -3676,7 +3723,60 @@ pub fn run_search_with_context(
             }
             Ok(response)
         }
-        Err(cause) => Err(cause.into()),
+        (Ok(()), Err(cause)) => Err(cause.into()),
+        (Err(cause), _) => Err(cause.into()),
+    }
+}
+
+/// Terms429 lot 3 re-review2 P1-2: flush a streaming collector's
+/// deferred served mark — terminal `finish` arbitration first, the
+/// service increment only when it wins. No mark (non-streaming or
+/// timed-out partial answers) is a no-op.
+fn flush_streaming_terms_served(context: &ExecutionContext) -> Result<(), CancelCause> {
+    if !context.take_pending_served() {
+        return Ok(());
+    }
+    match context.finish() {
+        Ok(()) => {
+            record_streaming_terms_served();
+            Ok(())
+        }
+        Err(cause) => Err(cause),
+    }
+}
+
+thread_local! {
+    /// Handler hold on the deferred served flush: while held, the
+    /// flush inside `run_search_with_context` stands down and the
+    /// handler flushes after its own scroll/cache arbitrations. The
+    /// search thread is synchronous, so a plain counter is exact.
+    static STREAMING_SERVED_FLUSH_HOLD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn streaming_served_flush_held() -> bool {
+    STREAMING_SERVED_FLUSH_HOLD.with(std::cell::Cell::get) > 0
+}
+
+/// Holds the deferred served flush for one handler-shaped search and
+/// discards the mark on drop when the handler never flushed it (every
+/// early return after the search: error, cleared scroll, timed-out
+/// serialization fallback). A flushed mark is already taken, so the
+/// drop discard is then a no-op.
+struct StreamingServedHold<'a> {
+    context: &'a ExecutionContext,
+}
+
+impl<'a> StreamingServedHold<'a> {
+    fn new(context: &'a ExecutionContext) -> Self {
+        STREAMING_SERVED_FLUSH_HOLD.with(|hold| hold.set(hold.get().saturating_add(1)));
+        Self { context }
+    }
+}
+
+impl Drop for StreamingServedHold<'_> {
+    fn drop(&mut self) {
+        STREAMING_SERVED_FLUSH_HOLD.with(|hold| hold.set(hold.get().saturating_sub(1)));
+        let _ = self.context.take_pending_served();
     }
 }
 
@@ -4328,8 +4428,8 @@ const STREAMING_TERMS_BLOCK_SIZE: usize = 256;
 
 /// Terms429 lot 3 re-review P1-1: bounded re-resolutions when a
 /// publication lands between the selection fingerprint and the pin
-/// (then the request declines to the general path, never a mixed
-/// generation).
+/// (then the pinned general fallback serves this request, never a
+/// mixed generation — re-review2 P1-1).
 const STREAMING_SELECTION_ATTEMPTS: usize = 3;
 
 /// Terms429 lot 3 gate: the exact perimeter in which the general path
@@ -4652,16 +4752,23 @@ fn validate_streaming_subfields(
 /// resolution (`selection_fingerprint`, the doc-values reuse
 /// included) and validated against the pinned reader before the walk
 /// consumes a block: a publication in between restarts the resolution
-/// on the new generation (bounded attempts, then decline to the
-/// general path) — the walk can never count ids of one generation
-/// over the documents of another.
+/// on the new generation (bounded attempts) — the walk can never count
+/// ids of one generation over the documents of another. When every
+/// attempt diverges, the repli general for THIS request serves from
+/// one pinned view ([`run_pinned_general_fallback`]): resolution and
+/// hydration under the same pinned reader, never the historical path's
+/// separate guards (re-review2 P1-1).
 ///
 /// Re-review P1-2: `surch_aggs_streaming_terms_total` is recorded only
 /// after the terminal arbitration wins — memory/cancellation
 /// checkpoints bracket the finalization (counts reconstruction and
-/// sort), and the service increment follows the atomic
-/// `finish` on the active execution context, on every arm (absent
-/// index included).
+/// sort), and the service increment follows the atomic `finish` on
+/// the active execution context, on every arm (absent index included).
+/// Re-review2 P1-2: that finish no longer happens here — the collector
+/// only marks the served counter pending on the active context (or
+/// records it at once for a context-less in-process search); the
+/// flush (finish, then increment) waits for the enclosing handler's
+/// scroll/cache arbitrations (`flush_streaming_terms_served`).
 #[allow(clippy::too_many_arguments)]
 fn run_streaming_terms_aggs(
     state: &AppState,
@@ -4947,13 +5054,20 @@ fn run_streaming_terms_aggs(
         let mut results: Vec<(String, AggResult)> = Vec::with_capacity(request.aggs.len());
         for ((name, _), agg) in request.aggs.iter().zip(collector.aggs) {
             let result = match agg.kind {
-                StreamingAggKind::Terms { size, counts } => finish_terms_aggregation(
-                    counts
-                        .into_iter()
-                        .map(|(key, (value, count, _))| (key, (value, count)))
-                        .collect(),
-                    size,
-                ),
+                StreamingAggKind::Terms { size, counts } => {
+                    // Re-review2 P1-3: poll during the reconstruction
+                    // itself — the collector's map and this rebuilt map
+                    // are both live here, and that intermediate peak
+                    // must reach the memory budget before either is
+                    // freed (the pre/post-finalization polls bracket
+                    // states that no longer hold it).
+                    let mut rebuilt: BTreeMap<TermsKey, (Value, u64)> = BTreeMap::new();
+                    for (i, (key, (value, count, _))) in counts.into_iter().enumerate() {
+                        rebuilt.insert(key, (value, count));
+                        let _ = Stage::Aggregation.at(i);
+                    }
+                    finish_terms_aggregation(rebuilt, size)
+                }
                 StreamingAggKind::Cardinality { distinct } => AggResult::Value {
                     value: Value::from(distinct.len() as u64),
                 },
@@ -4977,25 +5091,256 @@ fn run_streaming_terms_aggs(
             // cancellation with the counter still at zero. A recorded
             // query timeout keeps the partial answer unserved, exactly
             // as the outer checkpoint flags it.
+            // Re-review2 P1-2: the terminal arbitration itself is
+            // DEFERRED past this collector (scroll advance / cache
+            // publication / handler exit arbitrate and flush), so here
+            // a non-terminal check marks the served counter pending on
+            // the active context instead of completing it. With no
+            // active context (in-process search nothing can cancel)
+            // the increment happens at once, as `finish_active` did.
             match Stage::Aggregation.check() {
                 Ok(()) => {}
                 Err(CancelCause::QueryTimeout) => timed_out_partial = true,
                 Err(cause) => return Err(OpenSearchError::from(cause)),
             }
             if !timed_out_partial {
-                match ExecutionContext::finish_active() {
-                    Ok(()) => record_streaming_terms_served(),
-                    Err(CancelCause::QueryTimeout) => {}
-                    Err(cause) => return Err(OpenSearchError::from(cause)),
+                match ExecutionContext::check_active() {
+                    None => record_streaming_terms_served(),
+                    Some(Ok(())) => {
+                        ExecutionContext::mark_active_pending_served();
+                    }
+                    // A query timeout keeps the partial answer
+                    // unserved; the outer checkpoint flags it
+                    // timed_out (the status already carries the cause).
+                    Some(Err(CancelCause::QueryTimeout)) => {}
+                    Some(Err(cause)) => return Err(OpenSearchError::from(cause)),
                 }
             }
         }
         return Ok(Some(response));
     }
-    // Every attempt met a publication between fingerprint and pin:
-    // decline to the historical general path (single generation,
-    // resolved after the last publication seen).
-    Ok(None)
+    // Every attempt met a publication between fingerprint and pin.
+    // Re-review2 P1-1: the repli general for THIS request serves from
+    // one pinned view — candidate resolution (the walk over the pinned
+    // documents) and hydration under the same pinned reader, bounded
+    // by that pin's generation — never the historical general path,
+    // whose resolution and hydration read under separate guards and
+    // could count one generation's ids over another's documents.
+    run_pinned_general_fallback(
+        state,
+        index,
+        request,
+        constant_score,
+        scoring_enabled,
+        started_at,
+    )
+}
+
+/// Score one block of the pinned general fallback exactly as
+/// [`streaming_block_scores`] scores a streaming block, over
+/// retained documents instead of bare sources.
+fn pinned_block_scores(
+    reader: &IndexReader<'_>,
+    query: Option<&SearchQuery>,
+    block: &[(u32, StoredDocument)],
+) -> Result<Vec<f64>, OpenSearchError> {
+    let Some(query) = query else {
+        return Ok(vec![1.0; block.len()]);
+    };
+    let mut context = SearchScoringContext::new_prepared(reader, query, None, None, false)?;
+    let ids: Vec<u32> = block.iter().map(|(id, _)| *id).collect();
+    context.prepare_batch(query, &ids);
+    block
+        .iter()
+        .enumerate()
+        .map(|(slot, (id, doc))| {
+            context.set_batch_slot(&ids, slot)?;
+            score_for_query(query, *id, &context, Some(doc.source.as_ref()))
+        })
+        .collect()
+}
+
+/// Terms429 lot 3 re-review2 P1-1: the repli general for a request
+/// whose streaming selections all diverged on fingerprint. Candidate
+/// resolution, hydration, scoring, F17 validation and the mapping all
+/// read through ONE pinned reader/view
+/// (`with_pinned_reader`): the walk over the pinned documents IS the
+/// resolution (full-scan arm, `_source` re-check included, fuzzy
+/// expansions resolved under the same reader), so no publication can
+/// split resolution from hydration — the pin's generation bounds the
+/// whole fallback by construction, and a publication landing meanwhile
+/// installs its generation beside the pin. The retained-document
+/// post-processing (constant score, `min_score`, sort, aggregations,
+/// pagination) is the historical general path's verbatim, so the
+/// answer is a whole generation with full general parity — including
+/// the NaN representative the streaming collector declines. An absent
+/// index declines (`Ok(None)`) to the general path's empty answer: no
+/// generation exists there to mix. This fallback is NOT counted
+/// streaming-served (it is a general answer), and it marks no pending
+/// served flag.
+fn run_pinned_general_fallback(
+    state: &AppState,
+    index: &str,
+    request: &SearchRequest,
+    constant_score: Option<f64>,
+    scoring_enabled: bool,
+    started_at: Instant,
+) -> Result<Option<SearchResponse>, OpenSearchError> {
+    let query = request.query.as_ref();
+    let t_general = std::time::Instant::now();
+    let Some(walk) = state.with_pinned_reader(
+        index,
+        |reader, view| -> Result<SearchResponse, OpenSearchError> {
+            let mapping = reader.mapping().clone();
+            let no_projections = SubfieldProjections::default();
+            // Fuzzy verification expansions resolved under THIS reader
+            // (the generation the walk reads), exactly as the
+            // full-scan arm of `match_documents_for_index_reusing`
+            // resolves them.
+            let mut expansions = PreparedFuzzyExpansions::new();
+            if let Some(q) = query {
+                let mut clauses = Vec::new();
+                collect_fuzzy_clauses(q, &mut clauses);
+                for clause in clauses {
+                    if let Some(key) = fuzzy_clause_key(clause) {
+                        if let std::collections::hash_map::Entry::Vacant(entry) =
+                            expansions.entry(key)
+                        {
+                            let expanded = entry.key().expand(reader)?;
+                            entry.insert(std::sync::Arc::new(expanded));
+                        }
+                    }
+                }
+            }
+            let expansions_ref = if expansions.is_empty() {
+                None
+            } else {
+                Some(&expansions)
+            };
+            let accept = |source: &Value| -> bool {
+                match query {
+                    Some(q) => query_matches_with_expansions(q, source, &mapping, expansions_ref),
+                    None => true,
+                }
+            };
+            // Build the scoring context up front on an empty block, as
+            // the streaming walk does: a zero-match fallback surfaces
+            // the same typed error as the general path.
+            if query.is_some() {
+                pinned_block_scores(reader, query, &[])?;
+            }
+            let mut pairs: Vec<(u32, ScoredDocument)> = Vec::new();
+            let mut walk_error: Option<OpenSearchError> = None;
+            let _stopped_early = view.for_each_document_block(
+                index,
+                STREAMING_TERMS_BLOCK_SIZE,
+                &accept,
+                &mut |block| {
+                    let scores = match pinned_block_scores(reader, query, block) {
+                        Ok(scores) => scores,
+                        Err(error) => {
+                            walk_error = Some(error);
+                            return false;
+                        }
+                    };
+                    for ((doc_id, doc), score) in block.iter().zip(scores) {
+                        pairs.push((
+                            *doc_id,
+                            ScoredDocument {
+                                doc: StoredDocument {
+                                    index: doc.index.clone(),
+                                    id: doc.id.clone(),
+                                    source: std::sync::Arc::clone(&doc.source),
+                                },
+                                score,
+                            },
+                        ));
+                    }
+                    true
+                },
+            );
+            if let Some(error) = walk_error.take() {
+                return Err(error);
+            }
+            metrics::histogram!("surch_dbg_general_match_us")
+                .record(t_general.elapsed().as_micros() as f64);
+            metrics::histogram!("surch_dbg_general_matched").record(pairs.len() as f64);
+            if let Some(constant) = constant_score {
+                for (slot, (_, document)) in pairs.iter_mut().enumerate() {
+                    Stage::Scoring.at(slot)?;
+                    document.score = constant;
+                }
+            }
+            if scoring_enabled {
+                if let Some(min) = request.min_score {
+                    pairs.retain(|(_, doc)| !below_min_score(doc.score, min));
+                }
+            }
+            // F17 inheritance under the same pinned reader (dotted
+            // aggregated fields only; the general path's stored
+            // projections are not read live here — their keys are
+            // recomputed from `_source` for this gate's perimeter,
+            // exactly as the streaming collector counts them).
+            let kept_ids: Vec<u32> = if (pairs.len() as u64) <= SMALL_MATCHED_SET_MAX {
+                pairs.iter().map(|(id, _)| *id).collect()
+            } else {
+                Vec::new()
+            };
+            validate_streaming_subfields(state, reader, request, pairs.len() as u64, &kept_ids)?;
+            Stage::Scoring.check()?;
+            let mut matched_documents: Vec<ScoredDocument> =
+                pairs.into_iter().map(|(_, doc)| doc).collect();
+            sort_scored_documents(
+                &mut matched_documents,
+                &request.sort,
+                scoring_enabled,
+                Some(&mapping),
+                &no_projections,
+            );
+            let default_sort = is_default_score_sort(&request.sort);
+            let max_score = if default_sort {
+                compute_max_score(&matched_documents, scoring_enabled)
+            } else {
+                let from = usize::try_from(request.from.unwrap_or(0)).unwrap_or(usize::MAX);
+                let size = usize::try_from(request.size.unwrap_or(10)).unwrap_or(usize::MAX);
+                let page = matched_documents
+                    .iter()
+                    .skip(from)
+                    .take(size)
+                    .map(|document| document.score);
+                tracked_max_score(request, page)
+            };
+            let total = matched_documents.len() as u64;
+            let mut mappings: BTreeMap<&str, IndexMapping> = BTreeMap::new();
+            mappings.insert(index, mapping.clone());
+            let aggregations = compute_aggregations(
+                &request.aggs,
+                &matched_documents,
+                &no_projections,
+                &mappings,
+                Some(index),
+            );
+            let sort_values = (!default_sort)
+                .then(|| SortValueContext::new(&request.sort, Some(&mapping), &no_projections));
+            let hits = paginate_hits(
+                request,
+                &matched_documents,
+                scoring_enabled,
+                sort_values.as_ref(),
+            );
+            let mut response = build_search_response_with_total(
+                hits,
+                resolve_total_hits(total, request.track_total_hits.as_ref()),
+                started_at.elapsed().as_millis() as u64,
+            );
+            response.hits.max_score = max_score;
+            response.aggregations = aggregations;
+            Ok(response)
+        },
+    ) else {
+        return Ok(None);
+    };
+    Ok(Some(walk?))
 }
 
 /// A12.1+A12.2+A12.3+A12.4: dispatch every declared aggregation against
@@ -5300,11 +5645,31 @@ fn compute_terms_aggregation(
 /// `_source` path above and the doc-values path).
 fn finish_terms_aggregation(counts: BTreeMap<TermsKey, (Value, u64)>, size: usize) -> AggResult {
     // Two-stage sort: doc_count desc, then key asc as tiebreak.
-    let mut sorted: Vec<(TermsKey, Value, u64)> = counts
-        .into_iter()
-        .map(|(key, (value, count))| (key, value, count))
-        .collect();
-    sorted.sort_by(|left, right| right.2.cmp(&left.2).then_with(|| left.0.cmp(&right.0)));
+    // Re-review2 P1-3: poll (and sample the heap high-water mark)
+    // DURING the reconstruction and the sort — the rebuilt vector and
+    // the stable sort's scratch buffer are the intermediate peak, and
+    // both are freed before the caller's post-finalization poll,
+    // which therefore saw only the small final state and passed a
+    // budget the sort itself had blown through. The comparator
+    // samples without arbitrating (a sort cannot abort mid-call);
+    // the checkpoint right after the sort, and every later one,
+    // compares the sampled peak against the budget and latches the
+    // typed refusal.
+    let mut sorted: Vec<(TermsKey, Value, u64)> = Vec::with_capacity(counts.len());
+    for (i, (key, (value, count))) in counts.into_iter().enumerate() {
+        sorted.push((key, value, count));
+        let _ = Stage::Aggregation.at(i);
+    }
+    let comparisons = std::cell::Cell::new(0_usize);
+    sorted.sort_by(|left, right| {
+        let n = comparisons.get() + 1;
+        comparisons.set(n);
+        if n & 1023 == 0 {
+            ExecutionContext::sample_active_memory();
+        }
+        right.2.cmp(&left.2).then_with(|| left.0.cmp(&right.0))
+    });
+    let _ = Stage::Aggregation.check();
 
     let total: u64 = sorted.iter().map(|(_, _, count)| *count).sum();
     let buckets: Vec<AggBucket> = sorted
@@ -9143,6 +9508,14 @@ fn match_documents_for_index_reusing(
                         (candidates, Some(ctx.exact_prefix_terms.borrow().clone()))
                     }
                 };
+                #[cfg(test)]
+                if candidates.is_some() {
+                    // Terms429 lot 3 re-review2 P1-1 test window: a publication
+                    // landing between candidate resolution and hydration.
+                    if let Some(hook) = &state.after_candidate_resolution_for_test {
+                        hook();
+                    }
+                }
                 if let Some(candidates) = candidates {
                     let ids = candidates.ids;
                     let pairs = if candidates.exact || ids.is_empty() {
