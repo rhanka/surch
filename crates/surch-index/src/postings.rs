@@ -1295,16 +1295,47 @@ impl PostingsBuilder {
         doc_id: u32,
         positions: Vec<u32>,
     ) -> Result<()> {
-        let field = field.into();
+        self.add_inner(field.into(), term.into(), doc_id, positions, false)
+    }
+
+    /// Index Lucene's empty-string term of a `keyword` field: the one
+    /// empty term the dictionary may hold.
+    ///
+    /// Dedicated entry point for the keyword empty-value case ONLY —
+    /// `analyze_document` synthesizes it when a keyword value (top-level
+    /// field or sub-field) analyzes to no token, the exact condition
+    /// under which the value is counted in the field statistics and, for
+    /// a sub-field, stored as `""` in its column. The term is fixed to
+    /// `""` here, so no caller can smuggle an arbitrary term past the
+    /// guard: [`Self::add`] keeps refusing every empty term (including
+    /// one produced by tokenization) with [`PostingsError::EmptyTerm`],
+    /// and a blank field still fails with [`PostingsError::EmptyField`].
+    pub(crate) fn add_empty_keyword_value(
+        &mut self,
+        field: impl Into<String>,
+        doc_id: u32,
+        positions: Vec<u32>,
+    ) -> Result<()> {
+        self.add_inner(field.into(), String::new(), doc_id, positions, true)
+    }
+
+    fn add_inner(
+        &mut self,
+        field: String,
+        term: String,
+        doc_id: u32,
+        positions: Vec<u32>,
+        allow_empty_keyword_term: bool,
+    ) -> Result<()> {
         if field.trim().is_empty() {
             return Err(PostingsError::EmptyField);
         }
 
-        let term = term.into();
-        // Only the empty term is rejected. A whitespace-only term is a valid
-        // keyword term in Lucene/ES (matchID `norm` normalizer turns `"--"`
-        // into `"  "`, which ES indexes and serves).
-        if term.is_empty() {
+        // Only the empty term is rejected, and only on the general entry
+        // point. A whitespace-only term is a valid keyword term in
+        // Lucene/ES (matchID `norm` normalizer turns `"--"` into `"  "`,
+        // which ES indexes and serves).
+        if term.is_empty() && !allow_empty_keyword_term {
             return Err(PostingsError::EmptyTerm);
         }
 
@@ -5503,6 +5534,64 @@ mod tests {
     #[test]
     fn merge_accepts_empty_ram_term_only_with_zero_count() {
         check_empty_term_merge(false);
+    }
+
+    /// Postings completion: `""` is refused by the general entry point and
+    /// accepted only through the dedicated keyword-empty-value entry, then
+    /// read back first in FST order on both layouts.
+    #[test]
+    fn empty_keyword_value_is_accepted_only_through_its_dedicated_entry_point() {
+        use std::ops::Bound;
+
+        for disk_enabled in [false, true] {
+            let mut builder = PostingsBuilder::new();
+            let err = builder
+                .add("city.raw", "", 1, vec![0])
+                .expect_err("the general entry point refuses the empty term");
+            assert!(matches!(err, PostingsError::EmptyTerm));
+            let err = builder
+                .add_empty_keyword_value("", 1, vec![0])
+                .expect_err("a blank field is still refused");
+            assert!(matches!(err, PostingsError::EmptyField));
+
+            builder
+                .add_empty_keyword_value("city.raw", 1, vec![0])
+                .expect("the dedicated entry point indexes the empty keyword value");
+            builder
+                .add("city.raw", "belrivage", 2, vec![0])
+                .expect("ordinary term");
+
+            let dictionary = builder.build_with_disk_flag(disk_enabled);
+            assert_eq!(
+                dictionary.terms("city.raw").collect::<Vec<_>>(),
+                vec![String::new(), "belrivage".to_owned()],
+                "disk={disk_enabled}"
+            );
+            assert_eq!(
+                dictionary.term_doc_freqs("city.raw"),
+                Some(vec![(String::new(), 1), ("belrivage".to_owned(), 1),]),
+                "disk={disk_enabled}"
+            );
+            assert_eq!(
+                dictionary.range_terms("city.raw", Bound::Unbounded, Bound::Unbounded),
+                vec![String::new(), "belrivage".to_owned()],
+                "disk={disk_enabled}"
+            );
+            assert_eq!(
+                dictionary.range_terms(
+                    "city.raw",
+                    Bound::Included(b"".as_slice()),
+                    Bound::Included(b"".as_slice()),
+                ),
+                vec![String::new()],
+                "disk={disk_enabled}"
+            );
+            assert_eq!(
+                dictionary.decode_from_segment_checked("city.raw", ""),
+                Ok(Some((vec![1], vec![1]))),
+                "disk={disk_enabled}"
+            );
+        }
     }
 
     fn check_empty_term_merge(disk: bool) {

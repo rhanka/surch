@@ -34,8 +34,8 @@ use surch_store::persist::{
 };
 
 use super::{
-    DocumentIndex, FieldLengthStats, LiveDocsBitset, Segment, SubfieldColumn, SubfieldColumnDisk,
-    SubfieldSegment,
+    analyze_document, DocumentIndex, FieldLengthStats, LiveDocsBitset, Segment, SubfieldColumn,
+    SubfieldColumnDisk, SubfieldSegment,
 };
 use crate::postings::{
     decode_term_dictionary, encode_term_dictionary, postings_file_for_persist, PostingsReadError,
@@ -46,7 +46,19 @@ use crate::spill::Stored;
 /// Version of the `SEGM` framed file (and of the `.pst`/`.sub` layouts it
 /// addresses). Bump on any incompatible change: an older or newer file then
 /// fails closed with [`PersistError::VersionMismatch`].
-pub const SEGMENT_FORMAT_VERSION: u32 = 1;
+///
+/// Version 2 is layout-identical to version 1; the bump only marks
+/// segments whose dictionaries carry the synthesized `""` keyword term
+/// (postings completion). A version-1 segment still opens (its dictionary
+/// may lack that term) and flags the index legacy so the caller rebuilds
+/// it from `_source` at reopen — see [`DocumentIndex::has_legacy_segments`].
+pub const SEGMENT_FORMAT_VERSION: u32 = 2;
+/// Format written before postings completion: a keyword value that analysed
+/// to no token (the empty string) has field statistics and a stored
+/// sub-field column entry, but NO `""` posting. Kept readable so a legacy
+/// snapshot reopens (and is rebuilt from `_source` by the caller — see
+/// [`DocumentIndex::has_legacy_segments`]).
+pub const SEGMENT_FORMAT_VERSION_V1: u32 = 1;
 const SEGMENT_KIND: [u8; 4] = *b"SEGM";
 
 fn merged_keys<'a, V: 'a>(
@@ -339,8 +351,29 @@ fn reopened_doc_len_column(bytes: Vec<u8>) -> Vec<u8> {
     }
 }
 
-fn decode_segment(dir: &Path, persisted: &PersistedSegment) -> Result<Segment> {
-    let mut input = open_framed_file(dir, &persisted.meta, SEGMENT_KIND, SEGMENT_FORMAT_VERSION)?;
+/// Decode one segment; the returned flag is `false` for a legacy
+/// (version-1) file, whose dictionary may lack the synthesized `""`
+/// keyword term. Layouts are identical across versions (see
+/// [`SEGMENT_FORMAT_VERSION`]), so only the framing version differs.
+fn decode_segment(dir: &Path, persisted: &PersistedSegment) -> Result<(Segment, bool)> {
+    let (mut input, complete) =
+        match open_framed_file(dir, &persisted.meta, SEGMENT_KIND, SEGMENT_FORMAT_VERSION) {
+            Ok(input) => (input, true),
+            Err(PersistError::VersionMismatch { found, .. })
+                if found == SEGMENT_FORMAT_VERSION_V1 =>
+            {
+                (
+                    open_framed_file(
+                        dir,
+                        &persisted.meta,
+                        SEGMENT_KIND,
+                        SEGMENT_FORMAT_VERSION_V1,
+                    )?,
+                    false,
+                )
+            }
+            other => (other?, true),
+        };
     let doc_base = input.get_u32()?;
     let doc_count = input.get_u32()?;
     let bits = input.get_u64s()?;
@@ -431,14 +464,90 @@ fn decode_segment(dir: &Path, persisted: &PersistedSegment) -> Result<Segment> {
             .map(|(path, len)| (path.as_path(), *len)),
     )?;
     input.finish()?;
-    Ok(Segment {
-        terms,
-        field_stats,
-        subfield_values,
-        live_docs,
-        doc_base,
-        doc_count,
-        subfield_segment,
+    Ok((
+        Segment {
+            terms,
+            field_stats,
+            subfield_values,
+            live_docs,
+            doc_base,
+            doc_count,
+            subfield_segment,
+        },
+        complete,
+    ))
+}
+
+/// Test fixture: persist one segment exactly as a build from before
+/// postings completion wrote it — format v1 ([`SEGMENT_FORMAT_VERSION_V1`])
+/// and NO synthesized `""` postings (the analysis is the current one with
+/// `empty_keyword_values` stripped, so field statistics and sub-field
+/// columns match a genuine legacy segment). `docs` must be one contiguous
+/// doc-id run, all live. Returns the descriptors to reference from a
+/// manifest in place of the segment file id `file_id`.
+#[doc(hidden)]
+pub fn write_legacy_segment_for_test(
+    dir: &Path,
+    file_id: u64,
+    mapping: &crate::mapping::IndexMapping,
+    docs: &[(u32, Vec<(String, String)>)],
+) -> Result<PersistedSegment> {
+    use super::generation::{seal_generation, FrozenGeneration, SlotBuilder};
+
+    let corrupt = |reason: String| PersistError::corrupt(dir, reason);
+    let base = docs
+        .first()
+        .map(|(doc_id, _)| *doc_id)
+        .ok_or_else(|| corrupt("legacy fixture needs at least one document".to_owned()))?;
+    let count = u32::try_from(docs.len())
+        .map_err(|_| corrupt("legacy fixture doc count overflows u32".to_owned()))?;
+    if docs
+        .iter()
+        .enumerate()
+        .any(|(offset, (doc_id, _))| *doc_id != base + offset as u32)
+    {
+        return Err(corrupt(
+            "legacy fixture docs must be one contiguous doc-id run".to_owned(),
+        ));
+    }
+    let mut analyzed = Vec::with_capacity(docs.len());
+    for (doc_id, fields) in docs {
+        let mut document = analyze_document(fields, mapping)
+            .map_err(|error| corrupt(format!("legacy fixture doc {doc_id}: {error}")))?;
+        document.empty_keyword_values.clear();
+        analyzed.push((*doc_id, document));
+    }
+    let mut slot = SlotBuilder::new();
+    slot.insert_batch(base, count, analyzed)
+        .map_err(|error| corrupt(format!("legacy fixture insert refused: {error}")))?;
+    let sealed = seal_generation(FrozenGeneration {
+        slots: vec![slot],
+        doc_base: base,
+        doc_end: base + count,
+        intra_tombstones: Vec::new(),
+        disk_enabled: false,
+        p2_integrity_max_bytes: 0,
+    })
+    .ok_or_else(|| corrupt("legacy fixture sealed to nothing".to_owned()))?;
+    let segment = sealed.segment;
+    let (postings, subfields) = link_data_files(
+        dir,
+        file_id,
+        &segment,
+        &SyncedSegments::default(),
+        &SyncFaults::default(),
+    )?;
+    let meta = write_framed_file(
+        dir,
+        &format!("seg-{file_id:08}.seg"),
+        SEGMENT_KIND,
+        SEGMENT_FORMAT_VERSION_V1,
+        |out| encode_segment(&segment, &segment.live_docs, out),
+    )?;
+    Ok(PersistedSegment {
+        meta,
+        postings,
+        subfields,
     })
 }
 
@@ -744,8 +853,11 @@ impl DocumentIndex {
         }
         let mut loaded: Vec<Arc<Segment>> = Vec::with_capacity(segments.len());
         let mut cache = SegmentPersistCache::default();
+        let mut has_legacy = false;
         for persisted in segments {
-            let segment = Arc::new(decode_segment(dir, persisted)?);
+            let (decoded, complete) = decode_segment(dir, persisted)?;
+            has_legacy |= !complete;
+            let segment = Arc::new(decoded);
             if let Some(previous) = loaded.last() {
                 if segment.doc_base < previous.doc_base {
                     return Err(PersistError::corrupt(
@@ -771,6 +883,7 @@ impl DocumentIndex {
             prefix_postings: prefix_postings.into(),
             prefix_disk,
             next_doc_id_hint,
+            has_legacy_segments: has_legacy,
             ..DocumentIndex::default()
         };
         index.recompute_has_tombstones();

@@ -4342,22 +4342,930 @@ async fn f16_empty_string_city_value_counts_empty_key_on_all_paths() {
                 usize::from(mode != Some(false)),
                 "{layout:?} {mode:?}"
             );
-            if mode == Some(false) {
-                // General path: "" is a stored keyword value (Lucene
-                // parity), so the empty key counts like ES.
-                f16_assert_counts(
-                    &response,
-                    &[("", 1), ("  ", 1), ("aubelune", 2), ("belrivage", 1)],
-                );
-            } else {
-                // Postings path: the empty term never enters the
-                // dictionary (`PostingsBuilder::add` rejects it and the
-                // merge/batch insertions skip it), so "" is still missing
-                // here until the postings layer indexes it.
-                f16_assert_counts(&response, &[("  ", 1), ("aubelune", 2), ("belrivage", 1)]);
-            }
+            // Postings completion: "" is an indexed keyword term now, so
+            // the empty key counts in EVERY mode (cardinality 4) — the
+            // former Postings-only gap is closed.
+            f16_assert_counts(
+                &response,
+                &[("", 1), ("  ", 1), ("aubelune", 2), ("belrivage", 1)],
+            );
         }
     }
+}
+
+#[tokio::test]
+async fn f16_empty_keyword_range_search_and_count_agree() {
+    // P1 after postings completion: the empty keyword term is in the
+    // dictionary, so the FST range walk of `_search` finds the document,
+    // while `_count` evaluates the same range on `_source` through
+    // `range_field_matches`, whose index terms for `""` are empty. Both
+    // counters must agree (1) on a top-level keyword (`SEXE`) and on a
+    // keyword sub-field (`COMMUNE_NAISSANCE.raw`).
+    let docs = [
+        ("empty".into(), json!({"SEXE": "", "COMMUNE_NAISSANCE": ""})),
+        (
+            "other".into(),
+            json!({"SEXE": "F", "COMMUNE_NAISSANCE": "Aubelune"}),
+        ),
+        ("absent".into(), json!({})),
+    ];
+    let indices = [INDEX.to_owned()];
+    for layout in [Layout::SingleRam, Layout::DiskMultiSegment] {
+        let state = build(layout, &docs, &[]).await;
+        let router = app_router_with_state(AppRouterState {
+            app: state.clone(),
+            ..Default::default()
+        });
+        for field in ["SEXE", "COMMUNE_NAISSANCE.raw"] {
+            let range = json!({"range": {field: {"gte": "", "lte": ""}}});
+            let request = parse_search_request(
+                &json!({
+                    "query": range.clone(),
+                    "track_total_hits": true,
+                    "size": 10,
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let (response, _) = f16_search(&state, &indices, &request, None);
+            let search_total = response["hits"]["total"]["value"]
+                .as_u64()
+                .expect("search total");
+            let count_response = send(
+                &router,
+                Method::POST,
+                &format!("/{INDEX}/_count"),
+                json!({"query": range}).to_string(),
+            )
+            .await;
+            let count_total = count_response["count"].as_u64().expect("count total");
+            eprintln!(
+                "{layout:?} {field}: _search={search_total} _count={count_total} \
+                 count_response={count_response}"
+            );
+            assert_eq!(search_total, 1, "{layout:?} {field}: _search total");
+            assert_eq!(
+                count_total, search_total,
+                "{layout:?} {field}: _count must agree with _search"
+            );
+        }
+    }
+}
+
+async fn f16_router_totals(router: &axum::Router, index: &str, query: &Value) -> (u64, u64) {
+    let search = send(
+        router,
+        Method::POST,
+        &format!("/{index}/_search"),
+        json!({"query": query, "track_total_hits": true, "size": 10}).to_string(),
+    )
+    .await;
+    let search_total = search["hits"]["total"]["value"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("search total in {search}"));
+    let count = send(
+        router,
+        Method::POST,
+        &format!("/{index}/_count"),
+        json!({"query": query}).to_string(),
+    )
+    .await;
+    let count_total = count["count"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("count total in {count}"));
+    (search_total, count_total)
+}
+
+#[tokio::test]
+async fn f16_historical_segment_range_search_and_count_agree() {
+    // P1 (re-review of 5e5df91): a segment persisted before postings
+    // completion carries no `""` posting for `{"kw":""}`, so the FST
+    // range walk of `_search` missed the document while the `_source`
+    // predicate behind `_count` synthesized it. The reopened historical
+    // segment must agree with a fresh one — alone, and beside a fresh
+    // segment in a mixed index. The fixture segment is genuinely legacy:
+    // persisted at format v1 with the `""` postings stripped (see
+    // `write_legacy_segment_for_test`), swapped into a real data
+    // directory, then reopened through the production path.
+    let definition = json!({
+        "settings": {},
+        "mappings": {"properties": {
+            "kw": {"type": "keyword"},
+            "city": {"type": "text", "fields": {"raw": {"type": "keyword"}}}
+        }}
+    });
+    let mapping = surch_index::mapping::IndexMapping::from_properties_value(
+        &definition["mappings"]["properties"],
+    )
+    .expect("fixture mapping parses");
+    let empty_fields = |kw: &str, city: &str| {
+        vec![
+            ("kw".to_owned(), kw.to_owned()),
+            ("city".to_owned(), city.to_owned()),
+        ]
+    };
+    for mixed in [false, true] {
+        let root =
+            crate::test_scratch::Scratch::new(if mixed { "l1c-hist-mixed" } else { "l1c-hist" });
+        {
+            let state = AppState::open_with_data_dir(&root).expect("data dir");
+            let router = app_router_with_state(AppRouterState {
+                app: state.clone(),
+                ..Default::default()
+            });
+            let created = send(&router, Method::PUT, "/hist", definition.to_string()).await;
+            assert_eq!(created["acknowledged"], true, "PUT /hist: {created}");
+            state.set_merge_fanin_override("hist", 0);
+            if mixed {
+                state.set_flush_budget_bytes_override("hist", Some(1));
+            }
+            let bulk = |ndjson: String| {
+                let router = router.clone();
+                async move { send(&router, Method::POST, "/hist/_bulk", ndjson).await }
+            };
+            let first = if mixed {
+                "{\"index\":{\"_id\":\"0\"}}\n{\"kw\":\"\",\"city\":\"\"}\n".to_owned()
+            } else {
+                concat!(
+                    "{\"index\":{\"_id\":\"0\"}}\n{\"kw\":\"\",\"city\":\"\"}\n",
+                    "{\"index\":{\"_id\":\"1\"}}\n{\"kw\":\"F\",\"city\":\"Aubelune\"}\n",
+                )
+                .to_owned()
+            };
+            assert_eq!(bulk(first).await["errors"], false);
+            if mixed {
+                let second = "{\"index\":{\"_id\":\"1\"}}\n{\"kw\":\"\",\"city\":\"\"}\n";
+                assert_eq!(bulk(second.to_owned()).await["errors"], false);
+            }
+            send(&router, Method::POST, "/hist/_refresh", String::new()).await;
+        }
+        let dir = root
+            .join("indices")
+            .join(crate::persist::encode_index_dir_name("hist"));
+        let mut manifest = crate::persist::IndexManifest::read(&dir).expect("manifest");
+        // Sealed segment(s) plus the empty active segment a `_refresh`
+        // leaves behind; only sealed segments carry documents.
+        assert!(
+            manifest.segments.len() >= if mixed { 2 } else { 1 },
+            "fixture segment count (mixed={mixed}): {:?}",
+            manifest.segments.len()
+        );
+        let legacy_docs = if mixed {
+            vec![(0, empty_fields("", ""))]
+        } else {
+            vec![
+                (0, empty_fields("", "")),
+                (1, empty_fields("F", "Aubelune")),
+            ]
+        };
+        let file_id: u64 = manifest.segments[0]
+            .meta
+            .name
+            .trim_start_matches("seg-")
+            .trim_end_matches(".seg")
+            .parse()
+            .expect("segment file id parses");
+        manifest.segments[0] = surch_index::document_index::write_legacy_segment_for_test(
+            &dir,
+            file_id,
+            &mapping,
+            &legacy_docs,
+        )
+        .expect("legacy segment writes");
+        manifest.write(&dir).expect("manifest rewritten");
+        let state = AppState::open_with_data_dir(&root).expect("data dir reopens");
+        let router = app_router_with_state(AppRouterState {
+            app: state.clone(),
+            ..Default::default()
+        });
+        let expected = if mixed { 2 } else { 1 };
+        for field in ["kw", "city.raw"] {
+            let range = json!({"range": {field: {"gte": "", "lte": ""}}});
+            let (search_total, count_total) = f16_router_totals(&router, "hist", &range).await;
+            eprintln!(
+                "mixed={mixed} {field}: _search={search_total} _count={count_total} \
+                 expected={expected}"
+            );
+            assert_eq!(
+                search_total, expected,
+                "mixed={mixed} {field}: _search total"
+            );
+            assert_eq!(
+                count_total, expected,
+                "mixed={mixed} {field}: _count must agree with _search"
+            );
+        }
+        drop(state);
+        drop(router);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+async fn f16_trim_index(docs: &[(String, Value)]) -> axum::Router {
+    let state = AppState::default();
+    let router = app_router_with_state(AppRouterState {
+        app: state.clone(),
+        ..Default::default()
+    });
+    let definition = json!({
+        "settings": {"analysis": {"normalizer": {"trimmed": {"filter": ["trim"]}}}},
+        "mappings": {"properties": {"kw": {"type": "keyword", "normalizer": "trimmed"}}}
+    });
+    let created = send(&router, Method::PUT, "/trimidx", definition.to_string()).await;
+    assert_eq!(created["acknowledged"], true, "PUT /trimidx: {created}");
+    let mut ndjson = String::new();
+    for (id, source) in docs {
+        ndjson.push_str(&format!("{{\"index\":{{\"_id\":\"{id}\"}}}}\n{source}\n"));
+    }
+    let body = send(&router, Method::POST, "/trimidx/_bulk", ndjson).await;
+    assert_eq!(body["errors"], false, "bulk failed: {body:?}");
+    send(&router, Method::POST, "/trimidx/_refresh", String::new()).await;
+    router
+}
+
+#[tokio::test]
+async fn f16_trim_multi_match_search_and_count_agree() {
+    // P1 (re-review of 5e5df91): with a `trim` normalizer the query `" "`
+    // analyses to the token `""`, which `_search` finds through the
+    // synthesized posting of `{"kw":""}` while `_count` scored the
+    // unmapped predicate (`split_whitespace` yields no token). Both must
+    // count exactly the empty document — not the `" "` document, whose
+    // analysis `[""]` the indexer discards.
+    let router = f16_trim_index(&[
+        ("empty".into(), json!({"kw": ""})),
+        ("blank".into(), json!({"kw": " "})),
+        ("padded".into(), json!({"kw": " a "})),
+    ])
+    .await;
+    let query = json!({"multi_match": {"query": " ", "fields": ["kw"]}});
+    let (search_total, count_total) = f16_router_totals(&router, "trimidx", &query).await;
+    eprintln!("multi_match trim: _search={search_total} _count={count_total} expected=1");
+    assert_eq!(search_total, 1, "multi_match trim: _search total");
+    assert_eq!(
+        count_total, 1,
+        "multi_match trim: _count must agree with _search"
+    );
+}
+
+#[tokio::test]
+async fn f16_trim_blank_value_range_search_and_count_agree() {
+    // P2 (re-review of 5e5df91): `{"kw":" "}` under `trim` analyses to
+    // `[""]`; the indexer discards that tokenization product (only the
+    // synthesized keyword-empty term is indexed), but the range
+    // predicate kept it, so `_count` counted the blank document the
+    // FST walk never finds. The range `["",""]` counts only `{"kw":""}`.
+    let router = f16_trim_index(&[
+        ("empty".into(), json!({"kw": ""})),
+        ("blank".into(), json!({"kw": " "})),
+        ("padded".into(), json!({"kw": " a "})),
+    ])
+    .await;
+    let range = json!({"range": {"kw": {"gte": "", "lte": ""}}});
+    let (search_total, count_total) = f16_router_totals(&router, "trimidx", &range).await;
+    eprintln!("range trim blank: _search={search_total} _count={count_total} expected=1");
+    assert_eq!(search_total, 1, "range trim blank: _search total");
+    assert_eq!(
+        count_total, 1,
+        "range trim blank: _count must agree with _search"
+    );
+}
+
+/// Build a persisted data directory whose committed segment is then
+/// swapped for a genuine format-v1 segment (same artefact as
+/// [`f16_historical_segment_range_search_and_count_agree`]), over the
+/// two documents `{"kw":"","city":""}` and `{"kw":"F","city":"Aubelune"}`.
+/// With `poison`, the second document's `_source` additionally carries
+/// an empty field name (`"": "boom"`): the current analysis refuses it
+/// (`EmptyFieldName`), so a migration that re-analyses `_source` must
+/// fail on it — the swapped-in segment describes the unpoisoned
+/// document, which is exactly the injection (a legacy `_source` the
+/// new analysis cannot reindex). Returns the root and the manifest
+/// generation committed before the swap.
+async fn f16_legacy_dir_with_poison(poison: bool) -> (crate::test_scratch::Scratch, u64) {
+    let definition = json!({
+        "settings": {},
+        "mappings": {"properties": {
+            "kw": {"type": "keyword"},
+            "city": {"type": "text", "fields": {"raw": {"type": "keyword"}}}
+        }}
+    });
+    let mapping = surch_index::mapping::IndexMapping::from_properties_value(
+        &definition["mappings"]["properties"],
+    )
+    .expect("fixture mapping parses");
+    let root = crate::test_scratch::Scratch::new("l1c-hist-migration");
+    {
+        let state = AppState::open_with_data_dir(&root).expect("data dir");
+        let router = app_router_with_state(AppRouterState {
+            app: state.clone(),
+            ..Default::default()
+        });
+        let created = send(&router, Method::PUT, "/hist", definition.to_string()).await;
+        assert_eq!(created["acknowledged"], true, "PUT /hist: {created}");
+        let second = if poison {
+            "{\"index\":{\"_id\":\"1\"}}\n{\"kw\":\"F\",\"city\":\"Aubelune\",\"\":\"boom\"}\n"
+        } else {
+            "{\"index\":{\"_id\":\"1\"}}\n{\"kw\":\"F\",\"city\":\"Aubelune\"}\n"
+        };
+        let bulk = "{\"index\":{\"_id\":\"0\"}}\n{\"kw\":\"\",\"city\":\"\"}\n".to_owned() + second;
+        let body = send(&router, Method::POST, "/hist/_bulk", bulk).await;
+        if !poison {
+            assert_eq!(body["errors"], false, "bulk: {body}");
+        }
+        // The poisoned document stays retrievable from `_source` even
+        // though the current analysis cannot index it.
+        let fetched = send(&router, Method::GET, "/hist/_doc/1", String::new()).await;
+        assert_eq!(fetched["found"], true, "doc 1 retrievable: {fetched}");
+        send(&router, Method::POST, "/hist/_refresh", String::new()).await;
+    }
+    let dir = root
+        .join("indices")
+        .join(crate::persist::encode_index_dir_name("hist"));
+    let mut manifest = crate::persist::IndexManifest::read(&dir).expect("manifest");
+    assert!(
+        !manifest.segments.is_empty(),
+        "fixture segment count: {:?}",
+        manifest.segments.len()
+    );
+    let generation_before = manifest.generation;
+    let file_id: u64 = manifest.segments[0]
+        .meta
+        .name
+        .trim_start_matches("seg-")
+        .trim_end_matches(".seg")
+        .parse()
+        .expect("segment file id parses");
+    let legacy_docs = vec![
+        (
+            0,
+            vec![
+                ("kw".to_owned(), String::new()),
+                ("city".to_owned(), String::new()),
+            ],
+        ),
+        (
+            1,
+            vec![
+                ("kw".to_owned(), "F".to_owned()),
+                ("city".to_owned(), "Aubelune".to_owned()),
+            ],
+        ),
+    ];
+    manifest.segments[0] = surch_index::document_index::write_legacy_segment_for_test(
+        &dir,
+        file_id,
+        &mapping,
+        &legacy_docs,
+    )
+    .expect("legacy segment writes");
+    manifest.write(&dir).expect("manifest rewritten");
+    (root, generation_before)
+}
+
+#[tokio::test]
+async fn f16_historical_migration_is_committed_before_service() {
+    // P1 (3rd cross-review of 44a324b): the v1→v2 migration used to
+    // rebuild in memory only, so every restart redid it and no disk
+    // state proved it had run. The migration must now be committed
+    // (segment v2 + manifest generation) before the index serves: the
+    // first reopen bumps the generation exactly once, and a second
+    // reopen commits nothing because the on-disk segments are already
+    // format 2. Parity `_search == _count == 1` holds on both opens.
+    let (root, generation_before) = f16_legacy_dir_with_poison(false).await;
+    let dir = root
+        .join("indices")
+        .join(crate::persist::encode_index_dir_name("hist"));
+    for open_number in [1, 2] {
+        let state = AppState::open_with_data_dir(&root).expect("legacy data dir reopens");
+        let router = app_router_with_state(AppRouterState {
+            app: state.clone(),
+            ..Default::default()
+        });
+        for field in ["kw", "city.raw"] {
+            let range = json!({"range": {field: {"gte": "", "lte": ""}}});
+            let (search_total, count_total) = f16_router_totals(&router, "hist", &range).await;
+            eprintln!(
+                "open {open_number} {field}: _search={search_total} _count={count_total} \
+                 expected=1"
+            );
+            assert_eq!(search_total, 1, "open {open_number} {field}: _search total");
+            assert_eq!(
+                count_total, 1,
+                "open {open_number} {field}: _count must agree with _search"
+            );
+        }
+        drop(state);
+        drop(router);
+        let manifest = crate::persist::IndexManifest::read(&dir).expect("manifest after open");
+        eprintln!(
+            "open {open_number}: generation {} (before swap {generation_before})",
+            manifest.generation
+        );
+        assert_eq!(
+            manifest.generation,
+            generation_before + 1,
+            "open {open_number}: the migration commit must be on disk exactly once"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn f16_historical_migration_failure_refuses_the_open() {
+    // P1 (3rd cross-review of 44a324b), fail-closed branch: a live
+    // `_source` document the current analysis rejects sits in the
+    // middle of the migration stream. The reopen must refuse to open
+    // (no generation committed, nothing served) — never serve the
+    // partially rebuilt index with a warning, as the tolerant
+    // mapping-change rebuild does.
+    let (root, generation_before) = f16_legacy_dir_with_poison(true).await;
+    match AppState::open_with_data_dir(&root) {
+        Ok(_) => panic!(
+            "a migration that cannot reindex every live document must refuse the open, \
+             not serve a partially rebuilt index"
+        ),
+        Err(error) => {
+            eprintln!("refused open: {error}");
+        }
+    }
+    let dir = root
+        .join("indices")
+        .join(crate::persist::encode_index_dir_name("hist"));
+    let manifest =
+        crate::persist::IndexManifest::read(&dir).expect("manifest survives the refused open");
+    assert_eq!(
+        manifest.generation, generation_before,
+        "no migration generation may be committed when the rebuild fails"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn f16_exotic_normalizer_empty_multi_match_search_and_count_agree() {
+    // P1 (3rd cross-review of 44a324b): a normalizer that maps `""` to
+    // `" "` (then trims back to `""`) and erases `"x"` gives
+    // `{"kw":"x"}` the synthesized `""` posting, and analyses the
+    // `multi_match` query `""` to `[""]`. `_search` discards the raw
+    // empty query before analysis (0 hits); `_count` analysed it and
+    // counted the document (1, also under `bool.must`). Both must now
+    // apply the same raw-empty guard and agree on 0.
+    let definition = json!({
+        "settings": {"analysis": {
+            "char_filter": {
+                "empty_to_space": {"type": "pattern_replace", "pattern": "^$", "replacement": " "},
+                "erase_x": {"type": "pattern_replace", "pattern": "^x$", "replacement": ""}
+            },
+            "normalizer": {"exotic": {"type": "custom",
+                "char_filter": ["empty_to_space", "erase_x"], "filter": ["trim"]}}
+        }},
+        "mappings": {"properties": {"kw": {"type": "keyword", "normalizer": "exotic"}}}
+    });
+    let state = AppState::default();
+    let router = app_router_with_state(AppRouterState {
+        app: state.clone(),
+        ..Default::default()
+    });
+    let created = send(&router, Method::PUT, "/exotic", definition.to_string()).await;
+    assert_eq!(created["acknowledged"], true, "PUT /exotic: {created}");
+    let bulk = concat!(
+        "{\"index\":{\"_id\":\"x-doc\"}}\n{\"kw\":\"x\"}\n",
+        "{\"index\":{\"_id\":\"y-doc\"}}\n{\"kw\":\"y\"}\n",
+    );
+    let body = send(&router, Method::POST, "/exotic/_bulk", bulk.to_owned()).await;
+    assert_eq!(body["errors"], false, "bulk failed: {body:?}");
+    send(&router, Method::POST, "/exotic/_refresh", String::new()).await;
+
+    let empty = json!({"multi_match": {"query": "", "fields": ["kw"]}});
+    let (search_total, count_total) = f16_router_totals(&router, "exotic", &empty).await;
+    eprintln!(
+        "multi_match raw-empty query: _search={search_total} _count={count_total} expected=0"
+    );
+    assert_eq!(search_total, 0, "multi_match raw-empty: _search total");
+    assert_eq!(
+        count_total, 0,
+        "multi_match raw-empty: _count must agree with _search"
+    );
+
+    let must = json!({"bool": {"must": [empty]}});
+    let (search_total, count_total) = f16_router_totals(&router, "exotic", &must).await;
+    eprintln!(
+        "bool.must multi_match raw-empty: _search={search_total} _count={count_total} expected=0"
+    );
+    assert_eq!(
+        search_total, 0,
+        "bool.must multi_match raw-empty: _search total"
+    );
+    assert_eq!(
+        count_total, 0,
+        "bool.must multi_match raw-empty: _count must agree with _search"
+    );
+
+    // Control: the index itself answers normally.
+    let control = json!({"multi_match": {"query": "y", "fields": ["kw"]}});
+    let (search_total, count_total) = f16_router_totals(&router, "exotic", &control).await;
+    eprintln!("multi_match control: _search={search_total} _count={count_total} expected=1");
+    assert_eq!(search_total, 1, "multi_match control: _search total");
+    assert_eq!(count_total, 1, "multi_match control: _count total");
+}
+
+#[test]
+fn f16_logical_restore_refuses_a_document_the_analysis_rejects() {
+    // P1-1 (4th cross-review of 4641464): an archive holding
+    // `{"kw":""}` and `{"kw":"","":"boom"}` counts both `_source`
+    // documents as live on the ordinary write path, but
+    // `analyze_sources` discards the second (`EmptyFieldName`) after
+    // the count. The logical restore checked only `live_count` and
+    // published the partial index (`_search=1` / `_count=2` on the
+    // `["",""]` range). It must refuse — publish nothing — whenever
+    // the documents actually indexed fall short of the archive, the
+    // same discipline as the physical restore's segment
+    // `live_doc_count` check. A complete nominal restore is still
+    // accepted.
+    let definition = json!({
+        "mappings": {"properties": {"kw": {"type": "keyword"}}}
+    });
+    let mapping = surch_index::mapping::IndexMapping::from_properties_value(
+        &definition["mappings"]["properties"],
+    )
+    .expect("fixture mapping parses");
+    let app = AppState::default();
+
+    let restored = app.restore_logical_index(
+        "nominal",
+        mapping.clone(),
+        json!({}),
+        BTreeMap::new(),
+        vec![
+            ("0".into(), json!({"kw": ""})),
+            ("1".into(), json!({"kw": "x"})),
+        ],
+    );
+    eprintln!("logical restore nominal: {restored:?}");
+    assert_eq!(restored.expect("complete restore is accepted"), 2);
+    assert!(app.index_exists("nominal"), "nominal restore published");
+
+    let refused = app.restore_logical_index(
+        "partial",
+        mapping,
+        json!({}),
+        BTreeMap::new(),
+        vec![
+            ("0".into(), json!({"kw": ""})),
+            ("1".into(), json!({"kw": "", "": "boom"})),
+        ],
+    );
+    eprintln!("logical restore with rejected document: {refused:?}");
+    assert!(
+        refused.is_err(),
+        "a restore that cannot index every archived document must refuse, not publish a partial index"
+    );
+    assert!(
+        !app.index_exists("partial"),
+        "the refused restore must publish nothing"
+    );
+}
+
+#[tokio::test]
+async fn f16_object_value_on_erasing_keyword_search_and_count_agree() {
+    // P1-2 (4th cross-review of 4641464): on a `keyword` whose
+    // normalizer erases the exact text `{}` then trims, indexing
+    // `{"kw":{}}` serializes the object to `"{}"` at write time and
+    // synthesizes the `""` posting, while the `_source` predicate
+    // discarded objects outright — `_search=1` / `_count=0` on both
+    // the `["",""]` range and `multi_match` with query `" "`. The
+    // predicate must evaluate the same serialized form the indexer
+    // indexed. The `{"kw":"z"}` control proves neither query is
+    // blanket-accepting.
+    let definition = json!({
+        "settings": {"analysis": {
+            "char_filter": {
+                "erase_empty_object": {"type": "pattern_replace", "pattern": "^\\{\\}$", "replacement": ""}
+            },
+            "normalizer": {"eraser": {"type": "custom",
+                "char_filter": ["erase_empty_object"], "filter": ["trim"]}}
+        }},
+        "mappings": {"properties": {"kw": {"type": "keyword", "normalizer": "eraser"}}}
+    });
+    let state = AppState::default();
+    let router = app_router_with_state(AppRouterState {
+        app: state.clone(),
+        ..Default::default()
+    });
+    let created = send(&router, Method::PUT, "/objkw", definition.to_string()).await;
+    assert_eq!(created["acknowledged"], true, "PUT /objkw: {created}");
+    let bulk = concat!(
+        "{\"index\":{\"_id\":\"obj-doc\"}}\n{\"kw\":{}}\n",
+        "{\"index\":{\"_id\":\"z-doc\"}}\n{\"kw\":\"z\"}\n",
+    );
+    let body = send(&router, Method::POST, "/objkw/_bulk", bulk.to_owned()).await;
+    assert_eq!(body["errors"], false, "bulk failed: {body:?}");
+    send(&router, Method::POST, "/objkw/_refresh", String::new()).await;
+
+    let range = json!({"range": {"kw": {"gte": "", "lte": ""}}});
+    let (search_total, count_total) = f16_router_totals(&router, "objkw", &range).await;
+    eprintln!("object range [\"\",\"\"]: _search={search_total} _count={count_total} expected=1");
+    assert_eq!(search_total, 1, "object range: _search total");
+    assert_eq!(
+        count_total, 1,
+        "object range: _count must agree with _search"
+    );
+
+    let multi = json!({"multi_match": {"query": " ", "fields": ["kw"]}});
+    let (search_total, count_total) = f16_router_totals(&router, "objkw", &multi).await;
+    eprintln!("object multi_match: _search={search_total} _count={count_total} expected=1");
+    assert_eq!(search_total, 1, "object multi_match: _search total");
+    assert_eq!(
+        count_total, 1,
+        "object multi_match: _count must agree with _search"
+    );
+}
+
+#[tokio::test]
+async fn f16_literal_field_shadowing_subfield_search_and_count_agree() {
+    // P1 (5th cross-review of cde2252): the mapping declares BOTH
+    // `p` with a `raw` keyword sub-field under the `eraser`
+    // normalizer AND a literal top-level `p.raw` keyword without a
+    // normalizer. The indexer resolves the collision toward the
+    // SUB-FIELD: `analyze_document` fans the parent `p` value out
+    // under the path `p.raw` with the sub-field chain
+    // (`document_index.rs`, `subfield_terms`), never consulting the
+    // literal declaration — so `{"p":[[{}]]}` writes the `""`
+    // posting under `p.raw`. The `_source` predicate resolved
+    // toward the LITERAL (`source_path` returns `p.raw` itself
+    // when a literal field exists, and `resolve_field` is
+    // literal-first), found no `p.raw` key in the document, and
+    // `_count` returned 0 where `_search` returned 1. The
+    // predicate must mirror the indexer: parent key, sub-field
+    // chain. The scalar case (`" Hello "` -> `"Hello"` by the
+    // sub-field `trim`, verbatim under the literal) proves the
+    // alignment is not limited to the empty key.
+    let definition = json!({
+        "settings": {"analysis": {
+            "char_filter": {
+                "erase_empty_object": {"type": "pattern_replace", "pattern": "^\\{\\}$", "replacement": ""}
+            },
+            "normalizer": {"eraser": {"type": "custom",
+                "char_filter": ["erase_empty_object"], "filter": ["trim"]}}
+        }},
+        "mappings": {"properties": {
+            "p": {"type": "keyword", "fields": {"raw": {"type": "keyword", "normalizer": "eraser"}}},
+            "p.raw": {"type": "keyword"}
+        }}
+    });
+    let state = AppState::default();
+    let router = app_router_with_state(AppRouterState {
+        app: state.clone(),
+        ..Default::default()
+    });
+    let created = send(&router, Method::PUT, "/collide", definition.to_string()).await;
+    assert_eq!(created["acknowledged"], true, "PUT /collide: {created}");
+    // P2 (6th cross-review of 710c89b): the fixture also carries the
+    // literal key alone and both keys in one document, so the union
+    // of the two writings is probed from every side — the `["",""]`
+    // range then counts obj + literal-only + both (3) and the
+    // `[Hello,Hello]` range counts scalar + both-parent (2).
+    let bulk = concat!(
+        "{\"index\":{\"_id\":\"obj-doc\"}}\n{\"p\":[[{}]]}\n",
+        "{\"index\":{\"_id\":\"scalar-doc\"}}\n{\"p\":\" Hello \"}\n",
+        "{\"index\":{\"_id\":\"control-doc\"}}\n{\"p\":\"zzz\"}\n",
+        "{\"index\":{\"_id\":\"literal-doc\"}}\n{\"p.raw\":\"\"}\n",
+        "{\"index\":{\"_id\":\"both-doc\"}}\n{\"p\":\" Hello \",\"p.raw\":\"\"}\n",
+    );
+    let body = send(&router, Method::POST, "/collide/_bulk", bulk.to_owned()).await;
+    assert_eq!(body["errors"], false, "bulk failed: {body:?}");
+    send(&router, Method::POST, "/collide/_refresh", String::new()).await;
+
+    let range = json!({"range": {"p.raw": {"gte": "", "lte": ""}}});
+    let (search_total, count_total) = f16_router_totals(&router, "collide", &range).await;
+    eprintln!(
+        "collision range [\"\",\"\"]: _search={search_total} _count={count_total} expected=3"
+    );
+    assert_eq!(search_total, 3, "collision empty range: _search total");
+    assert_eq!(
+        count_total, 3,
+        "collision empty range: _count must agree with _search"
+    );
+
+    let range = json!({"range": {"p.raw": {"gte": "Hello", "lte": "Hello"}}});
+    let (search_total, count_total) = f16_router_totals(&router, "collide", &range).await;
+    eprintln!(
+        "collision range [Hello,Hello]: _search={search_total} _count={count_total} expected=2"
+    );
+    assert_eq!(search_total, 2, "collision scalar range: _search total");
+    assert_eq!(
+        count_total, 2,
+        "collision scalar range: _count must agree with _search"
+    );
+}
+
+#[tokio::test]
+async fn f16_dotted_subfield_name_collision_search_and_count_agree() {
+    // P1-1 (6th cross-review of 710c89b): the mapping declares `p`
+    // with a keyword sub-field NAMED `a.raw` AND a literal `p.a.raw`
+    // keyword. The indexer fans the parent value out under the path
+    // `p.a.raw` (`{field}.{sub_name}`), so `{"p":""}` writes the `""`
+    // posting there. The `_source` predicate split the queried field
+    // at its LAST dot (`p.a` + `raw`), found no `p.a` parent, and
+    // read only the absent literal key: `_search=1`, `_count=0` on
+    // `["",""]`. The predicate must try every split point against
+    // the declared sub-fields, mirroring the indexer. The fixture
+    // covers the parent key alone, the literal key alone, both keys
+    // in one document, on the empty range and on a scalar range.
+    let definition = json!({
+        "settings": {},
+        "mappings": {"properties": {
+            "p": {"type": "keyword", "fields": {"a.raw": {"type": "keyword"}}},
+            "p.a.raw": {"type": "keyword"}
+        }}
+    });
+    let state = AppState::default();
+    let router = app_router_with_state(AppRouterState {
+        app: state.clone(),
+        ..Default::default()
+    });
+    let created = send(&router, Method::PUT, "/dotted", definition.to_string()).await;
+    assert_eq!(created["acknowledged"], true, "PUT /dotted: {created}");
+    let bulk = concat!(
+        "{\"index\":{\"_id\":\"parent-empty\"}}\n{\"p\":\"\"}\n",
+        "{\"index\":{\"_id\":\"literal-empty\"}}\n{\"p.a.raw\":\"\"}\n",
+        "{\"index\":{\"_id\":\"both\"}}\n{\"p\":\"x\",\"p.a.raw\":\"\"}\n",
+        "{\"index\":{\"_id\":\"control\"}}\n{\"p\":\"zzz\",\"p.a.raw\":\"yyy\"}\n",
+        "{\"index\":{\"_id\":\"parent-hello\"}}\n{\"p\":\"Hello\"}\n",
+        "{\"index\":{\"_id\":\"literal-hello\"}}\n{\"p.a.raw\":\"Hello\"}\n",
+    );
+    let body = send(&router, Method::POST, "/dotted/_bulk", bulk.to_owned()).await;
+    assert_eq!(body["errors"], false, "bulk failed: {body:?}");
+    send(&router, Method::POST, "/dotted/_refresh", String::new()).await;
+
+    let range = json!({"range": {"p.a.raw": {"gte": "", "lte": ""}}});
+    let (search_total, count_total) = f16_router_totals(&router, "dotted", &range).await;
+    eprintln!(
+        "dotted-subfield range [\"\",\"\"]: _search={search_total} _count={count_total} expected=3"
+    );
+    assert_eq!(search_total, 3, "dotted empty range: _search total");
+    assert_eq!(
+        count_total, 3,
+        "dotted empty range: _count must agree with _search"
+    );
+
+    let range = json!({"range": {"p.a.raw": {"gte": "Hello", "lte": "Hello"}}});
+    let (search_total, count_total) = f16_router_totals(&router, "dotted", &range).await;
+    eprintln!(
+        "dotted-subfield range [Hello,Hello]: _search={search_total} _count={count_total} expected=2"
+    );
+    assert_eq!(search_total, 2, "dotted scalar range: _search total");
+    assert_eq!(
+        count_total, 2,
+        "dotted scalar range: _count must agree with _search"
+    );
+}
+
+#[tokio::test]
+async fn f16_empty_field_name_document_search_and_count_agree() {
+    // P1-2 (6th cross-review of 710c89b): `{"p":"","":"boom"}` is
+    // accepted by the HTTP parse, its `_source` is retained, but
+    // `analyze_document` rejects the WHOLE document
+    // (`EmptyFieldName`), so it carries no posting at all. The
+    // `_source` predicate synthesized the parent's `""` anyway:
+    // `_search=0`, `_count=1` on `["",""]`. A document the analysis
+    // refuses has no index terms on ANY field — the predicate must
+    // mirror that refusal. The plain-keyword index proves the same
+    // false positive without any collision (pre-existing write-side
+    // retention of a retrievable but unindexed document, pinned by
+    // the GET below).
+    let definition = json!({
+        "settings": {},
+        "mappings": {"properties": {
+            "p": {"type": "keyword", "fields": {"raw": {"type": "keyword"}}},
+            "p.raw": {"type": "keyword"},
+            "kw": {"type": "keyword"}
+        }}
+    });
+    let state = AppState::default();
+    let router = app_router_with_state(AppRouterState {
+        app: state.clone(),
+        ..Default::default()
+    });
+    let created = send(&router, Method::PUT, "/poisoned", definition.to_string()).await;
+    assert_eq!(created["acknowledged"], true, "PUT /poisoned: {created}");
+    let bulk = concat!(
+        "{\"index\":{\"_id\":\"poison\"}}\n{\"p\":\"\",\"kw\":\"\",\"\":\"boom\"}\n",
+        "{\"index\":{\"_id\":\"control\"}}\n{\"p\":\"\",\"kw\":\"\"}\n",
+    );
+    let body = send(&router, Method::POST, "/poisoned/_bulk", bulk.to_owned()).await;
+    eprintln!("poisoned bulk: {body}");
+    // Pre-existing write-side behaviour, classified in the PR
+    // comment: the unindexable document is silently accepted
+    // (`created`, no bulk error) and stays retrievable by id; only
+    // its field postings are absent. This lot aligns the `_source`
+    // predicates on that absence; refusing the document at write
+    // time is the separate clean fix the conductor arbitrates.
+    assert_eq!(body["errors"], false, "poisoned bulk acceptance: {body}");
+    send(&router, Method::POST, "/poisoned/_refresh", String::new()).await;
+    let fetched = send(&router, Method::GET, "/poisoned/_doc/poison", String::new()).await;
+    eprintln!(
+        "poisoned doc by id: found={} source={}",
+        fetched["found"], fetched["_source"]
+    );
+    assert_eq!(
+        fetched["found"], true,
+        "poisoned doc stays retrievable: {fetched}"
+    );
+
+    let match_all = json!({"match_all": {}});
+    let (search_total, count_total) = f16_router_totals(&router, "poisoned", &match_all).await;
+    eprintln!("poisoned match_all: _search={search_total} _count={count_total} expected=2/2");
+    assert_eq!(search_total, 2, "poisoned match_all: _search total");
+    assert_eq!(count_total, 2, "poisoned match_all: _count total");
+
+    let range = json!({"range": {"p.raw": {"gte": "", "lte": ""}}});
+    let (search_total, count_total) = f16_router_totals(&router, "poisoned", &range).await;
+    eprintln!(
+        "poisoned collision range [\"\",\"\"]: _search={search_total} _count={count_total} expected=1"
+    );
+    assert_eq!(search_total, 1, "poisoned collision range: _search total");
+    assert_eq!(
+        count_total, 1,
+        "poisoned collision range: _count must agree with _search"
+    );
+
+    let range = json!({"range": {"kw": {"gte": "", "lte": ""}}});
+    let (search_total, count_total) = f16_router_totals(&router, "poisoned", &range).await;
+    eprintln!(
+        "poisoned plain range [\"\",\"\"]: _search={search_total} _count={count_total} expected=1"
+    );
+    assert_eq!(search_total, 1, "poisoned plain range: _search total");
+    assert_eq!(
+        count_total, 1,
+        "poisoned plain range: _count must agree with _search"
+    );
+}
+
+#[tokio::test]
+async fn f16_date_literal_collision_search_and_count_agree() {
+    // P1-3 (6th cross-review of 710c89b): `p` carries a keyword `raw`
+    // sub-field and the literal `p.raw` is a `date`. The postings of
+    // `p.raw` are the UNION of both writings, so the `_search` date
+    // shortcut — which rebuilds a value from every term and applies
+    // the date predicate, lexical fallback included — accepted the
+    // keyword sub-field's `""` term (and a date-looking keyword
+    // term) as date values: `_search=3`, `_count=1` under
+    // `lte:"20000101"` while `_count` reads only the literal date
+    // key. The shortcut's certificate (every term rebuilds a value
+    // OF THE LITERAL FIELD) is void under the collision, so it must
+    // decline and leave the `_source` predicate — the literal
+    // reading `_count` applies — to answer. The plain `d` date field
+    // beside it proves the shortcut still serves without collision.
+    let definition = json!({
+        "settings": {},
+        "mappings": {"properties": {
+            "p": {"type": "keyword", "fields": {"raw": {"type": "keyword"}}},
+            "p.raw": {"type": "date"},
+            "d": {"type": "date"}
+        }}
+    });
+    let state = AppState::default();
+    let router = app_router_with_state(AppRouterState {
+        app: state.clone(),
+        ..Default::default()
+    });
+    let created = send(&router, Method::PUT, "/datecollide", definition.to_string()).await;
+    assert_eq!(created["acknowledged"], true, "PUT /datecollide: {created}");
+    let bulk = concat!(
+        "{\"index\":{\"_id\":\"parent-empty\"}}\n{\"p\":\"\"}\n",
+        "{\"index\":{\"_id\":\"literal-out\"}}\n{\"p.raw\":\"20260101\"}\n",
+        "{\"index\":{\"_id\":\"literal-in\"}}\n{\"p.raw\":\"19990101\"}\n",
+        "{\"index\":{\"_id\":\"parent-date-like\"}}\n{\"p\":\"19990101\"}\n",
+        "{\"index\":{\"_id\":\"plain-in\"}}\n{\"d\":\"19990101\"}\n",
+        "{\"index\":{\"_id\":\"plain-out\"}}\n{\"d\":\"20260101\"}\n",
+    );
+    let body = send(&router, Method::POST, "/datecollide/_bulk", bulk.to_owned()).await;
+    assert_eq!(body["errors"], false, "bulk failed: {body:?}");
+    send(
+        &router,
+        Method::POST,
+        "/datecollide/_refresh",
+        String::new(),
+    )
+    .await;
+
+    let range = json!({"range": {"p.raw": {"lte": "20000101"}}});
+    let (search_total, count_total) = f16_router_totals(&router, "datecollide", &range).await;
+    eprintln!("date collision lte20000101: _search={search_total} _count={count_total} expected=1");
+    assert_eq!(search_total, 1, "date collision range: _search total");
+    assert_eq!(
+        count_total, 1,
+        "date collision range: _count must agree with _search"
+    );
+
+    let range = json!({"range": {"d": {"lte": "20000101"}}});
+    let (search_total, count_total) = f16_router_totals(&router, "datecollide", &range).await;
+    eprintln!("date plain lte20000101: _search={search_total} _count={count_total} expected=1");
+    assert_eq!(search_total, 1, "date plain range: _search total");
+    assert_eq!(
+        count_total, 1,
+        "date plain range: _count must agree with _search"
+    );
 }
 
 async fn f16_custom_index(
@@ -4745,7 +5653,12 @@ async fn f16_norms_after_purged_merge_require_postings() {
             .field_scoring_stats("city.raw")
             .expect("merged field stats");
         assert_eq!(stats.doc_count, 2);
-        assert_eq!(stats.avg_doc_len, 1.0, "purged counts alone would certify");
+        // Postings completion: the purged merge recomputes the stats
+        // from the surviving postings, which now include the "" term —
+        // 3 terms over 2 documents, so the counts alone no longer
+        // (falsely) certify single-valuedness; `every_value` below
+        // still requires Postings.
+        assert_eq!(stats.avg_doc_len, 1.5, "merged stats count the empty term");
         assert_eq!(
             reader.every_value("city.raw"),
             crate::state::EveryValue::Postings
@@ -4756,14 +5669,9 @@ async fn f16_norms_after_purged_merge_require_postings() {
     for mode in [None, Some(true), Some(false)] {
         let (response, served) = f16_search(&state, &[INDEX.to_owned()], &request, mode);
         assert_eq!(served, usize::from(mode != Some(false)));
-        if mode == Some(false) {
-            // General path: the empty keyword value is stored, so ""
-            // counts here. The Postings modes above still lose it (see
-            // `f16_empty_string_city_value_counts_empty_key_on_all_paths`).
-            f16_assert_counts(&response, &[("", 1), ("A", 1), ("B", 1)]);
-        } else {
-            f16_assert_counts(&response, &[("A", 1), ("B", 1)]);
-        }
+        // Postings completion: "" counts in every mode now (see
+        // `f16_empty_string_city_value_counts_empty_key_on_all_paths`).
+        f16_assert_counts(&response, &[("", 1), ("A", 1), ("B", 1)]);
     }
 }
 
