@@ -4676,6 +4676,137 @@ impl InMemoryIndex {
         );
     }
 
+    /// Strict streaming rebuild for the legacy-segment migration at
+    /// reopen (3rd cross-review P1-1). Unlike [`Self::rebuild_index`]
+    /// (the tolerant mapping-change path), this one is fail-closed and
+    /// bounded: documents are read from `_source`, analysed and
+    /// inserted in batches of 4 096 without ever materialising the
+    /// whole corpus (the collected-`documents` pass of
+    /// `rebuild_index` is exactly what this avoids); the published
+    /// index is only swapped once every live document has been
+    /// reindexed, and any analysis or insertion refusal aborts with
+    /// an error so the caller refuses the open instead of serving a
+    /// partially rebuilt index. Returns the number of documents
+    /// actually reindexed — the caller compares it against the loaded
+    /// `live_count`, so a silently skipped document (e.g. a missing
+    /// `_source` slot) also refuses the open. The caller commits the
+    /// result before serving, so a restart never redoes the migration.
+    fn migrate_legacy_segments(&mut self) -> Result<usize, PersistError> {
+        let started = Instant::now();
+        let dir = self
+            .persist
+            .as_ref()
+            .map_or_else(std::path::PathBuf::new, |state| state.dir.clone());
+        let corrupt = |reason: String| PersistError::corrupt(dir.clone(), reason);
+        let next_doc_id = self.next_doc_id;
+        // Same value-kinds re-recording as `rebuild_index`, computed
+        // off to the side and only published with the new segment.
+        let tracker = doc_values::KindTracker::new(&self.mapping);
+        let mut value_kinds = doc_values::FieldValueKinds::default();
+        let mut slot = surch_index::document_index::generation::SlotBuilder::new();
+        let mut analyzed: Vec<(u32, surch_index::document_index::AnalyzedDocument)> =
+            Vec::with_capacity(4096);
+        fn flush_batch(
+            slot: &mut surch_index::document_index::generation::SlotBuilder,
+            analyzed: &mut Vec<(u32, surch_index::document_index::AnalyzedDocument)>,
+            dir: &std::path::Path,
+        ) -> Result<usize, PersistError> {
+            if analyzed.is_empty() {
+                return Ok(0);
+            }
+            let base = analyzed.first().expect("non-empty chunk").0;
+            let count = analyzed.last().expect("non-empty chunk").0 - base + 1;
+            let inserted = analyzed.len();
+            slot.insert_batch(base, count, std::mem::take(analyzed))
+                .map_err(|error| {
+                    PersistError::corrupt(
+                        dir,
+                        format!(
+                            "legacy migration batch at doc {base} was refused: {error}; \
+                             refusing to open a partially rebuilt index"
+                        ),
+                    )
+                })?;
+            Ok(inserted)
+        }
+        let mut inserted = 0usize;
+        for doc_id in 0..next_doc_id {
+            let Some(blob) = self.blob_for_doc_id(doc_id) else {
+                continue;
+            };
+            let parsed = parse_source_blob(&blob, &self.source_store);
+            if !tracker.is_empty() {
+                value_kinds.merge(&tracker, &tracker.classify(&parsed));
+            }
+            let fields = indexed_fields_for_document(&parsed, &self.mapping);
+            let document = surch_index::document_index::analyze_document(&fields, &self.mapping)
+                .map_err(|error| {
+                    corrupt(format!(
+                        "legacy migration cannot analyse document {doc_id}: {error}; \
+                         refusing to open a partially rebuilt index"
+                    ))
+                })?;
+            analyzed.push((doc_id, document));
+            if analyzed.len() == 4096 {
+                inserted += flush_batch(&mut slot, &mut analyzed, &dir)?;
+            }
+        }
+        drop(tracker);
+        inserted += flush_batch(&mut slot, &mut analyzed, &dir)?;
+        // The count actually reindexed, checked before anything is
+        // swapped in: a silently skipped live document (missing
+        // `_source` slot) refuses here, with the published index and
+        // the on-disk generation both untouched.
+        if inserted != self.live_count as usize {
+            return Err(corrupt(format!(
+                "legacy migration reindexed {inserted} document(s) but the loaded \
+                 live count is {}; refusing to open a partially rebuilt index",
+                self.live_count
+            )));
+        }
+        let (disk_enabled, p2_integrity_max_bytes) = self.index.generation_seal_params();
+        let sealed = surch_index::document_index::generation::seal_generation(
+            surch_index::document_index::generation::FrozenGeneration {
+                slots: vec![slot],
+                doc_base: 0,
+                doc_end: next_doc_id,
+                intra_tombstones: Vec::new(),
+                disk_enabled,
+                p2_integrity_max_bytes,
+            },
+        );
+        match sealed {
+            Some(sealed) => {
+                self.scroll_generation = Arc::default();
+                Arc::make_mut(&mut self.index).clear();
+                let writer = Arc::make_mut(&mut self.index);
+                writer.install_sealed_segment(&sealed);
+                writer.push_empty_active_segment(next_doc_id);
+            }
+            None if inserted == 0 => {
+                // No live document to carry over (every loaded slot
+                // was dead): the empty index is the complete result.
+                self.scroll_generation = Arc::default();
+                Arc::make_mut(&mut self.index).clear();
+                Arc::make_mut(&mut self.index).push_empty_active_segment(next_doc_id);
+            }
+            None => {
+                return Err(corrupt(format!(
+                    "legacy migration reindexed {inserted} document(s) but sealed to \
+                     nothing; refusing to open a partially rebuilt index"
+                )));
+            }
+        }
+        self.value_kinds = value_kinds.into();
+        self.terms_finalized = false;
+        REBUILD_INDEX_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        REBUILD_INDEX_NS.fetch_add(
+            started.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        Ok(inserted)
+    }
+
     /// Install a sealed generation: its segment, its id and prefix layers (each
     /// joined to the small ones before it, unless those are gone), the deaths
     /// it caused in older segments, and the counters it leaves. The new version
@@ -4877,14 +5008,9 @@ impl InMemoryIndex {
     }
 
     fn term_hits(&self, field: &str, value: &str) -> Vec<String> {
-        if field.trim().is_empty() || value.is_empty() {
+        let Some(token) = accepted_term_token(field, value, &self.mapping) else {
             return Vec::new();
-        }
-
-        let token = normalized_term_for_field(value, field, &self.mapping);
-        if token.is_empty() {
-            return Vec::new();
-        }
+        };
 
         // Lot C `C1b` sous-pas 2: disk-backed path — `self.index.postings`
         // reads the RAM `doc_ids_flat` channel, intentionally empty when
@@ -4931,13 +5057,9 @@ impl InMemoryIndex {
     /// resolution intersects these dense ints; public ids are resolved only for
     /// the final top-K window. Same doc set as `term_hits` (parity-safe).
     fn term_hits_internal(&self, field: &str, value: &str) -> Vec<u32> {
-        if field.trim().is_empty() || value.is_empty() {
+        let Some(token) = accepted_term_token(field, value, &self.mapping) else {
             return Vec::new();
-        }
-        let token = normalized_term_for_field(value, field, &self.mapping);
-        if token.is_empty() {
-            return Vec::new();
-        }
+        };
         // Lot C `C1b` sous-pas 2: see `term_hits`'s disk branch above —
         // same rationale, this method already returns owned `Vec<u32>`.
         if self.index.postings_disk_backed() {
@@ -4965,13 +5087,9 @@ impl InMemoryIndex {
         field: &str,
         value: &str,
     ) -> Result<Vec<u32>, PostingsReadError> {
-        if field.trim().is_empty() || value.is_empty() {
+        let Some(token) = accepted_term_token(field, value, &self.mapping) else {
             return Ok(Vec::new());
-        }
-        let token = normalized_term_for_field(value, field, &self.mapping);
-        if token.is_empty() {
-            return Ok(Vec::new());
-        }
+        };
         if consume_term_read_error_injection() {
             return Err(PostingsReadError::Io);
         }
@@ -6757,14 +6875,18 @@ impl<'a> IndexReader<'a> {
     }
 
     pub(crate) fn candidate_tokens(&self, field: &str, value: &str, is_match: bool) -> Vec<String> {
-        if field.trim().is_empty() || value.is_empty() {
-            return Vec::new();
-        }
         if is_match {
+            // Match leaves keep their pre-guard semantics exactly (a raw
+            // `""` is rejected here, as before the unified guard): the
+            // term guard below governs TERM leaves only.
+            if field.trim().is_empty() || value.is_empty() {
+                return Vec::new();
+            }
             normalized_terms_for_field(value, field, self.mapping())
         } else {
-            let term = normalized_term_for_field(value, field, self.mapping());
-            (!term.is_empty()).then_some(term).into_iter().collect()
+            accepted_term_token(field, value, self.mapping())
+                .into_iter()
+                .collect()
         }
     }
 
@@ -7636,6 +7758,30 @@ fn normalized_term_for_field(value: &str, field: &str, mapping: &IndexMapping) -
     mapping.term_query_value(field, value)
 }
 
+/// The raw-value guard shared by every `term`/`terms` acceptance path
+/// (postings lookups, candidate tokens, leapfrog conjunctions and both
+/// `_source` predicates): a blank field name or a raw empty value is
+/// rejected — even when an exotic normalizer would analyse `""` to a
+/// token — while a raw non-empty value is accepted whatever it
+/// normalizes to.
+pub(crate) fn term_raw_value_accepted(field: &str, raw_value: &str) -> bool {
+    !field.trim().is_empty() && !raw_value.is_empty()
+}
+
+/// The token a `term`/`terms` query addresses on `field`, under
+/// [`term_raw_value_accepted`]: `None` for a rejected raw value,
+/// otherwise the normalized term — which may be `""` (e.g. `" "` under
+/// a `trim` normalizer), addressing the synthesized `""` posting of an
+/// empty keyword value instead of being rejected for normalizing empty.
+pub(crate) fn accepted_term_token(
+    field: &str,
+    raw_value: &str,
+    mapping: &IndexMapping,
+) -> Option<String> {
+    term_raw_value_accepted(field, raw_value)
+        .then(|| normalized_term_for_field(raw_value, field, mapping))
+}
+
 /// L2: the terms a full-text query (`match` & co) looks up — the field's ES
 /// search analysis (`search_analyzer`, custom chains from
 /// `settings.analysis`, the keyword normalizer for keyword fields and
@@ -7644,7 +7790,10 @@ fn normalized_terms_for_field(value: &str, field: &str, mapping: &IndexMapping) 
     mapping.search_terms(field, value)
 }
 
-fn indexed_fields_for_document(document: &Value, mapping: &IndexMapping) -> Vec<(String, String)> {
+pub(crate) fn indexed_fields_for_document(
+    document: &Value,
+    mapping: &IndexMapping,
+) -> Vec<(String, String)> {
     let Some(object) = document.as_object() else {
         return Vec::new();
     };
@@ -10122,7 +10271,11 @@ impl AppState {
     /// in which case the caller falls back to the generic `BTreeSet` candidate
     /// path. Parity: the result equals the intersection of the clauses' match
     /// sets — `conjunction_hits_internal` enforces that.
-    pub fn conjunction_leapfrog(&self, index: &str, clauses: &[(&str, &str)]) -> Option<Vec<u32>> {
+    pub fn conjunction_leapfrog(
+        &self,
+        index: &str,
+        clauses: &[(&str, &str, bool)],
+    ) -> Option<Vec<u32>> {
         self.ensure_terms_ready(index);
         let store = self
             .store
@@ -10130,7 +10283,16 @@ impl AppState {
             .expect("in-memory API state lock should not be poisoned");
         let data = store.indices.get(index)?;
         let mut terms: Vec<(String, String)> = Vec::with_capacity(clauses.len());
-        for &(field, value) in clauses {
+        for &(field, value, is_term) in clauses {
+            // Unified term guard, TERM clauses only (`is_term`): a raw
+            // empty term clause declines to the generic path (which
+            // rejects it) instead of analysing it to an empty token and
+            // reading the empty posting. MATCH clauses keep the base
+            // semantics exactly — a raw `""` match analysed to a single
+            // token (e.g. the exotic normalizer) still reads its posting.
+            if is_term && !term_raw_value_accepted(field, value) {
+                return None;
+            }
             let mut toks = normalized_terms_for_field(value, field, &data.mapping);
             // Single-token only: a multi-token match is a per-token OR/AND that
             // does not reduce to one posting list — let the caller fall back.
@@ -11782,6 +11944,44 @@ impl InMemoryIndex {
         index.persist = Some(state);
         index.value_kinds = value_kinds.into();
         index.follow_refresh_settings();
+        // Postings completion: a format-v1 segment's dictionary may lack
+        // the synthesized `""` keyword term, which would leave `_search`
+        // (FST walk) and `_count` (`_source` predicate) disagreeing on
+        // the empty-keyword range — per segment, mixed indexes included.
+        // The segment alone cannot identify those documents (keyword
+        // fields record no per-doc lengths), so migrate here, before
+        // serving: strictly reindex every live `_source` document
+        // through the current analysis (streamed in batches, never the
+        // whole corpus in memory), verify the reindexed count against
+        // the loaded `live_count`, then commit the format-2 generation
+        // in place. Fail-closed (3rd cross-review P1-1): any refusal
+        // or a failed commit aborts the open — no partially rebuilt
+        // index is ever served, and a restart never redoes a migration
+        // that already committed. A crash before the manifest rename
+        // leaves the previous generation valid, so the next start
+        // simply retries the migration. Cost: one full re-analysis at
+        // the first open of a legacy snapshot only.
+        if index.index.has_legacy_segments() {
+            tracing::info!(
+                target: "surch_api",
+                index = %manifest.name,
+                "legacy segment format reopened; migrating postings from _source \
+                 so the synthesized empty-keyword term is indexed"
+            );
+            let reindexed = index.migrate_legacy_segments()?;
+            if reindexed != live_count as usize {
+                return Err(PersistError::corrupt(
+                    dir,
+                    format!(
+                        "legacy migration reindexed {reindexed} document(s) but the \
+                         loaded live count is {live_count}; refusing to serve a \
+                         partially rebuilt index"
+                    ),
+                ));
+            }
+            index.persist_opened(&manifest.name)?;
+            index.terms_finalized = true;
+        }
         Ok((manifest.name, index))
     }
 }
@@ -12170,6 +12370,23 @@ impl AppState {
         if u64::from(index.live_count) != expected {
             return Err("restored live count disagrees with logical snapshot".into());
         }
+        // 4th cross-review P1-1: `live_count` counts the `_source`
+        // documents the write path accepted, including one the
+        // analysis then discarded (`analyze_sources` keeps a document
+        // whose analysis fails retrievable but unindexed). The
+        // segment live count only holds documents actually indexed
+        // (the live bit is set in `merge_analyzed`), so comparing it
+        // too — the same discipline as the physical restore's
+        // `live_doc_count` check and the startup migration's
+        // reindexed count — refuses a logical restore that would
+        // publish a partial index instead of the archived corpus.
+        if index.index.live_doc_count() as u64 != expected {
+            return Err(
+                "restored indexed count disagrees with logical snapshot: a document \
+                 counts as live but was not indexed, refusing a partial restore"
+                    .into(),
+            );
+        }
         let Some(data_dir) = data_dir else {
             return self
                 .publish_restored_index(target, index, aliases)
@@ -12247,6 +12464,20 @@ impl AppState {
             return Err(PersistError::corrupt(
                 staging,
                 "restored live count disagrees with segment metadata",
+            )
+            .into());
+        }
+        // 3rd cross-review P1-1 (d): the meta `live_count` alone does
+        // not prove the segments carry that many live documents — for
+        // a legacy snapshot the reopen migrates (reindexes) inside
+        // `open_persisted`, whose own count check runs against the
+        // documents actually reindexed. Compare the segment live
+        // count as well, so a restore never publishes an index whose
+        // segments hold fewer documents than the snapshot promises.
+        if expected_count.is_some_and(|count| index.index.live_doc_count() as u64 != count) {
+            return Err(PersistError::corrupt(
+                staging,
+                "restored segment live count disagrees with logical snapshot",
             )
             .into());
         }

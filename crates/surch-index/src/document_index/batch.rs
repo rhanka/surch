@@ -113,16 +113,23 @@ impl AnalyzedBatch {
             }
             batch.docs.push(position);
             batch.entries += document.postings.len()
+                + document.empty_keyword_values.len()
                 + document.prefixes.len()
                 + document.field_lengths.len()
                 + document.subfield_values.len();
             for (field, term, positions) in document.postings {
-                // An empty term (empty keyword value) is not indexed; skipping
-                // it keeps one odd value from losing the rest of the document.
+                // An empty term produced by tokenization is still not
+                // indexed; skipping it keeps one odd value from losing the
+                // rest of the document. The synthesized empty KEYWORD
+                // value arrives apart (`empty_keyword_values`) and is
+                // grouped below — no silent skip.
                 if !term.is_empty() {
                     let freq = Posting::freq_from_positions(&positions);
                     group(&mut batch.postings, field).push(term, position, freq);
                 }
+            }
+            for field in document.empty_keyword_values {
+                group(&mut batch.postings, field).push(String::new(), position, 1);
             }
             for (field, prefix) in document.prefixes {
                 group(&mut batch.prefixes, field).push(prefix, position, 1);
