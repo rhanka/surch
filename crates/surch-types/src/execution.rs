@@ -96,8 +96,17 @@ fn run_deferred_action(action: DeferredAction) {
 /// payload's destructor (e.g. a scroll snapshot charge reaching the
 /// metrics recorder), and that panic must neither unwind the
 /// settlement nor skip the surviving callbacks/rollbacks.
-fn drop_deferred(actions: Vec<DeferredAction>) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(actions)));
+///
+/// Fix5 P2 (double panic): each element is destroyed under its OWN
+/// boundary, drained one by one. A single boundary around the whole
+/// vec still aborts when a second destructor panics while the first
+/// panic is unwinding through the vec's own drop; popping one
+/// element at a time confines every destructor panic to its own
+/// `catch_unwind` before the next element is touched.
+fn drop_deferred(mut actions: Vec<DeferredAction>) {
+    while let Some(action) = actions.pop() {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(action)));
+    }
 }
 
 /// Shared cancellation state and monotonic deadlines for one request.
@@ -290,9 +299,26 @@ impl ExecutionContext {
         #[cfg(feature = "test-checkpoints")]
         test_checkpoints::signal_settle_attempt();
         let mut deferred = self.lock_deferred();
-        (
+        let taken = (
             std::mem::take(&mut deferred.rollbacks),
             std::mem::take(&mut deferred.on_delivered),
+        );
+        #[cfg(feature = "test-checkpoints")]
+        test_checkpoints::signal_drained();
+        taken
+    }
+
+    /// Test-only (feature `test-checkpoints`): whether the deferred
+    /// lock is currently held by another thread (`try_lock` would
+    /// block). Lets a fixture synchronise on REAL lock contention —
+    /// a settlement parked on the lock a suspended publisher holds —
+    /// instead of racing the publisher's release against the
+    /// settlement's drain.
+    #[cfg(feature = "test-checkpoints")]
+    pub fn deferred_lock_contended_for_test(&self) -> bool {
+        matches!(
+            self.deferred.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
         )
     }
 
@@ -643,6 +669,76 @@ mod tests {
         );
     }
 
+    /// Fix5 P2 (double panic while discarding): TWO discarded
+    /// rollbacks panic in their destructors. Each element must be
+    /// destroyed under its own unwind boundary (drained one by one):
+    /// a single boundary around the whole vec lets the second panic
+    /// fire while the first is unwinding and aborts the process.
+    #[test]
+    fn commit_delivered_survives_two_panicking_rollback_destructors() {
+        struct PanicOnDrop(Arc<AtomicU64>);
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                panic!("rollback destructor fixture panic");
+            }
+        }
+        let dropped = Arc::new(AtomicU64::new(0));
+        let context = ExecutionContext::cancellable();
+        context.arm_deferred_delivery();
+        for _ in 0..2 {
+            let payload = PanicOnDrop(dropped.clone());
+            context.defer_rollback(move || drop(payload));
+        }
+        let delivered = Arc::new(AtomicBool::new(false));
+        let flag = delivered.clone();
+        context.defer_on_delivered(move || flag.store(true, Ordering::Relaxed));
+        context.commit_delivered();
+        assert_eq!(
+            dropped.load(Ordering::Relaxed),
+            2,
+            "both panicking destructors must be contained individually"
+        );
+        assert!(
+            delivered.load(Ordering::Relaxed),
+            "on-delivered actions must run after both discarded destructors panic"
+        );
+    }
+
+    /// Fix5 P2 (double panic while discarding, abandon side): two
+    /// discarded on-delivered actions panic in their destructors on
+    /// the rollback path (under `Drop`, where an abort is fatal).
+    #[test]
+    fn rollback_undelivered_survives_two_panicking_on_delivered_destructors() {
+        struct PanicOnDrop(Arc<AtomicU64>);
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                panic!("on-delivered destructor fixture panic");
+            }
+        }
+        let dropped = Arc::new(AtomicU64::new(0));
+        let context = ExecutionContext::cancellable();
+        context.arm_deferred_delivery();
+        for _ in 0..2 {
+            let payload = PanicOnDrop(dropped.clone());
+            context.defer_on_delivered(move || drop(payload));
+        }
+        let rolled_back = Arc::new(AtomicBool::new(false));
+        let flag = rolled_back.clone();
+        context.defer_rollback(move || flag.store(true, Ordering::Relaxed));
+        context.rollback_undelivered();
+        assert_eq!(
+            dropped.load(Ordering::Relaxed),
+            2,
+            "both panicking destructors must be contained individually"
+        );
+        assert!(
+            rolled_back.load(Ordering::Relaxed),
+            "rollbacks must run after both discarded destructors panic"
+        );
+    }
+
     #[test]
     fn hydration_polls_more_often_than_cheap_stages() {
         let context = ExecutionContext::cancellable();
@@ -775,6 +871,11 @@ pub mod test_checkpoints {
             const { RefCell::new(None) };
     }
 
+    thread_local! {
+        static DRAINED_SIGNAL: RefCell<Option<std::sync::mpsc::Sender<()>>> =
+            const { RefCell::new(None) };
+    }
+
     /// Test-only: arm a one-shot signal fired when this thread next
     /// attempts a deferred settlement (`take_deferred`, before it
     /// takes the deferred lock). Lets a fixture release a suspended
@@ -789,6 +890,28 @@ pub mod test_checkpoints {
 
     pub(super) fn signal_settle_attempt() {
         let tx = SETTLE_SIGNAL.with(|slot| slot.borrow_mut().take());
+        if let Some(tx) = tx {
+            let _ = tx.send(());
+        }
+    }
+
+    /// Test-only: arm a one-shot signal fired when this thread next
+    /// completes the deferred drain inside `take_deferred` (vecs
+    /// taken, still under the deferred lock). Paired with the
+    /// attempt signal and a `deferred_lock_contended_for_test`
+    /// probe, a fixture can tell the two orders apart
+    /// deterministically: with the publisher holding the deferred
+    /// lock the settlement cannot drain, so the probe reports
+    /// contention and the publisher is released into the blocked
+    /// settlement; without that lock the settlement drains first,
+    /// the drained signal fires, and only then is the publisher
+    /// released — into a settlement that is already over.
+    pub fn arm_drained_signal(tx: std::sync::mpsc::Sender<()>) {
+        DRAINED_SIGNAL.with(|slot| *slot.borrow_mut() = Some(tx));
+    }
+
+    pub(super) fn signal_drained() {
+        let tx = DRAINED_SIGNAL.with(|slot| slot.borrow_mut().take());
         if let Some(tx) = tx {
             let _ = tx.send(());
         }

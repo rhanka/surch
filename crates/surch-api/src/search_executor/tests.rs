@@ -5,7 +5,7 @@ use std::{
         mpsc,
     },
     task::{Context, Waker},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -1603,6 +1603,16 @@ async fn p1_2_scroll_explicit_clear_prevents_restore() {
 /// still-empty deferred vecs, the released worker publishes an
 /// entry nobody rolls back, and the cache-miss assertion below
 /// fails.
+///
+/// Fix5 P2 (deterministic proof): the worker is released only once
+/// the REAL order is observed — either the deferred lock reports
+/// contention (the suspended worker holds it and the settlement is
+/// parked on it, so the released registration is necessarily
+/// drained and rolled back), or the settlement's drained signal
+/// fires first (the no-lock order: vecs already taken empty before
+/// the worker is released, so its entry necessarily survives and
+/// the assertion fails, every run). No release-vs-drain race
+/// remains for the mutation to slip through.
 #[tokio::test]
 async fn p1_2_cache_put_suspended_after_abandoned_check_abandon_removes_entry() {
     let shared = AppRouterState::default();
@@ -1662,14 +1672,15 @@ async fn p1_2_cache_put_suspended_after_abandoned_check_abandon_removes_entry() 
     // Abandon during the suspension, synchronised on the Drop pause:
     // `drop_entered` fires after abandonment+cancel are recorded and
     // before the receiver closes, with the thread then suspended.
-    // The helper also arms the settle-attempt signal: after the Drop
-    // pause releases it, it closes the receiver and attempts the
-    // deferred settlement while the worker is STILL suspended past
-    // its abandonment check. Only that attempt signal releases the
-    // worker to insert and register.
+    // The helper also arms the settle-attempt and drained signals:
+    // after the Drop pause releases it, it closes the receiver and
+    // attempts the deferred settlement while the worker is STILL
+    // suspended past its abandonment check. The worker is released
+    // only on observed contention or observed drain (below).
     let (drop_entered_tx, drop_entered) = mpsc::channel();
     let (drop_release_tx, drop_release) = mpsc::channel();
     let (settle_tx, settle) = mpsc::channel();
+    let (drained_tx, drained) = mpsc::channel();
     let abandoned = std::mem::replace(&mut future, Box::pin(std::future::pending()));
     let drop_thread = std::thread::spawn(move || {
         arm_drop_pause(DropPause {
@@ -1677,6 +1688,7 @@ async fn p1_2_cache_put_suspended_after_abandoned_check_abandon_removes_entry() 
             release: drop_release,
         });
         surch_types::execution::test_checkpoints::arm_settle_signal(settle_tx);
+        surch_types::execution::test_checkpoints::arm_drained_signal(drained_tx);
         drop(abandoned);
     });
     drop_entered
@@ -1692,9 +1704,39 @@ async fn p1_2_cache_put_suspended_after_abandoned_check_abandon_removes_entry() 
         .recv_timeout(WAIT)
         .expect("settlement must attempt take_deferred during the worker suspension");
 
+    // Fix5 P2: release the worker only on the OBSERVED order. While
+    // the worker is suspended it either holds the deferred lock
+    // (contention probe: the settlement is parked on that lock and
+    // cannot drain until the released worker registers and unlocks)
+    // or it does not (the settlement drains the still-empty vecs,
+    // the drained signal fires, and the worker is released only
+    // afterwards — necessarily too late). Polling the probe between
+    // short drained waits decides which order holds; there is no
+    // window left for the no-lock variant to pass.
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if context.deferred_lock_contended_for_test() {
+            break;
+        }
+        match drained.recv_timeout(Duration::from_millis(2)) {
+            Ok(()) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "settlement neither contended nor drained during the worker suspension"
+                );
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("drained signal channel closed during the worker suspension")
+            }
+        }
+    }
+
     // Release the worker past the check: it inserts, registers its
     // rollback and releases the deferred lock; the blocked
-    // settlement then takes the vecs and runs that rollback.
+    // settlement then takes the vecs and runs that rollback. (In the
+    // no-lock order observed above the settlement is already over
+    // and the entry survives — the assertion below must fail.)
     publish_release_tx.send(()).unwrap();
     drop_thread.join().unwrap();
     wait_for_queue(executor, 0, 0).await;
