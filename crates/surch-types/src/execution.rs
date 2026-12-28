@@ -185,6 +185,19 @@ impl ExecutionContext {
         self.cancel_cause().map_or(Ok(()), Err)
     }
 
+    /// [`Self::finish`] on the executing thread's active context (see
+    /// [`Self::enter`]), or `Ok(())` when no context is active (an
+    /// in-process search nothing can cancel). A collector nested inside
+    /// a search arbitrates its service accounting through here: the
+    /// completion transition is atomic against a concurrent disconnect,
+    /// so a request is counted served only when this arbitration wins.
+    pub fn finish_active() -> Result<(), CancelCause> {
+        ACTIVE.with_borrow(|active| match active {
+            Some(context) => context.finish(),
+            None => Ok(()),
+        })
+    }
+
     /// Mark execution complete if no cancellation has been recorded.
     pub fn try_complete(&self) -> bool {
         self.transition(COMPLETED)

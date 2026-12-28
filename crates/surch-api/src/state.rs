@@ -2512,6 +2512,8 @@ pub struct AppState {
     pub(crate) before_subfield_streaming_for_test: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     pub(crate) after_streaming_block_for_test: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    pub(crate) before_streaming_pin_for_test: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(crate) elastic_product_compat: bool,
     store: Arc<RwLock<MemoryStore>>,
     catalog: Arc<std::sync::Mutex<()>>,
@@ -2551,6 +2553,8 @@ impl Default for AppState {
             before_subfield_streaming_for_test: None,
             #[cfg(test)]
             after_streaming_block_for_test: None,
+            #[cfg(test)]
+            before_streaming_pin_for_test: None,
             search_executor: Arc::default(),
             bulk_executor: Arc::default(),
             bounded_search: false,
@@ -6460,6 +6464,37 @@ pub(crate) struct ScoringPostingsSnapshot {
     tombstone_epoch: u64,
 }
 
+/// Complete identity of one published generation of an index (terms429
+/// lot 3 re-review P1-1): every published-state ingredient a candidate
+/// selection reads — id maps, source store, postings statistics,
+/// tombstones, pending writes and the mapping itself. Unlike
+/// [`ScoringPostingsSnapshot`] (the scoring guarantee only, and only on
+/// disk-backed indexes) this fingerprint exists for every index and
+/// changes on every publication, mapping replacement or buffered
+/// write, so a selection resolved under one fingerprint can be
+/// validated against the generation a pinned reader actually walks:
+/// equality proves nothing was published between the fingerprint and
+/// the pin.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct IndexGenerationFingerprint {
+    source_epoch: u64,
+    id_maps_version: u64,
+    generation_ordinal: u64,
+    published_next_seq_no: u64,
+    committed_next_seq_no: u64,
+    pending_ops: u64,
+    dense_epoch: u64,
+    tombstone_epoch: u64,
+    terms_build_count: u64,
+    segment_count: usize,
+    next_doc_id: u32,
+    live_count: u32,
+    /// Address of the live mapping allocation: a mapping replacement
+    /// installs a fresh `Arc` (and rebuilds the terms, bumping
+    /// `terms_build_count`), so identity plus counters cover it.
+    mapping_ptr: usize,
+}
+
 /// MVP L1: the fuzzy expansions of one analysed query token — the terms of
 /// the dictionary kept by the Lucene top-terms selection, each with its
 /// edit distance and Lucene similarity boost. Empty `terms` = the token
@@ -6532,6 +6567,26 @@ impl<'a> IndexReader<'a> {
             return Err(PostingsReadError::Io);
         }
         self.data.index.term_frequency_cursor(field, term)
+    }
+
+    /// The complete published-generation identity of this reader's
+    /// index (see [`IndexGenerationFingerprint`]), for every index.
+    pub(crate) fn generation_fingerprint(&self) -> IndexGenerationFingerprint {
+        IndexGenerationFingerprint {
+            source_epoch: self.data.source_store.epoch,
+            id_maps_version: self.data.id_maps_version,
+            generation_ordinal: self.data.generation_ordinal,
+            published_next_seq_no: self.data.published_next_seq_no,
+            committed_next_seq_no: self.data.committed_next_seq_no,
+            pending_ops: self.data.pending_ops(),
+            dense_epoch: self.data.dense_epoch,
+            tombstone_epoch: self.data.index.tombstone_epoch(),
+            terms_build_count: self.data.index.terms_build_count(),
+            segment_count: self.data.index.segment_count(),
+            next_doc_id: self.data.next_doc_id,
+            live_count: self.data.live_count,
+            mapping_ptr: Arc::as_ptr(&self.data.mapping) as usize,
+        }
     }
 
     /// Match guarantees from candidate resolution apply only to the same
@@ -11065,6 +11120,20 @@ impl AppState {
             bounded_search: self.bounded_search,
         });
         f(reader)
+    }
+
+    /// The complete published-generation identity of `index` right now
+    /// (`None` when the index does not exist): capture it BEFORE
+    /// resolving a candidate selection, then validate it against the
+    /// pinned reader that walks the selection (terms429 lot 3
+    /// re-review P1-1).
+    pub(crate) fn index_generation_fingerprint(
+        &self,
+        index: &str,
+    ) -> Option<IndexGenerationFingerprint> {
+        self.with_search_reader(index, |reader| {
+            reader.map(|reader| reader.generation_fingerprint())
+        })
     }
 
     pub(crate) fn scoring_postings_snapshot(&self, index: &str) -> Option<ScoringPostingsSnapshot> {
