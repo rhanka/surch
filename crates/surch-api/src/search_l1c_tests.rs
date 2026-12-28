@@ -4868,6 +4868,181 @@ async fn f16_exotic_normalizer_empty_multi_match_search_and_count_agree() {
     assert_eq!(count_total, 1, "multi_match control: _count total");
 }
 
+#[tokio::test]
+async fn f16_term_guard_trim_empty_token_search_and_count_agree() {
+    // Unified term guard (separate lot from PR #109): a raw `""` term is
+    // rejected on every `_search`/`_count` path, while a raw non-empty
+    // value that normalizes to `""` (`" "` under `trim`) addresses the
+    // synthesized `""` posting of `{"kw":""}` — on the root-term checked
+    // path, the generic candidate path, the leapfrog conjunction, the
+    // `_count` term conjunction, the `_count` `_source` scan (forced by
+    // a sibling `range`), and the `_search` source verification (forced
+    // by a `must_not` that excludes nothing). The `" "` document carries
+    // no `""` posting (its analysis `[""]` is discarded at index time).
+    let definition = json!({
+        "settings": {"analysis": {"normalizer": {"trimmed": {"filter": ["trim"]}}}},
+        "mappings": {"properties": {
+            "kw": {"type": "keyword", "normalizer": "trimmed"},
+            "tag": {"type": "keyword"}
+        }}
+    });
+    let state = AppState::default();
+    let router = app_router_with_state(AppRouterState {
+        app: state.clone(),
+        ..Default::default()
+    });
+    let created = send(&router, Method::PUT, "/termguard", definition.to_string()).await;
+    assert_eq!(created["acknowledged"], true, "PUT /termguard: {created}");
+    let bulk = concat!(
+        "{\"index\":{\"_id\":\"empty\"}}\n{\"kw\":\"\",\"tag\":\"ok\"}\n",
+        "{\"index\":{\"_id\":\"blank\"}}\n{\"kw\":\" \",\"tag\":\"ok\"}\n",
+        "{\"index\":{\"_id\":\"other\"}}\n{\"kw\":\"x\",\"tag\":\"ok\"}\n",
+    );
+    let body = send(&router, Method::POST, "/termguard/_bulk", bulk.to_owned()).await;
+    assert_eq!(body["errors"], false, "bulk failed: {body:?}");
+    send(&router, Method::POST, "/termguard/_refresh", String::new()).await;
+
+    let term = |field: &str, value: &str| json!({"term": {field: value}});
+    let bool_must = |clauses: Vec<Value>| json!({"bool": {"must": clauses}});
+    let nested = |kw_value: &str, must_not: Option<Value>| {
+        let mut outer = json!({"bool": {"must": [
+            {"bool": {"must": [term("kw", kw_value), term("tag", "ok")]}},
+            {"range": {"tag": {"gte": "ok", "lte": "ok"}}}
+        ]}});
+        if let Some(must_not) = must_not {
+            outer["bool"]["must_not"] = json!([must_not]);
+        }
+        outer
+    };
+    let cases: Vec<(&str, Value, u64)> = vec![
+        ("root term blank", term("kw", " "), 1),
+        ("root term raw-empty", term("kw", ""), 0),
+        ("bool 1-term blank", bool_must(vec![term("kw", " ")]), 1),
+        ("bool 1-term raw-empty", bool_must(vec![term("kw", "")]), 0),
+        (
+            "bool 2-term blank",
+            bool_must(vec![term("kw", " "), term("tag", "ok")]),
+            1,
+        ),
+        (
+            "bool 2-term raw-empty",
+            bool_must(vec![term("kw", ""), term("tag", "ok")]),
+            0,
+        ),
+        ("nested-under-range blank", nested(" ", None), 1),
+        ("nested-under-range raw-empty", nested("", None), 0),
+        (
+            "nested source-verify blank",
+            nested(" ", Some(term("tag", "nope"))),
+            1,
+        ),
+        ("terms blank+x", json!({"terms": {"kw": [" ", "x"]}}), 2),
+        ("terms raw-empty", json!({"terms": {"kw": [""]}}), 0),
+    ];
+    for (label, query, expected) in cases {
+        let (search_total, count_total) = f16_router_totals(&router, "termguard", &query).await;
+        eprintln!("term guard trim {label}: _search={search_total} _count={count_total} expected={expected}");
+        assert_eq!(
+            search_total, expected,
+            "term guard trim {label}: _search total"
+        );
+        assert_eq!(
+            count_total, expected,
+            "term guard trim {label}: _count must agree with _search"
+        );
+    }
+}
+
+#[tokio::test]
+async fn f16_term_guard_exotic_raw_empty_leapfrog_search_and_count_agree() {
+    // Same unified guard under the exotic normalizer of
+    // `f16_exotic_normalizer_empty_multi_match_search_and_count_agree`
+    // (`""`→space then trim, erases `"x"`): `{"kw":"x"}` carries the
+    // synthesized `""` posting. A raw `""` term in a two-term `bool`
+    // conjunction must NOT reach that posting through
+    // `conjunction_leapfrog` (which analyzes without a raw-empty guard
+    // on the PR #109 tree: `_search=1` / `_count=0`), while raw `" "`
+    // normalizes to `""` and legitimately matches it on both endpoints.
+    let definition = json!({
+        "settings": {"analysis": {
+            "char_filter": {
+                "empty_to_space": {"type": "pattern_replace", "pattern": "^$", "replacement": " "},
+                "erase_x": {"type": "pattern_replace", "pattern": "^x$", "replacement": ""}
+            },
+            "normalizer": {"exotic": {"type": "custom",
+                "char_filter": ["empty_to_space", "erase_x"], "filter": ["trim"]}}
+        }},
+        "mappings": {"properties": {
+            "kw": {"type": "keyword", "normalizer": "exotic"},
+            "tag": {"type": "keyword"}
+        }}
+    });
+    let state = AppState::default();
+    let router = app_router_with_state(AppRouterState {
+        app: state.clone(),
+        ..Default::default()
+    });
+    let created = send(&router, Method::PUT, "/exoticguard", definition.to_string()).await;
+    assert_eq!(created["acknowledged"], true, "PUT /exoticguard: {created}");
+    let bulk = concat!(
+        "{\"index\":{\"_id\":\"x-doc\"}}\n{\"kw\":\"x\",\"tag\":\"ok\"}\n",
+        "{\"index\":{\"_id\":\"y-doc\"}}\n{\"kw\":\"y\",\"tag\":\"ok\"}\n",
+    );
+    let body = send(&router, Method::POST, "/exoticguard/_bulk", bulk.to_owned()).await;
+    assert_eq!(body["errors"], false, "bulk failed: {body:?}");
+    send(
+        &router,
+        Method::POST,
+        "/exoticguard/_refresh",
+        String::new(),
+    )
+    .await;
+
+    let term = |field: &str, value: &str| json!({"term": {field: value}});
+    let bool_must = |clauses: Vec<Value>| json!({"bool": {"must": clauses}});
+    let nested = |kw_value: &str| {
+        json!({"bool": {"must": [
+            {"bool": {"must": [term("kw", kw_value), term("tag", "ok")]}},
+            {"range": {"tag": {"gte": "ok", "lte": "ok"}}}
+        ]}})
+    };
+    let cases: Vec<(&str, Value, u64)> = vec![
+        (
+            "bool 2-term raw-empty",
+            bool_must(vec![term("kw", ""), term("tag", "ok")]),
+            0,
+        ),
+        (
+            "bool 2-term blank",
+            bool_must(vec![term("kw", " "), term("tag", "ok")]),
+            1,
+        ),
+        ("bool 1-term raw-empty", bool_must(vec![term("kw", "")]), 0),
+        ("bool 1-term blank", bool_must(vec![term("kw", " ")]), 1),
+        ("root term raw-empty", term("kw", ""), 0),
+        ("root term blank", term("kw", " "), 1),
+        ("nested-under-range raw-empty", nested(""), 0),
+        ("nested-under-range blank", nested(" "), 1),
+        (
+            "control bool 2-term y",
+            bool_must(vec![term("kw", "y"), term("tag", "ok")]),
+            1,
+        ),
+    ];
+    for (label, query, expected) in cases {
+        let (search_total, count_total) = f16_router_totals(&router, "exoticguard", &query).await;
+        eprintln!("term guard exotic {label}: _search={search_total} _count={count_total} expected={expected}");
+        assert_eq!(
+            search_total, expected,
+            "term guard exotic {label}: _search total"
+        );
+        assert_eq!(
+            count_total, expected,
+            "term guard exotic {label}: _count must agree with _search"
+        );
+    }
+}
+
 #[test]
 fn f16_logical_restore_refuses_a_document_the_analysis_rejects() {
     // P1-1 (4th cross-review of 4641464): an archive holding
