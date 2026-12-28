@@ -482,26 +482,21 @@ fn term_field_matches(source: &Value, field: &str, query: &str) -> bool {
         return false;
     }
 
-    // The indexer flattens arrays into one value of the field per
-    // element (`scalar_values`), so the scan must not reject an array
-    // `_source` value the postings hold element by element.
-    scalar_texts(source.get(field)).iter().any(|value| {
-        tokenize_for_search(value)
-            .iter()
-            .any(|field_token| field_token == &query)
-    })
+    field_text(source, field)
+        .map(|value| {
+            tokenize_for_search(&value)
+                .iter()
+                .any(|field_token| field_token == &query)
+        })
+        .unwrap_or(false)
 }
 
-fn scalar_texts(value: Option<&Value>) -> Vec<String> {
-    match value {
-        Some(Value::Array(items)) => items
-            .iter()
-            .flat_map(|item| scalar_texts(Some(item)))
-            .collect(),
-        Some(Value::String(text)) => vec![text.clone()],
-        Some(Value::Number(number)) => vec![number.to_string()],
-        Some(Value::Bool(flag)) => vec![flag.to_string()],
-        _ => Vec::new(),
+fn field_text(source: &Value, field: &str) -> Option<String> {
+    match source.get(field)? {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        Value::Bool(flag) => Some(flag.to_string()),
+        _ => None,
     }
 }
 
