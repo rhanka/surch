@@ -9948,7 +9948,7 @@ fn lucene_query(query: &SearchQuery, ctx: &SearchScoringContext<'_>) -> PlanQuer
         // unscorable — it builds no BM25 term from the serialized-
         // object posting, so an optional `should` cannot reach a
         // positive `min_score` through it.
-        SearchQuery::Term { field, value }
+        SearchQuery::Term { field, .. }
             if crate::state::term_field_is_object(ctx.mapping(), field) =>
         {
             LuceneQuery::Opaque {
@@ -11613,8 +11613,7 @@ fn collect_scoring_field_tokens(
         // scoring token at all. Fix2 P1-4: an object-typed field
         // registers none either — no stats/posting read for its
         // serialized-object term.
-        SearchQuery::Term { field, value }
-            if crate::state::term_field_is_object(mapping, field) => {}
+        SearchQuery::Term { field, .. } if crate::state::term_field_is_object(mapping, field) => {}
         SearchQuery::Term { field, value } => {
             if let Some(token) = crate::state::accepted_term_token(field, value, mapping) {
                 field_tokens.entry(field.clone()).or_default().insert(token);
@@ -16268,14 +16267,15 @@ fn index_terms_for_source(source: &Value, field: &str, mapping: &IndexMapping) -
     // NAME contains a dot resolves like the indexer writes it.
     let readings = subfield_readings(mapping, field);
     for &(parent, sub_mapping) in &readings {
-        // Fix2 P1-3: serialization gates on the TARGET (sub-field)
-        // type, not the parent's — an `object` parent with a keyword
-        // `fields.x` writes the parent's serialized JSON into the
-        // `meta.x` posting, so the predicate must reproduce it. A
-        // sub-field itself resolved `object` contributes nothing.
-        if sub_mapping.field_type == FieldType::Object {
-            continue;
-        }
+        // Fix2 P1-3 + Fix3 P1 (relecture fix2): serialization gates on
+        // the resolved TARGET field type, never on the parent or the
+        // sub-field alone — the early return above already dropped
+        // every reading when `resolve_field(field)` (literal key
+        // first) is `object`. The indexer fan-out writes
+        // `parent.<sub>` for every declared sub-field whatever its
+        // type (no object gate), so a sub-field resolved `object`
+        // masked by a literal non-object mapping keeps its parent
+        // scalar contribution here, exactly as the postings hold it.
         terms.extend(terms_for_reading(
             source,
             parent,

@@ -1117,6 +1117,175 @@ fn lot2a_object_multifield_subfield_parity() {
     assert_terms(&general, 0, &[]);
 }
 
+// Fix3 P1 (relecture fix2 codex 2712) : le scan `_count` ne doit
+// produire aucun token pour un champ resolu `object`, comme le
+// predicat `_search` — formes `terms` racine et feuille `term`
+// dans un `bool.must` mixte (terme + `terms`) qui force le scan.
+async fn count_total(state: &AppState, index: &str, body: &Value) -> u64 {
+    let response = crate::count::handle_count(state, index, &body.to_string());
+    assert_eq!(response.status(), axum::http::StatusCode::OK, "{body}");
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("count body readable");
+    serde_json::from_slice::<Value>(&bytes).expect("count JSON")["count"]
+        .as_u64()
+        .expect("count value")
+}
+
+#[tokio::test]
+async fn lot2a_object_scalar_count_scan_matches_search() {
+    let state = build_lot2a_object_scalar_state();
+    // `terms` racine sur le scalaire stocke sous `meta:object` :
+    // `_search` = 0 (garde predicat), `_count` doit converger.
+    let terms_query = json!({"terms": {"meta": ["a"]}});
+    let (general, _) = run(
+        &state,
+        LOT2A_INDEX,
+        &terms_body(terms_query.clone(), "code_kw"),
+        Some(false),
+    );
+    assert_terms(&general, 0, &[]);
+    assert_eq!(
+        count_total(&state, LOT2A_INDEX, &json!({"query": terms_query})).await,
+        0,
+        "scan _count terms on the object-resolved field must produce no token"
+    );
+    // Feuille `term meta=a` dans un `bool.must` mixte (avec un
+    // `terms` qui force le balayage `_source`) : meme verdict.
+    let mixed = json!({"bool": {"must": [
+        {"term": {"meta": "a"}},
+        {"terms": {"pays": ["xx"]}},
+    ]}});
+    let (general, _) = run(
+        &state,
+        LOT2A_INDEX,
+        &terms_body(mixed.clone(), "code_kw"),
+        Some(false),
+    );
+    assert_terms(&general, 0, &[]);
+    assert_eq!(
+        count_total(&state, LOT2A_INDEX, &json!({"query": mixed})).await,
+        0,
+        "scan _count mixed term leaf on the object-resolved field must match nothing"
+    );
+}
+
+// Fix3 P1 (relecture fix2 codex 2712) : `meta.fields.x=keyword`
+// avec la cle litterale `meta.x=object` (prioritaire dans
+// `resolve_field`). La colonne du multi-champ ne doit pas etre
+// servie pour `meta.x` : `size:0` (doc-values) et `size:10`
+// (general) rendent tous deux zero bucket.
+#[test]
+fn lot2a_object_literal_masks_multifield_doc_values() {
+    let state = AppState::default();
+    let properties = json!({
+        "meta": {"type": "object", "fields": {"x": {"type": "keyword"}}},
+        "meta.x": {"type": "object"},
+        "code_kw": {"type": "keyword"},
+        "grp": {"type": "keyword"},
+        "pays": {"type": "keyword"},
+    });
+    let mapping = IndexMapping::from_properties_value(&properties).expect("masking mapping");
+    state.create_index(LOT2A_INDEX, Some(mapping), json!({}), Default::default());
+    write_lot2a_docs(
+        &state,
+        [(
+            "d0",
+            json!({"pays": "xx", "grp": "g1", "code_kw": "c1", "meta": "a"}),
+        )]
+        .into_iter()
+        .map(|(id, source)| (id.to_owned(), source))
+        .collect(),
+    );
+    let query = json!({"term": {"pays": "xx"}});
+    // `size: 0` : la voie doc-values forcait la colonne du
+    // multi-champ (`a:1`) malgre la litterale `object`.
+    let (general, _) = run(
+        &state,
+        LOT2A_INDEX,
+        &terms_body(query.clone(), "meta.x"),
+        Some(false),
+    );
+    assert_terms(&general, 1, &[]);
+    let (migrated, _) = run(
+        &state,
+        LOT2A_INDEX,
+        &terms_body(query.clone(), "meta.x"),
+        Some(true),
+    );
+    assert_terms(&migrated, 1, &[]);
+    assert_parity(&migrated, &general);
+    // `size: 10` : meme verdict zero bucket sur les deux routes.
+    let sized = json!({
+        "size": 10,
+        "track_total_hits": true,
+        "query": query,
+        "aggs": {"values": {"terms": {"field": "meta.x", "size": 10}}},
+    });
+    for mode in [Some(false), Some(true)] {
+        let (response, _) = run(&state, LOT2A_INDEX, &sized, mode);
+        assert_eq!(response["hits"]["total"]["value"], 1, "{response}");
+        assert!(
+            buckets(&response).is_empty(),
+            "size:10 must render zero buckets: {response}"
+        );
+    }
+}
+
+// Fix3 P1 (relecture fix2 codex 2712) : collision inverse —
+// `meta.fields.x=object` avec la litterale `meta.x=keyword`
+// (prioritaire). Le champ VISE se resout `keyword` : la
+// contribution scalaire du parent, ecrite par l'indexeur dans le
+// posting `meta.x`, est conservee par le predicat. Le `term`
+// racine et la forme `bool.must` + `must_not` inactif (verification
+// `_source`) rendent tous deux 1 hit.
+#[test]
+fn lot2a_object_subfield_literal_keyword_parent_contribution() {
+    let state = AppState::default();
+    let properties = json!({
+        "meta": {"type": "object", "fields": {"x": {"type": "object"}}},
+        "meta.x": {"type": "keyword"},
+        "code_kw": {"type": "keyword"},
+        "grp": {"type": "keyword"},
+        "pays": {"type": "keyword"},
+    });
+    let mapping = IndexMapping::from_properties_value(&properties).expect("collision mapping");
+    state.create_index(LOT2A_INDEX, Some(mapping), json!({}), Default::default());
+    write_lot2a_docs(
+        &state,
+        [(
+            "d0",
+            json!({"pays": "xx", "grp": "g1", "code_kw": "c1", "meta": "a"}),
+        )]
+        .into_iter()
+        .map(|(id, source)| (id.to_owned(), source))
+        .collect(),
+    );
+    let root = json!({"term": {"meta.x": "a"}});
+    let (general, _) = run(
+        &state,
+        LOT2A_INDEX,
+        &terms_body(root, "code_kw"),
+        Some(false),
+    );
+    assert_terms(&general, 1, &[("c1", 1)]);
+    let verified = json!({"bool": {
+        "must": [
+            {"term": {"pays": "xx"}},
+            {"term": {"meta.x": "a"}},
+        ],
+        "must_not": [{"term": {"grp": "never"}}],
+    }});
+    let (general, served) = run(
+        &state,
+        LOT2A_INDEX,
+        &terms_body(verified.clone(), "code_kw"),
+        Some(false),
+    );
+    assert_eq!(served, 0, "query={verified}");
+    assert_terms(&general, 1, &[("c1", 1)]);
+}
+
 // Fix2 P1-4 : un `should` facultatif sur champ objet ne doit
 // construire aucun terme BM25 lu depuis le posting objet. Filtre
 // seul = score nul : avec un `min_score` positif, b0/b1 ne passent

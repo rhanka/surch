@@ -42,7 +42,9 @@ use super::{
     CompositeSourceKind, FieldValueView, OpenSearchError, SearchQuery, SearchRequest,
     SearchResponse, SearchScoringContext, SubfieldProjections, TermsKey, MILLIS_PER_DAY,
 };
-use crate::state::{AppState, DocBitSet, DocValueKind, EveryValue, IndexReader};
+use crate::state::{
+    term_field_is_object, AppState, DocBitSet, DocValueKind, EveryValue, IndexReader,
+};
 
 /// Up to this many matched documents the general path (hydrate + read
 /// `_source`) is cheaper than walking a field's whole column / postings
@@ -380,6 +382,15 @@ fn record_shortcut_served() {
 type DocValuesSource = Option<DocValueKind>;
 
 fn doc_values_source(reader: &IndexReader<'_>, field: &str) -> Option<DocValuesSource> {
+    // Fix3 P1 (relecture fix2) : meme priorite litterale que
+    // `resolve_field` — si le champ vise se resout `object` (cle
+    // litterale masquant le multi-champ, ou sous-champ objet), la
+    // colonne du multi-champ ne doit pas etre servie pour ce champ :
+    // declin vers le chemin general, qui rend zero bucket comme
+    // `size: 10`.
+    if term_field_is_object(reader.mapping(), field) {
+        return None;
+    }
     if field.contains('.') {
         // The general path's matched projections: only dotted paths are sub-fields;
         // without a column the general path reads the parent `_source`.
