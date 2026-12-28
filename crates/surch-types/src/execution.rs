@@ -3,7 +3,7 @@
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
-        Arc,
+        Arc, Mutex, MutexGuard,
     },
     time::Instant,
 };
@@ -38,6 +38,77 @@ struct MemoryBudget {
     peak: AtomicU64,
 }
 
+/// Actions deferred until the executor response is settled: rolled
+/// back when the handler future is dropped before any poll reads the
+/// response, committed (rollbacks discarded, `on_delivered` run) when
+/// a poll obtains the response. Scroll rotation and cache publication
+/// register rollbacks here on the executor path; the deferred
+/// streaming-served record registers as `on_delivered`. Without
+/// arming (in-process calls) nothing is deferred.
+pub type DeferredAction = Box<dyn FnOnce() + Send>;
+
+pub struct DeferredDelivery {
+    armed: bool,
+    rollbacks: Vec<DeferredAction>,
+    on_delivered: Vec<DeferredAction>,
+}
+
+impl std::fmt::Debug for DeferredDelivery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeferredDelivery")
+            .field("armed", &self.armed)
+            .field("rollbacks", &self.rollbacks.len())
+            .field("on_delivered", &self.on_delivered.len())
+            .finish()
+    }
+}
+
+/// Handle on the deferred-delivery state, held across a scroll
+/// publication's finish arbitration so the abandonment check, the
+/// publication and the rollback registration are one atomic step
+/// against a concurrent handler drop (which marks abandonment, then
+/// takes the same lock to settle).
+pub struct DeferredDeliveryGuard<'a>(MutexGuard<'a, DeferredDelivery>);
+
+impl DeferredDeliveryGuard<'_> {
+    pub fn is_armed(&self) -> bool {
+        self.0.armed
+    }
+
+    pub fn defer_rollback(&mut self, rollback: DeferredAction) {
+        self.0.rollbacks.push(rollback);
+    }
+
+    pub fn defer_on_delivered(&mut self, on_delivered: DeferredAction) {
+        self.0.on_delivered.push(on_delivered);
+    }
+}
+
+/// Run one deferred settlement action under its own unwind boundary
+/// (fix3 P2, see [`ExecutionContext::commit_delivered`]). The default
+/// panic hook still reports the panic; only its propagation stops.
+fn run_deferred_action(action: DeferredAction) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(action));
+}
+
+/// Discard deferred actions under the same unwind boundary (fix4
+/// P2): dropping a discarded closure can panic through a captured
+/// payload's destructor (e.g. a scroll snapshot charge reaching the
+/// metrics recorder), and that panic must neither unwind the
+/// settlement nor skip the surviving callbacks/rollbacks.
+///
+/// Fix5 P2 (double panic): each element is destroyed under its OWN
+/// boundary, drained one by one. A single boundary around the whole
+/// vec still aborts when a second destructor panics while the first
+/// panic is unwinding through the vec's own drop; popping one
+/// element at a time confines every destructor panic to its own
+/// `catch_unwind` before the next element is touched.
+fn drop_deferred(mut actions: Vec<DeferredAction>) {
+    while let Some(action) = actions.pop() {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(action)));
+    }
+}
+
 /// Shared cancellation state and monotonic deadlines for one request.
 #[derive(Clone, Debug)]
 pub struct ExecutionContext {
@@ -53,6 +124,17 @@ pub struct ExecutionContext {
     /// arbitration, then increment — by the outermost search boundary
     /// that owns those arbitrations (terms429 lot 3 re-review2 P1-2).
     pending_served: Arc<AtomicBool>,
+    /// Set unconditionally by the executor when the handler future is
+    /// dropped before its response was polled — including when the
+    /// drop's `cancel()` loses against a `finish()` that already won.
+    /// Unlike the status CAS this flag never loses, so a publication
+    /// arbitrating after the abandonment can still stand down (and a
+    /// settlement taking the deferred lock after it can roll back).
+    abandoned: Arc<AtomicBool>,
+    /// Deferred-delivery settlement (see [`DeferredDelivery`]): armed
+    /// by the executor, settled exactly once by the first of poll
+    /// (commit) and drop-without-poll (rollback).
+    deferred: Arc<Mutex<DeferredDelivery>>,
 }
 
 impl ExecutionContext {
@@ -66,6 +148,12 @@ impl ExecutionContext {
             memory: None,
             memory_origin: 0,
             pending_served: Arc::new(AtomicBool::new(false)),
+            abandoned: Arc::new(AtomicBool::new(false)),
+            deferred: Arc::new(Mutex::new(DeferredDelivery {
+                armed: false,
+                rollbacks: Vec::new(),
+                on_delivered: Vec::new(),
+            })),
         }
     }
 
@@ -127,6 +215,111 @@ impl ExecutionContext {
     /// Take (and clear) this request's deferred service mark.
     pub fn take_pending_served(&self) -> bool {
         self.pending_served.swap(false, Ordering::Relaxed)
+    }
+
+    /// Record that the handler future was dropped before its response
+    /// was polled. Unconditional: it lands even when a concurrent
+    /// `finish()` already completed the status CAS.
+    pub fn mark_abandoned(&self) {
+        self.abandoned.store(true, Ordering::Release);
+    }
+
+    pub fn is_abandoned(&self) -> bool {
+        self.abandoned.load(Ordering::Acquire)
+    }
+
+    /// Arm deferred delivery: publications register rollbacks and the
+    /// served flush defers its record until settlement. The executor
+    /// arms every submitted job; in-process contexts stay unarmed and
+    /// settle immediately at their existing arbitration points.
+    pub fn arm_deferred_delivery(&self) {
+        self.lock_deferred().armed = true;
+    }
+
+    pub fn deferred_delivery_armed(&self) -> bool {
+        self.lock_deferred().armed
+    }
+
+    pub fn lock_deferred_delivery(&self) -> DeferredDeliveryGuard<'_> {
+        DeferredDeliveryGuard(self.lock_deferred())
+    }
+
+    /// Register a rollback to run iff the response is abandoned
+    /// before being polled.
+    pub fn defer_rollback(&self, rollback: impl FnOnce() + Send + 'static) {
+        self.lock_deferred().rollbacks.push(Box::new(rollback));
+    }
+
+    /// Register an action to run iff a poll obtains the response.
+    pub fn defer_on_delivered(&self, on_delivered: impl FnOnce() + Send + 'static) {
+        self.lock_deferred()
+            .on_delivered
+            .push(Box::new(on_delivered));
+    }
+
+    /// Settle as delivered (a poll obtained the response): discard
+    /// the rollbacks, run the on-delivered actions. Later settlements
+    /// are no-ops.
+    ///
+    /// Fix3 P2: each action runs under its own unwind boundary. The
+    /// reservation is already taken and the rollbacks discarded when
+    /// this runs, so a panicking on-delivered callback (e.g. the
+    /// served record) must not unwind the poll that obtained the
+    /// response nor skip the remaining callbacks — the delivery is
+    /// already a fact, and the panic hook has reported the panic.
+    pub fn commit_delivered(&self) {
+        let (rollbacks, on_delivered) = self.take_deferred();
+        drop_deferred(rollbacks);
+        for action in on_delivered {
+            run_deferred_action(action);
+        }
+    }
+
+    /// Settle as abandoned (the future was dropped without a poll
+    /// obtaining the response): discard the on-delivered actions, run
+    /// the rollbacks. Later settlements are no-ops. Actions run under
+    /// the same per-action unwind boundary as commit: this path runs
+    /// from `Drop`, where an unwind would abort, and one panicking
+    /// rollback must not skip the rest.
+    pub fn rollback_undelivered(&self) {
+        let (rollbacks, on_delivered) = self.take_deferred();
+        drop_deferred(on_delivered);
+        for rollback in rollbacks {
+            run_deferred_action(rollback);
+        }
+    }
+
+    fn lock_deferred(&self) -> MutexGuard<'_, DeferredDelivery> {
+        self.deferred
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn take_deferred(&self) -> (Vec<DeferredAction>, Vec<DeferredAction>) {
+        #[cfg(feature = "test-checkpoints")]
+        test_checkpoints::signal_settle_attempt();
+        let mut deferred = self.lock_deferred();
+        let taken = (
+            std::mem::take(&mut deferred.rollbacks),
+            std::mem::take(&mut deferred.on_delivered),
+        );
+        #[cfg(feature = "test-checkpoints")]
+        test_checkpoints::signal_drained();
+        taken
+    }
+
+    /// Test-only (feature `test-checkpoints`): whether the deferred
+    /// lock is currently held by another thread (`try_lock` would
+    /// block). Lets a fixture synchronise on REAL lock contention —
+    /// a settlement parked on the lock a suspended publisher holds —
+    /// instead of racing the publisher's release against the
+    /// settlement's drain.
+    #[cfg(feature = "test-checkpoints")]
+    pub fn deferred_lock_contended_for_test(&self) -> bool {
+        matches!(
+            self.deferred.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        )
     }
 
     pub fn new(server_deadline: Instant, query_deadline: Option<Instant>) -> Self {
@@ -200,6 +393,16 @@ impl ExecutionContext {
 
     pub fn is_cancelled(&self) -> bool {
         self.cancel_cause().is_some()
+    }
+
+    /// Test-only state read (feature `test-checkpoints`, compiled out of
+    /// production like [`test_checkpoints`]): whether the status is
+    /// `COMPLETED`, as opposed to still `RUNNING`. `checkpoint() == Ok(())`
+    /// cannot tell the two apart (both carry no cancellation cause), so a
+    /// test proving `finish()` won a race needs this direct observation.
+    #[cfg(feature = "test-checkpoints")]
+    pub fn is_completed_for_test(&self) -> bool {
+        self.status.load(Ordering::Relaxed) == COMPLETED
     }
 
     /// Observe the first cancellation cause, checking applicable deadlines.
@@ -393,6 +596,150 @@ mod tests {
     }
 
     #[test]
+    fn a_panicking_on_delivered_action_neither_unwinds_commit_nor_skips_peers() {
+        let context = ExecutionContext::cancellable();
+        context.arm_deferred_delivery();
+        let rolled_back = Arc::new(AtomicBool::new(false));
+        let after_panic = Arc::new(AtomicBool::new(false));
+        let flag = rolled_back.clone();
+        context.defer_rollback(move || flag.store(true, Ordering::Relaxed));
+        context.defer_on_delivered(|| panic!("on-delivered fixture panic"));
+        let flag = after_panic.clone();
+        context.defer_on_delivered(move || flag.store(true, Ordering::Relaxed));
+        // Must return normally: the poll that obtained the response
+        // still settles as delivered.
+        context.commit_delivered();
+        assert!(
+            !rolled_back.load(Ordering::Relaxed),
+            "commit discards rollbacks"
+        );
+        assert!(
+            after_panic.load(Ordering::Relaxed),
+            "a panicking callback does not skip the remaining callbacks"
+        );
+    }
+
+    #[test]
+    fn commit_delivered_survives_panicking_rollback_destructor() {
+        struct PanicOnDrop;
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("rollback destructor fixture panic");
+            }
+        }
+        let context = ExecutionContext::cancellable();
+        context.arm_deferred_delivery();
+        let payload = PanicOnDrop;
+        context.defer_rollback(move || drop(payload));
+        let delivered = Arc::new(AtomicBool::new(false));
+        let flag = delivered.clone();
+        context.defer_on_delivered(move || flag.store(true, Ordering::Relaxed));
+        // Discarding the rollbacks drops the closure above; its
+        // captured payload panics in Drop. The commit must contain
+        // that panic and still run the on-delivered actions.
+        context.commit_delivered();
+        assert!(
+            delivered.load(Ordering::Relaxed),
+            "a panicking rollback destructor must not skip on-delivered actions"
+        );
+    }
+
+    #[test]
+    fn rollback_undelivered_survives_panicking_on_delivered_destructor() {
+        struct PanicOnDrop;
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("on-delivered destructor fixture panic");
+            }
+        }
+        let context = ExecutionContext::cancellable();
+        context.arm_deferred_delivery();
+        let payload = PanicOnDrop;
+        context.defer_on_delivered(move || drop(payload));
+        let rolled_back = Arc::new(AtomicBool::new(false));
+        let flag = rolled_back.clone();
+        context.defer_rollback(move || flag.store(true, Ordering::Relaxed));
+        // Discarding the on-delivered actions drops the closure
+        // above from the rollback path (which runs under Drop, where
+        // an unwind would abort). Contain it and run the rollbacks.
+        context.rollback_undelivered();
+        assert!(
+            rolled_back.load(Ordering::Relaxed),
+            "a panicking on-delivered destructor must not skip rollbacks"
+        );
+    }
+
+    /// Fix5 P2 (double panic while discarding): TWO discarded
+    /// rollbacks panic in their destructors. Each element must be
+    /// destroyed under its own unwind boundary (drained one by one):
+    /// a single boundary around the whole vec lets the second panic
+    /// fire while the first is unwinding and aborts the process.
+    #[test]
+    fn commit_delivered_survives_two_panicking_rollback_destructors() {
+        struct PanicOnDrop(Arc<AtomicU64>);
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                panic!("rollback destructor fixture panic");
+            }
+        }
+        let dropped = Arc::new(AtomicU64::new(0));
+        let context = ExecutionContext::cancellable();
+        context.arm_deferred_delivery();
+        for _ in 0..2 {
+            let payload = PanicOnDrop(dropped.clone());
+            context.defer_rollback(move || drop(payload));
+        }
+        let delivered = Arc::new(AtomicBool::new(false));
+        let flag = delivered.clone();
+        context.defer_on_delivered(move || flag.store(true, Ordering::Relaxed));
+        context.commit_delivered();
+        assert_eq!(
+            dropped.load(Ordering::Relaxed),
+            2,
+            "both panicking destructors must be contained individually"
+        );
+        assert!(
+            delivered.load(Ordering::Relaxed),
+            "on-delivered actions must run after both discarded destructors panic"
+        );
+    }
+
+    /// Fix5 P2 (double panic while discarding, abandon side): two
+    /// discarded on-delivered actions panic in their destructors on
+    /// the rollback path (under `Drop`, where an abort is fatal).
+    #[test]
+    fn rollback_undelivered_survives_two_panicking_on_delivered_destructors() {
+        struct PanicOnDrop(Arc<AtomicU64>);
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                panic!("on-delivered destructor fixture panic");
+            }
+        }
+        let dropped = Arc::new(AtomicU64::new(0));
+        let context = ExecutionContext::cancellable();
+        context.arm_deferred_delivery();
+        for _ in 0..2 {
+            let payload = PanicOnDrop(dropped.clone());
+            context.defer_on_delivered(move || drop(payload));
+        }
+        let rolled_back = Arc::new(AtomicBool::new(false));
+        let flag = rolled_back.clone();
+        context.defer_rollback(move || flag.store(true, Ordering::Relaxed));
+        context.rollback_undelivered();
+        assert_eq!(
+            dropped.load(Ordering::Relaxed),
+            2,
+            "both panicking destructors must be contained individually"
+        );
+        assert!(
+            rolled_back.load(Ordering::Relaxed),
+            "rollbacks must run after both discarded destructors panic"
+        );
+    }
+
+    #[test]
     fn hydration_polls_more_often_than_cheap_stages() {
         let context = ExecutionContext::cancellable();
         context.cancel(CancelCause::ClientDisconnected);
@@ -517,6 +864,57 @@ pub mod test_checkpoints {
     type Observer = Box<dyn FnMut(Stage, &ExecutionContext)>;
     thread_local! {
         pub(super) static OBSERVER: RefCell<Option<Observer>> = const { RefCell::new(None) };
+    }
+
+    thread_local! {
+        static SETTLE_SIGNAL: RefCell<Option<std::sync::mpsc::Sender<()>>> =
+            const { RefCell::new(None) };
+    }
+
+    thread_local! {
+        static DRAINED_SIGNAL: RefCell<Option<std::sync::mpsc::Sender<()>>> =
+            const { RefCell::new(None) };
+    }
+
+    /// Test-only: arm a one-shot signal fired when this thread next
+    /// attempts a deferred settlement (`take_deferred`, before it
+    /// takes the deferred lock). Lets a fixture release a suspended
+    /// publisher only once the abandoning settlement is known to be
+    /// attempting the lock — with the lock held across publication
+    /// the settlement blocks and then runs the registered rollback;
+    /// without it the settlement takes the still-empty vecs and the
+    /// later registration is lost. Taken at most once per arming.
+    pub fn arm_settle_signal(tx: std::sync::mpsc::Sender<()>) {
+        SETTLE_SIGNAL.with(|slot| *slot.borrow_mut() = Some(tx));
+    }
+
+    pub(super) fn signal_settle_attempt() {
+        let tx = SETTLE_SIGNAL.with(|slot| slot.borrow_mut().take());
+        if let Some(tx) = tx {
+            let _ = tx.send(());
+        }
+    }
+
+    /// Test-only: arm a one-shot signal fired when this thread next
+    /// completes the deferred drain inside `take_deferred` (vecs
+    /// taken, still under the deferred lock). Paired with the
+    /// attempt signal and a `deferred_lock_contended_for_test`
+    /// probe, a fixture can tell the two orders apart
+    /// deterministically: with the publisher holding the deferred
+    /// lock the settlement cannot drain, so the probe reports
+    /// contention and the publisher is released into the blocked
+    /// settlement; without that lock the settlement drains first,
+    /// the drained signal fires, and only then is the publisher
+    /// released — into a settlement that is already over.
+    pub fn arm_drained_signal(tx: std::sync::mpsc::Sender<()>) {
+        DRAINED_SIGNAL.with(|slot| *slot.borrow_mut() = Some(tx));
+    }
+
+    pub(super) fn signal_drained() {
+        let tx = DRAINED_SIGNAL.with(|slot| slot.borrow_mut().take());
+        if let Some(tx) = tx {
+            let _ = tx.send(());
+        }
     }
 
     pub fn observe<T>(

@@ -148,7 +148,11 @@ struct Submission {
 
 struct PendingJob<T> {
     context: ExecutionContext,
-    receiver: oneshot::Receiver<Result<T, OpenSearchError>>,
+    /// The payload pairs the result with the worker's success
+    /// classification (`response_work`: HTTP status class, or
+    /// `Result::is_ok` for typed work). Poll commits deferred
+    /// publications only on a classified success (fix3 P1).
+    receiver: oneshot::Receiver<(Result<T, OpenSearchError>, bool)>,
     reservation: Option<(Arc<Shared>, u64)>,
 }
 
@@ -158,21 +162,171 @@ impl<T> Future for PendingJob<T> {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let result = std::task::ready!(Pin::new(&mut self.receiver).poll(cx));
         self.reservation = None;
-        Poll::Ready(result.unwrap_or_else(|error| {
-            tracing::error!(%error, "search worker dropped its response");
-            Err(OpenSearchError::internal_server_error())
-        }))
+        match result {
+            // The response crossed the executor boundary. Commit
+            // only a classified success: an `Err` value (converted
+            // worker panic, cancellation) or a failure-classified
+            // response (e.g. HTTP 500) rolls every deferred
+            // publication back instead of consuming it.
+            Ok((value, success)) => {
+                if success && value.is_ok() {
+                    self.context.commit_delivered();
+                } else {
+                    self.context.rollback_undelivered();
+                }
+                Poll::Ready(value)
+            }
+            Err(error) => {
+                self.context.rollback_undelivered();
+                tracing::error!(%error, "search worker dropped its response");
+                Poll::Ready(Err(OpenSearchError::internal_server_error()))
+            }
+        }
     }
 }
 
 impl<T> Drop for PendingJob<T> {
     fn drop(&mut self) {
-        // Close first so a worker taking the job concurrently sees the disconnect.
-        self.receiver.close();
         if let Some((shared, id)) = self.reservation.take() {
+            // No poll ever obtained the response. Record abandonment
+            // unconditionally — it lands even when `finish()` already
+            // won the CAS (the residual P1-2 window) — and cancel
+            // BEFORE closing the receiver. Once the receiver is closed
+            // no response can be delivered, so a worker must no longer
+            // be able to win `finish()` and commit a scroll rotation
+            // whose new id would only exist in the undeliverable
+            // response (preexisting P1-2: replaying the old id then
+            // answered 404). Cancelling first makes the disconnect
+            // visible to every finish arbitration (scroll advance under
+            // the registry lock, cache publication, pending-served flush)
+            // before delivery becomes impossible; the worker observes the
+            // cancellation and rolls its page back under the old id. A
+            // worker taking the job concurrently still sees the disconnect,
+            // through `checkpoint()` instead of `is_closed()`.
+            //
+            // If `finish()` already won, cancel loses — the deferred
+            // settlement below is then the rollback path: publications
+            // the worker already made (scroll successor, cache entry)
+            // are undone and the deferred served record discarded, so
+            // the old scroll id stays replayable and nothing counts as
+            // served for a response nobody read. The settlement takes
+            // the deferred lock, which a publishing worker holds across
+            // its finish arbitration, abandonment check, publication
+            // and rollback registration — so check+publish+register is
+            // atomic against this rollback.
+            self.context.mark_abandoned();
             self.context.cancel(CancelCause::ClientDisconnected);
+            #[cfg(test)]
+            pause_before_close_if_armed();
+            self.receiver.close();
+            self.context.rollback_undelivered();
             shared.cancel_pending(id);
+        } else {
+            self.receiver.close();
         }
+    }
+}
+
+/// Test-only suspension point inside `PendingJob::drop`, between
+/// recording the cancellation and closing the receiver, armed per
+/// thread by [`arm_drop_pause`]. Compiled out of production. The P1-2
+/// regression test needs this exact window: the worker is released
+/// after the cancel landed but before the close, and must observe the
+/// cancellation instead of winning `finish()`.
+#[cfg(test)]
+pub(crate) struct DropPause {
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static DROP_PAUSE: std::cell::RefCell<Option<DropPause>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test-only: suspend the next `PendingJob::drop` on this thread between
+/// `context.cancel(...)` and `receiver.close()` until `release` fires.
+/// The pause is taken at most once per arming.
+#[cfg(test)]
+pub(crate) fn arm_drop_pause(pause: DropPause) {
+    DROP_PAUSE.with(|slot| *slot.borrow_mut() = Some(pause));
+}
+
+#[cfg(test)]
+fn pause_before_close_if_armed() {
+    let pause = DROP_PAUSE.with(|slot| slot.borrow_mut().take());
+    if let Some(pause) = pause {
+        let _ = pause.entered.send(());
+        let _ = pause.release.recv_timeout(Duration::from_secs(10));
+    }
+}
+
+/// Test-only suspension point inside `ScrollPage::publish_arbitrated`,
+/// after the `finish()` CAS won and before the old scroll id is
+/// removed, armed per thread by [`arm_publish_pause`]. Compiled out of
+/// production. The residual P1-2 window (finish wins, then the handler
+/// is abandoned before any poll reads the response) needs exactly
+/// this suspension: the CAS outcome is already `COMPLETED` while the
+/// rotation has not happened yet.
+#[cfg(test)]
+pub(crate) struct PublishPause {
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static PUBLISH_PAUSE: std::cell::RefCell<Option<PublishPause>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test-only: suspend the next arbitrated scroll publication on this
+/// thread right after its winning `finish()` until `release` fires.
+/// The pause is taken at most once per arming.
+#[cfg(test)]
+pub(crate) fn arm_publish_pause(pause: PublishPause) {
+    PUBLISH_PAUSE.with(|slot| *slot.borrow_mut() = Some(pause));
+}
+
+#[cfg(test)]
+pub(crate) fn pause_after_finish_if_armed() {
+    let pause = PUBLISH_PAUSE.with(|slot| slot.borrow_mut().take());
+    if let Some(pause) = pause {
+        let _ = pause.entered.send(());
+        let _ = pause.release.recv_timeout(Duration::from_secs(10));
+    }
+}
+
+// Test-only suspension point inside `search_cache_put`, after the
+// abandonment check passed and before the insertion and rollback
+// registration, armed per thread by `arm_cache_pause`. Suspending
+// the worker HERE — inside the deferred-lock region, past the check
+// — is what proves the lock: an abandonment settling meanwhile must
+// block on the deferred lock and then run the registered rollback,
+// so the entry cannot survive. Without the lock the settlement
+// would take the still-empty deferred vecs and the released worker
+// would publish an entry nobody rolls back.
+#[cfg(test)]
+thread_local! {
+    static CACHE_PAUSE: std::cell::RefCell<Option<PublishPause>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test-only: suspend the next cache publication on this thread right
+/// after its abandonment check until `release` fires. Taken at most
+/// once per arming.
+#[cfg(test)]
+pub(crate) fn arm_cache_pause(pause: PublishPause) {
+    CACHE_PAUSE.with(|slot| *slot.borrow_mut() = Some(pause));
+}
+
+#[cfg(test)]
+pub(crate) fn pause_after_abandoned_check_if_armed() {
+    let pause = CACHE_PAUSE.with(|slot| slot.borrow_mut().take());
+    if let Some(pause) = pause {
+        let _ = pause.entered.send(());
+        let _ = pause.release.recv_timeout(Duration::from_secs(10));
     }
 }
 
@@ -466,6 +620,7 @@ fn prepare_job<T: Send + 'static>(
     batch_item: Option<BatchItemAdmission>,
     work: impl FnOnce(&ExecutionContext) -> (Result<T, OpenSearchError>, bool) + Send + 'static,
 ) -> (Job, PendingJob<T>) {
+    pending_context.arm_deferred_delivery();
     let (result, receiver) = oneshot::channel();
     let context = pending_context.clone();
     let executed = pending_context.clone();
@@ -510,15 +665,15 @@ fn prepare_job<T: Send + 'static>(
                 }
             }
         };
-        let (value, outcome) = match catch_unwind(AssertUnwindSafe(run)) {
-            Ok((value, true)) => (value, "success"),
-            Ok((value, false)) => (value, "error"),
-            Err(panic) => (Err(crate::panic_error(panic)), "panic"),
+        let ((value, success), outcome) = match catch_unwind(AssertUnwindSafe(run)) {
+            Ok((value, true)) => ((value, true), "success"),
+            Ok((value, false)) => ((value, false), "error"),
+            Err(panic) => ((Err(crate::panic_error(panic)), false), "panic"),
         };
         drop(batch);
         if skipped && outcome != "panic" {
             shared.finish_job();
-            let _ = result.send(value);
+            let _ = result.send((value, success));
             return;
         }
         let elapsed = started.elapsed();
@@ -532,13 +687,13 @@ fn prepare_job<T: Send + 'static>(
             .increment(1);
         if executed.peak_memory() < PURGE_AFTER_BYTES {
             shared.finish_job();
-            let _ = result.send(value);
+            let _ = result.send((value, success));
             return;
         }
         // The request's own memory is freed by now, whatever its outcome.
         // Answer first: only this worker waits for the purge, and it keeps its
         // slot so that the next request goes to a worker that is free.
-        let _ = result.send(value);
+        let _ = result.send((value, success));
         let purge = Instant::now();
         crate::stats::purge_thread_arena();
         metrics::histogram!("surch_search_purge_seconds").record(purge.elapsed().as_secs_f64());

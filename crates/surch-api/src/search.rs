@@ -2720,7 +2720,7 @@ fn handle_search(
                 match slot.publish_arbitrated(ctx, context) {
                     Ok(Some(scroll_id)) => response.scroll_id = Some(scroll_id),
                     Ok(None) => return missing_scroll("cleared"),
-                    Err(cause) => return OpenSearchError::from(cause).into_response(),
+                    Err(error) => return error.into_response(),
                 }
             }
             response.took = received_at.elapsed().as_millis() as u64;
@@ -2939,7 +2939,7 @@ fn handle_scroll(
     match page.advance_arbitrated(returned, ttl, context) {
         Ok(Some(scroll_id)) => response.scroll_id = Some(scroll_id),
         Ok(None) => return missing_scroll(&request.scroll_id),
-        Err(cause) => return OpenSearchError::from(cause).into_response(),
+        Err(error) => return error.into_response(),
     }
     match flush_streaming_terms_served(context) {
         Ok(()) | Err(CancelCause::QueryTimeout) => {}
@@ -3751,7 +3751,17 @@ fn flush_streaming_terms_served(context: &ExecutionContext) -> Result<(), Cancel
     }
     match context.finish() {
         Ok(()) => {
-            record_streaming_terms_served();
+            // Executor path: winning `finish()` is not delivery — the
+            // handler future may still be dropped before any poll
+            // reads the response. Defer the record to the deferred
+            // settlement (run at poll, discarded on abandonment) so a
+            // lost response counts nothing served. In-process calls
+            // settle here as before.
+            if context.deferred_delivery_armed() {
+                context.defer_on_delivered(record_streaming_terms_served);
+            } else {
+                record_streaming_terms_served();
+            }
             Ok(())
         }
         Err(cause) => Err(cause),
