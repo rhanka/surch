@@ -3,13 +3,18 @@
 //! differentielles `must_not` x champ agrege valant `""`.
 //!
 //! Ces tests FIGENT le comportement actuel, sans le changer :
-//! - sous-champ Postings (mapping deces, forme F16) : le chemin general
-//!   conserve le bucket `""` ; la marche vocabulaire whole-index des
-//!   doc-values le perd (le terme vide n'entre jamais dans les
-//!   postings). La voie doc-values filtree le conserve dans ce fixture.
-//!   Migrer un `must_not` vers la marche vocabulaire perdrait donc
-//!   exactement le bucket `""` : la revision §P1-2 impose le declin
-//!   tant que le champ agrege n'est pas certifie colonne (2b).
+//! - sous-champ Postings (mapping deces, forme F16) : depuis les fusions
+//!   #109 (`3fd48df` sur main, terme vide indexe en postings : `81dd328`)
+//!   et #110 (`ec286bb`), les trois voies conservent le bucket `""` —
+//!   general, doc-values filtre (colonne) et marche vocabulaire
+//!   whole-index (`term_doc_freqs`, dont le dictionnaire contient
+//!   desormais la cle `""`). Souvenir historique date : la reference
+//!   gelee a `cb48b31` (base `a473fd2`, avant #109) attendait la perte
+//!   du bucket par la marche vocabulaire, le terme vide n'entrant alors
+//!   jamais dans les postings ; #109 a restaure la parite Lucene (le
+//!   terme `""` d'un keyword est indexe), donc cette perte — qui
+//!   motivait a l'epoque le declin §P1-2 pour cette forme — n'existe
+//!   plus. La politique d'admission du lot 2 ci-dessous reste inchangee.
 //! - keyword de premier niveau contenant `""` : `""` classe le champ
 //!   `KIND_OTHER`, `doc_value_kind` renvoie `None` et les doc-values
 //!   declinent deja aujourd'hui, force compris (general conserve).
@@ -241,7 +246,9 @@ fn subfield_column_empty_string_kept_by_doc_values() {
 // Sous-champ Postings (mapping deces reel, meme forme que le test F16
 // `f16_empty_string_city_value_counts_empty_key_on_all_paths`) : le
 // document multivalué route la marche vocabulaire whole-index sur
-// Postings, ou la cle vide n'existe pas dans le dictionnaire.
+// Postings. Depuis #109 (main `3fd48df`), la cle vide est dans le
+// dictionnaire et la marche la compte comme les deux autres voies ;
+// a `cb48b31` (avant #109) elle la perdait — voir l'en-tete du module.
 // ---------------------------------------------------------------------
 
 #[tokio::test]
@@ -301,15 +308,16 @@ async fn subfield_postings_mustnot_empty_string_pinned_divergence() {
         assert_eq!(served, 1, "{layout:?}");
         assert_terms(&response, 5, &filtered);
 
-        // Marche vocabulaire whole-index (aucune requete) : doc-values
-        // perd le bucket "" — c'est la perte qu'une migration must_not
-        // vers cette route reproduirait. Le general force garde tout.
+        // Marche vocabulaire whole-index (aucune requete) : depuis
+        // #109, doc-values conserve le bucket "" comme le general
+        // force (parite restauree ; avant #109, la marche le perdait).
         let (dv, served) = run(&state, "deces", &whole_index_body, None);
         assert_eq!(served, 1, "{layout:?}");
         assert_terms(
             &dv,
             6,
             &[
+                ("", 1),
                 ("  ", 1),
                 ("aubelune", 2),
                 ("belrivage", 1),
@@ -329,9 +337,9 @@ async fn subfield_postings_mustnot_empty_string_pinned_divergence() {
                 ("excludedville", 1),
             ],
         );
-        // Perte exacte de la migration : general whole-index moins le
-        // document exclu == reponse must_not actuelle ; doc-values
-        // whole-index == general whole-index moins le bucket "".
+        // Relations exactes : general whole-index moins le document
+        // exclu == reponse must_not actuelle ; doc-values whole-index
+        // == general whole-index (parite post-#109, bucket "" compris).
         let mut expected = buckets(&general);
         expected.remove("excludedville");
         assert_eq!(
@@ -341,8 +349,6 @@ async fn subfield_postings_mustnot_empty_string_pinned_divergence() {
                 .map(|(k, v)| ((*k).to_owned(), *v))
                 .collect()
         );
-        let mut expected_dv = buckets(&general);
-        expected_dv.remove("");
-        assert_eq!(expected_dv, buckets(&dv));
+        assert_eq!(buckets(&general), buckets(&dv), "{layout:?}");
     }
 }
