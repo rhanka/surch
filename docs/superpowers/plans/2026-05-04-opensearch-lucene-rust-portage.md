@@ -6,7 +6,7 @@
 
 **Architecture:** Split the prototype into focused crates for types, analysis, codec, store, index, search, and API. Every implementation ticket starts with an upstream reference and a golden parity test.
 
-**Tech Stack:** Rust 1.75+, edition 2021, Cargo workspace, Axum for REST, OpenSearch REST/YAML fixtures, Java Lucene/OpenSearch golden oracles, graphify reference reports.
+**Tech Stack:** Rust 1.75+, edition 2021, Cargo workspace, Axum for REST, OpenSearch REST/YAML fixtures, Java Lucene/OpenSearch golden oracles, engram reference reports.
 
 ---
 

@@ -53,7 +53,7 @@
 ### Changed
 - Replaced the previous branch/spec roadmap with a clean OpenSearch + Lucene Rust portage plan.
 - Added upstream reference tracking for cloned OpenSearch and Lucene commits.
-- Added graphify reports for focused LuceneCore and OpenSearchCore reference corpora.
+- Added engram reports for focused LuceneCore and OpenSearchCore reference corpora.
 - Defined a golden-test-first autonomous execution model for function-level parity work.
 - Added a clean restart housekeeping phase for archiving the prototype, stale worktrees, runtime artifacts, and old governance references before rebuilding from a blank workspace.
 

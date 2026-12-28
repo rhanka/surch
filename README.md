@@ -11,7 +11,7 @@ The previous prototype has been archived under `archive/legacy-prototype/`. The 
 - Branch/lane plans: `plan/*.md`
 - Historical portage execution plan:
   `plan/00_AUTONOMOUS_PORTAGE_EXECUTION.md`
-- Upstream references and graphify reports: `docs/portage/`
+- Upstream references and engram reports: `docs/portage/`
 
 Compatibility is not claimed until golden tests prove it against the pinned OpenSearch and Lucene references.
 
