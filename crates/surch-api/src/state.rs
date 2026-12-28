@@ -5600,6 +5600,13 @@ impl InMemoryIndex {
         if field.trim().is_empty() || value.is_empty() {
             return Ok(Vec::new());
         }
+        // Fix2 P1-4 (relecture codex 2712): a fuzzy clause on an
+        // object-typed field expands over no whole-object term —
+        // no cost, check or score may read the serialized-object
+        // posting. Same resolved-type guard as the term paths.
+        if term_field_is_object(&self.mapping, field) {
+            return Ok(Vec::new());
+        }
         #[cfg(test)]
         FUZZY_EXPANSIONS.with(|cell| cell.set(cell.get().saturating_add(1)));
         normalized_terms_for_field(value, field, &self.mapping)
@@ -7814,12 +7821,16 @@ pub(crate) fn indexed_fields_for_document(
 
 /// Whether `field` resolves to a mapping of type `object` (lot 3,
 /// ES 8.6.1 oracle 5/0/3): such a field carries no index term for
-/// the whole object — only its sub-fields exist — so no
-/// term-resolution path may serve the serialized-object posting the
-/// indexer wrote (`scalar_values` below). The indexer posting
-/// stays (non-object fields keep the cde2252 alignment); every
-/// query path declines it here instead, exactly as the `_source`
-/// predicate declines it in `index_terms_for_source`.
+/// the whole object — only its sub-fields exist — so the guarded
+/// entry points (`candidate_term_hits`, the `documents_for_term*`
+/// forms, `_count`'s term/conjunction counts, a TERM clause of
+/// `conjunction_leapfrog`, fuzzy expansions, and the scorer's term
+/// leaves) decline the serialized-object posting the indexer wrote
+/// (`scalar_values` below) instead of serving it, exactly as the
+/// `_source` predicate declines it in `index_terms_for_source`.
+/// The indexer posting stays (non-object fields keep the cde2252
+/// alignment). Unguarded `match`-only conjunction helpers keep
+/// their pre-lot-3 behaviour and are not covered by this predicate.
 pub(crate) fn term_field_is_object(mapping: &IndexMapping, field: &str) -> bool {
     mapping
         .resolve_field(field)
@@ -10338,6 +10349,14 @@ impl AppState {
             // token (e.g. the exotic normalizer) still reads its posting.
             if is_term && !term_raw_value_accepted(field, value) {
                 return None;
+            }
+            // Fix2 P1-1 (relecture codex 2712): a TERM clause on an
+            // object-typed field matches nothing (ES 8.6.1) — the
+            // whole conjunction is empty, never the serialized-object
+            // posting intersection. MATCH clauses keep the base
+            // semantics exactly (is_term == false, untouched here).
+            if is_term && term_field_is_object(&data.mapping, field) {
+                return Some(Vec::new());
             }
             let mut toks = normalized_terms_for_field(value, field, &data.mapping);
             // Single-token only: a multi-token match is a per-token OR/AND that

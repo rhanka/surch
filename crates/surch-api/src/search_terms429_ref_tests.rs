@@ -806,9 +806,16 @@ fn lot2a_exclusion_read_error_propagates_never_partial() {
 // TYPE `object`. Correctif lot 3 : la serialisation ne vaut que si le
 // champ resolu n'est pas de type `object` — l'alignement #109 reste
 // entier pour un objet porte par un champ `keyword` (cas l1c
-// `f16_object_value_on_erasing_keyword_*`, inchanges). Interdiction
-// symetrique cote resolution postings : aucun chemin exact-candidats
-// ni comptage ne sert la chaine serialisee d'un champ `object`.
+// `f16_object_value_on_erasing_keyword_*`, inchanges). Fix2 (relecture
+// codex 2712) : declins bornes aux entrees gardees — candidats
+// exacts (`candidate_term_hits`, `documents_for_term*`), comptages
+// `_count`, clause TERM de la conjonction rapide, expansions fuzzy
+// et feuilles `term` du scoreur ; le predicat `_source` ne produit
+// aucun token pour un champ resolu `object` (toute forme stockee)
+// et gate la serialisation d'un sous-champ sur le type du champ
+// VISE. `served == 0` ne prouve que le declin de la voie doc-values
+// (le repli streaming reste possible) : la preuve est la parite
+// des totaux general/migree.
 // Une clause `term` sur cette chaine reste neanmoins non certifiable
 // sous la discipline du champ agrege (`doc_value_kind == String` :
 // type non-doc-value ou valeur objet => `KIND_OTHER`). Decline entier.
@@ -915,6 +922,227 @@ fn lot2a_object_typed_clauses_decline_whole_migration() {
         );
         assert_parity(&migrated, &general);
     }
+}
+
+// Fix2 P1-1 (relecture codex 2712) : la conjonction rapide sans
+// `must_not` declarait l'intersection exacte depuis les postings
+// serialises, sans verification `_source`. Meme fixture, clause
+// requise sur `meta` en `must` aux cotes de `pays=xx` : ES = 0.
+#[test]
+fn lot2a_object_term_conjunction_without_must_not_matches_nothing() {
+    let state = build_lot2a_object_state();
+    let query = json!({"bool": {
+        "must": [
+            {"term": {"pays": "xx"}},
+            {"term": {"meta": "{\"x\":1}"}},
+        ],
+    }});
+    let (general, served) = run(
+        &state,
+        LOT2A_INDEX,
+        &terms_body(query.clone(), "code_kw"),
+        Some(false),
+    );
+    assert_eq!(served, 0, "query={query}");
+    assert_terms(&general, 0, &[]);
+    let (migrated, _) = run(
+        &state,
+        LOT2A_INDEX,
+        &terms_body(query.clone(), "code_kw"),
+        Some(true),
+    );
+    assert_parity(&migrated, &general);
+    // Parite `_count` : le raccourci de conjonction de comptage (la
+    // voie `BoolMust` de `_count`) rend deja 0 — celui de la recherche
+    // doit converger sur le meme total.
+    assert_eq!(
+        state.term_conjunction_count(LOT2A_INDEX, &[("pays", "xx"), ("meta", "{\"x\":1}")],),
+        0,
+        "conjunction _count must stay 0"
+    );
+    assert_eq!(
+        general["hits"]["total"]["value"].as_u64(),
+        Some(0),
+        "_search/_count parity on the object conjunction"
+    );
+}
+
+// Fix2 P1-2 : valeur scalaire (ou tableau) stockee sous un champ
+// resolu `object`. Le predicat `_source` ne doit produire aucun
+// token pour le champ vise, quelle que soit la forme stockee : un
+// `must_not` sur `meta="a"` n'exclut rien et `terms` sur `meta` ne
+// compte pas `"a"`. Le `term` racine positif rendait deja 0 via la
+// garde candidats ; le rouge est le predicat (exclusion + agg).
+fn build_lot2a_object_scalar_state() -> AppState {
+    let state = AppState::default();
+    let properties = json!({
+        "meta": {"type": "object"},
+        "code_kw": {"type": "keyword"},
+        "grp": {"type": "keyword"},
+        "pays": {"type": "keyword"},
+    });
+    let mapping = IndexMapping::from_properties_value(&properties).expect("object mapping");
+    state.create_index(LOT2A_INDEX, Some(mapping), json!({}), Default::default());
+    let docs = [
+        (
+            "s0",
+            json!({"pays": "xx", "grp": "g1", "code_kw": "c1", "meta": "a"}),
+        ),
+        (
+            "s1",
+            json!({"pays": "xx", "grp": "g1", "code_kw": "c1", "meta": {"x": 1}}),
+        ),
+        (
+            "s2",
+            json!({"pays": "xx", "grp": "g1", "code_kw": "c2", "meta": ["a", {"y": 2}]}),
+        ),
+        ("s3", json!({"pays": "xx", "grp": "g0", "code_kw": "c3"})),
+    ]
+    .into_iter()
+    .map(|(id, source)| (id.to_owned(), source))
+    .collect();
+    write_lot2a_docs(&state, docs);
+    state
+}
+
+#[test]
+fn lot2a_object_scalar_source_predicate_produces_no_token() {
+    let state = build_lot2a_object_scalar_state();
+    // Exclusion sur le scalaire `"a"` (chaine directe + membre de
+    // tableau) : ES ne connait aucun terme `meta="a"` — rien n'est
+    // exclu, total 4 (tous les `pays=xx`).
+    let exclusion = json!({"bool": {
+        "must": [{"term": {"pays": "xx"}}],
+        "must_not": [{"term": {"meta": "a"}}],
+    }});
+    let (general, served) = run(
+        &state,
+        LOT2A_INDEX,
+        &terms_body(exclusion.clone(), "code_kw"),
+        Some(false),
+    );
+    assert_eq!(served, 0, "query={exclusion}");
+    assert_terms(&general, 4, &[("c1", 2), ("c2", 1), ("c3", 1)]);
+    // Positif : le meme scalaire en `must` ne matche rien.
+    let positive = json!({"bool": {
+        "must": [{"term": {"meta": "a"}}],
+        "must_not": [{"term": {"grp": "never"}}],
+    }});
+    let (general, _) = run(
+        &state,
+        LOT2A_INDEX,
+        &terms_body(positive, "code_kw"),
+        Some(false),
+    );
+    assert_terms(&general, 0, &[]);
+    // Agregation `terms` sur le champ objet lui-meme : aucun bucket,
+    // en particulier pas `"a"`.
+    let all = json!({"term": {"pays": "xx"}});
+    let (general, _) = run(&state, LOT2A_INDEX, &terms_body(all, "meta"), Some(false));
+    assert_terms(&general, 4, &[]);
+}
+
+// Fix2 P1-3 : `meta` de type `object` AVEC multi-champ `fields.x`
+// keyword. L'indexeur ecrit la chaine serialisee du parent dans le
+// posting `meta.x` ; le `term` racine sur `meta.x` (champ VISE
+// keyword) doit trouver le document ET le predicat `_source` doit
+// le conserver — la gate porte sur le type du champ vise, pas du
+// parent. Le `term` sur `meta` lui-meme reste sans match.
+#[test]
+fn lot2a_object_multifield_subfield_parity() {
+    let state = AppState::default();
+    let properties = json!({
+        "meta": {"type": "object", "fields": {"x": {"type": "keyword"}}},
+        "code_kw": {"type": "keyword"},
+        "grp": {"type": "keyword"},
+        "pays": {"type": "keyword"},
+    });
+    let mapping = IndexMapping::from_properties_value(&properties).expect("object mapping");
+    state.create_index(LOT2A_INDEX, Some(mapping), json!({}), Default::default());
+    write_lot2a_docs(
+        &state,
+        [
+            (
+                "m0",
+                json!({"pays": "xx", "grp": "g1", "code_kw": "c1", "meta": {"x": 1}}),
+            ),
+            (
+                "m1",
+                json!({"pays": "xx", "grp": "g1", "code_kw": "c2", "meta": {"y": 2}}),
+            ),
+            ("m2", json!({"pays": "xx", "grp": "g0", "code_kw": "c3"})),
+        ]
+        .into_iter()
+        .map(|(id, source)| (id.to_owned(), source))
+        .collect(),
+    );
+    // Verification `_source` forcee par un `must_not` inactif : sans
+    // le correctif, le predicat perd le document trouve par les
+    // postings `meta.x` (parent objet => pas de serialisation).
+    let verified = json!({"bool": {
+        "must": [
+            {"term": {"pays": "xx"}},
+            {"term": {"meta.x": "{\"x\":1}"}},
+        ],
+        "must_not": [{"term": {"grp": "never"}}],
+    }});
+    let (general, served) = run(
+        &state,
+        LOT2A_INDEX,
+        &terms_body(verified.clone(), "code_kw"),
+        Some(false),
+    );
+    assert_eq!(served, 0, "query={verified}");
+    assert_terms(&general, 1, &[("c1", 1)]);
+    // `term` racine sur le multi-champ vise : meme document.
+    let root = json!({"term": {"meta.x": "{\"x\":1}"}});
+    let (general, _) = run(
+        &state,
+        LOT2A_INDEX,
+        &terms_body(root, "code_kw"),
+        Some(false),
+    );
+    assert_terms(&general, 1, &[("c1", 1)]);
+    // Le parent `meta` (type objet) ne rouvre pas : toujours 0.
+    let parent = json!({"bool": {
+        "must": [{"term": {"meta": "{\"x\":1}"}}],
+        "must_not": [{"term": {"grp": "never"}}],
+    }});
+    let (general, _) = run(
+        &state,
+        LOT2A_INDEX,
+        &terms_body(parent, "code_kw"),
+        Some(false),
+    );
+    assert_terms(&general, 0, &[]);
+}
+
+// Fix2 P1-4 : un `should` facultatif sur champ objet ne doit
+// construire aucun terme BM25 lu depuis le posting objet. Filtre
+// seul = score nul : avec un `min_score` positif, b0/b1 ne passent
+// pas (avant correctif, le `term` should les faisait depasser).
+#[test]
+fn lot2a_object_term_optional_should_scores_nothing() {
+    let state = build_lot2a_object_state();
+    let body = json!({
+        "size": 10,
+        "track_total_hits": true,
+        "min_score": 0.1,
+        "query": {"bool": {
+            "filter": [{"term": {"pays": "xx"}}],
+            "should": [{"term": {"meta": "{\"x\":1}"}}],
+        }},
+    });
+    let (general, _) = run(&state, LOT2A_INDEX, &body, Some(false));
+    assert_eq!(general["hits"]["total"]["value"], 0, "{general}");
+    assert_eq!(
+        general["hits"]["hits"]
+            .as_array()
+            .expect("hits array")
+            .len(),
+        0,
+        "{general}"
+    );
 }
 
 // ---------------------------------------------------------------------
