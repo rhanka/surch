@@ -38,6 +38,12 @@ const MATCHED: u64 = 2_666;
 /// validates each column whole and discards it, then streams only the
 /// matched values. This test pins that property under a derived cap.
 ///
+/// Terms429 lot 3 successor: the same shape is now counted by the
+/// streaming general collector (no matched `_source` retained at
+/// all), so the analytic live set below is a conservative upper
+/// bound — the cap derivation and the exact-bucket assertions are
+/// unchanged.
+///
 /// Fixture: 12 000 documents with 512-byte `ville` values in three
 /// groups; `must` + `must_not` retains 2 666 (above the 2 048
 /// small-set gate; the `must_not` declines the doc-values path, so the

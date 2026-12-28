@@ -30,7 +30,7 @@ use std::time::Instant;
 use serde_json::Value;
 use surch_index::document_index::SubfieldLists;
 use surch_index::mapping::IndexMapping;
-use surch_types::execution::Stage;
+use surch_types::execution::{ExecutionContext, Stage};
 
 use super::{
     below_min_score, build_hit, build_search_response_with_total, candidate_set_is_exact,
@@ -42,7 +42,9 @@ use super::{
     CompositeSourceKind, FieldValueView, OpenSearchError, SearchQuery, SearchRequest,
     SearchResponse, SearchScoringContext, SubfieldProjections, TermsKey, MILLIS_PER_DAY,
 };
-use crate::state::{AppState, DocBitSet, DocValueKind, EveryValue, IndexReader};
+use crate::state::{
+    term_field_is_object, AppState, DocBitSet, DocValueKind, EveryValue, IndexReader,
+};
 
 /// Up to this many matched documents the general path (hydrate + read
 /// `_source`) is cheaper than walking a field's whole column / postings
@@ -380,6 +382,15 @@ fn record_shortcut_served() {
 type DocValuesSource = Option<DocValueKind>;
 
 fn doc_values_source(reader: &IndexReader<'_>, field: &str) -> Option<DocValuesSource> {
+    // Fix3 P1 (relecture fix2) : meme priorite litterale que
+    // `resolve_field` — si le champ vise se resout `object` (cle
+    // litterale masquant le multi-champ, ou sous-champ objet), la
+    // colonne du multi-champ ne doit pas etre servie pour ce champ :
+    // declin vers le chemin general, qui rend zero bucket comme
+    // `size: 10`.
+    if term_field_is_object(reader.mapping(), field) {
+        return None;
+    }
     if field.contains('.') {
         // The general path's matched projections: only dotted paths are sub-fields;
         // without a column the general path reads the parent `_source`.
@@ -721,10 +732,6 @@ pub(super) fn run_doc_values_aggregations(
                 results.push((name.clone(), result));
             }
 
-            record_served();
-            if shortcut_served {
-                record_shortcut_served();
-            }
             let total = matched.count();
             // Hits (size > 0 gate above): every matched document carries
             // the same constant score, so the general path's stable
@@ -767,6 +774,22 @@ pub(super) fn run_doc_values_aggregations(
                 _ => None,
             };
             response.aggregations = Some(AggregationResults(results));
+            #[cfg(test)]
+            super::terms_finish_phase_for_test(super::TermsFinishPhase::LastTermsPostSort);
+            // Design revision D5 (re-review): the last checkpoint
+            // arbitrates AFTER the response is fully assembled (hits
+            // hydration included), immediately before any served
+            // counter moves, and the active cause is re-verified just
+            // before the increment — a cancellation winning after the
+            // checkpoint's cause read still serves nothing.
+            Stage::Aggregation.check()?;
+            if let Some(Err(cause)) = ExecutionContext::check_active() {
+                return Err(OpenSearchError::from(cause));
+            }
+            record_served();
+            if shortcut_served {
+                record_shortcut_served();
+            }
             Ok(Some(response))
         },
     );
@@ -953,7 +976,6 @@ fn run_mustnot_doc_values(
             };
             results.push((name.clone(), result));
         }
-        record_served();
         let total = matched.count();
         let mut response = build_search_response_with_total(
             Vec::new(),
@@ -961,6 +983,16 @@ fn run_mustnot_doc_values(
             started_at.elapsed().as_millis() as u64,
         );
         response.aggregations = Some(AggregationResults(results));
+        #[cfg(test)]
+        super::terms_finish_phase_for_test(super::TermsFinishPhase::LastTermsPostSort);
+        // Design revision D5 (re-review): same last checkpoint as the
+        // historical branch — after full assembly, immediately before
+        // the counter, with the active cause re-verified.
+        Stage::Aggregation.check()?;
+        if let Some(Err(cause)) = ExecutionContext::check_active() {
+            return Err(OpenSearchError::from(cause));
+        }
+        record_served();
         Ok(Some(response))
     });
     match served {
@@ -1382,7 +1414,9 @@ fn aggregate<'s>(
                     record_terms_count(&mut by_key, value, count);
                 }
             }
-            Ok(Some(finish_terms_aggregation(by_key, *size)))
+            // Design revision D5: the fallible finalizer propagates —
+            // a refusal here declines nothing, it cancels the request.
+            Ok(Some(finish_terms_aggregation(by_key, *size)?))
         }
         AggSpec::DateHistogram {
             field,

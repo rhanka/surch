@@ -32,7 +32,8 @@ use super::doc_values_aggs::{
 };
 use super::l1c_tests::serialized;
 use super::{
-    parse_search_request, run_search, run_search_checked, run_search_with_context, OpenSearchError,
+    parse_search_request, run_search, run_search_checked, run_search_with_context,
+    set_streaming_terms_disabled_for_test, take_streaming_terms_served_for_test, OpenSearchError,
     SearchResponse,
 };
 use crate::persist::{encode_index_dir_name, IndexManifest};
@@ -692,5 +693,191 @@ fn lot2a_sort_subfield_column_truncated_segment_matches_general() {
         healthy_served_migrated, 0,
         "healthy migrated must also decline (sort requires the column); \
          healthy migrated total={migrated_total} buckets={migrated_buckets:?}"
+    );
+}
+
+// ---------------------------------------------------------------------
+// Lot 3 terms429 (§6) : le collecteur streaming sert la forme
+// `size: 0` terms/cardinality sur NOM.raw que les doc-values declinent
+// (must_not + sous-champ). Contrat F17 herite du general : au-dessus
+// de 2 048 retenus, la sonde valide TOUS les segments declarant la
+// colonne (decision D3, segment sans matched compris) ; a 2 048, la
+// lecture selective des seuls matched. Jamais de 200 partiel : le
+// comptage en flux a lieu avant la validation, mais une erreur de
+// colonne abandonne la reponse entiere.
+// ---------------------------------------------------------------------
+
+fn lot3_body() -> Value {
+    json!({
+        "size": 0,
+        "track_total_hits": true,
+        "query": {"bool": {"must_not": [{"term": {"SEXE": "M"}}]}},
+        "aggs": {
+            "values": {"terms": {"field": "NOM.raw", "size": 10}},
+            "distinct_nom": {"cardinality": {"field": "NOM.raw"}},
+        },
+    })
+}
+
+fn lot3_run(state: &AppState, disabled: bool) -> (Result<Value, OpenSearchError>, usize, usize) {
+    let request = parse_search_request(&lot3_body().to_string()).expect("valid request");
+    take_doc_values_aggs_served_for_test();
+    take_streaming_terms_served_for_test();
+    set_streaming_terms_disabled_for_test(disabled);
+    let result = run_search_checked(state, &[INDEX.to_owned()], &request);
+    set_streaming_terms_disabled_for_test(false);
+    let dv = take_doc_values_aggs_served_for_test() as usize;
+    let streaming = take_streaming_terms_served_for_test() as usize;
+    (
+        result.map(|response| serde_json::from_str(&serialized(response)).expect("response JSON")),
+        dv,
+        streaming,
+    )
+}
+
+fn lot3_without_took(mut response: Value) -> Value {
+    response
+        .as_object_mut()
+        .expect("response object")
+        .remove("took");
+    response
+}
+
+fn lot3_assert_healthy_parity(state: &AppState) -> Value {
+    let (streamed, dv, streaming) = lot3_run(state, false);
+    let streamed = streamed.expect("healthy streaming answer");
+    assert_eq!(
+        (dv, streaming),
+        (0, 1),
+        "lot3 shape must be served by the streaming collector: {streamed}"
+    );
+    let (general, dv_general, streaming_general) = lot3_run(state, true);
+    let general = general.expect("healthy general answer");
+    assert_eq!(
+        (dv_general, streaming_general),
+        (0, 0),
+        "the disabled reference must be the historical general path"
+    );
+    assert_eq!(
+        lot3_without_took(streamed.clone()),
+        lot3_without_took(general),
+        "streaming must answer byte-identical to the general path (took aside)"
+    );
+    streamed
+}
+
+fn lot3_assert_unreadable_both_routes(state: &AppState) {
+    for disabled in [false, true] {
+        let (result, dv, streaming) = lot3_run(state, disabled);
+        assert_eq!(
+            (dv, streaming),
+            (0, 0),
+            "disabled={disabled}: a damaged column is never served"
+        );
+        lot2a_assert_column_500(&result, if disabled { "general" } else { "streaming" });
+    }
+}
+
+#[tokio::test]
+async fn lot3_unreadable_middle_segment_matches_general() {
+    let index = DiskIndex::new(THREE_SEGMENTS);
+    let healthy = lot3_assert_healthy_parity(&index.state);
+    assert_eq!(healthy["hits"]["total"]["value"], 2_049, "{healthy}");
+    index.truncate_columns(1);
+    lot3_assert_unreadable_both_routes(&index.state);
+}
+
+#[tokio::test]
+async fn lot3_unreadable_unmatched_segment_matches_general() {
+    // Decision D3 heritee : > 2 048 retenus, le segment central sans
+    // aucun matched est valide et son illisibilite echoue la requete.
+    let index = DiskIndex::new(UNMATCHED_SEGMENT);
+    let healthy = lot3_assert_healthy_parity(&index.state);
+    assert_eq!(healthy["hits"]["total"]["value"], 2_049, "{healthy}");
+    index.truncate_columns(1);
+    lot3_assert_unreadable_both_routes(&index.state);
+}
+
+#[tokio::test]
+async fn lot3_unreadable_at_2048_matches_general() {
+    let index = DiskIndex::new(AT_THE_LIMIT);
+    let healthy = lot3_assert_healthy_parity(&index.state);
+    assert_eq!(healthy["hits"]["total"]["value"], 2_048, "{healthy}");
+    index.truncate_columns(0);
+    lot3_assert_unreadable_both_routes(&index.state);
+}
+
+/// Cancel at the first Aggregation poll that follows the first
+/// whole-column read of the streaming validation probe.
+fn lot3_cancel_after_first_read(
+    state: &AppState,
+    cause: CancelCause,
+) -> (Result<SearchResponse, OpenSearchError>, u64, bool) {
+    let body = lot3_body().to_string();
+    let request = parse_search_request(&body).expect("valid request");
+    let indices = [INDEX.to_owned()];
+    let context = ExecutionContext::cancellable();
+    let token = context.clone();
+    let reads = Rc::new(Cell::new(0));
+    let seen = Rc::clone(&reads);
+    take_work();
+    take_streaming_terms_served_for_test();
+    let result = test_checkpoints::observe(
+        move |stage, _| {
+            if stage == Stage::Aggregation {
+                seen.set(seen.get() + take_subfield_whole_column_reads_for_test());
+                if seen.get() > 0 {
+                    token.cancel(cause);
+                }
+            }
+        },
+        || run_search_with_context(state, &indices, &request, Some(&context)),
+    );
+    let cancelled = context.is_cancelled();
+    let after = take_subfield_whole_column_reads_for_test();
+    (result, reads.get() + after, cancelled)
+}
+
+#[test]
+fn lot3_cancelled_validation_stops_before_unreadable_segment() {
+    let index = DiskIndex::new(THREE_SEGMENTS);
+    let _healthy = lot3_assert_healthy_parity(&index.state);
+    index.truncate_columns(2);
+    let (result, reads, cancelled) =
+        lot3_cancel_after_first_read(&index.state, CancelCause::ClientDisconnected);
+    assert!(
+        cancelled,
+        "a poll after the first read must observe the cancel"
+    );
+    assert!(
+        result.is_err(),
+        "a cancelled search has no answer: {result:?}"
+    );
+    assert_eq!(reads, 1, "whole columns read by the cancelled validation");
+    assert_eq!(
+        take_streaming_terms_served_for_test(),
+        0,
+        "a cancelled collection is not served"
+    );
+}
+
+#[test]
+fn lot3_timeout_during_validation_is_partial_not_500() {
+    let index = DiskIndex::new(THREE_SEGMENTS);
+    let _healthy = lot3_assert_healthy_parity(&index.state);
+    index.truncate_columns(2);
+    let (result, reads, cancelled) =
+        lot3_cancel_after_first_read(&index.state, CancelCause::QueryTimeout);
+    assert!(cancelled);
+    assert_eq!(reads, 1, "whole columns read by the timed-out validation");
+    let response = result.expect("an expired timeout is a partial answer");
+    let answer = serde_json::to_value(&response).expect("json");
+    assert_eq!(answer["timed_out"], true, "{answer}");
+    let total = json!({"value": 0, "relation": "gte"});
+    assert_eq!(answer["hits"]["total"], total, "{answer}");
+    assert_eq!(
+        answer["aggregations"]["distinct_nom"],
+        json!({"value": 0}),
+        "{answer}"
     );
 }
