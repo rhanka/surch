@@ -383,6 +383,26 @@ impl ScrollTable {
         self.shared.changed.notify_one();
         registry.entries.remove(id).flatten()
     }
+
+    /// Test-only snapshot of the published entries after the `live()`
+    /// expiry purge, as `(id, cursor, expires_at)`; a checked-out page
+    /// (empty slot) is not published and stays out of the snapshot. Lets
+    /// a test observe a rotation directly — old id gone AND a successor
+    /// id present with the advanced cursor — instead of inferring it
+    /// from a later 404, which expiry of a restored page could also
+    /// explain.
+    #[cfg(test)]
+    pub(crate) fn published_for_test(&self) -> Vec<(String, usize, Instant)> {
+        self.shared
+            .live()
+            .entries
+            .iter()
+            .filter_map(|(id, ctx)| {
+                ctx.as_ref()
+                    .map(|ctx| (id.clone(), ctx.cursor, ctx.expires_at))
+            })
+            .collect()
+    }
 }
 
 fn invalid(reason: &str) -> OpenSearchError {
