@@ -11,13 +11,13 @@ use surch_index::mapping::IndexMapping;
 use crate::{
     index::validate_index_name,
     search::{
-        exists_field_matches, multi_match_matches, parse_exists_clause, parse_multi_match_clause,
-        parse_prefix_clause, parse_range_bounds, parse_terms_clause, parse_wildcard_clause,
-        prefix_field_matches, prefix_read_error, range_field_matches, wildcard_field_matches,
-        MatchOperator, RangeBounds, TrackTotalHits,
+        exists_field_matches, field_tokens_for_source, multi_match_matches_with_mapping,
+        parse_exists_clause, parse_multi_match_clause, parse_prefix_clause, parse_range_bounds,
+        parse_terms_clause, parse_wildcard_clause, prefix_field_matches, prefix_read_error,
+        range_field_matches, wildcard_field_matches, MatchOperator, RangeBounds, TrackTotalHits,
     },
     search_executor::{execute, Endpoint},
-    state::AppState,
+    state::{accepted_term_token, AppState},
     OpenSearchError,
 };
 
@@ -457,7 +457,7 @@ fn parse_term_value(value: &Value) -> Result<String, OpenSearchError> {
 fn query_matches(query: &CountQuery, source: &Value, mapping: &IndexMapping) -> bool {
     match query {
         CountQuery::MatchAll => true,
-        CountQuery::Term { field, value } => term_field_matches(source, field, value),
+        CountQuery::Term { field, value } => term_field_matches(source, field, value, mapping),
         CountQuery::BoolMust(clauses) => clauses
             .iter()
             .all(|clause| query_matches(clause, source, mapping)),
@@ -465,18 +465,34 @@ fn query_matches(query: &CountQuery, source: &Value, mapping: &IndexMapping) -> 
         CountQuery::Exists { field } => exists_field_matches(source, field, mapping),
         CountQuery::Terms { field, values } => values
             .iter()
-            .any(|value| term_field_matches(source, field, value)),
+            .any(|value| term_field_matches(source, field, value, mapping)),
         CountQuery::Prefix { field, value } => prefix_field_matches(source, field, value),
         CountQuery::Wildcard { field, pattern } => wildcard_field_matches(source, field, pattern),
         CountQuery::MultiMatch {
             query,
             fields,
             operator,
-        } => multi_match_matches(source, fields, query, *operator),
+        } => multi_match_matches_with_mapping(source, fields, query, *operator, mapping),
     }
 }
 
-fn term_field_matches(source: &Value, field: &str, query: &str) -> bool {
+fn term_field_matches(source: &Value, field: &str, query: &str, mapping: &IndexMapping) -> bool {
+    // Unified term guard (`state::accepted_term_token`): a raw empty
+    // query never matches. A raw non-empty query normalizing to the
+    // empty token matches the synthesized empty term among the mapped
+    // indexed terms of the field — the crude tokenization below yields
+    // no token for an empty keyword value. The non-empty comparison
+    // deliberately keeps this scan's pre-existing behaviour (including
+    // the codified multi-token term on text counting 0); aligning it
+    // with the postings on case/arrays is outside this guard lot.
+    let Some(query_token) = accepted_term_token(field, query, mapping) else {
+        return false;
+    };
+    if query_token.is_empty() {
+        return field_tokens_for_source(source, field, mapping)
+            .iter()
+            .any(|field_token| field_token.is_empty());
+    }
     let query = normalize_text(query);
     if query.is_empty() {
         return false;

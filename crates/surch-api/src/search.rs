@@ -10,7 +10,9 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::time::Instant;
 use surch_index::document_index::{SubfieldValuesSnapshot, TermFrequencyCursor};
-use surch_index::mapping::{exceeds_ignore_above, FieldType, IndexMapping, ResolvedAnalyzer};
+use surch_index::mapping::{
+    exceeds_ignore_above, FieldMapping, FieldType, IndexMapping, ResolvedAnalyzer,
+};
 use surch_index::postings::{
     for_each_common_doc, BlockMeta, PostingsDecodeWork, PostingsReadError, BLOCK_SIZE,
 };
@@ -1639,9 +1641,21 @@ fn posting_candidates_inner(
             // values), but its dictionary is small (one term per distinct
             // day): evaluate the `_source` predicate once per term rather
             // than once per document of the index.
+            // P1-3 (6th cross-review of 710c89b): under a name collision —
+            // a literal `date` field that is also the write path of a
+            // declared sub-field (`p.raw` beside `p.fields.raw`) — the
+            // postings of `field` are the UNION of both writings, so a
+            // term rebuilt by the shortcut need not be a value of the
+            // literal date field at all (the keyword sub-field's `""`
+            // term passed the lexical fallback). The shortcut's
+            // certificate is void there: decline it and let the
+            // `_source` predicate (the literal reading `_count`
+            // applies) answer. Without a collision the shortcut
+            // serves exactly as before.
             if mapping
                 .field(field)
                 .is_some_and(|mapped| mapped.field_type == FieldType::Date)
+                && subfield_readings(mapping, field).is_empty()
             {
                 let ids = state
                     .documents_for_date_values_checked(
@@ -1756,7 +1770,9 @@ fn posting_candidates_inner(
                 if should_all_required {
                     required.extend(should.iter());
                 }
-                let mut pairs: Vec<(&str, &str)> = Vec::with_capacity(required.len());
+                // (field, value, is_term) for the leapfrog: the unified
+                // guard applies to TERM clauses only, never to `match`.
+                let mut pairs: Vec<(&str, &str, bool)> = Vec::with_capacity(required.len());
                 // (field, value, require_all_terms) for the multi-token fallback,
                 // collected only while every required clause is a `match`.
                 let mut match_clauses: Vec<(&str, &str, bool)> = Vec::with_capacity(required.len());
@@ -1769,7 +1785,7 @@ fn posting_candidates_inner(
                             value,
                             operator,
                         } => {
-                            pairs.push((field.as_str(), value.as_str()));
+                            pairs.push((field.as_str(), value.as_str(), false));
                             match_clauses.push((
                                 field.as_str(),
                                 value.as_str(),
@@ -1777,7 +1793,7 @@ fn posting_candidates_inner(
                             ));
                         }
                         SearchQuery::Term { field, value } => {
-                            pairs.push((field.as_str(), value.as_str()));
+                            pairs.push((field.as_str(), value.as_str(), true));
                             all_match = false;
                         }
                         _ => {
@@ -9916,11 +9932,24 @@ fn lucene_query(query: &SearchQuery, ctx: &SearchScoringContext<'_>) -> PlanQuer
         SearchQuery::MatchPhrase { field, value } => {
             match_lucene_query(ctx, field, value, MatchOperator::And)
         }
-        SearchQuery::Term { field, value } => LuceneQuery::Term {
-            field: field.clone(),
-            term: ctx.mapping().term_query_value(field, value),
-            doc_freq: None,
-        },
+        // Unified term guard in the scorer: a raw-empty term leaf
+        // contributes NOTHING (unscorable, dropped from SHOULD clauses,
+        // 0 in a required sum), while a raw non-empty value normalized
+        // to `""` contributes once via the empty posting — exactly the
+        // candidate-path semantics of `accepted_term_token`.
+        SearchQuery::Term { field, value } => {
+            match crate::state::accepted_term_token(field, value, ctx.mapping()) {
+                Some(term) => LuceneQuery::Term {
+                    field: field.clone(),
+                    term,
+                    doc_freq: None,
+                },
+                None => LuceneQuery::Opaque {
+                    payload: PlanLeaf::Unscorable,
+                    inner: None,
+                },
+            }
+        }
         SearchQuery::MultiMatch {
             query: text,
             fields,
@@ -11251,7 +11280,11 @@ impl<'a> SearchScoringContext<'a> {
                 return;
             }
             SearchQuery::Term { field, value } => {
-                (field, vec![self.mapping().term_query_value(field, value)])
+                let Some(token) = crate::state::accepted_term_token(field, value, self.mapping())
+                else {
+                    return;
+                };
+                (field, vec![token])
             }
             SearchQuery::Match {
                 field,
@@ -11556,12 +11589,13 @@ fn collect_scoring_field_tokens(
         // MVP L1: fuzzy clauses register their EXPANDED terms instead (see
         // `SearchScoringContext::new` / `collect_fuzzy_clauses`).
         SearchQuery::Fuzzy { .. } => {}
-        // L7: a `term` query scores with BM25 on its normalised term.
+        // L7: a `term` query scores with BM25 on its normalised term —
+        // under the unified guard, so a raw-empty leaf registers no
+        // scoring token at all.
         SearchQuery::Term { field, value } => {
-            field_tokens
-                .entry(field.clone())
-                .or_default()
-                .insert(mapping.term_query_value(field, value));
+            if let Some(token) = crate::state::accepted_term_token(field, value, mapping) {
+                field_tokens.entry(field.clone()).or_default().insert(token);
+            }
         }
         SearchQuery::MultiMatch { query, fields, .. } => {
             for field in fields {
@@ -11763,7 +11797,11 @@ fn fuzzy_clause_key(query: &SearchQuery) -> Option<FuzzyClauseKey> {
     }
 }
 
-fn field_tokens_for_source(source: &Value, field: &str, mapping: &IndexMapping) -> Vec<String> {
+pub(crate) fn field_tokens_for_source(
+    source: &Value,
+    field: &str,
+    mapping: &IndexMapping,
+) -> Vec<String> {
     // A1/A13: a derived sub-field (`parent.sub`, e.g. `NOM.autocomplete` or
     // `NOM.raw`) does not exist in `_source` — it is materialised only in the
     // postings at index time. The bool / source-scan match path must analyze
@@ -15686,12 +15724,12 @@ fn term_field_matches_with_mapping(
     query: &str,
     mapping: &IndexMapping,
 ) -> bool {
-    // L2: term-level semantics — the keyword normalizer (or the value
-    // verbatim) on keyword fields, as the postings path does.
-    let query = mapping.term_query_value(field, query);
-    if query.is_empty() {
+    // Unified term guard (`state::accepted_term_token`): a raw empty
+    // query never matches; a raw non-empty query normalizing to `""`
+    // matches the synthesized empty term of `field_tokens_for_source`.
+    let Some(query) = crate::state::accepted_term_token(field, query, mapping) else {
         return false;
-    }
+    };
 
     field_tokens_for_source(source, field, mapping)
         .iter()
@@ -15709,13 +15747,27 @@ pub fn multi_match_matches(
         .any(|field| field_matches(source, field, query, operator))
 }
 
-fn multi_match_matches_with_mapping(
+pub fn multi_match_matches_with_mapping(
     source: &Value,
     fields: &[String],
     query: &str,
     operator: MatchOperator,
     mapping: &IndexMapping,
 ) -> bool {
+    // 3rd cross-review P1-2: `_search` discards the raw empty query
+    // before analysis (`candidate_tokens` in state.rs), but this
+    // predicate analysed `""` — an exotic normalizer (`^$`→space,
+    // trim) turns it into the token `""`, which the synthesized
+    // empty-keyword posting of e.g. `{"kw":"x"}` (erased by the same
+    // normalizer) then matches, so `_count` returned 1 where
+    // `_search` returned 0. The raw-empty guard is shared by both
+    // (`_search` source verification and `_count` scoring route
+    // through here). A raw non-empty query that *analyses* to `""`
+    // (e.g. `" "` under `trim`) still matches, exactly as `_search`
+    // finds it through the postings.
+    if query.is_empty() {
+        return false;
+    }
     fields
         .iter()
         .any(|field| field_matches_with_mapping(source, field, query, operator, mapping))
@@ -16040,40 +16092,173 @@ fn index_terms_for_value(mapping: &IndexMapping, field: &str, value: &str) -> Ve
     mapping.index_terms(field, value)
 }
 
-/// The `_source` key holding the values of `field`: the parent for a
-/// derived multi-field sub-field (`NOM.raw` -> `NOM`), the field itself
-/// otherwise.
-fn source_path<'f>(mapping: &IndexMapping, field: &'f str) -> &'f str {
-    if mapping.field(field).is_none() && mapping.resolve_field(field).is_some() {
-        if let Some((parent, _)) = field.rsplit_once('.') {
-            return parent;
+/// Every sub-field reading of `field`: the `(parent, sub-mapping)`
+/// pairs where a declared parent field carries a sub-field whose
+/// write path `{parent}.{sub}` is exactly `field`. A sub-field NAME
+/// may itself contain dots (`p` with sub-field `a.raw` writes under
+/// `p.a.raw`), so every dot of `field` is tried as the split point —
+/// the mirror of the indexer's `format!("{field}.{sub_name}")`
+/// fan-out (`analyze_document`). Splitting at the last dot only
+/// missed every dotted sub-field name (6th cross-review P1-1).
+fn subfield_readings<'m, 'f>(
+    mapping: &'m IndexMapping,
+    field: &'f str,
+) -> Vec<(&'f str, &'m FieldMapping)> {
+    let mut readings = Vec::new();
+    for (index, _) in field.match_indices('.') {
+        let (parent, sub) = field.split_at(index);
+        let sub = &sub[1..];
+        if let Some(sub_mapping) = mapping
+            .field(parent)
+            .and_then(|parent| parent.subfields().find(|(name, _)| *name == sub))
+            .map(|(_, sub_mapping)| sub_mapping)
+        {
+            readings.push((parent, sub_mapping));
         }
     }
-    field
+    readings
 }
 
 /// Every index-time term of `field` for `source`, over all scalar values
 /// (arrays flattened, each value analysed on its own as the indexer does)
 /// — what the postings of that document hold for the field. A sub-field
 /// reads its parent's value.
+///
+/// Resolution mirrors the indexer (`analyze_document`/
+/// `subfield_terms` in `document_index.rs`): the fan-out of a parent
+/// field writes each declared sub-field under the path
+/// `parent.sub` with the SUB-FIELD's own chain and never consults a
+/// literal top-level field of the same dotted name, while a literal
+/// field is written from its own `_source` key with its own chain.
+/// When the mapping declares both — a literal `p.raw` beside `p` with
+/// a `raw` sub-field — the postings of `p.raw` hold the union of the
+/// two writings, so the predicate evaluates both readings (sub-field
+/// first, then literal). The previous literal-first resolution
+/// (`resolve_field`, `source_path`) read only the literal key and
+/// missed every parent-keyed document (`_search=1`, `_count=0` on
+/// `{"p":[[{}]]}` under an erasing sub-field normalizer).
 fn index_terms_for_source(source: &Value, field: &str, mapping: &IndexMapping) -> Vec<String> {
-    fn scalars(value: &Value, out: &mut Vec<String>) {
+    // P1-2 (6th cross-review of 710c89b): a document the analysis
+    // refuses wholesale — an indexed field name that trims empty,
+    // `analyze_document`'s `EmptyFieldName` pre-check — carries NO
+    // posting on any field, however its retained `_source` reads.
+    // Synthesizing terms for it here counted it in `_count` where
+    // `_search` (postings) never finds it. Mirror the refusal: the
+    // exact `indexed_fields_for_document` field list the indexer
+    // checks (a null-valued empty key yields no indexed field and
+    // does not trigger it), consulted only when a suspicious
+    // top-level key is present at all.
+    if source
+        .as_object()
+        .is_some_and(|object| object.keys().any(|name| name.trim().is_empty()))
+        && crate::state::indexed_fields_for_document(source, mapping)
+            .iter()
+            .any(|(name, _)| name.trim().is_empty())
+    {
+        return Vec::new();
+    }
+    // Mirror the indexer's `scalar_values` (`state.rs`): an object on
+    // a mapped field is indexed under its JSON serialization, so the
+    // predicate must analyse that same serialized form — not drop
+    // the value. Discarding it made `_count` miss documents
+    // `_search` found whenever the serialized form synthesized the
+    // `""` keyword term below (4th cross-review P1-2: `{"kw":{}}`
+    // under a normalizer erasing `"{}"`). Unmapped objects and nulls
+    // stay dropped, exactly as the indexer drops them.
+    fn scalars(value: &Value, mapped: bool, out: &mut Vec<String>) {
         match value {
             Value::String(text) => out.push(text.clone()),
             Value::Number(number) => out.push(number.to_string()),
             Value::Bool(flag) => out.push(flag.to_string()),
-            Value::Array(items) => items.iter().for_each(|item| scalars(item, out)),
+            Value::Array(items) => items.iter().for_each(|item| scalars(item, mapped, out)),
+            Value::Object(object) if mapped => {
+                if let Ok(encoded) = serde_json::to_string(object) {
+                    out.push(encoded);
+                }
+            }
             Value::Object(_) | Value::Null => {}
         }
     }
-    let mut values = Vec::new();
-    if let Some(value) = source.get(source_path(mapping, field)) {
-        scalars(value, &mut values);
+    // One `_source` reading of `field`: scalars under `key` (objects
+    // serialized iff `mapped`, exactly as `scalar_values` in
+    // `state.rs`), each analysed with its own chain.
+    fn terms_for_reading(
+        source: &Value,
+        key: &str,
+        mapped: bool,
+        keyword: bool,
+        ignores: &dyn Fn(&str) -> bool,
+        analyze: &dyn Fn(&str) -> Vec<String>,
+    ) -> Vec<String> {
+        let mut values = Vec::new();
+        if let Some(value) = source.get(key) {
+            scalars(value, mapped, &mut values);
+        }
+        let mut terms = Vec::new();
+        for value in &values {
+            let value_terms = analyze(value);
+            if value_terms.is_empty() && !ignores(value) && keyword {
+                // Postings completion: the indexer synthesizes the `""` term
+                // for a keyword value that analyses to no token (the empty
+                // string), while the analyzer itself emits nothing for it —
+                // so `index_terms` is empty here. Mirror the synthesis or
+                // every `_source` predicate (the `range` of `_count`, the
+                // source verifies) misses the document the FST walk finds.
+                // `mapping.index_terms` stays untouched, so the range-ordinal
+                // certificate keeps refusing the empty column value.
+                terms.push(String::new());
+            } else {
+                // An empty term produced by tokenization (a `trim` normalizer
+                // on `" "` yields `[""]`) is never indexed — the indexer
+                // skips it — so it must not survive here either: only the
+                // synthesized keyword-empty term above may contribute `""`.
+                terms.extend(value_terms.into_iter().filter(|term| !term.is_empty()));
+            }
+        }
+        terms
     }
-    values
-        .iter()
-        .flat_map(|value| index_terms_for_value(mapping, field, value))
-        .collect()
+
+    let mut terms = Vec::new();
+
+    // Sub-field readings: each `parent.sub` reads the parent key
+    // with the sub-field mapping's own chain (`subfield_terms`),
+    // regardless of a literal field of the same name. Every split
+    // point is tried (`subfield_readings`), so a sub-field whose
+    // NAME contains a dot resolves like the indexer writes it.
+    let readings = subfield_readings(mapping, field);
+    for &(parent, sub_mapping) in &readings {
+        terms.extend(terms_for_reading(
+            source,
+            parent,
+            mapping.field(parent).is_some(),
+            sub_mapping.field_type == FieldType::Keyword,
+            &|value| sub_mapping.ignores_value(value),
+            &|value| {
+                if sub_mapping.ignores_value(value) {
+                    Vec::new()
+                } else {
+                    sub_mapping.index_analyzer(mapping.analysis()).terms(value)
+                }
+            },
+        ));
+    }
+
+    // Literal/plain reading: the field's own key with its mapped
+    // chain. Evaluated when no sub-field reading exists, and also
+    // under a name collision, where the postings hold both writings.
+    if readings.is_empty() || mapping.field(field).is_some() {
+        terms.extend(terms_for_reading(
+            source,
+            field,
+            mapping.field(field).is_some(),
+            mapping
+                .resolve_field(field)
+                .is_some_and(|m| m.field_type == FieldType::Keyword),
+            &|value| mapping.ignores_value(field, value),
+            &|value| index_terms_for_value(mapping, field, value),
+        ));
+    }
+    terms
 }
 
 pub fn range_field_matches(
