@@ -796,12 +796,14 @@ fn lot2a_exclusion_read_error_propagates_never_partial() {
 // ---------------------------------------------------------------------
 // Revue 2a P1-1 (contre-exemple reproduit par la relecture) : `meta`
 // mappe `object`, `_source.meta = {"x":1}`. L'indexeur ecrit le JSON
-// serialise dans les postings (`scalar_values`, state.rs) tandis que
-// le predicat `_source` ignore l'objet (`scalars`, search.rs). Une
-// clause `term` — positive OU negative — sur cette chaine diverge
-// donc entre postings et predicat : elle ne peut pas etre certifiee
-// sous la discipline du champ agrege (`doc_value_kind == String` :
-// type non-doc-value ou valeur objet => `KIND_OTHER`). Decline entier.
+// serialise dans les postings (`scalar_values`, state.rs).
+// Changement de semantique #109 (commit cde2252, fusionne sur main,
+// arbre de reference 4e001f2d) : le predicat `_source` serialise
+// desormais l'objet mappe (`scalars`, search.rs) au lieu de l'ignorer,
+// comme sur main. Une clause `term` — positive OU negative — sur
+// cette chaine reste neanmoins non certifiable sous la discipline
+// du champ agrege (`doc_value_kind == String` : type non-doc-value
+// ou valeur objet => `KIND_OTHER`). Decline entier.
 // ---------------------------------------------------------------------
 
 fn build_lot2a_object_state() -> AppState {
@@ -848,15 +850,19 @@ fn build_lot2a_object_state() -> AppState {
 fn lot2a_object_typed_clauses_decline_whole_migration() {
     let state = build_lot2a_object_state();
     // Negatif : exclusion term sur la chaine serialisee de l'objet.
-    // General (reference forcee) : le predicat ignore l'objet, aucun
-    // document n'est retire — total 5, c1:2 c2:2 c3:1. Voie migree
-    // non corrigee : les postings retirent b0,b1 — total 3.
+    // Depuis #109 (cde2252, main @ 4e001f2d), le predicat `_source`
+    // serialise l'objet mappe comme l'indexeur : les postings et le
+    // predicat retirent b0,b1 — total 3, c2:2 c3:1. Avant #109, le
+    // predicat ignorait l'objet (total general 5). Le declin entier
+    // reste prouve par `served == 0` et la parite general/migree.
     let negative = json!({"bool": {
         "must": [{"term": {"pays": "xx"}}],
         "must_not": [{"term": {"meta": "{\"x\":1}"}}],
     }});
-    // Positif : meme clause en positif. General : predicat faux
-    // partout — total 0, aucun bucket. Non corrigee : b0,b1 — total 2.
+    // Positif : meme clause en positif. Depuis #109 (cde2252,
+    // main @ 4e001f2d), le predicat serialise l'objet mappe :
+    // b0,b1 correspondent — total 2, c1:2. Avant #109, le predicat
+    // ignorait l'objet — total general 0.
     let positive = json!({"bool": {
         "must": [{"term": {"meta": "{\"x\":1}"}}],
         "must_not": [{"term": {"grp": "never"}}],
@@ -869,8 +875,8 @@ fn lot2a_object_typed_clauses_decline_whole_migration() {
         "must_not": [{"term": {"n": 5}}],
     }});
     for (query, total, expected) in [
-        (negative.clone(), 5, vec![("c1", 2), ("c2", 2), ("c3", 1)]),
-        (positive.clone(), 0, Vec::new()),
+        (negative.clone(), 3, vec![("c2", 2), ("c3", 1)]),
+        (positive.clone(), 2, vec![("c1", 2)]),
         (integer_exclusion.clone(), 3, vec![("c2", 2), ("c3", 1)]),
     ] {
         let (general, served) = run(
