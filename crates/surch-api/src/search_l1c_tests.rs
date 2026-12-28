@@ -4679,13 +4679,15 @@ async fn f16_cancel_inside_range_terms_and_then_replay() {
             saw_expansion.get(),
             "the aggregation must enter range_terms"
         );
-        // With a nonempty enumeration, for_each_doc_value's first
-        // Stage::Aggregation.at(0) would return the cancellation before
-        // record_served. Serving before the final gate proves it got [].
+        // Design revision D5: the last checkpoint now arbitrates
+        // before `record_served`, so a cancelled finalization serves
+        // nothing. The empty enumeration is observed directly below:
+        // the timeout arm answers with `buckets: []` — `range_terms`
+        // returned `[]` under the cancellation both arms share.
         assert_eq!(
             take_doc_values_aggs_served_for_test(),
-            1,
-            "range_terms must return []"
+            0,
+            "a cancelled finalization is not served"
         );
         match cause {
             CancelCause::ClientDisconnected => assert!(result.is_err()),
