@@ -2622,6 +2622,13 @@ struct SearchCacheEntry {
     bytes: Vec<u8>,
     direct_must_fused: bool,
     insertion: u64,
+    /// Set when this insertion's own deferred rollback runs
+    /// (fix4 P1). The flag is shared with the rollback closure
+    /// registered at insertion and travels with the entry object
+    /// when a replacement captures it as `previous`, so a later
+    /// rollback of that replacement can refuse to resurrect an
+    /// entry whose original request was itself abandoned.
+    abandoned: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Default)]
@@ -8104,17 +8111,29 @@ impl AppState {
         if context.is_abandoned() {
             return;
         }
+        #[cfg(test)]
+        crate::search_executor::pause_after_abandoned_check_if_armed();
         let armed = deferred.is_armed();
         entry.next_insertion += 1;
         let insertion = entry.next_insertion;
+        let abandoned = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let value = SearchCacheEntry {
             bytes,
             direct_must_fused,
             insertion,
+            abandoned: abandoned.clone(),
         };
         let previous = entry.entries.insert(key, value);
         if previous.is_none() {
             entry.order.push_back(key);
+            // Accepted eviction semantics (fix4 P2): inserting a
+            // new key at capacity evicts the oldest entry, and
+            // rolling this insertion back removes only its own key
+            // — the evicted entry is not restored. The eviction
+            // stands exactly as it would for a delivered insertion;
+            // what abandonment must never leave behind is the
+            // abandoned entry itself, which the rollback below
+            // removes.
             while entry.entries.len() > SEARCH_CACHE_CAPACITY {
                 if let Some(oldest) = entry.order.pop_front() {
                     entry.entries.remove(&oldest);
@@ -8132,7 +8151,12 @@ impl AppState {
         // previously delivered entry is not lost). An entry another
         // request has since inserted under the same key — even with
         // byte-identical content — is a different insertion and
-        // stays. The replacement arm registers a rollback too.
+        // stays. The replacement arm registers a rollback too. A
+        // restored `previous` is refused when its own insertion was
+        // abandoned in the meantime (fix4 P1 successive abandons):
+        // A inserts, B replaces A, A abandoned (no-op against B),
+        // B abandoned — restoring A would republish an entry whose
+        // request is gone and whose rollback already settled.
         if armed {
             let cache = self.search_cache.clone();
             let index = index.to_owned();
@@ -8145,19 +8169,28 @@ impl AppState {
                     if !Arc::ptr_eq(&entry.generation, &generation) {
                         return;
                     }
+                    // This insertion's request was abandoned: mark
+                    // it before anything else so a replacement's
+                    // later rollback cannot resurrect it via
+                    // `previous` (fix4 P1).
+                    abandoned.store(true, std::sync::atomic::Ordering::Relaxed);
                     let mine = entry
                         .entries
                         .get(&key)
                         .is_some_and(|current| current.insertion == insertion);
                     if mine {
                         match previous {
-                            Some(previous) => {
+                            Some(previous)
+                                if !previous
+                                    .abandoned
+                                    .load(std::sync::atomic::Ordering::Relaxed) =>
+                            {
                                 entry.entries.insert(key, previous);
                                 if !entry.order.contains(&key) {
                                     entry.order.push_back(key);
                                 }
                             }
-                            None => {
+                            _ => {
                                 entry.entries.remove(&key);
                                 entry.order.retain(|queued| *queued != key);
                             }

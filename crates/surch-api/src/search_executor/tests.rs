@@ -1587,13 +1587,24 @@ async fn p1_2_scroll_explicit_clear_prevents_restore() {
     }
 }
 
-/// Fix3 P1 (cache): the worker is suspended inside `search_cache_put`
-/// after its winning `finish()`; the handler is abandoned during the
-/// suspension. The deferred settlement and the publication must be
-/// atomic under the same lock: whichever takes it first, an
-/// abandoned publication is rolled back and no entry survives.
+/// Fix3 P1 (cache), fix4 P2 (proof): the worker is suspended inside
+/// `search_cache_put` AFTER its abandonment check passed, still
+/// holding the deferred lock, before inserting/registering. The
+/// handler is abandoned during the suspension (its Drop signals
+/// entry into the abandon sequence, then suspends before the
+/// receiver close). The Drop is then released INTO its settlement
+/// attempt while the worker is still suspended past the check: the
+/// attempt signal is what releases the worker to insert and
+/// register. With the deferred lock held across check+insert+
+/// register, the settlement blocks on it and afterwards runs the
+/// registered rollback — no entry survives. Suspending past the
+/// check with the settlement attempting during the window is what
+/// proves the lock: drop the lock and the settlement takes the
+/// still-empty deferred vecs, the released worker publishes an
+/// entry nobody rolls back, and the cache-miss assertion below
+/// fails.
 #[tokio::test]
-async fn p1_2_cache_put_suspended_after_finish_abandon_removes_entry() {
+async fn p1_2_cache_put_suspended_after_abandoned_check_abandon_removes_entry() {
     let shared = AppRouterState::default();
     let state = shared.app.clone();
     state.set_search_executor_for_test(executor(1, 2, DEFAULT_QUEUE_BYTES));
@@ -1626,7 +1637,7 @@ async fn p1_2_cache_put_suspended_after_finish_abandon_removes_entry() {
             surch_types::execution::test_checkpoints::observe(
                 move |_, context| {
                     if let Some(tx) = started.take() {
-                        arm_publish_pause(PublishPause {
+                        arm_cache_pause(PublishPause {
                             entered: entered.take().unwrap(),
                             release: release.take().unwrap(),
                         });
@@ -1642,30 +1653,48 @@ async fn p1_2_cache_put_suspended_after_finish_abandon_removes_entry() {
     let context = tokio::time::timeout(WAIT, running).await.unwrap().unwrap();
     publish_entered
         .recv_timeout(WAIT)
-        .expect("worker must suspend inside search_cache_put after finish()");
+        .expect("worker must suspend inside search_cache_put after its abandonment check");
+    assert!(
+        !context.is_abandoned(),
+        "the worker passed its abandonment check before the suspension"
+    );
 
-    // Abandon during the suspension. Entry into the abandon sequence
-    // is synchronised on `is_abandoned` (its first step); completion
-    // of the Drop distinguishes the old code (settlement already
-    // took the empty deferred vecs) from the fixed code (Drop blocks
-    // on the deferred lock the suspended worker holds). Either way
-    // the post-release assertion below is the same.
-    let (drop_done_tx, drop_done) = mpsc::channel();
+    // Abandon during the suspension, synchronised on the Drop pause:
+    // `drop_entered` fires after abandonment+cancel are recorded and
+    // before the receiver closes, with the thread then suspended.
+    // The helper also arms the settle-attempt signal: after the Drop
+    // pause releases it, it closes the receiver and attempts the
+    // deferred settlement while the worker is STILL suspended past
+    // its abandonment check. Only that attempt signal releases the
+    // worker to insert and register.
+    let (drop_entered_tx, drop_entered) = mpsc::channel();
+    let (drop_release_tx, drop_release) = mpsc::channel();
+    let (settle_tx, settle) = mpsc::channel();
     let abandoned = std::mem::replace(&mut future, Box::pin(std::future::pending()));
     let drop_thread = std::thread::spawn(move || {
+        arm_drop_pause(DropPause {
+            entered: drop_entered_tx,
+            release: drop_release,
+        });
+        surch_types::execution::test_checkpoints::arm_settle_signal(settle_tx);
         drop(abandoned);
-        let _ = drop_done_tx.send(());
     });
-    let abandon_started = Instant::now();
-    while !context.is_abandoned() {
-        assert!(
-            abandon_started.elapsed() < WAIT,
-            "Drop never recorded abandonment"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    let _ = drop_done.recv_timeout(Duration::from_secs(1));
+    drop_entered
+        .recv_timeout(WAIT)
+        .expect("abandoning Drop must enter its pause on the helper thread");
 
+    // Let the Drop run into its settlement attempt while the worker
+    // is suspended holding the deferred lock (real code): the
+    // attempt blocks on that lock. Without the lock it would take
+    // the still-empty deferred vecs right here.
+    drop_release_tx.send(()).unwrap();
+    settle
+        .recv_timeout(WAIT)
+        .expect("settlement must attempt take_deferred during the worker suspension");
+
+    // Release the worker past the check: it inserts, registers its
+    // rollback and releases the deferred lock; the blocked
+    // settlement then takes the vecs and runs that rollback.
     publish_release_tx.send(()).unwrap();
     drop_thread.join().unwrap();
     wait_for_queue(executor, 0, 0).await;
@@ -1733,6 +1762,114 @@ fn search_cache_put_replacement_rollback_restores_replaced_entry() {
         state.search_cache_get("products", 7),
         Some((b"old".to_vec(), false)),
         "rollback of the replacement restores the replaced entry"
+    );
+}
+
+/// Fix4 P1 (cache chain): A inserts, B replaces A, then A is
+/// abandoned (its rollback is a no-op against B), then B is
+/// abandoned too. B's rollback must not resurrect A through
+/// `previous`: A's own request was abandoned and no rollback of A
+/// remains to remove it, so the key must miss.
+#[test]
+fn search_cache_successive_abandons_do_not_resurrect_first_entry() {
+    let state = crate::state::AppState::default();
+    let generation = state.search_cache_generation("products");
+    let a_ctx = ExecutionContext::cancellable();
+    a_ctx.arm_deferred_delivery();
+    let b_ctx = ExecutionContext::cancellable();
+    b_ctx.arm_deferred_delivery();
+    state.search_cache_put("products", &generation, 7, b"a".to_vec(), false, &a_ctx);
+    state.search_cache_put("products", &generation, 7, b"b".to_vec(), false, &b_ctx);
+
+    a_ctx.rollback_undelivered();
+    assert_eq!(
+        state.search_cache_get("products", 7),
+        Some((b"b".to_vec(), false)),
+        "A's abandonment against B's entry is a no-op"
+    );
+
+    b_ctx.rollback_undelivered();
+    assert_eq!(
+        state.search_cache_get("products", 7),
+        None,
+        "B's rollback must not resurrect the abandoned A via previous"
+    );
+}
+
+/// Fix4 P1 (cache chain, nominal): B is delivered and A abandoned.
+/// A's rollback is a no-op and B's delivered entry must stay.
+#[test]
+fn search_cache_delivered_replacement_survives_first_abandon() {
+    let state = crate::state::AppState::default();
+    let generation = state.search_cache_generation("products");
+    let a_ctx = ExecutionContext::cancellable();
+    a_ctx.arm_deferred_delivery();
+    let b_ctx = ExecutionContext::cancellable();
+    b_ctx.arm_deferred_delivery();
+    state.search_cache_put("products", &generation, 7, b"a".to_vec(), false, &a_ctx);
+    state.search_cache_put("products", &generation, 7, b"b".to_vec(), false, &b_ctx);
+
+    b_ctx.commit_delivered();
+    a_ctx.rollback_undelivered();
+    assert_eq!(
+        state.search_cache_get("products", 7),
+        Some((b"b".to_vec(), false)),
+        "the delivered replacement survives the first request's abandonment"
+    );
+}
+
+/// Fix4 P2 (cache capacity): an abandoned insertion that evicted
+/// another key at capacity is removed by its rollback; the evicted
+/// entry is NOT restored (accepted eviction semantics, see
+/// `search_cache_put`): the insertion's eviction stands like that of
+/// a delivered insertion.
+#[test]
+fn search_cache_abandoned_insert_evicts_without_restoring_evicted() {
+    let state = crate::state::AppState::default();
+    let generation = state.search_cache_generation("products");
+    let delivered = ExecutionContext::cancellable();
+    // SEARCH_CACHE_CAPACITY (state.rs) is 256: keys 0..=255 fill it.
+    for key in 0..256 {
+        state.search_cache_put(
+            "products",
+            &generation,
+            key,
+            format!("v{key}").into_bytes(),
+            false,
+            &delivered,
+        );
+    }
+    let abandoned = ExecutionContext::cancellable();
+    abandoned.arm_deferred_delivery();
+    state.search_cache_put(
+        "products",
+        &generation,
+        999,
+        b"new".to_vec(),
+        false,
+        &abandoned,
+    );
+    assert_eq!(
+        state.search_cache_get("products", 0),
+        None,
+        "the new-key insertion evicts the oldest entry at capacity"
+    );
+
+    abandoned.rollback_undelivered();
+    assert_eq!(
+        state.search_cache_get("products", 999),
+        None,
+        "the abandoned entry itself is always removed"
+    );
+    assert_eq!(
+        state.search_cache_get("products", 0),
+        None,
+        "accepted semantics: the evicted entry is not restored"
+    );
+    assert_eq!(
+        state.search_cache_get("products", 1),
+        Some((b"v1".to_vec(), false)),
+        "entries the insertion did not evict are untouched"
     );
 }
 
