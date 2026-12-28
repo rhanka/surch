@@ -788,7 +788,9 @@ type TermClauses<'q> = Vec<(&'q str, &'q str)>;
 /// the general path: a `should` clause (first increment, clean §4.1), a
 /// non-`term` clause anywhere, or a blank value (the postings hold no
 /// blank term while a keyword `_source` check would match one — the
-/// asymmetry must never be subtracted nor intersected).
+/// asymmetry must never be subtracted nor intersected). The clause
+/// FIELDS' certification (`doc_value_kind == String`) happens under
+/// the reader guard in [`run_mustnot_doc_values`], not here.
 fn mustnot_plan(query: &SearchQuery) -> Option<(TermClauses<'_>, TermClauses<'_>)> {
     let SearchQuery::Bool {
         must,
@@ -842,6 +844,25 @@ fn mustnot_plan(query: &SearchQuery) -> Option<(TermClauses<'_>, TermClauses<'_>
 /// for lot 2b, every other proof declines). A failed postings read
 /// propagates as the typed 500 (`term_read_error`), never a partial
 /// 200; cancellation checkpoints precede every clause read.
+///
+/// Review P1-1: every selection clause (positive AND exclusion) is
+/// certified under this same guard, with the aggregated field's
+/// discipline: top-level (no dot) and `doc_value_kind == String`.
+/// That proof is what makes the postings resolution of a `term`
+/// equal the general path's `_source` predicate — one verbatim term
+/// per string value, no object serialisation, no analysis split, no
+/// prefix side table. Any clause field without that proof (object,
+/// text, integer, unmapped, sub-field, or values that are not all
+/// strings) declines the whole migration.
+///
+/// Review P1-2 (F17): a sort clause on a dotted field with a
+/// write-time column also declines. At `size: 0` hits are empty, so
+/// sort order is unobservable here — but the general path validates
+/// every segment's column for such a sort above the small-set gate,
+/// and an unreadable column there is a 500 this path would turn
+/// into a partial 200. Sorts needing no column (top-level, `_score`,
+/// or dotted without a column, read from `_source` by the general
+/// path) stay admitted.
 fn run_mustnot_doc_values(
     state: &AppState,
     index: &str,
@@ -869,6 +890,27 @@ fn run_mustnot_doc_values(
                 return Ok(None);
             }
             sources.insert(field, Some(DocValueKind::String));
+        }
+        // Review P1-1: certify every selection clause under this guard
+        // with the aggregated field's discipline, before resolving any
+        // of them. A single non-certifiable clause field (object,
+        // text, integer, unmapped, sub-field, non-string values)
+        // declines the whole migration to the general path.
+        for &(field, _) in positives.iter().chain(exclusions.iter()) {
+            if field.contains('.') || reader.doc_value_kind(field) != Some(DocValueKind::String) {
+                return Ok(None);
+            }
+        }
+        // Review P1-2: a sort requiring a sub-field column declines —
+        // the general path's all-segment column validation (F17) is
+        // not preserved by this `size: 0` route.
+        for clause in &request.sort {
+            if clause.field != "_score"
+                && clause.field.contains('.')
+                && reader.has_subfield_column(&clause.field)
+            {
+                return Ok(None);
+            }
         }
         let mut matched = reader.live_doc_bitset();
         for &(field, value) in positives {

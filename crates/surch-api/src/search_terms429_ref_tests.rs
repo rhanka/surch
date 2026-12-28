@@ -600,12 +600,34 @@ fn lot2a_decline_matrix_keeps_general_route() {
         "must": [{"term": {"pays": "xx"}}],
         "must_not": [{"term": {"grp": ""}}],
     }});
+    // Revue 2a P1-1 : clause term sur champ text (`ville`, analyse en
+    // tokens), sur sous-champ (`ville.raw`) ou sur champ non mappe
+    // (`nope`) — aucune n'est certifiee `doc_value_kind == String`
+    // a la discipline du champ agrege, donc declin entier meme si
+    // les totaux coincident sur ce fixture.
+    let text_exclusion = json!({"bool": {
+        "must": [{"term": {"pays": "xx"}}],
+        "must_not": [{"term": {"ville": "Alpha"}}],
+    }});
+    let subfield_exclusion = json!({"bool": {
+        "must": [{"term": {"pays": "xx"}}],
+        "must_not": [{"term": {"ville.raw": "Alpha"}}],
+    }});
+    let unmapped_exclusion = json!({"bool": {
+        "must": [{"term": {"pays": "xx"}}],
+        "must_not": [{"term": {"nope": "x"}}],
+    }});
     // (iv) retire aucun document au general (aucun grp="") : total 5.
+    // text/subfield : retire a1 (ville Alpha, pays xx) : total 4.
+    // unmapped : aucun document au general : total 5.
     for (query, total) in [
         (match_exclusion, 4),
         (match_positive, 4),
         (with_should, 4),
         (empty_exclusion, 5),
+        (text_exclusion, 4),
+        (subfield_exclusion, 4),
+        (unmapped_exclusion, 5),
     ] {
         for mode in [None, Some(true)] {
             let (response, served) = run(
@@ -757,4 +779,231 @@ fn lot2a_exclusion_read_error_propagates_never_partial() {
         format!("{error:?}").contains("failed to read postings for term [grp=g0]"),
         "unexpected error: {error:?}"
     );
+}
+
+// ---------------------------------------------------------------------
+// Revue 2a P1-1 (contre-exemple reproduit par la relecture) : `meta`
+// mappe `object`, `_source.meta = {"x":1}`. L'indexeur ecrit le JSON
+// serialise dans les postings (`scalar_values`, state.rs) tandis que
+// le predicat `_source` ignore l'objet (`scalars`, search.rs). Une
+// clause `term` — positive OU negative — sur cette chaine diverge
+// donc entre postings et predicat : elle ne peut pas etre certifiee
+// sous la discipline du champ agrege (`doc_value_kind == String` :
+// type non-doc-value ou valeur objet => `KIND_OTHER`). Decline entier.
+// ---------------------------------------------------------------------
+
+fn build_lot2a_object_state() -> AppState {
+    let state = AppState::default();
+    let properties = json!({
+        "meta": {"type": "object"},
+        "n": {"type": "integer"},
+        "code_kw": {"type": "keyword"},
+        "grp": {"type": "keyword"},
+        "pays": {"type": "keyword"},
+    });
+    let mapping = IndexMapping::from_properties_value(&properties).expect("object mapping");
+    state.create_index(LOT2A_INDEX, Some(mapping), json!({}), Default::default());
+    let docs = [
+        (
+            "b0",
+            json!({"pays": "xx", "grp": "g1", "code_kw": "c1", "n": 5, "meta": {"x": 1}}),
+        ),
+        (
+            "b1",
+            json!({"pays": "xx", "grp": "g1", "code_kw": "c1", "n": 5, "meta": {"x": 1}}),
+        ),
+        (
+            "b2",
+            json!({"pays": "xx", "grp": "g1", "code_kw": "c2", "n": 7, "meta": {"y": 2}}),
+        ),
+        (
+            "b3",
+            json!({"pays": "xx", "grp": "g1", "code_kw": "c2", "n": 7, "meta": {"y": 2}}),
+        ),
+        (
+            "b4",
+            json!({"pays": "xx", "grp": "g0", "code_kw": "c3", "n": 7}),
+        ),
+    ]
+    .into_iter()
+    .map(|(id, source)| (id.to_owned(), source))
+    .collect();
+    write_lot2a_docs(&state, docs);
+    state
+}
+
+#[test]
+fn lot2a_object_typed_clauses_decline_whole_migration() {
+    let state = build_lot2a_object_state();
+    // Negatif : exclusion term sur la chaine serialisee de l'objet.
+    // General (reference forcee) : le predicat ignore l'objet, aucun
+    // document n'est retire — total 5, c1:2 c2:2 c3:1. Voie migree
+    // non corrigee : les postings retirent b0,b1 — total 3.
+    let negative = json!({"bool": {
+        "must": [{"term": {"pays": "xx"}}],
+        "must_not": [{"term": {"meta": "{\"x\":1}"}}],
+    }});
+    // Positif : meme clause en positif. General : predicat faux
+    // partout — total 0, aucun bucket. Non corrigee : b0,b1 — total 2.
+    let positive = json!({"bool": {
+        "must": [{"term": {"meta": "{\"x\":1}"}}],
+        "must_not": [{"term": {"grp": "never"}}],
+    }});
+    // Entier : clause certifiee en lecture par le type (`Integer`
+    // numerique), mais la discipline 2a n'admet que `String` —
+    // declin meme si les totaux coincident sur ce fixture.
+    let integer_exclusion = json!({"bool": {
+        "must": [{"term": {"pays": "xx"}}],
+        "must_not": [{"term": {"n": 5}}],
+    }});
+    for (query, total, expected) in [
+        (negative.clone(), 5, vec![("c1", 2), ("c2", 2), ("c3", 1)]),
+        (positive.clone(), 0, Vec::new()),
+        (integer_exclusion.clone(), 3, vec![("c2", 2), ("c3", 1)]),
+    ] {
+        let (general, served) = run(
+            &state,
+            LOT2A_INDEX,
+            &terms_body(query.clone(), "code_kw"),
+            Some(false),
+        );
+        assert_eq!(served, 0, "query={query}");
+        assert_terms(&general, total, &expected);
+        let (migrated, served) = run(
+            &state,
+            LOT2A_INDEX,
+            &terms_body(query.clone(), "code_kw"),
+            Some(true),
+        );
+        assert_eq!(
+            served,
+            0,
+            "non-certified clause must decline the whole migration\
+             \n general total={} buckets={:?}\
+             \n migrated total={} buckets={:?}\
+             \n query={query}\n migrated={migrated}\n general={general}",
+            general["hits"]["total"]["value"],
+            buckets(&general),
+            migrated["hits"]["total"]["value"],
+            buckets(&migrated),
+        );
+        assert_parity(&migrated, &general);
+    }
+}
+
+// ---------------------------------------------------------------------
+// Revue 2a P1-2 (volet RAM, complement du fixture disque dans
+// search_unreadable_column_tests.rs) : un tri sur sous-champ a colonne
+// (`ville.raw`) exige une validation de colonne que la voie migree
+// (size 0, hits vides) ne preserve pas — declin entier. Un tri sur
+// champ top-level ou sans colonne reste admis.
+// ---------------------------------------------------------------------
+
+#[test]
+fn lot2a_sort_on_subfield_column_declines_migration() {
+    let state = build_lot2a_state();
+    let general_body = {
+        let mut body = terms_body(lot2a_query(), "code_kw");
+        body["sort"] = json!([{"ville.raw": "asc"}]);
+        body
+    };
+    let (general, served) = run(&state, LOT2A_INDEX, &general_body, Some(false));
+    assert_eq!(served, 0);
+    assert_terms(&general, 4, &[("c1", 1), ("c2", 2), ("c3", 1)]);
+    let (migrated, served) = run(&state, LOT2A_INDEX, &general_body, Some(true));
+    assert_eq!(
+        served, 0,
+        "sort on a subfield column must decline the migration\
+         \n general total={} migrated total={} served={migrated}\n general={general}",
+        general["hits"]["total"]["value"], migrated["hits"]["total"]["value"],
+    );
+    assert_parity(&migrated, &general);
+    // Tri top-level : aucune colonne exige, la voie migree reste servie.
+    let mut top_level = terms_body(lot2a_query(), "code_kw");
+    top_level["sort"] = json!([{"code_kw": "asc"}]);
+    let (dv, served) = run(&state, LOT2A_INDEX, &top_level, Some(true));
+    assert_eq!(served, 1, "top-level sort must stay admitted: {dv}");
+    assert_terms(&dv, 4, &[("c1", 1), ("c2", 2), ("c3", 1)]);
+}
+
+// ---------------------------------------------------------------------
+// Revue 2a P2 : un ecrivain concurrent REEL (thread separe) supprime
+// un document retenu pendant la resolution + le comptage de la voie
+// migree, sur disque multi-segments (layout l1c DiskMultiSegment,
+// mapping deces, `SEXE` keyword certifie). La reponse doit etre
+// integralement celle d'UNE generation (5 documents F avant la
+// suppression, 4 apres), sans interblocage, sous borne de temps :
+// l'ecrivain rejoint dans les 30 s suivant la reuse de la garde.
+// ---------------------------------------------------------------------
+
+#[tokio::test]
+async fn lot2a_concurrent_writer_on_disk_during_resolution_one_generation() {
+    let docs: [(String, Value); 6] = [
+        (
+            "victim".into(),
+            json!({"SEXE": "F", "COMMUNE_NAISSANCE": "Victimeville"}),
+        ),
+        (
+            "f1".into(),
+            json!({"SEXE": "F", "COMMUNE_NAISSANCE": "Alpha"}),
+        ),
+        (
+            "f2".into(),
+            json!({"SEXE": "F", "COMMUNE_NAISSANCE": "Beta"}),
+        ),
+        (
+            "f3".into(),
+            json!({"SEXE": "F", "COMMUNE_NAISSANCE": "Gamma"}),
+        ),
+        (
+            "f4".into(),
+            json!({"SEXE": "F", "COMMUNE_NAISSANCE": "Delta"}),
+        ),
+        (
+            "m1".into(),
+            json!({"SEXE": "M", "COMMUNE_NAISSANCE": "Exclu"}),
+        ),
+    ];
+    let state = build(Layout::DiskMultiSegment, &docs, &[]).await;
+    let query = json!({"bool": {"must_not": [{"term": {"SEXE": "M"}}]}});
+    let body = terms_body(query, "SEXE");
+
+    let writer_state = state.clone();
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let writer = std::thread::spawn(move || {
+        writer_state.apply_document_writes(vec![DocumentWriteOperation::Delete {
+            index: "deces".to_owned(),
+            id: "victim".to_owned(),
+        }]);
+        let _ = tx.send(());
+    });
+
+    let started = std::time::Instant::now();
+    let (response, served) = run(&state, "deces", &body, Some(true));
+    let search_elapsed = started.elapsed();
+    assert!(
+        search_elapsed < std::time::Duration::from_secs(30),
+        "search must stay bounded under a concurrent writer: {search_elapsed:?}"
+    );
+    // Generation coherente : soit les 5 F (suppression apres la
+    // garde), soit les 4 F restants (suppression publiee avant).
+    let total = response["hits"]["total"]["value"].as_u64().expect("total");
+    let found = buckets(&response);
+    assert!(
+        (total == 5 && found == BTreeMap::from([("F".to_owned(), 5)]))
+            || (total == 4 && found == BTreeMap::from([("F".to_owned(), 4)])),
+        "response must be one whole generation: total={total} buckets={found:?} served={served}\n{response}"
+    );
+    assert_eq!(sum_other(&response), 0, "{response}");
+
+    rx.recv_timeout(std::time::Duration::from_secs(30))
+        .expect("concurrent writer must complete once the guard is released");
+    writer.join().expect("writer thread");
+
+    // Generation finale : la suppression du document retenu est en
+    // place, le general force repond sur les 4 F restants.
+    state.refresh_index("deces").expect("refresh");
+    let (general, served) = run(&state, "deces", &body, Some(false));
+    assert_eq!(served, 0);
+    assert_terms(&general, 4, &[("F", 4)]);
 }

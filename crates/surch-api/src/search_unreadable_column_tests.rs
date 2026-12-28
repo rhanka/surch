@@ -27,10 +27,13 @@ use surch_index::postings::OwnFiles;
 use surch_types::execution::{test_checkpoints, CancelCause, ExecutionContext, Stage};
 use tower::ServiceExt;
 
-use super::doc_values_aggs::take_doc_values_aggs_served_for_test;
+use super::doc_values_aggs::{
+    set_doc_values_aggs_override_for_test, take_doc_values_aggs_served_for_test,
+};
 use super::l1c_tests::serialized;
 use super::{
-    parse_search_request, run_search, run_search_with_context, OpenSearchError, SearchResponse,
+    parse_search_request, run_search, run_search_checked, run_search_with_context, OpenSearchError,
+    SearchResponse,
 };
 use crate::persist::{encode_index_dir_name, IndexManifest};
 use crate::state::{
@@ -562,4 +565,132 @@ async fn healthy_columns() {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body, healthy, "{form:?}");
     }
+}
+
+// ---------------------------------------------------------------------
+// Revue lot 2a P1-2 : `size: 0`, `terms` top-level, exclusions
+// `term` certifiees, mais tri `NOM.raw`. Le general valide la colonne
+// du tri sur tous les segments (2 049 retenus > 2 048, sonde de
+// validation du lot 1) ; la voie migree ne la lit jamais. La voie
+// migree doit decliner entierement des que le tri exige une colonne.
+// Statuts des deux voies affiches avant/apres dommage.
+// ---------------------------------------------------------------------
+
+fn lot2a_sort_body() -> Value {
+    json!({
+        "size": 0,
+        "track_total_hits": true,
+        "query": {"bool": {"must_not": [{"term": {"SEXE": "M"}}]}},
+        "sort": [{"NOM.raw": "asc"}],
+        "aggs": {"values": {"terms": {"field": "SEXE", "size": 10}}},
+    })
+}
+
+fn lot2a_sort_run(state: &AppState, mode: Option<bool>) -> (Result<Value, OpenSearchError>, usize) {
+    let request = parse_search_request(&lot2a_sort_body().to_string()).expect("valid request");
+    take_doc_values_aggs_served_for_test();
+    set_doc_values_aggs_override_for_test(mode);
+    let result = run_search_checked(state, &[INDEX.to_owned()], &request);
+    set_doc_values_aggs_override_for_test(None);
+    let served = take_doc_values_aggs_served_for_test() as usize;
+    (
+        result.map(|response| serde_json::from_str(&serialized(response)).expect("response JSON")),
+        served,
+    )
+}
+
+fn lot2a_status(result: &Result<Value, OpenSearchError>) -> u16 {
+    match result {
+        Ok(_) => 200,
+        Err(error) => error.status,
+    }
+}
+
+fn lot2a_sexe_buckets(response: &Value) -> BTreeMap<String, u64> {
+    response["aggregations"]["values"]["buckets"]
+        .as_array()
+        .expect("terms buckets")
+        .iter()
+        .map(|bucket| {
+            (
+                bucket["key"].as_str().expect("string key").to_owned(),
+                bucket["doc_count"].as_u64().expect("document count"),
+            )
+        })
+        .collect()
+}
+
+fn lot2a_assert_column_500(result: &Result<Value, OpenSearchError>, route: &str) {
+    let error = result
+        .as_ref()
+        .expect_err("the unreadable sort column must fail the search");
+    assert_eq!(error.status, 500, "{route}: {error:?}");
+    assert_eq!(error.error.error_type, QUERY_FAILURE, "{route}: {error:?}");
+    let caused_by = &error
+        .error
+        .details
+        .as_deref()
+        .expect("shard failure details")
+        .caused_by;
+    assert_eq!(caused_by["reason"], UNREADABLE, "{route}: {error:?}");
+}
+
+#[test]
+fn lot2a_sort_subfield_column_truncated_segment_matches_general() {
+    // 2 049 matched ("F") + un segment central sans aucun matched.
+    let index = DiskIndex::new(UNMATCHED_SEGMENT);
+    let (general, served_general) = lot2a_sort_run(&index.state, Some(false));
+    let (migrated, healthy_served_migrated) = lot2a_sort_run(&index.state, Some(true));
+    let Ok(general) = &general else {
+        panic!("healthy general must answer: {general:?}");
+    };
+    let Ok(migrated) = &migrated else {
+        panic!("healthy migrated must answer: {migrated:?}");
+    };
+    let general_total = general["hits"]["total"]["value"].clone();
+    let migrated_total = migrated["hits"]["total"]["value"].clone();
+    let general_buckets = lot2a_sexe_buckets(general);
+    let migrated_buckets = lot2a_sexe_buckets(migrated);
+    println!(
+        "healthy: general total={general_total} buckets={general_buckets:?} served={served_general}; \
+         migrated total={migrated_total} buckets={migrated_buckets:?} served={healthy_served_migrated}"
+    );
+    assert_eq!(general_total, json!(2_049), "{general}");
+    assert_eq!(general_buckets, BTreeMap::from([("F".to_owned(), 2_049)]));
+    assert_eq!(served_general, 0);
+    assert_eq!(migrated_total, general_total, "{migrated}");
+    assert_eq!(migrated_buckets, general_buckets, "{migrated}");
+    // Le tri exige la colonne NOM.raw : pas de service migre, meme
+    // intact. Assert apres le volet endommage pour que le rouge
+    // affiche les statuts des deux voies dans les deux etats.
+
+    // Colonne du segment sans matched tronquee a 4 octets.
+    index.truncate_columns(1);
+    let (general, served_general) = lot2a_sort_run(&index.state, Some(false));
+    let (migrated, served_migrated) = lot2a_sort_run(&index.state, Some(true));
+    println!(
+        "damaged: general status={} served={served_general}; \
+         migrated status={} served={served_migrated}",
+        lot2a_status(&general),
+        lot2a_status(&migrated),
+    );
+    assert_eq!(
+        lot2a_status(&migrated),
+        lot2a_status(&general),
+        "damaged routes must agree: healthy general total={general_total} \
+         healthy migrated total={migrated_total} healthy served={healthy_served_migrated}; \
+         damaged general={general:?} served={served_general}; \
+         migrated={migrated:?} served={served_migrated}"
+    );
+    lot2a_assert_column_500(&general, "general");
+    lot2a_assert_column_500(&migrated, "migrated (declined to general)");
+    assert_eq!(
+        served_migrated, 0,
+        "damaged migrated must decline, never serve"
+    );
+    assert_eq!(
+        healthy_served_migrated, 0,
+        "healthy migrated must also decline (sort requires the column); \
+         healthy migrated total={migrated_total} buckets={migrated_buckets:?}"
+    );
 }
