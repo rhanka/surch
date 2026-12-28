@@ -2510,6 +2510,8 @@ pub struct AppState {
     pub(crate) on_pause_point: Option<Arc<dyn Fn(index_writer::PausePoint) + Send + Sync>>,
     #[cfg(test)]
     pub(crate) before_subfield_streaming_for_test: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    pub(crate) after_streaming_block_for_test: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(crate) elastic_product_compat: bool,
     store: Arc<RwLock<MemoryStore>>,
     catalog: Arc<std::sync::Mutex<()>>,
@@ -2547,6 +2549,8 @@ impl Default for AppState {
             on_pause_point: None,
             #[cfg(test)]
             before_subfield_streaming_for_test: None,
+            #[cfg(test)]
+            after_streaming_block_for_test: None,
             search_executor: Arc::default(),
             bulk_executor: Arc::default(),
             bounded_search: false,
@@ -6209,6 +6213,45 @@ impl InMemoryIndex {
         )
     }
 
+    /// One whole published generation, frozen: every `Arc` cloned under
+    /// the store read guard, so a later publish installs its generation
+    /// beside this one (`Arc::make_mut` copies the shared index) instead
+    /// of mutating what a reader of this snapshot sees. The fold/scroll
+    /// pins stay empty: a snapshot is read, never folded in place.
+    fn pin_snapshot(&self) -> Box<InMemoryIndex> {
+        Box::new(InMemoryIndex {
+            dense: Arc::clone(&self.dense),
+            published_layers: self.published_layers.clone(),
+            pinned_layers: std::sync::atomic::AtomicUsize::new(
+                self.pinned_layers
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            ),
+            fold_pin: fold_lane::FoldPin::default(),
+            scroll_pins: fold_lane::ScrollPins::default(),
+            _scroll_pin: None,
+            folded_below: self.folded_below,
+            id_maps_version: self.id_maps_version,
+            dead: Arc::clone(&self.dead),
+            generation_ordinal: self.generation_ordinal,
+            live_count: self.live_count,
+            source_store: self.source_store.pin(),
+            next_doc_id: self.next_doc_id,
+            published_next_seq_no: self.published_next_seq_no,
+            writer: Arc::clone(&self.writer),
+            committed_next_seq_no: self.committed_next_seq_no,
+            mapping: Arc::clone(&self.mapping),
+            settings: Arc::clone(&self.settings),
+            index: Arc::clone(&self.index),
+            scroll_generation: Arc::clone(&self.scroll_generation),
+            terms_finalized: self.terms_finalized,
+            densify_budget_override: self.densify_budget_override,
+            fuzzy_union_dense_postings_override: self.fuzzy_union_dense_postings_override,
+            dense_epoch: self.dense_epoch,
+            persist: self.persist.clone(),
+            value_kinds: Arc::clone(&self.value_kinds),
+        })
+    }
+
     /// The published documents as they are now, readable once the store's
     /// guard is released.
     fn pin_documents(&self) -> PinnedDocuments {
@@ -6222,7 +6265,7 @@ impl InMemoryIndex {
     }
 }
 
-/// Consumer of one pinned block ([`AppState::for_each_pinned_block`]):
+/// Consumer of one pinned block ([`PinnedDocuments::for_each_block`]):
 /// receives the block's `(internal id, _source)` pairs and decides
 /// whether the walk continues.
 type PinnedBlockConsumer<'a> = dyn FnMut(&[(u32, Value)]) -> bool + 'a;
@@ -6235,7 +6278,7 @@ type PinnedBlockConsumer<'a> = dyn FnMut(&[(u32, Value)]) -> bool + 'a;
 ///
 /// Unlike a scroll it does not hold back merges of the id maps: a scan ends
 /// soon, and what it alone still holds is freed with it.
-struct PinnedDocuments {
+pub(crate) struct PinnedDocuments {
     dense: Arc<DenseIdMaps>,
     layers: Vec<Arc<id_layers::IdLayer>>,
     dead: Arc<id_layers::DeadBits>,
@@ -6244,6 +6287,74 @@ struct PinnedDocuments {
 }
 
 impl PinnedDocuments {
+    /// Terms429 lot 3 (§6.2): stream the published documents in bounded
+    /// blocks from this pinned view, without retaining them. `ids`
+    /// restricts the walk to those internal ids (in the given order,
+    /// live ones only, as [`AppState::matching_documents_with_internal_ids`]
+    /// would return them); `None` walks every live document in
+    /// `doc_id` order, as [`AppState::scan_documents`] does. Only
+    /// documents satisfying `accept` reach `consume`, which decides
+    /// whether the walk continues (`false` stops it, e.g. on a
+    /// consumer-recorded error). The view was pinned once for the
+    /// whole walk: a write published meanwhile changes nothing here —
+    /// no document is missed, seen twice, or read in another version.
+    /// Returns whether the walk stopped early on a hydration-stage
+    /// cancellation (the blocks consumed so far are a prefix of the
+    /// full walk, exactly what the retaining readers'
+    /// `take_while(continuing)` produced).
+    pub(crate) fn for_each_block(
+        &self,
+        ids: Option<&[u32]>,
+        block_size: usize,
+        accept: &dyn Fn(&Value) -> bool,
+        consume: &mut PinnedBlockConsumer<'_>,
+    ) -> bool {
+        let layered = self.layered();
+        let candidates: Box<dyn Iterator<Item = u32> + '_> = match ids {
+            Some(ids) => Box::new(ids.iter().copied()),
+            None => {
+                Box::new((0..self.next_doc_id).filter(|&doc_id| layered.is_live_document(doc_id)))
+            }
+        };
+        let block_size = block_size.max(1);
+        let mut continuing = Stage::Hydration.continuing();
+        let mut stopped_early = false;
+        let mut stopped_by_consumer = false;
+        let mut block: Vec<(u32, Value)> = Vec::with_capacity(block_size);
+        for doc_id in candidates {
+            if !continuing(&doc_id) {
+                stopped_early = true;
+                break;
+            }
+            if ids.is_some() && !layered.is_live_document(doc_id) {
+                continue;
+            }
+            let Some(blob) = layered.blob_for_doc_id(doc_id) else {
+                continue;
+            };
+            #[cfg(test)]
+            if ids.is_none() {
+                SCANNED_DOCUMENTS.with(|scanned| scanned.set(scanned.get() + 1));
+            }
+            let source = parse_source_blob(&blob, &self.sources);
+            if !accept(&source) {
+                continue;
+            }
+            block.push((doc_id, source));
+            if block.len() >= block_size {
+                if !consume(&block) {
+                    stopped_by_consumer = true;
+                    break;
+                }
+                block.clear();
+            }
+        }
+        if !stopped_early && !stopped_by_consumer && !block.is_empty() {
+            consume(&block);
+        }
+        stopped_early
+    }
+
     fn layered(&self) -> id_layers::LayeredIdMap<'_> {
         id_layers::LayeredIdMap {
             dense: &self.dense,
@@ -6416,6 +6527,10 @@ impl<'a> IndexReader<'a> {
         field: &str,
         term: &str,
     ) -> Result<surch_index::document_index::TermFrequencyCursor<'a>, PostingsReadError> {
+        #[cfg(test)]
+        if consume_term_read_error_injection_for_field(field) {
+            return Err(PostingsReadError::Io);
+        }
         self.data.index.term_frequency_cursor(field, term)
     }
 
@@ -6526,6 +6641,10 @@ impl<'a> IndexReader<'a> {
         field: &str,
         term: &str,
     ) -> Result<TermScoringView<'a>, PostingsReadError> {
+        #[cfg(test)]
+        if consume_term_read_error_injection_for_field(field) {
+            return Err(PostingsReadError::Io);
+        }
         self.data.term_scoring_view_checked(field, term)
     }
 
@@ -9052,78 +9171,6 @@ impl AppState {
         store.indices.get(index).map(InMemoryIndex::pin_documents)
     }
 
-    /// Terms429 lot 3 (§6.2): stream the published documents in bounded
-    /// blocks from ONE pinned view, without retaining them. `ids`
-    /// restricts the walk to those internal ids (in the given order,
-    /// live ones only, as [`Self::matching_documents_with_internal_ids`]
-    /// would return them); `None` walks every live document in
-    /// `doc_id` order, as [`Self::scan_documents`] does. Only documents
-    /// satisfying `accept` reach `consume`, which decides whether the
-    /// walk continues (`false` stops it, e.g. on a consumer-recorded
-    /// error). The view is pinned once for the whole walk: a write
-    /// published meanwhile changes nothing here — no document is
-    /// missed, seen twice, or read in another version. Returns whether
-    /// the walk stopped early on a hydration-stage cancellation (the
-    /// blocks consumed so far are a prefix of the full walk, exactly
-    /// what the retaining readers' `take_while(continuing)` produced).
-    pub(crate) fn for_each_pinned_block(
-        &self,
-        index: &str,
-        ids: Option<&[u32]>,
-        block_size: usize,
-        accept: &dyn Fn(&Value) -> bool,
-        consume: &mut PinnedBlockConsumer<'_>,
-    ) -> bool {
-        self.ensure_terms_ready(index);
-        let Some(view) = self.pin_documents(index) else {
-            return false;
-        };
-        let layered = view.layered();
-        let candidates: Box<dyn Iterator<Item = u32> + '_> = match ids {
-            Some(ids) => Box::new(ids.iter().copied()),
-            None => {
-                Box::new((0..view.next_doc_id).filter(|&doc_id| layered.is_live_document(doc_id)))
-            }
-        };
-        let block_size = block_size.max(1);
-        let mut continuing = Stage::Hydration.continuing();
-        let mut stopped_early = false;
-        let mut stopped_by_consumer = false;
-        let mut block: Vec<(u32, Value)> = Vec::with_capacity(block_size);
-        for doc_id in candidates {
-            if !continuing(&doc_id) {
-                stopped_early = true;
-                break;
-            }
-            if ids.is_some() && !layered.is_live_document(doc_id) {
-                continue;
-            }
-            let Some(blob) = layered.blob_for_doc_id(doc_id) else {
-                continue;
-            };
-            #[cfg(test)]
-            if ids.is_none() {
-                SCANNED_DOCUMENTS.with(|scanned| scanned.set(scanned.get() + 1));
-            }
-            let source = parse_source_blob(&blob, &view.sources);
-            if !accept(&source) {
-                continue;
-            }
-            block.push((doc_id, source));
-            if block.len() >= block_size {
-                if !consume(&block) {
-                    stopped_by_consumer = true;
-                    break;
-                }
-                block.clear();
-            }
-        }
-        if !stopped_early && !stopped_by_consumer && !block.is_empty() {
-            consume(&block);
-        }
-        stopped_early
-    }
-
     /// Number of published documents in every posting list of `terms`.
     pub(crate) fn term_conjunction_count(&self, index: &str, terms: &[(&str, &str)]) -> u64 {
         self.ensure_terms_ready(index);
@@ -10944,6 +10991,40 @@ impl AppState {
             .iter()
             .map(|id| data.layered().resolve_uid(id))
             .collect()
+    }
+
+    /// Terms429 lot 3 (review P1-1): run `f` against ONE pinned
+    /// generation — a snapshot of the published index (documents,
+    /// postings/statistics and sub-field columns share the same `Arc`
+    /// generation) plus the matching [`PinnedDocuments`] view, both
+    /// taken under one read guard. The guard is released before `f`
+    /// runs: a publish meanwhile installs the next generation beside
+    /// the snapshot (`Arc::make_mut` copies the shared index at
+    /// install), so a long walk reads one coherent generation without
+    /// holding back writers. `f` reads only through the reader and
+    /// the view it is handed. `None` when the index does not exist.
+    pub(crate) fn with_pinned_reader<R>(
+        &self,
+        index: &str,
+        f: impl FnOnce(&IndexReader<'_>, &PinnedDocuments) -> R,
+    ) -> Option<R> {
+        self.ensure_terms_ready(index);
+        let snapshot = {
+            let store = self
+                .store
+                .read()
+                .expect("in-memory API state lock should not be poisoned");
+            store.indices.get(index)?.pin_snapshot()
+            // The guard drops here, before `f` runs: the snapshot's
+            // cloned `Arc`s are the pin.
+        };
+        let view = snapshot.pin_documents();
+        let reader = IndexReader {
+            index,
+            data: &snapshot,
+            bounded_search: self.bounded_search,
+        };
+        Some(f(&reader, &view))
     }
 
     /// Optimisation #7 + #8: run `f` against a single scoped read guard.
