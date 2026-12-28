@@ -6677,10 +6677,13 @@ impl<'a> IndexReader<'a> {
     }
 
     pub(crate) fn candidate_tokens(&self, field: &str, value: &str, is_match: bool) -> Vec<String> {
-        if field.trim().is_empty() || value.is_empty() {
-            return Vec::new();
-        }
         if is_match {
+            // Match leaves keep their pre-guard semantics exactly (a raw
+            // `""` is rejected here, as before the unified guard): the
+            // term guard below governs TERM leaves only.
+            if field.trim().is_empty() || value.is_empty() {
+                return Vec::new();
+            }
             normalized_terms_for_field(value, field, self.mapping())
         } else {
             accepted_term_token(field, value, self.mapping())
@@ -10044,7 +10047,11 @@ impl AppState {
     /// in which case the caller falls back to the generic `BTreeSet` candidate
     /// path. Parity: the result equals the intersection of the clauses' match
     /// sets — `conjunction_hits_internal` enforces that.
-    pub fn conjunction_leapfrog(&self, index: &str, clauses: &[(&str, &str)]) -> Option<Vec<u32>> {
+    pub fn conjunction_leapfrog(
+        &self,
+        index: &str,
+        clauses: &[(&str, &str, bool)],
+    ) -> Option<Vec<u32>> {
         self.ensure_terms_ready(index);
         let store = self
             .store
@@ -10052,11 +10059,14 @@ impl AppState {
             .expect("in-memory API state lock should not be poisoned");
         let data = store.indices.get(index)?;
         let mut terms: Vec<(String, String)> = Vec::with_capacity(clauses.len());
-        for &(field, value) in clauses {
-            // Unified term guard: a raw empty clause declines to the
-            // generic path (which rejects it) instead of analysing it
-            // to an empty token and reading the empty posting.
-            if !term_raw_value_accepted(field, value) {
+        for &(field, value, is_term) in clauses {
+            // Unified term guard, TERM clauses only (`is_term`): a raw
+            // empty term clause declines to the generic path (which
+            // rejects it) instead of analysing it to an empty token and
+            // reading the empty posting. MATCH clauses keep the base
+            // semantics exactly — a raw `""` match analysed to a single
+            // token (e.g. the exotic normalizer) still reads its posting.
+            if is_term && !term_raw_value_accepted(field, value) {
                 return None;
             }
             let mut toks = normalized_terms_for_field(value, field, &data.mapping);
