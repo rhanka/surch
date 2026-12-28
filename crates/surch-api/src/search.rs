@@ -5562,6 +5562,8 @@ fn document_keys_from(
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TermsFinishPhase {
+    /// Finalizer entered; its entry checkpoint has not run yet.
+    FinishEntered,
     /// Streaming counts reconstruction: entry `i` just inserted.
     RebuiltInserted(usize),
     /// Finalizer vector reconstruction: entry `i` just pushed.
@@ -5649,6 +5651,8 @@ fn finish_terms_aggregation(
     counts: BTreeMap<TermsKey, (Value, u64)>,
     size: usize,
 ) -> Result<AggResult, CancelCause> {
+    #[cfg(test)]
+    terms_finish_phase_for_test(TermsFinishPhase::FinishEntered);
     Stage::Aggregation.check()?;
     let mut sorted: Vec<(TermsKey, Value, u64)> = Vec::with_capacity(counts.len());
     for (i, (key, (value, count))) in counts.into_iter().enumerate() {

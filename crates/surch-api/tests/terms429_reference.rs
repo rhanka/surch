@@ -619,3 +619,63 @@ fn terms429_sorted512_scratch_observed() {
         METER_CALLS.load(Ordering::Relaxed)
     );
 }
+
+/// Design revision D3 (re-review): isolated attribution of the stable
+/// sort scratch. A pre-sorted vector of 512 keys (same shape as the
+/// finalizer: count ties broken by ascending key) is sorted alone —
+/// no index, no request — while the comparator records the thread
+/// heap at the first comparison. Rust allocates the scratch before
+/// the first comparison, so the during-comparisons reading must
+/// exceed the pre-sort reading by the scratch, and fall back after
+/// the sort frees it. This isolates the buffer the whole-request
+/// probe above cannot attribute (counts map / vector coexistence).
+#[test]
+#[ignore = "heavy lot-3 sorted-512 isolated scratch probe: run with --ignored --nocapture"]
+fn terms429_sorted512_scratch_isolated() {
+    use std::sync::atomic::AtomicI64;
+
+    fn sort_once() -> (i64, i64, i64, usize) {
+        let mut entries: Vec<(u32, String, u64)> = (0..512)
+            .map(|i| (i, format!("k{i:03}"), 1_u64))
+            .collect();
+        let before = thread_heap_bytes();
+        let during = AtomicI64::new(i64::MIN);
+        let mut comparisons = 0_usize;
+        entries.sort_by(|left, right| {
+            if comparisons == 0 {
+                during.store(thread_heap_bytes(), Ordering::Relaxed);
+            }
+            comparisons += 1;
+            right.2.cmp(&left.2).then_with(|| left.0.cmp(&right.0))
+        });
+        let after = thread_heap_bytes();
+        assert!(
+            entries.windows(2).all(|pair| pair[0].0 < pair[1].0),
+            "the isolated sort must leave the keys ordered"
+        );
+        (
+            during.load(Ordering::Relaxed),
+            before,
+            after,
+            comparisons,
+        )
+    }
+
+    // Warm-up (prime the thread counters / allocator bins), then the
+    // measured window: sort alone, nothing else allocated inside it.
+    let _ = sort_once();
+    let (during, before, after, comparisons) = sort_once();
+    eprintln!(
+        "TERMS429_SORTED512_ISOLATED before={before} during={during} after={after} scratch_delta={} comparisons={comparisons}",
+        during - before
+    );
+    assert_eq!(comparisons, 511, "sorted 512 keys on Rust 1.96");
+    assert!(
+        during > before,
+        "the sort scratch must be live during the comparisons: before={before} during={during}"
+    );
+    assert!(
+        after <= during,
+        "the scratch is freed when the sort returns: during={during} after={after}"
+    );
+}

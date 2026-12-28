@@ -3191,6 +3191,484 @@ fn lot3_mustnot_last_terms_memory_refusal_not_served() {
     }
 }
 
+#[test]
+fn lot3_streaming_pre_finalization_timeout_never_reenters_checkpoint() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use surch_types::execution::{CancelCause, ExecutionContext};
+
+    use super::TermsFinishPhase;
+
+    // D4 arm A: the pre-finalization checkpoint constates QueryTimeout
+    // (`timed_out_partial` set) with a NON-empty first terms. The loop
+    // must then build the partial payload without any further fallible
+    // checkpoint. Rouge on 321deac: the rebuild inserts entry 0 and
+    // recalls `at(0)` into the cancelled checkpoint (counted here as
+    // phases firing after the recorded cause).
+    let (mut state, body) = lot3_d4_fixture();
+    let request = parse_search_request(&body).expect("valid request");
+    let indices = [LOT2A_INDEX.to_owned()];
+    let cause_seen = Arc::new(AtomicBool::new(false));
+    let post_cause = Arc::new(AtomicUsize::new(0));
+    let context = ExecutionContext::cancellable();
+    let (block_cause, block_token) = (Arc::clone(&cause_seen), context.clone());
+    state.after_streaming_block_for_test = Some(Arc::new(move || {
+        if !block_cause.swap(true, Ordering::SeqCst) {
+            block_token.cancel(CancelCause::QueryTimeout);
+        }
+    }));
+    let (phase_cause, phase_post) = (Arc::clone(&cause_seen), Arc::clone(&post_cause));
+    take_streaming_terms_served_for_test();
+    take_doc_values_aggs_served_for_test();
+    let result = {
+        let _guard = FinishHookGuard::install(Arc::new(move |_phase: TermsFinishPhase| {
+            if phase_cause.load(Ordering::SeqCst) {
+                phase_post.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+        run_search_with_context(&state, &indices, &request, Some(&context))
+    };
+    eprintln!(
+        "lot3 D4 arm A: post_cause_phases={} result={result:?}",
+        post_cause.load(Ordering::SeqCst)
+    );
+    assert!(cause_seen.load(Ordering::SeqCst), "the injection must land");
+    assert_eq!(
+        post_cause.load(Ordering::SeqCst),
+        0,
+        "zero checkpoint-bearing phase after the recorded timeout"
+    );
+    let response = result.expect("a timeout keeps the partial answer");
+    assert!(response.timed_out, "{response:?}");
+    let value: Value = serde_json::from_str(&serialized(response)).expect("search JSON");
+    assert_eq!(value["hits"]["total"]["relation"], "gte", "{value}");
+    assert_eq!(value["aggregations"]["values"]["buckets"], json!([]), "{value}");
+    assert_eq!(
+        (
+            take_doc_values_aggs_served_for_test(),
+            take_streaming_terms_served_for_test()
+        ),
+        (0, 0),
+        "a timed-out partial serves nothing"
+    );
+    state.after_streaming_block_for_test = None;
+    let replay = run_search_checked(&state, &indices, &request).expect("healthy replay");
+    assert_eq!(replay.hits.total.as_ref().expect("total").value, 60);
+    assert_eq!(take_streaming_terms_served_for_test(), 1, "the replay serves");
+}
+
+#[test]
+fn lot3_streaming_empty_terms_timeout_skips_finish_entry() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use surch_types::execution::{CancelCause, ExecutionContext};
+
+    use super::TermsFinishPhase;
+
+    // D4 arm B: timed-out-partial is already recorded when the loop
+    // reaches an EMPTY terms (matched documents carry no `ville`):
+    // the finalizer must not be entered at all. Rouge on 321deac:
+    // `finish_terms_aggregation` is called and its entry checkpoint
+    // re-enters the cancelled context.
+    let mut state = AppState::default();
+    let mapping = IndexMapping::from_properties_value(&lot2a_properties()).expect("lot2a mapping");
+    state.create_index(LOT2A_INDEX, Some(mapping), json!({}), Default::default());
+    let writes: Vec<DocumentWriteOperation> = (0..60)
+        .map(|i| DocumentWriteOperation::Index {
+            index: LOT2A_INDEX.to_owned(),
+            id: format!("s{i:02}"),
+            source: json!({"pays": "xx", "grp": "g1", "code_kw": format!("c{}", i % 5)}),
+        })
+        .collect();
+    assert!(state
+        .apply_document_writes(writes)
+        .iter()
+        .all(|item| matches!(item, DocumentWriteResult::Applied { .. })));
+    state.refresh_index(LOT2A_INDEX).expect("refresh");
+    let body = terms_body(
+        json!({"bool": {
+            "must": [{"term": {"pays": "xx"}}],
+            "must_not": [{"term": {"grp": "never"}}],
+        }}),
+        "ville.raw",
+    );
+    let request = parse_search_request(&body.to_string()).expect("valid request");
+    let indices = [LOT2A_INDEX.to_owned()];
+    let cause_seen = Arc::new(AtomicBool::new(false));
+    let post_cause = Arc::new(AtomicUsize::new(0));
+    let finish_entered = Arc::new(AtomicUsize::new(0));
+    let context = ExecutionContext::cancellable();
+    let (block_cause, block_token) = (Arc::clone(&cause_seen), context.clone());
+    state.after_streaming_block_for_test = Some(Arc::new(move || {
+        if !block_cause.swap(true, Ordering::SeqCst) {
+            block_token.cancel(CancelCause::QueryTimeout);
+        }
+    }));
+    let (phase_cause, phase_post, phase_finish) = (
+        Arc::clone(&cause_seen),
+        Arc::clone(&post_cause),
+        Arc::clone(&finish_entered),
+    );
+    take_streaming_terms_served_for_test();
+    take_doc_values_aggs_served_for_test();
+    let result = {
+        let _guard = FinishHookGuard::install(Arc::new(move |phase: TermsFinishPhase| {
+            if phase == TermsFinishPhase::FinishEntered {
+                phase_finish.fetch_add(1, Ordering::SeqCst);
+            }
+            if phase_cause.load(Ordering::SeqCst) {
+                phase_post.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+        run_search_with_context(&state, &indices, &request, Some(&context))
+    };
+    eprintln!(
+        "lot3 D4 arm B: post_cause_phases={} finish_entered={} result={result:?}",
+        post_cause.load(Ordering::SeqCst),
+        finish_entered.load(Ordering::SeqCst)
+    );
+    assert!(cause_seen.load(Ordering::SeqCst), "the injection must land");
+    assert_eq!(
+        finish_entered.load(Ordering::SeqCst),
+        0,
+        "the finalizer is never entered after the recorded timeout"
+    );
+    assert_eq!(
+        post_cause.load(Ordering::SeqCst),
+        0,
+        "zero checkpoint-bearing phase after the recorded timeout"
+    );
+    let response = result.expect("a timeout keeps the partial answer");
+    assert!(response.timed_out, "{response:?}");
+    let value: Value = serde_json::from_str(&serialized(response)).expect("search JSON");
+    assert_eq!(value["hits"]["total"]["relation"], "gte", "{value}");
+    assert_eq!(value["aggregations"]["values"]["buckets"], json!([]), "{value}");
+    assert_eq!(
+        (
+            take_doc_values_aggs_served_for_test(),
+            take_streaming_terms_served_for_test()
+        ),
+        (0, 0),
+        "a timed-out partial serves nothing"
+    );
+    state.after_streaming_block_for_test = None;
+    let replay = run_search_checked(&state, &indices, &request).expect("healthy replay");
+    assert_eq!(replay.hits.total.as_ref().expect("total").value, 60);
+    assert_eq!(take_streaming_terms_served_for_test(), 1, "the replay serves");
+}
+
+#[test]
+fn lot3_streaming_first_terms_timeout_skips_second_terms() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use surch_types::execution::{CancelCause, ExecutionContext};
+
+    use super::TermsFinishPhase;
+
+    // D4 arm C: the timeout is constated DURING the first terms
+    // finalization (injected at its first sorted push; the following
+    // `at(0)` returns QueryTimeout). The loop must not start the second
+    // terms on the success path. Rouge on 321deac: the second terms
+    // rebuild fires RebuiltInserted phases into the cancelled context.
+    let (state, _) = lot3_d4_fixture();
+    let body = json!({
+        "size": 0,
+        "track_total_hits": true,
+        "query": {"bool": {
+            "must": [{"term": {"pays": "xx"}}],
+            "must_not": [{"term": {"grp": "never"}}],
+        }},
+        "aggs": {
+            "values": {"terms": {"field": "ville.raw", "size": 10}},
+            "again": {"terms": {"field": "ville.raw", "size": 10}},
+        },
+    });
+    let request = parse_search_request(&body.to_string()).expect("valid request");
+    let indices = [LOT2A_INDEX.to_owned()];
+    let cause_seen = Arc::new(AtomicBool::new(false));
+    let post_cause = Arc::new(AtomicUsize::new(0));
+    let finish_entered = Arc::new(AtomicUsize::new(0));
+    let context = ExecutionContext::cancellable();
+    let (phase_cause, phase_post, phase_finish, phase_token) = (
+        Arc::clone(&cause_seen),
+        Arc::clone(&post_cause),
+        Arc::clone(&finish_entered),
+        context.clone(),
+    );
+    take_streaming_terms_served_for_test();
+    take_doc_values_aggs_served_for_test();
+    let result = {
+        let _guard = FinishHookGuard::install(Arc::new(move |phase: TermsFinishPhase| {
+            if phase == TermsFinishPhase::FinishEntered {
+                phase_finish.fetch_add(1, Ordering::SeqCst);
+            }
+            if phase_cause.load(Ordering::SeqCst) {
+                phase_post.fetch_add(1, Ordering::SeqCst);
+                return;
+            }
+            if phase == TermsFinishPhase::SortedPushed(0) {
+                phase_cause.store(true, Ordering::SeqCst);
+                phase_token.cancel(CancelCause::QueryTimeout);
+            }
+        }));
+        run_search_with_context(&state, &indices, &request, Some(&context))
+    };
+    eprintln!(
+        "lot3 D4 arm C: post_cause_phases={} finish_entered={} result={result:?}",
+        post_cause.load(Ordering::SeqCst),
+        finish_entered.load(Ordering::SeqCst)
+    );
+    assert!(cause_seen.load(Ordering::SeqCst), "the injection must land");
+    assert_eq!(
+        finish_entered.load(Ordering::SeqCst),
+        1,
+        "only the first terms finalizer is entered"
+    );
+    assert_eq!(
+        post_cause.load(Ordering::SeqCst),
+        0,
+        "the second terms never starts after the recorded timeout"
+    );
+    let response = result.expect("a timeout keeps the partial answer");
+    assert!(response.timed_out, "{response:?}");
+    let value: Value = serde_json::from_str(&serialized(response)).expect("search JSON");
+    assert_eq!(value["hits"]["total"]["relation"], "gte", "{value}");
+    assert_eq!(value["aggregations"]["values"]["buckets"], json!([]), "{value}");
+    assert_eq!(value["aggregations"]["again"]["buckets"], json!([]), "{value}");
+    assert_eq!(
+        (
+            take_doc_values_aggs_served_for_test(),
+            take_streaming_terms_served_for_test()
+        ),
+        (0, 0),
+        "a timed-out partial serves nothing"
+    );
+    let replay = run_search_checked(&state, &indices, &request).expect("healthy replay");
+    assert_eq!(replay.hits.total.as_ref().expect("total").value, 60);
+    assert_eq!(take_streaming_terms_served_for_test(), 1, "the replay serves");
+}
+
+/// Healthy Aggregation-poll count of one doc-values run (the observer
+/// fires just after each successful poll, so the count identifies the
+/// LAST poll — the one immediately before the served counters).
+fn lot3_count_aggregation_polls(state: &AppState, request: &super::SearchRequest) -> u64 {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use surch_types::execution::{test_checkpoints, ExecutionContext, Stage};
+
+    let polls = Rc::new(Cell::new(0_u64));
+    let seen = Rc::clone(&polls);
+    set_doc_values_aggs_override_for_test(Some(true));
+    let _healthy = test_checkpoints::observe(
+        move |stage, _| {
+            if stage == Stage::Aggregation {
+                seen.set(seen.get() + 1);
+            }
+        },
+        || {
+            run_search_with_context(
+                state,
+                &[LOT2A_INDEX.to_owned()],
+                request,
+                Some(&ExecutionContext::cancellable()),
+            )
+        },
+    );
+    set_doc_values_aggs_override_for_test(None);
+    polls.get()
+}
+
+/// Cancel `cause` at the very last Aggregation poll of the run: the
+/// observer runs inside that poll after its cause read, so the cancel
+/// lands in the window between the checkpoint and the served increment.
+fn lot3_cancel_at_last_aggregation_poll(
+    state: &AppState,
+    request: &super::SearchRequest,
+    target: u64,
+    cause: surch_types::execution::CancelCause,
+) -> Result<super::SearchResponse, crate::OpenSearchError> {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use surch_types::execution::{test_checkpoints, ExecutionContext, Stage};
+
+    let context = ExecutionContext::cancellable();
+    let token = context.clone();
+    let polls = Rc::new(Cell::new(0_u64));
+    let seen = Rc::clone(&polls);
+    set_doc_values_aggs_override_for_test(Some(true));
+    let result = test_checkpoints::observe(
+        move |stage, _| {
+            if stage == Stage::Aggregation {
+                let count = seen.get() + 1;
+                seen.set(count);
+                if count == target {
+                    token.cancel(cause);
+                }
+            }
+        },
+        || {
+            run_search_with_context(state, &[LOT2A_INDEX.to_owned()], request, Some(&context))
+        },
+    );
+    set_doc_values_aggs_override_for_test(None);
+    result
+}
+
+#[test]
+fn lot3_dv_cancel_at_last_check_not_served() {
+    use surch_types::execution::CancelCause;
+
+    use super::doc_values_aggs::take_whole_index_shortcut_served_for_test;
+
+    // D5 rouge: a cancellation winning between the last checkpoint's
+    // cause read and the served increment must leave every counter at
+    // zero. Rouge on 321deac: the check precedes response assembly and
+    // hits hydration, the cancel lands after it, both counters move,
+    // and only the outer arbitration refuses the counted request.
+    // The shape (`bool.must[match_all]`, size > 0, default sort, no
+    // highlight) really exercises the shortcut counter.
+    let state = build_lot2a_state();
+    let body = json!({
+        "size": 10,
+        "track_total_hits": true,
+        "query": {"bool": {"must": [{"match_all": {}}]}},
+        "aggs": {"values": {"terms": {"field": "code_kw", "size": 10}}},
+    });
+    let request = parse_search_request(&body.to_string()).expect("valid request");
+    let target = lot3_count_aggregation_polls(&state, &request);
+    assert!(target > 0, "the historical branch must poll Aggregation");
+    eprintln!("lot3 D5 historical: healthy Aggregation polls = {target}");
+    // Healthy control: both counters really move on this shape.
+    {
+        take_doc_values_aggs_served_for_test();
+        take_whole_index_shortcut_served_for_test();
+        take_streaming_terms_served_for_test();
+        set_doc_values_aggs_override_for_test(Some(true));
+        let healthy = run_search_with_context(
+            &state,
+            &[LOT2A_INDEX.to_owned()],
+            &request,
+            Some(&surch_types::execution::ExecutionContext::cancellable()),
+        )
+        .expect("healthy control");
+        set_doc_values_aggs_override_for_test(None);
+        assert!(!healthy.timed_out);
+        assert_eq!(
+            (
+                take_doc_values_aggs_served_for_test(),
+                take_whole_index_shortcut_served_for_test(),
+                take_streaming_terms_served_for_test()
+            ),
+            (1, 1, 0),
+            "healthy control exercises the shortcut branch"
+        );
+    }
+    for cause in [CancelCause::ClientDisconnected, CancelCause::QueryTimeout] {
+        take_doc_values_aggs_served_for_test();
+        take_whole_index_shortcut_served_for_test();
+        take_streaming_terms_served_for_test();
+        let result = lot3_cancel_at_last_aggregation_poll(&state, &request, target, cause);
+        let served = (
+            take_doc_values_aggs_served_for_test(),
+            take_whole_index_shortcut_served_for_test(),
+            take_streaming_terms_served_for_test(),
+        );
+        eprintln!("lot3 D5 historical {cause:?}: served={served:?} result_is_err={}", result.is_err());
+        assert_eq!(served, (0, 0, 0), "{cause:?}: no counter after the last-check refusal");
+        match cause {
+            CancelCause::ClientDisconnected => {
+                assert!(result.is_err(), "the external refusal must surface");
+            }
+            CancelCause::QueryTimeout => {
+                let response = result.expect("a timeout keeps the partial answer");
+                assert!(response.timed_out, "{response:?}");
+            }
+            _ => unreachable!(),
+        }
+    }
+    let replay = run_search_checked(&state, &[LOT2A_INDEX.to_owned()], &request)
+        .expect("healthy replay");
+    assert!(!replay.timed_out);
+}
+
+#[test]
+fn lot3_mustnot_cancel_at_last_check_not_served() {
+    use surch_types::execution::CancelCause;
+
+    use super::doc_values_aggs::take_whole_index_shortcut_served_for_test;
+
+    // D5 rouge, `run_mustnot_doc_values` branch: same last-poll window
+    // as the historical branch. Rouge on 321deac: served = 1 despite
+    // the external refusal.
+    let state = build_lot2a_state();
+    let body = json!({
+        "size": 0,
+        "track_total_hits": true,
+        "query": lot2a_query(),
+        "aggs": {"values": {"terms": {"field": "code_kw", "size": 10}}},
+    });
+    let request = parse_search_request(&body.to_string()).expect("valid request");
+    let target = lot3_count_aggregation_polls(&state, &request);
+    assert!(target > 0, "the must_not branch must poll Aggregation");
+    eprintln!("lot3 D5 must_not: healthy Aggregation polls = {target}");
+    for cause in [CancelCause::ClientDisconnected, CancelCause::QueryTimeout] {
+        take_doc_values_aggs_served_for_test();
+        take_whole_index_shortcut_served_for_test();
+        take_streaming_terms_served_for_test();
+        let result = lot3_cancel_at_last_aggregation_poll(&state, &request, target, cause);
+        let served = (
+            take_doc_values_aggs_served_for_test(),
+            take_whole_index_shortcut_served_for_test(),
+            take_streaming_terms_served_for_test(),
+        );
+        eprintln!("lot3 D5 must_not {cause:?}: served={served:?} result_is_err={}", result.is_err());
+        assert_eq!(served, (0, 0, 0), "{cause:?}: no counter after the last-check refusal");
+        match cause {
+            CancelCause::ClientDisconnected => {
+                assert!(result.is_err(), "the external refusal must surface");
+            }
+            CancelCause::QueryTimeout => {
+                let response = result.expect("a timeout keeps the partial answer");
+                assert!(response.timed_out, "{response:?}");
+            }
+            _ => unreachable!(),
+        }
+    }
+    let replay = run_search_checked(&state, &[LOT2A_INDEX.to_owned()], &request)
+        .expect("healthy replay");
+    assert!(!replay.timed_out);
+}
+
+#[test]
+fn lot3_dv_shortcut_memory_refusal_at_last_terms_not_served() {
+    use super::doc_values_aggs::take_whole_index_shortcut_served_for_test;
+
+    // D5 shortcut coverage with a memory refusal at the last check:
+    // the `bool.must[match_all]` + size > 0 shape really increments
+    // the shortcut counter when healthy (1), and must leave it at 0
+    // when the last-terms refusal lands.
+    let state = build_lot2a_state();
+    let body = json!({
+        "size": 10,
+        "track_total_hits": true,
+        "query": {"bool": {"must": [{"match_all": {}}]}},
+        "aggs": {"values": {"terms": {"field": "code_kw", "size": 10}}},
+    });
+    lot3_dv_refusal_case(&state, &body);
+    let (response, served) = run(&state, LOT2A_INDEX, &body, Some(true));
+    assert_eq!(served, 1, "{response}");
+    assert_eq!(
+        take_whole_index_shortcut_served_for_test(),
+        1,
+        "healthy replay exercises the shortcut branch: {response}"
+    );
+}
+
 fn assert_terms_minimal(response: &Value, total: u64, expected: &[(&str, u64)]) {
     assert_eq!(response["hits"]["total"]["value"], total, "{response}");
     assert_eq!(
