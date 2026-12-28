@@ -123,7 +123,8 @@ struct Registry {
     // any future rollback captures a sequence at least as recent.
     // The map thus stays ≤ 2 × pending rollbacks however much
     // unrelated clear traffic (404s of never-published ids) arrives,
-    // and an emptied map returns its capacity. Publications register
+    // and `purge_cleared` returns capacity when the load falls well
+    // below the allocation (emptied map included). Publications register
     // their watched pair in `pending_rollbacks` under the registry
     // lock and `PendingRollbackGuard` unregisters it when the
     // rollback closure settles or is discarded at commit, so a late
@@ -173,13 +174,37 @@ impl Registry {
                 .iter()
                 .any(|rollback| rollback.clear_seq < *seq && rollback.watches(id))
         });
-        if self.cleared.is_empty() {
-            // Return the allocation instead of holding the high-water
-            // capacity for the registry's lifetime (fix5 P1). The map
-            // is empty here, so this is a bounded deallocation, and
-            // the next watched clear simply reallocates.
+        // Return capacity when the load falls well below the
+        // allocation (fix6 P1; the emptied map is the len == 0 case
+        // of fix5 P1): shrink_to_fit when len * 4 <= capacity, above
+        // a small capacity floor. Triggered here, at purges (clears,
+        // `live()` passes, rollback settlements), never on the
+        // insertion path: during growth len stays above capacity / 4,
+        // and after a shrink the capacity fits the load again, so
+        // shrinks are geometrically spaced on the way down —
+        // amortized, never one per clear — while a collapsed load
+        // (e.g. one still-useful tombstone after N-1 settlements) no
+        // longer retains the historical peak allocation.
+        if self.cleared.capacity() > 8
+            && self.cleared.len().saturating_mul(4) <= self.cleared.capacity()
+        {
             self.cleared.shrink_to_fit();
         }
+    }
+}
+
+/// Destroy contexts extracted from the registry one by one, each
+/// under its own unwind boundary (fix6 P2, same pattern as
+/// `drop_deferred`): a context drop can panic through a snapshot
+/// charge, and destroying the extracted vec in block lets a second
+/// panicking destructor fire while the first panic unwinds —
+/// aborting the process. Popping one entry at a time confines every
+/// destructor panic to its own `catch_unwind` before the next entry
+/// is touched. Callers invoke this only after releasing the
+/// registry lock (a context drop can re-enter the registry).
+fn drop_extracted_isolated(mut extracted: Vec<(String, Option<ScrollContext>)>) {
+    while let Some(entry) = extracted.pop() {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(entry)));
     }
 }
 
@@ -224,7 +249,7 @@ impl Shared {
             }
             // The last reader can free an entire retired generation.
             drop(registry);
-            drop(expired);
+            drop_extracted_isolated(expired);
             registry = self.lock();
         }
     }
@@ -235,8 +260,24 @@ impl Shared {
     // here, so a reaper that stopped on an empty registry is rearmed
     // instead of leaving a restored entry pinned past its expiry
     // until the next access. False only when the thread cannot be
-    // spawned; `reaping` then stays false and the next insertion
-    // retries.
+    // spawned; `reaping` then stays false, so EVERY later call
+    // retries the spawn instead of latching the failure — and every
+    // registry mutation goes through here (reservation, publication,
+    // clear, rollback reinsertion, page-drop restore), so the retry
+    // happens at the next mutation. A successful rollback spawns at
+    // most this one shared reaper, never a thread per rollback.
+    //
+    // Bounded degradation (fix6 P2): the rollback's synchronous
+    // fallback on spawn failure is a single pass at a fixed instant,
+    // so a restored original expiring AFTER that pass is not purged
+    // by it. If the spawn keeps failing (e.g. OS thread exhaustion)
+    // and no further registry activity occurs, such entries stay
+    // pinned past their expiry until the next access (`live()`
+    // purges on access) — the same semantics as a registry with no
+    // reaper at all. This is accepted and bounded: the pin lasts
+    // only until the next mutation retries the spawn, and a
+    // successful retry rearms the reaper, which then purges at the
+    // untouched expiry without needing a `live()` access.
     fn ensure_reaping(shared: &Arc<Shared>, registry: &mut Registry) -> bool {
         if registry.reaping {
             return true;
@@ -488,14 +529,21 @@ impl ScrollPage<'_> {
                     // re-enter the registry). This runs only on the
                     // spawn-failure path; a successful rollback spawns
                     // at most the one shared reaper, never a thread
-                    // per rollback.
+                    // per rollback. Entries expiring AFTER this fixed
+                    // instant (a future-dated restored original) are
+                    // not purged here: they rely on the next registry
+                    // mutation retrying the spawn through
+                    // `ensure_reaping` — see its bounded-degradation
+                    // note. Extracted contexts are destroyed one by
+                    // one under isolated unwind boundaries (fix6 P2),
+                    // never as a block (double-panic abort).
                     let now = Instant::now();
                     let expired: Vec<_> = registry
                         .entries
                         .extract_if(|_, ctx| ctx.as_ref().is_some_and(|c| c.expires_at <= now))
                         .collect();
                     drop(registry);
-                    drop(expired);
+                    drop_extracted_isolated(expired);
                     registry = shared.lock();
                     registry.purge_cleared();
                 }
@@ -507,6 +555,11 @@ impl ScrollPage<'_> {
                 drop(guard);
             }));
         }
+        // Publication is a registry mutation: retry a previously
+        // failed reaper spawn here too (fix6 P2), as at every other
+        // mutation. Failure degrades as documented on
+        // `ensure_reaping` (pinned until the next access/mutation).
+        let _ = Shared::ensure_reaping(&self.table.shared, &mut registry);
         self.committed = true;
         self.table.shared.changed.notify_one();
         Ok(Some(id))
@@ -525,6 +578,11 @@ impl Drop for ScrollPage<'_> {
             }
         } else {
             registry.opening = registry.opening.saturating_sub(1);
+        }
+        // Restoring the original is a registry mutation: retry a
+        // previously failed reaper spawn here too (fix6 P2).
+        if !registry.entries.is_empty() || registry.opening > 0 {
+            let _ = Shared::ensure_reaping(&self.table.shared, &mut registry);
         }
         self.table.shared.changed.notify_one();
     }
@@ -671,6 +729,12 @@ impl ScrollTable {
                 .filter_map(|id| registry.entries.remove(*id))
                 .collect()
         };
+        // Registry mutation (fix6 P2): retry a previously failed
+        // reaper spawn while work remains, so expiry supervision
+        // resumes at the next activity instead of latching dead.
+        if !registry.entries.is_empty() || registry.opening > 0 {
+            let _ = Shared::ensure_reaping(&self.shared, &mut registry);
+        }
         drop(registry);
         self.shared.changed.notify_one();
         removed.len()
@@ -696,8 +760,9 @@ impl ScrollTable {
         self.shared.lock().cleared.len()
     }
 
-    /// Test-only allocated capacity of the tombstone map: an emptied
-    /// map must return its capacity, not retain it for the registry's
+    /// Test-only allocated capacity of the tombstone map: a map whose
+    /// load fell well below its peak allocation must return capacity
+    /// near the residual load, not retain the peak for the registry's
     /// lifetime.
     #[cfg(test)]
     pub(crate) fn cleared_capacity_for_test(&self) -> usize {
@@ -1314,6 +1379,231 @@ mod tests {
             let mut registry = table.shared.lock();
             assert!(Shared::ensure_reaping(&table.shared, &mut registry));
             assert!(registry.reaping);
+        }
+    }
+
+    /// Fix6 P1 (tombstone capacity): allocating N targeted tombstones
+    /// grows the `cleared` map to its peak allocation; settling N-1 of
+    /// the pending rollbacks (keeping the last marker useful) must
+    /// return the capacity near the residual load (1), not retain the
+    /// peak for the registry's lifetime. The emptied-map shrink of
+    /// fix5 does not cover this case, and the fix5 fixture (512
+    /// unrelated clears) never allocates a tombstone at all. The last
+    /// tombstone must still defeat its rollback (nominal guard).
+    #[test]
+    fn scroll_cleared_capacity_returns_when_load_falls() {
+        use surch_types::execution::ExecutionContext;
+        const N: usize = 64;
+        let table = ScrollTable::new();
+        let mut contexts = Vec::new();
+        let mut successors = Vec::new();
+        for _ in 0..N {
+            let old_id = table.insert(context(Duration::from_secs(60)));
+            let ctx = ExecutionContext::cancellable();
+            ctx.arm_deferred_delivery();
+            let page = table.page(&old_id).unwrap();
+            let successor = page
+                .advance_arbitrated(1, Duration::from_secs(60), &ctx)
+                .unwrap()
+                .unwrap();
+            successors.push(successor);
+            contexts.push(ctx);
+        }
+        // Targeted clears of watched successors allocate N real
+        // tombstones (one per pending rollback).
+        for successor in &successors {
+            assert_eq!(table.clear(&[successor]), 1);
+        }
+        assert_eq!(
+            table.cleared_len_for_test(),
+            N,
+            "each watched clear must leave a real tombstone"
+        );
+        let peak = table.cleared_capacity_for_test();
+        assert!(peak >= N, "peak capacity {peak} must cover {N} tombstones");
+        // Settle N-1 rollbacks, keeping the last marker useful.
+        for ctx in &contexts[..N - 1] {
+            ctx.commit_delivered();
+        }
+        assert_eq!(table.cleared_len_for_test(), 1);
+        let residual = table.cleared_capacity_for_test();
+        assert!(
+            residual <= 16,
+            "capacity must fall back near the residual load (1), peak={peak} residual={residual}"
+        );
+        // Nominal guard: the last useful tombstone still blocks the
+        // restoration of its original.
+        contexts[N - 1].rollback_undelivered();
+        assert!(
+            table.published_for_test().is_empty(),
+            "the last useful tombstone must still defeat the rollback"
+        );
+        assert_eq!(table.cleared_len_for_test(), 0);
+    }
+
+    /// Fix6 P2 (future expiry after spawn failure): when the
+    /// rollback's spawn fails, the synchronous fallback is a single
+    /// pass at a fixed instant — a restored original expiring AFTER
+    /// that pass survives it. The next registry mutation retries the
+    /// spawn through `ensure_reaping`; once it succeeds, the reaper
+    /// alone (raw lock only below, no further `live()`) purges the
+    /// original at its untouched expiry.
+    #[test]
+    fn scroll_rollback_spawn_failure_future_expiry_purged_after_next_ensure() {
+        use surch_types::execution::ExecutionContext;
+        let table = ScrollTable::new();
+        let original = table.insert(context(Duration::from_millis(1500)));
+        let ctx = ExecutionContext::cancellable();
+        ctx.arm_deferred_delivery();
+        let page = table.page(&original).unwrap();
+        page.advance_arbitrated(1, Duration::from_millis(20), &ctx)
+            .unwrap()
+            .unwrap();
+
+        // The reaper alone purges the 20ms successor and stops; the
+        // original's 1500ms expiry is still far in the future (raw
+        // lock only: `live()` would purge by itself and mask it).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            {
+                let registry = table.shared.lock();
+                if registry.entries.is_empty() && !registry.reaping {
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "reaper never purged the successor and stopped"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        fail_next_reaper_spawn_for_test();
+        ctx.rollback_undelivered();
+        {
+            let registry = table.shared.lock();
+            assert_eq!(
+                registry.entries.len(),
+                1,
+                "a future-dated restored original survives the single synchronous fallback pass"
+            );
+            assert!(
+                !registry.reaping,
+                "a failed spawn stays retryable: the reaping flag must stay false"
+            );
+            let restored = registry.entries.values().next().unwrap().as_ref().unwrap();
+            assert!(
+                restored.expires_at > Instant::now(),
+                "fixture requires a future expiry at rollback time"
+            );
+        }
+        // The next registry mutation retries the spawn through
+        // `ensure_reaping` (a clear of an unknown id removes nothing).
+        assert_eq!(table.clear(&["ffffffffffffffffffffffffffffffff"]), 0);
+        {
+            let registry = table.shared.lock();
+            assert!(
+                registry.reaping,
+                "the registry mutation must retry the spawn and re-arm the reaper"
+            );
+        }
+        // No further registry access (`live()` would purge by itself):
+        // the re-armed reaper alone purges at the original expiry.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            {
+                let registry = table.shared.lock();
+                if registry.entries.is_empty() {
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "restored entry was never purged without another registry access"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Fix6 P2 (fallback double panic): the synchronous purge of the
+    /// spawn-failure fallback extracts the expired contexts (here the
+    /// restored original plus two charges panicking in their
+    /// destructors, carried by the snapshot) and destroys them outside
+    /// the lock. Each destruction needs its own unwind boundary
+    /// (same pattern as `drop_deferred`): destroying the extracted vec
+    /// in block lets the second panic fire while the first unwinds
+    /// and aborts the process.
+    #[test]
+    fn scroll_rollback_spawn_failure_fallback_isolates_panicking_drops() {
+        use surch_types::execution::ExecutionContext;
+        struct PanicOnDrop(Arc<AtomicU64>);
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                panic!("scroll fallback destructor fixture panic");
+            }
+        }
+        let dropped = Arc::new(AtomicU64::new(0));
+        let table = ScrollTable::new();
+        let original = table.insert(context(Duration::from_millis(50)));
+        let ctx = ExecutionContext::cancellable();
+        ctx.arm_deferred_delivery();
+        let page = table.page(&original).unwrap();
+        page.advance_arbitrated(1, Duration::from_millis(20), &ctx)
+            .unwrap()
+            .unwrap();
+
+        // The reaper alone purges the 20ms successor and stops (raw
+        // lock only, as in the fix5 spawn-failure fixture).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            {
+                let registry = table.shared.lock();
+                if registry.entries.is_empty() && !registry.reaping {
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "reaper never purged the successor and stopped"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // Two already-expired panicking charges, inserted under the
+        // raw lock (no `live()` purge, and no reaper is running).
+        {
+            let mut registry = table.shared.lock();
+            for i in 0..2 {
+                let mut panicking = context(Duration::from_secs(60));
+                panicking.expires_at = Instant::now() - Duration::from_secs(1);
+                let payload = PanicOnDrop(dropped.clone());
+                panicking.snapshot.before_cache_put = Some(Arc::new(move || {
+                    let _ = std::hint::black_box(&payload);
+                }));
+                registry
+                    .entries
+                    .insert(format!("panicking-{i}"), Some(panicking));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(60));
+
+        fail_next_reaper_spawn_for_test();
+        ctx.rollback_undelivered();
+        assert_eq!(
+            dropped.load(Ordering::Relaxed),
+            2,
+            "both panicking destructors must be contained individually"
+        );
+        {
+            let registry = table.shared.lock();
+            assert!(
+                registry.entries.is_empty(),
+                "fallback must purge every expired entry despite panicking drops"
+            );
+            assert!(
+                !registry.reaping,
+                "a failed spawn stays retryable: the reaping flag must stay false"
+            );
         }
     }
 }
