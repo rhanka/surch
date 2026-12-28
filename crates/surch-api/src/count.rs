@@ -11,10 +11,10 @@ use surch_index::mapping::IndexMapping;
 use crate::{
     index::validate_index_name,
     search::{
-        exists_field_matches, multi_match_matches, parse_exists_clause, parse_multi_match_clause,
-        parse_prefix_clause, parse_range_bounds, parse_terms_clause, parse_wildcard_clause,
-        prefix_field_matches, prefix_read_error, range_field_matches, wildcard_field_matches,
-        MatchOperator, RangeBounds, TrackTotalHits,
+        exists_field_matches, multi_match_matches_with_mapping, parse_exists_clause,
+        parse_multi_match_clause, parse_prefix_clause, parse_range_bounds, parse_terms_clause,
+        parse_wildcard_clause, prefix_field_matches, prefix_read_error, range_field_matches,
+        wildcard_field_matches, MatchOperator, RangeBounds, TrackTotalHits,
     },
     search_executor::{execute, Endpoint},
     state::AppState,
@@ -472,7 +472,7 @@ fn query_matches(query: &CountQuery, source: &Value, mapping: &IndexMapping) -> 
             query,
             fields,
             operator,
-        } => multi_match_matches(source, fields, query, *operator),
+        } => multi_match_matches_with_mapping(source, fields, query, *operator, mapping),
     }
 }
 

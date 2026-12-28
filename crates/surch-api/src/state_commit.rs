@@ -660,7 +660,29 @@ impl InMemoryIndex {
     /// `data_dir`, for a caller that owns the index: it holds the store write
     /// lock and nobody writes.
     pub(super) fn persist(&mut self, data_dir: &DataDir, name: &str) -> Result<(), PersistError> {
-        data_dir.ensure_writable()?;
+        self.persist_inner(Some(data_dir), name)
+    }
+
+    /// Commit a reopened index in its own directory, for the
+    /// legacy-segment migration at open: the persist state (directory
+    /// and generation) came from the reopened manifest, so no
+    /// [`DataDir`] is involved — the caller has not finished opening
+    /// the root yet, and a second lock must never be taken. The
+    /// generation machinery is the same one [`Self::persist`] drives;
+    /// a failure leaves the previous generation committed, and the
+    /// migration caller refuses the open on it.
+    pub(super) fn persist_opened(&mut self, name: &str) -> Result<(), PersistError> {
+        self.persist_inner(None, name)
+    }
+
+    fn persist_inner(
+        &mut self,
+        data_dir: Option<&DataDir>,
+        name: &str,
+    ) -> Result<(), PersistError> {
+        if let Some(data_dir) = data_dir {
+            data_dir.ensure_writable()?;
+        };
         // Writes not yet sealed (e.g. `create_index` replayed on an index
         // with un-refreshed documents): seal them exactly as `_refresh`
         // would, so postings, id maps and `_source` describe the same
@@ -673,9 +695,15 @@ impl InMemoryIndex {
             || !self.generation_is_empty()
             || !self.published_layers.is_empty()
             || !self.dead.is_empty();
-        let corrupt = |error: RefreshError| {
-            PersistError::corrupt(data_dir.index_dir(name), error.to_string())
+        let error_dir = match data_dir {
+            Some(data_dir) => data_dir.index_dir(name),
+            None => self
+                .persist
+                .as_ref()
+                .map_or_else(|| std::path::PathBuf::from(name), |state| state.dir.clone()),
         };
+        let corrupt =
+            |error: RefreshError| PersistError::corrupt(error_dir.clone(), error.to_string());
         if pending {
             self.finalize_terms_for_refresh().map_err(corrupt)?;
         }
@@ -683,6 +711,12 @@ impl InMemoryIndex {
         let source = self.writer.settle_source()?;
         self.source_store = source.pin();
         if self.persist.is_none() {
+            let Some(data_dir) = data_dir else {
+                return Err(PersistError::corrupt(
+                    &error_dir,
+                    "committing an opened index without persist state",
+                ));
+            };
             self.persist = Some(fresh_state(data_dir, name)?);
         }
         let state = self.persist.as_ref().expect("set above");

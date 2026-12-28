@@ -308,8 +308,8 @@ mod subfield_extras;
 #[cfg(test)]
 mod subfield_extras_tests;
 pub use persist::{
-    set_prefix_cache_override, PersistedSegment, SegmentPersistCache, SegmentSync, SyncedSegments,
-    SEGMENT_FORMAT_VERSION,
+    set_prefix_cache_override, write_legacy_segment_for_test, PersistedSegment,
+    SegmentPersistCache, SegmentSync, SyncedSegments, SEGMENT_FORMAT_VERSION,
 };
 use range_ordinal::OrdinalSlot;
 pub use range_ordinal::{RangeOrdinalBounds, RangeOrdinalMap};
@@ -489,6 +489,12 @@ pub struct DocumentIndex {
     pub(super) tombstone_epoch: u64,
     /// What the builds in progress may add to the resident integrity proofs.
     integrity_ledger: Arc<integrity_budget::IntegrityLedger>,
+    /// Set only by the persisted reopen path: at least one loaded segment
+    /// is format v1, whose dictionary may lack the synthesized `""`
+    /// keyword term. The server rebuilds such an index from `_source`
+    /// right after reopen ([`Self::has_legacy_segments`]); dictionaries
+    /// built in RAM by this build are always postings-complete.
+    has_legacy_segments: bool,
     #[cfg(test)]
     p2_integrity_max_bytes_override: Option<u64>,
 }
@@ -1119,6 +1125,7 @@ impl Default for DocumentIndex {
             has_tombstones: false,
             tombstone_epoch: 0,
             integrity_ledger: Arc::default(),
+            has_legacy_segments: false,
             #[cfg(test)]
             p2_integrity_max_bytes_override: None,
         }
@@ -3188,6 +3195,7 @@ impl DocumentIndex {
         self.prefix_postings = Arc::default();
         self.frozen_prefixes.clear();
         self.scroll_base = None;
+        self.has_legacy_segments = false;
         // The fresh `TermDictionary::default()` is in sync with the
         // fresh `PostingsBuilder::new()` (both empty), so the index is
         // clean as far as the deferred-rebuild contract is concerned.
@@ -3238,6 +3246,17 @@ impl DocumentIndex {
     /// live-docs hole may leave dead doc ids in postings or prefix sets.
     pub fn has_tombstones(&self) -> bool {
         self.has_tombstones
+    }
+
+    /// Whether the persisted reopen loaded at least one format-v1 segment,
+    /// whose dictionary may lack the synthesized `""` keyword term
+    /// (postings completion). The caller (the server's persisted reopen)
+    /// rebuilds the index from `_source` when this is `true`, which
+    /// re-indexes every document through the current analysis and
+    /// produces postings-complete dictionaries; the flag clears with
+    /// [`Self::clear`], which that rebuild starts with.
+    pub fn has_legacy_segments(&self) -> bool {
+        self.has_legacy_segments
     }
 
     /// Monotonic epoch of the dead-doc-id set: bumped in
@@ -4844,14 +4863,21 @@ impl DocumentIndex {
                 .insert(doc_id);
         }
         for (field, term, positions) in document.postings {
-            // An empty term (empty keyword value) is not indexed; skipping it
-            // here keeps one odd value from aborting the merge of the rest of
-            // the batch, which used to leave documents missing from the index
-            // while their `_source` stayed served.
+            // An empty term produced by tokenization is still not indexed;
+            // skipping it here keeps one odd value from aborting the merge
+            // of the rest of the batch, which used to leave documents
+            // missing from the index while their `_source` stayed served.
+            // The synthesized empty KEYWORD value is not a tokenization
+            // product: it arrives apart (`empty_keyword_values`) and is
+            // indexed below through its dedicated builder entry.
             if term.is_empty() {
                 continue;
             }
             self.postings_builder.add(field, term, doc_id, positions)?;
+        }
+        for field in document.empty_keyword_values {
+            self.postings_builder
+                .add_empty_keyword_value(field, doc_id, vec![0])?;
         }
         {
             let segment = self.segment_mut();
@@ -6077,6 +6103,14 @@ fn tracing_log_segment_merge(
 pub struct AnalyzedDocument {
     /// Main + sub-field postings: `(field path, term, positions)`.
     pub(super) postings: Vec<(String, String, Vec<u32>)>,
+    /// Field paths whose `keyword` value analyzed to no token (the empty
+    /// string): Lucene indexes `""` as that field's term, so insertion
+    /// synthesizes the posting `(path, "", [0])` through
+    /// `PostingsBuilder::add_empty_keyword_value`. Carried apart from
+    /// `postings` so an empty term produced by tokenization stays
+    /// refused/skipped exactly as before — only this synthesized keyword
+    /// value may enter the dictionary as `""`.
+    pub(super) empty_keyword_values: Vec<String>,
     /// `index_prefixes` fan-out: `(field, prefix)`.
     pub(super) prefixes: Vec<(String, String)>,
     /// Sub-field stored projections: `(qualified path, stored value)`.
@@ -6102,6 +6136,7 @@ pub fn analyze_document(
 
     let mut field_lengths = BTreeMap::<String, (u64, bool)>::new();
     let mut postings: Vec<(String, String, Vec<u32>)> = Vec::new();
+    let mut empty_keyword_values: Vec<String> = Vec::new();
     let mut prefixes: Vec<(String, String)> = Vec::new();
     let mut subfield_values: Vec<(String, String)> = Vec::new();
 
@@ -6146,6 +6181,19 @@ pub fn analyze_document(
             *doc_len += token_count;
             *field_norms_enabled = *field_norms_enabled || norms_enabled;
         }
+        // Postings completion, top-level twin of the sub-field synthesis
+        // below: a `keyword` field whose value analyzed to no token
+        // (the empty string — the analyzer legitimately emits nothing
+        // for it) still indexes Lucene's `""` term. Same condition as
+        // `keyword_value_count` counting the value once, minus the
+        // `ignore_above` exclusion above. A non-keyword field, or a
+        // value that produced any token, synthesizes nothing.
+        if !ignored
+            && analyzed.is_empty()
+            && field_mapping.is_some_and(|m| m.field_type == crate::mapping::FieldType::Keyword)
+        {
+            empty_keyword_values.push(field.clone());
+        }
 
         // A6 phase 2: prefix fan-out (formerly `index_prefix_terms`).
         if let Some(pfx) = index_prefixes {
@@ -6175,9 +6223,13 @@ pub fn analyze_document(
                         Some(stored) => subfield_values.push((path.clone(), stored)),
                         // Lucene indexes a keyword field's empty string as a
                         // term (see `keyword_value_count`): a keyword value
-                        // with no token stores "" in the column, not nothing.
+                        // with no token stores "" in the column, not nothing,
+                        // and postings completion indexes that same "" term
+                        // under the sub-field path (synthesis is the only
+                        // store path — the analyzed stream holds nothing).
                         None if sub_mapping.field_type == crate::mapping::FieldType::Keyword => {
                             subfield_values.push((path.clone(), String::new()));
+                            empty_keyword_values.push(path.clone());
                         }
                         None => {}
                     }
@@ -6218,6 +6270,7 @@ pub fn analyze_document(
 
     Ok(AnalyzedDocument {
         postings,
+        empty_keyword_values,
         prefixes,
         subfield_values,
         field_lengths,
@@ -6246,9 +6299,9 @@ fn lowest_position_term(analyzed: &BTreeMap<String, Vec<u32>>) -> Option<String>
 /// `CollectionStatistics` (`docCount`, `sumTotalTermFreq`). Lucene indexes
 /// the empty string of a `keyword` field as one term (`KeywordFieldMapper`
 /// keeps `""`), so a keyword value whose analysis yields no token still
-/// counts once; a `text` value with no token does not. The empty term itself
-/// is not added to the postings (`PostingsBuilder` rejects it), so only the
-/// statistics follow Lucene here.
+/// counts once; a `text` value with no token does not. Postings completion
+/// indexes that same `""` term (see `empty_keyword_values` in
+/// `analyze_document`), so the statistics and the postings now agree.
 fn keyword_value_count(field_type: Option<crate::mapping::FieldType>, token_count: u64) -> u64 {
     if token_count == 0 && field_type == Some(crate::mapping::FieldType::Keyword) {
         1
@@ -8286,6 +8339,12 @@ mod tests {
         assert_eq!(count("COMMUNE.raw"), Some((2, 2)));
         assert_eq!(count("CODE"), Some((2, 2)));
         assert_eq!(count("COMMUNE"), Some((1, 1)));
+        // Postings completion: the empty keyword value is an actual term
+        // of the keyword field and of the keyword sub-field, while the
+        // `text` parent still indexes no term for it.
+        assert_eq!(index.term_doc_ids("CODE", ""), vec![1]);
+        assert_eq!(index.term_doc_ids("COMMUNE.raw", ""), vec![1]);
+        assert!(index.term_doc_ids("COMMUNE", "").is_empty());
     }
 
     /// ES 8.6.1 `KeywordFieldMapper.java:988`: a keyword value longer than
@@ -9112,12 +9171,12 @@ mod tests {
         }
     }
 
-    /// Pins the documented empty-keyword merge-stats epsilon from the review:
-    /// an empty keyword value adds 1 to `doc_count`/`total_terms` with no
-    /// posting, so a tombstone-filtered merge recomputes keyword stats from
-    /// surviving postings and undercounts the empty keyword value.
+    /// Postings completion: an empty keyword value carries a real posting,
+    /// so a tombstone-filtered merge recomputing keyword stats from the
+    /// surviving postings counts it exactly — the former merge-stats
+    /// epsilon (stats counted a value no posting held) is gone.
     #[test]
-    fn merge_empty_keyword_stats_epsilon_is_pinned() {
+    fn merge_counts_the_empty_keyword_value_from_its_posting() {
         let mut mapping = IndexMapping::new();
         mapping.set_field_mapping(
             "kw",
@@ -9150,11 +9209,12 @@ mod tests {
         index.set_merge_fanin_override(2);
         index.maybe_merge_after_seal().unwrap();
 
-        // Post-merge epsilon: only doc 1 has a posting, so doc 0's empty
-        // keyword is not counted by the postings-based recompute.
+        // Post-merge: doc 0's empty keyword has a posting like any other
+        // value, so the postings-based recompute counts both live docs.
         let post = index.field_stats_aggregated("kw").unwrap();
-        assert_eq!(post.doc_count, 1);
-        assert_eq!(post.total_terms, 1);
+        assert_eq!(post.doc_count, 2);
+        assert_eq!(post.total_terms, 2);
+        assert_eq!(index.term_doc_ids("kw", ""), vec![0]);
         assert_eq!(index.live_doc_count(), 2);
     }
 
@@ -9259,6 +9319,47 @@ mod tests {
         ));
         assert_eq!(index.live_doc_count(), 1);
         assert_eq!(index.term_doc_ids("title", "rust"), vec![0]);
+    }
+
+    /// Postings completion synthesis: only a `keyword` value with no
+    /// analyzed token synthesizes the empty term — a `text` sub-field
+    /// with the same empty value synthesizes nothing, and no `""` ever
+    /// rides in the tokenization postings.
+    #[test]
+    fn analyze_document_synthesizes_empty_term_only_for_keyword_values() {
+        let mapping = IndexMapping::from_properties_value(&serde_json::json!({
+            "CODE": { "type": "keyword" },
+            "CITY": { "type": "text", "fields": { "raw": { "type": "keyword" } } },
+            "NOTE": { "type": "text", "fields": { "raw": { "type": "text" } } }
+        }))
+        .expect("mapping parses");
+
+        let fields = vec![
+            ("CODE".to_owned(), String::new()),
+            ("CITY".to_owned(), String::new()),
+            ("NOTE".to_owned(), String::new()),
+        ];
+        let analyzed = analyze_document(&fields, &mapping).expect("valid document");
+        assert_eq!(analyzed.empty_keyword_values, vec!["CODE", "CITY.raw"]);
+        assert!(
+            analyzed
+                .postings
+                .iter()
+                .all(|(_, term, _)| !term.is_empty()),
+            "no empty term comes from tokenization: {:?}",
+            analyzed.postings
+        );
+        assert_eq!(
+            analyzed.subfield_values,
+            vec![("CITY.raw".to_owned(), String::new())]
+        );
+
+        let fields = vec![
+            ("CODE".to_owned(), "75056".to_owned()),
+            ("CITY".to_owned(), "Paris".to_owned()),
+        ];
+        let analyzed = analyze_document(&fields, &mapping).expect("valid document");
+        assert!(analyzed.empty_keyword_values.is_empty());
     }
 }
 
