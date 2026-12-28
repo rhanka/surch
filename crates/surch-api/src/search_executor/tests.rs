@@ -1194,6 +1194,243 @@ async fn p1_2_control_cancel_wins_before_finish_preserves_old_id() {
     assert_eq!(replay["hits"]["hits"][0]["_id"], "sku-2");
 }
 
+/// Residual P1-2 window (re-review of `f10bb61`): `finish()` wins its
+/// CAS inside `publish_arbitrated`, the handler is then abandoned
+/// before any `poll()` reads the response, the abandoning
+/// `cancel()` loses on `COMPLETED`, the page is nevertheless marked
+/// committed and the successor id exists only in a response that can
+/// no longer be delivered — replaying the old id answers 404.
+/// F1 suspends the worker right after the winning CAS (before the old
+/// id is removed) and abandons during the suspension; F2 drops the
+/// future only after the worker drained, with no poll reader. Both
+/// must restore the old id (200 `sku-2` on replay) and count nothing
+/// served for the lost page.
+///
+/// The stored request carries a `terms` agg so the streaming served
+/// mark is actually set on the worker. The served assertions read the
+/// test thread's counter: on the fixed code the deferred served
+/// record runs at `poll()` on the polling thread, so a lost page
+/// counts 0 here and the successful replay below counts 1; the
+/// worker thread's own counter is not observable from this test, so
+/// the page/replay assertions carry the primary red/green signal.
+struct P12FinishWindow {
+    state: crate::state::AppState,
+    context: surch_types::execution::ExecutionContext,
+    gate_tx: mpsc::Sender<()>,
+    publish_entered: mpsc::Receiver<()>,
+    publish_release_tx: mpsc::Sender<()>,
+    old_id: String,
+    body: String,
+    created_at: Instant,
+    abandoned: std::pin::Pin<Box<dyn Future<Output = Response> + Send>>,
+}
+
+async fn open_p12_finish_window() -> P12FinishWindow {
+    let state = AppRouterState::default().app;
+    state.set_search_executor_for_test(executor(1, 2, DEFAULT_QUEUE_BYTES));
+    let properties = json!({"name": {"type": "keyword"}});
+    let mapping =
+        surch_index::mapping::IndexMapping::from_properties_value(&properties).expect("mapping");
+    state.create_index("products", Some(mapping), json!({}), Default::default());
+    state.index_document("products", "sku-1", json!({"name": "desk"}));
+    state.index_document("products", "sku-2", json!({"name": "chair"}));
+    state.refresh_index("products").unwrap();
+    let created_at = Instant::now();
+    let old_id = state.scroll_table.insert(crate::scroll::ScrollContext {
+        indices: vec!["products".into()],
+        snapshot: state.scroll_snapshot(&["products".into()]).unwrap(),
+        request: parse_search_request(
+            r#"{"size":1,"aggs":{"names":{"terms":{"field":"name","size":10}}}}"#,
+        )
+        .unwrap(),
+        cursor: 1,
+        size: 1,
+        expires_at: created_at + P1_2_PAGE_TTL,
+    });
+    let body = json!({"scroll_id": old_id, "scroll": "1m"}).to_string();
+    let executor = state.search_executor();
+    let (release_worker, active) = hold_worker(executor);
+    let abandoned: std::pin::Pin<Box<dyn Future<Output = Response> + Send>> =
+        Box::pin(crate::search::scroll_handler(State(state.clone()), body.clone()));
+    let mut abandoned = abandoned;
+    assert!(abandoned
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+        .is_pending());
+    assert_eq!(executor.shared.queue.lock().unwrap().waiting.len(), 1);
+
+    // Gate the worker at its first checkpoint (after page checkout) and
+    // arm the post-CAS publish pause on the worker thread.
+    let (running_tx, running) = oneshot::channel();
+    let (gate_tx, gate_rx) = mpsc::channel();
+    let (publish_entered_tx, publish_entered) = mpsc::channel();
+    let (publish_release_tx, publish_release) = mpsc::channel();
+    {
+        let mut queue = executor.shared.queue.lock().unwrap();
+        let job = queue.waiting.front_mut().unwrap();
+        let run = std::mem::replace(&mut job.run, Box::new(|_, _, _| unreachable!()));
+        job.run = Box::new(move |shared, submitted, batch| {
+            let mut started = Some(running_tx);
+            let mut gate = Some(gate_rx);
+            let mut entered = Some(publish_entered_tx);
+            let mut release = Some(publish_release);
+            surch_types::execution::test_checkpoints::observe(
+                move |_, context| {
+                    if let Some(tx) = started.take() {
+                        arm_publish_pause(PublishPause {
+                            entered: entered.take().unwrap(),
+                            release: release.take().unwrap(),
+                        });
+                        tx.send(context.clone()).unwrap();
+                        gate.take().unwrap().recv_timeout(WAIT).unwrap();
+                    }
+                },
+                || run(shared, submitted, batch),
+            );
+        });
+    }
+    release_worker.send(()).unwrap();
+    assert_eq!(active.await.status(), StatusCode::OK);
+    let context = tokio::time::timeout(WAIT, running).await.unwrap().unwrap();
+    P12FinishWindow {
+        state,
+        context,
+        gate_tx,
+        publish_entered,
+        publish_release_tx,
+        old_id,
+        body,
+        created_at,
+        abandoned,
+    }
+}
+
+fn assert_p12_finish_restored(window: &P12FinishWindow) {
+    let elapsed = window.created_at.elapsed();
+    assert!(
+        elapsed < P1_2_PAGE_TTL,
+        "registry observation at {elapsed:?} must precede page expiry ({P1_2_PAGE_TTL:?})"
+    );
+    let published = window.state.scroll_table.published_for_test();
+    assert_eq!(
+        published.len(),
+        1,
+        "exactly the restored page may be published, published: {published:?}"
+    );
+    let (id, cursor, expires_at) = &published[0];
+    assert_eq!(id, &window.old_id, "the old scroll id itself must survive");
+    assert_eq!(*cursor, 1, "the restored page must carry its original cursor");
+    assert_eq!(
+        *expires_at,
+        window.created_at + P1_2_PAGE_TTL,
+        "the restored page must carry its original expiry, untouched"
+    );
+}
+
+/// F1: the worker is suspended after the winning `finish()` CAS,
+/// before the old id is removed; the handler future is dropped
+/// during the suspension; only then does the worker resume.
+#[tokio::test]
+async fn p1_2_f1_finish_wins_suspended_abandon_restores_old_id() {
+    let mut window = open_p12_finish_window().await;
+    crate::search::take_streaming_terms_served_for_test();
+
+    window.gate_tx.send(()).unwrap();
+    // Reached only via the winning CAS in publish_arbitrated.
+    window
+        .publish_entered
+        .recv_timeout(WAIT)
+        .expect("worker must suspend after finish() wins");
+    assert!(
+        window.context.is_completed_for_test(),
+        "finish() must have won before the suspension"
+    );
+
+    // Abandon on a helper thread while the worker is suspended. On the
+    // defective code this Drop completes here (cancel loses, receiver
+    // closes); on the fixed code it blocks until the worker resumes
+    // and the rollback settles. The short wait is not asserted — the
+    // restored-page outcome below is the assertion.
+    let (drop_done_tx, drop_done) = mpsc::channel();
+    let abandoned = std::mem::replace(
+        &mut window.abandoned,
+        Box::pin(std::future::pending()),
+    );
+    let drop_thread = std::thread::spawn(move || {
+        drop(abandoned);
+        let _ = drop_done_tx.send(());
+    });
+    let _ = drop_done.recv_timeout(Duration::from_millis(250));
+
+    window.publish_release_tx.send(()).unwrap();
+    wait_for_queue(window.state.search_executor(), 0, 0).await;
+    drop_thread.join().unwrap();
+    assert_eq!(
+        crate::search::take_streaming_terms_served_for_test(),
+        0,
+        "a page lost to abandonment after finish() won is not served"
+    );
+    assert_p12_finish_restored(&window);
+
+    let replay = crate::search::scroll_handler(State(window.state.clone()), window.body.clone())
+        .await
+        .into_response();
+    assert_eq!(replay.status(), StatusCode::OK);
+    let replay: Value = read_json(replay).await;
+    assert_eq!(replay["hits"]["hits"][0]["_id"], "sku-2");
+    assert_eq!(
+        crate::search::take_streaming_terms_served_for_test(),
+        1,
+        "the delivered replay commits its deferred served record at poll"
+    );
+}
+
+/// F2: the worker runs to completion and drains (its response is in
+/// the oneshot buffer or enters it immediately after; this test does
+/// not prove the exact send instant) but no `poll()` ever reads it;
+/// dropping the future must still restore the old id.
+#[tokio::test]
+async fn p1_2_f2_finish_wins_no_poll_reader_restores_old_id() {
+    let mut window = open_p12_finish_window().await;
+    crate::search::take_streaming_terms_served_for_test();
+
+    window.gate_tx.send(()).unwrap();
+    // Let the worker pass its post-CAS suspension immediately: F2 is
+    // the no-reader variant, not the suspended-worker variant.
+    window.publish_entered.recv_timeout(WAIT).unwrap();
+    window.publish_release_tx.send(()).unwrap();
+    wait_for_queue(window.state.search_executor(), 0, 0).await;
+    assert_eq!(window.state.search_executor().job_count(), 0);
+    assert!(
+        window.context.is_completed_for_test(),
+        "finish() must have won during the completed page"
+    );
+
+    // No poll reader: drop the never-polled future.
+    drop(std::mem::replace(
+        &mut window.abandoned,
+        Box::pin(std::future::pending()),
+    ));
+    assert_eq!(
+        crate::search::take_streaming_terms_served_for_test(),
+        0,
+        "an undelivered page is not served"
+    );
+    assert_p12_finish_restored(&window);
+
+    let replay = crate::search::scroll_handler(State(window.state.clone()), window.body.clone())
+        .await
+        .into_response();
+    assert_eq!(replay.status(), StatusCode::OK);
+    let replay: Value = read_json(replay).await;
+    assert_eq!(replay["hits"]["hits"][0]["_id"], "sku-2");
+    assert_eq!(
+        crate::search::take_streaming_terms_served_for_test(),
+        1,
+        "the delivered replay commits its deferred served record at poll"
+    );
+}
+
 #[tokio::test]
 async fn queued_bytes_are_bounded_and_jobs_drain_in_fifo_order() {
     let executor = executor(1, 2, 4);
