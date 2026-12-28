@@ -173,9 +173,9 @@ make_gate_fixture(){
   printf '%s\n' 'protocol=p2-segmented-postings-v4-termes-analyses' > "$manifest"
   manifest_sha=$(sha256sum "$manifest" | awk '{print $1}')
   jq -n \
-    --arg a 4af08c76161a4f004fd0683fc930f369e808e2de \
-    --arg b 3036a3566a9e92faf6a50c13080d1ba913e16803 \
-    --arg c 9c4257d134374a30528c368720ba98a7d5451835 \
+    --arg a 78b872f13dd1ccca32ca498996edc02cbbda2420 \
+    --arg b a0cb7dc8658652a2c7ec1db6311b75e14b8d23b8 \
+    --arg c 8e66795922fe2eb52dd0c151f3545649fc6d7ba2 \
     '{schema:"surch.bench.p3.provenance.v1",protocol:"p3-campagne-plan-v1",variants:{A:{commit:$a,image:"fixture:A",image_id:"sha256:fixture-a",digest:"sha256:fixture-a"},B:{commit:$b,image:"fixture:B",image_id:"sha256:fixture-b",digest:"sha256:fixture-b"},C:{commit:$c,image:"fixture:C",image_id:"sha256:fixture-c",digest:"sha256:fixture-c"}}}' \
     > "$campaign/campaign-provenance.json"
   for variant in A B C; do

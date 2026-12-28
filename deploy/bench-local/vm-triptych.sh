@@ -18,8 +18,8 @@ cd /root
 BULK=/root/deces-28M.ndjson
 [ -s "$BULK" ] || zstd -d -T0 --force /root/deces-28M.ndjson.zst -o "$BULK"
 
-REF_IMG=ghcr.io/rhanka/surch:sha-b795b100682afcfa65ab7db14f36d543cf039b38
-ZSTD_IMG=ghcr.io/rhanka/surch:sha-d70f624c0b19385d641c666400848e29663897a9
+REF_IMG=ghcr.io/rhanka/surch:sha-a5ec1ae9afb97a2a6be103b5586f1b5baa61d83e
+ZSTD_IMG=ghcr.io/rhanka/surch:sha-88b225b2384c8dcd398dc227a8b07f17c81ce07b
 COMMON="BULK_FILE=$BULK MAPPING_FILE=/root/deces-mapping.json PROBE_FIELD_NOM=NOM PROBE_FIELD_PRENOMS=PRENOMS CPUSET=0-7 MEM_LIMIT=6g POSTINGS_DISK=1"
 BUDGETS="SURCH_FLUSH_BUDGET_BYTES=268435456 SURCH_MERGE_FANIN=8 SURCH_DENSIFY_BUDGET_DOCS=1000000 SURCH_MERGE_MAX_DOCS=7000000"
 

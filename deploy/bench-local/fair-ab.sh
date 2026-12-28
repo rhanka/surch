@@ -34,7 +34,7 @@ ES_IMAGE="${ES_IMAGE:-docker.elastic.co/elasticsearch/elasticsearch:8.6.1}"
 # Défaut = image du run "28M@4g PASS" (commit ea86930, doc-only ; code = b795b10) : la précédente
 # (sha-69668db4..., commit [ci-k8s] antérieur à [segments S3] ac3f12a) est stale et n'expose PAS
 # encore la gauge surch_index_segment_count -> segment_count/2a resterait toujours null avec elle.
-SURCH_IMAGE="${SURCH_IMAGE:-ghcr.io/rhanka/surch:sha-b795b100682afcfa65ab7db14f36d543cf039b38}"
+SURCH_IMAGE="${SURCH_IMAGE:-ghcr.io/rhanka/surch:sha-a5ec1ae9afb97a2a6be103b5586f1b5baa61d83e}"
 POSTINGS_DISK="${POSTINGS_DISK:-1}"    # Surch : 1 = read-path disque (C1b)
 OUT_DIR="${OUT_DIR:-$HOME/.cache/fair-ab/$(printf '%s' "$MEM_LIMIT")}"   # HORS /tmp : tmpfs = RAM hôte
 # Le feeder matérialise une copie complète du bulk avant le premier envoi. Ce
