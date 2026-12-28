@@ -3836,7 +3836,7 @@ fn run_search_paths(
     if streaming_terms_gate(state, indices, request) {
         search_phases::enter_path(SearchPath::General);
         search_phases::served(SearchPath::General);
-        return run_streaming_terms_aggs(
+        if let Some(response) = run_streaming_terms_aggs(
             state,
             indices,
             request,
@@ -3844,7 +3844,11 @@ fn run_search_paths(
             scoring_enabled,
             started_at,
             resolved_candidates.take(),
-        );
+        )? {
+            return Ok(response);
+        }
+        // Review P1-3: the collector declined mid-stream (NaN score) —
+        // fall through to the historical general path below, unchanged.
     }
 
     // A12.1: when aggregations are requested we must walk every matched
@@ -4369,8 +4373,6 @@ struct StreamingAgg<'a> {
 /// [`SMALL_MATCHED_SET_MAX`], §6.5). The candidate ids themselves stay
 /// with the caller: that O(ids) residue is the honest bound of §6.6.
 struct StreamingTermsCollector<'a> {
-    state: &'a AppState,
-    index: &'a str,
     query: Option<&'a SearchQuery>,
     prepared_prefixes: Option<&'a PreparedExactPrefixes>,
     snapshot: Option<ScoringPostingsSnapshot>,
@@ -4393,6 +4395,14 @@ struct StreamingTermsCollector<'a> {
     kept_ids: Vec<u32>,
     collect_kept_ids: bool,
     error: Option<OpenSearchError>,
+    /// Review P1-3: a NaN effective score was met — the whole stream
+    /// declines to the general path (see `consume`).
+    saw_nan: bool,
+    /// Review P1-4: dense offset of the counting polls below.
+    counted: usize,
+    /// Review P1-4: counting stopped on a cancellation poll; the
+    /// partial counts stand but nothing is validated or served.
+    incomplete: bool,
 }
 
 impl StreamingTermsCollector<'_> {
@@ -4400,10 +4410,9 @@ impl StreamingTermsCollector<'_> {
     /// failed (the error is recorded and the walk stops): a failed
     /// scoring read is the typed 500 / cancellation cause, never a
     /// partial count presented as complete.
-    fn consume(&mut self, block: &[(u32, Value)]) -> bool {
+    fn consume(&mut self, reader: &IndexReader<'_>, block: &[(u32, Value)]) -> bool {
         let scores = match streaming_block_scores(
-            self.state,
-            self.index,
+            reader,
             self.query,
             self.prepared_prefixes,
             self.snapshot,
@@ -4416,8 +4425,26 @@ impl StreamingTermsCollector<'_> {
             }
         };
         for ((doc_id, source), score) in block.iter().zip(scores) {
+            // Review P1-4: extraction and counting poll like the general
+            // path's `Stage::Aggregation` walk, so a cancellation after
+            // the last scoring poll still stops the counting here.
+            if Stage::Aggregation.at(self.counted).is_err() {
+                self.incomplete = true;
+                return false;
+            }
+            self.counted += 1;
             self.seen += 1;
             let effective = self.constant_score.unwrap_or(score);
+            // Review P1-3: NaN cannot be ordered — the historical stable
+            // sort treats its comparisons as equalities and keeps the
+            // first representative, which no per-document champion rule
+            // reproduces. Decline the whole stream to the general path,
+            // whose answer is unchanged (`min_score` also lets NaN
+            // through there, so the counted set is the same either way).
+            if effective.is_nan() {
+                self.saw_nan = true;
+                return false;
+            }
             if let Some(min) = self.min_score {
                 if below_min_score(effective, min) {
                     continue;
@@ -4471,10 +4498,11 @@ impl StreamingTermsCollector<'_> {
 /// [`SearchScoringContext`] per block (the fuzzy/disk batch state is
 /// never carried across blocks — §6.3's reset contract), the batch
 /// announced over this block's ascending ids, then per-document
-/// scoring with the document's own `_source`.
+/// scoring with the document's own `_source`. Review P1-1: `reader`
+/// is the ONE pinned generation shared by every block of the walk —
+/// statistics never move under the pinned documents.
 fn streaming_block_scores(
-    state: &AppState,
-    index: &str,
+    reader: &IndexReader<'_>,
     query: Option<&SearchQuery>,
     prepared_prefixes: Option<&PreparedExactPrefixes>,
     snapshot: Option<ScoringPostingsSnapshot>,
@@ -4483,28 +4511,23 @@ fn streaming_block_scores(
     let Some(query) = query else {
         return Ok(vec![1.0; block.len()]);
     };
-    state.with_search_reader(index, |reader| -> Result<Vec<f64>, OpenSearchError> {
-        let Some(reader) = reader else {
-            return Ok(vec![1.0; block.len()]);
-        };
-        let mut context = SearchScoringContext::new_prepared(
-            &reader,
-            query,
-            None,
-            prepared_prefixes,
-            snapshot.is_some_and(|before| reader.scoring_postings_snapshot() == Some(before)),
-        )?;
-        let ids: Vec<u32> = block.iter().map(|(id, _)| *id).collect();
-        context.prepare_batch(query, &ids);
-        block
-            .iter()
-            .enumerate()
-            .map(|(slot, (id, source))| {
-                context.set_batch_slot(&ids, slot)?;
-                score_for_query(query, *id, &context, Some(source))
-            })
-            .collect()
-    })
+    let mut context = SearchScoringContext::new_prepared(
+        reader,
+        query,
+        None,
+        prepared_prefixes,
+        snapshot.is_some_and(|before| reader.scoring_postings_snapshot() == Some(before)),
+    )?;
+    let ids: Vec<u32> = block.iter().map(|(id, _)| *id).collect();
+    context.prepare_batch(query, &ids);
+    block
+        .iter()
+        .enumerate()
+        .map(|(slot, (id, source))| {
+            context.set_batch_slot(&ids, slot)?;
+            score_for_query(query, *id, &context, Some(source))
+        })
+        .collect()
 }
 
 /// Terms429 lot 3 F17 inheritance (§5, §6.5): after counting, validate
@@ -4517,11 +4540,15 @@ fn streaming_block_scores(
 /// the same typed 500, and the counted buckets are discarded with it.
 fn validate_streaming_subfields(
     state: &AppState,
-    index: &str,
+    reader: &IndexReader<'_>,
     request: &SearchRequest,
     kept: u64,
     kept_ids: &[u32],
 ) -> Result<(), OpenSearchError> {
+    // `state` carries only the test hook below; the pinned `reader`
+    // (review P1-1) is the generation the documents were counted from.
+    let _ = state;
+    let index = reader.index_name();
     if kept == 0 {
         return Ok(());
     }
@@ -4540,43 +4567,38 @@ fn validate_streaming_subfields(
     if dotted.is_empty() {
         return Ok(());
     }
-    state.with_search_reader(index, |reader| -> Result<(), OpenSearchError> {
-        let Some(reader) = reader else {
-            return Ok(());
-        };
-        let stored: Vec<&str> = dotted
-            .iter()
-            .copied()
-            .filter(|path| reader.has_subfield_column(path))
-            .collect();
-        if stored.is_empty() {
-            return Ok(());
+    let stored: Vec<&str> = dotted
+        .iter()
+        .copied()
+        .filter(|path| reader.has_subfield_column(path))
+        .collect();
+    if stored.is_empty() {
+        return Ok(());
+    }
+    if kept > SMALL_MATCHED_SET_MAX {
+        for path in &stored {
+            reader
+                .validate_subfield_column(path)
+                .map_err(|error| match error {
+                    ColumnWalkError::Read(error) => keyword_column_error(index, &error),
+                    ColumnWalkError::Cancelled(cause) => cause.into(),
+                })?;
         }
-        if kept > SMALL_MATCHED_SET_MAX {
-            for path in &stored {
-                reader
-                    .validate_subfield_column(path)
-                    .map_err(|error| match error {
-                        ColumnWalkError::Read(error) => keyword_column_error(index, &error),
-                        ColumnWalkError::Cancelled(cause) => cause.into(),
-                    })?;
-            }
-        } else {
-            #[cfg(test)]
-            if let Some(hook) = &state.before_subfield_streaming_for_test {
-                hook();
-            }
-            let mut ids: Vec<u32> = kept_ids.to_vec();
-            ids.sort_unstable();
-            ids.dedup();
-            for path in &stored {
-                reader
-                    .for_each_subfield_value_streaming(path, &ids, |_, _| {})
-                    .map_err(|error| keyword_column_error(index, &error))?;
-            }
+    } else {
+        #[cfg(test)]
+        if let Some(hook) = &state.before_subfield_streaming_for_test {
+            hook();
         }
-        Ok(())
-    })
+        let mut ids: Vec<u32> = kept_ids.to_vec();
+        ids.sort_unstable();
+        ids.dedup();
+        for path in &stored {
+            reader
+                .for_each_subfield_value_streaming(path, &ids, |_, _| {})
+                .map_err(|error| keyword_column_error(index, &error))?;
+        }
+    }
+    Ok(())
 }
 
 /// Terms429 lot 3 (§6): serve a `size: 0` `terms` / `cardinality`
@@ -4590,7 +4612,10 @@ fn validate_streaming_subfields(
 /// included), key extraction, totals and the F17 column validation
 /// are the general path's; only the retention changes. The caller
 /// (the gate) has already admitted the perimeter, so every arm here
-/// either serves or propagates its error — nothing declines halfway.
+/// either serves or propagates its error — with one deliberate
+/// exception (review P1-3): a NaN score met mid-stream declines the
+/// whole collector (`Ok(None)`) and the caller falls through to the
+/// historical general path, whose ordering of NaN it cannot reproduce.
 fn run_streaming_terms_aggs(
     state: &AppState,
     indices: &[String],
@@ -4599,7 +4624,7 @@ fn run_streaming_terms_aggs(
     scoring_enabled: bool,
     started_at: Instant,
     resolved_candidates: Option<ResolvedCandidates>,
-) -> Result<SearchResponse, OpenSearchError> {
+) -> Result<Option<SearchResponse>, OpenSearchError> {
     let index = indices[0].as_str();
     let query = request.query.as_ref();
     metrics::counter!("surch_dbg_general_path_total").increment(1);
@@ -4682,8 +4707,6 @@ fn run_streaming_terms_aggs(
         true
     };
     let mut collector = StreamingTermsCollector {
-        state,
-        index,
         query,
         prepared_prefixes: prepared.as_ref(),
         snapshot,
@@ -4725,6 +4748,9 @@ fn run_streaming_terms_aggs(
         kept_ids: Vec::new(),
         collect_kept_ids: has_dotted,
         error: None,
+        saw_nan: false,
+        counted: 0,
+        incomplete: false,
     };
     let accept = |source: &Value| -> bool {
         match (&filter_expansions, query) {
@@ -4734,21 +4760,79 @@ fn run_streaming_terms_aggs(
             _ => true,
         }
     };
-    let stopped_early = state.for_each_pinned_block(
+    // Review P1-1/P1-2/P1-4: the whole walk — scoring-context
+    // construction, block scoring, counting and F17 validation — reads
+    // ONE pinned generation (`with_pinned_reader`). The context is
+    // built up front even if no block is ever consumed, exactly as
+    // `score_documents` builds it over the whole matched set. Counting
+    // polls per document (`consume`) and a terminal checkpoint below
+    // arbitrates before validation, service and finalization.
+    enum StreamedWalk {
+        Complete,
+        Declined,
+    }
+    let walk = state.with_pinned_reader(
         index,
-        ids.as_deref(),
-        STREAMING_TERMS_BLOCK_SIZE,
-        &accept,
-        &mut |block| collector.consume(block),
+        |reader, view| -> Result<StreamedWalk, OpenSearchError> {
+            if query.is_some() {
+                streaming_block_scores(reader, query, prepared.as_ref(), snapshot, &[])?;
+            }
+            let stopped_early = view.for_each_block(
+                ids.as_deref(),
+                STREAMING_TERMS_BLOCK_SIZE,
+                &accept,
+                &mut |block| {
+                    let continuing = collector.consume(reader, block);
+                    #[cfg(test)]
+                    if continuing {
+                        if let Some(hook) = &state.after_streaming_block_for_test {
+                            hook();
+                        }
+                    }
+                    continuing
+                },
+            );
+            if collector.saw_nan {
+                return Ok(StreamedWalk::Declined);
+            }
+            if let Some(error) = collector.error.take() {
+                return Err(error);
+            }
+            if !stopped_early && !collector.incomplete {
+                match Stage::Aggregation.check() {
+                    Ok(()) => {
+                        validate_streaming_subfields(
+                            state,
+                            reader,
+                            request,
+                            collector.total,
+                            &collector.kept_ids,
+                        )?;
+                        record_streaming_terms_served();
+                    }
+                    // Partial buckets stand; the terminal checkpoint in
+                    // `run_search_with_context` arbitrates the timeout,
+                    // as it does for a hydration-stopped walk.
+                    Err(CancelCause::QueryTimeout) => {}
+                    Err(cause) => return Err(OpenSearchError::from(cause)),
+                }
+            }
+            Ok(StreamedWalk::Complete)
+        },
     );
-    if let Some(error) = collector.error.take() {
-        return Err(error);
+    let mut absent_index = false;
+    match walk {
+        None => absent_index = true,
+        Some(Ok(StreamedWalk::Declined)) => return Ok(None),
+        Some(Ok(StreamedWalk::Complete)) => {}
+        Some(Err(error)) => return Err(error),
     }
     metrics::histogram!("surch_dbg_general_match_us")
         .record(t_general.elapsed().as_micros() as f64);
     metrics::histogram!("surch_dbg_general_matched").record(collector.seen as f64);
-    if !stopped_early {
-        validate_streaming_subfields(state, index, request, collector.total, &collector.kept_ids)?;
+    if absent_index {
+        // No index: the pin-less empty answer served before this
+        // restructuring (validation over zero kept documents is a no-op).
         record_streaming_terms_served();
     }
     let total = collector.total;
@@ -4776,7 +4860,7 @@ fn run_streaming_terms_aggs(
     );
     response.hits.max_score = max_score;
     response.aggregations = Some(AggregationResults(results));
-    Ok(response)
+    Ok(Some(response))
 }
 
 /// A12.1+A12.2+A12.3+A12.4: dispatch every declared aggregation against

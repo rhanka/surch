@@ -1427,3 +1427,380 @@ fn lot3_cancellation_mid_stream_is_a_clean_stop() {
     let (response, _, _) = assert_streaming_parity(&state, LOT2A_INDEX, &body);
     assert_eq!(response["hits"]["total"]["value"], 1_000, "{response}");
 }
+
+// ---------------------------------------------------------------------
+// Relecture Codex PR #113 (4 P1 + 1 P2). Chaque test P1 affiche les
+// deux voies (streaming et general force) avant d'asserter la parite :
+// en rouge, l'ecart est visible dans la sortie du test.
+// ---------------------------------------------------------------------
+
+#[test]
+fn lot3_p1_scoring_generation_pinned_across_blocks() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc, Mutex};
+
+    // 600 documents identiques pour le champ score (`ville` = "common") :
+    // un meme score observe S1 en generation 1.
+    let mut state = AppState::default();
+    let mapping = IndexMapping::from_properties_value(&lot2a_properties()).expect("lot2a mapping");
+    state.create_index(LOT2A_INDEX, Some(mapping), json!({}), Default::default());
+    let writes: Vec<DocumentWriteOperation> = (0..600)
+        .map(|i| DocumentWriteOperation::Index {
+            index: LOT2A_INDEX.to_owned(),
+            id: format!("s{i:04}"),
+            source: json!({"pays": "xx", "grp": "g1", "code_kw": "c1", "ville": "common"}),
+        })
+        .collect();
+    assert!(state
+        .apply_document_writes(writes)
+        .iter()
+        .all(|item| matches!(item, DocumentWriteResult::Applied { .. })));
+    state.refresh_index(LOT2A_INDEX).expect("refresh");
+
+    let probe = json!({"size": 1, "query": {"match": {"ville": "common"}}});
+    let probe_request = parse_search_request(&probe.to_string()).expect("probe request");
+    let probe_response = run_search_checked(&state, &[LOT2A_INDEX.to_owned()], &probe_request)
+        .expect("probe search");
+    let probe_json: Value = serde_json::from_str(&serialized(probe_response)).expect("probe JSON");
+    let score_gen1 = probe_json["hits"]["hits"][0]["_score"]
+        .as_f64()
+        .expect("observed generation-1 score");
+    eprintln!("lot3 P1-1: generation-1 score = {score_gen1}");
+
+    let body = json!({
+        "size": 0, "track_total_hits": true, "min_score": score_gen1,
+        "query": {"match": {"ville": "common"}},
+        "aggs": {"values": {"terms": {"field": "code_kw", "size": 10}}},
+    });
+    let (general, dv_g, streaming_g) = run_routes(&state, LOT2A_INDEX, &body, true);
+    assert_eq!((dv_g, streaming_g), (0, 0), "general reference counters");
+    assert_eq!(general["hits"]["total"]["value"], 600, "{general}");
+
+    // Ecrivain concurrent : apres le PREMIER bloc scoré (rendez-vous par
+    // le hook, aucune temporisation), il publie 20 000 longs documents
+    // contenant aussi "common" — df et longueur moyenne changent donc,
+    // et le score des documents epingles chute sous `min_score`.
+    let (start_tx, start_rx) = mpsc::channel::<()>();
+    let (ack_tx, ack_rx) = mpsc::channel::<()>();
+    let writer_state = state.clone();
+    let landed = Arc::new(AtomicBool::new(false));
+    let writer_landed = Arc::clone(&landed);
+    let writer = std::thread::spawn(move || {
+        if start_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .is_err()
+        {
+            return;
+        }
+        let long = vec!["common"; 20].join(" ");
+        let writes: Vec<DocumentWriteOperation> = (0..20_000)
+            .map(|i| DocumentWriteOperation::Index {
+                index: LOT2A_INDEX.to_owned(),
+                id: format!("bulk{i:05}"),
+                source: json!({"pays": "xx", "grp": "g1", "code_kw": "bulk", "ville": long}),
+            })
+            .collect();
+        let _ = writer_state.apply_document_writes(writes);
+        let _ = writer_state.refresh_index(LOT2A_INDEX);
+        writer_landed.store(true, Ordering::SeqCst);
+        let _ = ack_tx.send(());
+    });
+    let armed = Arc::new(AtomicBool::new(true));
+    let ack_rx = Arc::new(Mutex::new(ack_rx));
+    state.after_streaming_block_for_test = Some(Arc::new(move || {
+        if armed.swap(false, Ordering::SeqCst) {
+            let _ = start_tx.send(());
+            let ack = ack_rx
+                .lock()
+                .expect("ack lock")
+                .recv_timeout(std::time::Duration::from_secs(30));
+            assert!(
+                ack.is_ok(),
+                "concurrent publish must complete between blocks"
+            );
+        }
+    }));
+    let (streamed, dv, streaming) = run_routes(&state, LOT2A_INDEX, &body, false);
+    state.after_streaming_block_for_test = None;
+    writer.join().expect("writer thread");
+    assert!(
+        landed.load(Ordering::SeqCst),
+        "publish landed between blocks"
+    );
+    eprintln!(
+        "lot3 P1-1: streamed total={} buckets={:?} (dv={dv} streaming={streaming})\n\
+         lot3 P1-1: general  total={} buckets={:?}",
+        streamed["hits"]["total"]["value"],
+        buckets(&streamed),
+        general["hits"]["total"]["value"],
+        buckets(&general),
+    );
+    assert_eq!((dv, streaming), (0, 1), "{streamed}");
+    assert_parity(&streamed, &general);
+}
+
+#[test]
+fn lot3_p1_zero_match_scoring_context_error_parity() {
+    let state = build_lot2a_state();
+    // `match_phrase` sans aucun match verifie dans `_source` : le bras
+    // full-scan ne consomme aucun bloc (zero document accepte).
+    let body = json!({
+        "size": 0, "track_total_hits": true,
+        "query": {"match_phrase": {"ville": "alpha beta"}},
+        "aggs": {"values": {"terms": {"field": "code_kw", "size": 10}}},
+    });
+    for disabled in [true, false] {
+        let (response, dv, streaming) = run_routes(&state, LOT2A_INDEX, &body, disabled);
+        assert_eq!(
+            (dv, streaming),
+            (0, usize::from(!disabled)),
+            "disabled={disabled}: {response}"
+        );
+        assert_eq!(response["hits"]["total"]["value"], 0, "{response}");
+    }
+
+    // Postings du champ score illisibles des l'ouverture du scorer
+    // (injection consommee par les lectures de scoring) : le general
+    // construit son contexte faillible meme a zero document et repond
+    // le 500 type ; le flux doit faire de meme.
+    let run_injected = |streaming_disabled: bool| {
+        let request = parse_search_request(&body.to_string()).expect("valid request");
+        take_doc_values_aggs_served_for_test();
+        take_streaming_terms_served_for_test();
+        set_doc_values_aggs_override_for_test(Some(false));
+        set_streaming_terms_disabled_for_test(streaming_disabled);
+        inject_term_read_error_for_field_for_test("ville");
+        let result = run_search_checked(&state, &[LOT2A_INDEX.to_owned()], &request);
+        set_streaming_terms_disabled_for_test(false);
+        set_doc_values_aggs_override_for_test(None);
+        let streaming = take_streaming_terms_served_for_test();
+        (result, streaming)
+    };
+    let (general, general_served) = run_injected(true);
+    let general_error = general
+        .as_ref()
+        .expect_err("general must answer the typed scoring 500 at zero matches");
+    eprintln!(
+        "lot3 P1-2: general status={} streaming_served={general_served} error={general_error:?}",
+        general_error.status
+    );
+    assert_eq!(general_error.status, 500, "{general_error:?}");
+
+    let (streamed, streamed_served) = run_injected(false);
+    if let Ok(response) = &streamed {
+        eprintln!(
+            "lot3 P1-2: STREAMING answered Ok (200) streaming_served={streamed_served}: {response:?}"
+        );
+    }
+    let streamed_error =
+        streamed.expect_err("streaming must surface the same scoring 500 at zero matches");
+    eprintln!(
+        "lot3 P1-2: streaming status={} streaming_served={streamed_served} error={streamed_error:?}",
+        streamed_error.status
+    );
+    assert_eq!(streamed_error.status, 500, "{streamed_error:?}");
+    assert!(
+        format!("{streamed_error:?}").contains("failed to read postings for term [ville=alpha]"),
+        "streaming error must name the unreadable scoring term: {streamed_error:?}"
+    );
+    assert_eq!(streamed_served, 0, "a failed scoring context is not served");
+}
+
+#[test]
+fn lot3_p1_nan_representative_declines_to_general() {
+    // Sequence d'entree de scores 3, NaN, 4 (trois function_score :
+    // le document "b" vaut +infini en score interne — somme de deux
+    // facteurs plafonnes a Float.MAX_VALUE — puis infini x 0 = NaN au
+    // niveau externe, a parametres JSON finis). Le tri stable
+    // historique (comparaisons NaN = egalites) garde le document "x"
+    // (`n: 1`) comme representant du bucket ; la comparaison directe
+    // du flux le remplace par "y" (`n: 1.0`). Meme cle TermsKey, JSON
+    // divergent. Le flux doit decliner vers le general des qu'un score
+    // NaN est rencontre.
+    let state = AppState::default();
+    let properties = json!({
+        "code_kw": {"type": "keyword"},
+        "n": {"type": "integer"},
+    });
+    let mapping = IndexMapping::from_properties_value(&properties).expect("mapping");
+    state.create_index("nan429", Some(mapping), json!({}), Default::default());
+    let docs = [
+        ("x", json!({"code_kw": "x", "n": 1})),
+        ("b", json!({"code_kw": "b", "n": 1})),
+        ("y", json!({"code_kw": "y", "n": 1.0})),
+    ];
+    let writes: Vec<DocumentWriteOperation> = docs
+        .into_iter()
+        .map(|(id, source)| DocumentWriteOperation::Index {
+            index: "nan429".to_owned(),
+            id: id.to_owned(),
+            source,
+        })
+        .collect();
+    assert!(state
+        .apply_document_writes(writes)
+        .iter()
+        .all(|item| matches!(item, DocumentWriteResult::Applied { .. })));
+    state.refresh_index("nan429").expect("refresh");
+
+    let huge = serde_json::Number::from_f64(1e300).expect("finite JSON weight");
+    let weighted = |code: &str, weight: serde_json::Number| {
+        json!({"function_score": {
+            "query": {"match_all": {}},
+            "functions": [{"filter": {"term": {"code_kw": code}}, "weight": weight}],
+        }})
+    };
+    let query = json!({"function_score": {
+        "query": {"bool": {"must": [
+            weighted("b", huge.clone()),
+            weighted("b", huge),
+            weighted("y", serde_json::Number::from(2)),
+        ]}},
+        "functions": [{"filter": {"term": {"code_kw": "b"}}, "weight": 0}],
+    }});
+    let body = json!({
+        "size": 0, "track_total_hits": true, "min_score": 0.5,
+        "query": query,
+        "aggs": {"values": {"terms": {"field": "n", "size": 10}}},
+    });
+    let (streamed, dv, streaming) = run_routes(&state, "nan429", &body, false);
+    let (general, dv_g, streaming_g) = run_routes(&state, "nan429", &body, true);
+    let key_of = |response: &Value| {
+        response["aggregations"]["values"]["buckets"]
+            .as_array()
+            .expect("buckets")
+            .first()
+            .expect("the merged bucket")["key"]
+            .to_string()
+    };
+    eprintln!(
+        "lot3 P1-3: streamed key={} (dv={dv} streaming={streaming})\n\
+         lot3 P1-3: general  key={} (dv={dv_g} streaming={streaming_g})",
+        key_of(&streamed),
+        key_of(&general),
+    );
+    assert_eq!(general["hits"]["total"]["value"], 3, "{general}");
+    assert_parity(&streamed, &general);
+    assert_eq!(
+        (dv, streaming),
+        (0, 0),
+        "a NaN score must decline the streaming collector to the general path: {streamed}"
+    );
+}
+
+#[test]
+fn lot3_p1_cancellation_after_last_scoring_poll() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use surch_types::execution::{test_checkpoints, CancelCause, ExecutionContext, Stage};
+
+    // Meme fixture que `lot3_cancellation_mid_stream_is_a_clean_stop`
+    // (1 000 documents, agregat sous-champ ville.raw), mais
+    // l'observateur annule au poll de scoring du DERNIER bloc
+    // (1 000 documents / blocs de 256 = 4 polls de scoring, un par
+    // bloc a l'offset 0). L'extraction, le comptage et la finalisation
+    // du dernier bloc ne pollent pas aujourd'hui : le compteur de
+    // service est incremente avant l'arbitrage terminal.
+    let state = AppState::default();
+    let mapping = IndexMapping::from_properties_value(&lot2a_properties()).expect("lot2a mapping");
+    state.create_index(LOT2A_INDEX, Some(mapping), json!({}), Default::default());
+    let writes: Vec<DocumentWriteOperation> = (0..1_000)
+        .map(|i| DocumentWriteOperation::Index {
+            index: LOT2A_INDEX.to_owned(),
+            id: format!("s{i:04}"),
+            source: json!({
+                "pays": "xx", "grp": "g1",
+                "code_kw": format!("c{}", i % 7),
+                "ville": format!("Ville{}", i % 50),
+            }),
+        })
+        .collect();
+    assert!(state
+        .apply_document_writes(writes)
+        .iter()
+        .all(|item| matches!(item, DocumentWriteResult::Applied { .. })));
+    state.refresh_index(LOT2A_INDEX).expect("refresh");
+
+    let body = terms_body(
+        json!({"bool": {
+            "must": [{"term": {"pays": "xx"}}],
+            "must_not": [{"term": {"grp": "never"}}],
+        }}),
+        "ville.raw",
+    );
+    let request = parse_search_request(&body.to_string()).expect("valid request");
+    let indices = [LOT2A_INDEX.to_owned()];
+    let context = ExecutionContext::cancellable();
+    let token = context.clone();
+    let polls = Rc::new(Cell::new(0_u64));
+    let seen = Rc::clone(&polls);
+    take_streaming_terms_served_for_test();
+    let result = test_checkpoints::observe(
+        move |stage, _| {
+            if stage == Stage::Scoring {
+                seen.set(seen.get() + 1);
+                if seen.get() >= 4 {
+                    token.cancel(CancelCause::ClientDisconnected);
+                }
+            }
+        },
+        || run_search_with_context(&state, &indices, &request, Some(&context)),
+    );
+    let served = take_streaming_terms_served_for_test();
+    eprintln!(
+        "lot3 P1-4: scoring polls={} streaming_served={served} result_err={}",
+        polls.get(),
+        result.is_err()
+    );
+    assert!(context.is_cancelled(), "the observer must have cancelled");
+    let error = result.expect_err("cancellation after the last scoring poll must be a typed error");
+    eprintln!("lot3 P1-4: cancellation error = {error:?}");
+    assert_eq!(
+        served, 0,
+        "served must not be incremented before the counting/finalization checkpoints arbitrate"
+    );
+}
+
+#[tokio::test]
+async fn lot3_p2_fuzzy_disk_differential_across_blocks() {
+    // Differentiel disque : 600 matches fuzzy franchissant deux
+    // frontieres de bloc (256) et un dernier bloc court (88),
+    // `min_score` exactement sur le score observe (documents
+    // identiques, scores egaux des deux voies). Couvre les branches
+    // de remise a zero du batch fuzzy disque par bloc.
+    let docs: Vec<(String, Value)> = (0..600)
+        .map(|i| {
+            (
+                format!("d{i:04}"),
+                json!({"SEXE": "F", "COMMUNE_NAISSANCE": "Beta", "PRENOM": "Jean"}),
+            )
+        })
+        .collect();
+    let state = build(Layout::DiskMultiSegment, &docs, &[]).await;
+
+    let fuzzy = json!({"fuzzy": {"COMMUNE_NAISSANCE": {"value": "betta", "fuzziness": 1}}});
+    let probe = json!({"size": 1, "query": fuzzy.clone()});
+    let probe_request = parse_search_request(&probe.to_string()).expect("probe request");
+    let probe_response =
+        run_search_checked(&state, &["deces".to_owned()], &probe_request).expect("probe search");
+    let probe_json: Value = serde_json::from_str(&serialized(probe_response)).expect("probe JSON");
+    let observed = probe_json["hits"]["hits"][0]["_score"]
+        .as_f64()
+        .expect("observed fuzzy score");
+    eprintln!("lot3 P2: observed fuzzy score = {observed}");
+
+    let body = json!({
+        "size": 0, "track_total_hits": true, "min_score": observed,
+        "query": {"bool": {
+            "must": [fuzzy],
+            "must_not": [{"term": {"SEXE": "never"}}],
+        }},
+        "aggs": {
+            "values": {"terms": {"field": "COMMUNE_NAISSANCE.raw", "size": 10}},
+            "distinct": {"cardinality": {"field": "COMMUNE_NAISSANCE.raw"}},
+        },
+    });
+    let (response, _, _) = assert_streaming_parity(&state, "deces", &body);
+    assert_terms(&response, 600, &[("beta", 600)]);
+}
