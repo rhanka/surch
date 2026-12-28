@@ -3109,6 +3109,10 @@ mod l1c_tests;
 mod unreadable_column_tests;
 
 #[cfg(test)]
+#[path = "search_terms429_ref_tests.rs"]
+mod terms429_ref_tests;
+
+#[cfg(test)]
 #[path = "search_projection_race_tests.rs"]
 mod projection_race_tests;
 
