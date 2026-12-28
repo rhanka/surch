@@ -113,22 +113,28 @@ struct Registry {
     // in `live()` never touch these, so a rollback can tell an
     // expired successor (restore the original) from an explicit
     // clear of the old id, the successor, or `_all` (never restore).
-    // Bounded (fix4 P1): a tombstone is observable only by a deferred
-    // rollback whose captured `clear_seq` predates it, so
-    // `purge_cleared` drops every tombstone at or below the oldest
-    // still-pending rollback's sequence — all of them when none is
-    // pending, since any future rollback captures a sequence at
-    // least as recent and cannot observe them. Publications register
-    // their captured sequence in `pending_rollbacks` and
-    // `PendingRollbackGuard` unregisters it when the rollback
-    // closure settles or is discarded at commit, so a late rollback
-    // is never defeated by an early purge while its tombstone can
-    // still matter. `clear_all_seq` is a single scalar and needs no
-    // history: the latest `_all` clear defeats every older capture.
+    // Bounded (fix4 P1, tightened fix5 P1): a rollback captured at
+    // seq `s` consults only the tombstones of ITS old id and ITS
+    // successor with seq `> s`. `clear()` therefore records a
+    // tombstone only for an id watched by at least one pending
+    // rollback (the union of their old/successor pairs), and
+    // `purge_cleared` retains only tombstones some pending rollback
+    // can still observe — all of them go when none is pending, since
+    // any future rollback captures a sequence at least as recent.
+    // The map thus stays ≤ 2 × pending rollbacks however much
+    // unrelated clear traffic (404s of never-published ids) arrives,
+    // and an emptied map returns its capacity. Publications register
+    // their watched pair in `pending_rollbacks` under the registry
+    // lock and `PendingRollbackGuard` unregisters it when the
+    // rollback closure settles or is discarded at commit, so a late
+    // rollback is never defeated by an early purge while its
+    // tombstone can still matter. `clear_all_seq` is a single scalar
+    // and needs no history: the latest `_all` clear defeats every
+    // older capture.
     clear_seq: u64,
     clear_all_seq: u64,
     cleared: HashMap<String, u64>,
-    pending_rollbacks: Vec<u64>,
+    pending_rollbacks: Vec<PendingRollback>,
     persistent: Option<usize>,
     transient: Option<usize>,
     persistent_bytes: Option<u64>,
@@ -136,12 +142,59 @@ struct Registry {
     reaping: bool,
 }
 
-impl Registry {
-    fn purge_cleared(&mut self) {
-        let oldest = self.pending_rollbacks.iter().min().copied();
-        self.cleared
-            .retain(|_, seq| oldest.is_some_and(|oldest| *seq > oldest));
+/// One arbitrated publication whose deferred rollback has not
+/// settled yet: the sequence captured at publication and the only
+/// two ids that rollback ever consults (its old id, when the page
+/// advanced an existing scroll, and its successor). The successor
+/// is unique per publication, so it identifies the slot.
+struct PendingRollback {
+    clear_seq: u64,
+    old_id: Option<String>,
+    successor: String,
+}
+
+impl PendingRollback {
+    fn watches(&self, id: &str) -> bool {
+        self.successor == id || self.old_id.as_deref() == Some(id)
     }
+}
+
+impl Registry {
+    fn watches_pending(&self, id: &str) -> bool {
+        self.pending_rollbacks
+            .iter()
+            .any(|pending| pending.watches(id))
+    }
+
+    fn purge_cleared(&mut self) {
+        let pending = &self.pending_rollbacks;
+        self.cleared.retain(|id, seq| {
+            pending
+                .iter()
+                .any(|rollback| rollback.clear_seq < *seq && rollback.watches(id))
+        });
+        if self.cleared.is_empty() {
+            // Return the allocation instead of holding the high-water
+            // capacity for the registry's lifetime (fix5 P1). The map
+            // is empty here, so this is a bounded deallocation, and
+            // the next watched clear simply reallocates.
+            self.cleared.shrink_to_fit();
+        }
+    }
+}
+
+// Test-only: force the next actual reaper spawn attempt to fail, so
+// a fixture can exercise the spawn-failure degradation path. Consumed
+// by that attempt; `reaping` stays false and the following attempt
+// spawns normally.
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn fail_next_reaper_spawn_for_test() {
+    FAIL_NEXT_SPAWN.with(|flag| flag.set(true));
 }
 
 #[derive(Default)]
@@ -187,6 +240,10 @@ impl Shared {
     fn ensure_reaping(shared: &Arc<Shared>, registry: &mut Registry) -> bool {
         if registry.reaping {
             return true;
+        }
+        #[cfg(test)]
+        if FAIL_NEXT_SPAWN.with(|flag| flag.take()) {
+            return false;
         }
         let shared = shared.clone();
         let spawned = std::thread::Builder::new()
@@ -236,7 +293,7 @@ impl Shared {
 /// the tombstones that closure was the last to observe.
 struct PendingRollbackGuard {
     shared: Arc<Shared>,
-    clear_seq: u64,
+    successor: String,
 }
 
 impl Drop for PendingRollbackGuard {
@@ -245,7 +302,7 @@ impl Drop for PendingRollbackGuard {
         if let Some(position) = registry
             .pending_rollbacks
             .iter()
-            .position(|pending| *pending == self.clear_seq)
+            .position(|pending| pending.successor == self.successor)
         {
             registry.pending_rollbacks.swap_remove(position);
         }
@@ -373,12 +430,20 @@ impl ScrollPage<'_> {
             let original = self.original.clone();
             let clear_seq = registry.clear_seq;
             // Keep the tombstones this rollback can still observe
-            // alive: register the captured sequence as pending until
-            // the closure settles or is discarded (fix4 P1).
-            registry.pending_rollbacks.push(clear_seq);
+            // alive: register the watched (old, successor) pair and
+            // the captured sequence as pending until the closure
+            // settles or is discarded (fix4 P1, fix5 P1). Registration
+            // happens under the same registry lock as the insertion,
+            // so any later clear of either id reaches `clear()` with
+            // this pair already watched.
+            registry.pending_rollbacks.push(PendingRollback {
+                clear_seq,
+                old_id: old_id.clone(),
+                successor: successor.clone(),
+            });
             let guard = PendingRollbackGuard {
                 shared: self.table.shared.clone(),
-                clear_seq,
+                successor: successor.clone(),
             };
             deferred.defer_rollback(Box::new(move || {
                 let mut registry = shared.lock();
@@ -407,7 +472,33 @@ impl ScrollPage<'_> {
                 // successor: re-arm it through the same path as
                 // every other insertion (fix4 P1), under the same
                 // lock that decides the reaper's exit.
-                Shared::ensure_reaping(&shared, &mut registry);
+                if !Shared::ensure_reaping(&shared, &mut registry) {
+                    // Fix5 P2 (spawn failure): no reaper is running and
+                    // none will be until the next insertion retries
+                    // (`reaping` stays false, so the failure is
+                    // recoverable there rather than lost). Degrade
+                    // explicitly instead of leaving the restored
+                    // original pinned past its expiry until that next
+                    // access: synchronously purge the currently
+                    // expired entries — including the just-restored
+                    // original when its untouched expiry has already
+                    // passed — under the same discipline as `live()`
+                    // (extract under the lock, drop the contexts only
+                    // after releasing it, since a context drop can
+                    // re-enter the registry). This runs only on the
+                    // spawn-failure path; a successful rollback spawns
+                    // at most the one shared reaper, never a thread
+                    // per rollback.
+                    let now = Instant::now();
+                    let expired: Vec<_> = registry
+                        .entries
+                        .extract_if(|_, ctx| ctx.as_ref().is_some_and(|c| c.expires_at <= now))
+                        .collect();
+                    drop(registry);
+                    drop(expired);
+                    registry = shared.lock();
+                    registry.purge_cleared();
+                }
                 drop(registry);
                 shared.changed.notify_one();
                 // Unregister this pending rollback (and purge the
@@ -554,7 +645,15 @@ impl ScrollTable {
             registry.clear_all_seq = seq;
         } else {
             for id in ids {
-                registry.cleared.insert((*id).to_owned(), seq);
+                // Fix5 P1: only a pending rollback can ever observe
+                // this tombstone, and only for its own old id or
+                // successor. Clears of any other id — including 404s
+                // of never-published ids — leave no trace, so the map
+                // stays bounded by 2 × pending rollbacks under
+                // arbitrary unrelated clear traffic.
+                if registry.watches_pending(id) {
+                    registry.cleared.insert((*id).to_owned(), seq);
+                }
             }
         }
         // Reclaim tombstones no pending rollback can observe
@@ -595,6 +694,14 @@ impl ScrollTable {
     #[cfg(test)]
     pub(crate) fn cleared_len_for_test(&self) -> usize {
         self.shared.lock().cleared.len()
+    }
+
+    /// Test-only allocated capacity of the tombstone map: an emptied
+    /// map must return its capacity, not retain it for the registry's
+    /// lifetime.
+    #[cfg(test)]
+    pub(crate) fn cleared_capacity_for_test(&self) -> usize {
+        self.shared.lock().cleared.capacity()
     }
 
     /// Test-only snapshot of the published entries after the `live()`
@@ -1111,6 +1218,102 @@ mod tests {
                 "restored entry was never purged without another registry access"
             );
             std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Fix5 P1 (tombstone bound): while a rollback is pending, clears
+    /// of ids it does not watch — here 512 never-published ids whose
+    /// clears answer 404 — must leave no tombstone at all. A rollback
+    /// captured at seq `s` consults only its own old id and its own
+    /// successor, so the map stays bounded by twice the number of
+    /// pending rollbacks however much unrelated clear traffic arrives.
+    /// After settlement the emptied map also returns its capacity.
+    #[test]
+    fn scroll_pending_rollback_does_not_retain_unrelated_clears() {
+        use surch_types::execution::ExecutionContext;
+        let table = ScrollTable::new();
+        let old_id = table.insert(context(Duration::from_secs(60)));
+        let ctx = ExecutionContext::cancellable();
+        ctx.arm_deferred_delivery();
+        let page = table.page(&old_id).unwrap();
+        let _successor = page
+            .advance_arbitrated(1, Duration::from_secs(60), &ctx)
+            .unwrap()
+            .unwrap();
+        for i in 0..512 {
+            table.clear(&[&format!("{i:032x}")]);
+        }
+        assert_eq!(
+            table.cleared_len_for_test(),
+            0,
+            "clears of ids no pending rollback watches must leave no tombstone"
+        );
+        ctx.rollback_undelivered();
+        assert_eq!(table.cleared_len_for_test(), 0);
+        assert_eq!(
+            table.cleared_capacity_for_test(),
+            0,
+            "an emptied tombstone map must return its capacity"
+        );
+    }
+
+    /// Fix5 P2 (spawn failure): when the rollback's reaper spawn
+    /// fails, the failure must not be silently lost — the restored
+    /// original cannot stay pinned past its expiry until the next
+    /// access. The rollback degrades to a synchronous purge of the
+    /// expired entries (here the restored original, already past its
+    /// original expiry), `reaping` stays false so the next insertion
+    /// retries the spawn, and that retry succeeds.
+    #[test]
+    fn scroll_rollback_spawn_failure_purges_expired_synchronously() {
+        use surch_types::execution::ExecutionContext;
+        let table = ScrollTable::new();
+        let original = table.insert(context(Duration::from_millis(50)));
+        let ctx = ExecutionContext::cancellable();
+        ctx.arm_deferred_delivery();
+        let page = table.page(&original).unwrap();
+        page.advance_arbitrated(1, Duration::from_millis(20), &ctx)
+            .unwrap()
+            .unwrap();
+
+        // The reaper alone purges the 20ms successor and stops; the
+        // original's 50ms expiry passes too (raw lock only: `live()`
+        // would purge by itself and mask the defect).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            {
+                let registry = table.shared.lock();
+                if registry.entries.is_empty() && !registry.reaping {
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "reaper never purged the successor and stopped"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        std::thread::sleep(Duration::from_millis(60));
+
+        fail_next_reaper_spawn_for_test();
+        ctx.rollback_undelivered();
+        {
+            let registry = table.shared.lock();
+            assert!(
+                registry.entries.is_empty(),
+                "spawn failure must degrade to a synchronous purge, not leave the restored original pinned"
+            );
+            assert!(
+                !registry.reaping,
+                "a failed spawn stays retryable: the reaping flag must stay false"
+            );
+        }
+        // The failure was not lost: the next ensure retries the spawn
+        // and succeeds.
+        {
+            let mut registry = table.shared.lock();
+            assert!(Shared::ensure_reaping(&table.shared, &mut registry));
+            assert!(registry.reaping);
         }
     }
 }
