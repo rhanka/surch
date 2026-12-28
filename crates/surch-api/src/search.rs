@@ -16165,6 +16165,15 @@ fn index_terms_for_source(source: &Value, field: &str, mapping: &IndexMapping) -
     // `""` keyword term below (4th cross-review P1-2: `{"kw":{}}`
     // under a normalizer erasing `"{}"`). Unmapped objects and nulls
     // stay dropped, exactly as the indexer drops them.
+    // Lot 3 bound (ES 8.6.1 oracle 5/0/3, `.remote/es86-
+    // object-term-oracle-2712.md`): cde2252 extended the serialization
+    // to a field whose resolved mapping type IS `object`. ES indexes
+    // no term for the whole object on such a field (only its
+    // sub-fields exist), so a `term` on the field itself matches no
+    // document. The `mapped` flags below therefore exclude
+    // object-typed fields: their object values drop here exactly as
+    // in ES, while an object carried by a keyword/text field keeps
+    // the cde2252 serialization above (l1c `kw:{}` cases unchanged).
     fn scalars(value: &Value, mapped: bool, out: &mut Vec<String>) {
         match value {
             Value::String(text) => out.push(text.clone()),
@@ -16180,8 +16189,8 @@ fn index_terms_for_source(source: &Value, field: &str, mapping: &IndexMapping) -
         }
     }
     // One `_source` reading of `field`: scalars under `key` (objects
-    // serialized iff `mapped`, exactly as `scalar_values` in
-    // `state.rs`), each analysed with its own chain.
+    // serialized iff `mapped` — mapped and not object-typed, see the
+    // lot 3 bound above), each analysed with its own chain.
     fn terms_for_reading(
         source: &Value,
         key: &str,
@@ -16230,7 +16239,9 @@ fn index_terms_for_source(source: &Value, field: &str, mapping: &IndexMapping) -
         terms.extend(terms_for_reading(
             source,
             parent,
-            mapping.field(parent).is_some(),
+            mapping
+                .field(parent)
+                .is_some_and(|mapped| mapped.field_type != FieldType::Object),
             sub_mapping.field_type == FieldType::Keyword,
             &|value| sub_mapping.ignores_value(value),
             &|value| {
@@ -16250,7 +16261,9 @@ fn index_terms_for_source(source: &Value, field: &str, mapping: &IndexMapping) -
         terms.extend(terms_for_reading(
             source,
             field,
-            mapping.field(field).is_some(),
+            mapping
+                .field(field)
+                .is_some_and(|mapped| mapped.field_type != FieldType::Object),
             mapping
                 .resolve_field(field)
                 .is_some_and(|m| m.field_type == FieldType::Keyword),

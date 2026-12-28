@@ -6905,6 +6905,11 @@ impl<'a> IndexReader<'a> {
         match_all_terms: Option<bool>,
         within: Option<&[u32]>,
     ) -> Result<Vec<u32>, PostingsReadError> {
+        // Lot 3 (ES 8.6.1): a term/match on an object-typed field
+        // matches no document — never the serialized-object posting.
+        if term_field_is_object(self.mapping(), field) {
+            return Ok(Vec::new());
+        }
         let terms = self.candidate_tokens(field, value, match_all_terms.is_some());
         if terms.is_empty() {
             return Ok(Vec::new());
@@ -7805,6 +7810,20 @@ pub(crate) fn indexed_fields_for_document(
             values.into_iter().map(move |value| (name.clone(), value))
         })
         .collect()
+}
+
+/// Whether `field` resolves to a mapping of type `object` (lot 3,
+/// ES 8.6.1 oracle 5/0/3): such a field carries no index term for
+/// the whole object — only its sub-fields exist — so no
+/// term-resolution path may serve the serialized-object posting the
+/// indexer wrote (`scalar_values` below). The indexer posting
+/// stays (non-object fields keep the cde2252 alignment); every
+/// query path declines it here instead, exactly as the `_source`
+/// predicate declines it in `index_terms_for_source`.
+pub(crate) fn term_field_is_object(mapping: &IndexMapping, field: &str) -> bool {
+    mapping
+        .resolve_field(field)
+        .is_some_and(|resolved| resolved.field_type == FieldType::Object)
 }
 
 fn scalar_values(document: &Value, mapping: &IndexMapping, field: &str) -> Vec<String> {
@@ -9414,6 +9433,14 @@ impl AppState {
         let Some(data) = store.indices.get(index) else {
             return 0;
         };
+        // Lot 3 (ES 8.6.1): a conjunction holding a term on an
+        // object-typed field matches nothing.
+        if terms
+            .iter()
+            .any(|(field, _)| term_field_is_object(&data.mapping, field))
+        {
+            return 0;
+        }
         let mut matches: Option<DocBitSet> = None;
         for (field, value) in terms {
             let mut current = DocBitSet::with_len(data.next_doc_id);
@@ -9520,10 +9547,13 @@ impl AppState {
             .store
             .read()
             .expect("in-memory API state lock should not be poisoned");
-        store
-            .indices
-            .get(index)
-            .map_or_else(Vec::new, |data| data.term_hits(field, value))
+        store.indices.get(index).map_or_else(Vec::new, |data| {
+            if term_field_is_object(&data.mapping, field) {
+                Vec::new()
+            } else {
+                data.term_hits(field, value)
+            }
+        })
     }
 
     /// Optimisation #10: internal `u32` doc-ids for a term (no `String` clone).
@@ -9533,10 +9563,13 @@ impl AppState {
             .store
             .read()
             .expect("in-memory API state lock should not be poisoned");
-        store
-            .indices
-            .get(index)
-            .map_or_else(Vec::new, |data| data.term_hits_internal(field, value))
+        store.indices.get(index).map_or_else(Vec::new, |data| {
+            if term_field_is_object(&data.mapping, field) {
+                Vec::new()
+            } else {
+                data.term_hits_internal(field, value)
+            }
+        })
     }
 
     /// Checked form of [`Self::documents_for_term_internal`] for exact
@@ -9553,6 +9586,10 @@ impl AppState {
             .read()
             .expect("in-memory API state lock should not be poisoned");
         match store.indices.get(index) {
+            // Lot 3 (ES 8.6.1): an object-typed field holds no term
+            // for the whole object — the exact set is empty, never
+            // the serialized-object posting.
+            Some(data) if term_field_is_object(&data.mapping, field) => Ok(Vec::new()),
             Some(data) => data.term_hits_internal_checked(field, value),
             None => Ok(Vec::new()),
         }
@@ -9909,6 +9946,9 @@ impl AppState {
         let Some(data) = store.indices.get(index) else {
             return (Vec::new(), None);
         };
+        if term_field_is_object(&data.mapping, field) {
+            return (Vec::new(), None);
+        }
         let (expansions, computed) = match prepared {
             Some(expansions) => (expansions, false),
             None => (
@@ -10016,6 +10056,12 @@ impl AppState {
         let Some(data) = store.indices.get(index) else {
             return Ok((Vec::new(), None));
         };
+        // Lot 3 (ES 8.6.1): a fuzzy clause on an object-typed field
+        // expands over no whole-object term — exact empty set, never
+        // the serialized-object posting.
+        if term_field_is_object(&data.mapping, field) {
+            return Ok((Vec::new(), None));
+        }
         let (expansions, computed) = match prepared {
             Some(expansions) => (expansions, false),
             None => (
@@ -11787,10 +11833,13 @@ impl AppState {
             .store
             .read()
             .expect("in-memory API state lock should not be poisoned");
-        store
-            .indices
-            .get(index)
-            .map_or(0, |data| data.count_term_hits(field, value))
+        store.indices.get(index).map_or(0, |data| {
+            if term_field_is_object(&data.mapping, field) {
+                0
+            } else {
+                data.count_term_hits(field, value)
+            }
+        })
     }
 }
 
