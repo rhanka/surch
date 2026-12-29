@@ -10,7 +10,8 @@
 //   - link: every `_msearch` chunk (exactly 50 rows each; any other chunk
 //     size rejects the corpus before any request is sent) at
 //     --link-concurrency envelopes in flight; throughput = offered rows /
-//     wall time, plus per-chunk latency.
+//     wall time, plus per-chunk latency. Each envelope carries
+//     ?max_concurrent_searches=<link-concurrency> (T2, see retarget).
 // Scroll contexts opened by the scroll form are cleared right away; a
 // failed clear counts as an error.
 //
@@ -61,7 +62,18 @@ if (!url || !replayPath || !out) {
 
 const replay = JSON.parse(readFileSync(replayPath, 'utf8')) as { requests: Entry[]; generator?: unknown };
 // The corpus targets index `deces`; the campaign index may be named otherwise.
-const retarget = (path: string) => path.replace(/^\/deces\//, `/${index}/`);
+// T2 (B1 qualification, decision coordinated with matchID on 28/12): every
+// link `_msearch` carries ?max_concurrent_searches=<link-concurrency> — the
+// engine-side cap equals the offered in-flight count (1->1, 3->3, default
+// 2->2), in warm-up and measured passes alike. The `_search` path is not
+// concerned. The value actually used is journalized in the report
+// (link_max_concurrent_searches, next to link_concurrency).
+const retarget = (path: string) => {
+  const base = path.replace(/^\/deces\//, `/${index}/`);
+  if (!base.includes('/_msearch') || base.includes('max_concurrent_searches=')) return base;
+  const separator = base.includes('?') ? '&' : '?';
+  return `${base}${separator}max_concurrent_searches=${linkConcurrency}`;
+};
 const retargetLine = (line: unknown) =>
   line && typeof line === 'object' && 'index' in (line as Record<string, unknown>) ? { index } : line;
 
@@ -321,6 +333,7 @@ async function main() {
     generator: replay.generator ?? null,
     concurrency,
     link_concurrency: linkConcurrency,
+    link_max_concurrent_searches: linkConcurrency,
     rounds,
     timeout_ms: timeoutMs,
     valid,

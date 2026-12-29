@@ -30,6 +30,8 @@ function check(label, condition, detail = '') {
 }
 
 let mode = 'ok';
+// URLs observed by the stub, per family (T2 wiring assertions below).
+const seen = { msearch: [], search: [] };
 const server = createServer((req, res) => {
   const chunks = [];
   req.on('data', (c) => chunks.push(c));
@@ -44,11 +46,13 @@ const server = createServer((req, res) => {
       return send(200, { succeeded: true });
     }
     if (req.url.includes('/_msearch')) {
+      seen.msearch.push(req.url);
       const headers = body.split('\n').filter((l) => l.includes('"index"')).length;
       const hits = mode === 'linkempty' ? [] : [{ _id: 'd1' }];
       return send(200, { responses: Array.from({ length: headers }, () => ({ hits: { hits } })) });
     }
     if (req.url.includes('/_search')) {
+      seen.search.push(req.url);
       if (mode === 'http500') return send(500, { error: 'boom' });
       if (mode === 'delay') {
         const t = setTimeout(() => send(200, searchBody()), 3000);
@@ -141,6 +145,8 @@ try {
   baseUrl = `http://127.0.0.1:${server.address().port}`;
 
   mode = 'ok';
+  seen.msearch.length = 0;
+  seen.search.length = 0;
   let r = await runLoader(['--concurrency', '2', '--link-concurrency', '1', '--timeout-ms', '5000']);
   check('valid run (link-concurrency 1) exits 0', r.status === 0, `status=${r.status} stderr=${r.stderr}`);
   check('valid run reports valid/pass', r.report?.valid === true && r.report?.verdict === 'pass');
@@ -149,9 +155,18 @@ try {
   check('link offered 2 chunks / rows 100', r.report?.link.offered === 2 && r.report?.link.rows === 100 && r.report?.link.completed_rows === 100);
   check('link nonempty pages 100/100 reported separately', r.report?.link.all.nonempty_pages === 100 && r.report?.link.all.pages === 100 && r.report?.link.all.empty_pages === 0);
   check('search nonempty pages 3/3', r.report?.search.all.nonempty_pages === 3 && r.report?.search.all.pages === 3);
+  // T2: link_max_concurrent_searches journalized and actually sent (=1 here),
+  // on warm-up and measured _msearch alike; _search untouched.
+  const msearchParam = (u) => new URL(u, 'http://stub').searchParams.get('max_concurrent_searches');
+  check('report link_max_concurrent_searches === 1', r.report?.link_max_concurrent_searches === 1, JSON.stringify(r.report?.link_max_concurrent_searches));
+  check('every _msearch carried max_concurrent_searches=1', seen.msearch.length > 0 && seen.msearch.every((u) => msearchParam(u) === '1'), seen.msearch.join(','));
+  check('no _search carried max_concurrent_searches', seen.search.length > 0 && seen.search.every((u) => msearchParam(u) === null), seen.search.join(','));
 
+  seen.msearch.length = 0;
   r = await runLoader(['--concurrency', '2', '--link-concurrency', '3', '--timeout-ms', '5000']);
   check('valid run (link-concurrency 3) exits 0', r.status === 0 && r.report?.link_concurrency === 3, `status=${r.status}`);
+  check('report link_max_concurrent_searches === 3', r.report?.link_max_concurrent_searches === 3, JSON.stringify(r.report?.link_max_concurrent_searches));
+  check('every _msearch carried max_concurrent_searches=3', seen.msearch.length > 0 && seen.msearch.every((u) => msearchParam(u) === '3'), seen.msearch.join(','));
 
   mode = 'http500';
   r = await runLoader(['--concurrency', '2', '--link-concurrency', '1', '--timeout-ms', '5000']);
