@@ -7646,12 +7646,11 @@ fn run_topk_exact_bool(
                     ids.as_slice()
                 };
                 for (slot, &id) in scoring_ids.iter().enumerate() {
+                    scoring_context.set_batch_slot(&ids, slot)?;
+                    #[cfg(test)]
                     if span_key.is_some() {
-                        Stage::Scoring.at(slot)?;
-                        #[cfg(test)]
                         count_scored_document();
                     }
-                    scoring_context.set_batch_slot(&ids, slot)?;
                     #[cfg(all(test, target_os = "linux"))]
                     let sample = profile.samples(slot);
                     #[cfg(all(test, target_os = "linux"))]
