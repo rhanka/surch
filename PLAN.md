@@ -604,8 +604,9 @@ are unchanged.
 
 The [`span_first` adaptation](plan/span-first-2812.md) is in progress on
 `fix/span-first-2812`. Lots 1–3 passed local span, score, mapping and
-persistence tests and the SciFact quality comparison. The frozen
-920-query replay, Lot 4 qualification and integration are pending.
+persistence tests and the SciFact quality comparison. Lot 4 matched
+5 760/5 760 requests against the general Surch path. The frozen replay,
+Elasticsearch oracle, release latency gate and integration are pending.
 
 [MVP qualification](plan/mvp-matchid.md#december-performance-qualification)
 uses ES 8.6.1 for backend behaviour. D1 (#58, `090cabd`) checks every
