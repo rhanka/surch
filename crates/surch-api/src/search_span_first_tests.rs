@@ -176,6 +176,16 @@ fn span_topk_counts_reads_only_for_the_final_window() {
     assert!(metrics.contains("surch_span_first_reads_total{outcome=\"discarded\"} 1"));
     assert!(metrics.contains("surch_span_first_uncertain_skipped_total 6"));
 
+    let (hits, metrics) = metric(&app, &json!({"size": 2, "query": query("MARTIN")}));
+    assert_eq!(take_span_source_reads_for_test(), 2);
+    let omitted = search(
+        &app,
+        &json!({"size": 2, "query": {"match": {"anchor": "required"}}}),
+    );
+    assert_same_hits(&hits, &omitted);
+    assert!(metrics.contains("surch_span_first_requests_total{regime=\"dict_miss_noop\"} 1"));
+    assert!(!metrics.contains("surch_span_first_reads_total"));
+
     for (term, regime) in [("martin", "lazy_topk"), ("MARTIN", "dict_miss_noop")] {
         for from in [0, 50] {
             take_scorers_prepared_for_test();
