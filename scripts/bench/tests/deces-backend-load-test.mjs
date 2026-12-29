@@ -30,6 +30,8 @@ function check(label, condition, detail = '') {
 }
 
 let mode = 'ok';
+// URLs observed by the stub, per family (T2 wiring assertions below).
+const seen = { msearch: [], search: [] };
 const server = createServer((req, res) => {
   const chunks = [];
   req.on('data', (c) => chunks.push(c));
@@ -44,11 +46,13 @@ const server = createServer((req, res) => {
       return send(200, { succeeded: true });
     }
     if (req.url.includes('/_msearch')) {
+      seen.msearch.push(req.url);
       const headers = body.split('\n').filter((l) => l.includes('"index"')).length;
       const hits = mode === 'linkempty' ? [] : [{ _id: 'd1' }];
       return send(200, { responses: Array.from({ length: headers }, () => ({ hits: { hits } })) });
     }
     if (req.url.includes('/_search')) {
+      seen.search.push(req.url);
       if (mode === 'http500') return send(500, { error: 'boom' });
       if (mode === 'delay') {
         const t = setTimeout(() => send(200, searchBody()), 3000);
@@ -84,6 +88,22 @@ function corpus(linkEntries) {
       ...linkEntries.map((lines, i) => ({
         name: `bulk_link_chunk_50#${i}`,
         request: { method: 'POST', path: '/_msearch', body_ndjson: lines },
+      })),
+    ],
+    generator: { script: 'test', sets: 1, seed: 42 },
+  };
+}
+
+function corpusCustom(linkSpecs) {
+  return {
+    requests: [
+      ...[0, 1, 2].map((i) => ({
+        name: `q_name#${i}`,
+        request: { method: 'POST', path: '/deces/_search', body: { query: { match_all: {} } } },
+      })),
+      ...linkSpecs.map((spec, i) => ({
+        name: `bulk_link_chunk_50#${i}`,
+        request: { method: 'POST', path: spec.path, body_ndjson: spec.lines },
       })),
     ],
     generator: { script: 'test', sets: 1, seed: 42 },
@@ -141,6 +161,8 @@ try {
   baseUrl = `http://127.0.0.1:${server.address().port}`;
 
   mode = 'ok';
+  seen.msearch.length = 0;
+  seen.search.length = 0;
   let r = await runLoader(['--concurrency', '2', '--link-concurrency', '1', '--timeout-ms', '5000']);
   check('valid run (link-concurrency 1) exits 0', r.status === 0, `status=${r.status} stderr=${r.stderr}`);
   check('valid run reports valid/pass', r.report?.valid === true && r.report?.verdict === 'pass');
@@ -149,9 +171,66 @@ try {
   check('link offered 2 chunks / rows 100', r.report?.link.offered === 2 && r.report?.link.rows === 100 && r.report?.link.completed_rows === 100);
   check('link nonempty pages 100/100 reported separately', r.report?.link.all.nonempty_pages === 100 && r.report?.link.all.pages === 100 && r.report?.link.all.empty_pages === 0);
   check('search nonempty pages 3/3', r.report?.search.all.nonempty_pages === 3 && r.report?.search.all.pages === 3);
+  // T2: link_max_concurrent_searches journalized and actually sent (=1 here),
+  // on warm-up and measured _msearch alike; _search untouched.
+  const msearchParam = (u) => new URL(u, 'http://stub').searchParams.get('max_concurrent_searches');
+  check('report link_max_concurrent_searches === 1', r.report?.link_max_concurrent_searches === 1, JSON.stringify(r.report?.link_max_concurrent_searches));
+  check('every _msearch carried max_concurrent_searches=1', seen.msearch.length > 0 && seen.msearch.every((u) => msearchParam(u) === '1'), seen.msearch.join(','));
+  check('no _search carried max_concurrent_searches', seen.search.length > 0 && seen.search.every((u) => msearchParam(u) === null), seen.search.join(','));
 
+  seen.msearch.length = 0;
   r = await runLoader(['--concurrency', '2', '--link-concurrency', '3', '--timeout-ms', '5000']);
   check('valid run (link-concurrency 3) exits 0', r.status === 0 && r.report?.link_concurrency === 3, `status=${r.status}`);
+  check('report link_max_concurrent_searches === 3', r.report?.link_max_concurrent_searches === 3, JSON.stringify(r.report?.link_max_concurrent_searches));
+  check('every _msearch carried max_concurrent_searches=3', seen.msearch.length > 0 && seen.msearch.every((u) => msearchParam(u) === '3'), seen.msearch.join(','));
+
+  // T2 review P1-2: a contradictory pre-existing value is overwritten, not
+  // kept — with --link-concurrency 3 the stub must see exactly one key, =3,
+  // and sibling parameters survive the set.
+  const contraCorpus = join(tmp, 'load-contra.json');
+  writeFileSync(contraCorpus, JSON.stringify(corpusCustom([
+    { path: '/_msearch?max_concurrent_searches=7&foo=bar', lines: chunk50() },
+  ])));
+  seen.msearch.length = 0;
+  seen.search.length = 0;
+  r = await runLoader(['--concurrency', '2', '--link-concurrency', '3', '--timeout-ms', '5000'], contraCorpus);
+  check('contradictory corpus run (C=3) exits 0', r.status === 0, `status=${r.status} stderr=${r.stderr}`);
+  check('report announces 3 (not the corpus 7)', r.report?.link_max_concurrent_searches === 3, JSON.stringify(r.report?.link_max_concurrent_searches));
+  const allParams = (u) => new URL(u, 'http://stub').searchParams;
+  check('stub saw exactly one max_concurrent_searches=3, foo preserved',
+    seen.msearch.length > 0 && seen.msearch.every((u) => {
+      const p = allParams(u);
+      return p.getAll('max_concurrent_searches').join(',') === '3' && p.get('foo') === 'bar';
+    }), seen.msearch.join(','));
+
+  // T2 review P1-1 (negatives): terminal-segment detection — `/_msearch`
+  // appearing only inside a query value, or as a `/_msearch_extra` prefix,
+  // must not gain the parameter.
+  const negativeCorpus = join(tmp, 'load-negative.json');
+  writeFileSync(negativeCorpus, JSON.stringify(corpusCustom([
+    { path: '/_msearch_extra', lines: chunk50() },
+    { path: '/_search?x=/_msearch', lines: chunk50() },
+  ])));
+  seen.msearch.length = 0;
+  seen.search.length = 0;
+  r = await runLoader(['--concurrency', '2', '--link-concurrency', '2', '--timeout-ms', '5000'], negativeCorpus);
+  check('negative corpus run exits 0', r.status === 0, `status=${r.status} stderr=${r.stderr}`);
+  check('no parameter added to /_msearch_extra nor /_search?x=/_msearch',
+    seen.msearch.length > 0 && seen.search.length > 0
+      && [...seen.msearch, ...seen.search].every((u) => msearchParam(u) === null), seen.msearch.join(','));
+
+  // T2 review P1-1 (fragment): the parameter goes into the query BEFORE any
+  // #fragment — the fragment itself never reaches the server, so the stub
+  // receiving the parameter in its query proves the insertion point.
+  const fragmentCorpus = join(tmp, 'load-fragment.json');
+  writeFileSync(fragmentCorpus, JSON.stringify(corpusCustom([
+    { path: '/_msearch#frag', lines: chunk50() },
+  ])));
+  seen.msearch.length = 0;
+  r = await runLoader(['--concurrency', '2', '--link-concurrency', '1', '--timeout-ms', '5000'], fragmentCorpus);
+  check('fragment corpus run (C=1) exits 0', r.status === 0, `status=${r.status} stderr=${r.stderr}`);
+  check('stub received max_concurrent_searches=1 in query (before #frag)',
+    seen.msearch.length > 0 && seen.msearch.every((u) => msearchParam(u) === '1'), seen.msearch.join(','));
 
   mode = 'http500';
   r = await runLoader(['--concurrency', '2', '--link-concurrency', '1', '--timeout-ms', '5000']);
