@@ -1,8 +1,9 @@
 # Surch Global Plan
 
-Updated 2026-12-27. `main` is at
-`94f18f997838fc2d3c16c63a3b23ca685f480a4e` (PR #96 merge),
-superseding the 2026-12-27 snapshot at `9e68cdd` (PR #102 merge)
+Updated 2026-12-28. `main` is at
+`64565bdfc6fd36d57d2c3d9928a1384f0e18a6ce` (PR #118 merge),
+superseding the 2026-12-27 snapshot at `94f18f9` (PR #96 merge)
+and the earlier 2026-12-27 snapshot at `9e68cdd` (PR #102 merge)
 and the 2026-12-22 snapshot at `2cd74e6` (PR #78, M6; CI runs
 `51167844660` and `51167844703` on that SHA remain historical
 evidence). Merges since the 2026-12-22 snapshot, by track:
@@ -49,6 +50,31 @@ CPU-second, up from 1.87× in K. The owner’s read-only
 [one-hour production replay](plan/mvp-matchid.md#owner-replay)
 will compare the frozen A3 image (`30c85e8`) with `6f21b85`.
 
+On 2026-12-28 16:04 EST the GitHub history was rewritten by an
+owner-authorised atomic force-push (roots included); the full backup
+was verified (`~/archives/graphify-2812/surch.git`) and the local
+clone was converted (`convert-local`, folder work preserved, proven
+by snapshot). **All pre-rewrite SHAs cited below are archival only**
+— unreachable from the new refs, their objects live only in the
+backups; this applies in particular to `2cd74e6`, the `wp/*` SHAs in
+the Branch Index and the proof SHAs of PRs #41-#78. Since the
+2026-12-27 snapshot, the terms429/postings stack merged sequentially
+(PR #109 `a16057c` postings completion, #110 `540dd06` unified term
+guard, #111 `f9e2d4e` terms429 lots 0-1, #112 `c5cbceb` lot 2a, #113
+`af6a324` lot 3), the graphify→engram renaming phase 1 merged as
+PR #116 (`acaaab2`), the P1-2 separate fix as PR #115 (`82a76ac`) and
+bench corrections as PR #117 (`8cd3f54`, cited-SHA fixes) and #118
+(`64565bd`, `max_concurrent_searches` harness). PR #107 (O3-b.0
+instrumentation, `b403f98`) and #108 (`b694b94`) also merged on
+2026-12-27; none of #106-#118 closes a counted leaf (see the recount
+below). The current qualification image (content-equivalent to the
+pre-rewrite `a2e42c5`) is `ghcr.io/rhanka/surch@sha256:2b1c4214…`
+(commit `82a76ac19`), delivered to matchID; it supersedes the
+historical `be8d657d…` digest cited under Track D. B1 tranches
+T1/T2/T3 were delivered and cross-reviewed on both sides on
+2026-12-28; the matchID search trial was launched on the evening of
+2026-12-28 (owner order).
+
 **Remaining work** is the share of executable leaf tasks still open
 across each track in this file and the [finalisation plan](plan/finalisation.md#ordered-lots).
 The totals include completed work in collapsed sections. Following
@@ -64,7 +90,7 @@ to be broken down.
 | D | 21 | 3 | 1 / 24 | ~5% | D3 |
 | E | 38 | 1 | 1 / 39 | ~5% | E1 |
 
-Recounted on 2026-12-27 from the leaf checkboxes in the Track A-E
+Recounted on 2026-12-28 from the leaf checkboxes in the Track A-E
 sections of this file plus [finalisation.md](plan/finalisation.md):
 parent checkboxes with indented children are excluded (two each in B
 and C), as are D's historical note on the obsolete oracle run and E's
@@ -93,18 +119,22 @@ converge at Track C 2/33. Totals are unchanged (A 41, B 19,
 C 33, D 24, E 39);
 open leaves are A 2, B 1, C 2, D 1, E 1.
 
-**2026-12-27 recount check.** Re-verified against the three
-merges above (PR #103 `98ac0d5`, PR #105 `8424d1b`, PR #96
-`94f18f9`) and draft PR #107 (`29eb680`, not merged): none
-closes a counted leaf under the method above. PR #103 leaves
-the bulk-ingestion gates and A4 (per-route p95 from the
-production-hour replay, then a whole-mix ABBA gain) open;
-PR #96 leaves B1 open (matchID campaign side, open-load
-campaigns and SLO undemonstrated); PR #105 leaves D3 open
-(owner replay, signed acceptance report and cutover decision);
-C2b, C3b and E1 are untouched. The table above is therefore
-unchanged — A 2/41, B 1/19, C 2/33, D 1/24, E 1/39, each ~5%
-remaining — and this refresh changes no checkbox.
+**2026-12-28 recount check.** Re-verified by leaf count (PLAN.md
+Track A-E sections plus finalisation.md, method above) against
+merges PR #103-#118 on rewritten `main` (`64565bd`): none closes a
+counted leaf. The terms429/postings stack (#109-#113), PR #115
+(P1-2), PR #107 (O3-b.0, merged 2026-12-27) and the bench fixes
+(#117/#118) leave the bulk-ingestion gates and A4 (per-route p95
+from the production-hour replay, then a whole-mix ABBA gain) open;
+A4 still awaits those p95 and the 2026-12-28 evening search trial
+may provide them. B1 tranches T1/T2/T3 are delivered and
+cross-reviewed on both sides, but the B1 leaf stays open until the
+2026-12-28 evening search-trial results are reviewed. D3 stays
+open (owner replay, signed acceptance report and cutover decision);
+C2b, C3b and E1 are untouched. The count is unchanged — A 2/41
+(4.88%), B 1/19 (5.26%), C 2/33 (6.06%), D 1/24 (4.17%), E 1/39
+(2.56%), each rounding to ~5% remaining — and this refresh changes
+no checkbox.
 
 ## Conductor Iteration Contract
 
@@ -129,11 +159,16 @@ single-threaded status loops advanced too little per user turn.
 ## Branch Index
 
 Integration is on `main`. The long branches provide historical evidence
-for [wp/a-optim](plan/wp-a-optim.md) (`30a7b32`),
-[wp/b-test-auto](plan/wp-b-test-auto.md) (`65fc759`),
-[wp/c-ops](plan/wp-c-ops.md) (`2625edd`) and
-[wp/d-matchid](plan/wp-d-matchid.md) (`9e0e6b3`).
-[Infrastructure](plan/main-infra.md) lives on `main`.
+for [wp/a-optim](plan/wp-a-optim.md) (`30a7b32`; pre-rewrite, archival
+only, backup `~/archives/graphify-2812/surch.git`),
+[wp/b-test-auto](plan/wp-b-test-auto.md) (`65fc759`; pre-rewrite,
+archival only, backup `~/archives/graphify-2812/surch.git`),
+[wp/c-ops](plan/wp-c-ops.md) (`2625edd`; pre-rewrite, archival only,
+backup `~/archives/graphify-2812/surch.git`) and
+[wp/d-matchid](plan/wp-d-matchid.md) (`9e0e6b3`; pre-rewrite, archival
+only, backup `~/archives/graphify-2812/surch.git`).
+[Infrastructure](plan/main-infra.md) lives on `main`, unchanged by the
+2026-12-28 history rewrite.
 
 ## MVP matchID - Priority Line (2026-11-15)
 
@@ -166,12 +201,18 @@ and the CI read-lock measurement test (PR #100, `8da4914`; commit
 `694cee6`). On 2026-12-27, PR #103 merged (`98ac0d5`): F17 now
 reports an unreadable sub-field column above 2,048 matches as an
 error (`384f688`, P0) and O3-a ranks only the composite values of
-matched documents (`7feb241`). None of these merges closes an
+matched documents (`7feb241`). On 2026-12-28 the terms429/postings
+stack merged sequentially (PR #109 postings completion `a16057c`,
+PR #110 `540dd06`, PR #111 terms429 lots 0-1 `f9e2d4e`, PR #112 lot
+2a `c5cbceb`, PR #113 lot 3 `af6a324`), PR #115 merged the P1-2
+separate fix (`82a76ac`) and bench corrections PR #117 (`8cd3f54`)
+and PR #118 (`64565bd`) landed. None of these merges closes an
 acceptance gate: the bulk-ingestion gates and O3-b remain open,
-so the bulk-acceptance pointer leaf and A4 stay open, and draft
-PR #107 (O3-b.0 instrumentation, `29eb680`, not merged) closes no
-leaf. A4 awaits per-route p95 from the production-hour replay, and
-production is suspended (Track D). E1 owns open-load qualification.
+so the bulk-acceptance pointer leaf and A4 stay open, and PR #107
+(O3-b.0 instrumentation, `b403f98`, merged 2026-12-27) closes no
+leaf. A4 still awaits per-route p95 from the production-hour
+replay; the 2026-12-28 evening search trial may provide them.
+Production is suspended (Track D). E1 owns open-load qualification.
 
 - [x] PR #41 (`f4451bd`) merged Lots 5c/5d. Term-at-a-time fuzzy scoring
   cut mean CPU 26% on kiri with 920/920 parity. It supersedes #39.
@@ -355,9 +396,10 @@ measurement requirements for historical claims.
 
 ## Track B - Test Automation / Perf Reporting
 
-B0 reconciles the branch plans and the release queue. B1 remains open
-because closed-loop throughput and serial CSV batches cannot establish
-production capacity or concurrent CPU efficiency. The benchmark lane owns
+B0 reconciles the branch plans and the release queue. B1 T1/T2/T3 delivered
+and cross-reviewed 2026-12-28 (fail-closed reporting + instrumented
+envelope windows + concurrency param wiring, both repos) ; leaf closes
+on the 2026-12-28 evening search-trial results. The benchmark lane owns
 the reproducible report and explicit SLO verdict.
 The local 28.9 M document bench volume was deleted on 2026-12-18 at
 the disk threshold. Parity gates now rely on `es-oracle` and the matchID VM.
@@ -367,10 +409,11 @@ PR #80 (`65a946d`) and the proto-final assembly tool merged in PR #93
 (`727db9d`). On 2026-12-27, its proto-final consumer fixup PR #96
 merged (`94f18f9`, head `ce0e27c`): same-requires multiset page
 comparison, an unclosed chronology making the whole run INVALID, and
-search memory counted from engine start to stop. B1 stays open: the
-matchID campaign side and the open-load replay campaigns are not
-merged or run by these harnesses, so open load and the SLO remain
-undemonstrated.
+search memory counted from engine start to stop. B1 stays open until
+the 2026-12-28 evening search-trial results are reviewed: tranches
+T1/T2/T3 are delivered and cross-reviewed on both sides, but the
+open-load campaigns and the SLO remain undemonstrated until that
+trial.
 
 - [x] PR #52 (`b326c37`) dropped the flaky wall-clock assertion in the
   reopened disk scoring test and corrected PR #41 status.
@@ -451,7 +494,13 @@ The owner must replace the `surch.pub` placeholder and configure the CI
 signing secret before the first signed release. C3 recovery code merged
 in #61 (`32d9ebe`). The matchID VM drill still needs full-scale S3 size,
 restore to first query, restart, 30×500 ingest vs ES and rollback within
-five minutes on the frozen release.
+five minutes on the frozen release. History rewritten 2026-12-28
+(atomic force-push, verified backup `~/archives/graphify-2812/surch.git`,
+local clone converted); current qualification image
+`ghcr.io/rhanka/surch@sha256:2b1c4214…` (commit `82a76ac19`) on
+rewritten `main`, superseding the historical `be8d657d…` digest.
+C2b (owner signing key/secret) and C3b (full-scale machine drill)
+are unchanged.
 
 - [x] [ES7 writes](plan/es7-write-compat.md) merged as #43 (`cbbee40`)
   and #44 (`5e240ce`), including conditional writes and persisted
@@ -566,9 +615,16 @@ On 2026-12-27, PR #105 merged (`8424d1b`, head `ac10645`): the Q748
 restart-stability job, its negative proof (`ac10645`) and the spec in
 `spec/Q748_SCORE_STABILITY.md` are now in CI on `main`. D3
 unchanged-backend acceptance is unchanged and remains open.
-matchID received the [frozen digest](plan/mvp-matchid.md#owner-replay).
-The replay awaits matchID PR #155 and the production capture. The image
-predates A3b, which covers writes outside the replay.
+matchID received the [frozen digest](plan/mvp-matchid.md#owner-replay),
+now superseded by the current qualification image
+`ghcr.io/rhanka/surch@sha256:2b1c4214…` (commit `82a76ac19`, includes
+A3b) delivered to matchID. The replay awaits matchID PR #155 and the
+production capture; the 2026-12-28 evening search trial is underway.
+Rented dataprep (2026-12-27/28): 57,709.8 docs/s against the ES
+reference 42,500 docs/s, expected documents exact; the formal FAIL
+is the designed deduplication delta (159,812 documents), and
+destruction is proven (2026-12-28 13:47:19Z, 46 min, 0.92 EUR HT).
+D3 unchanged-backend acceptance remains open.
 The [older Phase 4 queue](plan/wp-d-matchid-phase4.md) is historical.
 
 **Monthly run, 2026-12-22.** Two paid attempts failed before Surch ever
@@ -670,7 +726,7 @@ is postponed to 2026-12-23 after 11:00 EST.
 
 ## Track E - Infra K8s / poc-k8s
 
-`ci-k8s` retired on 2026-11-16. The GitHub runner hosts `es-oracle`,
+`ci-k8s` / poc-k8s retired on 2026-11-16. The GitHub runner hosts `es-oracle`,
 and the matchID session carries heavy benchmarks on the VM bench.
 Kapsule serves matchID production. The [infra plan](plan/main-infra.md)
 records the VM diagnostics and preserves historical Kubernetes evidence.

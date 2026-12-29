@@ -60,6 +60,9 @@ review verdicts, passing `es-oracle` checks and local measurements.
   open load and measure CPU once per concurrent window. Replay backend
   chunks of 50 at one and three envelopes in flight. Report nonempty pages
   separately from accepted CSV rows after `processStream.ts` lines 249–291.
+  Update 2026-12-28: tranches T1/T2/T3 livrees et relues 2026-12-28,
+  cloture sur resultats d'essai (checkbox stays unchecked until the
+  2026-12-28 evening search-trial results are reviewed).
 - [x] **D1 — Close oracle exclusions.** #4 APIServer, `crates/surch-demo/src/bin/b1_oracle.rs`
   lines 636–646, `tests/matchid_compat/` and `.github/workflows/es-oracle.yml`.
   PR #58 (`090cabd`) merged with Muse GO and green `es-oracle`. The
