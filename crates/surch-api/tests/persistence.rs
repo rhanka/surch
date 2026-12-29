@@ -23,6 +23,7 @@ use axum::{
 };
 use serde_json::{json, Value};
 use surch_api::{app_router_with_state, state::AppState, AppRouterState};
+use surch_index::mapping::IndexMapping;
 use tower::ServiceExt;
 
 const MAPPING_V2: &str = include_str!("../../../tests/matchid_compat/deces/mapping_v2.json");
@@ -1039,6 +1040,12 @@ fn future_meta_refuses_downgrade_before_collecting_unknown_files() {
     let root = TestDir::new("downgrade");
     {
         let (_, app) = open(root.path());
+        // Write the newest supported META layout before forging a future version.
+        let mapping = IndexMapping::from_properties_value(&json!({
+            "name": {"type": "text", "index_options": "freqs"}
+        }))
+        .unwrap();
+        app.create_index("deces", Some(mapping), json!({}), Default::default());
         app.index_document("deces", "1", json!({"name":"old"}));
         app.refresh_index("deces").unwrap();
     }
