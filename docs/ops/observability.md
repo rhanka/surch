@@ -336,6 +336,18 @@ Switch ON, per request:
 Work pushed to another thread is not attributed: a search that fans out is
 timed on the thread that flushes the request.
 
+### 4.7 Span-first ranking
+
+These metrics are collected for searches that execute a `span_first` clause,
+independently of `SURCH_PHASE_METRICS`.
+
+| Metric | Recorded for |
+| --- | --- |
+| `surch_span_first_requests_total{regime}` | One per search or `_msearch` item. `dict_miss_noop` means the term is absent from the dictionary under the ranking reader. `lazy_topk` means the reader found the term and the query qualified for bounded ranking. `general_fallback` covers other shapes. |
+| `surch_span_first_reads_total{outcome}` | Sources read to resolve a score bound. `window_hit` counts the sources reused for hits in the returned window. `discarded` counts the sources read for candidates outside that window, including hits skipped by `from`. |
+| `surch_span_first_uncertain_skipped_total` | Candidates whose score bounds differed and whose source was skipped when ranking stopped. |
+| `surch_span_first_discarded_reads` | One observation per completed `lazy_topk` search with `size > 0`. |
+
 ## 5. RSS sampling (offline benches only)
 
 `scripts/bench/rss-sample.sh` polls `pidstat` and emits a JSON envelope

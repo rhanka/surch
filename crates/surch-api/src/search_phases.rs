@@ -58,6 +58,40 @@ use std::time::Instant;
 
 use surch_index::postings::PostingsDecodeTiming;
 
+pub(crate) enum SpanFirstRegime {
+    GeneralFallback,
+    DictMissNoop,
+    LazyTopk { reads: Option<SpanFirstReads> },
+}
+
+pub(crate) struct SpanFirstReads {
+    pub window_hits: usize,
+    pub discarded: usize,
+    pub skipped: usize,
+}
+
+pub(crate) struct SpanFirstMetrics(pub SpanFirstRegime);
+
+impl Drop for SpanFirstMetrics {
+    fn drop(&mut self) {
+        let regime = match &self.0 {
+            SpanFirstRegime::GeneralFallback => "general_fallback",
+            SpanFirstRegime::DictMissNoop => "dict_miss_noop",
+            SpanFirstRegime::LazyTopk { .. } => "lazy_topk",
+        };
+        metrics::counter!("surch_span_first_requests_total", "regime" => regime).increment(1);
+        if let SpanFirstRegime::LazyTopk { reads: Some(reads) } = &self.0 {
+            metrics::counter!("surch_span_first_reads_total", "outcome" => "window_hit")
+                .increment(reads.window_hits as u64);
+            metrics::counter!("surch_span_first_reads_total", "outcome" => "discarded")
+                .increment(reads.discarded as u64);
+            metrics::counter!("surch_span_first_uncertain_skipped_total")
+                .increment(reads.skipped as u64);
+            metrics::histogram!("surch_span_first_discarded_reads").record(reads.discarded as f64);
+        }
+    }
+}
+
 /// Number of [`SearchPath`] variants: the per-path phase arrays are keyed by
 /// [`SearchPath::index`].
 pub(crate) const PATH_COUNT: usize = 10;

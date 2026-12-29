@@ -2030,6 +2030,16 @@ fn parse_source_blob(blob: &SourceBlob, store: &SourceStore) -> Value {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static SPAN_SOURCE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_span_source_reads_for_test() -> usize {
+    SPAN_SOURCE_READS.replace(0)
+}
+
 /// Variante benchmark-only de [`parse_source_blob`]. Elle garde les mesures
 /// dans une valeur locale retournable par un worker Rayon; aucune metrique ni
 /// synchronisation n'est executee par hit.
@@ -7035,6 +7045,34 @@ impl<'a> IndexReader<'a> {
             internal_ids,
             !self.bounded_search && source_fetch_parallel_enabled(),
         )
+    }
+
+    pub(crate) fn is_live_document(&self, doc_id: u32) -> bool {
+        self.data.is_live_document(doc_id)
+    }
+
+    pub(crate) fn span_source(&self, doc_id: u32) -> Option<Arc<Value>> {
+        #[cfg(test)]
+        SPAN_SOURCE_READS.with(|reads| reads.set(reads.get() + 1));
+        let blob = self.data.blob_for_doc_id(doc_id)?;
+        // The existing stored-field decoder panics on corrupt storage. Contain
+        // the failure here so the search can return a shard error.
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Arc::new(parse_source_blob(&blob, &self.data.source_store))
+        }))
+        .ok()
+    }
+
+    pub(crate) fn document_with_source(
+        &self,
+        doc_id: u32,
+        source: Arc<Value>,
+    ) -> Option<StoredDocument> {
+        Some(StoredDocument {
+            index: self.index.to_owned(),
+            id: self.data.uid_for_doc_id(doc_id)?.to_string(),
+            source,
+        })
     }
 
     /// Map public ids to internal doc ids through the shared guard.

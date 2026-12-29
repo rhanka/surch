@@ -17,8 +17,11 @@ span restent hors périmètre.
   `cargo check -p surch-api --locked` a réussi le 29 décembre.
 - [x] Lots 1 et 2, réunis dans un commit local. Vérifier le DSL, le mapping,
   la persistance, le score et l’enveloppe `_msearch` en mémoire et sur disque.
-- [ ] Lot 3. Mettre en œuvre la voie a et les compteurs. Vérifier la parité
-  bit à bit avec la voie c, la concurrence, le rejeu 920/920 et SciFact.
+- [x] Lot 3. Mettre en œuvre la voie a et les compteurs. Vérifier la parité
+  bit à bit avec la voie c, la concurrence et SciFact.
+- [ ] Lot 3. Rejouer les 920 requêtes sur le corpus matchID figé. La copie
+  locale du volume kiri a été supprimée le 18 décembre. Cette porte reste
+  ouverte pour la qualification sur VM.
 - [ ] Lot 4. Exécuter l’oracle ES avec le corpus INSEE local, les deux casses,
   les formes N et D et la variante de mapping `deaths.yml`. Publier les
   mesures de latence et de RSS par forme et par taille.
@@ -57,3 +60,16 @@ et 5/5 avec `SURCH_POSTINGS_DISK=1`, dont la garde sans parcours complet
 sur les deux stockages. Persistance 7/7, mapping 29/29, score L7 14/14,
 parité avec le score figé 1/1 (1 200 comparaisons). Les cas d’oracle
 restants attendent une image ES locale, absente de `docker images`.
+
+Lot 3 : 12/12 tests span par mode de postings. La suite couvre 120
+comparaisons voie a/voie c, rang et bits f32 inclus. Elle vérifie le
+départage des égalités, les lectures réutilisées et la publication
+concurrente. La voie a décline si l’analyse peut produire plusieurs
+occurrences de même terme en première position.
+
+Le Clippy workspace strict signale deux lints présents sur `origin/main`.
+La même commande passe avec `-A clippy::unnecessary_unwrap -A
+clippy::useless_conversion`. SciFact traite 300/300 requêtes sur l’image
+`sha-64565bd` et la branche, avec `NDCG@10 = 0,6537`, `Recall@10 =
+0,8033` et zéro page vide des deux côtés. Les mesures d’ingestion entre
+l’image de référence et le binaire de développement sont indicatives.
