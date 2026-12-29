@@ -67,12 +67,23 @@ const replay = JSON.parse(readFileSync(replayPath, 'utf8')) as { requests: Entry
 // engine-side cap equals the offered in-flight count (1->1, 3->3, default
 // 2->2), in warm-up and measured passes alike. The `_search` path is not
 // concerned. The value actually used is journalized in the report
-// (link_max_concurrent_searches, next to link_concurrency).
+// (link_max_concurrent_searches, next to link_concurrency). Detection keys
+// on the terminal pathname segment (…/_msearch): a `/_msearch` substring in
+// a query value or a `/_msearch_extra` path never matches. The parameter is
+// set with URLSearchParams.set — exact key, unique, always equal to
+// linkConcurrency, other parameters preserved — and inserted into the query
+// before any `#fragment`, so it actually reaches the server.
 const retarget = (path: string) => {
   const base = path.replace(/^\/deces\//, `/${index}/`);
-  if (!base.includes('/_msearch') || base.includes('max_concurrent_searches=')) return base;
-  const separator = base.includes('?') ? '&' : '?';
-  return `${base}${separator}max_concurrent_searches=${linkConcurrency}`;
+  const hashAt = base.indexOf('#');
+  const fragment = hashAt >= 0 ? base.slice(hashAt) : '';
+  const beforeFragment = hashAt >= 0 ? base.slice(0, hashAt) : base;
+  const queryAt = beforeFragment.indexOf('?');
+  const pathname = queryAt >= 0 ? beforeFragment.slice(0, queryAt) : beforeFragment;
+  if (!pathname.endsWith('/_msearch')) return base;
+  const params = new URLSearchParams(queryAt >= 0 ? beforeFragment.slice(queryAt + 1) : '');
+  params.set('max_concurrent_searches', String(linkConcurrency));
+  return `${pathname}?${params.toString()}${fragment}`;
 };
 const retargetLine = (line: unknown) =>
   line && typeof line === 'object' && 'index' in (line as Record<string, unknown>) ? { index } : line;

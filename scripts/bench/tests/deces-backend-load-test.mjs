@@ -94,6 +94,22 @@ function corpus(linkEntries) {
   };
 }
 
+function corpusCustom(linkSpecs) {
+  return {
+    requests: [
+      ...[0, 1, 2].map((i) => ({
+        name: `q_name#${i}`,
+        request: { method: 'POST', path: '/deces/_search', body: { query: { match_all: {} } } },
+      })),
+      ...linkSpecs.map((spec, i) => ({
+        name: `bulk_link_chunk_50#${i}`,
+        request: { method: 'POST', path: spec.path, body_ndjson: spec.lines },
+      })),
+    ],
+    generator: { script: 'test', sets: 1, seed: 42 },
+  };
+}
+
 const goodCorpus = join(tmp, 'load.json');
 writeFileSync(goodCorpus, JSON.stringify(corpus([chunk50(), chunk50()])));
 const badCorpus = join(tmp, 'load-bad.json');
@@ -167,6 +183,54 @@ try {
   check('valid run (link-concurrency 3) exits 0', r.status === 0 && r.report?.link_concurrency === 3, `status=${r.status}`);
   check('report link_max_concurrent_searches === 3', r.report?.link_max_concurrent_searches === 3, JSON.stringify(r.report?.link_max_concurrent_searches));
   check('every _msearch carried max_concurrent_searches=3', seen.msearch.length > 0 && seen.msearch.every((u) => msearchParam(u) === '3'), seen.msearch.join(','));
+
+  // T2 review P1-2: a contradictory pre-existing value is overwritten, not
+  // kept — with --link-concurrency 3 the stub must see exactly one key, =3,
+  // and sibling parameters survive the set.
+  const contraCorpus = join(tmp, 'load-contra.json');
+  writeFileSync(contraCorpus, JSON.stringify(corpusCustom([
+    { path: '/_msearch?max_concurrent_searches=7&foo=bar', lines: chunk50() },
+  ])));
+  seen.msearch.length = 0;
+  seen.search.length = 0;
+  r = await runLoader(['--concurrency', '2', '--link-concurrency', '3', '--timeout-ms', '5000'], contraCorpus);
+  check('contradictory corpus run (C=3) exits 0', r.status === 0, `status=${r.status} stderr=${r.stderr}`);
+  check('report announces 3 (not the corpus 7)', r.report?.link_max_concurrent_searches === 3, JSON.stringify(r.report?.link_max_concurrent_searches));
+  const allParams = (u) => new URL(u, 'http://stub').searchParams;
+  check('stub saw exactly one max_concurrent_searches=3, foo preserved',
+    seen.msearch.length > 0 && seen.msearch.every((u) => {
+      const p = allParams(u);
+      return p.getAll('max_concurrent_searches').join(',') === '3' && p.get('foo') === 'bar';
+    }), seen.msearch.join(','));
+
+  // T2 review P1-1 (negatives): terminal-segment detection — `/_msearch`
+  // appearing only inside a query value, or as a `/_msearch_extra` prefix,
+  // must not gain the parameter.
+  const negativeCorpus = join(tmp, 'load-negative.json');
+  writeFileSync(negativeCorpus, JSON.stringify(corpusCustom([
+    { path: '/_msearch_extra', lines: chunk50() },
+    { path: '/_search?x=/_msearch', lines: chunk50() },
+  ])));
+  seen.msearch.length = 0;
+  seen.search.length = 0;
+  r = await runLoader(['--concurrency', '2', '--link-concurrency', '2', '--timeout-ms', '5000'], negativeCorpus);
+  check('negative corpus run exits 0', r.status === 0, `status=${r.status} stderr=${r.stderr}`);
+  check('no parameter added to /_msearch_extra nor /_search?x=/_msearch',
+    seen.msearch.length > 0 && seen.search.length > 0
+      && [...seen.msearch, ...seen.search].every((u) => msearchParam(u) === null), seen.msearch.join(','));
+
+  // T2 review P1-1 (fragment): the parameter goes into the query BEFORE any
+  // #fragment — the fragment itself never reaches the server, so the stub
+  // receiving the parameter in its query proves the insertion point.
+  const fragmentCorpus = join(tmp, 'load-fragment.json');
+  writeFileSync(fragmentCorpus, JSON.stringify(corpusCustom([
+    { path: '/_msearch#frag', lines: chunk50() },
+  ])));
+  seen.msearch.length = 0;
+  r = await runLoader(['--concurrency', '2', '--link-concurrency', '1', '--timeout-ms', '5000'], fragmentCorpus);
+  check('fragment corpus run (C=1) exits 0', r.status === 0, `status=${r.status} stderr=${r.stderr}`);
+  check('stub received max_concurrent_searches=1 in query (before #frag)',
+    seen.msearch.length > 0 && seen.msearch.every((u) => msearchParam(u) === '1'), seen.msearch.join(','));
 
   mode = 'http500';
   r = await runLoader(['--concurrency', '2', '--link-concurrency', '1', '--timeout-ms', '5000']);
