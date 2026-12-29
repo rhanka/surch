@@ -2030,6 +2030,16 @@ fn parse_source_blob(blob: &SourceBlob, store: &SourceStore) -> Value {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static SPAN_SOURCE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_span_source_reads_for_test() -> usize {
+    SPAN_SOURCE_READS.replace(0)
+}
+
 /// Variante benchmark-only de [`parse_source_blob`]. Elle garde les mesures
 /// dans une valeur locale retournable par un worker Rayon; aucune metrique ni
 /// synchronisation n'est executee par hit.
@@ -2105,7 +2115,7 @@ pub(crate) use refresh_policy::{AwaitedWrites, RefreshPolicy, REFRESH_INTERVAL};
 use crate::persist::{
     get_json, get_mapping, put_json, put_mapping, DataDir, IndexManifest, IndexPersistState,
     FORMAT_VERSION, IDMAP_KIND, MANIFEST_NAME, META_FORMAT_VERSION, META_FORMAT_VERSION_V2,
-    META_FORMAT_VERSION_V3, META_FORMAT_VERSION_V4, META_KIND, SOURCE_NAME,
+    META_FORMAT_VERSION_V3, META_FORMAT_VERSION_V4, META_FORMAT_VERSION_V6, META_KIND, SOURCE_NAME,
 };
 use crate::scroll::ScrollTable;
 use crate::stats::{
@@ -6909,6 +6919,15 @@ impl<'a> IndexReader<'a> {
         }
     }
 
+    pub(crate) fn restricted_term_ids(
+        &self,
+        field: &str,
+        term: &str,
+        within: Option<&[u32]>,
+    ) -> Result<Vec<u32>, PostingsReadError> {
+        self.data.restricted_term_ids(field, term, within)
+    }
+
     pub(crate) fn candidate_term_cost(
         &self,
         field: &str,
@@ -7026,6 +7045,34 @@ impl<'a> IndexReader<'a> {
             internal_ids,
             !self.bounded_search && source_fetch_parallel_enabled(),
         )
+    }
+
+    pub(crate) fn is_live_document(&self, doc_id: u32) -> bool {
+        self.data.is_live_document(doc_id)
+    }
+
+    pub(crate) fn span_source(&self, doc_id: u32) -> Option<Arc<Value>> {
+        #[cfg(test)]
+        SPAN_SOURCE_READS.with(|reads| reads.set(reads.get() + 1));
+        let blob = self.data.blob_for_doc_id(doc_id)?;
+        // The existing stored-field decoder panics on corrupt storage. Contain
+        // the failure here so the search can return a shard error.
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Arc::new(parse_source_blob(&blob, &self.data.source_store))
+        }))
+        .ok()
+    }
+
+    pub(crate) fn document_with_source(
+        &self,
+        doc_id: u32,
+        source: Arc<Value>,
+    ) -> Option<StoredDocument> {
+        Some(StoredDocument {
+            index: self.index.to_owned(),
+            id: self.data.uid_for_doc_id(doc_id)?.to_string(),
+            source,
+        })
     }
 
     /// Map public ids to internal doc ids through the shared guard.
@@ -7856,7 +7903,7 @@ pub(crate) fn term_field_is_object(mapping: &IndexMapping, field: &str) -> bool 
         .is_some_and(|resolved| resolved.field_type == FieldType::Object)
 }
 
-fn scalar_values(document: &Value, mapping: &IndexMapping, field: &str) -> Vec<String> {
+pub(crate) fn scalar_values(document: &Value, mapping: &IndexMapping, field: &str) -> Vec<String> {
     match document {
         Value::String(value) => vec![value.clone()],
         Value::Number(value) => vec![value.to_string()],
@@ -11992,11 +12039,14 @@ impl InMemoryIndex {
         // file still opens with unknown kinds. Format 4 adds the field
         // `ignore_above`. Format 5 adds the write sequence and versions.
         let (mut meta, meta_version) =
-            match open_framed_file(dir, &manifest.meta, META_KIND, META_FORMAT_VERSION) {
+            match open_framed_file(dir, &manifest.meta, META_KIND, META_FORMAT_VERSION_V6) {
                 Err(PersistError::VersionMismatch { found, .. })
                     if matches!(
                         found,
-                        META_FORMAT_VERSION_V4 | META_FORMAT_VERSION_V3 | META_FORMAT_VERSION_V2
+                        META_FORMAT_VERSION
+                            | META_FORMAT_VERSION_V4
+                            | META_FORMAT_VERSION_V3
+                            | META_FORMAT_VERSION_V2
                     ) =>
                 {
                     (
@@ -12004,7 +12054,7 @@ impl InMemoryIndex {
                         found,
                     )
                 }
-                other => (other?, META_FORMAT_VERSION),
+                other => (other?, META_FORMAT_VERSION_V6),
             };
         let has_kinds = meta_version >= META_FORMAT_VERSION_V3;
         let mapping = get_mapping(&mut meta, meta_version)?;

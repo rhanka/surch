@@ -81,6 +81,14 @@ fn posting_candidates(
     // — tens of thousands per clause per query on common name terms, the deces
     // 87 ms residual). Public ids are resolved only for the final top-K window.
     match query {
+        SearchQuery::SpanTerm { .. } | SearchQuery::SpanFirst { .. } => Ok(
+            super::posting_candidates_inner(ctx, query, within_ids())?.map(|candidates| {
+                Candidates {
+                    ids: candidates.ids.into_iter().collect(),
+                    exact: candidates.exact,
+                }
+            }),
+        ),
         SearchQuery::Term { field, value } => Ok(Some(Candidates::exact(restrict(
             state
                 .documents_for_term_internal_checked(index, field, value)

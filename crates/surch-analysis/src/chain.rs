@@ -7,8 +7,8 @@ use std::collections::BTreeSet;
 use crate::char_filter::{OffsetCorrection, PatternReplaceCharFilter};
 use crate::standard::StandardTokenizer;
 use crate::{
-    asciifold_string, java_lowercase, java_uppercase, Analyzer, KeywordAnalyzer, SimpleAnalyzer,
-    Token, WhitespaceAnalyzer, ENGLISH_STOP_WORDS,
+    asciifold_string, filter_stopped_tokens, java_lowercase, java_uppercase, Analyzer,
+    KeywordAnalyzer, SimpleAnalyzer, Token, WhitespaceAnalyzer, ENGLISH_STOP_WORDS,
 };
 
 /// A character filter of a chain.
@@ -222,7 +222,7 @@ impl TokenFilter {
         }
     }
 
-    fn apply(&self, tokens: Vec<Token>) -> Vec<Token> {
+    fn apply(&self, tokens: Vec<Token>, final_position_increment: &mut u32) -> Vec<Token> {
         match self {
             Self::Lowercase => map_terms(tokens, java_lowercase),
             Self::Uppercase => map_terms(tokens, java_uppercase),
@@ -252,23 +252,15 @@ impl TokenFilter {
                 out
             }
             Self::Stop { words, ignore_case } => {
-                let mut out = Vec::with_capacity(tokens.len());
-                let mut skipped = 0;
-                for mut token in tokens {
-                    let probe = if *ignore_case {
-                        java_lowercase(&token.term)
+                let (tokens, skipped) = filter_stopped_tokens(tokens, |term| {
+                    if *ignore_case {
+                        words.contains(&java_lowercase(term))
                     } else {
-                        token.term.clone()
-                    };
-                    if words.contains(&probe) {
-                        skipped += token.position_increment;
-                    } else {
-                        token.position_increment += skipped;
-                        skipped = 0;
-                        out.push(token);
+                        words.contains(term)
                     }
-                }
-                out
+                });
+                *final_position_increment += skipped;
+                tokens
             }
         }
     }
@@ -317,10 +309,9 @@ impl CustomAnalyzer {
             filters,
         )
     }
-}
 
-impl Analyzer for CustomAnalyzer {
-    fn token_stream(&self, text: &str) -> Vec<Token> {
+    /// Tokens and the positions skipped after the last emitted token.
+    pub fn tokens_with_final_position_increment(&self, text: &str) -> (Vec<Token>, u32) {
         let mut corrections: Vec<OffsetCorrection> = Vec::with_capacity(self.char_filters.len());
         let mut filtered: Option<String> = None;
         for char_filter in &self.char_filters {
@@ -337,10 +328,17 @@ impl Analyzer for CustomAnalyzer {
                 }
             }
         }
+        let mut final_position_increment = 0;
         for filter in &self.filters {
-            tokens = filter.apply(tokens);
+            tokens = filter.apply(tokens, &mut final_position_increment);
         }
-        tokens
+        (tokens, final_position_increment)
+    }
+}
+
+impl Analyzer for CustomAnalyzer {
+    fn token_stream(&self, text: &str) -> Vec<Token> {
+        self.tokens_with_final_position_increment(text).0
     }
 }
 

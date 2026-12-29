@@ -302,6 +302,17 @@ pub enum SearchQuery {
         field: String,
         value: String,
     },
+    SpanTerm {
+        field: String,
+        value: String,
+        boost: f64,
+    },
+    SpanFirst {
+        field: String,
+        value: String,
+        end: u32,
+        boost: f64,
+    },
     /// Compound `bool` query carrying every clause-bucket used by
     /// matchID's deces-backend (`must` + `filter` + `should`) plus
     /// `minimum_should_match` and a clause-level multiplicative `boost`.
@@ -1509,6 +1520,28 @@ fn posting_candidates_inner(
     // — tens of thousands per clause per query on common name terms, the deces
     // 87 ms residual). Public ids are resolved only for the final top-K window.
     match query {
+        SearchQuery::SpanFirst { end: 0, .. } => Ok(Some(Candidates::exact(Vec::new()))),
+        SearchQuery::SpanTerm { field, value, .. }
+        | SearchQuery::SpanFirst { field, value, .. } => {
+            let ids = state
+                .with_search_reader(index, |reader| {
+                    reader.map_or_else(
+                        || Ok(Vec::new()),
+                        |reader| {
+                            if crate::state::term_field_is_object(reader.mapping(), field) {
+                                return Ok(Vec::new());
+                            }
+                            let term = reader.mapping().span_term_lookup_value(field, value);
+                            reader.restricted_term_ids(field, &term, within)
+                        },
+                    )
+                })
+                .map_err(|error| term_read_error(index, field, value, error))?;
+            Ok(Some(Candidates {
+                exact: ids.is_empty() || matches!(query, SearchQuery::SpanTerm { .. }),
+                ids,
+            }))
+        }
         SearchQuery::Term { field, value } => {
             let ids = candidate_term_hits(ctx, field, value, None, within)?;
             Ok(Some(Candidates::exact(ids)))
@@ -1863,6 +1896,7 @@ fn orderable_postings_leaf<'a>(
 ) -> Option<&'a SearchQuery> {
     match query {
         SearchQuery::Term { .. }
+        | SearchQuery::SpanTerm { .. }
         | SearchQuery::Match { .. }
         | SearchQuery::Fuzzy {
             operator: MatchOperator::Or,
@@ -1911,6 +1945,10 @@ fn estimate_clause_cost(
         Some(cost.unwrap_or(0))
     };
     match query {
+        SearchQuery::SpanTerm { field, value, .. } => {
+            let term = reader.mapping().span_term_lookup_value(field, value);
+            reader.candidate_term_cost(field, &term).ok()
+        }
         SearchQuery::Term { field, value } => estimate_terms(field, value, None),
         SearchQuery::Match {
             field,
@@ -3143,6 +3181,10 @@ mod l1b_build_request_guard_tests;
 mod l7_score_tests;
 
 #[cfg(test)]
+#[path = "search_span_first_tests.rs"]
+mod span_first_tests;
+
+#[cfg(test)]
 #[path = "search_timeout_tests.rs"]
 mod timeout_tests;
 
@@ -3309,6 +3351,27 @@ mod l1_fuzzy_full_scan_guard_tests {
     }
 
     #[test]
+    fn span_shapes_never_take_the_full_scan() {
+        for disk in [false, true] {
+            let (state, index) = fixture(disk);
+            let term = json!({"span_term": {"nom": "martin"}});
+            for clause in [
+                term.clone(),
+                json!({"span_first": {"match": term, "end": 1}}),
+            ] {
+                for query in [
+                    clause.clone(),
+                    json!({"bool": {"must": clause.clone()}}),
+                    json!({"bool": {"filter": clause.clone()}}),
+                    json!({"bool": {"should": clause, "minimum_should_match": 1}}),
+                ] {
+                    assert_eq!(run(&state, &index, json!({"query": query})), (0, 1));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_counter_sees_a_shape_that_still_full_scans() {
         let (state, index) = fixture(false);
         let body = json!({"query": {"wildcard": {"nom": "dup*"}}, "track_total_hits": true});
@@ -3351,6 +3414,8 @@ mod p2_erreur_tardive_tests {
             &request,
             true,
             std::time::Instant::now(),
+            &[],
+            None,
         )
         .expect("aucune erreur de lecture")
         .expect("le chemin générique doit reprendre la requête");
@@ -3894,15 +3959,163 @@ impl Drop for SearchPhaseTimer {
 // `crate::search`.
 pub(crate) use crate::search_phases::{FallbackReason, SearchPath};
 
-use crate::search_phases::{refuse, Phase, PhaseTimer};
+use crate::search_phases::{
+    refuse, Phase, PhaseTimer, SpanFirstMetrics, SpanFirstReads, SpanFirstRegime,
+};
 
 use crate::search_phases;
+
+fn collect_spans<'a>(
+    query: &'a SearchQuery,
+    allowed: bool,
+    spans: &mut Vec<(&'a SearchQuery, bool)>,
+) {
+    match query {
+        SearchQuery::SpanTerm { .. } | SearchQuery::SpanFirst { .. } => {
+            spans.push((query, allowed))
+        }
+        SearchQuery::Bool {
+            must,
+            filter,
+            should,
+            must_not,
+            ..
+        } => {
+            for clause in must.iter().chain(filter).chain(should) {
+                collect_spans(clause, allowed, spans);
+            }
+            for clause in must_not {
+                collect_spans(clause, false, spans);
+            }
+        }
+        SearchQuery::FunctionScore {
+            inner, functions, ..
+        } => {
+            collect_spans(inner, allowed && functions.is_empty(), spans);
+            for filter in functions.iter().filter_map(|clause| clause.filter.as_ref()) {
+                collect_spans(filter, false, spans);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn validate_span_fields(
+    state: &AppState,
+    indices: &[String],
+    query: &SearchQuery,
+    clauses: &[(&SearchQuery, bool)],
+) -> Result<(), OpenSearchError> {
+    if clauses.is_empty() {
+        return Ok(());
+    }
+    let spans = || {
+        clauses.iter().map(|(query, _)| match query {
+            SearchQuery::SpanTerm { field, value, .. }
+            | SearchQuery::SpanFirst { field, value, .. } => (field.as_str(), value.as_str()),
+            _ => unreachable!("collected span clauses"),
+        })
+    };
+    for index in indices {
+        state.with_search_reader(index, |reader| {
+            let Some(reader) = reader else { return Ok(()) };
+            let mapping = reader.mapping();
+            for (field, _) in spans() {
+                if let Some(mapped) = mapping.resolve_field(field) {
+                    if matches!(
+                        mapped.field_type,
+                        FieldType::Byte | FieldType::Short | FieldType::Integer | FieldType::Long
+                            | FieldType::Float | FieldType::Double | FieldType::Date | FieldType::GeoPoint
+                    ) {
+                        return Err(OpenSearchError::query_shard_failure(
+                            StatusCode::BAD_REQUEST, index, "query_shard_exception",
+                            &format!("Can only use span_term queries on text and keyword fields - not on [{field}] which is of type [{}]", mapped.field_type.as_str()),
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        })?;
+    }
+    for index in indices {
+        state.with_search_reader(index, |reader| -> Result<(), OpenSearchError> {
+            let Some(reader) = reader else { return Ok(()) };
+            let mapping = reader.mapping();
+            for (field, raw) in spans() {
+                if !crate::state::term_field_is_object(mapping, field)
+                    && mapping
+                        .resolve_field(field)
+                        .is_some_and(|mapped| !mapped.has_positions())
+                {
+                    let term = mapping.span_term_lookup_value(field, raw);
+                    let df = reader
+                        .candidate_term_cost(field, &term)
+                        .map_err(|error| term_read_error(index, field, &term, error))?;
+                    validate_span_positions(&reader, query, field, &term, df)?;
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+fn validate_span_positions(
+    reader: &IndexReader<'_>,
+    query: &SearchQuery,
+    field: &str,
+    term: &str,
+    df: u64,
+) -> Result<(), OpenSearchError> {
+    let mapping = reader.mapping();
+    if df != 0
+        && !crate::state::term_field_is_object(mapping, field)
+        && mapping
+            .resolve_field(field)
+            .is_some_and(|mapped| !mapped.has_positions())
+    {
+        // Lucene stops building the Boolean scorer when a required term has
+        // no postings. In that case it never opens the optional span's positions.
+        if let SearchQuery::Bool { must, .. } = query {
+            for clause in must {
+                if let SearchQuery::Term { field, value } = clause {
+                    if let Some(term) = crate::state::accepted_term_token(field, value, mapping) {
+                        let df = reader.candidate_term_cost(field, &term).map_err(|error| {
+                            term_read_error(reader.index_name(), field, &term, error)
+                        })?;
+                        if df == 0 {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+        return Err(OpenSearchError::query_shard_failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            reader.index_name(),
+            "illegal_state_exception",
+            &format!("field \"{field}\" was indexed without position data; cannot run SpanTermQuery (term={term})"),
+        ));
+    }
+    Ok(())
+}
 
 fn run_search_paths(
     state: &AppState,
     indices: &[String],
     request: &SearchRequest,
 ) -> Result<SearchResponse, OpenSearchError> {
+    let mut spans = Vec::new();
+    if let Some(query) = &request.query {
+        collect_spans(query, true, &mut spans);
+    }
+    let mut span_metrics = spans
+        .iter()
+        .any(|(span, _)| matches!(span, SearchQuery::SpanFirst { .. }))
+        .then(|| SpanFirstMetrics(SpanFirstRegime::GeneralFallback));
+    if let Some(query) = &request.query {
+        validate_span_fields(state, indices, query, &spans)?;
+    }
     let started_at = Instant::now();
     // L2b: ES scores a request without `query` as `match_all` (1.0) and a
     // root `match_all` (or any shape matching every document with one
@@ -4040,9 +4253,15 @@ fn run_search_paths(
         let exact_bool_topk = true;
         if exact_bool_topk {
             search_phases::enter_path(SearchPath::TopkExactBool);
-            if let Some(response) =
-                run_topk_exact_bool(state, indices, request, scoring_enabled, started_at)?
-            {
+            if let Some(response) = run_topk_exact_bool(
+                state,
+                indices,
+                request,
+                scoring_enabled,
+                started_at,
+                &spans,
+                span_metrics.as_mut(),
+            )? {
                 #[cfg(test)]
                 EXACT_BOOL_TOPK_SERVED.with(|cell| cell.set(cell.get().saturating_add(1)));
                 search_phases::served(SearchPath::TopkExactBool);
@@ -6742,7 +6961,24 @@ fn score_page(
 /// stats in the scoring context, so scoring can run from internal doc-ids
 /// WITHOUT hydrating the candidate's `_source`.
 fn scoring_needs_source(query: &SearchQuery, ctx: &CandidateCtx<'_>) -> bool {
-    clause_needs_source(query, true, ctx)
+    clause_needs_source(query, true, ctx) != SourceNeed::No
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SourceNeed {
+    No,
+    TieBreakOnly,
+    Yes,
+}
+
+impl From<bool> for SourceNeed {
+    fn from(needs_source: bool) -> Self {
+        if needs_source {
+            Self::Yes
+        } else {
+            Self::No
+        }
+    }
 }
 
 /// L7: whether scoring `query` at a position that is (`required`) or is not
@@ -6751,11 +6987,12 @@ fn scoring_needs_source(query: &SearchQuery, ctx: &CandidateCtx<'_>) -> bool {
 /// `range`, geo, `exists`, ..., or a phrase) must be checked with
 /// `query_matches` when its match status is not implied by the candidate set
 /// (`should`, or anything under a `should`).
-fn clause_needs_source(query: &SearchQuery, required: bool, ctx: &CandidateCtx<'_>) -> bool {
+fn clause_needs_source(query: &SearchQuery, required: bool, ctx: &CandidateCtx<'_>) -> SourceNeed {
     match query {
         SearchQuery::FunctionScore {
             inner, functions, ..
-        } => !functions.is_empty() || clause_needs_source(inner, required, ctx),
+        } if functions.is_empty() => clause_needs_source(inner, required, ctx),
+        SearchQuery::FunctionScore { .. } => SourceNeed::Yes,
         SearchQuery::Bool {
             must,
             filter,
@@ -6771,25 +7008,40 @@ fn clause_needs_source(query: &SearchQuery, required: bool, ctx: &CandidateCtx<'
                 *minimum_should_match as usize
             };
             let should_required = required && !should.is_empty() && effective_msm == should.len();
-            must.iter()
-                .any(|clause| clause_needs_source(clause, required, ctx))
-                || (!required
-                    && filter
+            let clauses = must
+                .iter()
+                .map(|clause| (clause, required))
+                .chain(
+                    filter
                         .iter()
-                        .chain(must_not.iter())
-                        .any(|clause| clause_needs_source(clause, false, ctx)))
-                || should
-                    .iter()
-                    .any(|clause| clause_needs_source(clause, should_required, ctx))
+                        .chain(must_not)
+                        .filter(|_| !required)
+                        .map(|clause| (clause, false)),
+                )
+                .chain(should.iter().map(|clause| (clause, should_required)));
+            let mut need = SourceNeed::No;
+            for (clause, required) in clauses {
+                need = need.max(clause_needs_source(clause, required, ctx));
+                if need == SourceNeed::Yes {
+                    break;
+                }
+            }
+            need
         }
-        SearchQuery::Match { .. }
+        SearchQuery::SpanFirst { end: 1, .. } => SourceNeed::TieBreakOnly,
+        SearchQuery::SpanFirst { end: 0, .. }
+        | SearchQuery::SpanTerm { .. }
+        | SearchQuery::Match { .. }
         | SearchQuery::Term { .. }
         | SearchQuery::MultiMatch { .. }
         | SearchQuery::Fuzzy { .. }
-        | SearchQuery::MatchAll { .. } => false,
+        | SearchQuery::MatchAll { .. } => SourceNeed::No,
+        SearchQuery::SpanFirst { .. } => SourceNeed::Yes,
         // Link lot 2: an exact prefix scores by posting membership
         // (`SearchScoringContext::exact_prefixes`), never `query_matches`.
-        SearchQuery::Prefix { field, value } => !required && !ctx.prefix_is_exact(field, value),
+        SearchQuery::Prefix { field, value } => {
+            (!required && !ctx.prefix_is_exact(field, value)).into()
+        }
         SearchQuery::MatchPhrase { .. }
         | SearchQuery::Range { .. }
         | SearchQuery::Exists { .. }
@@ -6797,7 +7049,7 @@ fn clause_needs_source(query: &SearchQuery, required: bool, ctx: &CandidateCtx<'
         | SearchQuery::Wildcard { .. }
         | SearchQuery::GeoDistance { .. }
         | SearchQuery::GeoBoundingBox { .. }
-        | SearchQuery::GeoPolygon { .. } => !required,
+        | SearchQuery::GeoPolygon { .. } => (!required).into(),
     }
 }
 
@@ -6975,6 +7227,154 @@ fn run_topk_root_range(
     )))
 }
 
+fn eligible_span_first<'a>(
+    spans: &[(&'a SearchQuery, bool)],
+    source_need: SourceNeed,
+    request: &SearchRequest,
+) -> Option<(&'a str, &'a str)> {
+    if source_need != SourceNeed::TieBreakOnly || request.min_score.is_some() {
+        return None;
+    }
+    let mut firsts = spans
+        .iter()
+        .filter(|(clause, _)| matches!(clause, SearchQuery::SpanFirst { .. }));
+    let (
+        SearchQuery::SpanFirst {
+            field,
+            value,
+            end: 1,
+            ..
+        },
+        true,
+    ) = firsts.next()?
+    else {
+        return None;
+    };
+    firsts.next().is_none().then_some((field, value))
+}
+
+fn span_first_frequency_is_binary(mapping: &IndexMapping, field: &str) -> bool {
+    // A literal dotted field and a multi-field may both contribute position
+    // zero. A folding filter that preserves originals can stack two terms
+    // that later filters then fold to the same spelling.
+    let subfields = subfield_readings(mapping, field);
+    let analyzer = match subfields.as_slice() {
+        [] => mapping.index_analyzer(field),
+        [(_, subfield)] if mapping.field(field).is_none() => {
+            subfield.index_analyzer(mapping.analysis())
+        }
+        _ => return false,
+    };
+    !matches!(analyzer, ResolvedAnalyzer::Custom(chain) if chain.filters.iter().any(|filter| {
+        matches!(filter, surch_analysis::TokenFilter::AsciiFolding { preserve_original: true })
+    }))
+}
+
+struct SpanScoreBound {
+    upper: f64,
+    lower: f64,
+    id: u32,
+}
+
+impl Ord for SpanScoreBound {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // BinaryHeap pops the maximum. The common comparator puts the best
+        // score and smallest ID first when sorting in ascending order.
+        scored_pair_ordering(&(other.upper, other.id), &(self.upper, self.id))
+    }
+}
+
+impl PartialOrd for SpanScoreBound {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for SpanScoreBound {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for SpanScoreBound {}
+
+struct SpanRank {
+    max_score: f64,
+    sources: HashMap<u32, std::sync::Arc<Value>>,
+    skipped: usize,
+}
+
+fn rank_span_first(
+    reader: &IndexReader<'_>,
+    query: &SearchQuery,
+    ctx: &mut SearchScoringContext<'_>,
+    ids: &[u32],
+    term_slot: usize,
+    topn: &mut TopN<(f64, u32), impl Fn(&(f64, u32), &(f64, u32)) -> std::cmp::Ordering>,
+) -> Result<Option<SpanRank>, OpenSearchError> {
+    let mut bounds = Vec::with_capacity(ids.len());
+    let mut uncertain = 0;
+    for (slot, &id) in ids.iter().enumerate() {
+        Stage::Scoring.at(slot)?;
+        #[cfg(test)]
+        count_scored_document();
+        ctx.set_batch_slot(ids, slot)?;
+        let frequency = ctx.term_frequency(&ctx.terms[term_slot], id)?.min(1);
+        ctx.span_first_frequency = Some(frequency);
+        let upper = score_for_query(query, id, ctx, None)?;
+        let lower = if frequency == 0 {
+            upper
+        } else {
+            ctx.span_first_frequency = Some(0);
+            score_for_query(query, id, ctx, None)?
+        };
+        if !upper.is_finite() || !lower.is_finite() {
+            return Ok(None);
+        }
+        uncertain += usize::from(upper != lower);
+        bounds.push(SpanScoreBound { upper, lower, id });
+    }
+    ctx.span_first_frequency = None;
+    let mut pending = BinaryHeap::from(bounds);
+    let mut rank = SpanRank {
+        max_score: f64::NEG_INFINITY,
+        sources: HashMap::new(),
+        skipped: uncertain,
+    };
+    let term = &ctx.terms[term_slot];
+    for slot in 0..ids.len() {
+        Stage::Scoring.at(slot)?;
+        let Some(SpanScoreBound { upper, lower, id }) = pending.pop() else {
+            break;
+        };
+        if topn
+            .worst_when_full()
+            .is_some_and(|worst| scored_pair_ordering(worst, &(upper, id)).is_lt())
+        {
+            break;
+        }
+        let score = if upper == lower {
+            upper
+        } else {
+            let source = reader
+                .span_source(id)
+                .ok_or_else(|| span_source_error(ctx.index, id))?;
+            let found =
+                span_accepted_frequency(&source, ctx.mapping(), &term.field, &term.token, 1) != 0;
+            rank.sources.insert(id, source);
+            rank.skipped -= 1;
+            if found {
+                upper
+            } else {
+                lower
+            }
+        };
+        rank.max_score = rank.max_score.max(score);
+        topn.push((score, id));
+    }
+    Ok(Some(rank))
+}
+
 /// Top-K shortcut for an EXACT `bool`/`function_score` query whose scoring does
 /// not read `_source`. This is the deces `function_score{bool{should msm:2}}`
 /// shape, which `run_topk_search` declines (it carries `min_score` /
@@ -6998,6 +7398,8 @@ fn run_topk_exact_bool(
     request: &SearchRequest,
     scoring_enabled: bool,
     started_at: Instant,
+    spans: &[(&SearchQuery, bool)],
+    span_metrics: Option<&mut SpanFirstMetrics>,
 ) -> Result<Option<SearchResponse>, OpenSearchError> {
     if indices.len() != 1 {
         return Ok(refuse(FallbackReason::MultipleIndices));
@@ -7020,14 +7422,19 @@ fn run_topk_exact_bool(
     // source-independent BM25, only the window hydrated.
     if !matches!(
         query,
-        SearchQuery::Bool { .. } | SearchQuery::FunctionScore { .. } | SearchQuery::Fuzzy { .. }
+        SearchQuery::Bool { .. }
+            | SearchQuery::FunctionScore { .. }
+            | SearchQuery::Fuzzy { .. }
+            | SearchQuery::SpanTerm { .. }
     ) {
         return Ok(refuse(FallbackReason::UnsupportedShape));
     }
     if !candidate_set_is_exact(query, &ctx) {
         return Ok(refuse(FallbackReason::CandidatesNotExact));
     }
-    if scoring_needs_source(query, &ctx) {
+    let source_need = clause_needs_source(query, true, &ctx);
+    let span = eligible_span_first(spans, source_need, request);
+    if source_need != SourceNeed::No && span.is_none() {
         return Ok(refuse(FallbackReason::ScoringNeedsSource));
     }
 
@@ -7035,7 +7442,11 @@ fn run_topk_exact_bool(
     let size = usize::try_from(request.size.unwrap_or(10)).unwrap_or(usize::MAX);
     let limit = requested_hit_window_limit(from, size);
 
-    if let Some(clauses) = reduce_direct_must_conjunction(query) {
+    if let Some(clauses) = span
+        .is_none()
+        .then(|| reduce_direct_must_conjunction(query))
+        .flatten()
+    {
         let t_recall = std::time::Instant::now();
         if let Some(scored) = state.fused_must_scores(&indices[0], &clauses) {
             metrics::counter!("surch_bool_direct_must_fused_total").increment(1);
@@ -7061,7 +7472,11 @@ fn run_topk_exact_bool(
     // `binary_search` (the measured CPU tail). `fused_conjunction_scores`
     // returns `None` to decline on any other shape, so the generic
     // (oracle-equivalent) path below stays the parity reference.
-    if let Some(clauses) = reduce_deces_conjunction(query) {
+    if let Some(clauses) = span
+        .is_none()
+        .then(|| reduce_deces_conjunction(query))
+        .flatten()
+    {
         let t_recall = std::time::Instant::now();
         let fused = state.fused_conjunction_scores(&indices[0], &clauses);
         if let Some(scored) = fused {
@@ -7098,6 +7513,9 @@ fn run_topk_exact_bool(
         return Ok(refuse(FallbackReason::CandidatesUnresolved));
     };
     let candidates_exact = candidates.exact;
+    if span.is_some() && !candidates_exact {
+        return Ok(refuse(FallbackReason::CandidatesNotExact));
+    }
     let ids: Vec<u32> = if candidates_exact || candidates.ids.is_empty() {
         candidates.ids
     } else {
@@ -7131,8 +7549,15 @@ fn run_topk_exact_bool(
     let t_gscore = std::time::Instant::now();
     #[cfg(all(test, target_os = "linux"))]
     recall_timer.finish();
+    #[cfg(test)]
+    if span.is_some() {
+        if let Some(hook) = &state.after_candidate_resolution_for_test {
+            hook();
+        }
+    }
 
-    let score = || {
+    let score = move || {
+        let mut span_metrics = span_metrics;
         state.with_search_reader(
             &indices[0],
             |reader| -> Result<Option<SearchResponse>, OpenSearchError> {
@@ -7141,6 +7566,33 @@ fn run_topk_exact_bool(
                 let Some(reader) = reader else {
                     return Ok(refuse(FallbackReason::ReadUnavailable));
                 };
+                let mut ids = ids;
+                let span_key = span.map(|(field, raw)| {
+                    (field, reader.mapping().span_term_lookup_value(field, raw))
+                });
+                if let Some((field, term)) = &span_key {
+                    ids.retain(|&id| reader.is_live_document(id));
+                    if limit == 0 {
+                        let df = reader.candidate_term_cost(field, term).map_err(|error| {
+                            term_read_error(reader.index_name(), field, term, error)
+                        })?;
+                        validate_span_positions(&reader, query, field, term, df)?;
+                        if let Some(metrics) = span_metrics.as_deref_mut() {
+                            metrics.0 = if df == 0 {
+                                SpanFirstRegime::DictMissNoop
+                            } else {
+                                SpanFirstRegime::LazyTopk { reads: None }
+                            };
+                        }
+                        let total =
+                            resolve_total_hits(ids.len() as u64, request.track_total_hits.as_ref());
+                        return Ok(Some(build_search_response_with_total(
+                            Vec::new(),
+                            total,
+                            started_at.elapsed().as_millis() as u64,
+                        )));
+                    }
+                }
                 // Review F3: the borrow ends with the constructor (it clones).
                 // P1-4: a failed exact-prefix read here is the explicit 500,
                 // propagated — never a decline into hydration + retry.
@@ -7154,6 +7606,22 @@ fn run_topk_exact_bool(
                             reader.scoring_postings_snapshot() == Some(before)
                         }),
                 )?;
+                #[cfg(test)]
+                if span_key.is_some() && scoring_context.reference.is_some() {
+                    return Ok(refuse(FallbackReason::TestDisabled));
+                }
+                let mut span_slot = None;
+                if let Some((field, term)) = &span_key {
+                    let slot = scoring_context.term_slot(field, term);
+                    let df = slot.map_or(0, |slot| scoring_context.terms[slot].doc_freq);
+                    validate_span_positions(&reader, query, field, term, df)?;
+                    span_slot = slot.filter(|_| df != 0);
+                    if span_slot.is_some()
+                        && !span_first_frequency_is_binary(reader.mapping(), field)
+                    {
+                        return Ok(refuse(FallbackReason::ScoringNeedsSource));
+                    }
+                }
                 // Link lot 2 (review F3): `ctx` and the reader each read the mapping;
                 // decline unless every prefix `ctx` declared exact is scorable here.
                 if !scoring_context.holds_exact_prefixes(query, &ctx) {
@@ -7172,8 +7640,37 @@ fn run_topk_exact_bool(
                 let scoring_timer = PhaseTimer::start(Phase::Scoring);
                 #[cfg(all(test, target_os = "linux"))]
                 let loop_timer = fuzzy_disk_profile::Phase::Documents.start();
-                for (slot, &id) in ids.iter().enumerate() {
+                let mut span_rank = if let Some(term_slot) = span_slot {
+                    #[cfg(test)]
+                    span_first_tests::on_ranking_started();
+                    let Some(rank) = rank_span_first(
+                        &reader,
+                        query,
+                        &mut scoring_context,
+                        &ids,
+                        term_slot,
+                        &mut topn,
+                    )?
+                    else {
+                        return Ok(refuse(FallbackReason::ScoringNeedsSource));
+                    };
+                    total = ids.len() as u64;
+                    max_score = rank.max_score;
+                    Some(rank)
+                } else {
+                    None
+                };
+                let scoring_ids = if span_rank.is_some() {
+                    &[][..]
+                } else {
+                    ids.as_slice()
+                };
+                for (slot, &id) in scoring_ids.iter().enumerate() {
                     scoring_context.set_batch_slot(&ids, slot)?;
+                    #[cfg(test)]
+                    if span_key.is_some() {
+                        count_scored_document();
+                    }
                     #[cfg(all(test, target_os = "linux"))]
                     let sample = profile.samples(slot);
                     #[cfg(all(test, target_os = "linux"))]
@@ -7235,25 +7732,63 @@ fn run_topk_exact_bool(
                 let hydration_timer = PhaseTimer::start(Phase::Hydration);
                 #[cfg(all(test, target_os = "linux"))]
                 let hydrate_timer = fuzzy_disk_profile::Phase::Hydrate.start();
-                let hydrated = if winner_ids.is_empty() {
-                    Vec::new()
-                } else {
-                    reader.documents_by_internal_ids(&winner_ids)
-                };
-                drop(hydration_timer);
-                let hits: Vec<_> = window
-                    .iter()
-                    .zip(hydrated)
-                    .map(|((score, _), doc)| {
-                        build_hit(
+                let hits = if span_key.is_some() {
+                    let mut window_hits = 0;
+                    let mut hits = Vec::with_capacity(window.len());
+                    for (slot, &(score, id)) in window.iter().enumerate() {
+                        Stage::Hydration.at(slot)?;
+                        let source = span_rank.as_mut().and_then(|rank| rank.sources.remove(&id));
+                        window_hits += usize::from(source.is_some());
+                        let source = match source {
+                            Some(source) => source,
+                            None if !reader.is_live_document(id) => {
+                                return Ok(refuse(FallbackReason::DeletedSinceRanking));
+                            }
+                            None => reader
+                                .span_source(id)
+                                .ok_or_else(|| span_source_error(reader.index_name(), id))?,
+                        };
+                        let Some(doc) = reader.document_with_source(id, source) else {
+                            return Ok(refuse(FallbackReason::DeletedSinceRanking));
+                        };
+                        hits.push(build_hit(
                             &doc,
                             request.source.as_ref(),
-                            Some(*score),
-                            request.highlight.as_ref(),
+                            Some(score),
+                            None,
                             request.query.as_ref(),
-                        )
-                    })
-                    .collect();
+                        ));
+                    }
+                    if let Some(metrics) = span_metrics {
+                        metrics.0 = match span_rank {
+                            Some(rank) => SpanFirstRegime::LazyTopk {
+                                reads: Some(SpanFirstReads {
+                                    window_hits,
+                                    discarded: rank.sources.len(),
+                                    skipped: rank.skipped,
+                                }),
+                            },
+                            None => SpanFirstRegime::DictMissNoop,
+                        };
+                    }
+                    hits
+                } else {
+                    let hydrated = reader.documents_by_internal_ids(&winner_ids);
+                    window
+                        .iter()
+                        .zip(hydrated)
+                        .map(|((score, _), doc)| {
+                            build_hit(
+                                &doc,
+                                request.source.as_ref(),
+                                Some(*score),
+                                request.highlight.as_ref(),
+                                request.query.as_ref(),
+                            )
+                        })
+                        .collect()
+                };
+                drop(hydration_timer);
                 let total_summary = resolve_total_hits(total, request.track_total_hits.as_ref());
                 let mut response = build_search_response_with_total(
                     hits,
@@ -9441,6 +9976,8 @@ fn is_scoring_query(query: &SearchQuery) -> bool {
         | SearchQuery::MultiMatch { .. }
         | SearchQuery::Fuzzy { .. }
         | SearchQuery::Term { .. }
+        | SearchQuery::SpanTerm { .. }
+        | SearchQuery::SpanFirst { .. }
         | SearchQuery::Prefix { .. }
         | SearchQuery::Bool { .. } => true,
         // A filtered weight can vary even when the inner query is match_all.
@@ -9488,6 +10025,7 @@ fn candidate_set_is_exact(query: &SearchQuery, ctx: &CandidateCtx<'_>) -> bool {
         // match set; outside its gate a prefix may be a superset.
         SearchQuery::Prefix { field, value } => ctx.prefix_is_exact(field, value),
         // term / match / multi_match resolve to exactly their match set.
+        SearchQuery::SpanTerm { .. } | SearchQuery::SpanFirst { end: 0, .. } => true,
         SearchQuery::Term { .. } | SearchQuery::Match { .. } | SearchQuery::MultiMatch { .. } => {
             true
         }
@@ -9686,6 +10224,8 @@ fn query_kind(query: &SearchQuery) -> &'static str {
         SearchQuery::MatchAll { .. } => "match_all",
         SearchQuery::Match { .. } => "match",
         SearchQuery::MatchPhrase { .. } => "match_phrase",
+        SearchQuery::SpanTerm { .. } => "span_term",
+        SearchQuery::SpanFirst { .. } => "span_first",
         SearchQuery::Term { .. } => "term",
         SearchQuery::Bool { .. } => "bool",
         SearchQuery::FunctionScore { .. } => "function_score",
@@ -9902,6 +10442,15 @@ enum PlanLeaf {
     /// multi-term rewrites (`CONSTANT_SCORE_REWRITE`), `TermInSetQuery`,
     /// point / doc-values ranges, geo and `exists` queries.
     Constant(SearchQuery),
+    SpanTerm {
+        field: String,
+        term: String,
+    },
+    SpanFirst {
+        field: String,
+        term: String,
+        end: u32,
+    },
     /// ES `FunctionScoreQuery` around the wrapped sub-query.
     FunctionScore {
         functions: Vec<ScoringFunctionClause>,
@@ -10038,6 +10587,47 @@ fn lucene_query(query: &SearchQuery, ctx: &SearchScoringContext<'_>) -> PlanQuer
             },
             clause_boost(*boost),
         ),
+        SearchQuery::SpanTerm { field, .. } | SearchQuery::SpanFirst { field, .. }
+            if crate::state::term_field_is_object(ctx.mapping(), field) =>
+        {
+            LuceneQuery::MatchNone
+        }
+        SearchQuery::SpanTerm {
+            field,
+            value,
+            boost,
+        } => boosted(
+            LuceneQuery::Opaque {
+                payload: PlanLeaf::SpanTerm {
+                    field: field.clone(),
+                    term: ctx
+                        .mapping()
+                        .span_term_lookup_value(field, value)
+                        .into_owned(),
+                },
+                inner: None,
+            },
+            clause_boost(*boost),
+        ),
+        SearchQuery::SpanFirst {
+            field,
+            value,
+            end,
+            boost,
+        } => boosted(
+            LuceneQuery::Opaque {
+                payload: PlanLeaf::SpanFirst {
+                    field: field.clone(),
+                    term: ctx
+                        .mapping()
+                        .span_term_lookup_value(field, value)
+                        .into_owned(),
+                    end: *end,
+                },
+                inner: None,
+            },
+            clause_boost(*boost),
+        ),
         SearchQuery::Range { .. }
         | SearchQuery::Exists { .. }
         | SearchQuery::Terms { .. }
@@ -10168,6 +10758,10 @@ fn fuzzy_lucene_query(ctx: &SearchScoringContext<'_>, query: &SearchQuery) -> Pl
 #[derive(Debug)]
 enum ScoreNode {
     Term(TermNode),
+    Span {
+        term: TermNode,
+        end: Option<u32>,
+    },
     Bool(BoolNode),
     /// `DisjunctionMaxScorer.score` with a `0` tie breaker: the max.
     DisMax(Vec<ScoreNode>),
@@ -10298,6 +10892,14 @@ impl PlanBuilder<'_, '_> {
             LuceneQuery::MatchAll => ScoreNode::MatchAll { boost },
             LuceneQuery::MatchNone => ScoreNode::MatchNone,
             LuceneQuery::Opaque { payload, inner } => match payload {
+                PlanLeaf::SpanTerm { field, term } => ScoreNode::Span {
+                    term: self.weigh_term(&field, &term, None, boost),
+                    end: None,
+                },
+                PlanLeaf::SpanFirst { field, term, end } => ScoreNode::Span {
+                    term: self.weigh_term(&field, &term, None, boost),
+                    end: Some(end),
+                },
                 PlanLeaf::Constant(query) => ScoreNode::Constant { query, boost },
                 // `FunctionScoreQuery.createWeight` (ES 8.6.1, l.223-246)
                 // passes the incoming boost to the sub-query weight.
@@ -10437,6 +11039,7 @@ impl PlanBuilder<'_, '_> {
 /// have one.
 fn has_scorer(node: &ScoreNode) -> bool {
     match node {
+        ScoreNode::Span { term, .. } => term.has_scorer,
         ScoreNode::Term(term) => term.has_scorer,
         ScoreNode::Bool(bool_node) => {
             let should_count = bool_node.should_terms.len() + bool_node.should.len();
@@ -10508,6 +11111,31 @@ fn plan_score<const PROFILE: u8>(
 ) -> Result<Option<f32>, OpenSearchError> {
     match node {
         ScoreNode::Term(term) => term_node_score::<PROFILE>(ctx, weights, term, doc, required),
+        ScoreNode::Span { term, end } => {
+            let (Some(postings), Some(weight)) = (term.postings, term.weight) else {
+                return Ok(None);
+            };
+            let postings = &ctx.terms[postings];
+            let freq = match (end, ctx.span_first_frequency) {
+                (None, _) => ctx.term_frequency(postings, doc)?,
+                (Some(0), _) => 0,
+                (Some(1), Some(freq)) => freq,
+                (Some(end), _) => {
+                    if ctx.term_frequency(postings, doc)? == 0 {
+                        return Ok(None);
+                    }
+                    let source = source.ok_or_else(|| span_source_error(ctx.index, doc))?;
+                    span_accepted_frequency(
+                        source,
+                        ctx.mapping(),
+                        &postings.field,
+                        &postings.token,
+                        *end,
+                    )
+                }
+            };
+            Ok(weights[weight].score(ctx, freq, doc))
+        }
         ScoreNode::DisMax(disjuncts) => {
             let mut best = None;
             for clause in disjuncts {
@@ -10862,6 +11490,7 @@ fn collect_term_groups<'p>(
             collect_term_groups(inner, out, scoring_only);
         }
         ScoreNode::Term(_)
+        | ScoreNode::Span { .. }
         | ScoreNode::Zero(_)
         | ScoreNode::MatchAll { .. }
         | ScoreNode::MatchNone
@@ -11120,6 +11749,9 @@ struct SearchScoringContext<'a> {
     /// holds the prefix). A non-required such clause scores by membership.
     exact_prefixes: HashMap<String, Option<surch_index::document_index::PrefixSet<'a>>>,
     plan: Option<ScorePlan>,
+    // Set only by the exact top-K bound passes. The ordinary scorer checks
+    // positions from the document source.
+    span_first_frequency: Option<u64>,
     /// Per `BoolNode::group`, the merged sum and membership of its term
     /// leaves for each candidate in the current batch.
     group_batch: Vec<GroupBatch>,
@@ -11628,6 +12260,16 @@ fn collect_scoring_field_tokens(
             if let Some(token) = crate::state::accepted_term_token(field, value, mapping) {
                 field_tokens.entry(field.clone()).or_default().insert(token);
             }
+        }
+        SearchQuery::SpanTerm { field, .. } | SearchQuery::SpanFirst { field, .. }
+            if crate::state::term_field_is_object(mapping, field) => {}
+        SearchQuery::SpanTerm { field, value, .. }
+        | SearchQuery::SpanFirst { field, value, .. } => {
+            let term = mapping.span_term_lookup_value(field, value);
+            field_tokens
+                .entry(field.clone())
+                .or_default()
+                .insert(term.into_owned());
         }
         SearchQuery::MultiMatch { query, fields, .. } => {
             for field in fields {
@@ -13363,6 +14005,8 @@ fn parse_search_query(value: &Value) -> Result<SearchQuery, OpenSearchError> {
         "match" => parse_match_query(query_body),
         "match_phrase" => parse_match_phrase_query(query_body),
         "term" => parse_term_query(query_body),
+        "span_term" => parse_span_term(query_body),
+        "span_first" => parse_span_first(query_body),
         "bool" => parse_bool_query(query_body),
         "fuzzy" => parse_fuzzy_query(query_body),
         "range" => parse_range_query(query_body),
@@ -13388,6 +14032,134 @@ fn parse_search_query(value: &Value) -> Result<SearchQuery, OpenSearchError> {
             format!("{UNKNOWN_QUERY_PREFIX}{unknown}"),
         )),
     }
+}
+
+fn span_parse_error(reason: impl Into<String>) -> OpenSearchError {
+    OpenSearchError::new(StatusCode::BAD_REQUEST, "parsing_exception", reason)
+}
+
+fn parse_span_term(body: &Value) -> Result<SearchQuery, OpenSearchError> {
+    let (field, body) = parse_single_field_query("span_term", body)?;
+    let (value, boost) = match body {
+        Value::Object(object) => {
+            if let Some(key) = object
+                .keys()
+                .find(|key| !matches!(key.as_str(), "value" | "term" | "boost" | "_name"))
+            {
+                return Err(span_parse_error(format!(
+                    "[span_term] query does not support [{key}]"
+                )));
+            }
+            let boost = object
+                .get("boost")
+                .map(|value| parse_boost_value("span_term", value))
+                .transpose()?
+                .unwrap_or(1.0);
+            (object.get("value").or_else(|| object.get("term")), boost)
+        }
+        _ => (Some(body), 1.0),
+    };
+    let value = value.ok_or_else(|| span_parse_error("[span_term] requires a value"))?;
+    let value = parse_scalar_query_text(value, "[span_term] value")?;
+    Ok(SearchQuery::SpanTerm {
+        field,
+        value,
+        boost,
+    })
+}
+
+fn parse_span_first(body: &Value) -> Result<SearchQuery, OpenSearchError> {
+    let object = body
+        .as_object()
+        .ok_or_else(|| span_parse_error("[span_first] must be an object"))?;
+    if let Some(key) = object
+        .keys()
+        .find(|key| !matches!(key.as_str(), "match" | "end" | "boost"))
+    {
+        return Err(span_parse_error(format!(
+            "[span_first] query does not support [{key}]"
+        )));
+    }
+    let nested = object
+        .get("match")
+        .ok_or_else(|| span_parse_error("span_first must have [match] set for it"))?;
+    let (field, value, inner_end, inner_boost) = match parse_search_query(nested)? {
+        SearchQuery::SpanTerm {
+            field,
+            value,
+            boost,
+        } => (field, value, u32::MAX, boost),
+        SearchQuery::SpanFirst {
+            field,
+            value,
+            end,
+            boost,
+        } => (field, value, end, boost),
+        _ => {
+            return Err(span_parse_error(
+                "span_first [match] must be of type span query",
+            ))
+        }
+    };
+    if clause_boost(inner_boost) != 1.0 {
+        return Err(span_parse_error(format!(
+            "span_first [match] as a nested span clause can't have non-default boost value [{:?}]",
+            clause_boost(inner_boost),
+        )));
+    }
+    let raw_end = object
+        .get("end")
+        .ok_or_else(|| span_parse_error("span_first must have [end] set for it"))?;
+    let end = if let Some(text) = raw_end.as_str() {
+        let value = text.trim().parse::<f64>().map_err(|_| {
+            OpenSearchError::new(
+                StatusCode::BAD_REQUEST,
+                "number_format_exception",
+                format!("For input string: \"{text}\""),
+            )
+        })?;
+        if value < f64::from(i32::MIN) || value > f64::from(i32::MAX) {
+            return Err(OpenSearchError::request(
+                StatusCode::BAD_REQUEST,
+                "illegal_argument_exception",
+                format!("Value [{text}] is out of range for an integer"),
+                None,
+            ));
+        }
+        value as i32
+    } else {
+        let value = raw_end
+            .as_f64()
+            .ok_or_else(|| span_parse_error("span_first [end] must be an integer"))?;
+        if value < f64::from(i32::MIN) || value > f64::from(i32::MAX) {
+            return Err(OpenSearchError::new(
+                StatusCode::BAD_REQUEST,
+                "x_content_parse_exception",
+                format!("Numeric value ({raw_end}) out of range of int (-2147483648 - 2147483647)"),
+            ));
+        }
+        value as i32
+    };
+    if end < 0 {
+        return Err(OpenSearchError::request(
+            StatusCode::BAD_REQUEST,
+            "illegal_argument_exception",
+            "parameter [end] needs to be positive.",
+            None,
+        ));
+    }
+    let boost = object
+        .get("boost")
+        .map(|value| parse_boost_value("span_first", value))
+        .transpose()?
+        .unwrap_or(1.0);
+    // Nested end constraints are intersected on the same unit-width span.
+    Ok(SearchQuery::SpanFirst {
+        field,
+        value,
+        end: (end as u32).min(inner_end),
+        boost,
+    })
 }
 
 /// The query names an ES 8.6.1 default distribution registers for REST
@@ -15581,6 +16353,23 @@ fn query_matches_with_expansions(
         SearchQuery::Term { field, value } => {
             term_field_matches_with_mapping(source, field, value, mapping)
         }
+        SearchQuery::SpanTerm { field, .. } | SearchQuery::SpanFirst { field, .. }
+            if crate::state::term_field_is_object(mapping, field) =>
+        {
+            false
+        }
+        SearchQuery::SpanTerm { field, value, .. } => {
+            let term = mapping.span_term_lookup_value(field, value);
+            index_terms_for_source(source, field, mapping)
+                .iter()
+                .any(|token| token == term.as_ref())
+        }
+        SearchQuery::SpanFirst {
+            field, value, end, ..
+        } => {
+            let term = mapping.span_term_lookup_value(field, value);
+            span_accepted_frequency(source, mapping, field, &term, *end) != 0
+        }
         SearchQuery::Bool {
             must,
             filter,
@@ -15685,6 +16474,78 @@ fn query_matches_with_expansions(
             geo_polygon_field_matches(source, field, points)
         }
     }
+}
+
+fn span_source_error(index: &str, doc: u32) -> OpenSearchError {
+    OpenSearchError::query_shard_failure(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        index,
+        "illegal_state_exception",
+        &format!("cannot read _source for span query on internal document [{doc}]"),
+    )
+}
+
+/// SpanTerm spans are one position wide. Lucene accumulates each value's
+/// token increments, including trailing stop words, and inserts a gap between
+/// consecutive non-null values.
+fn span_accepted_frequency(
+    source: &Value,
+    mapping: &IndexMapping,
+    field: &str,
+    term: &str,
+    end: u32,
+) -> u64 {
+    if end == 0 || term.is_empty() {
+        return 0;
+    }
+    fn count_reading(
+        source: &Value,
+        mapping: &IndexMapping,
+        source_field: &str,
+        analyzer: &surch_index::mapping::ResolvedAnalyzer,
+        term: &str,
+        end: u32,
+    ) -> u64 {
+        let Some(value) = source.get(source_field) else {
+            return 0;
+        };
+        let mut position = -1_i64;
+        let mut count = 0;
+        for value in crate::state::scalar_values(value, mapping, source_field) {
+            if position >= i64::from(end) - 1 {
+                break;
+            }
+            let (tokens, final_position_increment) =
+                analyzer.tokens_with_final_position_increment(&value);
+            for token in tokens {
+                position += i64::from(token.position_increment);
+                if position >= i64::from(end) {
+                    return count;
+                }
+                count += u64::from(token.term == term);
+            }
+            position += i64::from(final_position_increment) + 100;
+        }
+        count
+    }
+    let mut count = 0;
+    let readings = subfield_readings(mapping, field);
+    let read_literal = readings.is_empty() || mapping.field(field).is_some();
+    for (parent, sub) in readings {
+        let analyzer = sub.index_analyzer(mapping.analysis());
+        count += count_reading(source, mapping, parent, &analyzer, term, end);
+    }
+    if read_literal {
+        count += count_reading(
+            source,
+            mapping,
+            field,
+            &mapping.index_analyzer(field),
+            term,
+            end,
+        );
+    }
+    count
 }
 
 fn field_matches_with_mapping(
