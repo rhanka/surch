@@ -14024,7 +14024,7 @@ fn parse_span_term(body: &Value) -> Result<SearchQuery, OpenSearchError> {
         Value::Object(object) => {
             if let Some(key) = object
                 .keys()
-                .find(|key| !matches!(key.as_str(), "value" | "boost"))
+                .find(|key| !matches!(key.as_str(), "value" | "term" | "boost" | "_name"))
             {
                 return Err(span_parse_error(format!(
                     "[span_term] query does not support [{key}]"
@@ -14035,7 +14035,7 @@ fn parse_span_term(body: &Value) -> Result<SearchQuery, OpenSearchError> {
                 .map(|value| parse_boost_value("span_term", value))
                 .transpose()?
                 .unwrap_or(1.0);
-            (object.get("value"), boost)
+            (object.get("value").or_else(|| object.get("term")), boost)
         }
         _ => (Some(body), 1.0),
     };
@@ -14090,11 +14090,36 @@ fn parse_span_first(body: &Value) -> Result<SearchQuery, OpenSearchError> {
     let raw_end = object
         .get("end")
         .ok_or_else(|| span_parse_error("span_first must have [end] set for it"))?;
-    let end = raw_end
-        .as_str()
-        .and_then(|value| value.parse::<i32>().ok())
-        .or_else(|| raw_end.as_i64().and_then(|value| i32::try_from(value).ok()))
-        .ok_or_else(|| span_parse_error("span_first [end] must be an integer"))?;
+    let end = if let Some(text) = raw_end.as_str() {
+        let value = text.trim().parse::<f64>().map_err(|_| {
+            OpenSearchError::new(
+                StatusCode::BAD_REQUEST,
+                "number_format_exception",
+                format!("For input string: \"{text}\""),
+            )
+        })?;
+        if value < f64::from(i32::MIN) || value > f64::from(i32::MAX) {
+            return Err(OpenSearchError::request(
+                StatusCode::BAD_REQUEST,
+                "illegal_argument_exception",
+                format!("Value [{text}] is out of range for an integer"),
+                None,
+            ));
+        }
+        value as i32
+    } else {
+        let value = raw_end
+            .as_f64()
+            .ok_or_else(|| span_parse_error("span_first [end] must be an integer"))?;
+        if value < f64::from(i32::MIN) || value > f64::from(i32::MAX) {
+            return Err(OpenSearchError::new(
+                StatusCode::BAD_REQUEST,
+                "x_content_parse_exception",
+                format!("Numeric value ({raw_end}) out of range of int (-2147483648 - 2147483647)"),
+            ));
+        }
+        value as i32
+    };
     if end < 0 {
         return Err(OpenSearchError::request(
             StatusCode::BAD_REQUEST,
