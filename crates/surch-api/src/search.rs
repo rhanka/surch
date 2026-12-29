@@ -16486,7 +16486,8 @@ fn span_source_error(index: &str, doc: u32) -> OpenSearchError {
 }
 
 /// SpanTerm spans are one position wide. Lucene accumulates each value's
-/// token increments and inserts a gap between consecutive non-null values.
+/// token increments, including trailing stop words, and inserts a gap between
+/// consecutive non-null values.
 fn span_accepted_frequency(
     source: &Value,
     mapping: &IndexMapping,
@@ -16514,14 +16515,16 @@ fn span_accepted_frequency(
             if position >= i64::from(end) - 1 {
                 break;
             }
-            for token in analyzer.tokens(&value) {
+            let (tokens, final_position_increment) =
+                analyzer.tokens_with_final_position_increment(&value);
+            for token in tokens {
                 position += i64::from(token.position_increment);
                 if position >= i64::from(end) {
                     return count;
                 }
                 count += u64::from(token.term == term);
             }
-            position += 100;
+            position += i64::from(final_position_increment) + 100;
         }
         count
     }

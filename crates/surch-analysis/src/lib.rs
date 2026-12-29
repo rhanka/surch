@@ -60,11 +60,18 @@ where
         .into_iter()
         .map(|word| word.as_ref().to_owned())
         .collect();
-    let mut filtered = Vec::new();
+    filter_stopped_tokens(tokens, |term| stop_words.iter().any(|word| word == term)).0
+}
+
+fn filter_stopped_tokens(
+    tokens: Vec<Token>,
+    is_stopped: impl Fn(&str) -> bool,
+) -> (Vec<Token>, u32) {
+    let mut filtered = Vec::with_capacity(tokens.len());
     let mut skipped_positions = 0;
 
     for mut token in tokens {
-        if stop_words.iter().any(|word| word == &token.term) {
+        if is_stopped(&token.term) {
             skipped_positions += token.position_increment;
         } else {
             token.position_increment += skipped_positions;
@@ -73,7 +80,7 @@ where
         }
     }
 
-    filtered
+    (filtered, skipped_positions)
 }
 
 /// Analyzer that keeps the full input as a single token.
@@ -226,9 +233,18 @@ impl Analyzer for SimpleAnalyzer {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StopAnalyzer;
 
+impl StopAnalyzer {
+    /// Tokens and the positions skipped after the last emitted token.
+    pub fn tokens_with_final_position_increment(&self, text: &str) -> (Vec<Token>, u32) {
+        filter_stopped_tokens(SimpleAnalyzer.token_stream(text), |term| {
+            ENGLISH_STOP_WORDS.contains(&term)
+        })
+    }
+}
+
 impl Analyzer for StopAnalyzer {
     fn token_stream(&self, text: &str) -> Vec<Token> {
-        stop_filter(SimpleAnalyzer.token_stream(text), ENGLISH_STOP_WORDS)
+        self.tokens_with_final_position_increment(text).0
     }
 }
 

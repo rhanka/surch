@@ -37,10 +37,10 @@ span restent hors périmètre.
 
 ## Points d’oracle et limites
 
-- `unverified` sur ES pour `bool` et `object` comme types de champ, une clause
-  obligatoire sans correspondance face à un span sans positions, les
-  valeurs fractionnaires de `end`, le message sans `match`, `_name`, l’alias
-  `term` et la position d’un stopword final avant la valeur suivante.
+- Le job `162484367447` du run `52519299418` fixe les réponses ES 8.6.1
+  pour les 30 cas sémantiques. Il relève huit écarts Surch sur `aeb792d2`.
+  Pour `trailing-stop`, ES ajoute le stopword terminal à la position avant
+  le saut inter-valeur. Le deuxième `martin` contribue à partir de `end=103`.
 - En multi-index, une erreur de mapping span sur un index fait échouer toute
   la requête Surch. Le motif 400 est propre à Surch. Le gabarit matchID
   cible un seul index.
@@ -127,5 +127,11 @@ de performance reste ouverte.
 - [ ] Vérifier les suites span, score et msearch ainsi que Clippy sur la
   révision corrigée. La compilation locale a été interrompue sous
   40 000 Mo libres et le cache Cargo partagé a été vidé.
-- [ ] Relever les premiers verdicts des deux jobs après le push du
-  conducteur. Le statut de merge de la PR #120 reste ouvert.
+- [x] Corriger les huit écarts du job ES dans le parsing span, la validation
+  des positions et la relecture des valeurs multiples. Le comparateur du
+  harnais vérifie déjà l’unicité des identifiants des deux réponses.
+- [ ] Vérifier les 30 cas et les contrôles de casse après le push du conducteur.
+  Aucun build Rust local pour cette reprise (moins de 40 000 Mo libres).
+- [x] Relever les verdicts du premier run. Le job de mesure release
+  `162484367036` réussit et le job d’oracle `162484367447` échoue.
+  Le statut de merge de la PR #120 reste ouvert.

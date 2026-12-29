@@ -1172,6 +1172,17 @@ impl ResolvedAnalyzer {
         }
     }
 
+    /// The token stream and the final increment carried over to the next value.
+    pub fn tokens_with_final_position_increment(&self, text: &str) -> (Vec<Token>, u32) {
+        match self {
+            Self::Builtin(AnalyzerName::Stop) => {
+                StopAnalyzer.tokens_with_final_position_increment(text)
+            }
+            Self::Custom(chain) => chain.tokens_with_final_position_increment(text),
+            _ => (self.tokens(text), 0),
+        }
+    }
+
     /// All terms the analyzer emits for `text`, in emission order.
     pub fn terms(&self, text: &str) -> Vec<String> {
         self.tokens(text)
