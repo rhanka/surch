@@ -4003,6 +4003,7 @@ fn collect_spans<'a>(
 fn validate_span_fields(
     state: &AppState,
     indices: &[String],
+    query: &SearchQuery,
     clauses: &[(&SearchQuery, bool)],
 ) -> Result<(), OpenSearchError> {
     if clauses.is_empty() {
@@ -4050,7 +4051,7 @@ fn validate_span_fields(
                     let df = reader
                         .candidate_term_cost(field, &term)
                         .map_err(|error| term_read_error(index, field, &term, error))?;
-                    validate_span_positions(&reader, field, &term, df)?;
+                    validate_span_positions(&reader, query, field, &term, df)?;
                 }
             }
             Ok(())
@@ -4061,6 +4062,7 @@ fn validate_span_fields(
 
 fn validate_span_positions(
     reader: &IndexReader<'_>,
+    query: &SearchQuery,
     field: &str,
     term: &str,
     df: u64,
@@ -4072,6 +4074,22 @@ fn validate_span_positions(
             .resolve_field(field)
             .is_some_and(|mapped| !mapped.has_positions())
     {
+        // Lucene stops building the Boolean scorer when a required term has
+        // no postings. In that case it never opens the optional span's positions.
+        if let SearchQuery::Bool { must, .. } = query {
+            for clause in must {
+                if let SearchQuery::Term { field, value } = clause {
+                    if let Some(term) = crate::state::accepted_term_token(field, value, mapping) {
+                        let df = reader.candidate_term_cost(field, &term).map_err(|error| {
+                            term_read_error(reader.index_name(), field, &term, error)
+                        })?;
+                        if df == 0 {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
         return Err(OpenSearchError::query_shard_failure(
             StatusCode::INTERNAL_SERVER_ERROR,
             reader.index_name(),
@@ -4095,7 +4113,9 @@ fn run_search_paths(
         .iter()
         .any(|(span, _)| matches!(span, SearchQuery::SpanFirst { .. }))
         .then(|| SpanFirstMetrics(SpanFirstRegime::GeneralFallback));
-    validate_span_fields(state, indices, &spans)?;
+    if let Some(query) = &request.query {
+        validate_span_fields(state, indices, query, &spans)?;
+    }
     let started_at = Instant::now();
     // L2b: ES scores a request without `query` as `match_all` (1.0) and a
     // root `match_all` (or any shape matching every document with one
@@ -7556,7 +7576,7 @@ fn run_topk_exact_bool(
                         let df = reader.candidate_term_cost(field, term).map_err(|error| {
                             term_read_error(reader.index_name(), field, term, error)
                         })?;
-                        validate_span_positions(&reader, field, term, df)?;
+                        validate_span_positions(&reader, query, field, term, df)?;
                         if let Some(metrics) = span_metrics.as_deref_mut() {
                             metrics.0 = if df == 0 {
                                 SpanFirstRegime::DictMissNoop
@@ -7594,7 +7614,7 @@ fn run_topk_exact_bool(
                 if let Some((field, term)) = &span_key {
                     let slot = scoring_context.term_slot(field, term);
                     let df = slot.map_or(0, |slot| scoring_context.terms[slot].doc_freq);
-                    validate_span_positions(&reader, field, term, df)?;
+                    validate_span_positions(&reader, query, field, term, df)?;
                     span_slot = slot.filter(|_| df != 0);
                     if span_slot.is_some()
                         && !span_first_frequency_is_binary(reader.mapping(), field)
