@@ -570,7 +570,7 @@ fn write_generation(
     let view = &*view;
     let segments_from = state.take_file_ids(view.index.data_segment_count() as u64);
     let (ids_name, meta_name) = (state.file_name("ids"), state.file_name("meta"));
-    let meta_version = crate::persist::meta_write_version();
+    let meta_version = crate::persist::meta_write_version_for(&view.mapping);
 
     let write_source =
         || CommitStep::Source.time(|| write_source(source, &synced.source, faults, state));

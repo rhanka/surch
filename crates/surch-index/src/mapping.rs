@@ -195,6 +195,25 @@ pub const DEFAULT_DATE_FORMAT: &str = "yyyyMMdd";
 /// mapped string (`DynamicFieldsBuilder.java:317`).
 pub const DYNAMIC_KEYWORD_IGNORE_ABOVE: i32 = 256;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexOptions {
+    Docs,
+    Freqs,
+    Positions,
+    Offsets,
+}
+
+impl IndexOptions {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Docs => "docs",
+            Self::Freqs => "freqs",
+            Self::Positions => "positions",
+            Self::Offsets => "offsets",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldMapping {
     pub field_type: FieldType,
@@ -217,6 +236,7 @@ pub struct FieldMapping {
     /// `search_analyzer`.
     pub custom_search_analyzer: Option<String>,
     pub norms: Option<bool>,
+    pub index_options: Option<IndexOptions>,
     /// Field-level `normalizer` reference for keyword fields when its name
     /// is one of the builtin names (`norm`, ...). At index/query time a
     /// normalizer of the same name declared in `settings.analysis.normalizer`
@@ -259,6 +279,14 @@ pub struct FieldMapping {
 }
 
 impl FieldMapping {
+    pub fn has_positions(&self) -> bool {
+        self.field_type == FieldType::Text
+            && !matches!(
+                self.index_options,
+                Some(IndexOptions::Docs | IndexOptions::Freqs)
+            )
+    }
+
     pub fn new(field_type: FieldType, analyzer: Option<AnalyzerName>) -> Self {
         Self::with_norms(field_type, analyzer, None)
     }
@@ -275,6 +303,7 @@ impl FieldMapping {
             search_analyzer: None,
             custom_search_analyzer: None,
             norms,
+            index_options: None,
             normalizer: None,
             custom_normalizer: None,
             index_prefixes: None,
@@ -498,6 +527,12 @@ impl FieldMapping {
             object.insert("search_analyzer".to_owned(), Value::String(custom.clone()));
         }
 
+        if let Some(options) = self.index_options {
+            object.insert(
+                "index_options".to_owned(),
+                Value::String(options.as_str().to_owned()),
+            );
+        }
         if let Some(norms) = self.norms {
             object.insert("norms".to_owned(), Value::Bool(norms));
         }
@@ -1263,6 +1298,21 @@ impl IndexMapping {
         }
     }
 
+    /// Span queries look up exact indexed bytes. Only keyword fields normalize
+    /// the query value, including when the value is empty.
+    pub fn span_term_lookup_value<'a>(
+        &self,
+        field: &str,
+        raw: &'a str,
+    ) -> std::borrow::Cow<'a, str> {
+        match self.resolve_field(field) {
+            Some(mapping) if mapping.field_type == FieldType::Keyword => {
+                std::borrow::Cow::Owned(mapping.index_analyzer(&self.analysis).first_term(raw))
+            }
+            _ => std::borrow::Cow::Borrowed(raw),
+        }
+    }
+
     /// Whether `field` (a top-level field or, since L7, a multi-field
     /// sub-field path such as `NOM.raw`) stores norms.
     pub fn norms_enabled(&self, field: &str) -> bool {
@@ -1599,7 +1649,21 @@ fn parse_field_definition(
         }
     }
 
-    Ok(FieldMapping::with_norms(field_type, analyzer, norms)
+    let index_options = object
+        .get("index_options")
+        .map(|value| match value.as_str() {
+            Some("docs") => Ok(IndexOptions::Docs),
+            Some("freqs") => Ok(IndexOptions::Freqs),
+            Some("positions") => Ok(IndexOptions::Positions),
+            Some("offsets") => Ok(IndexOptions::Offsets),
+            _ => Err(MappingError::InvalidIndexOptions {
+                field: field.to_owned(),
+                value: value.to_string(),
+            }),
+        })
+        .transpose()?;
+
+    let mut mapping = FieldMapping::with_norms(field_type, analyzer, norms)
         .with_custom_analyzer(custom_analyzer)
         .with_search_analyzer(search_analyzer, custom_search_analyzer)
         .with_normalizer(normalizer)
@@ -1607,7 +1671,9 @@ fn parse_field_definition(
         .with_index_prefixes(index_prefixes)
         .with_date_format(date_format)
         .with_ignore_above(ignore_above)
-        .with_subfields(subfields))
+        .with_subfields(subfields);
+    mapping.index_options = index_options;
+    Ok(mapping)
 }
 
 fn parse_index_prefixes(field: &str, value: &Value) -> Result<FieldPrefixes, MappingError> {
@@ -1670,6 +1736,8 @@ fn parse_index_prefixes(field: &str, value: &Value) -> Result<FieldPrefixes, Map
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum MappingError {
+    #[error("invalid index_options {value} for field [{field}]")]
+    InvalidIndexOptions { field: String, value: String },
     #[error("mapping properties must be an object")]
     PropertiesNotObject,
     #[error("mapping field name cannot be empty")]

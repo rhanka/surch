@@ -5785,3 +5785,270 @@ async fn unsupported_search_features_fail_before_selection() {
         );
     }
 }
+
+async fn span_request(
+    router: &axum::Router,
+    method: Method,
+    uri: &str,
+    body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    (response.status(), response_json(response).await)
+}
+
+#[tokio::test]
+async fn span_mapping_errors_are_checked_before_candidate_recall() {
+    use serde_json::json;
+
+    let router = app_router();
+    assert_eq!(span_request(&router, Method::PUT, "/spans", json!({
+        "mappings": {"properties": {
+            "t": {"type": "text", "fields": {"raw": {"type": "keyword", "normalizer": "norm"}}},
+            "f": {"type": "text", "index_options": "freqs"},
+            "n": {"type": "integer"},
+            "d": {"type": "date"},
+            "g": {"type": "geo_point"}
+        }}
+    })).await.0, StatusCode::OK);
+    let search = |query| {
+        span_request(
+            &router,
+            Method::POST,
+            "/spans/_search",
+            json!({"query": query}),
+        )
+    };
+    for query in [
+        json!({"span_term": {"n": 1}}),
+        json!({"span_term": {"d": "2026-12-29"}}),
+        json!({"span_term": {"g": "0,0"}}),
+        json!({"function_score": {
+            "query": {"match_all": {}},
+            "functions": [{"filter": {"span_term": {"n": 1}}, "weight": 2}]
+        }}),
+    ] {
+        let (status, response) = search(query).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+        assert_eq!(
+            response["error"]["root_cause"][0]["type"],
+            "query_shard_exception"
+        );
+    }
+    let (status, mapping) =
+        span_request(&router, Method::GET, "/spans/_mapping", json!(null)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        mapping["spans"]["mappings"]["properties"]["f"]["index_options"],
+        "freqs"
+    );
+    assert_eq!(
+        search(json!({"span_term": {"f": "martin"}})).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        span_request(
+            &router,
+            Method::PUT,
+            "/spans/_doc/1?refresh=true",
+            json!({
+                "t": "Martin", "f": "Martin"
+            })
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+
+    for (field, value) in [("f", "martin"), ("t.raw", "MARTIN")] {
+        let (status, response) = search(json!({"bool": {
+            "must": {"term": {"t": "martin"}},
+            "should": {"span_first": {"match": {"span_term": {field: value}}, "end": 1}}
+        }}))
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{response}");
+        assert_eq!(
+            response["error"]["root_cause"][0]["type"],
+            "illegal_state_exception"
+        );
+        let (status, response) = search(json!({"span_term": {field: "absent"}})).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(response["hits"]["total"]["value"], 0);
+    }
+}
+
+#[tokio::test]
+async fn span_dsl_and_verbatim_postings() {
+    use serde_json::json;
+
+    let router = app_router();
+    assert_eq!(
+        span_request(
+            &router,
+            Method::PUT,
+            "/spans/_doc/1?refresh=true",
+            json!({"t": "Martin"})
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    let search = |query| {
+        span_request(
+            &router,
+            Method::POST,
+            "/spans/_search",
+            json!({"query": query}),
+        )
+    };
+    for (value, total) in [("martin", 1), ("MARTIN", 0), ("martin paul", 0), ("", 0)] {
+        let (status, response) =
+            search(json!({"span_term": {"t": {"value": value, "boost": 2}}})).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(response["hits"]["total"]["value"], total, "{response}");
+    }
+    for value in [json!(true), json!(1)] {
+        let (status, response) = search(json!({"span_term": {"t": value}})).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(response["hits"]["total"]["value"], 0);
+    }
+    for query in [
+        json!({"span_first": {"end": 1}}),
+        json!({"span_first": {"match": {"span_term": {"t": "martin"}}}}),
+        json!({"span_first": {"match": {"match": {"t": "martin"}}, "end": 1}}),
+        json!({"span_first": {"match": {"span_term": {"t": {"value": "martin", "boost": 2}}}, "end": 1}}),
+        json!({"span_first": {"match": {"span_term": {"t": "martin"}}, "end": -1}}),
+        json!({"span_first": {"match": {"span_term": {"t": "martin"}}, "end": 2147483648_u64}}),
+        json!({"span_term": {"t": null}}),
+        json!({"span_term": {"t": {"value": "martin", "other": 1}}}),
+    ] {
+        let (status, response) = search(query.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {response}");
+    }
+}
+
+#[tokio::test]
+async fn span_first_positions_and_scores_match_the_es_oracle() {
+    use serde_json::json;
+
+    let router = app_router();
+    let (status, response) = span_request(&router, Method::PUT, "/spans", json!({
+        "settings": {"analysis": {
+            "analyzer": {"arret": {"tokenizer": "standard", "filter": ["lowercase", "mots"]}},
+            "filter": {"mots": {"type": "stop", "stopwords": ["the"]}}
+        }},
+        "mappings": {"properties": {"t": {"type": "text"}, "s": {"type": "text", "analyzer": "arret"}}}
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    for (id, text, stop) in [
+        ("premier", json!("Martin Jean"), json!("smith")),
+        ("second", json!("Jean Martin"), json!("the smith")),
+        ("repete", json!("Martin Paul Martin Martin"), json!(null)),
+        ("repete2", json!("Paul Martin Martin Martin"), json!(null)),
+        ("multi1", json!(["Martin", "Durand"]), json!(null)),
+        ("multi2", json!(["Durand", "Martin"]), json!(null)),
+        ("videPuis", json!(["", "Martin"]), json!(null)),
+        ("nulPuis", json!([null, "Martin"]), json!(null)),
+        ("seul", json!("Martin"), json!(null)),
+        ("autre", json!("Durand Paul"), json!(null)),
+    ] {
+        assert_eq!(
+            span_request(
+                &router,
+                Method::PUT,
+                &format!("/spans/_doc/{id}?refresh=true"),
+                json!({"t": text, "s": stop})
+            )
+            .await
+            .0,
+            StatusCode::CREATED
+        );
+    }
+    let search = |query| {
+        span_request(
+            &router,
+            Method::POST,
+            "/spans/_search",
+            json!({
+                "size": 50, "query": query, "highlight": {"fields": {"t": {}}}
+            }),
+        )
+    };
+    let span = |field: &str, value: &str, end| {
+        json!({
+            "span_first": {"match": {"span_term": {field: value}}, "end": end}
+        })
+    };
+    let scores = |response: serde_json::Value| {
+        response["hits"]["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| {
+                (
+                    hit["_id"].as_str().unwrap().to_owned(),
+                    (hit["_score"].as_f64().unwrap() as f32).to_bits(),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let (status, response) = search(span("t", "martin", json!("1"))).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let first = scores(response);
+    let expected = [
+        ("nulPuis", 0.18658626_f32),
+        ("seul", 0.18658626),
+        ("premier", 0.14951614),
+        ("multi1", 0.14951614),
+        ("repete", 0.106999695),
+    ]
+    .map(|(id, score)| (id.to_owned(), score.to_bits()))
+    .into_iter()
+    .collect();
+    assert_eq!(first, expected);
+    for (end, size) in [(0, 0), (2, 7), (100, 7), (101, 8), (102, 9)] {
+        let (status, response) = search(span("t", "martin", json!(end))).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let hits = scores(response);
+        assert_eq!(hits.len(), size, "{end}: {hits:?}");
+        assert_eq!(hits.contains_key("videPuis"), end >= 101);
+        assert_eq!(hits.contains_key("multi2"), end >= 102);
+    }
+    let (status, response) = search(span("s", "smith", json!(1))).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(
+        scores(response).into_keys().collect::<Vec<_>>(),
+        ["premier"]
+    );
+    let (_, matched) = search(json!({"match": {"t": "martin"}})).await;
+    let (_, term) = search(json!({"span_term": {"t": "martin"}})).await;
+    assert_eq!(scores(matched), scores(term));
+
+    let (status, response) = span_request(
+        &router,
+        Method::POST,
+        "/spans/_search",
+        json!({
+            "query": {"bool": {"must": [
+                span("t", "martin", json!(1)), {"match": {"s": "smith"}}
+            ]}},
+            "highlight": {"fields": {"t": {}, "s": {}}}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["hits"]["total"]["value"], 1);
+    let highlight = &response["hits"]["hits"][0]["highlight"];
+    assert_eq!(highlight["s"], json!(["<em>smith</em>"]));
+    assert!(highlight.get("t").is_none());
+}

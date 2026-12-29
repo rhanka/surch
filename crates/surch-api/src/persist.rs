@@ -18,6 +18,7 @@ use serde_json::Value;
 use surch_index::document_index::{PersistedSegment, SegmentPersistCache};
 use surch_index::mapping::{
     AnalysisSettings, AnalyzerName, FieldMapping, FieldPrefixes, FieldType, IndexMapping,
+    IndexOptions,
 };
 use surch_store::persist::{
     atomic_replace_framed, fsync_dir, fsync_open_dir, is_tmp_name, FramedReader, FramedWriter,
@@ -48,7 +49,9 @@ pub(crate) const FORMAT_VERSION: u32 = 1;
 ///
 /// Bumped to 5 to commit write sequence numbers and versions alongside the
 /// documents. Older files seed them from the existing document ID slots.
+/// Version 6 preserves field index options for span query validation.
 pub(crate) const META_FORMAT_VERSION: u32 = 5;
+pub(crate) const META_FORMAT_VERSION_V6: u32 = 6;
 /// A previous `META` version, still readable (no document write history).
 pub(crate) const META_FORMAT_VERSION_V4: u32 = 4;
 /// A previous `META` version, still readable (no `ignore_above`).
@@ -65,15 +68,22 @@ thread_local! {
         const { std::cell::Cell::new(META_FORMAT_VERSION) };
 }
 
-/// The `META` version written by a commit: always
-/// [`META_FORMAT_VERSION`] outside tests.
-pub(crate) fn meta_write_version() -> u32 {
+/// Write v6 only when the mapping needs the index-options slot.
+pub(crate) fn meta_write_version_for(mapping: &IndexMapping) -> u32 {
     #[cfg(test)]
     {
-        META_WRITE_VERSION_FOR_TEST.with(std::cell::Cell::get)
+        let version = META_WRITE_VERSION_FOR_TEST.with(std::cell::Cell::get);
+        if version != META_FORMAT_VERSION {
+            return version;
+        }
     }
-    #[cfg(not(test))]
-    {
+    fn has_index_options(field: &FieldMapping) -> bool {
+        field.index_options.is_some() || field.fields.values().any(has_index_options)
+    }
+
+    if mapping.fields().any(|(_, field)| has_index_options(field)) {
+        META_FORMAT_VERSION_V6
+    } else {
         META_FORMAT_VERSION
     }
 }
@@ -607,6 +617,15 @@ fn put_field_mapping(out: &mut FramedWriter, field: &FieldMapping, version: u32)
             None => out.put_u8(0)?,
         }
     }
+    if version >= META_FORMAT_VERSION_V6 {
+        out.put_u8(match field.index_options {
+            None => 0,
+            Some(IndexOptions::Docs) => 1,
+            Some(IndexOptions::Freqs) => 2,
+            Some(IndexOptions::Positions) => 3,
+            Some(IndexOptions::Offsets) => 4,
+        })?;
+    }
     out.put_u64(field.fields.len() as u64)?;
     for (name, sub) in &field.fields {
         out.put_str(name)?;
@@ -654,6 +673,18 @@ fn get_field_mapping(input: &mut FramedReader, depth: u32, version: u32) -> Resu
     } else {
         None
     };
+    let index_options = if version >= META_FORMAT_VERSION_V6 {
+        match input.get_u8()? {
+            0 => None,
+            1 => Some(IndexOptions::Docs),
+            2 => Some(IndexOptions::Freqs),
+            3 => Some(IndexOptions::Positions),
+            4 => Some(IndexOptions::Offsets),
+            other => return Err(input.corrupt(format!("invalid index_options tag {other}"))),
+        }
+    } else {
+        None
+    };
     let count = input.get_count(8)?;
     let mut fields = BTreeMap::new();
     for _ in 0..count {
@@ -661,6 +692,7 @@ fn get_field_mapping(input: &mut FramedReader, depth: u32, version: u32) -> Resu
         fields.insert(name, get_field_mapping(input, depth + 1, version)?);
     }
     Ok(FieldMapping {
+        index_options,
         field_type,
         analyzer,
         custom_analyzer,
@@ -987,6 +1019,37 @@ mod tests {
         let bytes = fs::read(dir.join(manifest.meta.name)).expect("committed META reads");
         assert_eq!(&bytes[4..8], &META_KIND);
         u32::from_le_bytes(bytes[8..12].try_into().expect("version bytes"))
+    }
+
+    #[test]
+    fn meta_version_depends_on_index_options_and_round_trips() {
+        use crate::state::AppState;
+        use serde_json::json;
+
+        for (options, version) in [
+            (None, META_FORMAT_VERSION),
+            (Some("freqs"), META_FORMAT_VERSION_V6),
+        ] {
+            let root = scratch_dir("meta-index-options");
+            let mut subfield = json!({"type": "text"});
+            if let Some(options) = options {
+                subfield["index_options"] = json!(options);
+            }
+            let mapping = IndexMapping::from_properties_value(&json!({
+                "name": {"type": "text", "fields": {"sub": subfield}}
+            }))
+            .unwrap();
+            {
+                let app = AppState::open_with_data_dir(&root).unwrap();
+                app.create_index("names", Some(mapping.clone()), json!({}), BTreeMap::new());
+                app.index_document("names", "1", json!({"name": "Martin"}));
+                app.refresh_index("names").unwrap();
+            }
+            assert_eq!(meta_version_on_disk(&root, "names"), version);
+            let app = AppState::open_with_data_dir(&root).unwrap();
+            assert_eq!(app.count("names"), 1);
+            assert_eq!(app.index_mapping("names").unwrap(), mapping);
+        }
     }
 
     /// `META` format 4 adds `ignore_above`. A format-3 directory (written

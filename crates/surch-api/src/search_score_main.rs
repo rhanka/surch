@@ -85,6 +85,10 @@ fn lucene_query(query: &SearchQuery, ctx: &SearchScoringContext<'_>) -> PlanQuer
         }
         // Unified term guard, mirrored from the live scorer: a
         // raw-empty term leaf contributes nothing.
+        SearchQuery::SpanTerm { .. } | SearchQuery::SpanFirst { .. } => LuceneQuery::Opaque {
+            payload: PlanLeaf::Unscorable,
+            inner: None,
+        },
         SearchQuery::Term { field, value } => {
             match crate::state::accepted_term_token(field, value, ctx.mapping()) {
                 Some(term) => LuceneQuery::Term {

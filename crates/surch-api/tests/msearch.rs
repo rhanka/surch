@@ -243,3 +243,106 @@ async fn msearch_rejects_unpaired_lines_with_opensearch_error() {
         })
     );
 }
+
+#[tokio::test]
+async fn msearch_span_first_matchid_bool_b_requires_two_matching_clauses() {
+    use serde_json::json;
+    use std::fmt::Write;
+
+    let router = app_router();
+    let index = "span-matchid";
+    for first in [false, true] {
+        for matches in 0..=3 {
+            let doc = json!({
+                "matchid_date_birth_str": "19800101",
+                "matchid_name_match": match (first, matches) {
+                    (true, 0) => "Martin Jules Martin",
+                    (false, 0) => "Jules Martin Martin",
+                    (true, _) => "Martin Martin Paul",
+                    (false, _) => "Paul Martin Martin",
+                },
+                "matchid_location_city": if matches >= 2 { "paris" } else { "lyon" },
+                "matchid_location_country": if matches >= 3 { "france" } else { "suisse" },
+            });
+            index_doc(
+                &router,
+                index,
+                &format!("{first}-{matches}"),
+                &doc.to_string(),
+            )
+            .await;
+        }
+    }
+
+    let mut body = String::new();
+    for term in [None, Some("MARTIN"), Some("martin")] {
+        let mut should = vec![
+            json!({"match": {"matchid_name_match": "paul"}}),
+            json!({"match": {"matchid_location_city": "paris"}}),
+            json!({"match": {"matchid_location_country": "france"}}),
+        ];
+        if let Some(term) = term {
+            should.insert(
+                0,
+                json!({"span_first": {
+                    "match": {"span_term": {"matchid_name_match": term}},
+                    "end": 1
+                }}),
+            );
+        }
+        let request = json!({"size": 10, "query": {"bool": {
+            "must": [{"match": {"matchid_date_birth_str": "19800101"}}],
+            "should": [{"bool": {"should": should, "minimum_should_match": 2}}]
+        }}});
+        writeln!(body, "{{}}\n{request}").unwrap();
+    }
+    let repeated_term = json!({"query": {"bool": {
+        "must": {"match": {"matchid_date_birth_str": "19800101"}},
+        "filter": {"bool": {
+            "should": [
+                {"match": {"matchid_name_match": "MARTIN"}},
+                {"span_first": {
+                    "match": {"span_term": {"matchid_name_match": "martin"}},
+                    "end": 1
+                }}
+            ],
+            "minimum_should_match": 2
+        }}
+    }}});
+    writeln!(body, "{{}}\n{repeated_term}").unwrap();
+    let response = post_msearch(&router, &format!("/{index}/_msearch"), body).await;
+    let items = response["responses"].as_array().unwrap();
+    assert_eq!(items.len(), 4);
+    for item in &items[..3] {
+        assert_eq!(item["status"], 200, "{item}");
+        assert!(item.get("error").is_none(), "{item}");
+        assert_eq!(item["hits"]["total"]["value"], 8);
+    }
+    assert_eq!(items[0]["hits"], items[1]["hits"]);
+    let scores = |item: &serde_json::Value, id: &str| {
+        item["hits"]["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|hit| hit["_id"] == id)
+            .unwrap()["_score"]
+            .as_f64()
+            .unwrap()
+    };
+    for matches in 0..=3 {
+        let first = format!("true-{matches}");
+        let second = format!("false-{matches}");
+        assert_eq!(scores(&items[0], &second), scores(&items[2], &second));
+        if matches == 0 {
+            assert_eq!(scores(&items[0], &first), scores(&items[2], &first));
+        } else {
+            assert!(scores(&items[2], &first) > scores(&items[0], &first));
+        }
+    }
+    let repeated_term = &items[3];
+    assert_eq!(repeated_term["status"], 200, "{repeated_term}");
+    assert_eq!(repeated_term["hits"]["total"]["value"], 4);
+    for hit in repeated_term["hits"]["hits"].as_array().unwrap() {
+        assert!(hit["_id"].as_str().unwrap().starts_with("true-"));
+    }
+}
