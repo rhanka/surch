@@ -130,8 +130,23 @@ de performance reste ouverte.
 - [x] Corriger les huit écarts du job ES dans le parsing span, la validation
   des positions et la relecture des valeurs multiples. Le comparateur du
   harnais vérifie déjà l’unicité des identifiants des deux réponses.
-- [ ] Vérifier les 30 cas et les contrôles de casse après le push du conducteur.
-  Aucun build Rust local pour cette reprise (moins de 40 000 Mo libres).
+- [x] Vérifier les 30 cas et les contrôles de casse après le push du conducteur.
+  Le [run `52521355097`](https://github.com/rhanka/surch/actions/runs/52521355097)
+  passe sur `27484bb0`.
 - [x] Relever les verdicts du premier run. Le job de mesure release
   `162484367036` réussit et le job d’oracle `162484367447` échoue.
   Le statut de merge de la PR #120 reste ouvert.
+- [x] Ajouter le job release `main` contre le HEAD de la PR entière pour
+  les requêtes sans `span_first`. Le job résout les deux SHAs en CI et
+  rejoue les 60 000 documents inventés avec le mapping dataprep, d’abord
+  en forme D, puis en forme N. Chaque forme suit ABBAABBA, avec un serveur
+  neuf par passage, 240 requêtes d’échauffement et 480 mesurées par lots
+  de 20. Budget CI estimé à 15–25 min, délai maximal de 25 min.
+  YAML, blocs Bash et syntaxe Node vérifiés. Sur des doubles HTTP, les
+  16 passages utilisent le même corpus et des requêtes sans span. Les
+  médianes, les min/max et le détail au seuil de 5 % sont vérifiés, ainsi
+  que les huit passages du mode P2-2.
+- [ ] Après le push du conducteur, relever la médiane et le min/max des p95
+  par ref dans l’artefact `span-first-main-pr-release`. Si la hausse de la
+  médiane dense atteint 5 %, examiner les passages concernés avant de
+  présenter la fusion de la PR #120. Aucun build Rust local pour cette reprise.

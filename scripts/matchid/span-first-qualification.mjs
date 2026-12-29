@@ -11,11 +11,12 @@ import { createGunzip } from 'node:zlib';
 // is sent to either server. The file-backed qualification is Surch-only.
 const [surch, elastic = '-', fixture = 'tests/matchid_compat/deces/slice-10000.ndjson.gz', layout] =
   process.argv.slice(2);
-const benchmark = surch === '--release-abba';
+const benchmark = surch === '--release-abba' || surch === '--release-main-pr';
 const es = benchmark || elastic === '-' ? null : elastic;
 const suffix = randomUUID().slice(0, 8);
 const batchSize = 20;
 const queryCount = 240;
+const releaseRepeats = 2;
 
 async function request(base, method, path, payload) {
   const ndjson = typeof payload === 'string';
@@ -439,7 +440,7 @@ function* denseDocuments(count) {
   }
 }
 
-async function releasePass(binary, directory, name, form, docs) {
+async function releasePass(binary, directory, name, form, docs, variant = 'span') {
   const port = process.env.SURCH_BENCH_PORT ?? '17700';
   const url = `http://127.0.0.1:${port}`;
   const log = openSync(join(directory, `${name}.log`), 'w');
@@ -467,22 +468,24 @@ async function releasePass(binary, directory, name, form, docs) {
     assert(ready, `Surch did not become healthy. See ${name}.log`);
     const index = 'span-dense';
     const { rows, ingest_ms } = await ingest(url, index, false, denseDocuments(docs), true);
-    const warmup = await replay(url, index, form, 'upper', 'span', rows);
+    const warmup = await replay(url, index, form, 'upper', variant, rows);
     assert(warmup.results.every(({ total }) => total.value > 10), 'Dense queries must exceed top-10');
     const rssBefore = rss(child.pid);
-    const before = await counters(url);
+    const before = variant === 'span' ? await counters(url) : null;
     const samples = [];
-    for (let repeat = 0; repeat < 2; repeat++) {
-      const { latencies, results } = await replay(url, index, form, 'upper', 'span', rows);
+    for (let repeat = 0; repeat < releaseRepeats; repeat++) {
+      const { latencies, results } = await replay(url, index, form, 'upper', variant, rows);
       assert.deepEqual(results, warmup.results, 'Repeated queries must return identical hits and scores');
       samples.push(...latencies);
     }
     const rssAfter = rss(child.pid);
-    const after = await counters(url);
-    assert.equal(after.absent - before.absent, rows.length * 2, 'Dictionary-miss path coverage');
-    assert.equal(after.topk - before.topk, rows.length * 2, 'Exact bool Top-K coverage');
-    assert.equal(after.scans - before.scans, 0, 'Full scans');
-    assert.equal(after.reads - before.reads, 0, 'Tie-break reads');
+    if (before) {
+      const after = await counters(url);
+      assert.equal(after.absent - before.absent, rows.length * releaseRepeats, 'Dictionary-miss path coverage');
+      assert.equal(after.topk - before.topk, rows.length * releaseRepeats, 'Exact bool Top-K coverage');
+      assert.equal(after.scans - before.scans, 0, 'Full scans');
+      assert.equal(after.reads - before.reads, 0, 'Tie-break reads');
+    }
     return {
       ingest_ms, samples_ms: samples, latency_ms: latencySummary(samples),
       rss_before: rssBefore, rss_after: rssAfter,
@@ -543,7 +546,89 @@ async function releaseAbba(before, after, directory) {
   process.stdout.write(markdown);
 }
 
-if (benchmark) {
+const ms = (value) => value.toFixed(2);
+const mib = (kib) => (kib / 1024).toFixed(1);
+const changePct = (before, after) => 100 * (after / before - 1);
+const signedPct = (value) => `${value >= 0 ? '+' : ''}${value.toFixed(2)} %`;
+
+function passageP95(runs, revision) {
+  const values = runs.filter((run) => run.revision === revision)
+    .map((run) => run.latency_ms.p95).sort((a, b) => a - b);
+  const middle = Math.floor(values.length / 2);
+  const median = values.length % 2 ? values[middle] : (values[middle - 1] + values[middle]) / 2;
+  return { median, min: values[0], max: values.at(-1) };
+}
+
+async function releaseMainPr(before, after, directory) {
+  assert(before && after && directory,
+    'Usage: node scripts/matchid/span-first-qualification.mjs --release-main-pr BEFORE_BIN AFTER_BIN REPORT_DIR');
+  const revisions = { before: process.env.SURCH_BEFORE_SHA, after: process.env.SURCH_AFTER_SHA };
+  for (const revision of Object.values(revisions)) assert.match(revision ?? '', /^[0-9a-f]{40}$/);
+  const docs = Number(process.env.SURCH_BENCH_DOCS ?? 60_000);
+  assert(Number.isSafeInteger(docs) && docs >= queryCount);
+  const binaries = { before, after };
+  const abba = ['before', 'after', 'after', 'before'];
+  const order = [...abba, ...abba];
+  const measuredQueries = queryCount * releaseRepeats;
+  const threshold = 5;
+  const runs = [];
+  const summary = [
+    '# Mesure release main vs PR (sans span_first)', '',
+    `- Avant (A, origin/main) : \`${revisions.before}\``,
+    `- Après (B, HEAD de la PR) : \`${revisions.after}\``,
+    `- ${docs} documents denses inventés et mapping dataprep. Ordre ABBAABBA par forme.`,
+    `- Par passage : processus neuf, ingestion, ${queryCount} requêtes d’échauffement, ${measuredQueries} mesurées.`,
+    `- Latence en ms par lot de ${batchSize} requêtes. Le RSS pic inclut l’ingestion.`,
+  ];
+  mkdirSync(directory, { recursive: true });
+  for (const [form, label] of [['D', 'dense'], ['N', 'forme N']]) {
+    const passages = [];
+    summary.push('', `## ${label}`, '',
+      '| Passage | Ref | p50 | p95 | p99 | max | RSS pic MiB | RSS final MiB | Ingestion s |',
+      '| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |');
+    for (const [position, revision] of order.entries()) {
+      const pass = position + 1;
+      const result = await releasePass(binaries[revision], directory, `${form}-${pass}-${revision}`, form, docs, 'omit');
+      const run = { form, pass, revision, ...result };
+      passages.push(run);
+      runs.push(run);
+      writeFileSync(join(directory, 'runs.json'), JSON.stringify({
+        docs, revisions, order, batchSize, warmupQueries: queryCount, measuredQueries, runs,
+      }, null, 2) + '\n');
+      const { p50, p95, p99, max } = result.latency_ms;
+      const ref = revision === 'before' ? 'A (main)' : 'B (PR)';
+      summary.push(`| ${[pass, ref, ...[p50, p95, p99, max].map(ms),
+        mib(result.rss_after.peak_kib), mib(result.rss_after.final_kib),
+        (result.ingest_ms / 1000).toFixed(1)].join(' | ')} |`);
+    }
+    const baseline = passageP95(passages, 'before');
+    const candidate = passageP95(passages, 'after');
+    const change = changePct(baseline.median, candidate.median);
+    summary.push('',
+      `${label} médiane p95 : avant ${ms(baseline.median)} ms, après ${ms(candidate.median)} ms, Δ ${signedPct(change)} (seuil swarm ${threshold} %).`,
+      `- Min/max des p95 avant : ${ms(baseline.min)} / ${ms(baseline.max)} ms.`,
+      `- Min/max des p95 après : ${ms(candidate.min)} / ${ms(candidate.max)} ms.`);
+    if (change >= threshold) {
+      summary.push('', `Écarts entre passages consécutifs pour ${label}`, '',
+        '| Passage avant | Passage après | p95 avant (ms) | p95 après (ms) | Δ p95 |',
+        '| ---: | ---: | ---: | ---: | ---: |');
+      for (let i = 0; i < passages.length; i += 2) {
+        const pair = passages.slice(i, i + 2);
+        const a = pair.find((run) => run.revision === 'before');
+        const b = pair.find((run) => run.revision === 'after');
+        const beforeP95 = a.latency_ms.p95;
+        const afterP95 = b.latency_ms.p95;
+        summary.push(`| ${a.pass} | ${b.pass} | ${ms(beforeP95)} | ${ms(afterP95)} | ${signedPct(changePct(beforeP95, afterP95))} |`);
+      }
+    }
+    writeFileSync(join(directory, 'summary.md'), summary.join('\n') + '\n');
+  }
+  process.stdout.write(summary.join('\n') + '\n');
+}
+
+if (surch === '--release-main-pr') {
+  await releaseMainPr(elastic, fixture, layout);
+} else if (benchmark) {
   await releaseAbba(elastic, fixture, layout);
 } else {
   assert(surch && (!layout || layout === 'dense'),
