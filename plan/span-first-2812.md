@@ -92,9 +92,12 @@ ou remplacée par `match`.
 
 Le [harnais de qualification](../scripts/matchid/span-first-qualification.mjs)
 construit le gabarit en donnant un ordre déterministe aux éléments du
-nom composé. Il prend une URL Surch, une URL ES facultative, un fichier
-NDJSON (gzip accepté) et le mode facultatif `dense`. Sans URL ES, les
-30 cas sémantiques ne décrivent que Surch et l’oracle reste `unverified`.
+nom composé. En mode Surch seul, il prend un fichier NDJSON (gzip accepté)
+et le mode facultatif `dense`. Avec une URL ES 8.6.1, il rejoue les 30 cas
+sémantiques et les contrôles de casse sur des documents inventés. Une
+divergence de statut, de type d’erreur, de total, d’identifiant ou de bits
+de score fait échouer le job. Les rangs à score égal peuvent permuter
+dans le top-10, qui contient tous les hits de ce petit corpus.
 Les mesures désactivent le cache de réponse et l’inclusion de `_source`
 dans les résultats.
 
@@ -104,3 +107,25 @@ documents denses, le p95 en majuscules augmente de 13,3 % en forme N et
 de 12,9 % en forme D avec le mapping dataprep. Les mesures sont en
 profil de développement, après échauffement et en ordre ABBA. La porte
 de performance reste ouverte.
+
+## Reprise de la PR #120
+
+- [x] Temps 0 (`8b0e3397`). Produire un META v6 valide avant de forger les
+  versions futures. Le test précédent réétiquetait des octets v5 en v6.
+  Suite `persistence.rs` complète, 17/17.
+- [x] Temps 1 (`ac8b0251`). Vérifier `MARTIN` à `size: 2` contre la clause
+  omise, avec deux hydratations et zéro relecture de départage.
+- [x] Temps 2 (`45051af4`). Retirer le contrôle de scoring déjà effectué
+  par `set_batch_slot`.
+- [x] Temps 3. Ajouter les jobs de comparaison ES et de mesure release
+  ABBA dans `.github/workflows/span-first.yml`. Le job de mesure compare
+  `96579bc6` et `45051af4` sur 60 000 documents denses inventés, par forme
+  N et D en majuscules. Il publie les mesures et le résumé Markdown.
+  YAML, blocs Bash et syntaxe Node vérifiés localement. Sur des doubles HTTP,
+  une divergence de score donne un code non nul et les huit passages ABBA
+  produisent les données et le résumé attendus.
+- [ ] Vérifier les suites span, score et msearch ainsi que Clippy sur la
+  révision corrigée. La compilation locale a été interrompue sous
+  40 000 Mo libres et le cache Cargo partagé a été vidé.
+- [ ] Relever les premiers verdicts des deux jobs après le push du
+  conducteur. Le statut de merge de la PR #120 reste ouvert.

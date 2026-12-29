@@ -1,0 +1,114 @@
+name: span-first qualification
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  RUSTUP_TOOLCHAIN: '1.91.1'
+  CARGO_INCREMENTAL: 0
+
+concurrency:
+  group: span-first-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  oracle:
+    name: 30 cas ES 8.6.1
+    if: github.head_ref == 'fix/span-first-2812'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    services:
+      elasticsearch:
+        image: docker.elastic.co/elasticsearch/elasticsearch:8.6.1
+        ports:
+          - 9200:9200
+        env:
+          discovery.type: single-node
+          xpack.security.enabled: "false"
+          ingest.geoip.downloader.enabled: "false"
+          xpack.ml.enabled: "false"
+          ES_JAVA_OPTS: -Xms768m -Xmx768m
+          # Keep ES's default percentage watermarks. The matchID host's
+          # 38/36/35 GB free-space thresholds do not fit runner disks and
+          # have no effect on the search semantics being compared.
+        options: >-
+          --health-cmd "curl -fsS 'http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=5s' || exit 1"
+          --health-interval 10s
+          --health-timeout 10s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - name: Build Surch in release mode
+        run: cargo build --release --locked -p surch-api --bin surch-api
+      - name: Compare the synthetic cases
+        run: |
+          mkdir -p reports
+          SURCH_HOST=127.0.0.1 SURCH_PORT=7700 ./target/release/surch-api > reports/surch.log 2>&1 &
+          surch_pid=$!
+          trap 'kill "$surch_pid" 2>/dev/null || true' EXIT
+          curl -fsS --max-time 10 'http://127.0.0.1:9200/_cluster/health?wait_for_status=yellow&timeout=5s'
+          curl -fsS --retry 30 --retry-connrefused --retry-delay 1 --max-time 2 http://127.0.0.1:7700/
+          kill -0 "$surch_pid"
+          node scripts/matchid/span-first-qualification.mjs http://127.0.0.1:7700 http://127.0.0.1:9200 \
+            2>&1 | tee reports/semantic.log
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: span-first-es-8.6.1
+          path: reports/
+
+  release-abba:
+    name: Mesure release avant/après P2-2
+    # The pinned, before/after experiment belongs to the span-first PR.
+    if: github.head_ref == 'fix/span-first-2812'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    env:
+      SURCH_BEFORE_SHA: 96579bc67829d6b0c653535ec72a83a7db1f35c2
+      SURCH_AFTER_SHA: 45051af41fcc7dad55d063c7843d26ba99690593
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - name: Build both release binaries on this runner
+        run: |
+          git merge-base --is-ancestor "$SURCH_BEFORE_SHA" "$SURCH_AFTER_SHA"
+          git merge-base --is-ancestor "$SURCH_AFTER_SHA" HEAD
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/span-first-target"
+          source_dir="$RUNNER_TEMP/span-first-source"
+          bin_dir="$RUNNER_TEMP/span-first-bin"
+          mkdir -p "$source_dir" "$bin_dir"
+          for revision in "$SURCH_BEFORE_SHA" "$SURCH_AFTER_SHA"; do
+            # Use fresh mtimes so Cargo invalidates workspace crates at this path.
+            git archive "$revision" | tar -xm -C "$source_dir"
+            cargo build --manifest-path "$source_dir/Cargo.toml" --release --locked -p surch-api --bin surch-api
+            cp "$CARGO_TARGET_DIR/release/surch-api" "$bin_dir/$revision"
+            rm -rf "$source_dir"
+            mkdir "$source_dir"
+          done
+      - name: Run the dense forms in ABBA order
+        run: |
+          bin_dir="$RUNNER_TEMP/span-first-bin"
+          node scripts/matchid/span-first-qualification.mjs --release-abba \
+            "$bin_dir/$SURCH_BEFORE_SHA" "$bin_dir/$SURCH_AFTER_SHA" reports
+          cat reports/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: span-first-p2-2-release-abba
+          path: reports/

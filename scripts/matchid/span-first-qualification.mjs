@@ -1,22 +1,21 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
-import { createReadStream, readFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { closeSync, createReadStream, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createGunzip } from 'node:zlib';
 
-// Use dedicated local servers. An optional ES endpoint enables differential
-// tests and records previously unverified semantics from its actual replies.
+// Use dedicated servers. With an ES URL, only the invented semantic fixture
+// is sent to either server. The file-backed qualification is Surch-only.
 const [surch, elastic = '-', fixture = 'tests/matchid_compat/deces/slice-10000.ndjson.gz', layout] =
   process.argv.slice(2);
-assert(surch && (!layout || layout === 'dense'),
-  'Usage: node scripts/matchid/span-first-qualification.mjs SURCH_URL [ES_URL|-] [NDJSON[.gz]] [dense]');
-const es = elastic === '-' ? null : elastic;
-assert(!es || new URL(es).origin !== new URL(surch).origin, 'Surch and ES must be separate endpoints');
+const benchmark = surch === '--release-abba';
+const es = benchmark || elastic === '-' ? null : elastic;
 const suffix = randomUUID().slice(0, 8);
 const batchSize = 20;
 const queryCount = 240;
-const oracleVersion = es ? (await ok(es, 'GET', '/')).version.number : null;
-assert(!es || /^(7\.17|8\.)/.test(oracleVersion), `Unsupported ES version: ${oracleVersion}`);
 
 async function request(base, method, path, payload) {
   const ndjson = typeof payload === 'string';
@@ -41,14 +40,14 @@ const fold = (value) => String(value ?? '').normalize('NFKD').replace(/\p{M}/gu,
 const hash = (text) => [...text].reduce((value, part) =>
   Math.imul(value ^ part.charCodeAt(0), 16777619) >>> 0, 2166136261);
 
-function withDataprepFields(id, doc) {
+function withDataprepFields(id, doc, dense) {
   const last = fold(doc.NOM);
   const first = fold(doc.PRENOMS ?? doc.PRENOM);
   const firstNames = first.split(' ').slice(0, 2).join(' ');
   // Python's set order varies with its process seed. Pick a reproducible
   // order for each document so both engines receive the same material.
   const nameParts = hash(`name:${id}`) % 2 === 0 ? [last, first] : [first, last];
-  const date = layout === 'dense'
+  const date = dense
     ? new Date(Date.UTC(1940, 0, 1 + hash(`birth:${id}`) % 240)).toISOString().slice(0, 10).replaceAll('-', '')
     : String(doc.DATE_NAISSANCE ?? '');
   return {
@@ -75,15 +74,29 @@ function mapping(deaths) {
   return body;
 }
 
-async function ingest(base, index, deaths) {
-  await ok(base, 'PUT', `/${index}`, mapping(deaths));
+async function* fileDocuments() {
   const stream = createReadStream(fixture);
   const lines = createInterface({
     input: fixture.endsWith('.gz') ? stream.pipe(createGunzip()) : stream,
     crlfDelay: Infinity,
   });
-  const started = performance.now();
   let id;
+  for await (const line of lines) {
+    if (!line) continue;
+    if (id === undefined) {
+      id = JSON.parse(line).index._id;
+      assert.equal(typeof id, 'string');
+      continue;
+    }
+    yield [id, JSON.parse(line)];
+    id = undefined;
+  }
+  assert.equal(id, undefined, 'Unpaired bulk action');
+}
+
+async function ingest(base, index, deaths, documents = fileDocuments(), dense = layout === 'dense') {
+  await ok(base, 'PUT', `/${index}`, mapping(deaths));
+  const started = performance.now();
   let docs = 0;
   const buffer = [];
   const samples = [];
@@ -92,14 +105,8 @@ async function ingest(base, index, deaths) {
     assert.equal(result.errors, false, JSON.stringify(result.items?.find((item) => item.index?.error)));
     buffer.length = 0;
   };
-  for await (const line of lines) {
-    if (!line) continue;
-    if (id === undefined) {
-      id = JSON.parse(line).index._id;
-      assert.equal(typeof id, 'string');
-      continue;
-    }
-    const doc = withDataprepFields(id, JSON.parse(line));
+  for await (const [id, source] of documents) {
+    const doc = withDataprepFields(id, source, dense);
     buffer.push(JSON.stringify({ index: { _id: id } }), JSON.stringify(doc));
     if (doc.matchid_name_last_match && doc.matchid_date_birth_str &&
         doc.matchid_name_last_match !== doc.matchid_name_last_match.toUpperCase()) {
@@ -110,10 +117,8 @@ async function ingest(base, index, deaths) {
       });
     }
     docs++;
-    id = undefined;
     if (buffer.length === 2000) await flush();
   }
-  assert.equal(id, undefined, 'Unpaired bulk action');
   if (buffer.length) await flush();
   await ok(base, 'POST', `/${index}/_refresh`);
   assert.equal((await ok(base, 'GET', `/${index}/_count`)).count, docs);
@@ -213,8 +218,8 @@ async function pairedLatency(index, form, casing, reference, rows) {
   };
 }
 
-async function counters() {
-  const response = await fetch(surch + '/_prometheus_metrics', { signal: AbortSignal.timeout(10_000) });
+async function counters(base = surch) {
+  const response = await fetch(base + '/_prometheus_metrics', { signal: AbortSignal.timeout(10_000) });
   assert(response.ok);
   const lines = (await response.text()).split('\n');
   const read = (key) => Number(lines.find((line) => line.startsWith(key + ' '))?.split(' ').at(-1) ?? 0);
@@ -228,29 +233,34 @@ async function counters() {
   };
 }
 
-function rss() {
-  const pid = process.env.SURCH_QUALIFICATION_PID;
+function rss(pid = process.env.SURCH_QUALIFICATION_PID) {
   if (!pid) return null;
   const status = readFileSync(`/proc/${pid}/status`, 'utf8');
   const kb = (name) => Number(new RegExp(`^${name}:\\s+(\\d+) kB`, 'm').exec(status)[1]);
   return { peak_kib: kb('VmHWM'), final_kib: kb('VmRSS') };
 }
 
-function oracleEquivalent(local, expected) {
-  if (local.total.value !== expected.total.value || local.max !== expected.max ||
-      local.hits.length !== expected.hits.length) return false;
-  const scores = new Map(expected.hits);
-  const boundary = local.hits.at(-1)?.[1];
-  return local.hits.every(([id, bits], offset) =>
-    bits === expected.hits[offset][1] && (scores.get(id) === bits ||
-      (bits === boundary && local.total.value > local.hits.length && !scores.has(id))));
+function assertOracleHits(local, expected, label) {
+  // A single shard and fewer than 10 synthetic documents guarantee that
+  // top-10 contains every match. A tie can reorder IDs, never replace one.
+  for (const result of [local, expected]) {
+    assert.equal(result.total.relation, 'eq', label);
+    assert.equal(result.hits.length, result.total.value, label);
+    assert.equal(new Set(result.hits.map(([id]) => id)).size, result.hits.length, label);
+  }
+  const canonical = (result) => ({
+    ...result,
+    hits: [...result.hits].sort(([idA, bitsA], [idB, bitsB]) =>
+      bitsB - bitsA || idA.localeCompare(idB)),
+  });
+  assert.deepEqual(local.hits.map(([, bits]) => bits), expected.hits.map(([, bits]) => bits), label);
+  assert.deepEqual(canonical(local), canonical(expected), label);
 }
 
 async function qualify(deaths) {
   const index = `span-qualification-${suffix}-${deaths ? 'deaths' : 'dataprep'}`;
   try {
     const { docs, rows, ingest_ms } = await ingest(surch, index, deaths);
-    if (es) assert.equal((await ingest(es, index, deaths)).docs, docs);
     console.log(JSON.stringify({ index, fixture, layout: layout || 'original', docs, ingest_ms }));
     for (const form of deaths ? ['D'] : ['N', 'D']) {
       for (const casing of ['upper', 'lower']) {
@@ -283,34 +293,26 @@ async function qualify(deaths) {
         }
         const timing = await pairedLatency(index, form, casing, casing === 'upper' ? 'absent' : 'match', rows);
         const targetRssAfter = rss();
-        let comparison = 'unverified';
-        if (es) {
-          const expected = await replay(es, index, form, casing, 'span', rows);
-          comparison = {
-            matching: fast.results.filter((result, i) => oracleEquivalent(result, expected.results[i])).length,
-            queries: rows.length, es_ms: latencySummary(expected.latencies),
-          };
-        }
         console.log(JSON.stringify({
           index, form, casing, queries: rows.length, local_parity: rows.length,
           lazy_topk: after.lazy - before.lazy, dict_miss_noop: after.absent - before.absent,
           scans: after.scans - before.scans, tie_break_reads: after.reads - before.reads,
           changed_vs_absent: changes(baseline), changed_vs_match: changedVsMatch,
           ...timing,
-          rss_before: targetRssBefore, rss_after: targetRssAfter, oracle: comparison,
+          rss_before: targetRssBefore, rss_after: targetRssAfter, oracle: 'unverified',
         }));
-        if (es) assert.equal(comparison.matching, comparison.queries, 'ES score and hit parity');
       }
     }
   } finally {
-    for (const base of [surch, es].filter(Boolean)) await request(base, 'DELETE', `/${index}`);
+    await request(surch, 'DELETE', `/${index}`);
   }
 }
 
-async function semanticCases(base, engine) {
+async function semanticCases(base, engine, oracleVersion = null) {
   const index = `span-semantics-${suffix}`;
   const empty = index + '-empty';
   const body = mapping(false);
+  body.settings.index.number_of_shards = 1;
   body.settings.analysis.analyzer.arret = { tokenizer: 'standard', filter: ['lowercase', 'mots'] };
   body.settings.analysis.filter = { mots: { type: 'stop', stopwords: ['the'] } };
   body.mappings.properties = {
@@ -354,23 +356,204 @@ async function semanticCases(base, engine) {
       ['span-empty-value', span('t', '')],
       ...[101, 102, 103].map((end) => [`trailing-stop-end-${end}`, span('stop', 'martin', end)]),
     ];
+    assert.equal(cases.length, 30);
+    if (oracleVersion) {
+      const required = match('t', 'martin');
+      cases.push(
+        ['uppercase-span', { bool: { must: required, should: span('t', 'MARTIN') } }],
+        ['uppercase-omitted', required],
+        ['lowercase-span-control', { bool: { must: required, should: span('t', 'martin') } }],
+      );
+    }
+    const results = new Map();
     for (const [name, query, target = index] of cases) {
       const { status, json } = await request(base, 'POST', `/${target}/_search`, {
-        size: 20, query, _source: false,
+        size: oracleVersion ? 10 : 20, query, _source: false,
       });
       assert([200, 400, 500].includes(status), `${name}: unexpected HTTP ${status}`);
       console.log(JSON.stringify({
         case: name, engine, oracle: engine === 'elasticsearch' ? oracleVersion : 'unverified', status,
         result: status === 200 ? signature(json.hits) : json.error,
       }));
+      results.set(name, { status, result: status === 200 ? signature(json.hits) : json.error });
     }
+    return results;
   } finally {
     for (const target of [index, empty]) await request(base, 'DELETE', `/${target}`);
   }
 }
 
-if (es) await semanticCases(es, 'elasticsearch');
-else console.log(JSON.stringify({ semantic_oracle: 'unverified', reason: 'No ES endpoint supplied' }));
-await semanticCases(surch, 'surch');
-await qualify(false);
-await qualify(true);
+async function compareSemantics() {
+  assert.notEqual(new URL(es).origin, new URL(surch).origin, 'Surch and ES must be separate endpoints');
+  const version = (await ok(es, 'GET', '/')).version.number;
+  assert.equal(version, '8.6.1', 'Expected the matchID Elasticsearch oracle');
+  const expected = await semanticCases(es, 'elasticsearch', version);
+  const actual = await semanticCases(surch, 'surch', version);
+  const failures = [];
+  for (const [name, oracle] of expected) {
+    try {
+      const local = actual.get(name);
+      assert.equal(local.status, oracle.status, 'HTTP status');
+      if (oracle.status === 200) {
+        assertOracleHits(local.result, oracle.result, name);
+      } else {
+        // ES may wrap the same cause in a shard-execution envelope.
+        const cause = ({ result }) => result.root_cause?.[0]?.type ?? result.type;
+        assert.equal(typeof cause(oracle), 'string', 'ES error type');
+        assert.equal(cause(local), cause(oracle), 'Error cause type');
+      }
+    } catch (error) {
+      failures.push(`${name}: ${error.message}`);
+    }
+  }
+  for (const [engine, cases] of [['Elasticsearch', expected], ['Surch', actual]]) {
+    try {
+      const omitted = cases.get('uppercase-omitted');
+      const upper = cases.get('uppercase-span');
+      const lower = cases.get('lowercase-span-control');
+      assert.equal(omitted.status, 200);
+      assert.equal(upper.status, 200);
+      assert.equal(lower.status, 200);
+      assert(omitted.result.total.value > 0, 'Uppercase comparison needs matching hits');
+      assertOracleHits(upper.result, omitted.result, 'Uppercase span has no bonus');
+      assert(lower.result.max > omitted.result.max, 'Lowercase span adds a bonus');
+    } catch (error) {
+      failures.push(`${engine} casing: ${error.message}`);
+    }
+  }
+  assert.equal(failures.length, 0, failures.join('\n'));
+  console.log('30 semantic cases and uppercase/omitted/lowercase controls match Elasticsearch 8.6.1');
+}
+
+function* denseDocuments(count) {
+  const names = ['Varel', 'Solane', 'Tavin', 'Lorvel', 'Darnel', 'Minorel'];
+  const firstNames = ['Alven', 'Talia', 'Rovan', 'Ivara'];
+  for (let i = 0; i < count; i++) {
+    const id = String(i);
+    yield [id, {
+      NOM: names[hash(`last:${id}`) % names.length],
+      PRENOM: firstNames[hash(`first:${id}`) % firstNames.length],
+      COMMUNE_NAISSANCE: hash(`city:${id}`) % 2 ? 'Valerin' : 'Montavel',
+      PAYS_NAISSANCE: 'Elarie',
+    }];
+  }
+}
+
+async function releasePass(binary, directory, name, form, docs) {
+  const port = process.env.SURCH_BENCH_PORT ?? '17700';
+  const url = `http://127.0.0.1:${port}`;
+  const log = openSync(join(directory, `${name}.log`), 'w');
+  const child = spawn(binary, [], {
+    env: { ...process.env, SURCH_HOST: '127.0.0.1', SURCH_PORT: port, SURCH_DATA_DIR: '' },
+    stdio: ['ignore', log, log],
+  });
+  closeSync(log);
+  let spawnError;
+  child.on('error', (error) => { spawnError = error; });
+  const closed = new Promise((resolve) => child.once('close', resolve));
+  try {
+    let ready = false;
+    for (let attempt = 0; attempt < 60; attempt++) {
+      if (spawnError) throw spawnError;
+      assert.equal(child.exitCode, null, `Surch exited during startup. See ${name}.log`);
+      try {
+        ready = (await fetch(url, { signal: AbortSignal.timeout(1000) })).ok;
+      } catch {
+        // Retry while the child is starting.
+      }
+      if (ready) break;
+      await delay(500);
+    }
+    assert(ready, `Surch did not become healthy. See ${name}.log`);
+    const index = 'span-dense';
+    const { rows, ingest_ms } = await ingest(url, index, false, denseDocuments(docs), true);
+    const warmup = await replay(url, index, form, 'upper', 'span', rows);
+    assert(warmup.results.every(({ total }) => total.value > 10), 'Dense queries must exceed top-10');
+    const rssBefore = rss(child.pid);
+    const before = await counters(url);
+    const samples = [];
+    for (let repeat = 0; repeat < 2; repeat++) {
+      const { latencies, results } = await replay(url, index, form, 'upper', 'span', rows);
+      assert.deepEqual(results, warmup.results, 'Repeated queries must return identical hits and scores');
+      samples.push(...latencies);
+    }
+    const rssAfter = rss(child.pid);
+    const after = await counters(url);
+    assert.equal(after.absent - before.absent, rows.length * 2, 'Dictionary-miss path coverage');
+    assert.equal(after.topk - before.topk, rows.length * 2, 'Exact bool Top-K coverage');
+    assert.equal(after.scans - before.scans, 0, 'Full scans');
+    assert.equal(after.reads - before.reads, 0, 'Tie-break reads');
+    return {
+      ingest_ms, samples_ms: samples, latency_ms: latencySummary(samples),
+      rss_before: rssBefore, rss_after: rssAfter,
+      result_sha256: createHash('sha256').update(JSON.stringify(warmup.results)).digest('hex'),
+    };
+  } finally {
+    child.kill();
+    const forceKill = setTimeout(() => child.kill('SIGKILL'), 5000);
+    await closed;
+    clearTimeout(forceKill);
+  }
+}
+
+async function releaseAbba(before, after, directory) {
+  assert(before && after && directory,
+    'Usage: node scripts/matchid/span-first-qualification.mjs --release-abba BEFORE_BIN AFTER_BIN REPORT_DIR');
+  const docs = Number(process.env.SURCH_BENCH_DOCS ?? 60_000);
+  assert(Number.isSafeInteger(docs) && docs >= queryCount);
+  const revisions = { before: process.env.SURCH_BEFORE_SHA, after: process.env.SURCH_AFTER_SHA };
+  const binaries = { before, after };
+  const order = ['before', 'after', 'after', 'before'];
+  const runs = [];
+  mkdirSync(directory, { recursive: true });
+  const summary = [
+    '# Span-first P2-2 release ABBA', '',
+    `Before: ${revisions.before ?? before} · After: ${revisions.after ?? after}`,
+    `${docs} invented dense documents. Forms N and D, dataprep mapping, uppercase dictionary miss.`,
+    'Each pass starts one Surch process, ingests the same corpus, warms 240 queries and measures 480.',
+    'Latency is in ms per 20-item _msearch. Peak RSS is the process high-water mark, including ingestion.',
+    '', '| Form | Pass | Revision | p50 | p95 | p99 | max | RSS peak MiB | RSS final MiB |',
+    '| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |',
+  ];
+  const ms = ({ p50, p95, p99, max }) => [p50, p95, p99, max].map((value) => value.toFixed(2));
+  const mib = (kib) => (kib / 1024).toFixed(1);
+  for (const form of ['N', 'D']) {
+    for (const [position, revision] of order.entries()) {
+      const pass = position + 1;
+      const result = await releasePass(binaries[revision], directory, `${form}-${pass}-${revision}`, form, docs);
+      const first = runs.find((run) => run.form === form);
+      if (first) assert.equal(result.result_sha256, first.result_sha256, `${form}: before/after result parity`);
+      runs.push({ form, pass, revision, ...result });
+      writeFileSync(join(directory, 'runs.json'), JSON.stringify({ docs, revisions, order, batchSize, runs }, null, 2) + '\n');
+      summary.push(`| ${[form, pass, revision, ...ms(result.latency_ms),
+        mib(result.rss_after.peak_kib), mib(result.rss_after.final_kib)].join(' | ')} |`);
+    }
+  }
+  summary.push('', 'Pooled after vs before latency changes by form', '');
+  for (const form of ['N', 'D']) {
+    const pooled = (ref) => latencySummary(runs.filter(({ form: shape, revision }) =>
+      shape === form && revision === ref).flatMap(({ samples_ms }) => samples_ms));
+    const baseline = pooled('before');
+    const candidate = pooled('after');
+    const change = (key) => (100 * (candidate[key] / baseline[key] - 1)).toFixed(2);
+    summary.push(`- ${form} p50 ${change('p50')}%, p95 ${change('p95')}%, p99 ${change('p99')}%, max ${change('max')}%.`);
+  }
+  const markdown = summary.join('\n') + '\n';
+  writeFileSync(join(directory, 'summary.md'), markdown);
+  process.stdout.write(markdown);
+}
+
+if (benchmark) {
+  await releaseAbba(elastic, fixture, layout);
+} else {
+  assert(surch && (!layout || layout === 'dense'),
+    'Usage: node scripts/matchid/span-first-qualification.mjs SURCH_URL [ES_URL|-] [NDJSON[.gz]] [dense]');
+  if (es) {
+    await compareSemantics();
+  } else {
+    console.log(JSON.stringify({ semantic_oracle: 'unverified', reason: 'No ES endpoint supplied' }));
+    await semanticCases(surch, 'surch');
+    await qualify(false);
+    await qualify(true);
+  }
+}
