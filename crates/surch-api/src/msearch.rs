@@ -67,8 +67,7 @@ async fn execute_msearch(
         .get("max_concurrent_searches")
         .map(|value| parse_concurrency(value))
         .transpose()?;
-    let max_concurrent_searches =
-        concurrency.unwrap_or_else(|| state.search_executor().default_msearch_concurrency());
+    let max_concurrent_searches = state.search_executor().msearch_concurrency(concurrency);
 
     let (pairs, reservation) = execute_msearch_envelope(state, body.len(), move |_| {
         parse_msearch_pairs(&body, default_index.as_deref())
@@ -78,7 +77,6 @@ async fn execute_msearch(
     let responses = run_items(
         pairs,
         max_concurrent_searches,
-        concurrency.is_none(),
         reservation,
         |item, admission| {
             let submitted_at = Instant::now();
@@ -129,7 +127,6 @@ fn parse_concurrency(value: &str) -> Result<usize, OpenSearchError> {
 pub(crate) async fn run_items<T, F>(
     items: Vec<T>,
     concurrency: usize,
-    use_default_concurrency: bool,
     reservation: Arc<BatchReservation>,
     run: impl Fn(T, BatchItemAdmission) -> F,
 ) -> Vec<Value>
@@ -143,7 +140,6 @@ where
             let result = run(
                 item,
                 BatchItemAdmission {
-                    use_default_concurrency,
                     abandoned: Arc::clone(&abandoned),
                     reservation: Arc::clone(&reservation),
                 },

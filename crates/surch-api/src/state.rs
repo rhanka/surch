@@ -8030,6 +8030,13 @@ impl AppState {
             .get_or_init(crate::search_executor::SearchExecutor::from_env)
     }
 
+    /// Start draining search work during HTTP graceful shutdown.
+    pub fn refuse_waiting_searches(&self) {
+        if let Some(executor) = self.search_executor.get() {
+            executor.refuse_waiting_searches();
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn set_search_executor_for_test(
         &self,

@@ -35,10 +35,12 @@ semantics are not supported.
 
 ## Planned shutdown
 
-On SIGTERM or SIGINT, the server stops accepting connections, drains
-in-flight requests and refreshes each persistent index, including large
-indexes excluded from idle commits. A commit error is logged and causes
-a nonzero exit after the remaining indexes have been attempted. Allow
+On SIGTERM or SIGINT, waiting and newly submitted search requests receive
+HTTP 429 with `server is shutting down`. Searches already assigned a worker
+and every child of an open `_msearch` can finish. The server stops accepting
+connections, drains in-flight requests and refreshes each persistent index,
+including large indexes excluded from idle commits. A commit error is logged
+and causes a nonzero exit after the remaining indexes have been attempted. Allow
 enough time for the drain and **all** commits. Helm defaults to
 `terminationGracePeriodSeconds: 120`. Increase this for slow volumes
 and large workloads. The server handles the signal directly. A preStop

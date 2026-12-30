@@ -25,8 +25,9 @@ callers.
 | Environment variable | Default |
 | --- | --- |
 | `SURCH_SEARCH_THREADS` | Available CPU budget, rounded down to at least one worker. On Linux this accounts for CPU affinity and cgroup quota. |
-| `SURCH_SEARCH_QUEUE_CAPACITY` | Twice the worker count. Set `0` to reject whenever all worker slots are reserved. |
-| `SURCH_SEARCH_QUEUE_BYTES` | 16 MiB shared by queued unit request bodies and admitted `_msearch` bodies. |
+| `SURCH_SEARCH_QUEUE_CAPACITY` | 1000 waiting HTTP requests. Each `_msearch` counts as one request. Set `0` to reject requests that cannot start immediately. |
+| `SURCH_SEARCH_QUEUE_BYTES` | 64 MiB shared by waiting unit request bodies and admitted `_msearch` bodies. |
+| `SURCH_SEARCH_QUEUE_MAX_WAIT_MS` | 60000. Longest wait before a worker is assigned. Set `0` for no limit. |
 | `SURCH_SEARCH_MAX_DURATION_MS` | 60000. Longest time one search runs on its worker, queue wait excluded. Set `0` for no limit. |
 | `SURCH_SEARCH_MEMORY_LIMIT_BYTES` | 512 MiB. Heap one search may hold on its worker; past it the search is cancelled with HTTP 429 `circuit_breaking_exception`. Set `0` for no limit. |
 
@@ -36,27 +37,38 @@ with `timed_out: true`. Past the server limit it is cancelled and returns HTTP
 504 with `timeout_exception`, and `surch_search_cancelled_total` counts it
 under `cause="server_deadline"`. Items of an `_msearch` are limited one by one.
 
-Invalid values use the defaults. When the executor rejects a request, it
-returns HTTP 429 with `es_rejected_execution_exception` and names the
-limit. Dropping a queued unit request frees its slot and bytes. A scroll page
-dropped while it waits leaves its cursor available for retry.
+Invalid values use the defaults. Unit requests and batches take turns on the
+workers, with FIFO order for waiting unit requests and for waiting envelopes.
+Requests that exceed a queue limit return HTTP 429 with
+`es_rejected_execution_exception` and the applicable limit. A client that
+disconnects during the wait frees its slot and reserved bytes. A unit
+request that starts immediately uses no queue bytes.
 
-`_msearch` admits the envelope for parsing, then submits individual
-searches to the same FIFO queue. Every positive queue capacity reserves
-one waiting slot for unit requests. The number of admitted envelopes is
-limited to the worker count plus the remaining waiting slots. Admission
-charges the whole NDJSON body until the final child finishes or is
-cancelled. Child dispatch reuses that reservation.
+The executor admits each `_msearch` envelope as a whole and reserves the last
+waiting slot for unit requests. The NDJSON body is charged until its last child
+finishes or is cancelled. With `W` workers, at most
+`min(2 × W, W + max(queue capacity − 1, 0))` envelopes are open at once.
+An open envelope submits at most `min(max_concurrent_searches, 2 × W)`
+children at a time. Its children wait for workers under the envelope's
+reservation, including during graceful shutdown. `max_concurrent_searches`
+must be positive and defaults to `min(W, 10)`.
 
-The positive integer query parameter `max_concurrent_searches` limits
-the number of in-flight items per envelope and defaults to
-`max(1, min(search workers, 10))`. With queueing enabled, these default
-children can wait for a slot under their envelope's reservation. Children
-with explicit concurrency receive a rejection when their slots are full.
-An envelope rejected at admission returns HTTP 429. A rejected item appears
-in its original position in the HTTP 200 envelope with `status: 429` and
-`error.type: es_rejected_execution_exception`. The
-`surch_msearch_items_total` counter records admitted and rejected items.
+Surch counts HTTP requests toward the queue capacity of 1000. Elasticsearch
+8.6 counts shard searches toward `thread_pool.search.queue_size`.
+
+A scroll page refused or dropped while waiting leaves its cursor available
+for retry. Waiting leaves the context's expiry unchanged. If the context
+expires first, the page returns HTTP 404 with
+`search_context_missing_exception`. With the default wait limit, use
+`scroll=2m` or longer for workloads with a long queue.
+
+Each waiting request usually holds a connection and a file descriptor. Keep
+`RLIMIT_NOFILE` above the queue capacity plus the open index files.
+See [file descriptor sizing](docs/ops/file-descriptors.md).
+
+On SIGTERM or SIGINT, waiting and newly submitted requests receive HTTP 429
+with `server is shutting down`. Searches that already have a worker and
+the children of open envelopes finish normally.
 
 `took` measures elapsed milliseconds from submission through processing,
 including admission wait for `_search` (including cache hits) and scroll
@@ -64,7 +76,10 @@ pages. The `_msearch` envelope includes its admission wait, parsing and
 all child work. Each item measures from its own submission. `_count`
 returns the count and shard metadata. Queue depth, wait, rejections,
 active searches, and execution duration are available from
-`/_prometheus_metrics`.
+`/_prometheus_metrics`. The queue wait histogram covers jobs that start
+on a worker, including `_msearch` children. Refusals and abandonments in the
+queue are counted in `surch_search_rejected_total` and
+`surch_search_queue_abandoned_total`.
 
 ## Bulk admission
 

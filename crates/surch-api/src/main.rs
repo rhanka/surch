@@ -26,8 +26,9 @@ Environment:
                   start (unset: in-memory only). See docs/ops/persistence.md
   SURCH_MEMORY_LIMIT_BYTES    Process memory budget for scroll sizing (bytes)
   SURCH_SEARCH_THREADS         Search workers (default: available CPU budget)
-  SURCH_SEARCH_QUEUE_CAPACITY  Waiting requests (default: twice the workers)
-  SURCH_SEARCH_QUEUE_BYTES     Queued unit and admitted _msearch body bytes (default: 16777216)
+  SURCH_SEARCH_QUEUE_CAPACITY  Waiting HTTP requests (default: 1000)
+  SURCH_SEARCH_QUEUE_BYTES     Waiting unit and admitted _msearch body bytes (default: 67108864)
+  SURCH_SEARCH_QUEUE_MAX_WAIT_MS  Maximum HTTP queue wait in ms (default: 60000, 0: unlimited)
   SURCH_SEARCH_MAX_DURATION_MS Longest execution of one search, 0 for no limit (default: 60000)
   SURCH_SEARCH_MEMORY_LIMIT_BYTES Heap one search may hold per worker, 0 for no limit (default: 536870912)
   SURCH_BULK_THREADS           _bulk requests applied at once (default: available CPU budget)
@@ -272,8 +273,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     );
 
     eprintln!("surch-api listening on http://{}", listener.local_addr()?);
+    let shutdown_app = app.clone();
     axum::serve(listener, surch_api::app_router_with_state(shared))
-        .with_graceful_shutdown(signal)
+        .with_graceful_shutdown(async move {
+            signal.await;
+            shutdown_app.refuse_waiting_searches();
+        })
         .await?;
 
     // All accepted HTTP requests have drained. Stop scheduling new work.
