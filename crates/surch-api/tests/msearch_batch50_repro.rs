@@ -8,8 +8,13 @@ use std::{
     fmt::Write as _,
     fs,
     future::{poll_fn, Future},
+    panic::AssertUnwindSafe,
     path::PathBuf,
-    sync::Arc,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     task::Poll,
     time::{Duration, Instant},
 };
@@ -22,17 +27,21 @@ use axum::{
 };
 use serde::Serialize;
 use serde_json::{json, Value};
-use tokio::{sync::Barrier, task::JoinSet};
+use tokio::{
+    sync::{oneshot, Barrier},
+    task::{coop, JoinSet},
+    time::{sleep, timeout, timeout_at},
+};
 use tower::ServiceExt;
 
 const INDEX: &str = "batch-replay";
 const DOCS: usize = 240;
 const ERROR_BODY_BYTES: usize = 768;
-const TIGHT_QUEUE: usize = 2; // Default queue capacity with one search worker.
-const ROOMY_QUEUE: usize = 32 * 32 + 1; // Covers every child of 32 envelopes.
-const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
-const FRESH_BUDGET: usize = 0;
-const REPEATED_BUDGET: usize = 0;
+const TIGHT_QUEUE: u64 = 2; // Explicit small queue for the capacity control.
+const PUBLISHED_QUEUE: u64 = 1_000;
+const REQUEST_DEADLINE: Duration = Duration::from_secs(55);
+const PRODUCTION_BUDGET: Duration = Duration::from_secs(15);
+const READ_INTERVAL: Duration = Duration::from_millis(10);
 const BATCH_PATH: &str = "/batch-replay/_msearch";
 const SEARCH_PATH: &str = "/batch-replay/_search";
 
@@ -50,7 +59,7 @@ struct Case {
     regime: Regime,
     batch_size: usize,
     concurrency: usize,
-    queue_capacity: usize,
+    queue_capacity: Option<u64>,
     max_concurrent_searches: Option<usize>,
 }
 
@@ -79,6 +88,7 @@ struct Summary {
     signals: BTreeMap<&'static str, usize>,
     response_cache_hits: u64,
     wall_ms: u128,
+    max_envelope_ms: u128,
 }
 
 #[derive(Default)]
@@ -106,29 +116,58 @@ async fn send_batch(router: &Router, path: &str, body: String) -> Response {
     post(router, path, "application/x-ndjson", body).await
 }
 
-async fn fixture(queue_capacity: usize) -> Router {
+async fn fixture(queue_capacity: Option<u64>, t_ms: Option<u64>, report: &mut Report) -> Router {
     // This integration binary contains a single test. Each router captures its
     // executor settings at construction, before this process changes them again.
+    let search_keys: Vec<_> = std::env::vars_os()
+        .map(|(key, _)| key)
+        .filter(|key| key.as_encoded_bytes().starts_with(b"SURCH_SEARCH_"))
+        .collect();
+    for key in search_keys {
+        std::env::remove_var(key);
+    }
     std::env::set_var("SURCH_SEARCH_THREADS", "1");
-    std::env::set_var("SURCH_SEARCH_QUEUE_CAPACITY", queue_capacity.to_string());
-    std::env::set_var("SURCH_SEARCH_QUEUE_BYTES", (16 * 1024 * 1024).to_string());
+    if let Some(capacity) = queue_capacity {
+        std::env::set_var("SURCH_SEARCH_QUEUE_CAPACITY", capacity.to_string());
+    }
+    if let Some(t_ms) = t_ms {
+        std::env::set_var("SURCH_SEARCH_QUEUE_MAX_WAIT_MS", t_ms.to_string());
+    }
     let router = surch_api::app_router();
+    if timeout(Duration::from_secs(5), async {
+        while metrics(&router).await.gauge("workers") != Some(1) {
+            sleep(READ_INTERVAL).await;
+        }
+    })
+    .await
+    .is_err()
+    {
+        report
+            .checks
+            .push("expected one search worker within 5 s of opening the fixture".to_owned());
+    }
     let mapping = json!({"mappings": {"properties": {
         "name": {"type": "text"},
         "city": {"type": "keyword"},
         "birth": {"type": "date", "format": "yyyyMMdd"},
     }}});
-    let created = router
-        .clone()
-        .oneshot(
+    let created = timeout(
+        REQUEST_DEADLINE,
+        router.clone().oneshot(
             Request::put(format!("/{INDEX}"))
                 .header("content-type", "application/json")
                 .body(Body::from(mapping.to_string()))
                 .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(created.status(), StatusCode::OK);
+        ),
+    )
+    .await
+    .expect("create-index request timed out")
+    .unwrap();
+    if created.status() != StatusCode::OK {
+        report
+            .checks
+            .push(format!("create-index returned HTTP {}", created.status()));
+    }
     let mut bulk = String::new();
     for id in 0..DOCS {
         let action = json!({"index": {"_index": INDEX, "_id": id.to_string()}});
@@ -139,12 +178,22 @@ async fn fixture(queue_capacity: usize) -> Router {
         });
         writeln!(bulk, "{action}\n{document}").unwrap();
     }
-    let response = post(&router, "/_bulk?refresh=true", "application/x-ndjson", bulk).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    let body: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(body["errors"], false, "{body}");
-    assert_eq!(body["items"].as_array().unwrap().len(), DOCS);
+    let (status, body) = timeout(REQUEST_DEADLINE, async {
+        let response = post(&router, "/_bulk?refresh=true", "application/x-ndjson", bulk).await;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+    })
+    .await
+    .expect("fixture bulk request timed out");
+    if status != StatusCode::OK
+        || body["errors"] != false
+        || body["items"].as_array().map(Vec::len) != Some(DOCS)
+    {
+        report.checks.push(format!(
+            "fixture bulk did not index {DOCS} documents (HTTP {status}): {body}"
+        ));
+    }
     router
 }
 
@@ -183,27 +232,95 @@ fn batch_body(case: Case, batch: usize, fresh_offset: usize) -> String {
     body
 }
 
-async fn metric(router: &Router, name: &str) -> u64 {
-    let response = router
-        .clone()
-        .oneshot(
-            Request::get("/_prometheus_metrics")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    std::str::from_utf8(&bytes)
-        .unwrap()
-        .lines()
-        .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
-        .map_or(0, |sample| sample.parse().unwrap())
+struct Metrics(String);
+
+impl Metrics {
+    fn sum(&self, name: &str, labels: &[&str]) -> Option<u64> {
+        let mut samples = self.0.lines().filter_map(|line| {
+            let (series, value) = line.split_once(' ')?;
+            let suffix = series.strip_prefix(name)?;
+            let actual_labels = if suffix.is_empty() {
+                ""
+            } else {
+                suffix.strip_prefix('{')?.strip_suffix('}')?
+            };
+            labels
+                .iter()
+                .all(|label| actual_labels.split(',').any(|actual| actual == *label))
+                .then(|| value.parse::<u64>().expect("integer Prometheus sample"))
+        });
+        samples.next().map(|first| first + samples.sum::<u64>())
+    }
+
+    fn gauge(&self, name: &str) -> Option<u64> {
+        self.sum(&format!("surch_search_executor_{name}"), &[])
+    }
+
+    fn counter(&self, name: &str, labels: &[&str]) -> u64 {
+        self.sum(name, labels).unwrap_or(0)
+    }
+}
+
+async fn metrics(router: &Router) -> Metrics {
+    timeout(REQUEST_DEADLINE, async {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::get("/_prometheus_metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        if status != StatusCode::OK {
+            return Err(status);
+        }
+        Ok(Metrics(String::from_utf8(bytes.to_vec()).unwrap()))
+    })
+    .await
+    .expect("metrics request timed out")
+    .expect("metrics endpoint returned an error")
 }
 
 async fn cache_hits(router: &Router) -> u64 {
-    metric(router, "surch_search_cache_hit_total").await
+    metrics(router)
+        .await
+        .counter("surch_search_cache_hit_total", &[])
+}
+
+/// A full Tokio channel yields with an empty budget. Poll the HTTP request
+/// under that same constraint to stop at the envelope's first channel read.
+async fn poll_to_admission<F: Future + ?Sized>(
+    mut request: Pin<&mut F>,
+) -> Option<Poll<F::Output>> {
+    poll_fn(|cx| {
+        for _ in 0..=u8::MAX {
+            match coop::poll_proceed(cx) {
+                Poll::Ready(unit) => unit.made_progress(),
+                Poll::Pending => return Poll::Ready(Some(request.as_mut().poll(cx))),
+            }
+        }
+        Poll::Ready(None)
+    })
+    .await
+}
+
+async fn check_coop(report: &mut Report) {
+    let (tx, mut rx) = oneshot::channel();
+    if tx.send(7).is_err()
+        || !matches!(
+            poll_to_admission(Pin::new(&mut rx)).await,
+            Some(Poll::Pending)
+        )
+        || !matches!(timeout(REQUEST_DEADLINE, rx).await, Ok(Ok(7)))
+    {
+        report.checks.push(
+            "poll_to_admission did not suspend a full Tokio oneshot and resume with its value"
+                .to_owned(),
+        );
+    }
 }
 
 fn bounded_body(body: &str) -> (&str, bool) {
@@ -251,6 +368,11 @@ impl Failure {
             {
                 "envelope_queue_bytes"
             }
+            (None, Some(429), "es_rejected_execution_exception")
+                if reason.contains("queue wait limit [") =>
+            {
+                "queue_wait"
+            }
             _ => "other",
         };
         let (error_body, truncated) = bounded_body(error_body);
@@ -278,16 +400,33 @@ fn failed_item(item: &Value) -> bool {
             .is_none_or(|hits| hits == 0)
 }
 
+struct Observation {
+    failed_responses: usize,
+    failures: Vec<Failure>,
+    totals: Vec<Option<Value>>,
+    elapsed: Duration,
+}
+
+impl Observation {
+    fn envelope_failure(failure: Failure, elapsed: Duration) -> Self {
+        Self {
+            failed_responses: 1,
+            failures: vec![failure],
+            totals: Vec::new(),
+            elapsed,
+        }
+    }
+}
+
 async fn observe(
     case: Case,
     batch: usize,
     response: Option<Response>,
     elapsed: Duration,
-) -> (usize, Vec<Failure>) {
+) -> Observation {
     let Some(response) = response else {
-        return (
-            1,
-            vec![Failure::new(
+        return Observation::envelope_failure(
+            Failure::new(
                 case,
                 batch,
                 None,
@@ -295,16 +434,16 @@ async fn observe(
                 "harness deadline expired before receiving an HTTP response",
                 &Value::Null,
                 elapsed,
-            )],
+            ),
+            elapsed,
         );
     };
     let status = response.status().as_u16();
     let bytes = match to_bytes(response.into_body(), usize::MAX).await {
         Ok(bytes) => bytes,
         Err(error) => {
-            return (
-                1,
-                vec![Failure::new(
+            return Observation::envelope_failure(
+                Failure::new(
                     case,
                     batch,
                     None,
@@ -312,15 +451,15 @@ async fn observe(
                     &format!("could not read HTTP body: {error}"),
                     &Value::Null,
                     elapsed,
-                )],
+                ),
+                elapsed,
             );
         }
     };
     let body = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
     if status != 200 || !body["responses"].is_array() {
-        return (
-            1,
-            vec![Failure::new(
+        return Observation::envelope_failure(
+            Failure::new(
                 case,
                 batch,
                 None,
@@ -328,7 +467,8 @@ async fn observe(
                 &String::from_utf8_lossy(&bytes),
                 &body,
                 elapsed,
-            )],
+            ),
+            elapsed,
         );
     }
 
@@ -367,14 +507,24 @@ async fn observe(
             elapsed,
         ));
     }
-    (expected, failures)
+    let totals = items
+        .iter()
+        .take(case.batch_size)
+        .map(|item| (!failed_item(item)).then(|| item["hits"]["total"].clone()))
+        .collect();
+    Observation {
+        failed_responses: expected,
+        failures,
+        totals,
+        elapsed,
+    }
 }
 
 impl Report {
     fn record_case(
         &mut self,
         case: Case,
-        observations: Vec<(usize, Vec<Failure>)>,
+        observations: Vec<Observation>,
         budget: usize,
         hits: u64,
         wall: Duration,
@@ -383,9 +533,11 @@ impl Report {
         let mut affected_queries = 0;
         let mut failed_responses = 0;
         let batch_count = observations.len();
-        for (expected, failures) in observations {
-            failed_responses += expected;
-            for failure in failures {
+        let mut max_envelope = Duration::ZERO;
+        for observation in observations {
+            max_envelope = max_envelope.max(observation.elapsed);
+            failed_responses += observation.failed_responses;
+            for failure in observation.failures {
                 *signals.entry(failure.signal).or_insert(0) += 1;
                 affected_queries += failure.position.map_or(case.batch_size, |position| {
                     usize::from(position < case.batch_size)
@@ -402,6 +554,7 @@ impl Report {
             signals,
             response_cache_hits: hits,
             wall_ms: wall.as_millis(),
+            max_envelope_ms: max_envelope.as_millis(),
         });
         if failed_responses > budget {
             self.checks.push(format!(
@@ -415,57 +568,284 @@ impl Report {
     }
 }
 
-async fn run_case(router: &Router, report: &mut Report, case: Case) {
+const WAITED: &str = "surch_search_waited_total";
+const ABANDONED: &str = "surch_search_queue_abandoned_total";
+const REJECTED: &str = "surch_search_rejected_total";
+const ITEMS: &str = "surch_msearch_items_total";
+const MSEARCH: &str = r#"endpoint="_msearch""#;
+
+fn check_gauge(report: &mut Report, sample: &Metrics, case: &str, name: &str, expected: u64) {
+    let actual = sample.gauge(name);
+    if actual != Some(expected) {
+        report.checks.push(format!(
+            "{case}: expected {name}={expected}, got {actual:?}"
+        ));
+    }
+}
+
+fn check_idle(report: &mut Report, sample: &Metrics, case: Case) {
+    for name in ["active", "queue_depth", "queue_bytes", "open_envelopes"] {
+        check_gauge(report, sample, case.name, name, 0);
+    }
+}
+
+async fn finish_batch(
+    case: Case,
+    batch: usize,
+    request: impl Future<Output = Response>,
+    first: Option<Poll<(Response, Duration)>>,
+    started: Instant,
+) -> Observation {
+    let deadline = (started + REQUEST_DEADLINE).into();
+    let (response, elapsed) = match first {
+        Some(Poll::Ready((response, elapsed))) => (Some(response), elapsed),
+        Some(Poll::Pending) => (timeout_at(deadline, request).await.ok(), started.elapsed()),
+        None => {
+            let mut failure = Failure::new(
+                case,
+                batch,
+                None,
+                (None, None),
+                "poll_to_admission did not poll the request",
+                &Value::Null,
+                started.elapsed(),
+            );
+            failure.signal = "admission_not_polled";
+            return Observation::envelope_failure(failure, started.elapsed());
+        }
+    };
+    match timeout_at(deadline, observe(case, batch, response, elapsed)).await {
+        Ok(observation) => observation,
+        Err(_) => observe(case, batch, None, started.elapsed()).await,
+    }
+}
+
+async fn timed_batch(router: &Router, case: Case, batch: usize, body: String) -> Observation {
+    let started = Instant::now();
+    finish_batch(
+        case,
+        batch,
+        send_batch(router, BATCH_PATH, body),
+        Some(Poll::Pending),
+        started,
+    )
+    .await
+}
+
+fn timestamp_response(
+    first: Option<Poll<Response>>,
+    started: Instant,
+) -> Option<Poll<(Response, Duration)>> {
+    first.map(|poll| poll.map(|response| (response, started.elapsed())))
+}
+
+fn capacity_refusal(observation: &Observation, capacity: u64) -> bool {
+    matches!(observation.failures.as_slice(), [failure]
+        if failure.signal == "envelope_queue_or_in_flight"
+            && failure.error_body.contains(&format!("queue capacity [{capacity}]")))
+}
+
+struct CaseRun {
+    wall: Duration,
+    totals: Vec<Option<Value>>,
+}
+
+async fn run_case(
+    router: &Router,
+    report: &mut Report,
+    case: Case,
+    e1: Option<Duration>,
+    reference: Option<&[Option<Value>]>,
+) -> CaseRun {
+    let published = case.name == "published_default";
+    let production = published && case.batch_size == 50 && case.concurrency == 3;
+    let probe = published
+        && matches!(case.regime, Regime::Fresh)
+        && case.batch_size == 50
+        && case.concurrency == 32;
     let path = match case.max_concurrent_searches {
         Some(limit) => format!("{BATCH_PATH}?max_concurrent_searches={limit}"),
         None => BATCH_PATH.to_owned(),
     };
     let barrier = Arc::new(Barrier::new(case.concurrency + 1));
-    let before = cache_hits(router).await;
+    let reserved = Arc::new(AtomicU64::new(0));
+    let before = metrics(router).await;
     let mut sends = JoinSet::new();
     for batch in 0..case.concurrency {
-        let (router, path, barrier) = (router.clone(), path.clone(), barrier.clone());
+        let (router, path, barrier, reserved) = (
+            router.clone(),
+            path.clone(),
+            barrier.clone(),
+            reserved.clone(),
+        );
         let body = batch_body(case, batch, report.summaries.len() * 32 * 50);
         sends.spawn(async move {
+            let bytes = body.len() as u64;
+            let mut request = Box::pin(send_batch(&router, &path, body));
             barrier.wait().await;
             let started = Instant::now();
-            let response = tokio::time::timeout(REQUEST_DEADLINE, send_batch(&router, &path, body))
-                .await
-                .ok();
+            let first = timestamp_response(poll_to_admission(request.as_mut()).await, started);
+            if matches!(first, Some(Poll::Pending)) {
+                reserved.fetch_add(bytes, Ordering::Relaxed);
+            }
+            barrier.wait().await;
+            barrier.wait().await;
             (
                 batch,
-                observe(case, batch, response, started.elapsed()).await,
+                finish_batch(case, batch, request, first, started).await,
             )
         });
+    }
+
+    barrier.wait().await;
+    barrier.wait().await;
+    if probe {
+        let status = timeout(
+            REQUEST_DEADLINE,
+            post(
+                router,
+                SEARCH_PATH,
+                "application/json",
+                query(0, 0).to_string(),
+            ),
+        )
+        .await
+        .ok()
+        .map(|response| response.status());
+        if status != Some(StatusCode::OK) {
+            report.checks.push(format!(
+                "50x32 search probe expected HTTP 200, got {status:?}"
+            ));
+        }
+    }
+    let held = metrics(router).await;
+    check_gauge(
+        report,
+        &held,
+        case.name,
+        "queue_bytes",
+        reserved.load(Ordering::Relaxed),
+    );
+    if probe {
+        let depth = held.gauge("queue_depth");
+        let open = held.gauge("open_envelopes");
+        if !matches!(depth, Some(30..)) || !matches!(open, Some(1 | 2)) {
+            report.checks.push(format!("50x32 probe expected at least 30 waiting and 1 or 2 open, got {depth:?} waiting and {open:?} open"));
+        }
     }
 
     let started = Instant::now();
     barrier.wait().await;
     let mut observations = Vec::with_capacity(case.concurrency);
-    while let Some(result) = sends.join_next().await {
-        observations.push(result.expect("batch task completed"));
+    let mut next_sample = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_millis(100),
+        Duration::from_millis(100),
+    );
+    while !sends.is_empty() {
+        tokio::select! {
+            biased;
+            result = sends.join_next() => {
+                match result {
+                    Some(Ok(result)) => observations.push(result),
+                    Some(Err(error)) => report.checks.push(format!("{}: batch task failed: {error}", case.name)),
+                    None => break,
+                }
+            }
+            _ = next_sample.tick(), if probe => {
+                let open = metrics(router).await.gauge("open_envelopes");
+                if !matches!(open, Some(0..=2)) {
+                    report.checks.push(format!("50x32 probe expected 0 to 2 open envelopes, got {open:?}"));
+                }
+            }
+        }
     }
-    observations.sort_unstable_by_key(|(batch, _)| *batch);
     let wall = started.elapsed();
-    let hits = cache_hits(router).await - before;
+    observations.sort_unstable_by_key(|(batch, _)| *batch);
+    let observations: Vec<_> = observations.into_iter().map(|(_, result)| result).collect();
+    let after = metrics(router).await;
+    check_idle(report, &after, case);
+    let admitted = after
+        .counter(ITEMS, &[r#"outcome="admitted""#])
+        .saturating_sub(before.counter(ITEMS, &[r#"outcome="admitted""#]));
+    let cache_metric = "surch_search_cache_hit_total";
+    let hits = after
+        .counter(cache_metric, &[])
+        .saturating_sub(before.counter(cache_metric, &[]));
     if hits != 0 {
         report.checks.push(format!(
             "{}: _msearch used the _search response cache ({hits} hits)",
             case.name
         ));
     }
-    let budget = match case.regime {
-        Regime::Fresh => FRESH_BUDGET,
-        Regime::Repeated => REPEATED_BUDGET,
-        Regime::Control => unreachable!("controls run outside the load matrix"),
+    if let Some(e1) = e1 {
+        let limit = (4 * e1 * admitted as u32 / 50).max(Duration::from_secs(5));
+        if wall > limit {
+            report.checks.push(format!(
+                "{}: {}x{} took {wall:?}, limit {limit:?} for {admitted} admitted items",
+                case.name, case.batch_size, case.concurrency
+            ));
+        }
+    }
+
+    let budget = if published {
+        let waited = after
+            .counter(WAITED, &[MSEARCH])
+            .saturating_sub(before.counter(WAITED, &[MSEARCH]));
+        if waited < case.concurrency.saturating_sub(2) as u64 {
+            report.checks.push(format!(
+                "published default {}x{}: only {waited} envelopes waited",
+                case.batch_size, case.concurrency
+            ));
+        }
+        if admitted != (case.batch_size * case.concurrency) as u64
+            || after.counter(ITEMS, &[r#"outcome="rejected""#])
+                != before.counter(ITEMS, &[r#"outcome="rejected""#])
+            || after.counter(REJECTED, &[]) != before.counter(REJECTED, &[])
+        {
+            report.checks.push(format!("published default {}x{}: expected {} admitted items and no rejections, got {admitted} admissions", case.batch_size, case.concurrency, case.batch_size * case.concurrency));
+        }
+        for name in [WAITED, ABANDONED] {
+            if after.sum(name, &[r#"endpoint="_msearch_item""#]).is_some() {
+                report
+                    .checks
+                    .push(format!("{name} contains an _msearch_item series"));
+            }
+        }
+        if let Some(reference) = reference {
+            for (batch, observation) in observations.iter().enumerate() {
+                for (position, total) in observation.totals.iter().enumerate() {
+                    if total.is_some() && reference.get(position) != Some(total) {
+                        report.checks.push(format!("published default {}x{}: hits.total changed at batch {batch}, item {position}", case.batch_size, case.concurrency));
+                    }
+                }
+            }
+        }
+        if production {
+            for (batch, observation) in observations.iter().enumerate() {
+                if observation.elapsed >= PRODUCTION_BUDGET {
+                    report.checks.push(format!("production shape 50x3: envelope {batch} took {:?}, expected under {PRODUCTION_BUDGET:?}", observation.elapsed));
+                }
+            }
+        }
+        0
+    } else {
+        let refused = observations
+            .iter()
+            .filter(|observation| capacity_refusal(observation, TIGHT_QUEUE))
+            .count();
+        let minimum = case.concurrency.saturating_sub(3);
+        let maximum = case.concurrency.saturating_sub(2);
+        if !(minimum..=maximum).contains(&refused) {
+            report.checks.push(format!("small queue {}x{}: expected {minimum} to {maximum} capacity refusals, got {refused}", case.batch_size, case.concurrency));
+        }
+        // Any item error or envelope failure with another reason exceeds this budget.
+        refused
     };
-    report.record_case(
-        case,
-        observations.into_iter().map(|(_, result)| result).collect(),
-        budget,
-        hits,
-        wall,
-    );
+    let totals = observations
+        .first()
+        .map_or_else(Vec::new, |observation| observation.totals.clone());
+    report.record_case(case, observations, budget, hits, wall);
+    CaseRun { wall, totals }
 }
 
 async fn cache_control(router: &Router, report: &mut Report) {
@@ -473,20 +853,25 @@ async fn cache_control(router: &Router, report: &mut Report) {
     // _msearch regime. A positive hit here verifies the metric can see it.
     let before = cache_hits(router).await;
     for _ in 0..2 {
-        let response = post(
-            router,
-            SEARCH_PATH,
-            "application/json",
-            query(0, 0).to_string(),
+        let status = timeout(
+            REQUEST_DEADLINE,
+            post(
+                router,
+                SEARCH_PATH,
+                "application/json",
+                query(0, 0).to_string(),
+            ),
         )
-        .await;
-        if response.status() != StatusCode::OK {
+        .await
+        .ok()
+        .map(|response| response.status());
+        if status != Some(StatusCode::OK) {
             report
                 .checks
-                .push(format!("cache control returned HTTP {}", response.status()));
+                .push(format!("cache control expected HTTP 200, got {status:?}"));
         }
     }
-    let delta = cache_hits(router).await - before;
+    let delta = cache_hits(router).await.saturating_sub(before);
     report.scalar_cache_hits = delta;
     println!("_search response cache control: {delta} hits for two identical searches");
     if delta != 1 {
@@ -502,25 +887,23 @@ async fn journal_control(router: &Router, report: &mut Report) {
         regime: Regime::Control,
         batch_size: 2,
         concurrency: 1,
-        queue_capacity: TIGHT_QUEUE,
+        queue_capacity: Some(TIGHT_QUEUE),
         max_concurrent_searches: None,
     };
     // Exercise both error scopes even when every measured search succeeds.
     let started = Instant::now();
-    let envelope = send_batch(router, BATCH_PATH, "{}\n".to_owned()).await;
-    let envelope = observe(case, 0, Some(envelope), started.elapsed()).await;
+    let envelope = timed_batch(router, case, 0, "{}\n".to_owned()).await;
     let body = format!(
         "{{}}\n{}\n{{\"index\":\"absent\"}}\n{}\n",
         query(0, 0),
         query(1, 0)
     );
-    let items = send_batch(router, BATCH_PATH, body).await;
-    let items = observe(case, 1, Some(items), started.elapsed()).await;
-    if !matches!(envelope.1.as_slice(), [error]
+    let items = timed_batch(router, case, 1, body).await;
+    if !matches!(envelope.failures.as_slice(), [error]
         if error.http_status == Some(400)
             && error.position.is_none()
             && error.error_type == "parsing_exception")
-        || !matches!(items.1.as_slice(), [error]
+        || !matches!(items.failures.as_slice(), [error]
             if error.http_status == Some(200)
                 && error.item_status == Some(404)
                 && error.position == Some(1)
@@ -539,53 +922,53 @@ async fn in_flight_control(router: &Router, report: &mut Report) {
         regime: Regime::Control,
         batch_size: 20,
         concurrency: 2,
-        queue_capacity: 1,
+        queue_capacity: Some(1),
         max_concurrent_searches: None,
     };
     let started = Instant::now();
     let body = batch_body(case, 0, 0);
     let reserved_bytes = body.len() as u64;
     let mut held = Box::pin(send_batch(router, BATCH_PATH, body.clone()));
-    let first_poll = poll_fn(|cx| Poll::Ready(held.as_mut().poll(cx))).await;
-    let Poll::Pending = first_poll else {
+    let first = timestamp_response(poll_to_admission(held.as_mut()).await, started);
+    if !matches!(first, Some(Poll::Pending)) {
         report
             .checks
             .push("in-flight control could not hold the first envelope open".to_owned());
-        if let Poll::Ready(response) = first_poll {
-            let observed = observe(case, 0, Some(response), started.elapsed()).await;
-            report.record_case(case, vec![observed], 0, 0, started.elapsed());
-        }
+        let observed = finish_batch(case, 0, held, first, started).await;
+        report.record_case(case, vec![observed], 0, 0, started.elapsed());
         return;
-    };
+    }
 
-    // With one worker, this sentinel can finish only after any job submitted
-    // by the suspended future. The suspended future cannot submit more jobs.
-    // Bytes still reserved afterwards prove the first envelope is still live.
-    let sentinel = post(
-        router,
-        SEARCH_PATH,
-        "application/json",
-        query(0, 0).to_string(),
+    // With one worker, the sentinel finishes after the held envelope's parse.
+    // Reserved bytes should still account for the entire envelope.
+    let status = timeout(
+        REQUEST_DEADLINE,
+        post(
+            router,
+            SEARCH_PATH,
+            "application/json",
+            query(0, 0).to_string(),
+        ),
     )
-    .await;
-    let actual_bytes = metric(router, "surch_search_executor_queue_bytes").await;
-    if sentinel.status() != StatusCode::OK
-        || metric(router, "surch_search_executor_active").await != 0
-        || metric(router, "surch_search_executor_queue_depth").await != 0
-        || actual_bytes != reserved_bytes
-    {
+    .await
+    .ok()
+    .map(|response| response.status());
+    if status != Some(StatusCode::OK) {
         report.checks.push(format!(
-            "in-flight control expected an idle queue with one live reservation ({reserved_bytes} bytes, got {actual_bytes})"
+            "in-flight control sentinel expected HTTP 200, got {status:?}"
         ));
     }
-    let excess = send_batch(router, BATCH_PATH, body).await;
-    let excess = observe(case, 1, Some(excess), started.elapsed()).await;
-    let released = observe(case, 0, Some(held.await), started.elapsed()).await;
-    let retry = send_batch(router, BATCH_PATH, batch_body(case, 2, 0)).await;
-    let retry = observe(case, 2, Some(retry), started.elapsed()).await;
-    if !matches!(excess.1.as_slice(), [error] if error.signal == "envelope_queue_or_in_flight")
-        || released.0 != 0
-        || retry.0 != 0
+    let sample = metrics(router).await;
+    check_gauge(report, &sample, case.name, "active", 0);
+    check_gauge(report, &sample, case.name, "queue_depth", 0);
+    check_gauge(report, &sample, case.name, "queue_bytes", reserved_bytes);
+
+    let excess = timed_batch(router, case, 1, body).await;
+    let released = finish_batch(case, 0, held, first, started).await;
+    let retry = timed_batch(router, case, 2, batch_body(case, 2, 0)).await;
+    if !capacity_refusal(&excess, 1)
+        || released.failed_responses != 0
+        || retry.failed_responses != 0
     {
         report.checks.push(
             "in-flight control expected only the overlapping envelope to receive HTTP 429"
@@ -595,9 +978,101 @@ async fn in_flight_control(router: &Router, report: &mut Report) {
     report.record_case(case, vec![released, excess, retry], 1, 0, started.elapsed());
 }
 
+async fn short_wait(router: &Router, report: &mut Report, case: Case, t_ms: u64) {
+    let started = Instant::now();
+    let t = Duration::from_millis(t_ms);
+    let body = batch_body(case, 0, 0);
+    let reserved_bytes = 2 * body.len() as u64;
+    let completed = "surch_search_executor_completed_total";
+    let success = &[r#"outcome="success""#];
+    let completed_before = metrics(router).await.counter(completed, success);
+
+    let mut h1 = Box::pin(send_batch(router, BATCH_PATH, body.clone()));
+    let mut h2 = Box::pin(send_batch(router, BATCH_PATH, body.clone()));
+    let h1_started = Instant::now();
+    let first = timestamp_response(poll_to_admission(h1.as_mut()).await, h1_started);
+    let h2_started = Instant::now();
+    let second = timestamp_response(poll_to_admission(h2.as_mut()).await, h2_started);
+
+    let mut refusals = Vec::new();
+    if !matches!(first, Some(Poll::Pending)) || !matches!(second, Some(Poll::Pending)) {
+        report
+            .checks
+            .push("short wait: could not retain both envelopes".to_owned());
+    } else if timeout(REQUEST_DEADLINE, async {
+        loop {
+            // A scrape is not an atomic snapshot. Read the queue gauges after
+            // observing both completions, which workers count before leaving.
+            if metrics(router).await.counter(completed, success) >= completed_before + 2 {
+                let queue = metrics(router).await;
+                if queue.gauge("active") == Some(0) && queue.gauge("queue_depth") == Some(0) {
+                    break;
+                }
+            }
+            sleep(READ_INTERVAL).await;
+        }
+    })
+    .await
+    .is_err()
+    {
+        report.checks.push(
+            "short wait: both parses did not finish and leave the worker idle within the deadline"
+                .to_owned(),
+        );
+    } else {
+        let before = metrics(router).await;
+        check_gauge(report, &before, case.name, "queue_bytes", reserved_bytes);
+        check_gauge(report, &before, case.name, "open_envelopes", 2);
+
+        let (third, fourth) = tokio::join!(
+            timed_batch(router, case, 2, body.clone()),
+            timed_batch(router, case, 3, body),
+        );
+        let reason = format!("queue wait limit [{t_ms}] ms");
+        for (batch, observation) in [(2, third), (3, fourth)] {
+            if observation.elapsed < t
+                || !matches!(observation.failures.as_slice(), [failure]
+                    if failure.signal == "queue_wait" && failure.error_body.contains(&reason))
+            {
+                report.checks.push(format!("short wait: envelope {batch} expected HTTP 429 with {reason} after at least {t:?}, got {:?} after {:?}", observation.failures.iter().map(|failure| failure.signal).collect::<Vec<_>>(), observation.elapsed));
+            }
+            refusals.push(observation);
+        }
+        let after = metrics(router).await;
+        check_gauge(report, &after, case.name, "queue_bytes", reserved_bytes);
+        check_gauge(report, &after, case.name, "open_envelopes", 2);
+        for (metric, labels, expected) in [
+            (WAITED, &[MSEARCH][..], 2),
+            (REJECTED, &[MSEARCH, r#"reason="queue_wait""#][..], 2),
+            (ABANDONED, &[][..], 0),
+        ] {
+            let count = after.counter(metric, labels);
+            let baseline = before.counter(metric, labels);
+            if count != baseline + expected {
+                report.checks.push(format!("short wait: {metric} {labels:?} expected +{expected}, went from {baseline} to {count}"));
+            }
+        }
+    }
+
+    // Release both futures even if a check above failed. A ready response is
+    // already saved, so finish_batch will never poll its request a second time.
+    let released_first = finish_batch(case, 0, h1, first, h1_started).await;
+    let released_second = finish_batch(case, 1, h2, second, h2_started).await;
+    if released_first.failed_responses != 0 || released_second.failed_responses != 0 {
+        report
+            .checks
+            .push("short wait: each retained envelope must return 50 successful items".to_owned());
+    }
+    let after = metrics(router).await;
+    check_idle(report, &after, case);
+    let mut observations = vec![released_first, released_second];
+    observations.extend(refusals);
+    report.record_case(case, observations, 2, 0, started.elapsed());
+}
+
 fn publish(report: &Report, elapsed: Duration) {
-    // Keep the files for the CI caller. The full journal is also emitted before
-    // asserting the budget so ordinary cargo test failure output includes it.
+    // Keep the files for the CI caller. Emit the journal before reporting the
+    // test verdict so ordinary cargo test failure output includes it.
     let dir = std::env::var_os("RUNNER_TEMP")
         .map_or_else(std::env::temp_dir, PathBuf::from)
         .join(format!("surch-batch50-{}", uuid::Uuid::new_v4()));
@@ -608,10 +1083,11 @@ fn publish(report: &Report, elapsed: Duration) {
 
     let mut regimes = BTreeMap::new();
     for summary in &report.summaries {
-        let regime = match summary.case.regime {
-            Regime::Fresh => "fresh",
-            Regime::Repeated => "repeated",
-            Regime::Control => continue,
+        let regime = match summary.case.name {
+            "published_default" => "published_default",
+            "small_queue" | "serial_items" => "small_queue",
+            "short_wait" => "short_wait",
+            _ => continue,
         };
         let (sent, failures, affected) = regimes.entry(regime).or_insert((0, 0, 0));
         *sent += summary.queries_sent;
@@ -667,75 +1143,202 @@ fn publish(report: &Report, elapsed: Duration) {
     let reloaded_summary: Value = serde_json::from_slice(&fs::read(summary_path).unwrap()).unwrap();
     assert_eq!(reloaded_summary, summary, "summary changed on disk");
     println!("batch50 journal verified: {} records", reloaded.len());
-    assert!(
-        report.checks.is_empty(),
-        "batch50 checks failed; see journal and summary above"
-    );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn batch50_and_batch20_under_concurrent_msearch() {
-    let started = Instant::now();
-    let mut report = Report::default();
-    let tight = fixture(TIGHT_QUEUE).await;
-    cache_control(&tight, &mut report).await;
-    journal_control(&tight, &mut report).await;
+async fn run_all(report: &mut Report) {
+    check_coop(report).await;
 
+    let published = fixture(None, None, report).await;
+    let defaults = metrics(&published).await;
+    check_gauge(report, &defaults, "published default", "workers", 1);
+    check_gauge(
+        report,
+        &defaults,
+        "published default",
+        "queue_capacity",
+        PUBLISHED_QUEUE,
+    );
+    let default_case = Case {
+        name: "published_default",
+        regime: Regime::Fresh,
+        batch_size: 50,
+        concurrency: 1,
+        queue_capacity: defaults.gauge("queue_capacity"),
+        max_concurrent_searches: Some(1),
+    };
+    let CaseRun {
+        wall: e1,
+        totals: totals50,
+    } = run_case(&published, report, default_case, None, None).await;
+    let projected = 32 * e1;
+    if projected > Duration::from_secs(45) {
+        report.checks.push(format!(
+            "runner too slow: 50x1 took {e1:?}, projecting {projected:?} for 50x32 (limit 45 s)"
+        ));
+        return;
+    }
+    let totals20 = run_case(
+        &published,
+        report,
+        Case {
+            batch_size: 20,
+            ..default_case
+        },
+        Some(e1),
+        None,
+    )
+    .await
+    .totals;
+    for (batch_size, reference) in [(50, totals50.as_slice()), (20, totals20.as_slice())] {
+        for concurrency in [4, 16, 32] {
+            run_case(
+                &published,
+                report,
+                Case {
+                    batch_size,
+                    concurrency,
+                    max_concurrent_searches: Some(concurrency),
+                    ..default_case
+                },
+                Some(e1),
+                Some(reference),
+            )
+            .await;
+        }
+    }
+    run_case(
+        &published,
+        report,
+        Case {
+            regime: Regime::Repeated,
+            concurrency: 32,
+            max_concurrent_searches: Some(32),
+            ..default_case
+        },
+        Some(e1),
+        Some(&totals50),
+    )
+    .await;
+    run_case(
+        &published,
+        report,
+        Case {
+            concurrency: 3,
+            max_concurrent_searches: None,
+            ..default_case
+        },
+        Some(e1),
+        Some(&totals50),
+    )
+    .await;
+    drop(published);
+
+    let tight = fixture(Some(TIGHT_QUEUE), None, report).await;
+    let capacity = metrics(&tight).await;
+    check_gauge(
+        report,
+        &capacity,
+        "small queue",
+        "queue_capacity",
+        TIGHT_QUEUE,
+    );
+    cache_control(&tight, report).await;
+    journal_control(&tight, report).await;
+    let tight_case = Case {
+        name: "small_queue",
+        queue_capacity: capacity.gauge("queue_capacity"),
+        ..default_case
+    };
     for regime in [Regime::Fresh, Regime::Repeated] {
         for batch_size in [50, 20] {
             for concurrency in [1, 4, 16, 32] {
                 run_case(
                     &tight,
-                    &mut report,
+                    report,
                     Case {
-                        name: "matrix",
                         regime,
                         batch_size,
                         concurrency,
-                        queue_capacity: TIGHT_QUEUE,
-                        // The deployed replay value is unknown. This mirrors the
-                        // checked-in load driver's coupling of the two knobs.
                         max_concurrent_searches: Some(concurrency),
+                        ..tight_case
                     },
+                    Some(e1),
+                    None,
                 )
                 .await;
             }
         }
         run_case(
             &tight,
-            &mut report,
+            report,
             Case {
                 name: "serial_items",
                 regime,
-                batch_size: 50,
                 concurrency: 32,
-                queue_capacity: TIGHT_QUEUE,
-                max_concurrent_searches: Some(1),
+                ..tight_case
             },
+            Some(e1),
+            None,
         )
         .await;
     }
     drop(tight);
 
-    let roomy = fixture(ROOMY_QUEUE).await;
-    for regime in [Regime::Fresh, Regime::Repeated] {
-        run_case(
-            &roomy,
-            &mut report,
-            Case {
-                name: "roomy_queue",
-                regime,
-                batch_size: 50,
-                concurrency: 32,
-                queue_capacity: ROOMY_QUEUE,
-                max_concurrent_searches: Some(32),
-            },
-        )
-        .await;
-    }
-    drop(roomy);
+    // Use these exact integer milliseconds in the environment, error reason
+    // and latency comparison so sub-millisecond rounding cannot fail the test.
+    let t_ms = (e1.as_millis() / 4).clamp(50, 5_000) as u64;
+    let short = fixture(None, Some(t_ms), report).await;
+    let sample = metrics(&short).await;
+    short_wait(
+        &short,
+        report,
+        Case {
+            name: "short_wait",
+            regime: Regime::Control,
+            concurrency: 4,
+            queue_capacity: sample.gauge("queue_capacity"),
+            max_concurrent_searches: None,
+            ..default_case
+        },
+        t_ms,
+    )
+    .await;
+    drop(short);
 
-    let one_envelope = fixture(1).await;
-    in_flight_control(&one_envelope, &mut report).await;
+    let one_envelope = fixture(Some(1), None, report).await;
+    in_flight_control(&one_envelope, report).await;
+    drop(one_envelope);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn batch50_and_batch20_under_concurrent_msearch() -> Result<(), &'static str> {
+    let started = Instant::now();
+    let mut report = Report::default();
+    let result = timeout(
+        Duration::from_secs(300),
+        futures_util::FutureExt::catch_unwind(AssertUnwindSafe(run_all(&mut report))),
+    )
+    .await;
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(panic)) => {
+            let message = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or("unknown panic");
+            report
+                .checks
+                .push(format!("batch50 harness panicked: {message}"));
+        }
+        Err(_) => report
+            .checks
+            .push("batch50 exceeded the 300 s harness deadline".to_owned()),
+    }
     publish(&report, started.elapsed());
+    if report.checks.is_empty() {
+        Ok(())
+    } else {
+        Err("batch50 checks failed; see the journal and summary")
+    }
 }
