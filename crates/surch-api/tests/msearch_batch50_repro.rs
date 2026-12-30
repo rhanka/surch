@@ -183,16 +183,27 @@ fn batch_body(case: Case, batch: usize, fresh_offset: usize) -> String {
     body
 }
 
-fn metric(name: &str) -> u64 {
-    surch_api::metrics::handle()
-        .render()
+async fn metric(router: &Router, name: &str) -> u64 {
+    let response = router
+        .clone()
+        .oneshot(
+            Request::get("/_prometheus_metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    std::str::from_utf8(&bytes)
+        .unwrap()
         .lines()
         .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
         .map_or(0, |sample| sample.parse().unwrap())
 }
 
-fn cache_hits() -> u64 {
-    metric("surch_search_cache_hit_total")
+async fn cache_hits(router: &Router) -> u64 {
+    metric(router, "surch_search_cache_hit_total").await
 }
 
 fn bounded_body(body: &str) -> (&str, bool) {
@@ -410,7 +421,7 @@ async fn run_case(router: &Router, report: &mut Report, case: Case) {
         None => BATCH_PATH.to_owned(),
     };
     let barrier = Arc::new(Barrier::new(case.concurrency + 1));
-    let before = cache_hits();
+    let before = cache_hits(router).await;
     let mut sends = JoinSet::new();
     for batch in 0..case.concurrency {
         let (router, path, barrier) = (router.clone(), path.clone(), barrier.clone());
@@ -435,7 +446,8 @@ async fn run_case(router: &Router, report: &mut Report, case: Case) {
         observations.push(result.expect("batch task completed"));
     }
     observations.sort_unstable_by_key(|(batch, _)| *batch);
-    let hits = cache_hits() - before;
+    let wall = started.elapsed();
+    let hits = cache_hits(router).await - before;
     if hits != 0 {
         report.checks.push(format!(
             "{}: _msearch used the _search response cache ({hits} hits)",
@@ -452,14 +464,14 @@ async fn run_case(router: &Router, report: &mut Report, case: Case) {
         observations.into_iter().map(|(_, result)| result).collect(),
         budget,
         hits,
-        started.elapsed(),
+        wall,
     );
 }
 
 async fn cache_control(router: &Router, report: &mut Report) {
     // Warm the _search response cache with a query also used in the repeated
     // _msearch regime. A positive hit here verifies the metric can see it.
-    let before = cache_hits();
+    let before = cache_hits(router).await;
     for _ in 0..2 {
         let response = post(
             router,
@@ -474,7 +486,7 @@ async fn cache_control(router: &Router, report: &mut Report) {
                 .push(format!("cache control returned HTTP {}", response.status()));
         }
     }
-    let delta = cache_hits() - before;
+    let delta = cache_hits(router).await - before;
     report.scalar_cache_hits = delta;
     println!("_search response cache control: {delta} hits for two identical searches");
     if delta != 1 {
@@ -556,10 +568,10 @@ async fn in_flight_control(router: &Router, report: &mut Report) {
         query(0, 0).to_string(),
     )
     .await;
-    let actual_bytes = metric("surch_search_executor_queue_bytes");
+    let actual_bytes = metric(router, "surch_search_executor_queue_bytes").await;
     if sentinel.status() != StatusCode::OK
-        || metric("surch_search_executor_active") != 0
-        || metric("surch_search_executor_queue_depth") != 0
+        || metric(router, "surch_search_executor_active").await != 0
+        || metric(router, "surch_search_executor_queue_depth").await != 0
         || actual_bytes != reserved_bytes
     {
         report.checks.push(format!(
