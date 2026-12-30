@@ -14,6 +14,18 @@ Surch exposes three classes of operational signals.
   - `surch_cache_hits_total{index,kind}` (per-index LRU response cache).
   - `surch_search_cancelled_total{cause}`: searches stopped before their end
     (`client_disconnected`, `server_deadline`, `memory_limit`).
+  - `surch_search_executor_queue_depth`: waiting HTTP requests.
+    An `_msearch` envelope counts as one request.
+  - `surch_search_executor_open_envelopes`: promoted `_msearch` envelopes
+    still holding their reservation.
+  - `surch_search_waited_total{endpoint}` and
+    `surch_search_queue_abandoned_total{endpoint}`: HTTP requests that entered
+    the waiting queue and those whose clients disconnected while waiting.
+  - `surch_search_rejected_total{endpoint,reason}`: HTTP search rejections,
+    including `queue_wait` for expiry and `shutdown` for server shutdown.
+  - `surch_search_queue_wait_seconds`: wait recorded for jobs that start on
+    a worker, including `_msearch` parsing and children. Read it with the
+    rejection and abandonment counters to assess overload.
   - `surch_search_purge_seconds`: time a search worker spends returning its
     free pages to the OS after a request that held 64 MiB or more. The
     response is already sent; the worker is not available meanwhile.

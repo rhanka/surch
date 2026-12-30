@@ -18,11 +18,15 @@ use std::{
 
 use axum::response::{IntoResponse, Response};
 use surch_types::execution::{CancelCause, ExecutionContext};
-use tokio::sync::{oneshot, Notify};
+use tokio::{sync::oneshot, time::timeout_at};
 
 use crate::{metrics::SearchExecutorMetrics, state::AppState, OpenSearchError};
 
-const DEFAULT_QUEUE_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_QUEUE_CAPACITY: usize = 1000;
+const DEFAULT_QUEUE_BYTES: usize = 64 * 1024 * 1024;
+/// Longest HTTP queue wait before promotion, in milliseconds; `0` removes the limit.
+pub(crate) const MAX_WAIT: &str = "SURCH_SEARCH_QUEUE_MAX_WAIT_MS";
+const DEFAULT_MAX_WAIT_MS: u64 = 60_000;
 /// Heap one search may hold, in bytes; `0` removes the limit. The server can
 /// use up to this much per worker (`SURCH_SEARCH_THREADS`) beside its indices.
 pub(crate) const MEMORY_LIMIT: &str = "SURCH_SEARCH_MEMORY_LIMIT_BYTES";
@@ -42,8 +46,9 @@ const DEFAULT_MAX_DURATION_MS: u64 = 60_000;
 
 struct Config {
     workers: NonZeroUsize,
-    queue_capacity: Option<usize>,
+    queue_capacity: usize,
     queue_bytes: usize,
+    max_wait: Option<Duration>,
     memory_limit: u64,
     max_duration: Option<Duration>,
 }
@@ -57,10 +62,12 @@ impl Config {
         });
         Self {
             workers,
-            queue_capacity: env_number("SURCH_SEARCH_QUEUE_CAPACITY"),
+            queue_capacity: env_number("SURCH_SEARCH_QUEUE_CAPACITY")
+                .unwrap_or(DEFAULT_QUEUE_CAPACITY),
             queue_bytes: env_number("SURCH_SEARCH_QUEUE_BYTES").unwrap_or(DEFAULT_QUEUE_BYTES),
+            max_wait: configured_duration(env_number(MAX_WAIT), DEFAULT_MAX_WAIT_MS),
             memory_limit: env_number(MEMORY_LIMIT).unwrap_or(DEFAULT_MEMORY_LIMIT),
-            max_duration: max_duration(env_number(MAX_DURATION)),
+            max_duration: configured_duration(env_number(MAX_DURATION), DEFAULT_MAX_DURATION_MS),
         }
     }
 
@@ -72,15 +79,10 @@ impl Config {
             limit => context.with_memory_limit(limit, crate::stats::thread_heap_bytes),
         }
     }
-
-    fn queue_capacity(&self) -> usize {
-        self.queue_capacity
-            .unwrap_or_else(|| self.workers.get().saturating_mul(2))
-    }
 }
 
-fn max_duration(millis: Option<u64>) -> Option<Duration> {
-    match millis.unwrap_or(DEFAULT_MAX_DURATION_MS) {
+fn configured_duration(millis: Option<u64>, default: u64) -> Option<Duration> {
+    match millis.unwrap_or(default) {
         0 => None,
         millis => Some(Duration::from_millis(millis)),
     }
@@ -109,6 +111,20 @@ impl Endpoint {
             Self::Scroll => "scroll",
         }
     }
+
+    fn lane(self) -> Lane {
+        match self {
+            Self::MultiSearch | Self::MultiSearchItem => Lane::Batch,
+            Self::Search | Self::Count | Self::Scroll => Lane::Unit,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+enum Lane {
+    #[default]
+    Unit,
+    Batch,
 }
 
 struct Job {
@@ -117,6 +133,8 @@ struct Job {
     submitted_at: Instant,
     run: Work,
     batch: Option<Arc<BatchReservation>>,
+    endpoint: Endpoint,
+    reject: Box<dyn FnOnce(OpenSearchError) + Send>,
 }
 
 type Work = Box<dyn FnOnce(&Shared, Instant, Option<Arc<BatchReservation>>) + Send>;
@@ -124,6 +142,7 @@ type Work = Box<dyn FnOnce(&Shared, Instant, Option<Arc<BatchReservation>>) + Se
 pub(crate) struct BatchReservation {
     shared: Arc<Shared>,
     bytes: usize,
+    opened: AtomicBool,
 }
 
 impl Drop for BatchReservation {
@@ -132,11 +151,19 @@ impl Drop for BatchReservation {
         queue.batches -= 1;
         queue.reserved_bytes -= self.bytes;
         self.shared.metrics.queue_bytes.decrement(self.bytes as f64);
+        if self.opened.load(Ordering::Relaxed) {
+            queue.open_envelopes -= 1;
+            self.shared.metrics.open_envelopes.decrement(1.0);
+            if let Some(lane) = self.shared.promotion_lane(&queue) {
+                if self.shared.ensure_worker(&mut queue).is_ok() {
+                    self.shared.promote(&mut queue, lane);
+                }
+            }
+        }
     }
 }
 
 pub(crate) struct BatchItemAdmission {
-    pub(crate) use_default_concurrency: bool,
     pub(crate) abandoned: Arc<AtomicBool>,
     pub(crate) reservation: Arc<BatchReservation>,
 }
@@ -144,6 +171,7 @@ pub(crate) struct BatchItemAdmission {
 struct Submission {
     id: u64,
     batch: Option<Arc<BatchReservation>>,
+    deadline: Option<Instant>,
 }
 
 struct PendingJob<T> {
@@ -334,21 +362,37 @@ pub(crate) fn pause_after_abandoned_check_if_armed() {
 struct Queue {
     /// Jobs with a worker slot reserved, even if the worker has yet to wake.
     ready: VecDeque<Job>,
-    waiting: VecDeque<Job>,
+    waiting_units: VecDeque<Job>,
+    waiting_envelopes: VecDeque<Job>,
+    children: VecDeque<Job>,
     /// Queued unit jobs plus envelopes through the end of child execution.
     reserved_bytes: usize,
     batches: usize,
+    open_envelopes: usize,
+    last_lane: Lane,
     next_id: u64,
     active: usize,
     started_workers: usize,
     closed: bool,
+    shutting_down: bool,
+}
+
+impl Queue {
+    fn waiting_len(&self) -> usize {
+        self.waiting_units.len() + self.waiting_envelopes.len()
+    }
+
+    fn occupied(&self) -> usize {
+        self.active + self.ready.len()
+    }
 }
 
 struct Shared {
     queue: Mutex<Queue>,
     work_available: Condvar,
-    slot_available: Notify,
     metrics: SearchExecutorMetrics,
+    workers: usize,
+    max_open_envelopes: usize,
     max_duration: Option<Duration>,
 }
 
@@ -364,101 +408,86 @@ impl SearchExecutor {
 
     fn new(config: Config) -> Self {
         let metrics = SearchExecutorMetrics::new();
-        metrics.workers.increment(config.workers.get() as f64);
+        let workers = config.workers.get();
+        let max_open_envelopes = workers
+            .saturating_mul(2)
+            .min(workers.saturating_add(config.queue_capacity.saturating_sub(1)));
+        metrics.workers.increment(workers as f64);
         metrics
             .queue_capacity
-            .increment(config.queue_capacity() as f64);
+            .increment(config.queue_capacity as f64);
         let max_duration = config.max_duration;
         Self {
             config,
             shared: Arc::new(Shared {
                 queue: Mutex::new(Queue::default()),
                 work_available: Condvar::new(),
-                slot_available: Notify::new(),
                 metrics,
+                workers,
+                max_open_envelopes,
                 max_duration,
             }),
         }
     }
 
-    pub(crate) fn default_msearch_concurrency(&self) -> usize {
-        self.config.workers.get().min(10)
+    pub(crate) fn msearch_concurrency(&self, requested: Option<usize>) -> usize {
+        let workers = self.shared.workers;
+        requested
+            .unwrap_or(workers.min(10))
+            .min(workers.saturating_mul(2))
     }
 
     #[cfg(test)]
     pub(crate) fn job_count(&self) -> usize {
         let queue = self.shared.queue.lock().unwrap();
-        queue.active + queue.ready.len() + queue.waiting.len()
+        queue.occupied() + queue.waiting_len() + queue.children.len()
     }
 
-    fn try_submit(
-        &self,
-        endpoint: Endpoint,
-        job: &mut Option<Job>,
-        wait_for_child_slot: bool,
-    ) -> Result<Option<Submission>, OpenSearchError> {
+    fn try_submit(&self, mut job: Job) -> Result<Submission, OpenSearchError> {
         let submitted_at = Instant::now();
-        let request_bytes = job.as_ref().unwrap().request_bytes;
-        let mut queue = self.shared.queue.lock().unwrap();
-        let occupied = queue.active + queue.ready.len();
-        let workers = self.config.workers.get();
-        let needs_to_wait = occupied == workers;
-        let capacity = self.config.queue_capacity();
-        let batch_capacity = capacity.saturating_sub(1);
+        let endpoint = job.endpoint;
+        let request_bytes = job.request_bytes;
         let is_envelope = matches!(endpoint, Endpoint::MultiSearch);
-        let wait_capacity = if is_envelope || matches!(endpoint, Endpoint::MultiSearchItem) {
-            batch_capacity
+        let is_child = matches!(endpoint, Endpoint::MultiSearchItem);
+        // The job parameter is dropped after the guard on refusal. It can
+        // own a reservation or state that takes the queue lock on drop.
+        let mut queue = self.shared.queue.lock().unwrap();
+        if queue.shutting_down && !is_child {
+            return Err(reject(endpoint, "shutdown", SHUTDOWN_REASON.to_owned()));
+        }
+        let needs_to_wait = queue.occupied() == self.shared.workers
+            || (is_envelope && queue.open_envelopes == self.shared.max_open_envelopes);
+        let capacity = self.config.queue_capacity;
+        let wait_capacity = if is_envelope {
+            capacity.saturating_sub(1)
         } else {
             capacity
         };
-        if needs_to_wait && queue.waiting.len() >= wait_capacity {
-            // Default-concurrency children can retry. Their parent already holds
-            // a count and byte reservation, and contributes at most ten waiters.
-            if wait_for_child_slot {
-                return Ok(None);
-            }
+        if needs_to_wait && !is_child && queue.waiting_len() >= wait_capacity {
             return Err(reject(
                 endpoint,
                 "queue_full",
                 format!("queue capacity [{capacity}]"),
             ));
         }
-        if is_envelope && queue.batches >= workers.saturating_add(batch_capacity) {
-            return Err(reject(
-                endpoint,
-                "queue_full",
-                format!("queue capacity [{capacity}]"),
-            ));
-        }
-        if (needs_to_wait || is_envelope)
-            && request_bytes > self.config.queue_bytes - queue.reserved_bytes
-        {
+        let reserve_bytes = !is_child && (needs_to_wait || is_envelope);
+        if reserve_bytes && request_bytes > self.config.queue_bytes - queue.reserved_bytes {
             return Err(reject(
                 endpoint,
                 "queue_bytes",
                 format!("queue byte budget [{}] bytes", self.config.queue_bytes),
             ));
         }
-        if !needs_to_wait && occupied == queue.started_workers {
-            // Start on demand so an idle router does not allocate a thread per CPU.
-            let shared = Arc::clone(&self.shared);
-            thread::Builder::new()
-                .name(format!("surch-search-{}", queue.started_workers))
-                .spawn(move || worker(&shared))
-                .map_err(|error| {
-                    tracing::error!(%error, "could not start search worker");
-                    record_item_admission(endpoint, "rejected");
-                    OpenSearchError::internal_server_error()
-                })?;
-            queue.started_workers += 1;
+        if !needs_to_wait && self.shared.ensure_worker(&mut queue).is_err() {
+            record_item_admission(endpoint, "rejected");
+            return Err(OpenSearchError::internal_server_error());
         }
 
         let id = queue.next_id;
         queue.next_id = id.wrapping_add(1);
-        let mut job = job.take().unwrap();
         job.id = id;
         job.submitted_at = submitted_at;
-        if needs_to_wait || is_envelope {
+        if reserve_bytes {
             queue.reserved_bytes += request_bytes;
             self.shared
                 .metrics
@@ -470,20 +499,41 @@ impl SearchExecutor {
             Arc::new(BatchReservation {
                 shared: Arc::clone(&self.shared),
                 bytes: request_bytes,
+                opened: AtomicBool::new(false),
             })
         });
         if is_envelope {
             job.batch.clone_from(&batch);
         }
-        if needs_to_wait {
-            queue.waiting.push_back(job);
-            self.shared.metrics.queue_depth.increment(1.0);
+        let mut deadline = None;
+        if !needs_to_wait {
+            self.shared.make_ready(&mut queue, job);
+        } else if is_child {
+            queue.children.push_back(job);
         } else {
-            queue.ready.push_back(job);
-            self.shared.work_available.notify_one();
+            if is_envelope {
+                queue.waiting_envelopes.push_back(job);
+            } else {
+                queue.waiting_units.push_back(job);
+            }
+            self.shared.metrics.queue_depth.increment(1.0);
+            metrics::counter!("surch_search_waited_total", "endpoint" => endpoint.label())
+                .increment(1);
+            deadline = self
+                .config
+                .max_wait
+                .and_then(|wait| submitted_at.checked_add(wait));
         }
         record_item_admission(endpoint, "admitted");
-        Ok(Some(Submission { id, batch }))
+        Ok(Submission {
+            id,
+            batch,
+            deadline,
+        })
+    }
+
+    pub(crate) fn refuse_waiting_searches(&self) {
+        self.shared.refuse_waiting_searches();
     }
 
     #[cfg(test)]
@@ -500,11 +550,13 @@ impl SearchExecutor {
             None,
             response_work(work),
         );
-        let submission = self.try_submit(endpoint, &mut Some(job), false)?.unwrap();
+        let submission = self.try_submit(job)?;
         pending.reservation = Some((Arc::clone(&self.shared), submission.id));
         Ok(pending)
     }
 }
+
+const SHUTDOWN_REASON: &str = "server is shutting down";
 
 fn reject(endpoint: Endpoint, reason: &'static str, limit: String) -> OpenSearchError {
     metrics::counter!("surch_search_rejected_total", "endpoint" => endpoint.label(), "reason" => reason)
@@ -542,12 +594,40 @@ impl Drop for SearchExecutor {
         self.shared
             .metrics
             .queue_capacity
-            .decrement(self.config.queue_capacity() as f64);
+            .decrement(self.config.queue_capacity as f64);
         self.shared.work_available.notify_all();
     }
 }
 
 impl Shared {
+    fn ensure_worker(self: &Arc<Self>, queue: &mut Queue) -> std::io::Result<()> {
+        if queue.occupied() == queue.started_workers {
+            // Start on demand so an idle router does not allocate a thread per CPU.
+            let shared = Arc::clone(self);
+            thread::Builder::new()
+                .name(format!("surch-search-{}", queue.started_workers))
+                .spawn(move || worker(&shared))
+                .inspect_err(|error| tracing::error!(%error, "could not start search worker"))?;
+            queue.started_workers += 1;
+        }
+        Ok(())
+    }
+
+    fn make_ready(&self, queue: &mut Queue, job: Job) {
+        queue.last_lane = job.endpoint.lane();
+        if matches!(job.endpoint, Endpoint::MultiSearch) {
+            let batch = job
+                .batch
+                .as_ref()
+                .expect("admitted envelope has a reservation");
+            batch.opened.store(true, Ordering::Relaxed);
+            queue.open_envelopes += 1;
+            self.metrics.open_envelopes.increment(1.0);
+        }
+        queue.ready.push_back(job);
+        self.work_available.notify_one();
+    }
+
     fn next_job(&self) -> Option<Job> {
         let queue = self.queue.lock().unwrap();
         let mut queue = self
@@ -565,46 +645,136 @@ impl Shared {
         queue.active -= 1;
         self.metrics.active.decrement(1.0);
         self.promote_waiting(&mut queue);
-        drop(queue);
-        self.slot_available.notify_waiters();
+    }
+
+    fn promotion_lane(&self, queue: &Queue) -> Option<Lane> {
+        if queue.occupied() == self.workers {
+            return None;
+        }
+        let unit_ready = !queue.waiting_units.is_empty();
+        let batch_ready = self.envelope_ready(queue) || !queue.children.is_empty();
+        match (unit_ready, batch_ready, queue.last_lane) {
+            (true, true, Lane::Batch) | (true, false, _) => Some(Lane::Unit),
+            (_, true, _) => Some(Lane::Batch),
+            _ => None,
+        }
+    }
+
+    fn envelope_ready(&self, queue: &Queue) -> bool {
+        queue.open_envelopes < self.max_open_envelopes && !queue.waiting_envelopes.is_empty()
     }
 
     fn promote_waiting(&self, queue: &mut Queue) {
-        if let Some(next) = self.remove_waiting(queue, 0) {
-            queue.ready.push_back(next);
-            self.work_available.notify_one();
+        if let Some(lane) = self.promotion_lane(queue) {
+            // Finishing or removing a ready job has freed a started worker.
+            self.promote(queue, lane);
         }
+    }
+
+    fn promote(&self, queue: &mut Queue, lane: Lane) {
+        let job = match lane {
+            Lane::Unit => queue.waiting_units.pop_front(),
+            Lane::Batch if self.envelope_ready(queue) => queue.waiting_envelopes.pop_front(),
+            Lane::Batch => queue.children.pop_front(),
+        }
+        .expect("the selected lane has work ready");
+        if !matches!(job.endpoint, Endpoint::MultiSearchItem) {
+            self.release_waiting_slot(queue, &job);
+        }
+        self.make_ready(queue, job);
     }
 
     fn cancel_pending(&self, id: u64) {
-        let removed = {
+        let (removed, abandoned) = {
             let mut queue = self.queue.lock().unwrap();
-            if let Some(position) = queue.waiting.iter().position(|job| job.id == id) {
-                self.remove_waiting(&mut queue, position)
-            } else if let Some(position) = queue.ready.iter().position(|job| job.id == id) {
-                let removed = queue.ready.remove(position);
+            if let Some(job) = self.remove_waiting(&mut queue, id) {
+                (Some(job), true)
+            } else if let Some(job) = remove_by_id(&mut queue.ready, id) {
                 self.promote_waiting(&mut queue);
-                removed
+                (Some(job), false)
             } else {
-                None
+                (remove_by_id(&mut queue.children, id), false)
             }
         };
-        if removed.is_some() {
-            self.slot_available.notify_waiters();
+        if let Some(job) = removed {
+            if abandoned {
+                let endpoint = job.endpoint.label();
+                metrics::counter!("surch_search_queue_abandoned_total", "endpoint" => endpoint)
+                    .increment(1);
+                tracing::debug!(endpoint, "client abandoned a waiting search");
+            }
+            // The job may own the last AppState. Drop it outside the queue lock.
+            drop(job);
         }
-        // The job may own the last AppState. Drop it outside the queue lock.
-        drop(removed);
     }
 
-    fn remove_waiting(&self, queue: &mut Queue, position: usize) -> Option<Job> {
-        let job = queue.waiting.remove(position)?;
+    fn remove_waiting(&self, queue: &mut Queue, id: u64) -> Option<Job> {
+        let job = remove_by_id(&mut queue.waiting_units, id)
+            .or_else(|| remove_by_id(&mut queue.waiting_envelopes, id))?;
+        self.release_waiting_slot(queue, &job);
+        Some(job)
+    }
+
+    fn release_waiting_slot(&self, queue: &mut Queue, job: &Job) {
         self.metrics.queue_depth.decrement(1.0);
-        if job.batch.is_none() {
+        if matches!(job.endpoint.lane(), Lane::Unit) {
             queue.reserved_bytes -= job.request_bytes;
             self.metrics.queue_bytes.decrement(job.request_bytes as f64);
         }
-        Some(job)
     }
+
+    fn expire_waiting(&self, id: u64, wait: Duration) {
+        let job = self.remove_waiting(&mut self.queue.lock().unwrap(), id);
+        if let Some(job) = job {
+            let wait_ms = wait.as_millis();
+            tracing::warn!(
+                endpoint = job.endpoint.label(),
+                wait_ms,
+                "search queue wait limit reached"
+            );
+            reject_waiting(
+                job,
+                "queue_wait",
+                format!("queue wait limit [{wait_ms}] ms"),
+            );
+        }
+    }
+
+    fn refuse_waiting_searches(&self) {
+        let (units, envelopes) = {
+            let mut queue = self.queue.lock().unwrap();
+            queue.shutting_down = true;
+            let units = std::mem::take(&mut queue.waiting_units);
+            let envelopes = std::mem::take(&mut queue.waiting_envelopes);
+            for job in units.iter().chain(&envelopes) {
+                self.release_waiting_slot(&mut queue, job);
+            }
+            (units, envelopes)
+        };
+        let rejected = units.len() + envelopes.len();
+        if rejected > 0 {
+            tracing::warn!(rejected, "refusing waiting searches at shutdown");
+        }
+        for job in units.into_iter().chain(envelopes) {
+            reject_waiting(job, "shutdown", SHUTDOWN_REASON.to_owned());
+        }
+    }
+}
+
+fn remove_by_id(jobs: &mut VecDeque<Job>, id: u64) -> Option<Job> {
+    let position = jobs.iter().position(|job| job.id == id)?;
+    jobs.remove(position)
+}
+
+fn reject_waiting(job: Job, reason: &'static str, limit: String) {
+    let error = reject(job.endpoint, reason, limit);
+    let Job {
+        run, batch, reject, ..
+    } = job;
+    // Release reservations and request bodies before delivering the refusal.
+    drop(run);
+    drop(batch);
+    reject(error);
 }
 
 fn worker(shared: &Shared) {
@@ -622,12 +792,22 @@ fn prepare_job<T: Send + 'static>(
 ) -> (Job, PendingJob<T>) {
     pending_context.arm_deferred_delivery();
     let (result, receiver) = oneshot::channel();
+    // Queue removal chooses exactly one owner of the response: run or reject.
+    let sender = Arc::new(Mutex::new(Some(result)));
+    let reject = {
+        let sender = Arc::clone(&sender);
+        Box::new(move |error| {
+            let result = sender.lock().unwrap().take().expect("job owns its sender");
+            let _ = result.send((Err(error), false));
+        })
+    };
     let context = pending_context.clone();
     let executed = pending_context.clone();
     let (abandoned, batch) = batch_item
         .map(|item| (item.abandoned, item.reservation))
         .unzip();
     let run: Work = Box::new(move |shared, submitted_at, batch| {
+        let result = sender.lock().unwrap().take().expect("job owns its sender");
         let started = Instant::now();
         let deadline = shared
             .max_duration
@@ -706,6 +886,8 @@ fn prepare_job<T: Send + 'static>(
             submitted_at: Instant::now(),
             run,
             batch,
+            endpoint,
+            reject,
         },
         PendingJob {
             context: pending_context,
@@ -789,10 +971,6 @@ async fn execute_job<T: Send + 'static>(
     work: impl FnOnce(&ExecutionContext) -> (Result<T, OpenSearchError>, bool) + Send + 'static,
 ) -> Result<(T, Option<Arc<BatchReservation>>), OpenSearchError> {
     let executor = state.search_executor();
-    let wait_for_child_slot = executor.config.queue_capacity() > 0
-        && batch_item
-            .as_ref()
-            .is_some_and(|item| item.use_default_concurrency);
     let (job, mut pending) = prepare_job(
         executor.config.execution_context(),
         endpoint,
@@ -800,18 +978,17 @@ async fn execute_job<T: Send + 'static>(
         batch_item,
         work,
     );
-    let mut job = Some(job);
-    loop {
-        // notify_waiters also wakes a Notified created before its first poll.
-        let slot_available = wait_for_child_slot.then(|| executor.shared.slot_available.notified());
-        if let Some(submission) = executor.try_submit(endpoint, &mut job, wait_for_child_slot)? {
-            pending.reservation = Some((Arc::clone(&executor.shared), submission.id));
-            return Ok((pending.await?, submission.batch));
+    let submission = executor.try_submit(job)?;
+    pending.reservation = Some((Arc::clone(&executor.shared), submission.id));
+    if let (Some(deadline), Some(wait)) = (submission.deadline, executor.config.max_wait) {
+        // Poll the result channel first. After expiry, a job already promoted
+        // still delivers its worker result through the same channel.
+        match timeout_at(deadline.into(), &mut pending).await {
+            Ok(result) => return Ok((result?, submission.batch)),
+            Err(_) => executor.shared.expire_waiting(submission.id, wait),
         }
-        slot_available
-            .expect("only children with a reserved envelope can wait outside the queue")
-            .await;
     }
+    Ok((pending.await?, submission.batch))
 }
 
 #[cfg(test)]

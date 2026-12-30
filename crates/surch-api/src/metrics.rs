@@ -92,6 +92,7 @@ pub(crate) struct SearchExecutorMetrics {
     pub queue_depth: metrics::Gauge,
     pub queue_bytes: metrics::Gauge,
     pub queue_capacity: metrics::Gauge,
+    pub open_envelopes: metrics::Gauge,
     pub queue_wait: metrics::Histogram,
 }
 
@@ -103,6 +104,7 @@ impl SearchExecutorMetrics {
             queue_depth: metrics::gauge!("surch_search_executor_queue_depth"),
             queue_bytes: metrics::gauge!("surch_search_executor_queue_bytes"),
             queue_capacity: metrics::gauge!("surch_search_executor_queue_capacity"),
+            open_envelopes: metrics::gauge!("surch_search_executor_open_envelopes"),
             queue_wait: metrics::histogram!("surch_search_queue_wait_seconds"),
         }
     }
