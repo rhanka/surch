@@ -614,7 +614,8 @@ async fn replacement_in_one_bulk_leaves_a_hole_without_unpurged_deletes() {
     assert_eq!(indexed["items"][0]["index"]["result"], "created");
     assert_eq!(indexed["items"][1]["index"]["result"], "updated");
     state.with_search_reader(INDEX, |reader| {
-        let index = reader.expect("index reader").document_index_for_test();
+        let reader = reader.expect("index reader");
+        let index = reader.document_index_for_test();
         assert_eq!(index.live_doc_count(), 1);
         assert!(index.has_tombstones());
         assert!(!index.has_unpurged_dead());
