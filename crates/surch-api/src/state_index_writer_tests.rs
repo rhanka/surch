@@ -462,10 +462,33 @@ fn migrate_legacy_segments_streams_multiple_contiguous_v3_segments() {
         "age=87.0",
     );
     check_parity(
-        json!({"bool": {"must_not": [{"exists": {"field": "AGE_DECES"}}]}}),
-        expected_age_absent,
-        "age absent/empty",
+        json!({"exists": {"field": "AGE_DECES"}}),
+        expected_age_87,
+        "age exists (excludes absent and empty string)",
     );
+    // `_count` only supports `bool.must`, so verify absent/empty `AGE_DECES`
+    // through `_search` and cross-check its complement against `_count(exists)`.
+    runtime.block_on(async {
+        let absent_query = json!({"bool": {"must_not": [{"exists": {"field": "AGE_DECES"}}]}});
+        let search_req = axum::http::Request::post("/docs/_search")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                json!({"size": 0, "track_total_hits": true, "query": absent_query}).to_string(),
+            ))
+            .unwrap();
+        let search_resp = router.clone().oneshot(search_req).await.unwrap();
+        assert_eq!(search_resp.status(), axum::http::StatusCode::OK);
+        let search_bytes = axum::body::to_bytes(search_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let search_json: Value = serde_json::from_slice(&search_bytes).unwrap();
+        assert_eq!(
+            search_json["hits"]["total"]["value"].as_u64().unwrap(),
+            expected_age_absent,
+            "age absent/empty: _search"
+        );
+        assert_eq!(expected_age_87 + expected_age_absent, expected_live as u64);
+    });
     check_parity(
         json!({"prefix": {"DATE_DECES": "1940"}}),
         expected_prefix_1940,
