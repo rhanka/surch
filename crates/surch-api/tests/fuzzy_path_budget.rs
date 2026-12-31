@@ -342,7 +342,10 @@ async fn run_form(
     assert_eq!(matched, expected, "T2b {label}: unexpected matched count");
     let agg_result = &response["aggregations"][form.agg_name];
     let buckets = agg_result["buckets"].as_array().map_or(0, Vec::len);
-    assert!(buckets > 0, "T2b {label}: missing or empty buckets: {agg_result}");
+    assert!(
+        buckets > 0,
+        "T2b {label}: missing or empty buckets: {agg_result}"
+    );
     (elapsed, buckets)
 }
 
