@@ -803,6 +803,8 @@ async fn integer_fields_coerce_like_elasticsearch() {
     assert_eq!(buckets[0]["doc_count"], 6);
     assert_eq!(buckets[1]["key"].as_f64(), Some(0.0));
     assert_eq!(buckets[1]["doc_count"], 3);
+    assert_eq!(buckets[2]["key"].as_f64(), Some(-8.0));
+    assert_eq!(buckets[3]["key"].as_f64(), Some(8.0));
 
     let router = app_router_with_state(AppRouterState {
         app: state,
@@ -878,9 +880,11 @@ async fn integer_readers_and_write_counter_distinguish_absent_and_refused_values
         "{\"index\":{\"_id\":\"white\"}}\n{\"age\":\"   \",\"case\":\"white\"}\n",
         "{\"index\":{\"_id\":\"refused\"}}\n{\"age\":\"NaN\",\"case\":\"refused\"}\n",
         "{\"create\":{\"_id\":\"scalar\"}}\n{\"age\":40000}\n",
+        "{\"index\":{\"_id\":\"empty\"}}\n{\"age\":\"\"}\n",
     );
     let result = send(&router, Method::POST, "/int-readers/_bulk", bulk.to_owned()).await;
     assert_eq!(result["items"][4]["create"]["status"], 409);
+    assert_eq!(result["items"][5]["index"]["status"], 201);
     assert_eq!(scrape_refusals().await, 3);
     for (query, total) in [
         (json!({"exists": {"field": "age"}}), 4),
@@ -913,6 +917,21 @@ async fn integer_readers_and_write_counter_distinguish_absent_and_refused_values
     for hit in &hits[1..] {
         assert_eq!(hit["sort"], json!([87]));
     }
+    let buckets = response["aggregations"]["values"]["buckets"]
+        .as_array()
+        .unwrap();
+    for key in ["   ", "NaN", "abc"] {
+        assert!(
+            buckets
+                .iter()
+                .any(|bucket| bucket["key"] == key && bucket["doc_count"] == 1),
+            "{key:?}: {buckets:?}"
+        );
+    }
+    assert!(
+        buckets.iter().all(|bucket| bucket["key"] != ""),
+        "{buckets:?}"
+    );
     for (id, expected) in [
         ("array", 3.0),
         ("white", 3.0),
@@ -1967,6 +1986,51 @@ async fn field_sorted_topk_orders_integer_subfields_with_missing_last() {
     assert_eq!(hits[1]["_id"], "ten");
     assert_eq!(hits[1]["sort"], json!([10]));
     assert_eq!(hits[2]["_id"], "missing");
+}
+
+#[tokio::test]
+async fn integer_sort_missing_uses_the_first_integer_mapping_in_an_alias() {
+    let router = crate::app_router();
+    for (index, properties) in [
+        ("a-unmapped", json!({})),
+        ("b-integer", json!({"age": {"type": "integer"}})),
+    ] {
+        let created = send(
+            &router,
+            Method::PUT,
+            &format!("/{index}"),
+            json!({"aliases": {"age-alias": {}}, "mappings": {"properties": properties}})
+                .to_string(),
+        )
+        .await;
+        assert_eq!(created["acknowledged"], true, "{created}");
+    }
+    let bulk = concat!(
+        "{\"index\":{\"_id\":\"older\"}}\n{\"age\":100}\n",
+        "{\"index\":{\"_id\":\"missing\"}}\n{}\n",
+    );
+    let indexed = send(
+        &router,
+        Method::POST,
+        "/b-integer/_bulk?refresh=true",
+        bulk.to_owned(),
+    )
+    .await;
+    assert_eq!(indexed["errors"], false, "{indexed}");
+
+    let response = send(
+        &router,
+        Method::POST,
+        "/age-alias/_search",
+        json!({"sort": [{"age": {"order": "asc", "missing": 87.0, "unmapped_type": "integer"}}]})
+            .to_string(),
+    )
+    .await;
+    let hits = response["hits"]["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0]["_id"], "missing");
+    assert_eq!(hits[0]["sort"], json!([87]));
+    assert_eq!(hits[1]["_id"], "older");
 }
 
 /// Sort lot 1: a single-clause sort on a certified string field (dates

@@ -4105,30 +4105,31 @@ fn run_search_paths(
     indices: &[String],
     request: &SearchRequest,
 ) -> Result<SearchResponse, OpenSearchError> {
-    let request_with_missing = indices.first().and_then(|index| {
-        if !request
-            .sort
-            .iter()
-            .any(|clause| matches!(clause.missing, SortMissing::Value(_)))
-        {
-            return None;
-        }
-        let mapping = state.index_mapping(index)?;
-        let mut request = request.clone();
-        for clause in &mut request.sort {
-            if let (SortMissing::Value(value), Some(kind)) = (
-                &mut clause.missing,
-                mapped_integer_type(Some(&mapping), &clause.field),
-            ) {
-                let Some(converted) = integer_read_value(value, kind, false) else {
-                    clause.missing = SortMissing::Last;
+    let request_with_missing = request
+        .sort
+        .iter()
+        .any(|clause| matches!(clause.missing, SortMissing::Value(_)))
+        .then(|| {
+            let mut request = request.clone();
+            for clause in &mut request.sort {
+                let SortMissing::Value(value) = &mut clause.missing else {
                     continue;
                 };
-                *value = converted;
+                // An alias shares one missing value per clause. Use the first
+                // index in search order that maps this field to an integer type.
+                if let Some(kind) = indices.iter().find_map(|index| {
+                    let mapping = state.index_mapping(index)?;
+                    mapped_integer_type(Some(&mapping), &clause.field)
+                }) {
+                    let Some(converted) = integer_read_value(value, kind, false) else {
+                        clause.missing = SortMissing::Last;
+                        continue;
+                    };
+                    *value = converted;
+                }
             }
-        }
-        Some(request)
-    });
+            request
+        });
     let request = request_with_missing.as_ref().unwrap_or(request);
     let mut spans = Vec::new();
     if let Some(query) = &request.query {
