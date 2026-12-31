@@ -283,6 +283,7 @@ impl Batch {
         let writer = app.writer_of(DOCS).unwrap();
         let sequenced = self.sequenced.take().expect("sequenced");
         insert_chunk(
+            DOCS,
             &writer,
             &self.items,
             self.prepared.documents.take(),

@@ -2460,8 +2460,10 @@ mod tests {
     #[test]
     fn unpurged_dead_legacy_span_uses_the_next_doc_id() {
         let dir = scratch("v2-dead");
-        let mut index = DocumentIndex::default();
-        index.next_doc_id_hint = 1000;
+        let mut index = DocumentIndex {
+            next_doc_id_hint: 1000,
+            ..Default::default()
+        };
         let segment = index.segment_mut();
         for id in 0..950 {
             segment.live_docs.insert(id);

@@ -1176,7 +1176,7 @@ pub fn coerce_integer(kind: FieldType, raw: &str) -> CoercedInteger {
         text.parse::<f64>()
             .ok()
             .map(f64::trunc)
-            .and_then(|value| (value >= min as f64 && value <= max as f64).then(|| value as i64))
+            .and_then(|value| (value >= min as f64 && value <= max as f64).then_some(value as i64))
     };
     number
         .filter(|value| (min..=max).contains(value))
