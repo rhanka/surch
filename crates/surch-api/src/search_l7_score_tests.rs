@@ -59,6 +59,46 @@ fn oracle_double_sum(scores: &[f32]) -> f32 {
 
 const INDEX: &str = "l7-scores";
 
+#[test]
+fn identical_rewrites_leave_scores_unchanged_after_purge() {
+    use crate::state::DocumentWriteOperation;
+
+    let state = AppState::default();
+    let mapping = IndexMapping::from_properties_value(&json!({"name": {"type": "text"}})).unwrap();
+    state.create_index(INDEX, Some(mapping), json!({}), Default::default());
+    state.set_merge_fanin_override(INDEX, 0);
+    state.set_merge_floor_docs_override(INDEX, 0);
+    let write = |id| DocumentWriteOperation::Index {
+        index: INDEX.to_owned(),
+        id: format!("{id}"),
+        source: json!({"name": if id % 100 == 0 { "rare" } else { "common" }}),
+    };
+    let scores = || {
+        let (mut hits, max) = search(
+            &state,
+            json!({"query": {"term": {"name": "rare"}}, "size": 20}),
+        );
+        hits.sort_unstable();
+        (hits, max)
+    };
+    state.apply_document_writes((0..2000).map(write).collect());
+    state.refresh_index(INDEX).unwrap();
+    let baseline = scores();
+    assert_eq!(baseline.0.len(), 20);
+
+    state.apply_document_writes((0..11).map(write).collect());
+    state.refresh_index(INDEX).unwrap();
+    assert_eq!(state.deleted_docs(INDEX), 11);
+    assert_ne!(scores(), baseline);
+
+    state
+        .force_merge(INDEX, crate::state::ForceMergeMode::OneSegment)
+        .unwrap();
+    assert_eq!(state.deleted_docs(INDEX), 0);
+    assert_eq!(state.index_segment_count(INDEX), 1);
+    assert_eq!(scores(), baseline);
+}
+
 /// Corpus (field lengths in tokens):
 /// doc 0  NOM "dupont jean"          (2)  AGE 70  NOM.raw "dupont jean"
 /// doc 1  NOM "dupont"               (1)  AGE 80  NOM.raw "dupont"

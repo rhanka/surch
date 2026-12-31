@@ -416,6 +416,7 @@ pub fn seal_generation(frozen: FrozenGeneration) -> Option<SealedGeneration> {
         field_stats,
         subfield_values,
         live_docs,
+        unpurged_dead: 0,
         doc_base,
         doc_count,
         subfield_segment: None,
@@ -425,7 +426,7 @@ pub fn seal_generation(frozen: FrozenGeneration) -> Option<SealedGeneration> {
     // the bit, exactly like builder-resident documents today.
     for &global_id in &intra_tombstones {
         if global_id >= doc_base && global_id < doc_end {
-            segment.live_docs.remove(global_id - doc_base);
+            segment.remove_live_document(global_id - doc_base);
         }
     }
     segment.seal_subfield_columns(disk_enabled);
@@ -614,6 +615,7 @@ impl DocumentIndex {
             pending_mut = true;
             pending.insert(global_id);
             self.has_tombstones = true;
+            self.has_unpurged_dead = true;
             newly_dead = true;
         }
         if newly_dead {
@@ -661,6 +663,7 @@ impl DocumentIndex {
             }
             self.push_prefix_layer(sealed.doc_end, &sealed.prefix_layer, join);
         }
+        self.has_unpurged_dead |= sealed.segment.unpurged_dead > 0;
         if sealed.has_dead_docs() {
             self.has_tombstones = true;
         }
@@ -1612,8 +1615,12 @@ mod tests {
             published.has_tombstones,
             "install_sealed_segment must latch has_tombstones for intra-generation tombstones"
         );
+        assert!(published.has_unpurged_dead());
+        assert_eq!(published.deleted_docs(), 3);
         published.install_sealed_segment(&sealed1);
         published.tombstone_docs_mode(&cross_gen_dead, TombstoneMode::Published);
+        assert!(published.has_unpurged_dead());
+        assert_eq!(published.deleted_docs(), 7);
 
         assert_eq!(published.segments.len(), 2);
         assert_eq!(published.segments[0].doc_base, 0);
@@ -1752,6 +1759,8 @@ mod tests {
             inferred.has_tombstones, published.has_tombstones,
             "has_tombstones diverged"
         );
+        assert!(published.has_unpurged_dead());
+        assert_eq!(published.deleted_docs(), inferred.deleted_docs());
         assert_eq!(
             inferred.doc_ids(),
             published.doc_ids(),

@@ -245,6 +245,7 @@ fn both_paths(state: &AppState, body: &Value) -> (String, String, bool) {
     set_doc_values_aggs_override_for_test(Some(false));
     let reference = serialized(run_search(state, &indices, &request));
     take_doc_values_aggs_served_for_test();
+    super::take_streaming_terms_served_for_test();
     set_doc_values_aggs_override_for_test(Some(true));
     let fast = serialized(run_search(state, &indices, &request));
     set_doc_values_aggs_override_for_test(None);
@@ -584,11 +585,42 @@ async fn doc_values_aggregations_skip_overwritten_and_deleted_documents() {
                     assert_eq!(counted, expected, "{layout:?} round {round} {field}");
                 }
             }
-            let dead =
-                state.with_search_reader(INDEX, |reader| reader.expect("index").has_tombstones());
+            let dead = state
+                .with_search_reader(INDEX, |reader| reader.expect("index").has_unpurged_dead());
             assert!(dead, "dead documents are still in the index");
         }
     }
+}
+
+#[tokio::test]
+async fn replacement_in_one_bulk_leaves_a_hole_without_unpurged_deletes() {
+    let state = build(Layout::SingleRam, &[], &[]).await;
+    let router = app_router_with_state(AppRouterState {
+        app: state.clone(),
+        ..Default::default()
+    });
+    let bulk = concat!(
+        "{\"index\":{\"_id\":\"same\"}}\n{\"NOM\":\"DUPONT\"}\n",
+        "{\"index\":{\"_id\":\"same\"}}\n{\"NOM\":\"MARTIN\"}\n",
+    );
+    let indexed = send(
+        &router,
+        Method::POST,
+        &format!("/{INDEX}/_bulk?refresh=true"),
+        bulk.to_owned(),
+    )
+    .await;
+    assert_eq!(indexed["errors"], false, "{indexed}");
+    assert_eq!(indexed["items"][0]["index"]["result"], "created");
+    assert_eq!(indexed["items"][1]["index"]["result"], "updated");
+    state.with_search_reader(INDEX, |reader| {
+        let reader = reader.expect("index reader");
+        let index = reader.document_index_for_test();
+        assert_eq!(index.live_doc_count(), 1);
+        assert!(index.has_tombstones());
+        assert!(!index.has_unpurged_dead());
+        assert_eq!(index.deleted_docs(), 0);
+    });
 }
 
 /// A composite aggregation body over `(name, field)` sources (`_NORM`
@@ -692,7 +724,7 @@ async fn the_walk_memo_answers_like_the_source_path_in_any_aggregation_order() {
 async fn fields_that_do_not_rebuild_from_terms_keep_the_source_path() {
     let docs = corpus(120);
     // One value per field kind the index terms cannot rebuild: a number on
-    // a keyword, an array, an empty string (no term), a float on a short.
+    // a keyword, an array, and an empty string (no term).
     let odd = vec![
         (
             "odd1".to_owned(),
@@ -702,10 +734,7 @@ async fn fields_that_do_not_rebuild_from_terms_keep_the_source_path() {
             "odd2".to_owned(),
             json!({"UID": "o2", "DEPARTEMENT_DECES": ["75", "2A"], "NOM": "Y"}),
         ),
-        (
-            "odd3".to_owned(),
-            json!({"UID": "o3", "SOURCE": "", "AGE_DECES": 8.5}),
-        ),
+        ("odd3".to_owned(), json!({"UID": "o3", "SOURCE": ""})),
     ];
     for layout in [Layout::SingleRam, Layout::DiskMultiSegment] {
         let state = build(layout, &docs, &odd).await;
@@ -713,7 +742,6 @@ async fn fields_that_do_not_rebuild_from_terms_keep_the_source_path() {
             json!({"sex": {"terms": {"field": "SEXE"}}}),
             json!({"d": {"terms": {"field": "DEPARTEMENT_DECES"}}}),
             json!({"s": {"cardinality": {"field": "SOURCE"}}}),
-            json!({"a": {"terms": {"field": "AGE_DECES"}}}),
             composite(&[("sex", "SEXE"), ("lastName", "NOM.raw")], None),
         ] {
             let body = agg_body(no_criteria(), 0.0, aggs);
@@ -731,6 +759,249 @@ async fn fields_that_do_not_rebuild_from_terms_keep_the_source_path() {
         assert_eq!(fast, reference, "{layout:?}: {body}");
         assert!(served, "{layout:?}: {body}");
     }
+}
+
+#[tokio::test]
+async fn integer_count_scans_use_the_index_terms() {
+    for age in [json!(87.0), json!([87.0, 88.0])] {
+        let docs = [("age".to_owned(), json!({"AGE_DECES": age}))];
+        let state = build(Layout::SingleRam, &docs, &[]).await;
+        let router = app_router_with_state(AppRouterState {
+            app: state,
+            ..Default::default()
+        });
+        for query in [
+            json!({"terms": {"AGE_DECES": [87]}}),
+            json!({"bool": {"must": [
+                {"term": {"AGE_DECES": 87}}, {"range": {"AGE_DECES": {"gte": 87, "lte": 88}}}
+            ]}}),
+            json!({"bool": {"must": [
+                {"term": {"AGE_DECES": "87.0"}}, {"exists": {"field": "AGE_DECES"}}
+            ]}}),
+        ] {
+            let body = json!({"query": query, "track_total_hits": true}).to_string();
+            let count = send(
+                &router,
+                Method::POST,
+                &format!("/{INDEX}/_count"),
+                body.clone(),
+            )
+            .await;
+            let search = send(&router, Method::POST, &format!("/{INDEX}/_search"), body).await;
+            assert_eq!(count["count"], 1, "{query}: {count}");
+            assert_eq!(search["hits"]["total"]["value"], 1, "{query}: {search}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn integer_fields_coerce_like_elasticsearch() {
+    let docs: Vec<_> = [
+        json!(87),
+        json!(87.0),
+        json!("87"),
+        json!("87.0"),
+        json!("087"),
+        json!("+87"),
+        json!(8.5),
+        json!(-8.5),
+        json!(-0.5),
+        json!(-0.0),
+        json!("-0"),
+        json!(""),
+        Value::Null,
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(id, age)| (id.to_string(), json!({"AGE_DECES": age})))
+    .collect();
+    let state = build(Layout::DiskMultiSegment, &docs, &[]).await;
+    let body = agg_body(
+        no_criteria(),
+        0.0,
+        json!({"age": {"terms": {"field": "AGE_DECES"}}}),
+    );
+    let (reference, fast, served) = both_paths(&state, &body);
+    assert_eq!(reference, fast);
+    assert!(served);
+    assert_eq!(super::take_streaming_terms_served_for_test(), 0);
+    let response: Value = serde_json::from_str(&fast).unwrap();
+    let buckets = response["aggregations"]["age"]["buckets"]
+        .as_array()
+        .unwrap();
+    assert_eq!(buckets.len(), 4);
+    assert_eq!(buckets[0]["key"].as_f64(), Some(87.0));
+    assert_eq!(buckets[0]["doc_count"], 6);
+    assert_eq!(buckets[1]["key"].as_f64(), Some(0.0));
+    assert_eq!(buckets[1]["doc_count"], 3);
+    assert_eq!(buckets[2]["key"].as_f64(), Some(-8.0));
+    assert_eq!(buckets[3]["key"].as_f64(), Some(8.0));
+
+    let router = app_router_with_state(AppRouterState {
+        app: state,
+        ..Default::default()
+    });
+    for (query, expected) in [
+        (json!({"term": {"AGE_DECES": 87.0}}), 6),
+        (json!({"match": {"AGE_DECES": "87.0"}}), 6),
+        (json!({"term": {"AGE_DECES": 8.5}}), 0),
+        (json!({"exists": {"field": "AGE_DECES"}}), 11),
+    ] {
+        let body = json!({"query": query, "track_total_hits": true}).to_string();
+        let response = send(&router, Method::POST, &format!("/{INDEX}/_search"), body).await;
+        assert_eq!(
+            response["hits"]["total"]["value"], expected,
+            "{query}: {response}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn integer_readers_and_write_counter_distinguish_absent_and_refused_values() {
+    let router = crate::app_router();
+    let mapping = json!({"mappings":{"properties":{
+        "age": {"type": "short", "fields": {"raw": {"type": "keyword"}}},
+        "single": {"type": "float"}, "double": {"type": "double"}, "keyword": {"type": "keyword"},
+        "case": {"type": "keyword"}
+    }}});
+    let created = send(&router, Method::PUT, "/int-readers", mapping.to_string()).await;
+    assert_eq!(created["acknowledged"], true);
+    let scrape_refusals = || async {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/_prometheus_metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        let line = body
+            .lines()
+            .find(|line| {
+                line.starts_with("surch_integer_values_refused_total{")
+                    && line.contains("index=\"int-readers\"")
+                    && line.contains("field=\"age\"")
+            })
+            .expect("counter registered on first write");
+        line.split_whitespace()
+            .last()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    };
+    let response = send(
+        &router,
+        Method::PUT,
+        "/int-readers/_doc/scalar",
+        json!({
+            "age": 87.0, "single": 87.0, "double": 87.0, "keyword": "87.0", "case": "scalar"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(response["result"], "created");
+    assert_eq!(scrape_refusals().await, 0);
+    let bulk = concat!(
+        "{\"index\":{\"_id\":\"absent\"}}\n{\"age\":[\"\",null]}\n",
+        "{\"index\":{\"_id\":\"array\"}}\n{\"age\":[87.0,[88.0,\"abc\",\"\"]],\"case\":\"array\"}\n",
+        "{\"index\":{\"_id\":\"white\"}}\n{\"age\":\"   \",\"case\":\"white\"}\n",
+        "{\"index\":{\"_id\":\"refused\"}}\n{\"age\":\"NaN\",\"case\":\"refused\"}\n",
+        "{\"create\":{\"_id\":\"scalar\"}}\n{\"age\":40000}\n",
+        "{\"index\":{\"_id\":\"empty\"}}\n{\"age\":\"\"}\n",
+    );
+    let result = send(&router, Method::POST, "/int-readers/_bulk", bulk.to_owned()).await;
+    assert_eq!(result["items"][4]["create"]["status"], 409);
+    assert_eq!(result["items"][5]["index"]["status"], 201);
+    assert_eq!(scrape_refusals().await, 3);
+    for (query, total) in [
+        (json!({"exists": {"field": "age"}}), 4),
+        (json!({"terms": {"age": ["87.0"]}}), 2),
+        (json!({"term": {"age": "   "}}), 0),
+    ] {
+        let response = send(
+            &router,
+            Method::POST,
+            "/int-readers/_count",
+            json!({"query": query}).to_string(),
+        )
+        .await;
+        assert_eq!(response["count"], total, "{query}: {response}");
+    }
+    let response = send(
+        &router,
+        Method::POST,
+        "/int-readers/_search",
+        json!({
+            "sort":[{"age":{"order":"desc","missing":87.0}}],
+            "aggs": {"values":{"terms":{"field":"age"}}}
+        })
+        .to_string(),
+    )
+    .await;
+    let hits = response["hits"]["hits"].as_array().unwrap();
+    assert_eq!(hits[0]["_id"], "array");
+    assert_eq!(hits[0]["sort"], json!([88]));
+    for hit in &hits[1..] {
+        assert_eq!(hit["sort"], json!([87]));
+    }
+    let buckets = response["aggregations"]["values"]["buckets"]
+        .as_array()
+        .unwrap();
+    for key in ["   ", "NaN", "abc"] {
+        assert!(
+            buckets
+                .iter()
+                .any(|bucket| bucket["key"] == key && bucket["doc_count"] == 1),
+            "{key:?}: {buckets:?}"
+        );
+    }
+    assert!(
+        buckets.iter().all(|bucket| bucket["key"] != ""),
+        "{buckets:?}"
+    );
+    for (id, expected) in [
+        ("array", 3.0),
+        ("white", 3.0),
+        ("refused", 3.0),
+        ("scalar", 87.0),
+    ] {
+        let response = send(
+            &router,
+            Method::POST,
+            "/int-readers/_search",
+            json!({
+                "query": {"function_score": {"query": {"term":{"case":id}},
+                    "functions": [{"field_value_factor":{"field":"age","missing":3}}], "boost_mode":"replace"}}
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(
+            response["hits"]["hits"][0]["_score"].as_f64(),
+            Some(expected),
+            "{id}: {response}"
+        );
+    }
+    for field in ["single", "double", "keyword", "age.raw"] {
+        for (term, expected) in [("87.0", if field == "age.raw" { 2 } else { 1 }), ("87", 0)] {
+            let response = send(
+                &router,
+                Method::POST,
+                "/int-readers/_search",
+                json!({"query": {"term": {field: term}}, "track_total_hits": true}).to_string(),
+            )
+            .await;
+            assert_eq!(
+                response["hits"]["total"]["value"], expected,
+                "{field}: {response}"
+            );
+        }
+    }
+    assert_eq!(scrape_refusals().await, 3);
 }
 
 #[tokio::test]
@@ -1691,6 +1962,116 @@ async fn field_sorted_topk_equals_the_general_path() {
     set_field_sort_key_chunk_for_test(None);
 }
 
+#[tokio::test]
+async fn field_sorted_topk_orders_integer_subfields_with_missing_last() {
+    let state = AppState::default();
+    let router = app_router_with_state(AppRouterState {
+        app: state.clone(),
+        ..Default::default()
+    });
+    let created = send(
+        &router,
+        Method::PUT,
+        "/integer-subfield-sort",
+        json!({"mappings": {"properties": {
+            "tag": {"type": "keyword"},
+            "parent": {"type": "keyword", "fields": {"num": {"type": "integer"}}}
+        }}})
+        .to_string(),
+    )
+    .await;
+    assert_eq!(created["acknowledged"], true);
+    let bulk = concat!(
+        "{\"index\":{\"_id\":\"missing\"}}\n{\"tag\":\"keep\"}\n",
+        "{\"index\":{\"_id\":\"ten\"}}\n{\"tag\":\"keep\",\"parent\":\"10\"}\n",
+        "{\"index\":{\"_id\":\"two\"}}\n{\"tag\":\"keep\",\"parent\":\"2\"}\n",
+    );
+    let indexed = send(
+        &router,
+        Method::POST,
+        "/integer-subfield-sort/_bulk?refresh=true",
+        bulk.to_owned(),
+    )
+    .await;
+    assert_eq!(indexed["errors"], false, "{indexed}");
+    assert!(state.has_subfield_column("integer-subfield-sort", "parent.num"));
+
+    // Call `run_search` on the test thread so the thread-local top-K served
+    // counter observes `run_topk_field_sort` (HTTP routes run on search
+    // executor worker threads).
+    let indices = ["integer-subfield-sort".to_owned()];
+    let request = parse_search_request(
+        &json!({
+            "query": {"bool": {"must": [{"term": {"tag": "keep"}}]}},
+            "sort": [{"parent.num": "asc"}],
+            "size": 3
+        })
+        .to_string(),
+    )
+    .expect("valid");
+    set_field_sort_topk_disabled_for_test(true);
+    let reference = serialized(run_search(&state, &indices, &request));
+    set_field_sort_topk_disabled_for_test(false);
+    take_field_sort_topk_served_for_test();
+    let fast = serialized(run_search(&state, &indices, &request));
+    assert_eq!(take_field_sort_topk_served_for_test(), 1, "{fast}");
+    assert_eq!(fast, reference);
+    let response: Value = serde_json::from_str(&fast).expect("json");
+    let hits = response["hits"]["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 3);
+    assert_eq!(hits[0]["_id"], "two");
+    assert_eq!(hits[0]["sort"], json!([2]));
+    assert_eq!(hits[1]["_id"], "ten");
+    assert_eq!(hits[1]["sort"], json!([10]));
+    assert_eq!(hits[2]["_id"], "missing");
+    assert_eq!(hits[2]["sort"], json!([i64::MAX]));
+}
+
+#[tokio::test]
+async fn integer_sort_missing_uses_the_first_integer_mapping_in_an_alias() {
+    let router = crate::app_router();
+    for (index, properties) in [
+        ("a-unmapped", json!({})),
+        ("b-integer", json!({"age": {"type": "integer"}})),
+    ] {
+        let created = send(
+            &router,
+            Method::PUT,
+            &format!("/{index}"),
+            json!({"aliases": {"age-alias": {}}, "mappings": {"properties": properties}})
+                .to_string(),
+        )
+        .await;
+        assert_eq!(created["acknowledged"], true, "{created}");
+    }
+    let bulk = concat!(
+        "{\"index\":{\"_id\":\"older\"}}\n{\"age\":100}\n",
+        "{\"index\":{\"_id\":\"missing\"}}\n{}\n",
+    );
+    let indexed = send(
+        &router,
+        Method::POST,
+        "/b-integer/_bulk?refresh=true",
+        bulk.to_owned(),
+    )
+    .await;
+    assert_eq!(indexed["errors"], false, "{indexed}");
+
+    let response = send(
+        &router,
+        Method::POST,
+        "/age-alias/_search",
+        json!({"sort": [{"age": {"order": "asc", "missing": 87.0, "unmapped_type": "integer"}}]})
+            .to_string(),
+    )
+    .await;
+    let hits = response["hits"]["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0]["_id"], "missing");
+    assert_eq!(hits[0]["sort"], json!([87]));
+    assert_eq!(hits[1]["_id"], "older");
+}
+
 /// Sort lot 1: a single-clause sort on a certified string field (dates
 /// stored as `yyyyMMdd` strings, `keyword`) is ordered by walking the
 /// field's terms; the response is byte for byte the one of the `_source`
@@ -1840,27 +2221,53 @@ async fn ordered_term_sort_puts_nulls_with_missing_values_and_honours_its_budget
     }
 }
 
-/// A sort field whose values are not all scalars of one kind (an array, or
-/// numbers mixed with strings) has no total order under `compare_values`:
-/// the field-sort top-K declines it and the general path answers.
+/// A non-integer sort field whose values are not all scalars of one kind (an
+/// array, or strings mixed with numbers) has no total order under
+/// `compare_values`: the field-sort top-K declines it and the general path
+/// answers. Mapped integer fields coerce and reduce every value to a scalar
+/// integer (or missing), so they keep a total order and stay on the top-K path.
 #[tokio::test]
 async fn field_sorted_topk_declines_keys_without_a_total_order() {
     let docs = corpus(200);
-    let extras = [
-        vec![(
-            "multi".to_owned(),
-            json!({"UID": "m1", "NOM": "DUPONT", "AGE_DECES": [41, 39]}),
-        )],
-        vec![(
-            "mixed".to_owned(),
-            json!({"UID": "m2", "NOM": "DUPONT", "AGE_DECES": "40"}),
-        )],
+    let cases = [
+        (
+            "SEXE",
+            [(
+                "multi".to_owned(),
+                json!({"UID": "m1", "NOM": "DUPONT", "SEXE": ["M", "F"]}),
+            )],
+            0,
+        ),
+        (
+            "SEXE",
+            [(
+                "mixed".to_owned(),
+                json!({"UID": "m2", "NOM": "DUPONT", "SEXE": 1}),
+            )],
+            0,
+        ),
+        (
+            "AGE_DECES",
+            [(
+                "multi".to_owned(),
+                json!({"UID": "m3", "NOM": "DUPONT", "AGE_DECES": [41, 39]}),
+            )],
+            1,
+        ),
+        (
+            "AGE_DECES",
+            [(
+                "mixed".to_owned(),
+                json!({"UID": "m4", "NOM": "DUPONT", "AGE_DECES": "40"}),
+            )],
+            1,
+        ),
     ];
-    for extra in &extras {
-        let state = build(Layout::SingleRamWithDeletes, &docs, extra).await;
+    for (field, extra, expected_served) in cases {
+        let state = build(Layout::SingleRamWithDeletes, &docs, &extra).await;
         let indices = vec![INDEX.to_owned()];
         let body = json!({"query": fuzzy_should("NOM", "DUPONT"),
-                          "sort": [{"AGE_DECES": "asc"}], "size": 5});
+                          "sort": [{field: "asc"}], "size": 5});
         let request = parse_search_request(&body.to_string()).expect("valid");
         set_field_sort_topk_disabled_for_test(true);
         let reference = serialized(run_search(&state, &indices, &request));
@@ -1868,7 +2275,11 @@ async fn field_sorted_topk_declines_keys_without_a_total_order() {
         take_field_sort_topk_served_for_test();
         let fast = serialized(run_search(&state, &indices, &request));
         assert_eq!(fast, reference, "{body}");
-        assert_eq!(take_field_sort_topk_served_for_test(), 0, "{extra:?}");
+        assert_eq!(
+            take_field_sort_topk_served_for_test(),
+            expected_served,
+            "{extra:?}"
+        );
     }
 }
 
@@ -6149,7 +6560,7 @@ fn f16_assert_misleading_counters(state: &AppState, terms: [&str; 3]) {
     state.with_search_reader(INDEX, |reader| {
         let reader = reader.expect("index reader");
         assert!(
-            !reader.has_tombstones(),
+            !reader.has_unpurged_dead(),
             "a purge would repair the counters"
         );
         let index = reader.document_index_for_test();

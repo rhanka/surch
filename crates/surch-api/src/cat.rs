@@ -385,7 +385,7 @@ fn cat_indices_cell(
         "pri" => "1".to_owned(),
         "rep" => "0".to_owned(),
         "docs.count" => state.count(index).to_string(),
-        "docs.deleted" => "0".to_owned(),
+        "docs.deleted" => state.deleted_docs(index).to_string(),
         "creation.date" => creation?.to_string(),
         "creation.date.string" => crate::es_json::format_es_date(creation?, "strict_date_time"),
         "store.size" | "pri.store.size" => "0b".to_owned(),

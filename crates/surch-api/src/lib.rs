@@ -259,6 +259,7 @@ pub fn app_router_with_state(shared: AppRouterState) -> Router {
             get(index_settings::get_settings_handler).put(index_settings::put_settings_handler),
         )
         .route("/:index/_refresh", post(index::refresh_index_handler))
+        .route("/:index/_forcemerge", post(index::force_merge_handler))
         .route(
             "/:index/_count",
             post(count::count_handler).get(count::count_handler),

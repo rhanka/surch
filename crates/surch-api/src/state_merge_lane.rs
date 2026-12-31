@@ -338,25 +338,38 @@ enum Merged {
     Cancelled,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ForceMergeMode {
+    Policy,
+    OneSegment,
+    ExpungeDeletes,
+}
+
 impl AppState {
     /// Run every merge `scope` asks for, on this thread. Stops early when a
-    /// commit holds or interrupts the lane. The caller holds no lock.
+    /// commit holds or interrupts the lane. A successful merge resets the
+    /// caller's consecutive interruption count. The caller holds no lock.
     fn run_merges(
         &self,
         index: &str,
         writer: &Arc<IndexWriter>,
         scope: MergeScope,
-    ) -> Result<(), RefreshError> {
+        interruptions: &mut u32,
+    ) -> Result<bool, RefreshError> {
         let all = scope == MergeScope::All;
         while let Some(turn) = writer.merges.turn(all) {
             if all && self.merge_prefixes(index, writer) {
+                *interruptions = 0;
                 continue;
+            }
+            if turn.0.cancel_flag().load(Ordering::Relaxed) {
+                return Ok(false);
             }
             let planned = self.with_view(index, writer, |data| {
                 (data.index.plan_merge(scope), data.index.merge_pending())
             });
             let Some((planned, pending)) = planned else {
-                return Ok(());
+                return Ok(true);
             };
             let Some(plan) = planned? else {
                 if pending && all {
@@ -364,16 +377,18 @@ impl AppState {
                     self.settle_merge_retry(index, writer);
                     continue;
                 }
-                return Ok(());
+                return Ok(true);
             };
-            if let Merged::Cancelled = self.run_merge(index, writer, plan, &turn)? {
-                return Ok(());
+            match self.run_merge(index, writer, plan, &turn)? {
+                Merged::Done => *interruptions = 0,
+                Merged::Refused => {}
+                Merged::Cancelled => return Ok(false),
             }
         }
-        match writer.merges.large_end() {
-            Some(end) if !all => self.run_small_merges_from(index, writer, end),
-            _ => Ok(()),
+        if !all && writer.merges.large_end().is_some() {
+            self.run_small_merges_from(index, writer)?;
         }
+        Ok(false)
     }
 
     /// The next merge that is due, on a background thread.
@@ -424,13 +439,16 @@ impl AppState {
         _: Class,
     ) -> Result<Progress, RefreshError> {
         // Without a long merge, the other lane does it.
-        let Some(end) = writer.merges.large_end() else {
+        if writer.merges.large_end().is_none() {
             return Ok(Progress::Done);
-        };
+        }
         let turn = match writer.small_merges.try_turn() {
             TryTurn::Taken(turn) => turn,
             TryTurn::Busy => return Ok(Progress::Blocked),
             TryTurn::Held => return Ok(Progress::Done),
+        };
+        let Some(end) = writer.merges.large_end() else {
+            return Ok(Progress::Done);
         };
         let plan = self.with_view(index, writer, |data| data.index.plan_small_merge_from(end));
         let Some(plan) = plan.transpose()?.flatten() else {
@@ -450,14 +468,21 @@ impl AppState {
         &self,
         index: &str,
         writer: &Arc<IndexWriter>,
-        end: u32,
     ) -> Result<(), RefreshError> {
         while let Some(turn) = writer.small_merges.turn(true) {
+            let Some(end) = writer.merges.large_end() else {
+                break;
+            };
             let plan = self.with_view(index, writer, |data| data.index.plan_small_merge_from(end));
             let Some(plan) = plan.transpose()?.flatten() else {
                 break;
             };
-            self.run_merge(index, writer, plan, &turn)?;
+            if matches!(
+                self.run_merge(index, writer, plan, &turn)?,
+                Merged::Cancelled
+            ) {
+                break;
+            }
         }
         Ok(())
     }
@@ -587,12 +612,15 @@ impl AppState {
         index: &str,
         writer: &Arc<IndexWriter>,
     ) -> Result<(), RefreshError> {
+        let mut interruptions = 0;
         if writer.publishes_inline() {
-            return self.run_merges(index, writer, MergeScope::All);
+            return self
+                .run_merges(index, writer, MergeScope::All, &mut interruptions)
+                .map(|_| ());
         }
-        let settled = self.run_merges(index, writer, MergeScope::Small);
+        let settled = self.run_merges(index, writer, MergeScope::Small, &mut interruptions);
         self.start_merges(index, writer);
-        settled
+        settled.map(|_| ())
     }
 
     /// Bring the published view as close as it gets to what a commit writes,
@@ -660,27 +688,80 @@ impl AppState {
     /// commits that interrupt it.
     #[doc(hidden)]
     pub fn expunge_deletes(&self, index: &str) -> Result<(), RefreshError> {
+        self.force_merge(index, ForceMergeMode::ExpungeDeletes)
+    }
+
+    pub(crate) fn force_merge(
+        &self,
+        index: &str,
+        mode: ForceMergeMode,
+    ) -> Result<(), RefreshError> {
         self.publish_pending(index)?;
         let Some(writer) = self.writer_of(index) else {
             return Ok(());
         };
+        let mut interruptions = 0;
+        if mode == ForceMergeMode::Policy {
+            while !self.run_merges(index, &writer, MergeScope::All, &mut interruptions)? {
+                wait_for_forcemerge_retry(&writer.merges, &mut interruptions)?;
+            }
+            return Ok(());
+        }
+
         let mut from = 0;
         loop {
             let Some(turn) = writer.merges.turn(true) else {
-                writer.merges.wait_released();
+                wait_for_forcemerge_retry(&writer.merges, &mut interruptions)?;
                 continue;
             };
-            let plan = self.with_view(index, &writer, |data| data.index.plan_expunge(from));
-            let Some(plan) = plan.transpose()?.flatten() else {
+            let Some(small) = writer.small_merges.turn(true) else {
+                drop(turn);
+                wait_for_forcemerge_retry(&writer.small_merges, &mut interruptions)?;
+                continue;
+            };
+            let plan = {
+                let mut store = self.publish_lock();
+                let Some(data) = writer.view_mut(&mut store, index) else {
+                    return Ok(());
+                };
+                let segments = Arc::make_mut(&mut data.index);
+                if mode == ForceMergeMode::OneSegment && segments.has_unmergeable_base() {
+                    return Err(RefreshError::UnmergeableBase);
+                }
+                segments.seal_legacy_active_segment();
+                match mode {
+                    ForceMergeMode::OneSegment => segments.plan_forcemerge(),
+                    ForceMergeMode::ExpungeDeletes => segments.plan_expunge(from),
+                    ForceMergeMode::Policy => unreachable!(),
+                }?
+            };
+            let Some(plan) = plan else {
                 return Ok(());
             };
             let end = plan.doc_end();
-            match self.run_merge(index, &writer, plan, &turn)? {
-                Merged::Done => from = end,
-                Merged::Cancelled => {}
+            writer.merges.lock().docs = Some(plan.doc_range());
+            drop(small);
+            let result = self.run_merge(index, &writer, plan, &turn)?;
+            drop(turn);
+            match result {
+                Merged::Done if mode == ForceMergeMode::OneSegment => return Ok(()),
+                Merged::Done => {
+                    from = end;
+                    interruptions = 0;
+                }
+                Merged::Cancelled => wait_for_forcemerge_retry(&writer.merges, &mut interruptions)?,
                 // A rebuild numbers the documents anew.
                 Merged::Refused => from = 0,
             }
         }
     }
+}
+
+fn wait_for_forcemerge_retry(lane: &Lane, interruptions: &mut u32) -> Result<(), RefreshError> {
+    *interruptions += 1;
+    if *interruptions > MAX_CANCELS {
+        return Err(MergeError::Cancelled.into());
+    }
+    lane.wait_released();
+    Ok(())
 }

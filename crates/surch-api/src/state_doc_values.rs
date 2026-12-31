@@ -14,7 +14,9 @@
 use std::collections::BTreeMap;
 
 use serde_json::Value;
-use surch_index::mapping::{exceeds_ignore_above, FieldType, IndexMapping, ResolvedAnalyzer};
+use surch_index::mapping::{
+    coerce_integer, exceeds_ignore_above, CoercedInteger, FieldType, IndexMapping, ResolvedAnalyzer,
+};
 
 /// Every value was a JSON string indexed as exactly one term equal to the
 /// value the aggregation reads (normalised for a keyword with normalizer,
@@ -179,7 +181,7 @@ impl<'m> KindTracker<'m> {
         self.fields
             .iter()
             .map(|(name, analyzer, normalized, ignore_above)| {
-                classify_field_value(object.get(*name), analyzer, *normalized, *ignore_above)
+                classify_field_value(object.get(*name), analyzer, *normalized, *ignore_above).bits
             })
             .collect()
     }
@@ -189,11 +191,15 @@ impl<'m> KindTracker<'m> {
 /// in a bulk batch without borrowing `InMemoryIndex::mapping`.
 pub(crate) struct OwnedKindTracker {
     fields: Vec<(String, ResolvedAnalyzer, bool, Option<i32>)>,
+    /// Integer sub-fields contribute refusal counts, but their value kinds
+    /// come from the stored projection, not the top-level kind table.
+    integer_subfields: Vec<(String, String, FieldType)>,
 }
 
 impl OwnedKindTracker {
     pub(crate) fn new(mapping: &IndexMapping) -> Self {
         let mut fields = Vec::new();
+        let mut integer_subfields = Vec::new();
         for (name, field) in mapping.fields() {
             if is_doc_value_type(field.field_type) {
                 let normalized =
@@ -208,16 +214,28 @@ impl OwnedKindTracker {
                     ignore_above,
                 ));
             }
+            for (sub_name, sub) in field.subfields() {
+                if sub.field_type.is_integer() {
+                    integer_subfields.push((
+                        format!("{name}.{sub_name}"),
+                        name.to_owned(),
+                        sub.field_type,
+                    ));
+                }
+            }
         }
-        Self { fields }
+        Self {
+            fields,
+            integer_subfields,
+        }
     }
 
-    pub(crate) fn classify_bits(&self, source: &Value) -> Vec<u8> {
-        if self.fields.is_empty() {
-            return Vec::new();
-        }
+    pub(crate) fn classify_values(&self, source: &Value) -> Vec<ValueClassification> {
         let Some(object) = source.as_object() else {
-            return vec![0; self.fields.len()];
+            return vec![
+                ValueClassification::default();
+                self.fields.len() + self.integer_subfields.len()
+            ];
         };
         self.fields
             .iter()
@@ -229,19 +247,125 @@ impl OwnedKindTracker {
                     *ignore_above,
                 )
             })
+            .chain(self.integer_subfields.iter().map(|(_, parent, kind)| {
+                object
+                    .get(parent)
+                    .map_or_else(ValueClassification::default, |value| {
+                        classify_integer_value(*kind, value)
+                    })
+            }))
             .collect()
     }
 
-    pub(crate) fn merge_bits(&self, dst: &mut FieldValueKinds, bits: &[u8]) {
-        for ((name, _, _, _), &bit) in self.fields.iter().zip(bits) {
-            if bit != 0 {
-                *dst.by_field.entry(name.clone()).or_insert(0) |= bit;
+    pub(crate) fn record_write(
+        &self,
+        dst: &mut FieldValueKinds,
+        values: &[ValueClassification],
+        index: &str,
+    ) {
+        let (top, sub) = values.split_at(self.fields.len());
+        for ((name, _, _, _), value) in self.fields.iter().zip(top) {
+            if value.bits != 0 {
+                *dst.by_field.entry(name.clone()).or_insert(0) |= value.bits;
             }
+        }
+        let integer_fields =
+            self.fields
+                .iter()
+                .zip(top)
+                .filter_map(|((name, analyzer, _, _), value)| {
+                    matches!(analyzer, ResolvedAnalyzer::Integer(_)).then_some((name, value))
+                });
+        let integer_subfields = self
+            .integer_subfields
+            .iter()
+            .zip(sub)
+            .map(|((name, _, _), value)| (name, value));
+        for (name, value) in integer_fields.chain(integer_subfields) {
+            metrics::counter!(
+                "surch_integer_values_refused_total", "index" => index.to_owned(), "field" => name.clone()
+            )
+            .increment(value.refused);
         }
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ValueClassification {
+    bits: u8,
+    refused: u64,
+}
+
+pub(crate) fn merge_classifications(
+    dst: &mut Vec<ValueClassification>,
+    src: &[ValueClassification],
+) {
+    if dst.is_empty() {
+        dst.extend_from_slice(src);
+    } else {
+        for (all, value) in dst.iter_mut().zip(src) {
+            all.bits |= value.bits;
+            all.refused += value.refused;
+        }
+    }
+}
+
+pub(crate) fn coerce_integer_value(kind: FieldType, value: &Value) -> CoercedInteger {
+    match value {
+        Value::Null => CoercedInteger::Absent,
+        Value::String(text) => coerce_integer(kind, text),
+        Value::Number(number) => coerce_integer(kind, &number.to_string()),
+        _ => CoercedInteger::Refused,
+    }
+}
+
+fn classify_integer_value(kind: FieldType, value: &Value) -> ValueClassification {
+    if let Value::Array(values) = value {
+        return ValueClassification {
+            bits: KIND_OTHER,
+            refused: values
+                .iter()
+                .map(|item| classify_integer_value(kind, item).refused)
+                .sum(),
+        };
+    }
+    match coerce_integer_value(kind, value) {
+        CoercedInteger::Absent => ValueClassification::default(),
+        CoercedInteger::Value(value) if value.unsigned_abs() <= MAX_EXACT_INTEGER => {
+            ValueClassification {
+                bits: KIND_INTEGER,
+                refused: 0,
+            }
+        }
+        CoercedInteger::Value(_) => ValueClassification {
+            bits: KIND_OTHER,
+            refused: 0,
+        },
+        CoercedInteger::Refused => ValueClassification {
+            bits: KIND_OTHER,
+            refused: 1,
+        },
+    }
+}
+
 fn classify_field_value(
+    value: Option<&Value>,
+    analyzer: &ResolvedAnalyzer,
+    normalized: bool,
+    ignore_above: Option<i32>,
+) -> ValueClassification {
+    if let ResolvedAnalyzer::Integer(kind) = analyzer {
+        return value.map_or_else(ValueClassification::default, |value| {
+            classify_integer_value(*kind, value)
+        });
+    }
+    ValueClassification {
+        bits: classify_non_integer_value(value, analyzer, normalized, ignore_above),
+        refused: 0,
+    }
+}
+
+fn classify_non_integer_value(
     value: Option<&Value>,
     analyzer: &ResolvedAnalyzer,
     normalized: bool,
@@ -891,6 +1015,7 @@ mod tests {
         let mapping = IndexMapping::from_properties_value(&json!({
             "SEXE": {"type": "keyword"},
             "AGE": {"type": "short"},
+            "RATE": {"type": "double"},
             "TITLE": {"type": "text"},
         }))
         .expect("mapping");
@@ -899,6 +1024,10 @@ mod tests {
         for source in [
             json!({"SEXE": "M", "AGE": 85, "TITLE": "a b"}),
             json!({"SEXE": null, "AGE": 7}),
+            json!({"AGE": 87.0}),
+            json!({"AGE": 8.5}),
+            json!({"AGE": "85"}),
+            json!({"AGE": ""}),
         ] {
             kinds.merge(&tracker, &tracker.classify(&source));
         }
@@ -909,11 +1038,17 @@ mod tests {
             (json!({"SEXE": ""}), "SEXE"),
             (json!({"SEXE": ["M"]}), "SEXE"),
             (json!({"SEXE": 1}), "SEXE"),
-            (json!({"AGE": 8.5}), "AGE"),
-            (json!({"AGE": "85"}), "AGE"),
+            (json!({"AGE": [85]}), "AGE"),
+            (json!({"AGE": 40000}), "AGE"),
+            (json!({"AGE": "abc"}), "AGE"),
+            (json!({"AGE": "   "}), "AGE"),
+            (json!({"RATE": 8.5}), "RATE"),
         ] {
             let mut kinds = FieldValueKinds::default();
-            kinds.merge(&tracker, &tracker.classify(&json!({"SEXE": "F", "AGE": 1})));
+            kinds.merge(
+                &tracker,
+                &tracker.classify(&json!({"SEXE": "F", "AGE": 1, "RATE": 1})),
+            );
             kinds.merge(&tracker, &tracker.classify(&source));
             assert_eq!(kinds.kind(field), None, "{source}");
         }

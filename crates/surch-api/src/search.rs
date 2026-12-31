@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::time::Instant;
 use surch_index::document_index::{SubfieldValuesSnapshot, TermFrequencyCursor};
 use surch_index::mapping::{
-    exceeds_ignore_above, FieldMapping, FieldType, IndexMapping, ResolvedAnalyzer,
+    exceeds_ignore_above, CoercedInteger, FieldMapping, FieldType, IndexMapping, ResolvedAnalyzer,
 };
 use surch_index::postings::{
     for_each_common_doc, BlockMeta, PostingsDecodeWork, PostingsReadError, BLOCK_SIZE,
@@ -4105,6 +4105,32 @@ fn run_search_paths(
     indices: &[String],
     request: &SearchRequest,
 ) -> Result<SearchResponse, OpenSearchError> {
+    let request_with_missing = request
+        .sort
+        .iter()
+        .any(|clause| matches!(clause.missing, SortMissing::Value(_)))
+        .then(|| {
+            let mut request = request.clone();
+            for clause in &mut request.sort {
+                let SortMissing::Value(value) = &mut clause.missing else {
+                    continue;
+                };
+                // An alias shares one missing value per clause. Use the first
+                // index in search order that maps this field to an integer type.
+                if let Some(kind) = indices.iter().find_map(|index| {
+                    let mapping = state.index_mapping(index)?;
+                    mapped_integer_type(Some(&mapping), &clause.field)
+                }) {
+                    let Some(converted) = integer_read_value(value, kind, false) else {
+                        clause.missing = SortMissing::Last;
+                        continue;
+                    };
+                    *value = converted;
+                }
+            }
+            request
+        });
+    let request = request_with_missing.as_ref().unwrap_or(request);
     let mut spans = Vec::new();
     if let Some(query) = &request.query {
         collect_spans(query, true, &mut spans);
@@ -5695,6 +5721,9 @@ impl<'a> FieldValueView<'a> {
             return self.projections.value(self.field, public_id);
         }
         let raw = lookup_sort_value(source, self.field)?;
+        if let Some(kind) = self.field_type.filter(|kind| kind.is_integer()) {
+            return integer_read_value(raw, kind, true);
+        }
         let kept;
         let raw = match self.ignore_above {
             Some(limit) => {
@@ -5729,6 +5758,44 @@ impl<'a> FieldValueView<'a> {
             _ => "yyyyMMdd",
         }
     }
+}
+
+/// Read the mapped integer value. Aggregations retain refused inputs as
+/// bucket keys, while numerical readers treat them as missing.
+fn integer_read_value(raw: &Value, kind: FieldType, keep_refused: bool) -> Option<Value> {
+    if let Value::Array(items) = raw {
+        let mut kept = Vec::new();
+        for item in items {
+            match integer_read_value(item, kind, keep_refused) {
+                Some(Value::Array(items)) => kept.extend(items),
+                Some(value) => kept.push(value),
+                None => {}
+            }
+        }
+        return (!kept.is_empty()).then_some(Value::Array(kept));
+    }
+    match crate::state::doc_values::coerce_integer_value(kind, raw) {
+        CoercedInteger::Value(value) => Some(Value::from(value)),
+        CoercedInteger::Refused if keep_refused => Some(raw.clone()),
+        CoercedInteger::Absent | CoercedInteger::Refused => None,
+    }
+}
+
+fn mapped_integer_type(mapping: Option<&IndexMapping>, field: &str) -> Option<FieldType> {
+    mapping?
+        .resolve_field(field)
+        .map(|field| field.field_type)
+        .filter(|kind| kind.is_integer())
+}
+
+fn integer_sort_key(
+    source: &Value,
+    field: &str,
+    kind: FieldType,
+    clause: &SortClause,
+) -> Option<Value> {
+    let value = integer_read_value(lookup_sort_value(source, field)?, kind, false)?;
+    reduce_sort_key(&value, clause)
 }
 
 /// L2b: the normalizer of a `keyword` field (top-level or multi-field
@@ -8036,6 +8103,7 @@ fn sort_key_for_clause(
     clause: &SortClause,
     normalizer: Option<&ResolvedAnalyzer>,
     ignore_above: Option<i32>,
+    integer_type: Option<FieldType>,
     // `Some(stored)` iff the clause field is a stored sub-field, whose
     // already-analysed column value is `stored` (`None` = the document
     // carries no value); `None` reads the key from `_source`. Read from
@@ -8045,6 +8113,14 @@ fn sort_key_for_clause(
 ) -> SortKey {
     if clause.field == "_score" {
         return SortKey::Score(document.score);
+    }
+    if let Some(kind) = integer_type {
+        return SortKey::Field(integer_sort_key(
+            &document.doc.source,
+            &clause.field,
+            kind,
+            clause,
+        ));
     }
     if let Some(stored) = stored_value {
         return SortKey::Field(stored.map(|text| Value::String(text.to_owned())));
@@ -8238,9 +8314,13 @@ fn run_topk_field_sort(
     let stored_clauses: Vec<bool> = request
         .sort
         .iter()
-        .map(|clause| clause.field != "_score" && state.has_subfield_column(index, &clause.field))
+        .map(|clause| {
+            clause.field != "_score"
+                && mapped_integer_type(mapping.as_ref(), &clause.field).is_none()
+                && state.has_subfield_column(index, &clause.field)
+        })
         .collect();
-    let normalizers: Vec<(Option<ResolvedAnalyzer>, Option<i32>)> = request
+    let normalizers: Vec<_> = request
         .sort
         .iter()
         .map(|clause| {
@@ -8251,6 +8331,7 @@ fn run_topk_field_sort(
                 mapping
                     .as_ref()
                     .and_then(|m| keyword_ignore_above(m, &clause.field)),
+                mapped_integer_type(mapping.as_ref(), &clause.field),
             )
         })
         .collect();
@@ -8440,7 +8521,7 @@ fn run_topk_field_sort(
             });
             let document = ScoredDocument { doc, score };
             let mut keys = Vec::with_capacity(clauses.len());
-            for (((clause, (normalizer, ignore_above)), seen), stored) in clauses
+            for (((clause, (normalizer, ignore_above, integer_type)), seen), stored) in clauses
                 .iter()
                 .zip(&normalizers)
                 .zip(&mut clause_kinds)
@@ -8451,6 +8532,7 @@ fn run_topk_field_sort(
                     clause,
                     normalizer.as_ref(),
                     *ignore_above,
+                    *integer_type,
                     stored.as_ref().map(|snapshot| snapshot.value_for_id(id)),
                 );
                 if let SortKey::Field(Some(value)) = &key {
@@ -11523,7 +11605,7 @@ fn combine_scoring_functions(
         if !applies {
             continue;
         }
-        let raw = evaluate_scoring_function(&clause.function, source);
+        let raw = evaluate_scoring_function(&clause.function, source, mapping);
         // `WeightFactorFunction`: `leafFunction.score(..) * getWeight()`, the
         // weight being a `float`.
         let weight = clause.weight.map_or(1.0, |w| f64::from(w as f32));
@@ -11588,7 +11670,11 @@ fn combine_with_boost_mode(inner: f32, factor: f64, mode: BoostMode) -> f32 {
 /// `_source`. Missing / non-numeric field values fall back to the
 /// `missing` value (for `field_value_factor`) or to a neutral factor
 /// (1.0 for `Weight`, the `decay` floor for `GaussDecay`).
-fn evaluate_scoring_function(function: &ScoringFunction, source: Option<&Value>) -> f64 {
+fn evaluate_scoring_function(
+    function: &ScoringFunction,
+    source: Option<&Value>,
+    mapping: &IndexMapping,
+) -> f64 {
     match function {
         // `WeightFactorFunction` over `ScoreOne`: `1.0 * weight` (float).
         ScoringFunction::Weight { value } => f64::from(*value as f32),
@@ -11599,7 +11685,7 @@ fn evaluate_scoring_function(function: &ScoringFunction, source: Option<&Value>)
             missing,
         } => {
             let raw = source
-                .and_then(|src| lookup_numeric_field(src, field))
+                .and_then(|src| lookup_numeric_field(src, field, mapping))
                 .unwrap_or(*missing);
             // `FieldValueFactorFunction`: `value * boostFactor` with a float
             // `boostFactor`.
@@ -11664,7 +11750,10 @@ fn apply_field_value_modifier(value: f64, modifier: FieldValueModifier) -> f64 {
 /// numeric strings (matchID emits `AGE_DECES` as integer JSON, but
 /// keyword indexes serialise dates as strings; numeric strings are
 /// permissive here so the same helper handles both shapes).
-fn lookup_numeric_field(source: &Value, field: &str) -> Option<f64> {
+fn lookup_numeric_field(source: &Value, field: &str, mapping: &IndexMapping) -> Option<f64> {
+    if let Some(kind) = mapped_integer_type(Some(mapping), field) {
+        return integer_read_value(lookup_sort_value(source, field)?, kind, false)?.as_f64();
+    }
     let value = source.get(field)?;
     match value {
         Value::Number(n) => n.as_f64(),
@@ -16765,6 +16854,9 @@ pub fn exists_field_matches(source: &Value, field: &str, mapping: &IndexMapping)
             None => (None, None),
         },
     };
+    if field_mapping.is_some_and(|m| m.field_type.is_integer()) {
+        return value.is_some_and(integer_value_exists);
+    }
     // ES 8.6.1 `exists` docs: a keyword value longer than `ignore_above` is
     // not indexed, so it does not make the field exist
     // (`KeywordFieldMapper.java:988`).
@@ -16778,6 +16870,15 @@ pub fn exists_field_matches(source: &Value, field: &str, mapping: &IndexMapping)
             _ => true,
         }),
         Some(_) => true,
+    }
+}
+
+fn integer_value_exists(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => items.iter().any(integer_value_exists),
+        _ => true,
     }
 }
 
@@ -17556,24 +17657,26 @@ fn sort_scored_documents(
     // a write-time stored projection — when A10 storage is present (the
     // common matchID path), `compare_sort_clause` reads the pre-analysed
     // value directly and never touches the normalizer.
-    let normalizers: Vec<(Option<ResolvedAnalyzer>, Option<i32>)> = clauses
+    let normalizers: Vec<_> = clauses
         .iter()
         .map(|clause| {
             (
                 mapping.and_then(|m| keyword_normalizer(m, &clause.field)),
                 mapping.and_then(|m| keyword_ignore_above(m, &clause.field)),
+                mapped_integer_type(mapping, &clause.field),
             )
         })
         .collect();
 
     documents.sort_by(|left, right| {
-        for (clause, (normalizer, ignore_above)) in clauses.iter().zip(normalizers.iter()) {
+        for (clause, (normalizer, ignore_above, integer_type)) in clauses.iter().zip(&normalizers) {
             let ordering = compare_sort_clause(
                 left,
                 right,
                 clause,
                 normalizer.as_ref(),
                 *ignore_above,
+                *integer_type,
                 subfield_projections,
             );
             if ordering != std::cmp::Ordering::Equal {
@@ -17590,10 +17693,16 @@ fn compare_sort_clause(
     clause: &SortClause,
     normalizer: Option<&ResolvedAnalyzer>,
     ignore_above: Option<i32>,
+    integer_type: Option<FieldType>,
     subfield_projections: &SubfieldProjections,
 ) -> std::cmp::Ordering {
     if clause.field == "_score" {
         return compare_score(left.score, right.score, clause.order);
+    }
+    if let Some(kind) = integer_type {
+        let left = integer_sort_key(&left.doc.source, &clause.field, kind, clause);
+        let right = integer_sort_key(&right.doc.source, &clause.field, kind, clause);
+        return compare_sort_position(left.as_ref(), right.as_ref(), clause);
     }
 
     // A10 → A12 (Phase 4): when the sort field is a write-time stored
@@ -17728,6 +17837,11 @@ fn compare_clause_values(left: &Value, right: &Value, clause: &SortClause) -> st
     if is_date_target(clause) {
         if let (Some(a), Some(b)) = (numeric_date_key(left), numeric_date_key(right)) {
             return a.cmp(&b);
+        }
+    }
+    if clause.numeric_type.as_deref() != Some("double") {
+        if let (Some(left), Some(right)) = (left.as_i64(), right.as_i64()) {
+            return left.cmp(&right);
         }
     }
     compare_values(left, right)
@@ -17973,9 +18087,14 @@ impl<'a> SortValueContext<'a> {
                 if clause.field == "_score" {
                     return Value::from(scored.score);
                 }
-                let picked = view
-                    .value(scored)
-                    .and_then(|value| reduce_sort_key(&value, clause));
+                let picked = match view.field_type.filter(|kind| kind.is_integer()) {
+                    Some(kind) if !view.unmapped => {
+                        integer_sort_key(&scored.doc.source, &clause.field, kind, clause)
+                    }
+                    _ => view
+                        .value(scored)
+                        .and_then(|value| reduce_sort_key(&value, clause)),
+                };
                 sort_value_for_type(picked, view, clause)
             })
             .collect()

@@ -103,9 +103,7 @@ impl MergePlan {
             true => Err(MergeError::Cancelled),
             false => Ok(()),
         };
-        let purged = run
-            .iter()
-            .any(|segment| segment.live_docs.count() < segment.doc_count as usize)
+        let purged = run.iter().any(|segment| segment.unpurged_dead > 0)
             || self.pending.any_in_range(doc_base, doc_end);
         let live_docs = merge_live_docs(run, doc_base, &self.pending)?;
         let dictionaries: Vec<&TermDictionary> = run.iter().map(|segment| &segment.terms).collect();
@@ -136,6 +134,7 @@ impl MergePlan {
                 field_stats,
                 subfield_values,
                 live_docs,
+                unpurged_dead: 0,
                 doc_base,
                 doc_count: doc_end - doc_base,
                 subfield_segment,
@@ -153,15 +152,15 @@ impl MergedRun {
     /// Clear the documents of the run that died since the plan.
     fn carry_deaths(&mut self, plan: &MergePlan, run: &[Arc<Segment>], pending: &LiveDocsBitset) {
         let base = plan.doc_base;
-        let live_docs = &mut self.segment.live_docs;
+        let segment = &mut self.segment;
         for_each_cleared(pending, &plan.pending, base..plan.doc_end, |doc_id| {
-            live_docs.remove(doc_id - base);
+            segment.remove_live_document(doc_id - base);
         });
         for (now, before) in run.iter().zip(&plan.run) {
             if !Arc::ptr_eq(now, before) {
                 let covered = 0..now.doc_count;
                 for_each_cleared(&before.live_docs, &now.live_docs, covered, |local| {
-                    live_docs.remove(now.doc_base - base + local);
+                    segment.remove_live_document(now.doc_base - base + local);
                 });
             }
         }
@@ -263,18 +262,49 @@ impl DocumentIndex {
             .transpose()
     }
 
-    /// The first sealed segment at or past document `from` that covers a dead
-    /// document, to be rewritten without it.
+    fn segment_needs_expunge(&self, segment: &Segment) -> bool {
+        let end = segment.doc_base + segment.doc_count;
+        segment.unpurged_dead > 0 || self.pending_tombstones.any_in_range(segment.doc_base, end)
+    }
+
+    /// An unstamped historical base can remain readable beside sealed
+    /// segments, but cannot participate in a full merge.
+    pub fn has_unmergeable_base(&self) -> bool {
+        self.first_mergeable() != 0
+    }
+
+    /// Seal the data of an old index whose only segment was still active.
+    pub fn seal_legacy_active_segment(&mut self) {
+        if self.segments.len() == 1
+            && self.active_segment().doc_count == 0
+            && self.next_doc_id_hint > self.active_segment().doc_base
+        {
+            self.seal_trailing_segment_doc_count();
+            self.push_empty_active_segment(self.next_doc_id_hint);
+        }
+    }
+
+    /// Plan a full merge of the sealed range, including a single segment
+    /// if its postings still contain deaths.
+    pub fn plan_forcemerge(&self) -> MergeResult<Option<MergePlan>> {
+        let first = self.first_mergeable();
+        let sealed = self.segments.len().saturating_sub(1);
+        let count = sealed.saturating_sub(first);
+        if count == 0 || (count == 1 && !self.segment_needs_expunge(&self.segments[first])) {
+            return Ok(None);
+        }
+        self.plan_run(first, sealed).map(Some)
+    }
+
+    /// The first mergeable segment at or past document `from` with a death
+    /// still counted in its postings.
     pub fn plan_expunge(&self, from: u32) -> MergeResult<Option<MergePlan>> {
         let sealed = self.segments.len().saturating_sub(1);
-        let holds_dead = |segment: &Arc<Segment>| {
-            let end = segment.doc_base + segment.doc_count;
-            segment.live_docs.count() < segment.doc_count as usize
-                || self.pending_tombstones.any_in_range(segment.doc_base, end)
-        };
-        self.segments[..sealed]
-            .iter()
-            .position(|segment| segment.doc_base >= from && holds_dead(segment))
+        (self.first_mergeable()..sealed)
+            .find(|&at| {
+                let segment = &self.segments[at];
+                segment.doc_base >= from && self.segment_needs_expunge(segment)
+            })
             .map(|at| self.plan_run(at, at + 1))
             .transpose()
     }
@@ -315,7 +345,6 @@ impl DocumentIndex {
         if merged.purged {
             self.tombstone_epoch = self.tombstone_epoch.wrapping_add(1);
         }
-        self.recompute_has_tombstones();
         Some(ReplacedRun {
             purged: merged.purged,
             _segments: segments,
@@ -326,15 +355,14 @@ impl DocumentIndex {
     /// The tombstones of merged ranges are now in the segment bits.
     pub(super) fn clear_merged_tombstones(&mut self, ranges: &[(u32, u32)]) {
         let holds = |&(lo, hi): &(u32, u32)| self.pending_tombstones.any_in_range(lo, hi);
-        if !ranges.iter().any(holds) {
-            return;
-        }
-        let pending = Arc::make_mut(&mut self.pending_tombstones);
-        for &(lo, hi) in ranges {
-            pending.clear_range(lo, hi);
+        if ranges.iter().any(holds) {
+            let pending = Arc::make_mut(&mut self.pending_tombstones);
+            for &(lo, hi) in ranges {
+                pending.clear_range(lo, hi);
+            }
+            self.tombstone_epoch = self.tombstone_epoch.wrapping_add(1);
         }
         self.recompute_has_tombstones();
-        self.tombstone_epoch = self.tombstone_epoch.wrapping_add(1);
     }
 
     /// Whether `plan` still describes this index.
@@ -409,5 +437,52 @@ impl DocumentIndex {
             .take_while(|segment| u64::from(segment.doc_count) < tier)
             .count();
         waiting >= 4 * fanin
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unpurged_dead_counts_only_new_deaths_when_installing_a_merge() {
+        let mapping = crate::mapping::IndexMapping::from_properties_value(&serde_json::json!({
+            "name": {"type": "keyword"}
+        }))
+        .unwrap();
+        let mut index = DocumentIndex::new();
+        for id in 0..4 {
+            index
+                .add_document_with_mapping(
+                    id,
+                    vec![("name".to_owned(), "alpha".to_owned())],
+                    &mapping,
+                )
+                .unwrap();
+        }
+        index.materialize_terms_and_finalize_postings().unwrap();
+        index.seal_legacy_active_segment();
+        assert!(index.plan_forcemerge().unwrap().is_none());
+        index.tombstone_docs(&[0]);
+        let plan = index.plan_forcemerge().unwrap().unwrap();
+        let cancel = AtomicBool::new(false);
+        let built = plan.build(&cancel).unwrap();
+        index.tombstone_docs(&[1]);
+        index.fold_pending_tombstones();
+        index.tombstone_docs(&[2]);
+        assert_eq!(index.deleted_docs(), 3);
+        index.install_merge(plan, built).unwrap();
+        assert_eq!(index.deleted_docs(), 2);
+        assert!(index.has_unpurged_dead());
+        assert_eq!(index.term_doc_ids("name", "alpha"), vec![3]);
+
+        let plan = index.plan_expunge(0).unwrap().unwrap();
+        let built = plan.build(&cancel).unwrap();
+        index.install_merge(plan, built).unwrap();
+        assert!(index.has_tombstones());
+        assert!(!index.has_unpurged_dead());
+        assert_eq!(index.deleted_docs(), 0);
+        assert_eq!(index.term_doc_ids("name", "alpha"), vec![3]);
+        assert!(index.plan_expunge(0).unwrap().is_none());
     }
 }

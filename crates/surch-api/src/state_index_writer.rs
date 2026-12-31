@@ -1419,7 +1419,7 @@ enum PreparedUpdate {
 }
 
 struct PreparedWrite {
-    kinds: Vec<u8>,
+    kinds: Vec<doc_values::ValueClassification>,
     serialized: Vec<u8>,
 }
 
@@ -1497,7 +1497,10 @@ struct SequencedChunk {
     doc_ids: Vec<u32>,
     /// Union of the value kinds of the prepared documents that were written,
     /// and the tracker that found them.
-    kinds: (Arc<doc_values::OwnedKindTracker>, Vec<u8>),
+    kinds: (
+        Arc<doc_values::OwnedKindTracker>,
+        Vec<doc_values::ValueClassification>,
+    ),
     /// Documents to analyse: they were not prepared, or not from the document
     /// the sequencer found.
     sources: Vec<(u32, Value)>,
@@ -1579,7 +1582,7 @@ fn prepare_documents(
         }
         let fields = indexed_fields_for_document(source, mapping);
         let analyzed = surch_index::document_index::analyze_document(&fields, mapping).ok()?;
-        let kinds = snapshot.tracker.classify_bits(source);
+        let kinds = snapshot.tracker.classify_values(source);
         let serialized =
             serde_json::to_vec(source).expect("a validated _source serialises to JSON");
         Some((analyzed, PreparedWrite { kinds, serialized }))
@@ -1664,7 +1667,7 @@ impl IndexWriter {
         // Rank of the item that minted each doc id of the chunk.
         let mut minted_by: Vec<u32> = Vec::with_capacity(items.len());
         let mut doc_ids = vec![NOT_INSERTED; items.len()];
-        let mut kinds: Vec<u8> = Vec::new();
+        let mut kinds = Vec::new();
         let kinds_tracker = Arc::clone(&active.tracker);
         let mut sources = Vec::new();
         let mut mapping_changed = false;
@@ -1832,13 +1835,7 @@ impl IndexWriter {
                 }
             };
             if let Some(write) = write {
-                if kinds.is_empty() {
-                    kinds.clone_from(&write.kinds);
-                } else {
-                    for (all, bits) in kinds.iter_mut().zip(&write.kinds) {
-                        *all |= bits;
-                    }
-                }
+                doc_values::merge_classifications(&mut kinds, &write.kinds);
             }
             let (doc_id, revision) = active.upsert(leaves.history(), id, &resolved, blob, now);
             touched = true;
@@ -1886,7 +1883,12 @@ impl IndexWriter {
 
 /// Step 3: make the sequenced documents searchable by the next publish.
 /// Returns the bytes of their generation.
-fn insert(items: &[WriteItem], prepared: Option<PreparedDocuments>, chunk: SequencedChunk) -> u64 {
+fn insert(
+    index: &str,
+    items: &[WriteItem],
+    prepared: Option<PreparedDocuments>,
+    chunk: SequencedChunk,
+) -> u64 {
     let SequencedChunk {
         ticket,
         doc_base,
@@ -1906,16 +1908,9 @@ fn insert(items: &[WriteItem], prepared: Option<PreparedDocuments>, chunk: Seque
     // The kinds cover every document written, superseded ones included. Those
     // of the prepared ones are kept apart: the chunk may have extended the
     // mapping since.
-    let mut kinds: Vec<u8> = Vec::new();
+    let mut kinds = Vec::new();
     for (_, source) in &sources {
-        let bits = tracker.classify_bits(source);
-        if kinds.is_empty() {
-            kinds = bits;
-        } else {
-            for (all, bits) in kinds.iter_mut().zip(bits) {
-                *all |= bits;
-            }
-        }
+        doc_values::merge_classifications(&mut kinds, &tracker.classify_values(source));
     }
     let live = || -> AnalyzedBatch {
         analyze_sources(
@@ -1981,7 +1976,7 @@ fn insert(items: &[WriteItem], prepared: Option<PreparedDocuments>, chunk: Seque
     }
     for (tracker, kinds) in [(prepared_tracker, prepared_kinds), (tracker, kinds)] {
         if !kinds.is_empty() {
-            tracker.merge_bits(&mut slots.lock().value_kinds, &kinds);
+            tracker.record_write(&mut slots.lock().value_kinds, &kinds, index);
         }
     }
     slots.memory_bytes()
@@ -1989,12 +1984,13 @@ fn insert(items: &[WriteItem], prepared: Option<PreparedDocuments>, chunk: Seque
 
 /// Step 3 of a chunk, up to the point where it may be acknowledged.
 fn insert_chunk(
+    index: &str,
     writer: &IndexWriter,
     items: &[WriteItem],
     documents: Option<PreparedDocuments>,
     (gate, sequenced): (SharedGate, SequencedChunk),
 ) -> u64 {
-    let bytes = insert(items, documents, sequenced);
+    let bytes = insert(index, items, documents, sequenced);
     writer.acknowledged.fetch_add(1, Ordering::Release);
     drop(gate);
     bytes
@@ -2320,7 +2316,7 @@ impl AppState {
                 tracing::error!(%index, %error, "could not write the _source, keeping it in memory");
             }
             let touched = sequenced.1.touched;
-            let bytes = insert_chunk(&writer, items, prepared.documents.take(), sequenced);
+            let bytes = insert_chunk(index, &writer, items, prepared.documents.take(), sequenced);
             writer.note_write();
             self.rotate_if_full(index, &writer, bytes);
             self.keep_within_budget(index, &writer);

@@ -475,7 +475,7 @@ fn deleted_documents_and_the_only_carrier_of_a_name() {
         fixture.delete(&["p00000", "p01000", "p02001"]);
         let state = &fixture.state;
         let dead =
-            state.with_search_reader(INDEX, |reader| reader.expect("index").has_tombstones());
+            state.with_search_reader(INDEX, |reader| reader.expect("index").has_unpurged_dead());
         assert!(dead, "deleted documents are still in the index");
         let found = fixture.walk(NAMES, None);
         assert_eq!(found, fixture.pairs(|_, _| true));

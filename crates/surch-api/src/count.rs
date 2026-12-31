@@ -497,10 +497,14 @@ fn term_field_matches(source: &Value, field: &str, query: &str, mapping: &IndexM
     let Some(query_token) = accepted_term_token(field, query, mapping) else {
         return false;
     };
-    if query_token.is_empty() {
+    if query_token.is_empty()
+        || mapping
+            .resolve_field(field)
+            .is_some_and(|resolved| resolved.field_type.is_integer())
+    {
         return field_tokens_for_source(source, field, mapping)
             .iter()
-            .any(|field_token| field_token.is_empty());
+            .any(|field_token| field_token == &query_token);
     }
     let query = normalize_text(query);
     if query.is_empty() {

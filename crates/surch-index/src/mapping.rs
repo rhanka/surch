@@ -18,9 +18,7 @@ pub enum FieldType {
     Integer,
     Long,
     /// matchID `AGE_DECES` uses ES `short`; `byte` is the narrower sibling.
-    /// Both are stored/compared as source JSON numbers exactly like
-    /// `Integer` (no dedicated numeric path keys off the variant) and only
-    /// round-trip distinctly in `_mapping` for ES parity.
+    /// Each has its own coercion bounds. `_source` keeps the original input.
     Short,
     Byte,
     Float,
@@ -40,6 +38,20 @@ pub enum FieldType {
 }
 
 impl FieldType {
+    pub fn is_integer(self) -> bool {
+        matches!(self, Self::Byte | Self::Short | Self::Integer | Self::Long)
+    }
+
+    fn integer_bounds(self, bare: bool) -> (i64, i64) {
+        match self {
+            Self::Byte => (i8::MIN.into(), i8::MAX.into()),
+            Self::Short => (i16::MIN.into(), i16::MAX.into()),
+            Self::Integer if !bare => (i32::MIN.into(), i32::MAX.into()),
+            Self::Integer | Self::Long => (i64::MIN, i64::MAX),
+            _ => unreachable!("integer bounds require an integer field"),
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Text => "text",
@@ -425,6 +437,7 @@ impl FieldMapping {
                     .unwrap_or(ResolvedAnalyzer::Builtin(AnalyzerName::Keyword)),
                 None => ResolvedAnalyzer::Builtin(AnalyzerName::Keyword),
             },
+            kind if kind.is_integer() => ResolvedAnalyzer::Integer(kind),
             _ => ResolvedAnalyzer::Builtin(AnalyzerName::Keyword),
         }
     }
@@ -1138,11 +1151,115 @@ fn token_chars(definition: &Map<String, Value>) -> Result<TokenChars, String> {
     Ok(chars)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoercedInteger {
+    Value(i64),
+    Absent,
+    Refused,
+}
+
+/// Convert an integer field's input without changing the stored `_source`.
+pub fn coerce_integer(kind: FieldType, raw: &str) -> CoercedInteger {
+    if raw.is_empty() {
+        return CoercedInteger::Absent;
+    }
+    let text = raw.trim();
+    let bare = !text.contains(['.', 'e', 'E']);
+    let (min, max) = kind.integer_bounds(bare);
+    let number = if let Ok(value) = text.parse::<i64>() {
+        Some(value)
+    } else if bare {
+        None
+    } else if kind == FieldType::Long {
+        decimal_integer_part(text).and_then(|(value, _)| value)
+    } else {
+        text.parse::<f64>()
+            .ok()
+            .map(f64::trunc)
+            .and_then(|value| (value >= min as f64 && value <= max as f64).then_some(value as i64))
+    };
+    number
+        .filter(|value| (min..=max).contains(value))
+        .map_or(CoercedInteger::Refused, CoercedInteger::Value)
+}
+
+/// Parse decimal notation, returning its signed integer part (if it fits) and
+/// whether a nonzero digit remains after the decimal point.
+fn decimal_integer_part(text: &str) -> Option<(Option<i64>, bool)> {
+    let negative = text.starts_with('-');
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => {
+            let digits = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
+            if digits.is_empty() || !digits.bytes().all(|digit| digit.is_ascii_digit()) {
+                return None;
+            }
+            let value = exponent
+                .parse::<i64>()
+                .unwrap_or(if exponent.starts_with('-') {
+                    i64::MIN
+                } else {
+                    i64::MAX
+                });
+            (mantissa, value)
+        }
+        None => (unsigned, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = whole.bytes().chain(fraction.bytes());
+    if mantissa.is_empty() || mantissa == "." || !digits.clone().all(|digit| digit.is_ascii_digit())
+    {
+        return None;
+    }
+    let Some(first_nonzero) = digits.clone().position(|digit| digit != b'0') else {
+        return Some((Some(0), false));
+    };
+    let point = (whole.len() as i64).saturating_add(exponent);
+    let significant = point.saturating_sub(first_nonzero as i64);
+    if significant <= 0 {
+        return Some((Some(0), true));
+    }
+    if significant > 19 {
+        return Some((None, false));
+    }
+    let mut digits = digits.skip(first_nonzero);
+    let mut value = 0_u64;
+    for _ in 0..significant {
+        value = value * 10 + u64::from(digits.next().unwrap_or(b'0') - b'0');
+    }
+    let signed = if negative && value == i64::MIN.unsigned_abs() {
+        Some(i64::MIN)
+    } else {
+        i64::try_from(value)
+            .ok()
+            .map(|value| if negative { -value } else { value })
+    };
+    Some((signed, digits.any(|digit| digit != b'0')))
+}
+
+/// Integer queries canonicalize exact integers and preserve fractional terms.
+pub fn integer_query_term(kind: FieldType, raw: &str) -> Option<String> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return None;
+    }
+    match decimal_integer_part(text) {
+        Some((_, fractional)) => match coerce_integer(kind, raw) {
+            CoercedInteger::Value(value) if !fractional => Some(value.to_string()),
+            CoercedInteger::Value(_) => Some(raw.to_owned()),
+            _ => None,
+        },
+        None if text.parse::<f64>().is_err() => Some(raw.to_owned()),
+        None => None,
+    }
+}
+
 /// A resolved, runnable analysis chain for one field.
 #[derive(Debug, Clone)]
 pub enum ResolvedAnalyzer {
     /// One of Surch's builtin analyzers.
     Builtin(AnalyzerName),
+    Integer(FieldType),
     /// Surch's legacy builtin normalizer (lowercase + asciifolding on the
     /// whole value), used when a keyword field names a builtin normalizer
     /// that `settings.analysis` does not declare.
@@ -1155,6 +1272,7 @@ impl PartialEq for ResolvedAnalyzer {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Builtin(left), Self::Builtin(right)) => left == right,
+            (Self::Integer(left), Self::Integer(right)) => left == right,
             (Self::LegacyNormalizer, Self::LegacyNormalizer) => true,
             (Self::Custom(left), Self::Custom(right)) => Arc::ptr_eq(left, right),
             _ => false,
@@ -1167,6 +1285,19 @@ impl ResolvedAnalyzer {
     pub fn tokens(&self, text: &str) -> Vec<Token> {
         match self {
             Self::Builtin(name) => name.token_stream(text),
+            Self::Integer(kind) => {
+                let term = match coerce_integer(*kind, text) {
+                    CoercedInteger::Value(value) => value.to_string(),
+                    CoercedInteger::Absent => return Vec::new(),
+                    CoercedInteger::Refused => text.to_owned(),
+                };
+                vec![Token {
+                    term,
+                    start_offset: 0,
+                    end_offset: text.len(),
+                    position_increment: 1,
+                }]
+            }
             Self::LegacyNormalizer => Normalizer.token_stream(text),
             Self::Custom(chain) => chain.token_stream(text),
         }
@@ -1205,7 +1336,7 @@ impl ResolvedAnalyzer {
     pub fn postings_hold_every_value(&self) -> bool {
         match self {
             Self::Builtin(name) => *name == AnalyzerName::Keyword,
-            Self::LegacyNormalizer => true,
+            Self::Integer(_) | Self::LegacyNormalizer => true,
             Self::Custom(chain) => {
                 chain.tokenizer == Tokenizer::Keyword
                     && chain.filters.iter().all(|filter| match filter {
@@ -1291,7 +1422,12 @@ impl IndexMapping {
 
     /// The terms a full-text query on `field` looks up for `value`.
     pub fn search_terms(&self, field: &str, value: &str) -> Vec<String> {
-        self.search_analyzer(field).terms(value)
+        match self.search_analyzer(field) {
+            ResolvedAnalyzer::Integer(kind) => {
+                integer_query_term(kind, value).into_iter().collect()
+            }
+            analyzer => analyzer.terms(value),
+        }
     }
 
     /// The single term a term-level query (`term`, `terms`, `prefix`) looks
@@ -1302,6 +1438,7 @@ impl IndexMapping {
     /// the search analyzer), a documented deviation.
     pub fn term_query_value(&self, field: &str, value: &str) -> String {
         match self.resolve_field(field) {
+            Some(mapping) if mapping.field_type.is_integer() => value.to_owned(),
             Some(mapping) if mapping.field_type != FieldType::Text => {
                 mapping.index_analyzer(&self.analysis).first_term(value)
             }
@@ -1885,6 +2022,63 @@ pub fn infer_field_type(value: &Value) -> FieldType {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn integer_coercion_preserves_bounds_and_canonicalizes_zero() {
+        use super::{coerce_integer, integer_query_term, CoercedInteger, FieldType};
+
+        for (kind, raw, expected) in [
+            (FieldType::Byte, "127.5", CoercedInteger::Value(127)),
+            (
+                FieldType::Short,
+                "87.99999999999999999999",
+                CoercedInteger::Value(88),
+            ),
+            (FieldType::Short, "40000", CoercedInteger::Refused),
+            (
+                FieldType::Integer,
+                "3000000000",
+                CoercedInteger::Value(3_000_000_000),
+            ),
+            (FieldType::Integer, "3000000000.0", CoercedInteger::Refused),
+            (
+                FieldType::Long,
+                "-9223372036854775808.9",
+                CoercedInteger::Value(i64::MIN),
+            ),
+            (
+                FieldType::Long,
+                "9223372036854775808",
+                CoercedInteger::Refused,
+            ),
+            (FieldType::Long, "1e-1000000", CoercedInteger::Value(0)),
+            (FieldType::Long, "1e1000000", CoercedInteger::Refused),
+            (FieldType::Long, "-0", CoercedInteger::Value(0)),
+            (FieldType::Long, "-0.0", CoercedInteger::Value(0)),
+            (FieldType::Long, "+87", CoercedInteger::Value(87)),
+            (FieldType::Long, "", CoercedInteger::Absent),
+            (FieldType::Long, "   ", CoercedInteger::Refused),
+        ] {
+            assert_eq!(coerce_integer(kind, raw), expected, "{kind:?}: {raw:?}");
+        }
+
+        for (raw, expected) in [
+            (" +87.0 ", Some("87")),
+            ("007", Some("7")),
+            ("1e2", Some("100")),
+            ("8.5", Some("8.5")),
+            ("-0.0", Some("0")),
+            ("abc", Some("abc")),
+            ("40000", None),
+            ("   ", None),
+        ] {
+            assert_eq!(
+                integer_query_term(FieldType::Short, raw).as_deref(),
+                expected,
+                "{raw:?}"
+            );
+        }
+    }
+
     use super::*;
 
     fn deces_autocomplete_settings() -> AnalysisSettings {
