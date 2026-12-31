@@ -934,7 +934,7 @@ impl DocumentIndex {
             let missing = (span as usize).saturating_sub(segment.live_docs.count()) as u32;
             if version < SEGMENT_FORMAT_VERSION {
                 segment.unpurged_dead = missing;
-            } else if segment.unpurged_dead > missing {
+            } else if segment.live_docs.count() > span as usize || segment.unpurged_dead > missing {
                 return Err(PersistError::corrupt(
                     dir.join(&persisted.meta.name),
                     "unpurged dead count exceeds the holes in the segment",

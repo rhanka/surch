@@ -18,9 +18,7 @@ pub enum FieldType {
     Integer,
     Long,
     /// matchID `AGE_DECES` uses ES `short`; `byte` is the narrower sibling.
-    /// Both are stored/compared as source JSON numbers exactly like
-    /// `Integer` (no dedicated numeric path keys off the variant) and only
-    /// round-trip distinctly in `_mapping` for ES parity.
+    /// Each has its own coercion bounds. `_source` keeps the original input.
     Short,
     Byte,
     Float,
@@ -49,7 +47,8 @@ impl FieldType {
             Self::Byte => (i8::MIN.into(), i8::MAX.into()),
             Self::Short => (i16::MIN.into(), i16::MAX.into()),
             Self::Integer if !bare => (i32::MIN.into(), i32::MAX.into()),
-            _ => (i64::MIN, i64::MAX),
+            Self::Integer | Self::Long => (i64::MIN, i64::MAX),
+            _ => unreachable!("integer bounds require an integer field"),
         }
     }
 

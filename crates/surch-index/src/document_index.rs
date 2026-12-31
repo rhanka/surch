@@ -476,9 +476,8 @@ pub struct DocumentIndex {
     /// and persist.
     pub(super) pending_tombstones: Arc<LiveDocsBitset>,
     /// Fast-path latch: `true` whenever `pending_tombstones` is non-empty or
-    /// any segment has fewer live docs than its covered doc-id span (meaning
-    /// postings/prefix maps may contain dead doc ids). While `false`, every
-    /// reader runs its untouched pre-Lot-B fast path.
+    /// any segment has fewer live docs than its covered doc-id span. Prefix
+    /// lists and columns may still reference holes left by a postings purge.
     pub(super) has_tombstones: bool,
     /// Postings may still reference dead documents.
     pub(super) has_unpurged_dead: bool,
@@ -3499,7 +3498,8 @@ impl DocumentIndex {
         }
     }
 
-    /// Recomputes `has_tombstones` after reopening segments from disk.
+    /// Recompute the liveness and postings flags after reopening, folding,
+    /// or installing a merge.
     pub(crate) fn recompute_has_tombstones(&mut self) {
         let pending = !self.pending_tombstones.is_empty();
         self.has_tombstones = pending;
