@@ -592,6 +592,36 @@ async fn doc_values_aggregations_skip_overwritten_and_deleted_documents() {
     }
 }
 
+#[tokio::test]
+async fn replacement_in_one_bulk_leaves_a_hole_without_unpurged_deletes() {
+    let state = build(Layout::SingleRam, &[], &[]).await;
+    let router = app_router_with_state(AppRouterState {
+        app: state.clone(),
+        ..Default::default()
+    });
+    let bulk = concat!(
+        "{\"index\":{\"_id\":\"same\"}}\n{\"NOM\":\"DUPONT\"}\n",
+        "{\"index\":{\"_id\":\"same\"}}\n{\"NOM\":\"MARTIN\"}\n",
+    );
+    let indexed = send(
+        &router,
+        Method::POST,
+        &format!("/{INDEX}/_bulk?refresh=true"),
+        bulk.to_owned(),
+    )
+    .await;
+    assert_eq!(indexed["errors"], false, "{indexed}");
+    assert_eq!(indexed["items"][0]["index"]["result"], "created");
+    assert_eq!(indexed["items"][1]["index"]["result"], "updated");
+    state.with_search_reader(INDEX, |reader| {
+        let index = reader.expect("index reader").document_index_for_test();
+        assert_eq!(index.live_doc_count(), 1);
+        assert!(index.has_tombstones());
+        assert!(!index.has_unpurged_dead());
+        assert_eq!(index.deleted_docs(), 0);
+    });
+}
+
 /// A composite aggregation body over `(name, field)` sources (`_NORM`
 /// fields by month, others by terms).
 fn composite_agg(sources: &[(&str, &str)]) -> Value {
