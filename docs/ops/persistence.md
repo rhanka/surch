@@ -98,24 +98,35 @@ versions: `MANI`/`IDMP`/`ALIA` = 1, `META` = 5 (`surch-api::persist`;
 formats 2 through 6 open. Format 2 has no aggregation value kinds.
 Formats 2 and 3 have no field `ignore_above`. The next commit writes format 6
 if any field or subfield declares `index_options`, and format 5 otherwise),
-`SEGM` = 2 (`surch-index::document_index::SEGMENT_FORMAT_VERSION`; format 1
-still opens — its layout is identical, but its dictionaries may lack the
-synthesized `""` keyword term, so the first reopen migrates before
+`SEGM` = 3 (`surch-index::document_index::SEGMENT_FORMAT_VERSION`; formats 1
+and 2 still open. Format 3 persists a per-segment `unpurged_dead` counter
+right after `live_docs` — validated against the segment's holes on open — and
+marks segments with coerced integer postings. Format 1 dictionaries may lack
+the synthesized `""` keyword term, so the first reopen migrates before
 serving: it strictly reindexes every live `_source` document (streamed
-in batches) and commits the format-2 generation in place, refusing
-the open if any document cannot be reindexed or the commit fails —
-no partially rebuilt index is served, and a restart never redoes a
-committed migration).
+in batches), verifies the reindexed count against `live_count`, and commits
+the format-3 generation in place, refusing the open if any document cannot
+be reindexed or the commit fails — no partially rebuilt index is served, and
+a restart never redoes a committed migration. Format 2 has no persisted
+`unpurged_dead` counter, so reopen derives it from the segment's holes; if
+an index with format-2 segments has unverified integer terms — an integer
+field whose `META` value kind is not `Integer`/`NoValue`, a `byte`/`short`
+field with non-canonical or out-of-range v2 terms, or an integer sub-field —
+reopen migrates it from `_source` into format 3 when `live_count` is at most
+1 000 000, and refuses to open above that limit. Otherwise format-2 segments
+open directly and their `.seg` files are rewritten as format 3 on the first
+commit while keeping their `.pst` and `.sub` files).
 
 ### What each file holds
 
-- `SEGM`: doc range (`doc_base`, `doc_count`), live-docs bitset,
-  per-field BM25 length stats (Lucene SmallFloat norms, 1 byte/doc),
-  sub-field columns (resident dict + codes, or the spill descriptors into
-  `.sub`), and the resident part of the term dictionary: per-field FST
-  bytes, CSR / descriptor channels (RAM-postings mode or disk-mode
-  fallbacks), roaring side tables of high-`df` terms (container-level
-  encoding), the P2 page digests and codec counters.
+- `SEGM`: doc range (`doc_base`, `doc_count`), live-docs bitset, per-segment
+  unpurged dead-document counter (format 3), per-field BM25 length stats
+  (Lucene SmallFloat norms, 1 byte/doc), sub-field columns (resident dict +
+  codes, or the spill descriptors into `.sub`), and the resident part of the
+  term dictionary: per-field FST bytes, CSR / descriptor channels
+  (RAM-postings mode or disk-mode fallbacks), roaring side tables of
+  high-`df` terms (container-level encoding), the P2 page digests and codec
+  counters.
 - `.pst`: unchanged C1/D2 layout — FoR blocked payloads, packed block
   directories (10 B/entry) and `TermEntry` tables (28 B/term). With
   `SURCH_POSTINGS_DISK=1` the reopened index reads postings from it
