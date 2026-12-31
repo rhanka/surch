@@ -7856,8 +7856,15 @@ pub(crate) fn accepted_term_token(
     raw_value: &str,
     mapping: &IndexMapping,
 ) -> Option<String> {
-    term_raw_value_accepted(field, raw_value)
-        .then(|| normalized_term_for_field(raw_value, field, mapping))
+    if !term_raw_value_accepted(field, raw_value) {
+        return None;
+    }
+    if let Some(resolved) = mapping.resolve_field(field) {
+        if resolved.field_type.is_integer() {
+            return surch_index::mapping::integer_query_term(resolved.field_type, raw_value);
+        }
+    }
+    Some(normalized_term_for_field(raw_value, field, mapping))
 }
 
 /// L2: the terms a full-text query (`match` & co) looks up — the field's ES

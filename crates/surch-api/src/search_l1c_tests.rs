@@ -692,7 +692,7 @@ async fn the_walk_memo_answers_like_the_source_path_in_any_aggregation_order() {
 async fn fields_that_do_not_rebuild_from_terms_keep_the_source_path() {
     let docs = corpus(120);
     // One value per field kind the index terms cannot rebuild: a number on
-    // a keyword, an array, an empty string (no term), a float on a short.
+    // a keyword, an array, and an empty string (no term).
     let odd = vec![
         (
             "odd1".to_owned(),
@@ -702,10 +702,7 @@ async fn fields_that_do_not_rebuild_from_terms_keep_the_source_path() {
             "odd2".to_owned(),
             json!({"UID": "o2", "DEPARTEMENT_DECES": ["75", "2A"], "NOM": "Y"}),
         ),
-        (
-            "odd3".to_owned(),
-            json!({"UID": "o3", "SOURCE": "", "AGE_DECES": 8.5}),
-        ),
+        ("odd3".to_owned(), json!({"UID": "o3", "SOURCE": ""})),
     ];
     for layout in [Layout::SingleRam, Layout::DiskMultiSegment] {
         let state = build(layout, &docs, &odd).await;
@@ -713,7 +710,6 @@ async fn fields_that_do_not_rebuild_from_terms_keep_the_source_path() {
             json!({"sex": {"terms": {"field": "SEXE"}}}),
             json!({"d": {"terms": {"field": "DEPARTEMENT_DECES"}}}),
             json!({"s": {"cardinality": {"field": "SOURCE"}}}),
-            json!({"a": {"terms": {"field": "AGE_DECES"}}}),
             composite(&[("sex", "SEXE"), ("lastName", "NOM.raw")], None),
         ] {
             let body = agg_body(no_criteria(), 0.0, aggs);
@@ -730,6 +726,39 @@ async fn fields_that_do_not_rebuild_from_terms_keep_the_source_path() {
         let (reference, fast, served) = both_paths(&state, &body);
         assert_eq!(fast, reference, "{layout:?}: {body}");
         assert!(served, "{layout:?}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn integer_count_scans_use_the_index_terms() {
+    for age in [json!(87.0), json!([87.0, 88.0])] {
+        let docs = [("age".to_owned(), json!({"AGE_DECES": age}))];
+        let state = build(Layout::SingleRam, &docs, &[]).await;
+        let router = app_router_with_state(AppRouterState {
+            app: state,
+            ..Default::default()
+        });
+        for query in [
+            json!({"terms": {"AGE_DECES": [87]}}),
+            json!({"bool": {"must": [
+                {"term": {"AGE_DECES": 87}}, {"range": {"AGE_DECES": {"gte": 87, "lte": 88}}}
+            ]}}),
+            json!({"bool": {"must": [
+                {"term": {"AGE_DECES": "87.0"}}, {"exists": {"field": "AGE_DECES"}}
+            ]}}),
+        ] {
+            let body = json!({"query": query, "track_total_hits": true}).to_string();
+            let count = send(
+                &router,
+                Method::POST,
+                &format!("/{INDEX}/_count"),
+                body.clone(),
+            )
+            .await;
+            let search = send(&router, Method::POST, &format!("/{INDEX}/_search"), body).await;
+            assert_eq!(count["count"], 1, "{query}: {count}");
+            assert_eq!(search["hits"]["total"]["value"], 1, "{query}: {search}");
+        }
     }
 }
 
