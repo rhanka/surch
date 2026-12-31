@@ -1015,6 +1015,7 @@ mod tests {
         let mapping = IndexMapping::from_properties_value(&json!({
             "SEXE": {"type": "keyword"},
             "AGE": {"type": "short"},
+            "RATE": {"type": "double"},
             "TITLE": {"type": "text"},
         }))
         .expect("mapping");
@@ -1023,6 +1024,10 @@ mod tests {
         for source in [
             json!({"SEXE": "M", "AGE": 85, "TITLE": "a b"}),
             json!({"SEXE": null, "AGE": 7}),
+            json!({"AGE": 87.0}),
+            json!({"AGE": 8.5}),
+            json!({"AGE": "85"}),
+            json!({"AGE": ""}),
         ] {
             kinds.merge(&tracker, &tracker.classify(&source));
         }
@@ -1033,11 +1038,17 @@ mod tests {
             (json!({"SEXE": ""}), "SEXE"),
             (json!({"SEXE": ["M"]}), "SEXE"),
             (json!({"SEXE": 1}), "SEXE"),
-            (json!({"AGE": 8.5}), "AGE"),
-            (json!({"AGE": "85"}), "AGE"),
+            (json!({"AGE": [85]}), "AGE"),
+            (json!({"AGE": 40000}), "AGE"),
+            (json!({"AGE": "abc"}), "AGE"),
+            (json!({"AGE": "   "}), "AGE"),
+            (json!({"RATE": 8.5}), "RATE"),
         ] {
             let mut kinds = FieldValueKinds::default();
-            kinds.merge(&tracker, &tracker.classify(&json!({"SEXE": "F", "AGE": 1})));
+            kinds.merge(
+                &tracker,
+                &tracker.classify(&json!({"SEXE": "F", "AGE": 1, "RATE": 1})),
+            );
             kinds.merge(&tracker, &tracker.classify(&source));
             assert_eq!(kinds.kind(field), None, "{source}");
         }
