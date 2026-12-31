@@ -2213,27 +2213,53 @@ async fn ordered_term_sort_puts_nulls_with_missing_values_and_honours_its_budget
     }
 }
 
-/// A sort field whose values are not all scalars of one kind (an array, or
-/// numbers mixed with strings) has no total order under `compare_values`:
-/// the field-sort top-K declines it and the general path answers.
+/// A non-integer sort field whose values are not all scalars of one kind (an
+/// array, or strings mixed with numbers) has no total order under
+/// `compare_values`: the field-sort top-K declines it and the general path
+/// answers. Mapped integer fields coerce and reduce every value to a scalar
+/// integer (or missing), so they keep a total order and stay on the top-K path.
 #[tokio::test]
 async fn field_sorted_topk_declines_keys_without_a_total_order() {
     let docs = corpus(200);
-    let extras = [
-        vec![(
-            "multi".to_owned(),
-            json!({"UID": "m1", "NOM": "DUPONT", "AGE_DECES": [41, 39]}),
-        )],
-        vec![(
-            "mixed".to_owned(),
-            json!({"UID": "m2", "NOM": "DUPONT", "AGE_DECES": "40"}),
-        )],
+    let cases = [
+        (
+            "SEXE",
+            [(
+                "multi".to_owned(),
+                json!({"UID": "m1", "NOM": "DUPONT", "SEXE": ["M", "F"]}),
+            )],
+            0,
+        ),
+        (
+            "SEXE",
+            [(
+                "mixed".to_owned(),
+                json!({"UID": "m2", "NOM": "DUPONT", "SEXE": 1}),
+            )],
+            0,
+        ),
+        (
+            "AGE_DECES",
+            [(
+                "multi".to_owned(),
+                json!({"UID": "m3", "NOM": "DUPONT", "AGE_DECES": [41, 39]}),
+            )],
+            1,
+        ),
+        (
+            "AGE_DECES",
+            [(
+                "mixed".to_owned(),
+                json!({"UID": "m4", "NOM": "DUPONT", "AGE_DECES": "40"}),
+            )],
+            1,
+        ),
     ];
-    for extra in &extras {
-        let state = build(Layout::SingleRamWithDeletes, &docs, extra).await;
+    for (field, extra, expected_served) in cases {
+        let state = build(Layout::SingleRamWithDeletes, &docs, &extra).await;
         let indices = vec![INDEX.to_owned()];
         let body = json!({"query": fuzzy_should("NOM", "DUPONT"),
-                          "sort": [{"AGE_DECES": "asc"}], "size": 5});
+                          "sort": [{field: "asc"}], "size": 5});
         let request = parse_search_request(&body.to_string()).expect("valid");
         set_field_sort_topk_disabled_for_test(true);
         let reference = serialized(run_search(&state, &indices, &request));
@@ -2241,7 +2267,11 @@ async fn field_sorted_topk_declines_keys_without_a_total_order() {
         take_field_sort_topk_served_for_test();
         let fast = serialized(run_search(&state, &indices, &request));
         assert_eq!(fast, reference, "{body}");
-        assert_eq!(take_field_sort_topk_served_for_test(), 0, "{extra:?}");
+        assert_eq!(
+            take_field_sort_topk_served_for_test(),
+            expected_served,
+            "{extra:?}"
+        );
     }
 }
 
