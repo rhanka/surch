@@ -138,15 +138,10 @@ COPY --from=builder /usr/src/surch/target/release/surch-api /usr/local/bin/surch
 # /etc/passwd, whatever the base image ships.
 USER 65532:65532
 EXPOSE 7700
-# `MALLOC_CONF` is read by the jemalloc global allocator wired in
-# `crates/surch-api/src/main.rs` (Track A wp-a-perf-followups.md
-# Lot 1.7): `background_thread:true` enables the async purge thread;
-# `dirty_decay_ms:0` and `muzzy_decay_ms:0` release freed pages to
-# the OS immediately instead of holding them in the heap arenas.
-# Together they let the post-`_refresh` `finalize_postings()` drop
-# show up in RSS within seconds, recovering the ~700 MiB that the
-# glibc default left mapped on the BEIR TREC-COVID 171 k workload.
+# tikv-jemalloc-sys builds the global allocator with the `_rjem_` prefix,
+# so it reads `_RJEM_MALLOC_CONF`. Enable background purging and set both
+# decay times to zero so unused dirty and muzzy pages are purged immediately.
 ENV SURCH_HOST=0.0.0.0 SURCH_PORT=7700 RUST_LOG=warn \
-    MALLOC_CONF=background_thread:true,dirty_decay_ms:0,muzzy_decay_ms:0
+    _RJEM_MALLOC_CONF=background_thread:true,dirty_decay_ms:0,muzzy_decay_ms:0
 
 ENTRYPOINT ["/usr/local/bin/surch-api"]
