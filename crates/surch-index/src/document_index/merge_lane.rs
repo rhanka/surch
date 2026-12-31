@@ -262,17 +262,49 @@ impl DocumentIndex {
             .transpose()
     }
 
-    /// The first sealed segment at or past document `from` that covers a dead
-    /// document, to be rewritten without it.
+    fn segment_needs_expunge(&self, segment: &Segment) -> bool {
+        let end = segment.doc_base + segment.doc_count;
+        segment.unpurged_dead > 0 || self.pending_tombstones.any_in_range(segment.doc_base, end)
+    }
+
+    /// An unstamped historical base can remain readable beside sealed
+    /// segments, but cannot participate in a full merge.
+    pub fn has_unmergeable_base(&self) -> bool {
+        self.first_mergeable() != 0
+    }
+
+    /// Seal the data of an old index whose only segment was still active.
+    pub fn seal_legacy_active_segment(&mut self) {
+        if self.segments.len() == 1
+            && self.active_segment().doc_count == 0
+            && self.next_doc_id_hint > self.active_segment().doc_base
+        {
+            self.seal_trailing_segment_doc_count();
+            self.push_empty_active_segment(self.next_doc_id_hint);
+        }
+    }
+
+    /// Plan a full merge of the sealed range, including a single segment
+    /// if its postings still contain deaths.
+    pub fn plan_forcemerge(&self) -> MergeResult<Option<MergePlan>> {
+        let first = self.first_mergeable();
+        let sealed = self.segments.len().saturating_sub(1);
+        let count = sealed.saturating_sub(first);
+        if count == 0 || (count == 1 && !self.segment_needs_expunge(&self.segments[first])) {
+            return Ok(None);
+        }
+        self.plan_run(first, sealed).map(Some)
+    }
+
+    /// The first mergeable segment at or past document `from` with a death
+    /// still counted in its postings.
     pub fn plan_expunge(&self, from: u32) -> MergeResult<Option<MergePlan>> {
         let sealed = self.segments.len().saturating_sub(1);
-        let holds_dead = |segment: &Arc<Segment>| {
-            let end = segment.doc_base + segment.doc_count;
-            segment.unpurged_dead > 0 || self.pending_tombstones.any_in_range(segment.doc_base, end)
-        };
-        self.segments[..sealed]
-            .iter()
-            .position(|segment| segment.doc_base >= from && holds_dead(segment))
+        (self.first_mergeable()..sealed)
+            .find(|&at| {
+                let segment = &self.segments[at];
+                segment.doc_base >= from && self.segment_needs_expunge(segment)
+            })
             .map(|at| self.plan_run(at, at + 1))
             .transpose()
     }

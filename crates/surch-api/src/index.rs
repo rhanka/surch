@@ -1,5 +1,5 @@
 use axum::{
-    extract::{Path, State},
+    extract::{rejection::QueryRejection, Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
     Json,
@@ -10,7 +10,10 @@ use std::collections::BTreeMap;
 
 use surch_index::mapping::IndexMapping;
 
-use crate::{state::AppState, OpenSearchError};
+use crate::{
+    state::{AppState, ForceMergeMode, RefreshError},
+    OpenSearchError,
+};
 
 const INDEX_NAME_FORBIDDEN_CHARACTERS: [char; 14] = [
     ':', '"', '*', '+', '/', '\\', '|', '?', '#', '>', '<', ',', ' ', '\t',
@@ -252,6 +255,131 @@ pub async fn refresh_index_handler(
         }),
     )
         .into_response()
+}
+
+fn force_merge_params(
+    params: BTreeMap<String, String>,
+) -> Result<(ForceMergeMode, bool), OpenSearchError> {
+    let bad = |reason| {
+        OpenSearchError::new(
+            StatusCode::BAD_REQUEST,
+            "illegal_argument_exception",
+            reason,
+        )
+    };
+    let mut max = -1;
+    let mut expunge = false;
+    let mut flush = true;
+    for (name, value) in params {
+        let parse_bool = || match value.as_str() {
+            "" | "true" => Ok(true),
+            "false" => Ok(false),
+            _ => Err(bad(format!(
+                "failed to parse [{name}] with value [{value}] as a boolean"
+            ))),
+        };
+        match name.as_str() {
+            "max_num_segments" => {
+                max = value.parse::<i32>().map_err(|_| {
+                    bad(format!(
+                        "failed to parse [max_num_segments] with value [{value}] as an integer"
+                    ))
+                })?;
+            }
+            "only_expunge_deletes" => expunge = parse_bool()?,
+            "flush" => flush = parse_bool()?,
+            "wait_for_completion" => {
+                if !parse_bool()? {
+                    return Err(bad("wait_for_completion=false is unsupported".to_owned()));
+                }
+            }
+            _ => return Err(bad(format!("unknown parameter [{name}]"))),
+        }
+    }
+    if expunge && max != -1 {
+        return Err(bad(
+            "cannot set only_expunge_deletes and max_num_segments at the same time".to_owned(),
+        ));
+    }
+    if max > 1 {
+        return Err(bad("max_num_segments must be at most 1".to_owned()));
+    }
+    let mode = if expunge {
+        ForceMergeMode::ExpungeDeletes
+    } else if max == 1 {
+        ForceMergeMode::OneSegment
+    } else {
+        ForceMergeMode::Policy
+    };
+    Ok((mode, flush))
+}
+
+pub async fn force_merge_handler(
+    State(state): State<AppState>,
+    Path(target): Path<String>,
+    query: Result<Query<BTreeMap<String, String>>, QueryRejection>,
+) -> impl IntoResponse {
+    if let Err(error) = validate_index_name(&target) {
+        return error.into_response();
+    }
+    let params = match query {
+        Ok(Query(params)) => params,
+        Err(error) => {
+            return OpenSearchError::new(
+                StatusCode::BAD_REQUEST,
+                "illegal_argument_exception",
+                error.to_string(),
+            )
+            .into_response()
+        }
+    };
+    let (mode, flush) = match force_merge_params(params) {
+        Ok(params) => params,
+        Err(error) => return error.into_response(),
+    };
+    let indices = state.resolve_index(&target);
+    if indices.is_empty() {
+        return OpenSearchError::index_not_found(&target).into_response();
+    }
+    let total = indices.len() as u64;
+    match tokio::task::spawn_blocking(move || {
+        for index in indices {
+            state.force_merge(&index, mode)?;
+            if flush {
+                state.refresh_index(&index)?;
+            } else {
+                crate::stats::refresh_memory_gauges(&state, &index);
+            }
+        }
+        Ok::<_, RefreshError>(())
+    })
+    .await
+    {
+        Ok(Ok(())) => Json(RefreshResponse {
+            shards: RefreshShards {
+                total,
+                successful: total,
+                failed: 0,
+            },
+        })
+        .into_response(),
+        Ok(Err(error @ RefreshError::UnmergeableBase)) => OpenSearchError::new(
+            StatusCode::BAD_REQUEST,
+            "illegal_argument_exception",
+            error.to_string(),
+        )
+        .into_response(),
+        Ok(Err(error)) => OpenSearchError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "index_shard_exception",
+            error.to_string(),
+        )
+        .into_response(),
+        Err(error) => {
+            tracing::error!(target: "surch_api", %error, "force merge task failed");
+            OpenSearchError::internal_server_error().into_response()
+        }
+    }
 }
 
 pub async fn mapping_handler(

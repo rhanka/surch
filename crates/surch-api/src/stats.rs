@@ -42,6 +42,7 @@ pub fn refresh_memory_gauges(state: &AppState, index: &str) {
     set_gauges(
         index,
         snap.doc_count,
+        snap.deleted_docs,
         &snap.usage,
         snap.state_docs_overhead,
         snap.state_id_maps,
@@ -456,6 +457,7 @@ pub fn clear_memory_gauges(index: &str) {
     set_gauges(
         index,
         0,
+        0,
         &MemoryUsage::default(),
         0,
         0,
@@ -479,6 +481,7 @@ pub fn clear_memory_gauges(index: &str) {
 fn set_gauges(
     index: &str,
     doc_count: u64,
+    deleted_docs: u64,
     usage: &MemoryUsage,
     state_documents_overhead: u64,
     state_id_maps: u64,
@@ -591,6 +594,7 @@ fn set_gauges(
         .saturating_add(state_id_maps);
     metrics::gauge!("surch_index_total_accounted_bytes", &label).set(total_accounted as f64);
     metrics::gauge!("surch_index_doc_count", &label).set(doc_count as f64);
+    metrics::gauge!("surch_index_deleted_docs", &label).set(deleted_docs as f64);
     // Plan segments S2/S3 : nombre de segments (scellés + actif) tenus par
     // l'index. `1` en mono-segment (budget flush non configuré). Post-S3
     // c'est la jauge de santé du merge tiered : elle doit rester bornée

@@ -2104,6 +2104,7 @@ mod id_layers;
 mod index_writer;
 #[path = "state_merge_lane.rs"]
 mod merge_lane;
+pub(crate) use merge_lane::ForceMergeMode;
 #[path = "state_refresh_policy.rs"]
 mod refresh_policy;
 #[path = "state_sync_lane.rs"]
@@ -2495,6 +2496,7 @@ pub struct BulkPerfCounters {
 pub(crate) struct IndexGaugeSnapshot {
     pub(crate) usage: MemoryUsage,
     pub(crate) doc_count: u64,
+    pub(crate) deleted_docs: u64,
     pub(crate) state_docs_overhead: u64,
     pub(crate) state_id_maps: u64,
     pub(crate) disk_segment_bytes: u64,
@@ -11717,6 +11719,7 @@ impl AppState {
         Some(IndexGaugeSnapshot {
             usage,
             doc_count: u64::from(data.searchable_count()),
+            deleted_docs: data.index.deleted_docs(),
             state_docs_overhead,
             state_id_maps,
             disk_segment_bytes,
@@ -12295,6 +12298,8 @@ pub enum RefreshError {
     Merge(#[from] MergeError),
     #[error("a generation of this index is being sealed or published")]
     Busy,
+    #[error("an unstamped historical base cannot be merged; rebuild the index")]
+    UnmergeableBase,
     #[error("index persistence failed")]
     Persist(#[from] PersistError),
 }
