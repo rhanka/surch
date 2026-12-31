@@ -81,6 +81,13 @@ jobs:
             target
           key: ${{ runner.os }}-test-${{ hashFiles('**/Cargo.lock') }}
       - run: cargo build --workspace --locked --tests
+      - name: Verify the Dockerfile jemalloc settings through mallctl
+        run: |
+          # Forward the Dockerfile assignment unchanged, including its name.
+          assignment=$(sed -nE 's/^[[:space:]]+((_RJEM_)?MALLOC_CONF=[^[:space:]]+)$/\1/p' Dockerfile)
+          test -n "$assignment"
+          env -u MALLOC_CONF -u _RJEM_MALLOC_CONF "$assignment" \
+            cargo test --locked -p surch-api --test image_jemalloc_config -- --ignored --nocapture
       - run: cargo test --workspace --locked
 
   p3-harness:
