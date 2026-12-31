@@ -570,6 +570,47 @@ fn migrate_legacy_segments_refuses_ram_only_above_one_million_live_docs() {
     );
 }
 
+#[test]
+fn integer_migration_limit_env_parses_and_fails_closed() {
+    assert_eq!(
+        integer_migration_limit_from(None).unwrap(),
+        DEFAULT_INTEGER_MIGRATION_LIMIT
+    );
+    assert_eq!(integer_migration_limit_from(Some("0")).unwrap(), 0);
+    assert_eq!(
+        integer_migration_limit_from(Some("50000000")).unwrap(),
+        50_000_000
+    );
+    assert_eq!(integer_migration_limit_from(Some(" 42 ")).unwrap(), 42);
+    for invalid in ["", "   ", "abc", "-1", "+10", "4294967296"] {
+        assert!(
+            integer_migration_limit_from(Some(invalid)).is_err(),
+            "invalid SURCH_INTEGER_MIGRATION_LIMIT={invalid:?} must fail closed"
+        );
+    }
+
+    assert_eq!(
+        migration_flush_budget_bytes_from(None, None),
+        DEFAULT_MIGRATION_FLUSH_BUDGET_BYTES
+    );
+    assert_eq!(
+        migration_flush_budget_bytes_from(None, Some(32 << 20)),
+        32 << 20
+    );
+    assert_eq!(
+        migration_flush_budget_bytes_from(Some("8192"), Some(256 << 20)),
+        8192
+    );
+    assert_eq!(
+        migration_flush_budget_bytes_from(Some("0"), None),
+        DEFAULT_MIGRATION_FLUSH_BUDGET_BYTES
+    );
+    assert_eq!(
+        migration_flush_budget_bytes_from(Some("invalid"), None),
+        DEFAULT_MIGRATION_FLUSH_BUDGET_BYTES
+    );
+}
+
 struct Rng(u64);
 
 impl Rng {
