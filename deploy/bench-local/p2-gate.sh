@@ -338,8 +338,8 @@ phase_status_valid(){
         and (.integrity.verified_bytes.before | type) == "number"
         and (.integrity.verified_bytes.after | type) == "number"
         and .integrity.bytes.before > 0 and .integrity.bytes.after > 0
-        and .integrity.bytes.before <= 33554432
-        and .integrity.bytes.after <= 33554432
+        and .integrity.bytes.before <= 134217728
+        and .integrity.bytes.after <= 134217728
         and .integrity.hash_failures.before == 0
         and .integrity.hash_failures.after == 0
         and (.integrity.fallbacks.before | type) == "number"
@@ -724,9 +724,9 @@ add_check 'coût P3 C/B bool size:0 : médiane p95 took <= 1.05' "$pass" "média
 numbers_all_le 1.10 "${P3_COST_SIZE0_TOOK[@]}" && pass=true || pass=false
 add_check 'coût P3 C/B bool size:0 : aucune répétition > 1.10' "$pass" "ratios=$P3_COST_SIZE0_TOOK_JSON"
 [ "${#P3_INTEGRITY_DIAGNOSTICS[@]}" -eq 18 ] \
-  && jq -e 'all(.[]; (.before_bytes | type) == "number" and (.bytes | type) == "number" and (.hash_failures | type) == "number" and (.fallbacks | type) == "number" and (.fallback_fields | type) == "number" and (.before_bytes > 0) and (.bytes > 0) and (.before_bytes <= 33554432) and (.bytes <= 33554432) and (.hash_failures == 0) and (.fallbacks == 0) and (.fallback_fields == 0))' <<< "$P3_INTEGRITY_JSON" >/dev/null \
+  && jq -e 'all(.[]; (.before_bytes | type) == "number" and (.bytes | type) == "number" and (.hash_failures | type) == "number" and (.fallbacks | type) == "number" and (.fallback_fields | type) == "number" and (.before_bytes > 0) and (.bytes > 0) and (.before_bytes <= 134217728) and (.bytes <= 134217728) and (.hash_failures == 0) and (.fallbacks == 0) and (.fallback_fields == 0))' <<< "$P3_INTEGRITY_JSON" >/dev/null \
   && pass=true || pass=false
-add_check 'intégrité P3 technique' "$pass" "observations=$P3_INTEGRITY_JSON, plafond <= 33554432, hash/fallback = 0"
+add_check 'intégrité P3 technique' "$pass" "observations=$P3_INTEGRITY_JSON, plafond <= 134217728, hash/fallback = 0"
 [ "${#P3_INTEGRITY_DIAGNOSTICS[@]}" -eq 18 ] \
   && jq -e --argjson target "$P3_INTEGRITY_TARGET_BYTES" 'all(.[]; (.before_bytes | type) == "number" and (.bytes | type) == "number" and (.before_bytes > 0) and (.bytes > 0) and (.before_bytes <= $target) and (.bytes <= $target))' <<< "$P3_INTEGRITY_JSON" >/dev/null \
   && pass=true || pass=false

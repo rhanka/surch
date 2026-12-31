@@ -141,7 +141,7 @@ EXPOSE 7700
 # tikv-jemalloc-sys builds the global allocator with the `_rjem_` prefix,
 # so it reads `_RJEM_MALLOC_CONF`. Enable background purging and set both
 # decay times to zero so unused dirty and muzzy pages are purged immediately.
-ENV SURCH_HOST=0.0.0.0 SURCH_PORT=7700 RUST_LOG=warn \
+ENV SURCH_HOST=0.0.0.0 SURCH_PORT=7700 RUST_LOG=warn SURCH_IDMAP_DISK=1 SURCH_PREFIX_DISK=1 \
     _RJEM_MALLOC_CONF=background_thread:true,dirty_decay_ms:0,muzzy_decay_ms:0
 
 ENTRYPOINT ["/usr/local/bin/surch-api"]

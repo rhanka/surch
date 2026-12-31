@@ -109,6 +109,44 @@ mod tests {
     use super::*;
     use crate::document_index::generation::SlotBuilder;
     use crate::mapping::IndexMapping;
+    use crate::postings::{
+        publish_integrity_at_size_for_test, TermDictionary, P2_INTEGRITY_MAX_BYTES,
+    };
+
+    #[test]
+    fn integrity_cap_covers_the_production_index() {
+        let index = DocumentIndex::new();
+        let run = [Arc::new(Segment {
+            doc_count: 1,
+            terms: TermDictionary::with_integrity_layout_for_test(5_120, 160_000_000, 170_000_000),
+            ..Segment::default()
+        })];
+        let steady = p2_integrity_bound(5_120, 160_000_000, 170_000_000);
+        let merge = Segment::merged_integrity_bound(&run);
+        assert_eq!(merge, p2_integrity_bound(5_120, 160_000_000, 330_000_000));
+        let seal = p2_integrity_bound(55, 4_000_000, 8_000_000);
+        let concurrent = merge + 8 * seal;
+        eprintln!(
+            "P2 bytes: steady={steady}, merge={merge}, merge+8 seals={concurrent}, cap={P2_INTEGRITY_MAX_BYTES}"
+        );
+        assert!(steady < merge && merge < concurrent);
+
+        let merge_share = index.reserve_integrity(0..0, merge);
+        let seal_shares = std::array::from_fn::<_, 8, _>(|_| index.reserve_integrity(0..0, seal));
+        let published_merge = publish_integrity_at_size_for_test(merge_share.max_bytes(), merge);
+        let published_seals = seal_shares
+            .iter()
+            .filter(|share| publish_integrity_at_size_for_test(share.max_bytes(), seal).is_some())
+            .count();
+        assert!(
+            concurrent < P2_INTEGRITY_MAX_BYTES
+                && index.integrity_ledger.reserved() == concurrent
+                && published_merge == Some(merge)
+                && published_seals == seal_shares.len(),
+            "P2 publication: merge={published_merge:?}, seals={published_seals}/8, reserved={} bytes",
+            index.integrity_ledger.reserved()
+        );
+    }
 
     /// Four sealed segments of many terms, built with a limit of `cap`.
     fn four_segments(cap: u64) -> DocumentIndex {

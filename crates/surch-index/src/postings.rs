@@ -36,7 +36,7 @@ use crate::spill::SpillFile as PostingsSegment;
 /// page est résidente.
 const P2_INTEGRITY_PAGE_LEN: u64 = 4 * 1024;
 const P2_INTEGRITY_DIGEST_LEN: u64 = 32;
-pub(crate) const P2_INTEGRITY_MAX_BYTES: u64 = 32 * 1024 * 1024;
+pub(crate) const P2_INTEGRITY_MAX_BYTES: u64 = 128 * 1024 * 1024;
 const P2_INTEGRITY_DOMAIN: &[u8] = b"surch.p2.meta.v1";
 
 type P2Digest = [u8; P2_INTEGRITY_DIGEST_LEN as usize];
@@ -135,7 +135,7 @@ impl P2IntegrityBuilder {
     }
 
     /// Refuse avant hachage un champ qui ferait dépasser le plafond : même un
-    /// temporaire de digests ne doit pas transformer le gate de 32 Mio en
+    /// temporaire de digests ne doit pas transformer le gate de 128 Mio en
     /// simple conseil.
     fn can_publish(&self, directory_len: usize, entries_len: usize) -> bool {
         let Some(directory_pages) = p2_digest_count(directory_len) else {
@@ -289,6 +289,51 @@ pub(crate) fn p2_integrity_bound(fields: u64, terms: u64, blocks: u64) -> u64 {
     digests
         .saturating_mul(P2_INTEGRITY_DIGEST_LEN)
         .saturating_add(regions)
+}
+
+#[cfg(test)]
+impl TermDictionary {
+    pub(crate) fn with_integrity_layout_for_test(fields: u64, terms: u64, blocks: u64) -> Self {
+        Self {
+            p2_integrity: Arc::new(P2IntegrityTable {
+                fields,
+                term_occurrences: terms,
+                blocks,
+                ..P2IntegrityTable::default()
+            }),
+            ..Self::default()
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn publish_integrity_at_size_for_test(max_bytes: u64, proof_bytes: u64) -> Option<u64> {
+    let mut builder = P2IntegrityBuilder::with_max_bytes(max_bytes);
+    let descriptor_bytes = 2 * std::mem::size_of::<P2VerifiedRegion>() as u64;
+    let pages = (proof_bytes - descriptor_bytes) / P2_INTEGRITY_DIGEST_LEN;
+    let directory_pages = pages / 2;
+    let entry_pages = pages - directory_pages;
+    let region = |kind, start: u64, pages: u64| P2VerifiedRegion {
+        data_base: 0,
+        data_len: pages * P2_INTEGRITY_PAGE_LEN,
+        digest_start: start as u32,
+        digest_count: pages as u32,
+        field_ordinal: 0,
+        kind,
+    };
+    let directory = region(P2RegionKind::Directory, 0, directory_pages);
+    let entries = region(P2RegionKind::Entries, directory_pages, entry_pages);
+    // Exercise the production admission and publication gates with synthetic
+    // digests, without building the multi-GiB postings they would protect.
+    if !builder.can_publish(directory.data_len as usize, entries.data_len as usize) {
+        return None;
+    }
+    let digested = |region: P2VerifiedRegion| P2DigestedRegion {
+        region,
+        digests: vec![[0; P2_INTEGRITY_DIGEST_LEN as usize]; region.digest_count as usize],
+    };
+    builder.publish(digested(directory), digested(entries))?;
+    Some(builder.finish().bytes())
 }
 
 fn p2_digest_page(
@@ -1870,12 +1915,12 @@ fn persist_or_keep_term_directory(
         &encoded_entries,
         entries_digest_start,
     ) else {
-        // Le plafond de 32 Mio est une erreur d'observation P2, jamais une
+        // Le plafond de 128 Mio est une erreur d'observation P2, jamais une
         // permission de réintroduire silencieusement l'attestation exacte.
         return keep_term_directory_resident(channels, disk_enabled, p2_integrity);
     };
     let Some(field_integrity) = p2_integrity.publish(directory_integrity, entries_integrity) else {
-        // Le plafond de 32 Mio est une erreur d'observation P2, jamais une
+        // Le plafond de 128 Mio est une erreur d'observation P2, jamais une
         // permission de réintroduire silencieusement l'attestation exacte.
         return keep_term_directory_resident(channels, disk_enabled, p2_integrity);
     };
