@@ -1912,6 +1912,63 @@ async fn field_sorted_topk_equals_the_general_path() {
     set_field_sort_key_chunk_for_test(None);
 }
 
+#[tokio::test]
+async fn field_sorted_topk_orders_integer_subfields_with_missing_last() {
+    let state = AppState::default();
+    let router = app_router_with_state(AppRouterState {
+        app: state.clone(),
+        ..Default::default()
+    });
+    let created = send(
+        &router,
+        Method::PUT,
+        "/integer-subfield-sort",
+        json!({"mappings": {"properties": {
+            "tag": {"type": "keyword"},
+            "parent": {"type": "keyword", "fields": {"num": {"type": "integer"}}}
+        }}})
+        .to_string(),
+    )
+    .await;
+    assert_eq!(created["acknowledged"], true);
+    let bulk = concat!(
+        "{\"index\":{\"_id\":\"missing\"}}\n{\"tag\":\"keep\"}\n",
+        "{\"index\":{\"_id\":\"ten\"}}\n{\"tag\":\"keep\",\"parent\":\"10\"}\n",
+        "{\"index\":{\"_id\":\"two\"}}\n{\"tag\":\"keep\",\"parent\":\"2\"}\n",
+    );
+    let indexed = send(
+        &router,
+        Method::POST,
+        "/integer-subfield-sort/_bulk?refresh=true",
+        bulk.to_owned(),
+    )
+    .await;
+    assert_eq!(indexed["errors"], false, "{indexed}");
+    assert!(state.has_subfield_column("integer-subfield-sort", "parent.num"));
+
+    take_field_sort_topk_served_for_test();
+    let response = send(
+        &router,
+        Method::POST,
+        "/integer-subfield-sort/_search",
+        json!({
+            "query": {"bool": {"must": [{"term": {"tag": "keep"}}]}},
+            "sort": [{"parent.num": "asc"}],
+            "size": 3
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(take_field_sort_topk_served_for_test(), 1, "{response}");
+    let hits = response["hits"]["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 3);
+    assert_eq!(hits[0]["_id"], "two");
+    assert_eq!(hits[0]["sort"], json!([2]));
+    assert_eq!(hits[1]["_id"], "ten");
+    assert_eq!(hits[1]["sort"], json!([10]));
+    assert_eq!(hits[2]["_id"], "missing");
+}
+
 /// Sort lot 1: a single-clause sort on a certified string field (dates
 /// stored as `yyyyMMdd` strings, `keyword`) is ordered by walking the
 /// field's terms; the response is byte for byte the one of the `_source`

@@ -8313,7 +8313,11 @@ fn run_topk_field_sort(
     let stored_clauses: Vec<bool> = request
         .sort
         .iter()
-        .map(|clause| clause.field != "_score" && state.has_subfield_column(index, &clause.field))
+        .map(|clause| {
+            clause.field != "_score"
+                && mapped_integer_type(mapping.as_ref(), &clause.field).is_none()
+                && state.has_subfield_column(index, &clause.field)
+        })
         .collect();
     let normalizers: Vec<_> = request
         .sort
