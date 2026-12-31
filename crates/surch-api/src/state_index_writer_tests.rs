@@ -92,6 +92,15 @@ fn legacy_integer_segments_migrate_or_upgrade_before_serving() {
             assert_eq!(legacy.segments[0].subfields, current.segments[0].subfields);
             let (_, reopened) = InMemoryIndex::open_persisted(&dir, true).unwrap();
             assert!(!reopened.index.has_v2_segments());
+            drop((opened, reopened));
+            {
+                let app = AppState::open_with_data_dir(&root).unwrap();
+                app.apply_document_writes(vec![index_op("array", json!({"age": [87.0, 88.0]}))]);
+                app.refresh_index(DOCS).unwrap();
+            }
+            let (_, reopened) =
+                InMemoryIndex::open_persisted_with_integer_migration_limit(&dir, true, 0).unwrap();
+            assert_eq!(reopened.index.term_doc_ids("age", "87").len(), 2);
         }
     }
 }
@@ -1166,6 +1175,40 @@ fn forcemerge_lanes_drain_small_work_and_retry_a_cancelled_build() {
         "the full build must wait for the small lane"
     );
     assert_eq!(segments(&app), 1);
+}
+
+#[test]
+fn forcemerge_lanes_retry_after_commit_in_both_merge_modes() {
+    for mode in [ForceMergeMode::OneSegment, ForceMergeMode::Policy] {
+        let (app, pause) = paused_app(PausePoint::MergeBuild);
+        app.set_merge_fanin_override(DOCS, 0);
+        app.set_merge_floor_docs_override(DOCS, 0);
+        for id in ["over", "gone"] {
+            app.apply_document_writes(vec![old_version(id)]);
+            app.refresh_index(DOCS).unwrap();
+        }
+        assert_eq!(segments(&app), 2);
+        if mode == ForceMergeMode::Policy {
+            app.set_merge_fanin_override(DOCS, 2);
+        }
+        let writer = app.writer_of(DOCS).unwrap();
+        std::thread::scope(|scope| {
+            let merge = scope.spawn(|| app.force_merge(DOCS, mode));
+            pause.reached.recv_timeout(MERGES_END).unwrap();
+            let commit = scope.spawn(|| drop(app.settle_for_commit(DOCS).unwrap()));
+            let deadline = Instant::now() + MERGES_END;
+            while !writer.merges.cancel_flag().load(Ordering::Relaxed) && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let cancelled = writer.merges.cancel_flag().load(Ordering::Relaxed);
+            pause.resume.send(()).unwrap();
+            commit.join().unwrap();
+            merge.join().unwrap().unwrap();
+            assert!(cancelled, "commit interrupted the first build");
+        });
+        assert_eq!(segments(&app), 1);
+    }
 }
 
 /// T-pause (d): the old versions are in the segments being merged. They die
