@@ -148,10 +148,9 @@ impl SegmentPersistCache {
         self.entries.iter().all(|(segment, _, version, _)| {
             *version != SEGMENT_FORMAT_VERSION_V2
                 || segment.upgrade().is_some_and(|segment| {
-                    segment
-                        .terms
-                        .terms(field)
-                        .all(|term| matches!(coerce_integer(kind, &term), CoercedInteger::Value(_)))
+                    segment.terms.terms(field).all(|term| {
+                        matches!(coerce_integer(kind, &term), CoercedInteger::Value(v) if v.to_string() == term)
+                    })
                 })
         })
     }
