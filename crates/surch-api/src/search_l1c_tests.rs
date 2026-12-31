@@ -585,8 +585,8 @@ async fn doc_values_aggregations_skip_overwritten_and_deleted_documents() {
                     assert_eq!(counted, expected, "{layout:?} round {round} {field}");
                 }
             }
-            let dead =
-                state.with_search_reader(INDEX, |reader| reader.expect("index").has_tombstones());
+            let dead = state
+                .with_search_reader(INDEX, |reader| reader.expect("index").has_unpurged_dead());
             assert!(dead, "dead documents are still in the index");
         }
     }
@@ -6239,7 +6239,7 @@ fn f16_assert_misleading_counters(state: &AppState, terms: [&str; 3]) {
     state.with_search_reader(INDEX, |reader| {
         let reader = reader.expect("index reader");
         assert!(
-            !reader.has_tombstones(),
+            !reader.has_unpurged_dead(),
             "a purge would repair the counters"
         );
         let index = reader.document_index_for_test();

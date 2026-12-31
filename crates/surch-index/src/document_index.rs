@@ -308,8 +308,8 @@ mod subfield_extras;
 #[cfg(test)]
 mod subfield_extras_tests;
 pub use persist::{
-    set_prefix_cache_override, write_legacy_segment_for_test, PersistedSegment,
-    SegmentPersistCache, SegmentSync, SyncedSegments, SEGMENT_FORMAT_VERSION,
+    set_prefix_cache_override, write_legacy_segment_for_test, write_v2_segment_for_test,
+    PersistedSegment, SegmentPersistCache, SegmentSync, SyncedSegments, SEGMENT_FORMAT_VERSION,
 };
 use range_ordinal::OrdinalSlot;
 pub use range_ordinal::{RangeOrdinalBounds, RangeOrdinalMap};
@@ -480,6 +480,8 @@ pub struct DocumentIndex {
     /// postings/prefix maps may contain dead doc ids). While `false`, every
     /// reader runs its untouched pre-Lot-B fast path.
     pub(super) has_tombstones: bool,
+    /// Postings may still reference dead documents.
+    pub(super) has_unpurged_dead: bool,
     /// Monotonic epoch bumped whenever the set of dead doc ids changes: in
     /// [`Self::tombstone_docs`] when an id newly becomes dead, and on
     /// fold/merge-clear of `pending_tombstones`. Readers that snapshot
@@ -492,15 +494,17 @@ pub struct DocumentIndex {
     /// Set only by the persisted reopen path: at least one loaded segment
     /// is format v1, whose dictionary may lack the synthesized `""`
     /// keyword term. The server rebuilds such an index from `_source`
-    /// right after reopen ([`Self::has_legacy_segments`]); dictionaries
+    /// right after reopen ([`Self::has_v1_segments`]); dictionaries
     /// built in RAM by this build are always postings-complete.
-    has_legacy_segments: bool,
+    has_v1_segments: bool,
+    /// At least one loaded segment predates integer coercion.
+    has_v2_segments: bool,
     #[cfg(test)]
     p2_integrity_max_bytes_override: Option<u64>,
 }
 
 /// Per-segment effective-liveness predicate passed to cursors only when
-/// `DocumentIndex::has_tombstones` is `true`.
+/// `DocumentIndex::has_unpurged_dead` is `true`.
 #[derive(Debug, Clone, Copy)]
 pub struct LiveFilter<'a> {
     doc_base: u32,
@@ -776,7 +780,7 @@ impl<'a> TermFrequencyCursor<'a> {
         if postings.as_ref().map_or(0, |(ids, _)| ids.len() as u64) != self.doc_freq {
             return Err(PostingsReadError::Corrupt);
         }
-        if self.index.has_tombstones {
+        if self.index.has_unpurged_dead {
             if let Some((ids, freqs)) = postings.as_mut() {
                 self.index.filter_postings_in_place(ids, freqs);
                 if ids.is_empty() {
@@ -834,8 +838,8 @@ impl<'a> TermFrequencyCursor<'a> {
             });
             let (local, rest) = targets.split_at(end);
             let terms = &segments[idx].terms;
-            let has_tombstones = self.index.has_tombstones;
-            let filter = has_tombstones.then(|| self.index.live_filter(idx));
+            let has_unpurged_dead = self.index.has_unpurged_dead;
+            let filter = has_unpurged_dead.then(|| self.index.live_filter(idx));
             let mut visit_local = |slot, freq| {
                 if filter.is_none_or(|f| f.is_live(local[slot])) {
                     visit(base + slot, freq);
@@ -876,7 +880,7 @@ impl<'a> TermFrequencyCursor<'a> {
         if self.doc_freq == 0 {
             return Ok(0);
         }
-        if self.index.has_tombstones && !self.index.is_live(target) {
+        if self.index.has_unpurged_dead && !self.index.is_live(target) {
             return Ok(0);
         }
         let segments = &self.index.segments;
@@ -1123,9 +1127,11 @@ impl Default for DocumentIndex {
             layout_epoch: merge_lane::next_layout_epoch(),
             pending_tombstones: Arc::default(),
             has_tombstones: false,
+            has_unpurged_dead: false,
             tombstone_epoch: 0,
             integrity_ledger: Arc::default(),
-            has_legacy_segments: false,
+            has_v1_segments: false,
+            has_v2_segments: false,
             #[cfg(test)]
             p2_integrity_max_bytes_override: None,
         }
@@ -1219,6 +1225,8 @@ struct Segment {
     /// LOCALLY — see [`LiveDocsBitset`]'s doc comment for the encoding.
     /// Updated eagerly by `merge_analyzed`, same as `field_stats`.
     pub(super) live_docs: LiveDocsBitset,
+    /// Dead documents that still affect postings and scoring statistics.
+    pub(super) unpurged_dead: u32,
     /// Plan segments S2: the smallest GLOBAL doc_id this segment covers.
     /// Fixed once, at the moment the segment is created (either the
     /// first-ever segment, always `0`, or a freshly-pushed segment after
@@ -1243,6 +1251,23 @@ struct Segment {
 }
 
 impl Segment {
+    fn remove_live_document(&mut self, local_id: u32) -> bool {
+        if self.live_docs.remove(local_id) {
+            self.unpurged_dead += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn doc_span(&self, next_base: u32) -> u32 {
+        if self.doc_count == 0 {
+            next_base.saturating_sub(self.doc_base)
+        } else {
+            self.doc_count
+        }
+    }
+
     /// One segment of [`DocumentIndex::visit_term_doc_ids_checked`], dead
     /// documents included.
     fn visit_term_doc_ids_checked(
@@ -3190,12 +3215,14 @@ impl DocumentIndex {
         self.merge_retry = None;
         self.pending_tombstones = Arc::default();
         self.has_tombstones = false;
+        self.has_unpurged_dead = false;
         self.postings_builder = PostingsBuilder::new();
         self.prefix_disk = None;
         self.prefix_postings = Arc::default();
         self.frozen_prefixes.clear();
         self.scroll_base = None;
-        self.has_legacy_segments = false;
+        self.has_v1_segments = false;
+        self.has_v2_segments = false;
         // The fresh `TermDictionary::default()` is in sync with the
         // fresh `PostingsBuilder::new()` (both empty), so the index is
         // clean as far as the deferred-rebuild contract is concerned.
@@ -3215,6 +3242,7 @@ impl DocumentIndex {
             // S1, where it is implicitly always `0`.
             let segment = self.segment_mut();
             segment.live_docs.clear();
+            segment.unpurged_dead = 0;
             segment.terms = TermDictionary::default();
             segment.field_stats.clear();
             segment.subfield_values.clear();
@@ -3248,6 +3276,25 @@ impl DocumentIndex {
         self.has_tombstones
     }
 
+    /// Whether the postings still need dead-document filtering.
+    pub fn has_unpurged_dead(&self) -> bool {
+        self.has_unpurged_dead
+    }
+
+    /// Number of deleted documents still included in the postings statistics.
+    pub fn deleted_docs(&self) -> u64 {
+        self.segments
+            .iter()
+            .map(|segment| u64::from(segment.unpurged_dead))
+            .sum::<u64>()
+            + self.pending_tombstones.count() as u64
+    }
+
+    /// Whether the persisted reopen loaded at least one format-v2 segment.
+    pub fn has_v2_segments(&self) -> bool {
+        self.has_v2_segments
+    }
+
     /// Whether the persisted reopen loaded at least one format-v1 segment,
     /// whose dictionary may lack the synthesized `""` keyword term
     /// (postings completion). The caller (the server's persisted reopen)
@@ -3255,8 +3302,8 @@ impl DocumentIndex {
     /// re-indexes every document through the current analysis and
     /// produces postings-complete dictionaries; the flag clears with
     /// [`Self::clear`], which that rebuild starts with.
-    pub fn has_legacy_segments(&self) -> bool {
-        self.has_legacy_segments
+    pub fn has_v1_segments(&self) -> bool {
+        self.has_v1_segments
     }
 
     /// Monotonic epoch of the dead-doc-id set: bumped in
@@ -3328,7 +3375,7 @@ impl DocumentIndex {
             let seg_mut = Arc::make_mut(segment);
             let mut changed = false;
             for &global_id in &dead[start..cursor] {
-                if seg_mut.live_docs.remove(global_id - lo) {
+                if seg_mut.remove_live_document(global_id - lo) {
                     changed = true;
                 }
             }
@@ -3417,7 +3464,7 @@ impl DocumentIndex {
             // `get_mut` proves it.
             if seg_idx == last_idx {
                 if let Some(segment) = Arc::get_mut(&mut self.segments[seg_idx]) {
-                    let was_live = segment.live_docs.remove(local);
+                    let was_live = segment.remove_live_document(local);
                     // Clear any pending bit for this id: the direct remove
                     // above (or a prior remove) already made it dead, so the
                     // overlay must not count it a second time.
@@ -3428,6 +3475,7 @@ impl DocumentIndex {
                     }
                     if was_live {
                         self.has_tombstones = true;
+                        self.has_unpurged_dead = true;
                         newly_dead = true;
                     }
                     continue;
@@ -3443,6 +3491,7 @@ impl DocumentIndex {
             pending_mut = true;
             pending.insert(global_id);
             self.has_tombstones = true;
+            self.has_unpurged_dead = true;
             newly_dead = true;
         }
         if newly_dead {
@@ -3452,21 +3501,17 @@ impl DocumentIndex {
 
     /// Recomputes `has_tombstones` after reopening segments from disk.
     pub(crate) fn recompute_has_tombstones(&mut self) {
-        let last_idx = self.segments.len().saturating_sub(1);
-        self.has_tombstones = !self.pending_tombstones.is_empty()
-            || self.segments.iter().enumerate().any(|(idx, segment)| {
-                let span = if segment.doc_count == 0 {
-                    let end = if idx == last_idx {
-                        self.next_doc_id_hint
-                    } else {
-                        self.segments[idx + 1].doc_base
-                    };
-                    end.saturating_sub(segment.doc_base)
-                } else {
-                    segment.doc_count
-                };
-                segment.live_docs.count() < span as usize
-            });
+        let pending = !self.pending_tombstones.is_empty();
+        self.has_tombstones = pending;
+        self.has_unpurged_dead = pending;
+        for (idx, segment) in self.segments.iter().enumerate() {
+            let next_base = self
+                .segments
+                .get(idx + 1)
+                .map_or(self.next_doc_id_hint, |next| next.doc_base);
+            self.has_tombstones |= segment.live_docs.count() < segment.doc_span(next_base) as usize;
+            self.has_unpurged_dead |= segment.unpurged_dead > 0;
+        }
     }
 
     pub fn doc_ids(&self) -> Vec<u32> {
@@ -3513,14 +3558,14 @@ impl DocumentIndex {
     /// unchanged (no extra allocation on the RAM hot path).
     ///
     /// Lot B: UNFILTERED — returns raw postings including tombstoned doc
-    /// ids when `has_tombstones()` is `true`. Callers must gate on
-    /// `!postings_disk_backed()` (which includes `!has_tombstones()`);
+    /// ids when `has_unpurged_dead()` is `true`. Callers must gate on
+    /// `!postings_disk_backed()` (which includes `!has_unpurged_dead()`);
     /// the `debug_assert!` catches a caller that forgets in debug builds.
     pub fn postings(&self, field: &str, term: &str) -> Option<PostingsEnum<'_>> {
         debug_assert!(
-            !self.has_tombstones(),
+            !self.has_unpurged_dead(),
             "DocumentIndex::postings is unfiltered; gate on !postings_disk_backed() \
-             (which includes !has_tombstones()) or use a filtered reader"
+             (which includes !has_unpurged_dead()) or use a filtered reader"
         );
         self.segment().terms.postings(field, term)
     }
@@ -3533,9 +3578,9 @@ impl DocumentIndex {
     /// must gate on `!postings_disk_backed()`.
     pub fn block_metas(&self, field: &str, term: &str) -> Option<&[BlockMeta]> {
         debug_assert!(
-            !self.has_tombstones(),
+            !self.has_unpurged_dead(),
             "DocumentIndex::block_metas is unfiltered; gate on !postings_disk_backed() \
-             (which includes !has_tombstones()) or use a filtered reader"
+             (which includes !has_unpurged_dead()) or use a filtered reader"
         );
         self.segment().terms.block_metas(field, term)
     }
@@ -3551,9 +3596,9 @@ impl DocumentIndex {
     /// `!postings_disk_backed()`.
     pub fn postings_with_block_metas(&self, field: &str, term: &str) -> Option<PostingsList<'_>> {
         debug_assert!(
-            !self.has_tombstones(),
+            !self.has_unpurged_dead(),
             "DocumentIndex::postings_with_block_metas is unfiltered; gate on \
-             !postings_disk_backed() (which includes !has_tombstones()) or use a \
+             !postings_disk_backed() (which includes !has_unpurged_dead()) or use a \
              filtered reader"
         );
         self.segment().terms.postings_with_block_metas(field, term)
@@ -3582,7 +3627,9 @@ impl DocumentIndex {
     pub fn postings_disk_backed(&self) -> bool {
         // Lot M2: the trailing empty active segment does not count —
         // a published mono-segment index keeps the RAM fast paths.
-        self.data_segment_count() > 1 || self.has_tombstones || self.segment().terms.disk_backed()
+        self.data_segment_count() > 1
+            || self.has_unpurged_dead
+            || self.segment().terms.disk_backed()
     }
 
     /// Lot C `C1b` sous-pas 2: block-addressed disk cursor over
@@ -3666,7 +3713,7 @@ impl DocumentIndex {
             };
             if let Some(cursor) = cursor {
                 let local_df = cursor.local_df();
-                let cursor = if self.has_tombstones {
+                let cursor = if self.has_unpurged_dead {
                     SegmentPostingsCursor::Filtered {
                         inner: Box::new(cursor),
                         filter: self.live_filter(seg_idx),
@@ -3750,7 +3797,7 @@ impl DocumentIndex {
             }
             any.then_some((doc_ids, freqs))
         };
-        if self.has_tombstones {
+        if self.has_unpurged_dead {
             if let Some((ids, freqs)) = result.as_mut() {
                 self.filter_postings_in_place(ids, freqs);
                 if ids.is_empty() {
@@ -3779,7 +3826,7 @@ impl DocumentIndex {
         decoded: &mut BTreeMap<usize, DecodedTerm>,
     ) -> CheckedPostings<DecodedTerm> {
         let mut result = self.decode_from_segments_checked_raw(field, term, decoded)?;
-        if self.has_tombstones {
+        if self.has_unpurged_dead {
             if let Some((ids, freqs)) = result.as_mut() {
                 self.filter_postings_in_place(ids, freqs);
                 if ids.is_empty() {
@@ -4575,9 +4622,9 @@ impl DocumentIndex {
         term: &str,
     ) -> CheckedPostings<PostingsList<'_>> {
         debug_assert!(
-            !self.has_tombstones(),
+            !self.has_unpurged_dead(),
             "DocumentIndex::postings_with_block_metas_checked is unfiltered; gate on \
-             !postings_disk_backed() (which includes !has_tombstones()) or use a \
+             !postings_disk_backed() (which includes !has_unpurged_dead()) or use a \
              filtered reader"
         );
         self.segment()
@@ -4608,7 +4655,7 @@ impl DocumentIndex {
     ) -> core::result::Result<(), PostingsReadError> {
         let mut live_buf = Vec::new();
         for (seg_idx, segment) in self.segments.iter().enumerate() {
-            let filter = self.has_tombstones.then(|| self.live_filter(seg_idx));
+            let filter = self.has_unpurged_dead.then(|| self.live_filter(seg_idx));
             segment.visit_term_doc_ids_checked(field, term, |block| {
                 if let Some(filter) = filter {
                     live_buf.clear();
@@ -4737,7 +4784,7 @@ impl DocumentIndex {
                     .decode_from_segment_checked(field, term)?
                     .ok_or(PostingsReadError::Corrupt)?;
                 hits.extend(targets.iter().copied().filter(|&id| {
-                    (!self.has_tombstones || self.is_live_in_segment(segment_idx, id))
+                    (!self.has_unpurged_dead || self.is_live_in_segment(segment_idx, id))
                         && ids.binary_search(&id).is_ok()
                 }));
                 continue;

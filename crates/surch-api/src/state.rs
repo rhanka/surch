@@ -15,9 +15,9 @@ use surch_index::{
     document_index::{
         batch::{AnalyzedBatch, NOT_INSERTED},
         prefix_layers::PrefixJoin,
-        stored_subfield_value, DocumentIndex, MergeError, SegmentPostingsAdvance,
-        SegmentPostingsCursor, SegmentedPostings, SegmentedPostingsError, SubfieldColumnReadError,
-        SubfieldExtrasError, SubfieldLists,
+        stored_subfield_value, DocumentIndex, MergeError, SegmentPersistCache,
+        SegmentPostingsAdvance, SegmentPostingsCursor, SegmentedPostings, SegmentedPostingsError,
+        SubfieldColumnReadError, SubfieldExtrasError, SubfieldLists,
     },
     fuzzy::DamerauLevenshteinAutomaton,
     mapping::{
@@ -7148,8 +7148,8 @@ impl<'a> IndexReader<'a> {
     }
 
     #[cfg(test)]
-    pub(crate) fn has_tombstones(&self) -> bool {
-        self.data.index.has_tombstones()
+    pub(crate) fn has_unpurged_dead(&self) -> bool {
+        self.data.index.has_unpurged_dead()
     }
 
     /// MVP L1c: number of live documents the index holds.
@@ -7172,7 +7172,8 @@ impl<'a> IndexReader<'a> {
         // A term whose disk encode failed has a count but no readable
         // postings (`postings_segment_skipped_terms`, 0 in steady state):
         // keep the postings walk, which sees what the queries see.
-        if self.data.index.has_tombstones() || self.data.index.postings_segment_skipped_terms() != 0
+        if self.data.index.has_unpurged_dead()
+            || self.data.index.postings_segment_skipped_terms() != 0
         {
             return None;
         }
@@ -11011,7 +11012,7 @@ impl AppState {
         }
         let token = recall.into_iter().next().expect("len checked == 1");
         // Tombstoned indices cannot use raw `global_df()` as exact `total_hits`.
-        if data.index.has_tombstones() {
+        if data.index.has_unpurged_dead() {
             return None;
         }
 
@@ -12031,6 +12032,15 @@ impl AppState {
             }
         })
     }
+
+    pub(crate) fn deleted_docs(&self, index: &str) -> u64 {
+        self.store
+            .read()
+            .expect("state lock")
+            .indices
+            .get(index)
+            .map_or(0, |data| data.index.deleted_docs())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -12045,6 +12055,14 @@ impl InMemoryIndex {
     fn open_persisted(
         dir: &std::path::Path,
         full_verify: bool,
+    ) -> Result<(String, Self), PersistError> {
+        Self::open_persisted_with_integer_migration_limit(dir, full_verify, 1_000_000)
+    }
+
+    fn open_persisted_with_integer_migration_limit(
+        dir: &std::path::Path,
+        full_verify: bool,
+        migration_limit: u32,
     ) -> Result<(String, Self), PersistError> {
         let manifest = IndexManifest::read(dir)?;
         manifest.verify_data_files(dir, full_verify)?;
@@ -12099,6 +12117,22 @@ impl InMemoryIndex {
         } else {
             doc_values::FieldValueKinds::unknown()
         };
+        let has_v1 = document_index.has_v1_segments();
+        let unverified_integer = if !has_v1 && document_index.has_v2_segments() {
+            legacy_integer_field(&mapping, &value_kinds, &segment_cache)
+        } else {
+            None
+        };
+        if let Some(field) = unverified_integer
+            .as_ref()
+            .filter(|_| live_count > migration_limit)
+        {
+            return Err(PersistError::corrupt(
+                &meta_path,
+                format!("index [{}] has unverified v2 integer terms in field [{field}]; rebuild the index from _source", manifest.name),
+            ));
+        }
+        let migrate = has_v1 || unverified_integer.is_some();
         let write_history = if meta_version >= META_FORMAT_VERSION {
             WriteHistory::decode(&mut meta, next_doc_id)?
         } else {
@@ -12195,7 +12229,7 @@ impl InMemoryIndex {
         // serving: strictly reindex every live `_source` document
         // through the current analysis (streamed in batches, never the
         // whole corpus in memory), verify the reindexed count against
-        // the loaded `live_count`, then commit the format-2 generation
+        // the loaded `live_count`, then commit the format-3 generation
         // in place. Fail-closed (3rd cross-review P1-1): any refusal
         // or a failed commit aborts the open — no partially rebuilt
         // index is ever served, and a restart never redoes a migration
@@ -12203,12 +12237,11 @@ impl InMemoryIndex {
         // leaves the previous generation valid, so the next start
         // simply retries the migration. Cost: one full re-analysis at
         // the first open of a legacy snapshot only.
-        if index.index.has_legacy_segments() {
+        if migrate {
             tracing::info!(
                 target: "surch_api",
                 index = %manifest.name,
-                "legacy segment format reopened; migrating postings from _source \
-                 so the synthesized empty-keyword term is indexed"
+                "legacy segment format reopened; migrating postings from _source"
             );
             let reindexed = index.migrate_legacy_segments()?;
             if reindexed != live_count as usize {
@@ -12226,6 +12259,32 @@ impl InMemoryIndex {
         }
         Ok((manifest.name, index))
     }
+}
+
+fn legacy_integer_field(
+    mapping: &IndexMapping,
+    kinds: &doc_values::FieldValueKinds,
+    segments: &SegmentPersistCache,
+) -> Option<String> {
+    for (name, field) in mapping.fields() {
+        let kind = field.field_type;
+        if kind.is_integer()
+            && (!matches!(
+                kinds.kind(name),
+                Some(DocValueKind::Integer | DocValueKind::NoValue)
+            ) || (matches!(kind, FieldType::Byte | FieldType::Short)
+                && !segments.v2_integer_terms_in_range(name, kind)))
+        {
+            return Some(name.to_owned());
+        }
+        if let Some((sub, _)) = field
+            .subfields()
+            .find(|(_, sub)| sub.field_type.is_integer())
+        {
+            return Some(format!("{name}.{sub}"));
+        }
+    }
+    None
 }
 
 #[derive(Debug, thiserror::Error)]

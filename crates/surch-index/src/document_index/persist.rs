@@ -51,13 +51,15 @@ use crate::spill::Stored;
 /// segments whose dictionaries carry the synthesized `""` keyword term
 /// (postings completion). A version-1 segment still opens (its dictionary
 /// may lack that term) and flags the index legacy so the caller rebuilds
-/// it from `_source` at reopen — see [`DocumentIndex::has_legacy_segments`].
-pub const SEGMENT_FORMAT_VERSION: u32 = 2;
+/// it from `_source` at reopen — see [`DocumentIndex::has_v1_segments`].
+/// Version 3 marks coerced integer postings and records unpurged deaths.
+pub const SEGMENT_FORMAT_VERSION: u32 = 3;
+const SEGMENT_FORMAT_VERSION_V2: u32 = 2;
 /// Format written before postings completion: a keyword value that analysed
 /// to no token (the empty string) has field statistics and a stored
 /// sub-field column entry, but NO `""` posting. Kept readable so a legacy
 /// snapshot reopens (and is rebuilt from `_source` by the caller — see
-/// [`DocumentIndex::has_legacy_segments`]).
+/// [`DocumentIndex::has_v1_segments`]).
 pub const SEGMENT_FORMAT_VERSION_V1: u32 = 1;
 const SEGMENT_KIND: [u8; 4] = *b"SEGM";
 
@@ -127,15 +129,31 @@ impl PersistedSegment {
 #[derive(Clone, Debug, Default)]
 pub struct SegmentPersistCache {
     /// With the number of live documents that was written.
-    entries: Vec<(Weak<Segment>, usize, PersistedSegment)>,
+    entries: Vec<(Weak<Segment>, usize, u32, PersistedSegment)>,
 }
 
 impl SegmentPersistCache {
-    fn lookup(&self, segment: &Arc<Segment>) -> Option<(usize, &PersistedSegment)> {
+    fn lookup(&self, segment: &Arc<Segment>) -> Option<(usize, u32, &PersistedSegment)> {
         self.entries
             .iter()
             .find(|(weak, ..)| std::ptr::eq(weak.as_ptr(), Arc::as_ptr(segment)))
-            .map(|(_, live, persisted)| (*live, persisted))
+            .map(|(_, live, version, persisted)| (*live, *version, persisted))
+    }
+
+    /// Check that the narrow integer terms in legacy v2 files already
+    /// satisfy the current mapping. Only reopened v2 segments need inspection.
+    pub fn v2_integer_terms_in_range(&self, field: &str, kind: crate::mapping::FieldType) -> bool {
+        use crate::mapping::{coerce_integer, CoercedInteger};
+
+        self.entries.iter().all(|(segment, _, version, _)| {
+            *version != SEGMENT_FORMAT_VERSION_V2
+                || segment.upgrade().is_some_and(|segment| {
+                    segment
+                        .terms
+                        .terms(field)
+                        .all(|term| matches!(coerce_integer(kind, &term), CoercedInteger::Value(_)))
+                })
+        })
     }
 
     /// Number of segments this cache tracks (diagnostics / tests).
@@ -294,12 +312,17 @@ fn write_synced(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
 fn encode_segment(
     segment: &Segment,
     live_docs: &LiveDocsBitset,
+    version: u32,
     out: &mut FramedWriter,
 ) -> Result<()> {
     out.put_u32(segment.doc_base)?;
     out.put_u32(segment.doc_count)?;
     out.put_u64s(&live_docs.bits)?;
     out.put_u64(live_docs.count as u64)?;
+    if version >= SEGMENT_FORMAT_VERSION {
+        let newly_dead = segment.live_docs.count() - live_docs.count();
+        out.put_u32(segment.unpurged_dead + newly_dead as u32)?;
+    }
 
     out.put_u64(segment.field_stats.len() as u64)?;
     for (name, stats) in &segment.field_stats {
@@ -351,28 +374,19 @@ fn reopened_doc_len_column(bytes: Vec<u8>) -> Vec<u8> {
     }
 }
 
-/// Decode one segment; the returned flag is `false` for a legacy
-/// (version-1) file, whose dictionary may lack the synthesized `""`
-/// keyword term. Layouts are identical across versions (see
-/// [`SEGMENT_FORMAT_VERSION`]), so only the framing version differs.
-fn decode_segment(dir: &Path, persisted: &PersistedSegment) -> Result<(Segment, bool)> {
-    let (mut input, complete) =
+/// Decode a segment and return the version of its framed file.
+fn decode_segment(dir: &Path, persisted: &PersistedSegment) -> Result<(Segment, u32)> {
+    let (mut input, version) =
         match open_framed_file(dir, &persisted.meta, SEGMENT_KIND, SEGMENT_FORMAT_VERSION) {
-            Ok(input) => (input, true),
             Err(PersistError::VersionMismatch { found, .. })
-                if found == SEGMENT_FORMAT_VERSION_V1 =>
+                if matches!(found, SEGMENT_FORMAT_VERSION_V1 | SEGMENT_FORMAT_VERSION_V2) =>
             {
                 (
-                    open_framed_file(
-                        dir,
-                        &persisted.meta,
-                        SEGMENT_KIND,
-                        SEGMENT_FORMAT_VERSION_V1,
-                    )?,
-                    false,
+                    open_framed_file(dir, &persisted.meta, SEGMENT_KIND, found)?,
+                    found,
                 )
             }
-            other => (other?, true),
+            result => (result?, SEGMENT_FORMAT_VERSION),
         };
     let doc_base = input.get_u32()?;
     let doc_count = input.get_u32()?;
@@ -384,6 +398,11 @@ fn decode_segment(dir: &Path, persisted: &PersistedSegment) -> Result<(Segment, 
         return Err(input.corrupt("live-docs bitset popcount disagrees with its count"));
     }
     let live_docs = LiveDocsBitset { bits, count };
+    let unpurged_dead = if version >= SEGMENT_FORMAT_VERSION {
+        input.get_u32()?
+    } else {
+        0
+    };
 
     let stats_count = input.get_count(8)?;
     let mut field_stats = BTreeMap::new();
@@ -470,11 +489,12 @@ fn decode_segment(dir: &Path, persisted: &PersistedSegment) -> Result<(Segment, 
             field_stats,
             subfield_values,
             live_docs,
+            unpurged_dead,
             doc_base,
             doc_count,
             subfield_segment,
         },
-        complete,
+        version,
     ))
 }
 
@@ -491,6 +511,27 @@ pub fn write_legacy_segment_for_test(
     file_id: u64,
     mapping: &crate::mapping::IndexMapping,
     docs: &[(u32, Vec<(String, String)>)],
+) -> Result<PersistedSegment> {
+    write_legacy_segment_fixture(dir, file_id, mapping, docs, SEGMENT_FORMAT_VERSION_V1)
+}
+
+/// Like the v1 fixture, but preserves synthesized empty keyword postings.
+#[doc(hidden)]
+pub fn write_v2_segment_for_test(
+    dir: &Path,
+    file_id: u64,
+    mapping: &crate::mapping::IndexMapping,
+    docs: &[(u32, Vec<(String, String)>)],
+) -> Result<PersistedSegment> {
+    write_legacy_segment_fixture(dir, file_id, mapping, docs, SEGMENT_FORMAT_VERSION_V2)
+}
+
+fn write_legacy_segment_fixture(
+    dir: &Path,
+    file_id: u64,
+    mapping: &crate::mapping::IndexMapping,
+    docs: &[(u32, Vec<(String, String)>)],
+    version: u32,
 ) -> Result<PersistedSegment> {
     use super::generation::{seal_generation, FrozenGeneration, SlotBuilder};
 
@@ -514,7 +555,9 @@ pub fn write_legacy_segment_for_test(
     for (doc_id, fields) in docs {
         let mut document = analyze_document(fields, mapping)
             .map_err(|error| corrupt(format!("legacy fixture doc {doc_id}: {error}")))?;
-        document.empty_keyword_values.clear();
+        if version == SEGMENT_FORMAT_VERSION_V1 {
+            document.empty_keyword_values.clear();
+        }
         analyzed.push((*doc_id, document));
     }
     let mut slot = SlotBuilder::new();
@@ -541,8 +584,8 @@ pub fn write_legacy_segment_for_test(
         dir,
         &format!("seg-{file_id:08}.seg"),
         SEGMENT_KIND,
-        SEGMENT_FORMAT_VERSION_V1,
-        |out| encode_segment(&segment, &segment.live_docs, out),
+        version,
+        |out| encode_segment(&segment, &segment.live_docs, version, out),
     )?;
     Ok(PersistedSegment {
         meta,
@@ -630,7 +673,9 @@ impl DocumentIndex {
             let live_docs = self.live_docs_to_persist(segment, bounds[at]);
             let live = live_docs.count();
             let known = cache.lookup(segment).filter(|_| !dirty.contains(&at));
-            let unchanged = known.is_some_and(|(known, _)| known == live);
+            let unchanged = known.is_some_and(|(known, version, _)| {
+                known == live && version == SEGMENT_FORMAT_VERSION
+            });
             to_write.push((segment, live_docs, live, known, *next_file_id));
             // Taken whatever happens to the files: a name is never used twice.
             *next_file_id += u64::from(!unchanged);
@@ -639,11 +684,13 @@ impl DocumentIndex {
             .into_par_iter()
             .with_max_len(1)
             .map(|(segment, live_docs, live, known, id)| {
-                if let Some((_, persisted)) = known.filter(|(known, _)| *known == live) {
+                if let Some((_, _, persisted)) = known.filter(|(known, version, _)| {
+                    *known == live && *version == SEGMENT_FORMAT_VERSION
+                }) {
                     return Ok((live, persisted.clone()));
                 }
                 let (postings, subfields) = match known {
-                    Some((_, persisted)) => {
+                    Some((_, _, persisted)) => {
                         (persisted.postings.clone(), persisted.subfields.clone())
                     }
                     None => link_data_files(dir, id, segment, synced, faults)?,
@@ -653,7 +700,7 @@ impl DocumentIndex {
                     &format!("seg-{id:08}.seg"),
                     SEGMENT_KIND,
                     SEGMENT_FORMAT_VERSION,
-                    |out| encode_segment(segment, &live_docs, out),
+                    |out| encode_segment(segment, &live_docs, SEGMENT_FORMAT_VERSION, out),
                 )?;
                 let persisted = PersistedSegment {
                     meta,
@@ -669,7 +716,12 @@ impl DocumentIndex {
                 .iter()
                 .zip(&entries)
                 .map(|(segment, (live, persisted))| {
-                    (Arc::downgrade(segment), *live, persisted.clone())
+                    (
+                        Arc::downgrade(segment),
+                        *live,
+                        SEGMENT_FORMAT_VERSION,
+                        persisted.clone(),
+                    )
                 })
                 .collect(),
         };
@@ -851,24 +903,50 @@ impl DocumentIndex {
         if segments.is_empty() {
             return Err(state.corrupt("an index manifest must list at least one segment"));
         }
-        let mut loaded: Vec<Arc<Segment>> = Vec::with_capacity(segments.len());
-        let mut cache = SegmentPersistCache::default();
-        let mut has_legacy = false;
+        let mut decoded: Vec<(Segment, u32)> = Vec::with_capacity(segments.len());
         for persisted in segments {
-            let (decoded, complete) = decode_segment(dir, persisted)?;
-            has_legacy |= !complete;
-            let segment = Arc::new(decoded);
-            if let Some(previous) = loaded.last() {
-                if segment.doc_base < previous.doc_base {
-                    return Err(PersistError::corrupt(
-                        dir.join(&persisted.meta.name),
-                        "segments are not in ascending doc_base order",
-                    ));
-                }
+            let (segment, version) = decode_segment(dir, persisted)?;
+            if decoded
+                .last()
+                .is_some_and(|(previous, _)| segment.doc_base < previous.doc_base)
+            {
+                return Err(PersistError::corrupt(
+                    dir.join(&persisted.meta.name),
+                    "segments are not in ascending doc_base order",
+                ));
             }
+            decoded.push((segment, version));
+        }
+        let next_bases: Vec<_> = decoded
+            .iter()
+            .skip(1)
+            .map(|(segment, _)| segment.doc_base)
+            .chain(std::iter::once(next_doc_id_hint))
+            .collect();
+        let mut loaded = Vec::with_capacity(segments.len());
+        let mut cache = SegmentPersistCache::default();
+        let mut has_v1_segments = false;
+        let mut has_v2_segments = false;
+        for (((mut segment, version), next_base), persisted) in
+            decoded.into_iter().zip(next_bases).zip(segments)
+        {
+            let span = segment.doc_span(next_base);
+            let missing = (span as usize).saturating_sub(segment.live_docs.count()) as u32;
+            if version < SEGMENT_FORMAT_VERSION {
+                segment.unpurged_dead = missing;
+            } else if segment.unpurged_dead > missing {
+                return Err(PersistError::corrupt(
+                    dir.join(&persisted.meta.name),
+                    "unpurged dead count exceeds the holes in the segment",
+                ));
+            }
+            has_v1_segments |= version == SEGMENT_FORMAT_VERSION_V1;
+            has_v2_segments |= version == SEGMENT_FORMAT_VERSION_V2;
+            let segment = Arc::new(segment);
             cache.entries.push((
                 Arc::downgrade(&segment),
                 segment.live_docs.count(),
+                version,
                 persisted.clone(),
             ));
             loaded.push(segment);
@@ -883,7 +961,8 @@ impl DocumentIndex {
             prefix_postings: prefix_postings.into(),
             prefix_disk,
             next_doc_id_hint,
-            has_legacy_segments: has_legacy,
+            has_v1_segments,
+            has_v2_segments,
             ..DocumentIndex::default()
         };
         index.recompute_has_tombstones();
@@ -2343,6 +2422,8 @@ mod tests {
 
         // Tombstone against the cached (already-persisted) segment.
         index.tombstone_docs(&[victim]);
+        assert_eq!(index.deleted_docs(), 1);
+        assert!(index.has_unpurged_dead());
         assert!(index.has_pending_tombstones());
         assert!(index.has_tombstones());
         assert!(!index.is_live(victim));
@@ -2366,6 +2447,8 @@ mod tests {
         );
 
         let (reopened, _) = reopen(&dir, &second_segments).expect("reopen folded index");
+        assert_eq!(reopened.deleted_docs(), 1);
+        assert!(reopened.has_unpurged_dead());
         assert!(reopened.has_tombstones());
         assert!(!reopened.is_live(victim));
         assert!(reopened.is_live(survivor));
@@ -2373,5 +2456,56 @@ mod tests {
         assert!(!reopened.live_docs().contains(&victim));
         assert!(reopened.live_docs().contains(&survivor));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unpurged_dead_legacy_span_uses_the_next_doc_id() {
+        let dir = scratch("v2-dead");
+        let mut index = DocumentIndex::default();
+        index.next_doc_id_hint = 1000;
+        let segment = index.segment_mut();
+        for id in 0..950 {
+            segment.live_docs.insert(id);
+        }
+        let legacy_meta = write_framed_file(
+            &dir,
+            "v2.seg",
+            SEGMENT_KIND,
+            SEGMENT_FORMAT_VERSION_V2,
+            |out| encode_segment(segment, &segment.live_docs, SEGMENT_FORMAT_VERSION_V2, out),
+        )
+        .unwrap();
+        atomic_replace_framed(&dir, "STATE", STATE_KIND, 1, |out| {
+            index.encode_index_state(out)
+        })
+        .unwrap();
+        let persisted = PersistedSegment {
+            meta: legacy_meta,
+            postings: None,
+            subfields: None,
+        };
+        let (mut reopened, _) = reopen(&dir, &[persisted]).unwrap();
+        assert_eq!(reopened.live_doc_count(), 950);
+        assert_eq!(reopened.deleted_docs(), 50);
+        assert!(reopened.has_v2_segments());
+        assert!(reopened.has_tombstones());
+        assert!(reopened.has_unpurged_dead());
+        assert!(!reopened.is_live(999));
+        reopened.clear();
+        assert_eq!(reopened.deleted_docs(), 0);
+        assert!(!reopened.has_tombstones());
+        assert!(!reopened.has_unpurged_dead());
+    }
+
+    #[test]
+    fn unpurged_dead_v3_refuses_a_count_greater_than_the_holes() {
+        let dir = scratch("v3-dead-corrupt");
+        let mut index = DocumentIndex::default();
+        index.segment_mut().unpurged_dead = 1;
+        let mut next = 1;
+        let (segments, _) = persist(&index, &dir, &SegmentPersistCache::default(), &mut next);
+        let error = reopen(&dir, &segments).unwrap_err();
+        assert!(error.to_string().contains(&segments[0].meta.name));
+        assert!(error.to_string().contains("unpurged dead count"));
     }
 }

@@ -103,9 +103,7 @@ impl MergePlan {
             true => Err(MergeError::Cancelled),
             false => Ok(()),
         };
-        let purged = run
-            .iter()
-            .any(|segment| segment.live_docs.count() < segment.doc_count as usize)
+        let purged = run.iter().any(|segment| segment.unpurged_dead > 0)
             || self.pending.any_in_range(doc_base, doc_end);
         let live_docs = merge_live_docs(run, doc_base, &self.pending)?;
         let dictionaries: Vec<&TermDictionary> = run.iter().map(|segment| &segment.terms).collect();
@@ -136,6 +134,7 @@ impl MergePlan {
                 field_stats,
                 subfield_values,
                 live_docs,
+                unpurged_dead: 0,
                 doc_base,
                 doc_count: doc_end - doc_base,
                 subfield_segment,
@@ -153,15 +152,15 @@ impl MergedRun {
     /// Clear the documents of the run that died since the plan.
     fn carry_deaths(&mut self, plan: &MergePlan, run: &[Arc<Segment>], pending: &LiveDocsBitset) {
         let base = plan.doc_base;
-        let live_docs = &mut self.segment.live_docs;
+        let segment = &mut self.segment;
         for_each_cleared(pending, &plan.pending, base..plan.doc_end, |doc_id| {
-            live_docs.remove(doc_id - base);
+            segment.remove_live_document(doc_id - base);
         });
         for (now, before) in run.iter().zip(&plan.run) {
             if !Arc::ptr_eq(now, before) {
                 let covered = 0..now.doc_count;
                 for_each_cleared(&before.live_docs, &now.live_docs, covered, |local| {
-                    live_docs.remove(now.doc_base - base + local);
+                    segment.remove_live_document(now.doc_base - base + local);
                 });
             }
         }
@@ -269,8 +268,7 @@ impl DocumentIndex {
         let sealed = self.segments.len().saturating_sub(1);
         let holds_dead = |segment: &Arc<Segment>| {
             let end = segment.doc_base + segment.doc_count;
-            segment.live_docs.count() < segment.doc_count as usize
-                || self.pending_tombstones.any_in_range(segment.doc_base, end)
+            segment.unpurged_dead > 0 || self.pending_tombstones.any_in_range(segment.doc_base, end)
         };
         self.segments[..sealed]
             .iter()
@@ -315,7 +313,6 @@ impl DocumentIndex {
         if merged.purged {
             self.tombstone_epoch = self.tombstone_epoch.wrapping_add(1);
         }
-        self.recompute_has_tombstones();
         Some(ReplacedRun {
             purged: merged.purged,
             _segments: segments,
@@ -326,15 +323,14 @@ impl DocumentIndex {
     /// The tombstones of merged ranges are now in the segment bits.
     pub(super) fn clear_merged_tombstones(&mut self, ranges: &[(u32, u32)]) {
         let holds = |&(lo, hi): &(u32, u32)| self.pending_tombstones.any_in_range(lo, hi);
-        if !ranges.iter().any(holds) {
-            return;
-        }
-        let pending = Arc::make_mut(&mut self.pending_tombstones);
-        for &(lo, hi) in ranges {
-            pending.clear_range(lo, hi);
+        if ranges.iter().any(holds) {
+            let pending = Arc::make_mut(&mut self.pending_tombstones);
+            for &(lo, hi) in ranges {
+                pending.clear_range(lo, hi);
+            }
+            self.tombstone_epoch = self.tombstone_epoch.wrapping_add(1);
         }
         self.recompute_has_tombstones();
-        self.tombstone_epoch = self.tombstone_epoch.wrapping_add(1);
     }
 
     /// Whether `plan` still describes this index.

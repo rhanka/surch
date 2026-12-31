@@ -32,6 +32,70 @@ const DOCS: &str = "docs";
 const WORDS: [&str; 6] = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"];
 const TAGS: [&str; 4] = ["red", "green", "blue", "grey"];
 
+#[test]
+fn legacy_integer_segments_migrate_or_upgrade_before_serving() {
+    for (value, raw, old_type, expected_term, migrates) in [
+        (json!(87), "87", FieldType::Integer, "87", false),
+        (json!(87.0), "87.0", FieldType::Double, "87", true),
+        (json!(40000), "40000", FieldType::Integer, "40000", true),
+    ] {
+        let root = crate::test_scratch::Scratch::new("integer-v2");
+        let dir = root
+            .join("indices")
+            .join(crate::persist::encode_index_dir_name(DOCS));
+        let mapping_with = |kind| {
+            let mut mapping = IndexMapping::new();
+            mapping.set_field_mapping("age", FieldMapping::new(kind, None));
+            mapping
+        };
+        let old_mapping = mapping_with(old_type);
+        {
+            let app = AppState::open_with_data_dir(&root).unwrap();
+            app.create_index(DOCS, Some(old_mapping.clone()), json!({}), BTreeMap::new());
+            app.apply_document_writes(vec![index_op("age", json!({"age": value}))]);
+            app.refresh_index(DOCS).unwrap();
+        }
+        let (_, mut index) = InMemoryIndex::open_persisted(&dir, true).unwrap();
+        index.mapping = Arc::new(mapping_with(FieldType::Short));
+        index.persist_opened(DOCS).unwrap();
+        drop(index);
+
+        let mut legacy = IndexManifest::read(&dir).unwrap();
+        legacy.segments[0] = surch_index::document_index::write_v2_segment_for_test(
+            &dir,
+            legacy.next_file_id,
+            &old_mapping,
+            &[(0, vec![("age".to_owned(), raw.to_owned())])],
+        )
+        .unwrap();
+        legacy.next_file_id += 1;
+        legacy.write(&dir).unwrap();
+        if migrates {
+            let error = InMemoryIndex::open_persisted_with_integer_migration_limit(&dir, true, 0)
+                .err()
+                .expect("legacy terms require migration");
+            assert!(error.to_string().contains("field [age]"));
+            assert_eq!(
+                IndexManifest::read(&dir).unwrap().generation,
+                legacy.generation
+            );
+        }
+        let (_, mut opened) = InMemoryIndex::open_persisted(&dir, true).unwrap();
+        let manifest = IndexManifest::read(&dir).unwrap();
+        assert_eq!(manifest.generation, legacy.generation + u64::from(migrates));
+        assert_eq!(opened.index.term_doc_ids("age", expected_term), vec![0]);
+        if !migrates {
+            opened.persist_opened(DOCS).unwrap();
+            let current = IndexManifest::read(&dir).unwrap();
+            assert_ne!(legacy.segments[0].meta.name, current.segments[0].meta.name);
+            assert_eq!(legacy.segments[0].postings, current.segments[0].postings);
+            assert_eq!(legacy.segments[0].subfields, current.segments[0].subfields);
+            let (_, reopened) = InMemoryIndex::open_persisted(&dir, true).unwrap();
+            assert!(!reopened.index.has_v2_segments());
+        }
+    }
+}
+
 struct Rng(u64);
 
 impl Rng {
