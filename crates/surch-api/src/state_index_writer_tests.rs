@@ -72,8 +72,7 @@ fn legacy_integer_segments_migrate_or_upgrade_before_serving() {
         legacy.write(&dir).unwrap();
         if migrates {
             let error = InMemoryIndex::open_persisted_with_integer_migration_limit(&dir, true, 0)
-                .err()
-                .expect("legacy terms require migration");
+                .expect_err("legacy terms require migration");
             assert!(error.to_string().contains("field [age]"));
             assert_eq!(
                 IndexManifest::read(&dir).unwrap().generation,
