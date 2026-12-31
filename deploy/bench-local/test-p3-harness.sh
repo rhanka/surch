@@ -560,8 +560,8 @@ matrix_repetition_upper cost0-repetition p3-cost-pairs bool_size0 bool took p95 
 
 # Intégrité, compaction et récupérations : les valeurs restent sur trois runs distincts.
 integrity_ok="$TMP_DIR/integrity-ok"; integrity_equal="$TMP_DIR/integrity-equality"; integrity_bad="$TMP_DIR/integrity-bad"; copy_fixture "$integrity_ok"; set_status_value "$integrity_ok" C integrity 17825791; run_gate "$integrity_ok" 'PASS P3' 0; copy_fixture "$integrity_equal"; set_status_value "$integrity_equal" C integrity 17825792; run_gate "$integrity_equal" 'PASS P3' 0; copy_fixture "$integrity_bad"; set_status_value "$integrity_bad" C integrity 17825793; run_gate "$integrity_bad" 'ÉCHEC P3' 1
-technical_equal="$TMP_DIR/integrity-technical-equality"; copy_fixture "$technical_equal"; set_status_value "$technical_equal" C integrity 33554432; run_gate "$technical_equal" 'ÉCHEC P3' 1
-technical="$TMP_DIR/integrity-technical-invalid"; copy_fixture "$technical"; set_status_value "$technical" C integrity 33554433; run_gate "$technical" 'INVALIDE P3' 1
+technical_equal="$TMP_DIR/integrity-technical-equality"; copy_fixture "$technical_equal"; set_status_value "$technical_equal" C integrity 134217728; run_gate "$technical_equal" 'ÉCHEC P3' 1
+technical="$TMP_DIR/integrity-technical-invalid"; copy_fixture "$technical"; set_status_value "$technical" C integrity 134217729; run_gate "$technical" 'INVALIDE P3' 1
 compaction_ok="$TMP_DIR/compaction-ok"; compaction_equal="$TMP_DIR/compaction-equality"; compaction_bad="$TMP_DIR/compaction-bad"; copy_fixture "$compaction_ok"; set_telemetry_value "$compaction_ok" C metrics.index.postings_directory_bytes 9.9; run_gate "$compaction_ok" 'PASS P3' 0; copy_fixture "$compaction_equal"; set_telemetry_value "$compaction_equal" C metrics.index.postings_directory_bytes 10; run_gate "$compaction_equal" 'PASS P3' 0; copy_fixture "$compaction_bad"; set_telemetry_value "$compaction_bad" C metrics.index.postings_directory_bytes 10.1; run_gate "$compaction_bad" 'ÉCHEC P3' 1
 for kind in rss anon file; do
   ok="$TMP_DIR/recovery-$kind-ok"; equal="$TMP_DIR/recovery-$kind-equality"; bad="$TMP_DIR/recovery-$kind-bad"; copy_fixture "$ok"; copy_fixture "$equal"; copy_fixture "$bad"
@@ -647,10 +647,10 @@ set_ratio "$replay" p3-primary-pairs match_control match took p95 0.94
 run_gate "$replay" 'REJOUER P3' 1
 checks_at_boundary "$replay" '["témoin fixed match : comparabilité >= 0.95","témoin match autonome : comparabilité >= 0.95"]'
 
-# Le plafond logiciel de 32 Mio reste une invalidité technique distincte de
+# Le plafond logiciel de 128 Mio reste une invalidité technique distincte de
 # l échec de cible 17 Mio testé dans la matrice rouge.
 technical="$TMP_DIR/integrite-technique-invalide"; copy_fixture "$technical"
-set_status_value "$technical" C integrity 33554433
+set_status_value "$technical" C integrity 134217729
 run_gate "$technical" 'INVALIDE P3' 1
 
 # Le gain historique est distinct du verdict produit: une perte reste visible

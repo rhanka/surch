@@ -173,7 +173,7 @@ P2_REQUIRED_SEGMENTS="${P2_REQUIRED_SEGMENTS:-12}"
 P2_SEGMENT_GATE="${P2_SEGMENT_GATE:-exact}" # exact (full) ou minimum (smoke)
 P2_CPU_STEAL_MAX_PERCENT="${P2_CPU_STEAL_MAX_PERCENT:-1}"
 P2_REQUIRE_P3_INTEGRITY="${P2_REQUIRE_P3_INTEGRITY:-1}"
-P2_INTEGRITY_MAX_BYTES=$((32 * 1024 * 1024))
+P2_INTEGRITY_MAX_BYTES=$((128 * 1024 * 1024))
 P2_EXECUTION_ID="${P2_EXECUTION_ID:-}"
 P2_ASCIIFOLD_AWK="${P2_ASCIIFOLD_AWK:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/p2-asciifold.awk}"
 # v4 : les ensembles NOM sont maintenant identifiés par le terme réellement
