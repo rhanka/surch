@@ -347,16 +347,19 @@ pub(crate) enum ForceMergeMode {
 
 impl AppState {
     /// Run every merge `scope` asks for, on this thread. Stops early when a
-    /// commit holds or interrupts the lane. The caller holds no lock.
+    /// commit holds or interrupts the lane. A successful merge resets the
+    /// caller's consecutive interruption count. The caller holds no lock.
     fn run_merges(
         &self,
         index: &str,
         writer: &Arc<IndexWriter>,
         scope: MergeScope,
+        interruptions: &mut u32,
     ) -> Result<bool, RefreshError> {
         let all = scope == MergeScope::All;
         while let Some(turn) = writer.merges.turn(all) {
             if all && self.merge_prefixes(index, writer) {
+                *interruptions = 0;
                 continue;
             }
             if turn.0.cancel_flag().load(Ordering::Relaxed) {
@@ -376,8 +379,10 @@ impl AppState {
                 }
                 return Ok(true);
             };
-            if let Merged::Cancelled = self.run_merge(index, writer, plan, &turn)? {
-                return Ok(false);
+            match self.run_merge(index, writer, plan, &turn)? {
+                Merged::Done => *interruptions = 0,
+                Merged::Refused => {}
+                Merged::Cancelled => return Ok(false),
             }
         }
         if !all && writer.merges.large_end().is_some() {
@@ -607,10 +612,13 @@ impl AppState {
         index: &str,
         writer: &Arc<IndexWriter>,
     ) -> Result<(), RefreshError> {
+        let mut interruptions = 0;
         if writer.publishes_inline() {
-            return self.run_merges(index, writer, MergeScope::All).map(|_| ());
+            return self
+                .run_merges(index, writer, MergeScope::All, &mut interruptions)
+                .map(|_| ());
         }
-        let settled = self.run_merges(index, writer, MergeScope::Small);
+        let settled = self.run_merges(index, writer, MergeScope::Small, &mut interruptions);
         self.start_merges(index, writer);
         settled.map(|_| ())
     }
@@ -694,7 +702,7 @@ impl AppState {
         };
         let mut interruptions = 0;
         if mode == ForceMergeMode::Policy {
-            while !self.run_merges(index, &writer, MergeScope::All)? {
+            while !self.run_merges(index, &writer, MergeScope::All, &mut interruptions)? {
                 wait_for_forcemerge_retry(&writer.merges, &mut interruptions)?;
             }
             return Ok(());
