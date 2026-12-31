@@ -5763,10 +5763,14 @@ impl<'a> FieldValueView<'a> {
 /// bucket keys, while numerical readers treat them as missing.
 fn integer_read_value(raw: &Value, kind: FieldType, keep_refused: bool) -> Option<Value> {
     if let Value::Array(items) = raw {
-        let kept: Vec<_> = items
-            .iter()
-            .filter_map(|item| integer_read_value(item, kind, keep_refused))
-            .collect();
+        let mut kept = Vec::new();
+        for item in items {
+            match integer_read_value(item, kind, keep_refused) {
+                Some(Value::Array(items)) => kept.extend(items),
+                Some(value) => kept.push(value),
+                None => {}
+            }
+        }
         return (!kept.is_empty()).then_some(Value::Array(kept));
     }
     match crate::state::doc_values::coerce_integer_value(kind, raw) {
@@ -17828,6 +17832,11 @@ fn compare_clause_values(left: &Value, right: &Value, clause: &SortClause) -> st
     if is_date_target(clause) {
         if let (Some(a), Some(b)) = (numeric_date_key(left), numeric_date_key(right)) {
             return a.cmp(&b);
+        }
+    }
+    if clause.numeric_type.as_deref() != Some("double") {
+        if let (Some(left), Some(right)) = (left.as_i64(), right.as_i64()) {
+            return left.cmp(&right);
         }
     }
     compare_values(left, right)

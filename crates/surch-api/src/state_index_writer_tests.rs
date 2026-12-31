@@ -1133,6 +1133,41 @@ fn pause_merge(app: AppState, at: PausePoint) -> (AppState, Pause) {
 
 const MERGES_END: Duration = Duration::from_secs(30);
 
+#[test]
+fn forcemerge_lanes_drain_small_work_and_retry_a_cancelled_build() {
+    let (app, pause) = paused_app(PausePoint::MergeBuild);
+    app.set_merge_fanin_override(DOCS, 0);
+    app.set_merge_floor_docs_override(DOCS, 0);
+    for id in ["over", "gone"] {
+        app.apply_document_writes(vec![old_version(id)]);
+        publish_only(&app);
+    }
+    assert_eq!(segments(&app), 2);
+    let writer = app.writer_of(DOCS).unwrap();
+    let small_turn = writer.small_merges.turn(true).unwrap();
+    let background = {
+        let app = app.clone();
+        std::thread::spawn(move || app.force_merge(DOCS, ForceMergeMode::OneSegment))
+    };
+    let deadline = Instant::now() + MERGES_END;
+    while writer.merges.is_idle() && Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    let reached_early = pause.reached.try_recv().is_ok();
+    drop(small_turn);
+    if !reached_early {
+        pause.reached.recv_timeout(MERGES_END).unwrap();
+    }
+    writer.merges.cancel();
+    pause.resume.send(()).unwrap();
+    background.join().unwrap().unwrap();
+    assert!(
+        !reached_early,
+        "the full build must wait for the small lane"
+    );
+    assert_eq!(segments(&app), 1);
+}
+
 /// T-pause (d): the old versions are in the segments being merged. They die
 /// before the merge is built, or before it is installed.
 #[test]

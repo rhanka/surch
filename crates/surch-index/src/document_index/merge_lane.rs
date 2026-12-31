@@ -439,3 +439,50 @@ impl DocumentIndex {
         waiting >= 4 * fanin
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unpurged_dead_counts_only_new_deaths_when_installing_a_merge() {
+        let mapping = crate::mapping::IndexMapping::from_properties_value(&serde_json::json!({
+            "name": {"type": "keyword"}
+        }))
+        .unwrap();
+        let mut index = DocumentIndex::new();
+        for id in 0..4 {
+            index
+                .add_document_with_mapping(
+                    id,
+                    vec![("name".to_owned(), "alpha".to_owned())],
+                    &mapping,
+                )
+                .unwrap();
+        }
+        index.materialize_terms_and_finalize_postings().unwrap();
+        index.seal_legacy_active_segment();
+        assert!(index.plan_forcemerge().unwrap().is_none());
+        index.tombstone_docs(&[0]);
+        let plan = index.plan_forcemerge().unwrap().unwrap();
+        let cancel = AtomicBool::new(false);
+        let built = plan.build(&cancel).unwrap();
+        index.tombstone_docs(&[1]);
+        index.fold_pending_tombstones();
+        index.tombstone_docs(&[2]);
+        assert_eq!(index.deleted_docs(), 3);
+        index.install_merge(plan, built).unwrap();
+        assert_eq!(index.deleted_docs(), 2);
+        assert!(index.has_unpurged_dead());
+        assert_eq!(index.term_doc_ids("name", "alpha"), vec![3]);
+
+        let plan = index.plan_expunge(0).unwrap().unwrap();
+        let built = plan.build(&cancel).unwrap();
+        index.install_merge(plan, built).unwrap();
+        assert!(index.has_tombstones());
+        assert!(!index.has_unpurged_dead());
+        assert_eq!(index.deleted_docs(), 0);
+        assert_eq!(index.term_doc_ids("name", "alpha"), vec![3]);
+        assert!(index.plan_expunge(0).unwrap().is_none());
+    }
+}

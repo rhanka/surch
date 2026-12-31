@@ -824,6 +824,137 @@ async fn integer_fields_coerce_like_elasticsearch() {
 }
 
 #[tokio::test]
+async fn integer_readers_and_write_counter_distinguish_absent_and_refused_values() {
+    let router = crate::app_router();
+    let mapping = json!({"mappings":{"properties":{
+        "age": {"type": "short", "fields": {"raw": {"type": "keyword"}}},
+        "single": {"type": "float"}, "double": {"type": "double"}, "keyword": {"type": "keyword"},
+        "case": {"type": "keyword"}
+    }}});
+    let created = send(&router, Method::PUT, "/int-readers", mapping.to_string()).await;
+    assert_eq!(created["acknowledged"], true);
+    let scrape_refusals = || async {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/_prometheus_metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        let line = body
+            .lines()
+            .find(|line| {
+                line.starts_with("surch_integer_values_refused_total{")
+                    && line.contains("index=\"int-readers\"")
+                    && line.contains("field=\"age\"")
+            })
+            .expect("counter registered on first write");
+        line.split_whitespace()
+            .last()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    };
+    let response = send(
+        &router,
+        Method::PUT,
+        "/int-readers/_doc/scalar",
+        json!({
+            "age": 87.0, "single": 87.0, "double": 87.0, "keyword": "87.0", "case": "scalar"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(response["result"], "created");
+    assert_eq!(scrape_refusals().await, 0);
+    let bulk = concat!(
+        "{\"index\":{\"_id\":\"absent\"}}\n{\"age\":[\"\",null]}\n",
+        "{\"index\":{\"_id\":\"array\"}}\n{\"age\":[87.0,[88.0,\"abc\",\"\"]],\"case\":\"array\"}\n",
+        "{\"index\":{\"_id\":\"white\"}}\n{\"age\":\"   \",\"case\":\"white\"}\n",
+        "{\"index\":{\"_id\":\"refused\"}}\n{\"age\":\"NaN\",\"case\":\"refused\"}\n",
+        "{\"create\":{\"_id\":\"scalar\"}}\n{\"age\":40000}\n",
+    );
+    let result = send(&router, Method::POST, "/int-readers/_bulk", bulk.to_owned()).await;
+    assert_eq!(result["items"][4]["create"]["status"], 409);
+    assert_eq!(scrape_refusals().await, 3);
+    for (query, total) in [
+        (json!({"exists": {"field": "age"}}), 4),
+        (json!({"terms": {"age": ["87.0"]}}), 2),
+        (json!({"term": {"age": "   "}}), 0),
+    ] {
+        let response = send(
+            &router,
+            Method::POST,
+            "/int-readers/_count",
+            json!({"query": query}).to_string(),
+        )
+        .await;
+        assert_eq!(response["count"], total, "{query}: {response}");
+    }
+    let response = send(
+        &router,
+        Method::POST,
+        "/int-readers/_search",
+        json!({
+            "sort":[{"age":{"order":"desc","missing":87.0}}],
+            "aggs": {"values":{"terms":{"field":"age"}}}
+        })
+        .to_string(),
+    )
+    .await;
+    let hits = response["hits"]["hits"].as_array().unwrap();
+    assert_eq!(hits[0]["_id"], "array");
+    assert_eq!(hits[0]["sort"], json!([88]));
+    for hit in &hits[1..] {
+        assert_eq!(hit["sort"], json!([87]));
+    }
+    for (id, expected) in [
+        ("array", 3.0),
+        ("white", 3.0),
+        ("refused", 3.0),
+        ("scalar", 87.0),
+    ] {
+        let response = send(
+            &router,
+            Method::POST,
+            "/int-readers/_search",
+            json!({
+                "query": {"function_score": {"query": {"term":{"case":id}},
+                    "functions": [{"field_value_factor":{"field":"age","missing":3}}], "boost_mode":"replace"}}
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(
+            response["hits"]["hits"][0]["_score"].as_f64(),
+            Some(expected),
+            "{id}: {response}"
+        );
+    }
+    for field in ["single", "double", "keyword", "age.raw"] {
+        for (term, expected) in [("87.0", if field == "age.raw" { 2 } else { 1 }), ("87", 0)] {
+            let response = send(
+                &router,
+                Method::POST,
+                "/int-readers/_search",
+                json!({"query": {"term": {field: term}}, "track_total_hits": true}).to_string(),
+            )
+            .await;
+            assert_eq!(
+                response["hits"]["total"]["value"], expected,
+                "{field}: {response}"
+            );
+        }
+    }
+    assert_eq!(scrape_refusals().await, 3);
+}
+
+#[tokio::test]
 async fn small_matched_sets_and_other_shapes_keep_the_general_path() {
     let state = build(Layout::SingleRamWithDeletes, &corpus(200), &[]).await;
     let indices = vec![INDEX.to_owned()];

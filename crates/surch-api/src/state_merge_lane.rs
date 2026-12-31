@@ -359,6 +359,9 @@ impl AppState {
             if all && self.merge_prefixes(index, writer) {
                 continue;
             }
+            if turn.0.cancel_flag().load(Ordering::Relaxed) {
+                return Ok(false);
+            }
             let planned = self.with_view(index, writer, |data| {
                 (data.index.plan_merge(scope), data.index.merge_pending())
             });

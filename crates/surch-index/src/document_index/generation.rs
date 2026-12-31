@@ -1615,8 +1615,12 @@ mod tests {
             published.has_tombstones,
             "install_sealed_segment must latch has_tombstones for intra-generation tombstones"
         );
+        assert!(published.has_unpurged_dead());
+        assert_eq!(published.deleted_docs(), 3);
         published.install_sealed_segment(&sealed1);
         published.tombstone_docs_mode(&cross_gen_dead, TombstoneMode::Published);
+        assert!(published.has_unpurged_dead());
+        assert_eq!(published.deleted_docs(), 7);
 
         assert_eq!(published.segments.len(), 2);
         assert_eq!(published.segments[0].doc_base, 0);
@@ -1755,6 +1759,8 @@ mod tests {
             inferred.has_tombstones, published.has_tombstones,
             "has_tombstones diverged"
         );
+        assert!(published.has_unpurged_dead());
+        assert_eq!(published.deleted_docs(), inferred.deleted_docs());
         assert_eq!(
             inferred.doc_ids(),
             published.doc_ids(),

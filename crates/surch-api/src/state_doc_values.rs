@@ -191,11 +191,15 @@ impl<'m> KindTracker<'m> {
 /// in a bulk batch without borrowing `InMemoryIndex::mapping`.
 pub(crate) struct OwnedKindTracker {
     fields: Vec<(String, ResolvedAnalyzer, bool, Option<i32>)>,
+    /// Integer sub-fields contribute refusal counts, but their value kinds
+    /// come from the stored projection, not the top-level kind table.
+    integer_subfields: Vec<(String, String, FieldType)>,
 }
 
 impl OwnedKindTracker {
     pub(crate) fn new(mapping: &IndexMapping) -> Self {
         let mut fields = Vec::new();
+        let mut integer_subfields = Vec::new();
         for (name, field) in mapping.fields() {
             if is_doc_value_type(field.field_type) {
                 let normalized =
@@ -210,16 +214,28 @@ impl OwnedKindTracker {
                     ignore_above,
                 ));
             }
+            for (sub_name, sub) in field.subfields() {
+                if sub.field_type.is_integer() {
+                    integer_subfields.push((
+                        format!("{name}.{sub_name}"),
+                        name.to_owned(),
+                        sub.field_type,
+                    ));
+                }
+            }
         }
-        Self { fields }
+        Self {
+            fields,
+            integer_subfields,
+        }
     }
 
     pub(crate) fn classify_values(&self, source: &Value) -> Vec<ValueClassification> {
-        if self.fields.is_empty() {
-            return Vec::new();
-        }
         let Some(object) = source.as_object() else {
-            return vec![ValueClassification::default(); self.fields.len()];
+            return vec![
+                ValueClassification::default();
+                self.fields.len() + self.integer_subfields.len()
+            ];
         };
         self.fields
             .iter()
@@ -231,6 +247,13 @@ impl OwnedKindTracker {
                     *ignore_above,
                 )
             })
+            .chain(self.integer_subfields.iter().map(|(_, parent, kind)| {
+                object
+                    .get(parent)
+                    .map_or_else(ValueClassification::default, |value| {
+                        classify_integer_value(*kind, value)
+                    })
+            }))
             .collect()
     }
 
@@ -240,16 +263,29 @@ impl OwnedKindTracker {
         values: &[ValueClassification],
         index: &str,
     ) {
-        for ((name, analyzer, _, _), value) in self.fields.iter().zip(values) {
+        let (top, sub) = values.split_at(self.fields.len());
+        for ((name, _, _, _), value) in self.fields.iter().zip(top) {
             if value.bits != 0 {
                 *dst.by_field.entry(name.clone()).or_insert(0) |= value.bits;
             }
-            if matches!(analyzer, ResolvedAnalyzer::Integer(_)) {
-                metrics::counter!(
-                    "surch_integer_values_refused_total", "index" => index.to_owned(), "field" => name.clone()
-                )
-                .increment(value.refused);
-            }
+        }
+        let integer_fields =
+            self.fields
+                .iter()
+                .zip(top)
+                .filter_map(|((name, analyzer, _, _), value)| {
+                    matches!(analyzer, ResolvedAnalyzer::Integer(_)).then_some((name, value))
+                });
+        let integer_subfields = self
+            .integer_subfields
+            .iter()
+            .zip(sub)
+            .map(|((name, _, _), value)| (name, value));
+        for (name, value) in integer_fields.chain(integer_subfields) {
+            metrics::counter!(
+                "surch_integer_values_refused_total", "index" => index.to_owned(), "field" => name.clone()
+            )
+            .increment(value.refused);
         }
     }
 }
