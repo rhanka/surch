@@ -245,6 +245,7 @@ fn both_paths(state: &AppState, body: &Value) -> (String, String, bool) {
     set_doc_values_aggs_override_for_test(Some(false));
     let reference = serialized(run_search(state, &indices, &request));
     take_doc_values_aggs_served_for_test();
+    super::take_streaming_terms_served_for_test();
     set_doc_values_aggs_override_for_test(Some(true));
     let fast = serialized(run_search(state, &indices, &request));
     set_doc_values_aggs_override_for_test(None);
@@ -759,6 +760,66 @@ async fn integer_count_scans_use_the_index_terms() {
             assert_eq!(count["count"], 1, "{query}: {count}");
             assert_eq!(search["hits"]["total"]["value"], 1, "{query}: {search}");
         }
+    }
+}
+
+#[tokio::test]
+async fn integer_fields_coerce_like_elasticsearch() {
+    let docs: Vec<_> = [
+        json!(87),
+        json!(87.0),
+        json!("87"),
+        json!("87.0"),
+        json!("087"),
+        json!("+87"),
+        json!(8.5),
+        json!(-8.5),
+        json!(-0.5),
+        json!(-0.0),
+        json!("-0"),
+        json!(""),
+        Value::Null,
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(id, age)| (id.to_string(), json!({"AGE_DECES": age})))
+    .collect();
+    let state = build(Layout::DiskMultiSegment, &docs, &[]).await;
+    let body = agg_body(
+        no_criteria(),
+        0.0,
+        json!({"age": {"terms": {"field": "AGE_DECES"}}}),
+    );
+    let (reference, fast, served) = both_paths(&state, &body);
+    assert_eq!(reference, fast);
+    assert!(served);
+    assert_eq!(super::take_streaming_terms_served_for_test(), 0);
+    let response: Value = serde_json::from_str(&fast).unwrap();
+    let buckets = response["aggregations"]["age"]["buckets"]
+        .as_array()
+        .unwrap();
+    assert_eq!(buckets.len(), 4);
+    assert_eq!(buckets[0]["key"].as_f64(), Some(87.0));
+    assert_eq!(buckets[0]["doc_count"], 6);
+    assert_eq!(buckets[1]["key"].as_f64(), Some(0.0));
+    assert_eq!(buckets[1]["doc_count"], 3);
+
+    let router = app_router_with_state(AppRouterState {
+        app: state,
+        ..Default::default()
+    });
+    for (query, expected) in [
+        (json!({"term": {"AGE_DECES": 87.0}}), 6),
+        (json!({"match": {"AGE_DECES": "87.0"}}), 6),
+        (json!({"term": {"AGE_DECES": 8.5}}), 0),
+        (json!({"exists": {"field": "AGE_DECES"}}), 11),
+    ] {
+        let body = json!({"query": query, "track_total_hits": true}).to_string();
+        let response = send(&router, Method::POST, &format!("/{INDEX}/_search"), body).await;
+        assert_eq!(
+            response["hits"]["total"]["value"], expected,
+            "{query}: {response}"
+        );
     }
 }
 

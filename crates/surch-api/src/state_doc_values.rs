@@ -14,7 +14,9 @@
 use std::collections::BTreeMap;
 
 use serde_json::Value;
-use surch_index::mapping::{exceeds_ignore_above, FieldType, IndexMapping, ResolvedAnalyzer};
+use surch_index::mapping::{
+    coerce_integer, exceeds_ignore_above, CoercedInteger, FieldType, IndexMapping, ResolvedAnalyzer,
+};
 
 /// Every value was a JSON string indexed as exactly one term equal to the
 /// value the aggregation reads (normalised for a keyword with normalizer,
@@ -179,7 +181,7 @@ impl<'m> KindTracker<'m> {
         self.fields
             .iter()
             .map(|(name, analyzer, normalized, ignore_above)| {
-                classify_field_value(object.get(*name), analyzer, *normalized, *ignore_above)
+                classify_field_value(object.get(*name), analyzer, *normalized, *ignore_above).bits
             })
             .collect()
     }
@@ -212,12 +214,12 @@ impl OwnedKindTracker {
         Self { fields }
     }
 
-    pub(crate) fn classify_bits(&self, source: &Value) -> Vec<u8> {
+    pub(crate) fn classify_values(&self, source: &Value) -> Vec<ValueClassification> {
         if self.fields.is_empty() {
             return Vec::new();
         }
         let Some(object) = source.as_object() else {
-            return vec![0; self.fields.len()];
+            return vec![ValueClassification::default(); self.fields.len()];
         };
         self.fields
             .iter()
@@ -232,16 +234,102 @@ impl OwnedKindTracker {
             .collect()
     }
 
-    pub(crate) fn merge_bits(&self, dst: &mut FieldValueKinds, bits: &[u8]) {
-        for ((name, _, _, _), &bit) in self.fields.iter().zip(bits) {
-            if bit != 0 {
-                *dst.by_field.entry(name.clone()).or_insert(0) |= bit;
+    pub(crate) fn record_write(
+        &self,
+        dst: &mut FieldValueKinds,
+        values: &[ValueClassification],
+        index: &str,
+    ) {
+        for ((name, analyzer, _, _), value) in self.fields.iter().zip(values) {
+            if value.bits != 0 {
+                *dst.by_field.entry(name.clone()).or_insert(0) |= value.bits;
+            }
+            if matches!(analyzer, ResolvedAnalyzer::Integer(_)) {
+                metrics::counter!(
+                    "surch_integer_values_refused_total", "index" => index.to_owned(), "field" => name.clone()
+                )
+                .increment(value.refused);
             }
         }
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ValueClassification {
+    bits: u8,
+    refused: u64,
+}
+
+pub(crate) fn merge_classifications(
+    dst: &mut Vec<ValueClassification>,
+    src: &[ValueClassification],
+) {
+    if dst.is_empty() {
+        dst.extend_from_slice(src);
+    } else {
+        for (all, value) in dst.iter_mut().zip(src) {
+            all.bits |= value.bits;
+            all.refused += value.refused;
+        }
+    }
+}
+
+pub(crate) fn coerce_integer_value(kind: FieldType, value: &Value) -> CoercedInteger {
+    match value {
+        Value::Null => CoercedInteger::Absent,
+        Value::String(text) => coerce_integer(kind, text),
+        Value::Number(number) => coerce_integer(kind, &number.to_string()),
+        _ => CoercedInteger::Refused,
+    }
+}
+
+fn classify_integer_value(kind: FieldType, value: &Value) -> ValueClassification {
+    if let Value::Array(values) = value {
+        return ValueClassification {
+            bits: KIND_OTHER,
+            refused: values
+                .iter()
+                .map(|item| classify_integer_value(kind, item).refused)
+                .sum(),
+        };
+    }
+    match coerce_integer_value(kind, value) {
+        CoercedInteger::Absent => ValueClassification::default(),
+        CoercedInteger::Value(value) if value.unsigned_abs() <= MAX_EXACT_INTEGER => {
+            ValueClassification {
+                bits: KIND_INTEGER,
+                refused: 0,
+            }
+        }
+        CoercedInteger::Value(_) => ValueClassification {
+            bits: KIND_OTHER,
+            refused: 0,
+        },
+        CoercedInteger::Refused => ValueClassification {
+            bits: KIND_OTHER,
+            refused: 1,
+        },
+    }
+}
+
 fn classify_field_value(
+    value: Option<&Value>,
+    analyzer: &ResolvedAnalyzer,
+    normalized: bool,
+    ignore_above: Option<i32>,
+) -> ValueClassification {
+    if let ResolvedAnalyzer::Integer(kind) = analyzer {
+        return value.map_or_else(ValueClassification::default, |value| {
+            classify_integer_value(*kind, value)
+        });
+    }
+    ValueClassification {
+        bits: classify_non_integer_value(value, analyzer, normalized, ignore_above),
+        refused: 0,
+    }
+}
+
+fn classify_non_integer_value(
     value: Option<&Value>,
     analyzer: &ResolvedAnalyzer,
     normalized: bool,
