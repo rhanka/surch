@@ -135,7 +135,7 @@ impl P2IntegrityBuilder {
     }
 
     /// Refuse avant hachage un champ qui ferait dépasser le plafond : même un
-    /// temporaire de digests ne doit pas transformer le gate de 32 Mio en
+    /// temporaire de digests ne doit pas transformer le gate de 128 Mio en
     /// simple conseil.
     fn can_publish(&self, directory_len: usize, entries_len: usize) -> bool {
         let Some(directory_pages) = p2_digest_count(directory_len) else {
@@ -1915,12 +1915,12 @@ fn persist_or_keep_term_directory(
         &encoded_entries,
         entries_digest_start,
     ) else {
-        // Le plafond de 32 Mio est une erreur d'observation P2, jamais une
+        // Le plafond de 128 Mio est une erreur d'observation P2, jamais une
         // permission de réintroduire silencieusement l'attestation exacte.
         return keep_term_directory_resident(channels, disk_enabled, p2_integrity);
     };
     let Some(field_integrity) = p2_integrity.publish(directory_integrity, entries_integrity) else {
-        // Le plafond de 32 Mio est une erreur d'observation P2, jamais une
+        // Le plafond de 128 Mio est une erreur d'observation P2, jamais une
         // permission de réintroduire silencieusement l'attestation exacte.
         return keep_term_directory_resident(channels, disk_enabled, p2_integrity);
     };

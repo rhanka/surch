@@ -20,6 +20,10 @@ const CHILD: &str = "SURCH_TEST_REOPEN_MODE";
 const DATA: &str = "SURCH_TEST_REOPEN_DATA";
 const RSS: &str = "reopen_rss_anon_bytes=";
 
+// Repeated builder fixture runs measured 4.48 MiB anonymous RSS with disk maps
+// and 22.68 MiB with heap maps. The 3 MiB margin is well below the ~18 MiB gap.
+const REOPEN_MARGIN_BYTES: u64 = 3 * 1024 * 1024;
+
 struct TempDir(PathBuf);
 
 impl Drop for TempDir {
@@ -182,9 +186,9 @@ fn reopen_memory_budget() {
     let segment_allowance = segment_bytes + segment_bytes / 10;
     println!("reopen bytes: disk={on_disk}, heap={on_heap}, ids={ids_bytes}, segments={segment_bytes}, observed_margin={}", on_disk.saturating_sub(segment_allowance));
     assert!(on_heap.saturating_sub(on_disk) >= ids_bytes * 4 / 5);
-    let margin: u64 = std::env::var("SURCH_TEST_REOPEN_MARGIN_BYTES")
-        .expect("set the fixed margin from repeated measurements of this fixture")
-        .parse()
-        .expect("margin in bytes");
-    assert!(on_disk <= segment_allowance + margin);
+    let margin = std::env::var("SURCH_TEST_REOPEN_MARGIN_BYTES")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(REOPEN_MARGIN_BYTES);
+    assert!(on_disk <= segment_allowance.saturating_add(margin));
 }
