@@ -830,6 +830,27 @@ impl DocumentIndex {
         THREAD_SEGMENT_DECODES.with(std::cell::Cell::get)
     }
 
+    /// Contiguous `[doc_base, doc_end)` bounds of every segment (diagnostics / tests).
+    #[doc(hidden)]
+    pub fn segment_doc_bounds(&self) -> Vec<(u32, u32)> {
+        self.segment_bounds()
+    }
+
+    /// Re-anchor prefix postings onto a freshly committed `META` file and
+    /// drop in-memory `frozen_prefixes` / `prefix_postings` when `prefix_file`
+    /// is `Some` on Unix. Used after legacy migration commits v3 segments.
+    pub fn reanchor_prefix_postings(
+        &mut self,
+        state: &mut FramedReader,
+        prefix_file: Option<&Path>,
+    ) -> Result<()> {
+        let reopened = Self::read_persisted_index_state(state, prefix_file)?;
+        self.prefix_postings = reopened.prefix_postings;
+        self.prefix_disk = reopened.prefix_disk;
+        self.frozen_prefixes.clear();
+        Ok(())
+    }
+
     /// Inspect only the 52-byte framed headers of `segments` (magic, kind,
     /// version, length and header hash) without decoding any segment payload.
     /// Returns `(has_v1_segments, has_v2_segments)`.
