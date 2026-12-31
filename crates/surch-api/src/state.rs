@@ -12073,24 +12073,7 @@ impl InMemoryIndex {
         // MVP L1c: `META` format 3 appends the value kinds; a format-2
         // file still opens with unknown kinds. Format 4 adds the field
         // `ignore_above`. Format 5 adds the write sequence and versions.
-        let (mut meta, meta_version) =
-            match open_framed_file(dir, &manifest.meta, META_KIND, META_FORMAT_VERSION_V6) {
-                Err(PersistError::VersionMismatch { found, .. })
-                    if matches!(
-                        found,
-                        META_FORMAT_VERSION
-                            | META_FORMAT_VERSION_V4
-                            | META_FORMAT_VERSION_V3
-                            | META_FORMAT_VERSION_V2
-                    ) =>
-                {
-                    (
-                        open_framed_file(dir, &manifest.meta, META_KIND, found)?,
-                        found,
-                    )
-                }
-                other => (other?, META_FORMAT_VERSION_V6),
-            };
+        let (mut meta, meta_version) = open_meta_framed_file(dir, &manifest.meta)?;
         let has_kinds = meta_version >= META_FORMAT_VERSION_V3;
         let mapping = get_mapping(&mut meta, meta_version)?;
         let settings = get_json(&mut meta)?;
@@ -12101,8 +12084,7 @@ impl InMemoryIndex {
         // in this meta file, read per query.
         let meta_path = dir.join(&manifest.meta.name);
         let prefix_file = prefix_disk_enabled(meta.remaining()).then_some(meta_path.as_path());
-        let (document_index, segment_cache) =
-            DocumentIndex::open_persisted_with(dir, &manifest.segments, &mut meta, prefix_file)?;
+        let mut document_index = DocumentIndex::read_persisted_index_state(&mut meta, prefix_file)?;
         let value_kinds = if has_kinds {
             let unknown = meta.get_u8()? != 0;
             let count = meta.get_u32()?;
@@ -12120,28 +12102,68 @@ impl InMemoryIndex {
         } else {
             doc_values::FieldValueKinds::unknown()
         };
-        let has_v1 = document_index.has_v1_segments();
-        let unverified_integer = if !has_v1 && document_index.has_v2_segments() {
-            legacy_integer_field(&mapping, &value_kinds, &segment_cache)
-        } else {
-            None
-        };
-        if let Some(field) = unverified_integer
-            .as_ref()
-            .filter(|_| live_count > migration_limit)
-        {
-            return Err(PersistError::corrupt(
-                &meta_path,
-                format!("index [{}] has unverified v2 integer terms in field [{field}]; rebuild the index from _source", manifest.name),
-            ));
-        }
-        let migrate = has_v1 || unverified_integer.is_some();
         let write_history = if meta_version >= META_FORMAT_VERSION {
             WriteHistory::decode(&mut meta, next_doc_id)?
         } else {
             WriteHistory::from_legacy(next_doc_id)
         };
         meta.finish()?;
+
+        // Peek only the 52-byte `.seg` headers before decoding any segment
+        // payload: when `has_v1` or metadata alone proves an unverified v2
+        // integer field, we can refuse above `migration_limit` or migrate from
+        // `_source` without ever decoding the legacy segments into RAM.
+        let (has_v1, has_v2) = DocumentIndex::peek_segment_versions(dir, &manifest.segments)?;
+        let unverified_integer_meta = if !has_v1 && has_v2 {
+            legacy_integer_field_from_metadata(&mapping, &value_kinds)
+        } else {
+            None
+        };
+        if let Some(field) = unverified_integer_meta
+            .as_ref()
+            .filter(|_| live_count > migration_limit)
+        {
+            return Err(PersistError::corrupt(
+                &meta_path,
+                format!(
+                    "index [{}] has unverified v2 integer terms in field [{field}]; \
+                     rebuild the index from _source",
+                    manifest.name
+                ),
+            ));
+        }
+        let (migrate, segment_cache) = if has_v1 || unverified_integer_meta.is_some() {
+            document_index.clear();
+            (true, SegmentPersistCache::default())
+        } else {
+            let cache = document_index.load_persisted_segments(dir, &manifest.segments)?;
+            let narrow_unverified = if has_v2 && has_narrow_integer_field(&mapping) {
+                legacy_narrow_integer_field_in_segments(&mapping, &cache)
+            } else {
+                None
+            };
+            if let Some(field) = narrow_unverified
+                .as_ref()
+                .filter(|_| live_count > migration_limit)
+            {
+                return Err(PersistError::corrupt(
+                    &meta_path,
+                    format!(
+                        "index [{}] has unverified v2 integer terms in field [{field}]; \
+                         rebuild the index from _source",
+                        manifest.name
+                    ),
+                ));
+            }
+            if narrow_unverified.is_some() {
+                // Release decoded v2 segments before `decode_id_maps_on_disk`
+                // so they never overlap the transient UID FST build.
+                document_index.clear();
+                (true, SegmentPersistCache::default())
+            } else {
+                (false, cache)
+            }
+        };
 
         let mut ids = open_framed_file(dir, &manifest.ids, IDMAP_KIND, FORMAT_VERSION)?;
         let ids_path = dir.join(&manifest.ids.name);
@@ -12264,19 +12286,38 @@ impl InMemoryIndex {
     }
 }
 
-fn legacy_integer_field(
+fn open_meta_framed_file(
+    dir: &std::path::Path,
+    file: &surch_store::persist::PersistedFile,
+) -> Result<(FramedReader, u32), PersistError> {
+    match open_framed_file(dir, file, META_KIND, META_FORMAT_VERSION_V6) {
+        Err(PersistError::VersionMismatch { found, .. })
+            if matches!(
+                found,
+                META_FORMAT_VERSION
+                    | META_FORMAT_VERSION_V4
+                    | META_FORMAT_VERSION_V3
+                    | META_FORMAT_VERSION_V2
+            ) =>
+        {
+            Ok((open_framed_file(dir, file, META_KIND, found)?, found))
+        }
+        other => Ok((other?, META_FORMAT_VERSION_V6)),
+    }
+}
+
+/// Legacy v2 integer fields already known to be unverified from `mapping` and
+/// `value_kinds` alone (no `.seg` payload decode required).
+fn legacy_integer_field_from_metadata(
     mapping: &IndexMapping,
     kinds: &doc_values::FieldValueKinds,
-    segments: &SegmentPersistCache,
 ) -> Option<String> {
     for (name, field) in mapping.fields() {
-        let kind = field.field_type;
-        if kind.is_integer()
-            && (!matches!(
+        if field.field_type.is_integer()
+            && !matches!(
                 kinds.kind(name),
                 Some(DocValueKind::Integer | DocValueKind::NoValue)
-            ) || (matches!(kind, FieldType::Byte | FieldType::Short)
-                && !segments.v2_integer_terms_in_range(name, kind)))
+            )
         {
             return Some(name.to_owned());
         }
@@ -12285,6 +12326,27 @@ fn legacy_integer_field(
             .find(|(_, sub)| sub.field_type.is_integer())
         {
             return Some(format!("{name}.{sub}"));
+        }
+    }
+    None
+}
+
+fn has_narrow_integer_field(mapping: &IndexMapping) -> bool {
+    mapping
+        .fields()
+        .any(|(_, field)| matches!(field.field_type, FieldType::Byte | FieldType::Short))
+}
+
+fn legacy_narrow_integer_field_in_segments(
+    mapping: &IndexMapping,
+    segments: &SegmentPersistCache,
+) -> Option<String> {
+    for (name, field) in mapping.fields() {
+        let kind = field.field_type;
+        if matches!(kind, FieldType::Byte | FieldType::Short)
+            && !segments.v2_integer_terms_in_range(name, kind)
+        {
+            return Some(name.to_owned());
         }
     }
     None

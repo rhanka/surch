@@ -104,6 +104,111 @@ fn legacy_integer_segments_migrate_or_upgrade_before_serving() {
     }
 }
 
+/// Build a v2 index whose `AGE_DECES` field is mapped as `short` while its
+/// `_source` and `value_kinds` hold `87.0` (unverified non-integer), then
+/// corrupt the `.seg` payload past its 52-byte framed header so any attempt to
+/// decode the segment body fails with a checksum/corrupt error.
+fn build_v2_unverified_integer_corrupt_body_fixture(
+    tag: &str,
+) -> (
+    crate::test_scratch::Scratch,
+    std::path::PathBuf,
+    IndexManifest,
+) {
+    let root = crate::test_scratch::Scratch::new(tag);
+    let dir = root
+        .join("indices")
+        .join(crate::persist::encode_index_dir_name(DOCS));
+    let mapping_with = |kind| {
+        let mut mapping = IndexMapping::new();
+        mapping.set_field_mapping("AGE_DECES", FieldMapping::new(kind, None));
+        mapping
+    };
+    let old_mapping = mapping_with(FieldType::Double);
+    {
+        let app = AppState::open_with_data_dir(&root).unwrap();
+        app.create_index(DOCS, Some(old_mapping.clone()), json!({}), BTreeMap::new());
+        app.apply_document_writes(vec![index_op("d0", json!({"AGE_DECES": 87.0}))]);
+        app.refresh_index(DOCS).unwrap();
+    }
+    let (_, mut index) = InMemoryIndex::open_persisted(&dir, true).unwrap();
+    index.mapping = Arc::new(mapping_with(FieldType::Short));
+    index.persist_opened(DOCS).unwrap();
+    drop(index);
+
+    let mut legacy = IndexManifest::read(&dir).unwrap();
+    legacy.segments[0] = surch_index::document_index::write_v2_segment_for_test(
+        &dir,
+        legacy.next_file_id,
+        &old_mapping,
+        &[(0, vec![("AGE_DECES".to_owned(), "87.0".to_owned())])],
+    )
+    .unwrap();
+    legacy.next_file_id += 1;
+    legacy.write(&dir).unwrap();
+
+    // Corrupt every payload byte after the 52-byte framed header while keeping
+    // the header (magic, kind, version=2, payload_len, expected_hash) and file
+    // length intact: peeking the header succeeds, decoding the body must fail.
+    let seg_path = dir.join(&legacy.segments[0].meta.name);
+    let mut bytes = std::fs::read(&seg_path).unwrap();
+    assert!(bytes.len() > 52, "segment file must carry a payload");
+    bytes[52..].fill(0xFF);
+    std::fs::write(&seg_path, &bytes).unwrap();
+
+    (root, dir, legacy)
+}
+
+#[test]
+fn open_refuses_v2_unverified_integer_without_decoding_segments() {
+    let (_root, dir, legacy) =
+        build_v2_unverified_integer_corrupt_body_fixture("m1-refuse-lazy-seg");
+    let before = DocumentIndex::thread_segment_decode_count();
+    let error = InMemoryIndex::open_persisted_with_integer_migration_limit(&dir, true, 0)
+        .expect_err("unverified v2 integer above limit must be refused");
+    let decoded = DocumentIndex::thread_segment_decode_count() - before;
+    assert!(
+        error
+            .to_string()
+            .contains("unverified v2 integer terms in field [AGE_DECES]"),
+        "expected unverified integer refusal, got: {error}"
+    );
+    assert_eq!(decoded, 0, "refusal must not decode any .seg payload");
+    assert_eq!(
+        IndexManifest::read(&dir).unwrap().generation,
+        legacy.generation
+    );
+}
+
+#[test]
+fn open_migrates_v2_unverified_integer_without_decoding_segments() {
+    let (_root, dir, legacy) =
+        build_v2_unverified_integer_corrupt_body_fixture("m1-migrate-lazy-seg");
+    let before = DocumentIndex::thread_segment_decode_count();
+    let (_, opened) = InMemoryIndex::open_persisted_with_integer_migration_limit(
+        &dir, true, 1_000_000,
+    )
+    .expect("v2 unverified integer under limit must migrate from _source without decoding .seg");
+    let decoded = DocumentIndex::thread_segment_decode_count() - before;
+    assert_eq!(
+        decoded, 0,
+        "migration must skip decoding legacy .seg payloads"
+    );
+    assert_eq!(opened.index.term_doc_ids("AGE_DECES", "87"), vec![0]);
+    assert!(!opened.index.has_v2_segments());
+    let migrated_manifest = IndexManifest::read(&dir).unwrap();
+    assert_eq!(migrated_manifest.generation, legacy.generation + 1);
+    drop(opened);
+
+    let (_, reopened) = InMemoryIndex::open_persisted_with_integer_migration_limit(&dir, true, 0)
+        .expect("migrated v3 index must reopen cleanly under limit 0");
+    assert_eq!(reopened.index.term_doc_ids("AGE_DECES", "87"), vec![0]);
+    assert_eq!(
+        IndexManifest::read(&dir).unwrap().generation,
+        migrated_manifest.generation
+    );
+}
+
 struct Rng(u64);
 
 impl Rng {
