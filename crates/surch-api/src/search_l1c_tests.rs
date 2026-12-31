@@ -1996,20 +1996,27 @@ async fn field_sorted_topk_orders_integer_subfields_with_missing_last() {
     assert_eq!(indexed["errors"], false, "{indexed}");
     assert!(state.has_subfield_column("integer-subfield-sort", "parent.num"));
 
-    take_field_sort_topk_served_for_test();
-    let response = send(
-        &router,
-        Method::POST,
-        "/integer-subfield-sort/_search",
-        json!({
+    // Call `run_search` on the test thread so the thread-local top-K served
+    // counter observes `run_topk_field_sort` (HTTP routes run on search
+    // executor worker threads).
+    let indices = ["integer-subfield-sort".to_owned()];
+    let request = parse_search_request(
+        &json!({
             "query": {"bool": {"must": [{"term": {"tag": "keep"}}]}},
             "sort": [{"parent.num": "asc"}],
             "size": 3
         })
         .to_string(),
     )
-    .await;
-    assert_eq!(take_field_sort_topk_served_for_test(), 1, "{response}");
+    .expect("valid");
+    set_field_sort_topk_disabled_for_test(true);
+    let reference = serialized(run_search(&state, &indices, &request));
+    set_field_sort_topk_disabled_for_test(false);
+    take_field_sort_topk_served_for_test();
+    let fast = serialized(run_search(&state, &indices, &request));
+    assert_eq!(take_field_sort_topk_served_for_test(), 1, "{fast}");
+    assert_eq!(fast, reference);
+    let response: Value = serde_json::from_str(&fast).expect("json");
     let hits = response["hits"]["hits"].as_array().unwrap();
     assert_eq!(hits.len(), 3);
     assert_eq!(hits[0]["_id"], "two");
@@ -2017,6 +2024,7 @@ async fn field_sorted_topk_orders_integer_subfields_with_missing_last() {
     assert_eq!(hits[1]["_id"], "ten");
     assert_eq!(hits[1]["sort"], json!([10]));
     assert_eq!(hits[2]["_id"], "missing");
+    assert_eq!(hits[2]["sort"], json!([i64::MAX]));
 }
 
 #[tokio::test]
