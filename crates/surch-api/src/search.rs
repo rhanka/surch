@@ -10058,30 +10058,33 @@ fn is_scoring_query(query: &SearchQuery) -> bool {
         // ES 8.6.1 `TermQueryBuilder` builds a BM25-scored Lucene `TermQuery`
         // (es-oracle run 46537078858: root `term` on `NOM.keyword` scores
         // 3.5867815).
-        // PR #29 re-review (P2-2) and PR #131 (es-oracle pass 8): root
-        // `prefix`, `range`, and `exists` are constant-score queries in ES
+        // PR #29 re-review (P2-2), PR #131 (es-oracle pass 8), and PR #133
+        // (es-oracle pass 9, RED run 53146542845): root `prefix`, `range`,
+        // `exists`, `terms`, `wildcard`, `geo_distance`, `geo_bounding_box`,
+        // and `geo_polygon` are constant-score queries in ES
         // (`ConstantScoreQuery` of their boost, 1.0 here) — their hits carry
         // `_score: 1.0` under the default score sort, `max_score` tracks it,
         // and `min_score` filters on it, matching their bool-wrapped forms.
-        // `terms` / `wildcard` / `geo_*` remain outside this list (tracked
-        // separately).
         SearchQuery::Match { .. }
         | SearchQuery::MatchPhrase { .. }
         | SearchQuery::MultiMatch { .. }
         | SearchQuery::Fuzzy { .. }
         | SearchQuery::Term { .. }
+        | SearchQuery::Terms { .. }
         | SearchQuery::SpanTerm { .. }
         | SearchQuery::SpanFirst { .. }
         | SearchQuery::Prefix { .. }
+        | SearchQuery::Wildcard { .. }
         | SearchQuery::Range { .. }
         | SearchQuery::Exists { .. }
+        | SearchQuery::GeoDistance { .. }
+        | SearchQuery::GeoBoundingBox { .. }
+        | SearchQuery::GeoPolygon { .. }
         | SearchQuery::Bool { .. } => true,
         // A filtered weight can vary even when the inner query is match_all.
         SearchQuery::FunctionScore {
             inner, functions, ..
         } => !functions.is_empty() || is_scoring_query(inner),
-        // `geo_distance` is a constant-score filter — never the scoring driver.
-        SearchQuery::GeoDistance { .. } => false,
         _ => false,
     }
 }
