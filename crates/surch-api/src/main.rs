@@ -36,6 +36,10 @@ Environment:
   SURCH_MIGRATION_FLUSH_BUDGET_BYTES
                   Per-chunk SlotBuilder byte budget during streaming legacy
                   migration (default: 67108864 = 64 MiB)
+  SURCH_MIGRATION_MERGE_MAX_DOCS
+                  Max documents per merged segment during streaming legacy
+                  migration (default: 3500000, capped by SURCH_MERGE_MAX_DOCS
+                  when lower)
   SURCH_MEMORY_LIMIT_BYTES    Process memory budget for scroll sizing (bytes)
   SURCH_SEARCH_THREADS         Search workers (default: available CPU budget)
   SURCH_SEARCH_QUEUE_CAPACITY  Waiting HTTP requests (default: 1000)

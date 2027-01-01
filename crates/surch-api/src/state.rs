@@ -4703,23 +4703,29 @@ impl InMemoryIndex {
     /// Strict streaming rebuild for the legacy-segment migration at reopen.
     /// Streams live `_source` documents in bounded `doc_id` chunks using the
     /// configured migration flush budget (`SURCH_MIGRATION_FLUSH_BUDGET_BYTES`,
-    /// default 64 MiB).
+    /// default 64 MiB) and drains bounded tiered merges
+    /// (`SURCH_MIGRATION_MERGE_MAX_DOCS`, default 3 500 000 docs, capped by
+    /// `SURCH_MERGE_MAX_DOCS` when lower).
     fn migrate_legacy_segments(&mut self) -> Result<MigrationStats, PersistError> {
         let budget = migration_flush_budget_bytes(self.index.generation_flush_budget_bytes());
-        self.migrate_legacy_segments_with_budget(budget)
+        let merge_max_docs = migration_merge_max_docs(global_merge_max_docs_from_env());
+        self.migrate_legacy_segments_with_config(budget, merge_max_docs)
     }
 
     /// Strict streaming rebuild by contiguous `doc_id` chunks bounded by
-    /// `flush_budget_bytes` on [`SlotBuilder::memory_bytes`]. Unlike
-    /// [`Self::rebuild_index`] (the tolerant mapping-change path), this one is
-    /// fail-closed and RAM-bounded: previously decoded legacy segments are
-    /// released before the scan, every chunk `[chunk_base, chunk_end)` seals
-    /// and spills `.pst`/`.sub` immediately when `disk_enabled` is set, and
-    /// any analysis, insertion, or live-count mismatch aborts with an error so
-    /// the caller refuses the open before committing a new `MANIFEST`.
-    fn migrate_legacy_segments_with_budget(
+    /// `flush_budget_bytes` on [`SlotBuilder::memory_bytes`] and bounded
+    /// tiered merges capped at `merge_max_docs` documents per merged segment.
+    /// Unlike [`Self::rebuild_index`] (the tolerant mapping-change path), this
+    /// one is fail-closed and RAM-bounded: previously decoded legacy segments
+    /// are released before the scan, every chunk `[chunk_base, chunk_end)`
+    /// seals and spills `.pst`/`.sub` immediately when `disk_enabled` is set,
+    /// eligible sealed runs are merged inline via `merge_lane` primitives, and
+    /// any analysis, insertion, merge, or live-count mismatch aborts with an
+    /// error so the caller refuses the open before committing a new `MANIFEST`.
+    fn migrate_legacy_segments_with_config(
         &mut self,
         flush_budget_bytes: u64,
+        merge_max_docs: u64,
     ) -> Result<MigrationStats, PersistError> {
         let started = Instant::now();
         let dir = self
@@ -4737,11 +4743,20 @@ impl InMemoryIndex {
         }
 
         let budget = flush_budget_bytes.max(1);
+        let merge_max_docs = merge_max_docs.max(1);
         let batch_cap = (budget / 2048).clamp(1, 4096) as usize;
         let next_doc_id = self.next_doc_id;
+        let post_merge_fanin = global_merge_fanin_from_env();
+        let post_merge_max_docs = global_merge_max_docs_from_env();
+        let post_merge_floor_docs = global_merge_floor_docs_from_env();
 
         let mut target = DocumentIndex::new();
         target.set_postings_disk_enabled(disk_enabled);
+        target.set_merge_fanin_override(DEFAULT_MIGRATION_MERGE_FANIN);
+        target.set_merge_max_docs_override(Some(merge_max_docs));
+        if merge_max_docs < post_merge_floor_docs {
+            target.set_merge_floor_docs_override(merge_max_docs);
+        }
         // Drop any old segment tables before streaming chunks so peak RAM
         // never holds both generations simultaneously.
         self.scroll_generation = Arc::default();
@@ -4758,6 +4773,7 @@ impl InMemoryIndex {
         let mut batch_base: u32 = 0;
         let mut inserted = 0usize;
         let mut chunks_sealed = 0usize;
+        let mut merges_completed = 0usize;
         let mut max_slot_bytes = 0u64;
 
         fn flush_batch(
@@ -4787,15 +4803,62 @@ impl InMemoryIndex {
             Ok(docs_in_batch)
         }
 
+        fn drain_migration_merges(
+            target: &mut DocumentIndex,
+            dir: &std::path::Path,
+        ) -> Result<usize, PersistError> {
+            let never = std::sync::atomic::AtomicBool::new(false);
+            let mut merges = 0usize;
+            while let Some(plan) = target
+                .plan_merge(surch_index::document_index::merge_lane::MergeScope::All)
+                .map_err(|error| {
+                    PersistError::corrupt(
+                        dir,
+                        format!(
+                            "legacy migration segment merge planning failed: {error}; \
+                             refusing to open a partially rebuilt index"
+                        ),
+                    )
+                })?
+            {
+                let range = plan.doc_range();
+                let merged = plan.build(&never).map_err(|error| {
+                    PersistError::corrupt(
+                        dir,
+                        format!(
+                            "legacy migration segment merge [{}, {}) failed: {error}; \
+                             refusing to open a partially rebuilt index",
+                            range.start, range.end
+                        ),
+                    )
+                })?;
+                let replaced = target.install_merge(plan, merged).ok_or_else(|| {
+                    PersistError::corrupt(
+                        dir,
+                        format!(
+                            "legacy migration segment merge [{}, {}) could not be installed; \
+                             refusing to open a partially rebuilt index",
+                            range.start, range.end
+                        ),
+                    )
+                })?;
+                // Drop replaced sealed inputs immediately so their spill files
+                // and resident FSTs are freed before the next merge or chunk.
+                drop(replaced);
+                merges += 1;
+            }
+            Ok(merges)
+        }
+
         fn seal_chunk(
             target: &mut DocumentIndex,
             slot: surch_index::document_index::generation::SlotBuilder,
             doc_base: u32,
             doc_end: u32,
             dir: &std::path::Path,
-        ) -> Result<(), PersistError> {
+        ) -> Result<usize, PersistError> {
             if doc_end <= doc_base {
-                return Ok(());
+                return Ok(0);
             }
             let (disk_enabled, p2_integrity_max_bytes) = target.generation_seal_params();
             let sealed = surch_index::document_index::generation::seal_generation(
@@ -4827,7 +4890,7 @@ impl InMemoryIndex {
                     target.install_prefix_merge(&plan, merged);
                 }
             }
-            Ok(())
+            drain_migration_merges(target, dir)
         }
 
         for doc_id in 0..next_doc_id {
@@ -4854,7 +4917,8 @@ impl InMemoryIndex {
                 if slot_bytes >= budget {
                     let chunk_end = doc_id + 1;
                     let taken = std::mem::take(&mut slot);
-                    seal_chunk(&mut target, taken, chunk_base, chunk_end, &dir)?;
+                    merges_completed +=
+                        seal_chunk(&mut target, taken, chunk_base, chunk_end, &dir)?;
                     chunks_sealed += 1;
                     chunk_base = chunk_end;
                     batch_base = chunk_end;
@@ -4864,6 +4928,8 @@ impl InMemoryIndex {
                         doc_id = chunk_end,
                         next_doc_id,
                         chunks_sealed,
+                        merges_completed,
+                        segments = target.segment_count(),
                         reindexed = inserted,
                         slot_bytes,
                         elapsed_ms = started.elapsed().as_millis() as u64,
@@ -4888,8 +4954,22 @@ impl InMemoryIndex {
             )));
         }
         if chunk_base < next_doc_id {
-            seal_chunk(&mut target, slot, chunk_base, next_doc_id, &dir)?;
+            merges_completed += seal_chunk(&mut target, slot, chunk_base, next_doc_id, &dir)?;
             chunks_sealed += 1;
+        }
+        // Final bounded compaction pass: with `fanin = 8` and `SIZE_RATIO = 10`,
+        // Tier-1 segments can grow past `merge_max_docs / 8` and stop merging
+        // during the scan. Lowering the fan-in threshold to 2 while keeping the
+        // same `merge_max_docs` cap compacts eligible runs (including trailing
+        // segments) without ever exceeding the transient doc cap.
+        target.set_merge_fanin_override(2);
+        merges_completed += drain_migration_merges(&mut target, &dir)?;
+        // Restore ambient runtime merge settings before exposing `target` to
+        // live writes (e.g. after startup auto-migration).
+        target.set_merge_fanin_override(post_merge_fanin);
+        target.set_merge_max_docs_override(post_merge_max_docs);
+        if merge_max_docs < post_merge_floor_docs {
+            target.set_merge_floor_docs_override(post_merge_floor_docs);
         }
         self.index = Arc::new(target);
         self.value_kinds = value_kinds.into();
@@ -4902,6 +4982,7 @@ impl InMemoryIndex {
         Ok(MigrationStats {
             reindexed: inserted,
             chunks_sealed,
+            merges_completed,
             max_slot_bytes,
         })
     }
@@ -12138,6 +12219,19 @@ pub const DEFAULT_INTEGER_MIGRATION_LIMIT: u32 = 1_000_000;
 pub const MIGRATION_FLUSH_BUDGET_ENV: &str = "SURCH_MIGRATION_FLUSH_BUDGET_BYTES";
 /// Default per-chunk `SlotBuilder` budget for streaming legacy migrations (64 MiB).
 pub const DEFAULT_MIGRATION_FLUSH_BUDGET_BYTES: u64 = 64 << 20;
+/// Environment variable overriding [`DEFAULT_MIGRATION_MERGE_MAX_DOCS`] for
+/// bounded tiered merges during streaming legacy migrations. Capped by
+/// `SURCH_MERGE_MAX_DOCS` when lower.
+pub const MIGRATION_MERGE_MAX_DOCS_ENV: &str = "SURCH_MIGRATION_MERGE_MAX_DOCS";
+/// Default per-merge document ceiling during streaming legacy migrations
+/// (3 500 000 docs), targeting ~10-18 sealed segments on 29.36M-doc corpora
+/// while bounding merge transients well under 4.5 GiB.
+pub const DEFAULT_MIGRATION_MERGE_MAX_DOCS: u64 = 3_500_000;
+/// Default tiered-merge fan-in configured on the migration target index
+/// (matches `SURCH_MERGE_FANIN` default).
+const DEFAULT_MIGRATION_MERGE_FANIN: usize = 8;
+/// Matches `DocumentIndex`'s default `SURCH_MERGE_FLOOR_DOCS`.
+const DEFAULT_RUNTIME_MERGE_FLOOR_DOCS: u64 = 4096;
 
 /// Pure fail-closed parser for [`INTEGER_MIGRATION_LIMIT_ENV`]:
 /// - `None` (unset) -> `Ok(DEFAULT_INTEGER_MIGRATION_LIMIT)` (`1_000_000`)
@@ -12209,10 +12303,60 @@ fn migration_flush_budget_bytes(flush_cap: Option<u64>) -> u64 {
     migration_flush_budget_bytes_from(raw.as_deref(), flush_cap)
 }
 
+fn migration_merge_max_docs_from(raw: Option<&str>, global_cap: Option<u64>) -> u64 {
+    let docs = match raw {
+        None => DEFAULT_MIGRATION_MERGE_MAX_DOCS,
+        Some(value) => match value.trim().parse::<u64>() {
+            Ok(limit) if limit > 0 => limit,
+            _ => {
+                tracing::warn!(
+                    target: "surch_api",
+                    env = MIGRATION_MERGE_MAX_DOCS_ENV,
+                    %value,
+                    default = DEFAULT_MIGRATION_MERGE_MAX_DOCS,
+                    "invalid or zero migration merge max docs; using default"
+                );
+                DEFAULT_MIGRATION_MERGE_MAX_DOCS
+            }
+        },
+    };
+    match global_cap {
+        Some(cap) if cap > 0 => docs.min(cap),
+        _ => docs,
+    }
+}
+
+fn global_merge_max_docs_from_env() -> Option<u64> {
+    std::env::var("SURCH_MERGE_MAX_DOCS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|&docs| docs > 0)
+}
+
+fn global_merge_fanin_from_env() -> usize {
+    std::env::var("SURCH_MERGE_FANIN")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_MIGRATION_MERGE_FANIN)
+}
+
+fn global_merge_floor_docs_from_env() -> u64 {
+    std::env::var("SURCH_MERGE_FLOOR_DOCS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_RUNTIME_MERGE_FLOOR_DOCS)
+}
+
+fn migration_merge_max_docs(global_cap: Option<u64>) -> u64 {
+    let raw = std::env::var(MIGRATION_MERGE_MAX_DOCS_ENV).ok();
+    migration_merge_max_docs_from(raw.as_deref(), global_cap)
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct MigrationStats {
     reindexed: usize,
     chunks_sealed: usize,
+    merges_completed: usize,
     max_slot_bytes: u64,
 }
 
@@ -12221,6 +12365,7 @@ struct OpenPersistedOptions {
     full_verify: bool,
     migration_limit: u32,
     migration_flush_budget: Option<u64>,
+    migration_merge_max_docs: Option<u64>,
     force_postings_disk: Option<bool>,
     force_idmap_disk: Option<bool>,
     force_prefix_disk: Option<bool>,
@@ -12232,6 +12377,7 @@ impl OpenPersistedOptions {
             full_verify,
             migration_limit,
             migration_flush_budget: None,
+            migration_merge_max_docs: None,
             force_postings_disk: None,
             force_idmap_disk: None,
             force_prefix_disk: None,
@@ -12485,9 +12631,20 @@ impl InMemoryIndex {
                 next_doc_id,
                 "legacy segment format reopened; migrating postings from _source in bounded chunks"
             );
-            let stats = match options.migration_flush_budget {
-                Some(budget) => index.migrate_legacy_segments_with_budget(budget)?,
-                None => index.migrate_legacy_segments()?,
+            let stats = match (
+                options.migration_flush_budget,
+                options.migration_merge_max_docs,
+            ) {
+                (None, None) => index.migrate_legacy_segments()?,
+                (flush_budget, merge_max_docs) => {
+                    let budget = flush_budget.unwrap_or_else(|| {
+                        migration_flush_budget_bytes(index.index.generation_flush_budget_bytes())
+                    });
+                    let max_docs = merge_max_docs.unwrap_or_else(|| {
+                        migration_merge_max_docs(global_merge_max_docs_from_env())
+                    });
+                    index.migrate_legacy_segments_with_config(budget, max_docs)?
+                }
             };
             if stats.reindexed != live_count as usize {
                 return Err(PersistError::corrupt(
@@ -12508,6 +12665,7 @@ impl InMemoryIndex {
                 index = %manifest.name,
                 reindexed = stats.reindexed,
                 chunks_sealed = stats.chunks_sealed,
+                merges_completed = stats.merges_completed,
                 max_slot_bytes = stats.max_slot_bytes,
                 segments = index.index.segment_count(),
                 prefix_postings_on_disk = index.index.prefix_postings_on_disk(),

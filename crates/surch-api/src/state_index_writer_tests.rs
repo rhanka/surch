@@ -343,8 +343,10 @@ fn migrate_legacy_segments_streams_multiple_contiguous_v3_segments() {
     let source_len_before = legacy.source_len;
     let gen_before = legacy.generation;
 
+    let merge_cap = 120u64;
     let mut options = OpenPersistedOptions::new(true, DEFAULT_INTEGER_MIGRATION_LIMIT);
     options.migration_flush_budget = Some(8 << 10);
+    options.migration_merge_max_docs = Some(merge_cap);
     options.force_postings_disk = Some(true);
     options.force_idmap_disk = Some(true);
     options.force_prefix_disk = Some(true);
@@ -354,6 +356,13 @@ fn migrate_legacy_segments_streams_multiple_contiguous_v3_segments() {
     let stats = stats.expect("migration must run");
     assert_eq!(stats.reindexed, expected_live);
     assert!(
+        stats.chunks_sealed > migrated.index.data_segment_count(),
+        "expected migration merges to compact {} chunks below {} data segments",
+        stats.chunks_sealed,
+        migrated.index.data_segment_count()
+    );
+    assert!(stats.merges_completed > 0);
+    assert!(
         migrated.index.segment_count() > 2,
         "expected > 2 segments (multiple sealed + empty active), got {}",
         migrated.index.segment_count()
@@ -362,6 +371,12 @@ fn migrate_legacy_segments_streams_multiple_contiguous_v3_segments() {
     assert!(bounds.len() > 2, "bounds={bounds:?}");
     assert_eq!(bounds.first().unwrap().0, 0);
     assert_eq!(bounds.last().unwrap().1, total_docs);
+    for &(start, end) in &bounds[..bounds.len() - 1] {
+        assert!(
+            u64::from(end - start) <= merge_cap,
+            "sealed segment [{start}, {end}) exceeded merge_max_docs cap {merge_cap}: {bounds:?}"
+        );
+    }
     for pair in bounds.windows(2) {
         assert_eq!(
             pair[0].1, pair[1].0,
@@ -562,6 +577,21 @@ fn migrate_legacy_segments_peak_memory_is_bounded_by_chunk_budget() {
         "expected multiple chunks for 20k docs at 64 KiB budget, got {}",
         stats.chunks_sealed
     );
+    assert!(
+        stats.merges_completed > 0,
+        "expected default tiered migration merges to run across {} chunks",
+        stats.chunks_sealed
+    );
+    assert_eq!(
+        migrated.index.data_segment_count(),
+        1,
+        "default migration merge cap ({DEFAULT_MIGRATION_MERGE_MAX_DOCS}) should compact 20k docs into 1 data segment, got {}",
+        migrated.index.data_segment_count()
+    );
+    assert_eq!(
+        migrated.index.segment_doc_bounds(),
+        vec![(0, total_docs), (total_docs, total_docs)]
+    );
     assert!(stats.max_slot_bytes > 0);
     assert!(
         stats.max_slot_bytes <= 2 * budget,
@@ -575,6 +605,132 @@ fn migrate_legacy_segments_peak_memory_is_bounded_by_chunk_budget() {
     );
     assert_eq!(migrated.index.live_doc_count(), total_docs as usize);
     assert_eq!(migrated.index.deleted_docs(), 0);
+    assert_eq!(
+        migrated
+            .index
+            .postings_p2_integrity_metrics()
+            .fallback_fields,
+        0
+    );
+}
+
+#[test]
+fn migrate_legacy_segments_bounds_final_segments_under_merge_max_docs() {
+    let total_docs = 20_000u32;
+    let mut deleted = BTreeSet::new();
+    deleted.extend(0..25);
+    deleted.extend(10_000..10_050);
+    deleted.extend(19_975..20_000);
+    let expected_live = (total_docs as usize) - deleted.len();
+    let expected_age_87 = (0..total_docs)
+        .filter(|i| !deleted.contains(i) && (i % 4 == 0 || i % 4 == 1))
+        .count() as u64;
+
+    let (root, dir, legacy) =
+        build_streaming_v2_fixture("m2-tiered-merge-cap", total_docs, &deleted, None);
+    let merge_cap = 5_000u64;
+    let mut options = OpenPersistedOptions::new(true, DEFAULT_INTEGER_MIGRATION_LIMIT);
+    options.migration_flush_budget = Some(32 << 10);
+    options.migration_merge_max_docs = Some(merge_cap);
+    options.force_postings_disk = Some(true);
+    options.force_idmap_disk = Some(true);
+    options.force_prefix_disk = Some(true);
+
+    let (_, migrated, stats) = InMemoryIndex::open_persisted_detailed(&dir, options)
+        .expect("capped tiered migration must succeed");
+    let stats = stats.expect("migration must run");
+    assert_eq!(stats.reindexed, expected_live);
+    assert!(
+        stats.chunks_sealed >= 20,
+        "expected >= 20 chunks for 20k docs at 32 KiB budget, got {}",
+        stats.chunks_sealed
+    );
+    assert!(
+        stats.merges_completed > 0,
+        "expected tiered merges across {} chunks",
+        stats.chunks_sealed
+    );
+    let data_segments = migrated.index.data_segment_count();
+    assert!(
+        (2..=10).contains(&data_segments),
+        "expected bounded data segments in 2..=10 under cap={merge_cap} (from {} chunks), got {data_segments}",
+        stats.chunks_sealed
+    );
+    let bounds = migrated.index.segment_doc_bounds();
+    assert_eq!(bounds.first().unwrap().0, 0);
+    assert_eq!(bounds.last().unwrap().1, total_docs);
+    for pair in bounds.windows(2) {
+        assert_eq!(
+            pair[0].1, pair[1].0,
+            "bounds must be contiguous: {bounds:?}"
+        );
+    }
+    for &(start, end) in &bounds[..bounds.len() - 1] {
+        assert!(
+            u64::from(end - start) <= merge_cap,
+            "sealed segment [{start}, {end}) exceeded cap {merge_cap}: {bounds:?}"
+        );
+    }
+    assert_eq!(migrated.index.live_doc_count(), expected_live);
+    assert_eq!(migrated.index.deleted_docs(), 0);
+    assert!(!migrated.index.has_unpurged_dead());
+    assert_eq!(
+        migrated
+            .index
+            .postings_p2_integrity_metrics()
+            .fallback_fields,
+        0
+    );
+    let manifest_after = IndexManifest::read(&dir).unwrap();
+    assert_eq!(manifest_after.generation, legacy.generation + 1);
+    assert_eq!(manifest_after.segments.len(), data_segments + 1);
+    drop(migrated);
+
+    let app = AppState::open_with_data_dir(&root).expect("reopen migrated index");
+    assert_eq!(app.count(DOCS), expected_live as u64);
+    assert_eq!(app.deleted_docs(DOCS), 0);
+    assert_eq!(app.index_segment_count(DOCS), data_segments);
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let router = crate::app_router_with_state(crate::AppRouterState {
+        app,
+        ..Default::default()
+    });
+    runtime.block_on(async {
+        use tower::ServiceExt;
+        let query = json!({"term": {"AGE_DECES": 87}});
+        let search_req = axum::http::Request::post("/docs/_search")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                json!({"size": 0, "track_total_hits": true, "query": query}).to_string(),
+            ))
+            .unwrap();
+        let search_resp = router.clone().oneshot(search_req).await.unwrap();
+        assert_eq!(search_resp.status(), axum::http::StatusCode::OK);
+        let search_bytes = axum::body::to_bytes(search_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let search_json: Value = serde_json::from_slice(&search_bytes).unwrap();
+        assert_eq!(
+            search_json["hits"]["total"]["value"].as_u64(),
+            Some(expected_age_87)
+        );
+
+        let count_req = axum::http::Request::post("/docs/_count")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(json!({"query": query}).to_string()))
+            .unwrap();
+        let count_resp = router.oneshot(count_req).await.unwrap();
+        assert_eq!(count_resp.status(), axum::http::StatusCode::OK);
+        let count_bytes = axum::body::to_bytes(count_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let count_json: Value = serde_json::from_slice(&count_bytes).unwrap();
+        assert_eq!(count_json["count"].as_u64(), Some(expected_age_87));
+    });
 }
 
 #[test]
@@ -631,6 +787,55 @@ fn integer_migration_limit_env_parses_and_fails_closed() {
     assert_eq!(
         migration_flush_budget_bytes_from(Some("invalid"), None),
         DEFAULT_MIGRATION_FLUSH_BUDGET_BYTES
+    );
+
+    assert!(
+        (3_000_000..=4_000_000).contains(&DEFAULT_MIGRATION_MERGE_MAX_DOCS),
+        "default migration merge cap should be in 3M..=4M"
+    );
+    assert_eq!(
+        migration_merge_max_docs_from(None, None),
+        DEFAULT_MIGRATION_MERGE_MAX_DOCS
+    );
+    assert_eq!(
+        migration_merge_max_docs_from(None, Some(2_000_000)),
+        2_000_000
+    );
+    assert_eq!(
+        migration_merge_max_docs_from(None, Some(7_000_000)),
+        DEFAULT_MIGRATION_MERGE_MAX_DOCS
+    );
+    assert_eq!(
+        migration_merge_max_docs_from(Some("4000000"), None),
+        4_000_000
+    );
+    assert_eq!(
+        migration_merge_max_docs_from(Some(" 4000000 "), Some(2_000_000)),
+        2_000_000
+    );
+    assert_eq!(
+        migration_merge_max_docs_from(Some("1500000"), Some(2_000_000)),
+        1_500_000
+    );
+    assert_eq!(
+        migration_merge_max_docs_from(Some("4000000"), Some(0)),
+        4_000_000
+    );
+    assert_eq!(
+        migration_merge_max_docs_from(Some("0"), None),
+        DEFAULT_MIGRATION_MERGE_MAX_DOCS
+    );
+    assert_eq!(
+        migration_merge_max_docs_from(Some("0"), Some(1_000_000)),
+        1_000_000
+    );
+    assert_eq!(
+        migration_merge_max_docs_from(Some("invalid"), None),
+        DEFAULT_MIGRATION_MERGE_MAX_DOCS
+    );
+    assert_eq!(
+        migration_merge_max_docs_from(Some("-5"), Some(1_000_000)),
+        1_000_000
     );
 }
 
