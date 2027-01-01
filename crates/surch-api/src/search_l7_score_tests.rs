@@ -508,3 +508,96 @@ fn range_and_exists_root_and_bool_contexts_keep_es_scores() {
         assert_eq!(hits, bits(&expected));
     }
 }
+
+#[test]
+fn terms_wildcard_and_geo_root_and_bool_contexts_keep_es_scores() {
+    let state = AppState::default();
+    let mapping = IndexMapping::from_properties_value(&json!({
+        "NOM": {"type": "text"},
+        "TAG": {"type": "keyword"},
+        "LOC": {"type": "geo_point"},
+    }))
+    .expect("valid mapping");
+    state.create_index(INDEX, Some(mapping), json!({}), Default::default());
+    let docs = [
+        json!({"NOM": "dupont jean", "TAG": "paris", "LOC": {"lat": 48.8566, "lon": 2.3522}}),
+        json!({"NOM": "dupont", "TAG": "marseille", "LOC": {"lat": 43.2965, "lon": 5.3698}}),
+        json!({"NOM": "martin dupont dupont", "TAG": "pantheon", "LOC": {"lat": 48.8462, "lon": 2.3464}}),
+        json!({"NOM": "durand", "TAG": "nice", "LOC": {"lat": 43.7102, "lon": 7.2620}}),
+    ];
+    for (id, doc) in docs.into_iter().enumerate() {
+        state.index_document(INDEX, &id.to_string(), doc);
+    }
+    state.refresh_index(INDEX).unwrap();
+
+    // Every clause matches docs 0 and 2 (and excludes docs 1 and 3).
+    let terms = json!({"terms": {"TAG": ["paris", "pantheon"]}});
+    let wildcard = json!({"wildcard": {"TAG": "pa*"}});
+    let geo_distance =
+        json!({"geo_distance": {"distance": "50km", "LOC": {"lat": 48.8566, "lon": 2.3522}}});
+    let geo_bounding_box = json!({"geo_bounding_box": {"LOC": {
+        "top_left": {"lat": 49.5, "lon": 1.5},
+        "bottom_right": {"lat": 48.0, "lon": 3.5}
+    }}});
+    let geo_polygon = json!({"geo_polygon": {"LOC": {"points": [
+        {"lat": 48.0, "lon": 1.0},
+        {"lat": 48.0, "lon": 3.5},
+        {"lat": 49.5, "lon": 3.5},
+        {"lat": 49.5, "lon": 1.0}
+    ]}}});
+    let clauses = [
+        ("terms", &terms),
+        ("wildcard", &wildcard),
+        ("geo_distance", &geo_distance),
+        ("geo_bounding_box", &geo_bounding_box),
+        ("geo_polygon", &geo_polygon),
+    ];
+
+    // Root queries: ES constant score 1.0.
+    for (name, clause) in clauses {
+        let (hits, max) = search(&state, json!({"query": clause}));
+        assert_eq!(hits, bits(&[("0", 1.0), ("2", 1.0)]), "{name}: root hits");
+        assert_eq!(max, Some(1.0_f32.to_bits()), "{name}: root max_score");
+    }
+
+    // `bool.must`: each constant-score clause contributes 1.0.
+    for (name, clause) in clauses {
+        let (hits, max) = search(&state, json!({"query": {"bool": {"must": [clause]}}}));
+        assert_eq!(hits, bits(&[("0", 1.0), ("2", 1.0)]), "{name}: bool.must");
+        assert_eq!(max, Some(1.0_f32.to_bits()), "{name}: bool.must max_score");
+    }
+    let (hits, max) = search(
+        &state,
+        json!({"query": {"bool": {"must": [terms.clone(), geo_distance.clone()]}}}),
+    );
+    assert_eq!(hits, bits(&[("0", 2.0), ("2", 2.0)]));
+    assert_eq!(max, Some(2.0_f32.to_bits()));
+
+    // `bool.filter`: filter-only scores 0.0.
+    for (name, clause) in clauses {
+        let (hits, max) = search(&state, json!({"query": {"bool": {"filter": [clause]}}}));
+        assert_eq!(hits, bits(&[("0", 0.0), ("2", 0.0)]), "{name}: bool.filter");
+        assert_eq!(
+            max,
+            Some(0.0_f32.to_bits()),
+            "{name}: bool.filter max_score"
+        );
+    }
+
+    // `bool.should` beside `must`: adds 1.0 iff the clause matches (docs 0 and 2, not doc 1).
+    for (name, clause) in clauses {
+        let (hits, _) = search(
+            &state,
+            json!({"query": {"bool": {
+                "must": [{"match": {"NOM": "dupont"}}],
+                "should": [clause]
+            }}}),
+        );
+        let d0 = dupont((1, 2), 1.0) + 1.0;
+        let d1 = dupont((1, 1), 1.0);
+        let d2 = dupont((2, 3), 1.0) + 1.0;
+        let mut expected = vec![("0", d0), ("1", d1), ("2", d2)];
+        expected.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(b.0)));
+        assert_eq!(hits, bits(&expected), "{name}: bool.should");
+    }
+}

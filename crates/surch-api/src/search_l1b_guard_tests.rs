@@ -30,10 +30,11 @@ use tower::ServiceExt;
 use super::{
     parse_search_request, prefix_field_matches, query_matches, run_search,
     set_exact_bool_topk_disabled_for_test, set_exact_prefix_topk_disabled_for_test,
-    set_field_sort_topk_disabled_for_test, set_term_scan_source_check_max_for_test,
+    set_field_sort_topk_disabled_for_test, set_keyword_sort_topk_disabled_for_test,
+    set_streaming_terms_disabled_for_test, set_term_scan_source_check_max_for_test,
     take_exact_bool_topk_served_for_test, take_exact_prefix_topk_served_for_test,
-    take_field_sort_topk_served_for_test, take_full_scan_fallbacks_for_test, MatchOperator,
-    SearchQuery,
+    take_field_sort_topk_served_for_test, take_full_scan_fallbacks_for_test,
+    take_keyword_sort_topk_served_for_test, MatchOperator, SearchQuery,
 };
 use crate::{
     app_router_with_state,
@@ -2828,6 +2829,574 @@ fn root_exists_and_function_score_constant_queries_score_and_honour_min_score() 
                 assert!(dropped_agg["aggregations"]["sex"]["buckets"]
                     .as_array()
                     .is_some_and(Vec::is_empty));
+            }
+        });
+    }
+}
+
+/// PR #133 (es-oracle pass 9, RED run 53146542845): root `terms`, `wildcard`,
+/// `geo_distance`, `geo_bounding_box`, and `geo_polygon` (plus bare
+/// `function_score` over `terms` / `wildcard`) score their ES constant
+/// (`1.0`, or the `function_score` boost) under the default score sort,
+/// honour `min_score` (including with `terms` aggs), and match ES `max_score`
+/// semantics on `size: 0`, `from > total`, and empty results across all three
+/// layouts.
+#[test]
+fn root_terms_wildcard_and_geo_score_their_constant_and_honour_min_score() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let docs = corpus(120);
+    let indices = [INDEX.to_owned()];
+
+    let leaf_cases = [
+        (
+            "terms",
+            json!({"terms": {"DEPARTEMENT_NAISSANCE": ["75", "69"]}}),
+            json!({"terms": {"DEPARTEMENT_NAISSANCE": ["99"]}}),
+        ),
+        (
+            "wildcard",
+            json!({"wildcard": {"NOM": "du*"}}),
+            json!({"wildcard": {"NOM": "zzz*"}}),
+        ),
+        (
+            "geo_distance",
+            json!({"geo_distance": {"distance": "50km", "GEOPOINT_NAISSANCE": {"lat": 48.8566, "lon": 2.3522}}}),
+            json!({"geo_distance": {"distance": "10km", "GEOPOINT_NAISSANCE": {"lat": 0.0, "lon": 0.0}}}),
+        ),
+        (
+            "geo_bounding_box",
+            json!({"geo_bounding_box": {"GEOPOINT_NAISSANCE": {
+                "top_left": {"lat": 49.5, "lon": 1.5},
+                "bottom_right": {"lat": 45.0, "lon": 5.5}
+            }}}),
+            json!({"geo_bounding_box": {"GEOPOINT_NAISSANCE": {
+                "top_left": {"lat": 10.0, "lon": 0.0},
+                "bottom_right": {"lat": 5.0, "lon": 5.0}
+            }}}),
+        ),
+        (
+            "geo_polygon",
+            json!({"geo_polygon": {"GEOPOINT_NAISSANCE": {"points": [
+                {"lat": 48.0, "lon": 1.0},
+                {"lat": 48.0, "lon": 3.5},
+                {"lat": 49.5, "lon": 3.5},
+                {"lat": 49.5, "lon": 1.0}
+            ]}}}),
+            json!({"geo_polygon": {"GEOPOINT_NAISSANCE": {"points": [
+                {"lat": 5.0, "lon": 0.0},
+                {"lat": 5.0, "lon": 5.0},
+                {"lat": 10.0, "lon": 5.0}
+            ]}}}),
+        ),
+    ];
+
+    for layout in [Layout::SingleRam, Layout::MultiSegment, Layout::DiskBacked] {
+        runtime.block_on(async {
+            let (_router, state) = build(layout, &docs).await;
+            let run = |body: &Value| {
+                let request = parse_search_request(&body.to_string()).expect("parses");
+                serde_json::to_value(run_search(&state, &indices, &request)).expect("json")
+            };
+
+            for (name, query, empty_query) in &leaf_cases {
+                let expected = brute_force(&state, query);
+                assert!(!expected.is_empty(), "{layout:?} {name}: must match");
+                assert!(
+                    expected.len() < docs.len(),
+                    "{layout:?} {name}: strict subset"
+                );
+
+                let plain = run(&json!({
+                    "query": query,
+                    "size": 10,
+                    "track_total_hits": true
+                }));
+                assert_eq!(
+                    plain["hits"]["total"]["value"],
+                    expected.len() as u64,
+                    "{layout:?} {name}: total"
+                );
+                assert_eq!(
+                    plain["hits"]["max_score"],
+                    json!(1.0),
+                    "{layout:?} {name}: max_score"
+                );
+                let hits = plain["hits"]["hits"].as_array().expect("hits");
+                assert!(!hits.is_empty(), "{layout:?} {name}: non-empty page");
+                for hit in hits {
+                    assert_eq!(hit["_score"], json!(1.0), "{layout:?} {name}: _score");
+                }
+
+                let kept = run(&json!({
+                    "query": query,
+                    "size": 10,
+                    "min_score": 0.5,
+                    "track_total_hits": true
+                }));
+                assert_eq!(
+                    kept["hits"]["total"]["value"],
+                    expected.len() as u64,
+                    "{layout:?} {name}: min_score 0.5 keeps all"
+                );
+                assert_eq!(kept["hits"]["max_score"], json!(1.0));
+
+                let dropped = run(&json!({
+                    "query": query,
+                    "size": 10,
+                    "min_score": 2.0,
+                    "track_total_hits": true
+                }));
+                assert_eq!(
+                    dropped["hits"]["total"]["value"], 0,
+                    "{layout:?} {name}: min_score 2.0 drops all"
+                );
+                assert!(dropped["hits"]["hits"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty));
+                assert!(dropped["hits"]["max_score"].is_null());
+
+                let size_zero = run(&json!({
+                    "query": query,
+                    "size": 0,
+                    "track_total_hits": true
+                }));
+                assert_eq!(size_zero["hits"]["total"]["value"], expected.len() as u64);
+                assert!(size_zero["hits"]["hits"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty));
+                assert!(size_zero["hits"]["max_score"].is_null());
+
+                let past_end = run(&json!({
+                    "query": query,
+                    "from": 9_000,
+                    "size": 10,
+                    "track_total_hits": true
+                }));
+                assert_eq!(past_end["hits"]["total"]["value"], expected.len() as u64);
+                assert!(past_end["hits"]["hits"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty));
+                assert_eq!(past_end["hits"]["max_score"], json!(1.0));
+
+                let empty = run(&json!({
+                    "query": empty_query,
+                    "size": 10,
+                    "track_total_hits": true
+                }));
+                assert_eq!(empty["hits"]["total"]["value"], 0);
+                assert!(empty["hits"]["hits"].as_array().is_some_and(Vec::is_empty));
+                assert!(empty["hits"]["max_score"].is_null());
+
+                let kept_agg = run(&json!({
+                    "query": query,
+                    "size": 0,
+                    "min_score": 0.5,
+                    "track_total_hits": true,
+                    "aggs": {"sex": {"terms": {"field": "SEXE"}}}
+                }));
+                assert_eq!(
+                    kept_agg["hits"]["total"]["value"],
+                    expected.len() as u64,
+                    "{layout:?} {name}: agg min_score 0.5"
+                );
+                assert!(kept_agg["hits"]["max_score"].is_null());
+                let bucket_sum: u64 = kept_agg["aggregations"]["sex"]["buckets"]
+                    .as_array()
+                    .expect("buckets")
+                    .iter()
+                    .map(|b| b["doc_count"].as_u64().expect("doc_count"))
+                    .sum();
+                assert_eq!(bucket_sum, expected.len() as u64);
+
+                let dropped_agg = run(&json!({
+                    "query": query,
+                    "size": 0,
+                    "min_score": 2.0,
+                    "track_total_hits": true,
+                    "aggs": {"sex": {"terms": {"field": "SEXE"}}}
+                }));
+                assert_eq!(
+                    dropped_agg["hits"]["total"]["value"], 0,
+                    "{layout:?} {name}: agg min_score 2.0"
+                );
+                assert!(dropped_agg["hits"]["max_score"].is_null());
+                assert!(dropped_agg["aggregations"]["sex"]["buckets"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty));
+            }
+
+            // Bare `function_score` (no `functions`) over `terms` and `wildcard`
+            // with default boost (1.0), 2.0, and 0.0.
+            for (name, inner) in [("terms", &leaf_cases[0].1), ("wildcard", &leaf_cases[1].1)] {
+                let expected = brute_force(&state, inner);
+                for (boost, expected_score, keep_min, drop_min) in [
+                    (None, 1.0, 0.5, 2.0),
+                    (Some(2.0), 2.0, 1.5, 2.5),
+                    (Some(0.0), 0.0, 0.0, 0.1),
+                ] {
+                    let mut fs = json!({"query": inner});
+                    if let Some(b) = boost {
+                        fs["boost"] = json!(b);
+                    }
+                    let wrapped = json!({"function_score": fs});
+
+                    let plain = run(&json!({
+                        "query": wrapped,
+                        "size": 10,
+                        "track_total_hits": true
+                    }));
+                    assert_eq!(
+                        plain["hits"]["total"]["value"],
+                        expected.len() as u64,
+                        "{layout:?} function_score/{name} boost={boost:?}: total"
+                    );
+                    assert_eq!(
+                        plain["hits"]["max_score"],
+                        json!(expected_score),
+                        "{layout:?} function_score/{name} boost={boost:?}: max_score"
+                    );
+                    for hit in plain["hits"]["hits"].as_array().expect("hits") {
+                        assert_eq!(
+                            hit["_score"],
+                            json!(expected_score),
+                            "{layout:?} function_score/{name} boost={boost:?}: _score"
+                        );
+                    }
+
+                    let kept = run(&json!({
+                        "query": wrapped,
+                        "size": 10,
+                        "min_score": keep_min,
+                        "track_total_hits": true
+                    }));
+                    assert_eq!(kept["hits"]["total"]["value"], expected.len() as u64);
+                    assert_eq!(kept["hits"]["max_score"], json!(expected_score));
+
+                    let dropped = run(&json!({
+                        "query": wrapped,
+                        "size": 10,
+                        "min_score": drop_min,
+                        "track_total_hits": true
+                    }));
+                    assert_eq!(dropped["hits"]["total"]["value"], 0);
+                    assert!(dropped["hits"]["hits"]
+                        .as_array()
+                        .is_some_and(Vec::is_empty));
+                    assert!(dropped["hits"]["max_score"].is_null());
+
+                    let size_zero = run(&json!({
+                        "query": wrapped,
+                        "size": 0,
+                        "track_total_hits": true
+                    }));
+                    assert_eq!(size_zero["hits"]["total"]["value"], expected.len() as u64);
+                    assert!(size_zero["hits"]["max_score"].is_null());
+
+                    let past_end = run(&json!({
+                        "query": wrapped,
+                        "from": 9_000,
+                        "size": 10,
+                        "track_total_hits": true
+                    }));
+                    assert_eq!(past_end["hits"]["total"]["value"], expected.len() as u64);
+                    assert!(past_end["hits"]["hits"]
+                        .as_array()
+                        .is_some_and(Vec::is_empty));
+                    assert_eq!(past_end["hits"]["max_score"], json!(expected_score));
+                }
+            }
+        });
+    }
+}
+
+/// PR #133 (audit §4.4): enabling `is_scoring_query` on `Geo*` unlocks
+/// `run_topk_exact_bool`, `run_topk_field_sort`, `run_topk_keyword_sort`,
+/// and `run_doc_values_aggregations` for bare `Geo*` and `FunctionScore(Geo*)`.
+/// Verify each unlocked fast path serves its shapes and matches the general
+/// path byte-for-byte on `hits` and `aggregations` across all three layouts.
+#[test]
+fn geo_and_function_score_geo_unlocked_fast_paths_match_general_path() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let docs = corpus(120);
+    let indices = [INDEX.to_owned()];
+
+    let geo_cases = [
+        (
+            "geo_distance",
+            json!({"geo_distance": {"distance": "50km", "GEOPOINT_NAISSANCE": {"lat": 48.8566, "lon": 2.3522}}}),
+        ),
+        (
+            "geo_bounding_box",
+            json!({"geo_bounding_box": {"GEOPOINT_NAISSANCE": {
+                "top_left": {"lat": 49.5, "lon": 1.5},
+                "bottom_right": {"lat": 45.0, "lon": 5.5}
+            }}}),
+        ),
+        (
+            "geo_polygon",
+            json!({"geo_polygon": {"GEOPOINT_NAISSANCE": {"points": [
+                {"lat": 48.0, "lon": 1.0},
+                {"lat": 48.0, "lon": 3.5},
+                {"lat": 49.5, "lon": 3.5},
+                {"lat": 49.5, "lon": 1.0}
+            ]}}}),
+        ),
+    ];
+    let boosts = [
+        (None, 1.0, 0.5, 2.0),
+        (Some(2.0), 2.0, 1.5, 2.5),
+        (Some(0.0), 0.0, 0.0, 0.1),
+    ];
+
+    for layout in [Layout::SingleRam, Layout::MultiSegment, Layout::DiskBacked] {
+        runtime.block_on(async {
+            let (_router, state) = build(layout, &docs).await;
+            let run = |body: &Value| {
+                let request = parse_search_request(&body.to_string()).expect("parses");
+                serde_json::to_value(run_search(&state, &indices, &request)).expect("json")
+            };
+            let run_general = |body: &Value| {
+                set_exact_bool_topk_disabled_for_test(true);
+                set_field_sort_topk_disabled_for_test(true);
+                set_keyword_sort_topk_disabled_for_test(true);
+                set_streaming_terms_disabled_for_test(true);
+                super::doc_values_aggs::set_doc_values_aggs_override_for_test(Some(false));
+                let reference = run(body);
+                super::doc_values_aggs::set_doc_values_aggs_override_for_test(None);
+                set_streaming_terms_disabled_for_test(false);
+                set_keyword_sort_topk_disabled_for_test(false);
+                set_field_sort_topk_disabled_for_test(false);
+                set_exact_bool_topk_disabled_for_test(false);
+                reference
+            };
+
+            for (name, geo_query) in &geo_cases {
+                let expected = brute_force(&state, geo_query);
+                assert!(!expected.is_empty(), "{layout:?} {name}: must match");
+
+                // 1. Bare `Geo*` on `run_topk_keyword_sort` (`NOM.raw` asc)
+                //    with `track_scores`, `_score` sort clause, and `min_score`.
+                for body in [
+                    json!({"query": geo_query, "sort": [{"NOM.raw": "asc"}], "size": 10,
+                           "track_scores": true, "track_total_hits": true}),
+                    json!({"query": geo_query, "sort": [{"NOM.raw": "asc"}, {"_score": "desc"}],
+                           "size": 10, "track_total_hits": true}),
+                    json!({"query": geo_query, "sort": [{"NOM.raw": "asc"}], "size": 10,
+                           "min_score": 0.5, "track_scores": true, "track_total_hits": true}),
+                    json!({"query": geo_query, "sort": [{"NOM.raw": "asc"}], "size": 10,
+                           "min_score": 2.0, "track_scores": true, "track_total_hits": true}),
+                    json!({"query": geo_query, "sort": [{"NOM.raw": "asc"}], "size": 0,
+                           "track_scores": true, "track_total_hits": true}),
+                    json!({"query": geo_query, "sort": [{"NOM.raw": "asc"}], "from": 9_000,
+                           "size": 10, "track_scores": true, "track_total_hits": true}),
+                ] {
+                    take_keyword_sort_topk_served_for_test();
+                    let fast = run(&body);
+                    assert_eq!(
+                        take_keyword_sort_topk_served_for_test(),
+                        1,
+                        "{layout:?} bare {name}: keyword sort must serve {body}"
+                    );
+                    let reference = run_general(&body);
+                    assert_eq!(
+                        fast["hits"], reference["hits"],
+                        "{layout:?} bare {name}: keyword sort parity {body}"
+                    );
+                }
+
+                // 2. Bare `Geo*` on `run_doc_values_aggregations` (`size: 0` + `min_score`).
+                for (min_score, expect_total) in [(0.5, expected.len() as u64), (2.0, 0)] {
+                    let body = json!({
+                        "query": geo_query,
+                        "size": 0,
+                        "min_score": min_score,
+                        "track_total_hits": true,
+                        "aggs": {"sex": {"terms": {"field": "SEXE"}}}
+                    });
+                    super::doc_values_aggs::set_doc_values_aggs_override_for_test(Some(true));
+                    super::doc_values_aggs::take_doc_values_aggs_served_for_test();
+                    let fast = run(&body);
+                    let served = super::doc_values_aggs::take_doc_values_aggs_served_for_test();
+                    super::doc_values_aggs::set_doc_values_aggs_override_for_test(None);
+                    assert_eq!(
+                        served, 1,
+                        "{layout:?} bare {name}: doc_values_aggs must serve {body}"
+                    );
+                    let reference = run_general(&body);
+                    assert_eq!(
+                        fast["hits"], reference["hits"],
+                        "{layout:?} bare {name}: doc_values_aggs hits parity {body}"
+                    );
+                    assert_eq!(
+                        fast["aggregations"], reference["aggregations"],
+                        "{layout:?} bare {name}: doc_values_aggs aggs parity {body}"
+                    );
+                    assert_eq!(fast["hits"]["total"]["value"], expect_total);
+                }
+
+                // 3. `FunctionScore(functions: [], Geo*)` across boosts (absent / 2.0 / 0.0)
+                //    on `run_topk_exact_bool`, `run_topk_field_sort`, `run_topk_keyword_sort`,
+                //    and `run_doc_values_aggregations`.
+                for (boost, expected_score, keep_min, drop_min) in boosts {
+                    let mut fs = json!({"query": geo_query});
+                    if let Some(b) = boost {
+                        fs["boost"] = json!(b);
+                    }
+                    let wrapped = json!({"function_score": fs});
+
+                    // 3a. `run_topk_exact_bool` (default score sort).
+                    for (label, body, expect_total, expect_max) in [
+                        (
+                            "plain",
+                            json!({"query": wrapped, "size": 10, "track_total_hits": true}),
+                            expected.len() as u64,
+                            json!(expected_score),
+                        ),
+                        (
+                            "min_keep",
+                            json!({"query": wrapped, "size": 10, "min_score": keep_min,
+                                   "track_total_hits": true}),
+                            expected.len() as u64,
+                            json!(expected_score),
+                        ),
+                        (
+                            "min_drop",
+                            json!({"query": wrapped, "size": 10, "min_score": drop_min,
+                                   "track_total_hits": true}),
+                            0,
+                            Value::Null,
+                        ),
+                        (
+                            "size_0",
+                            json!({"query": wrapped, "size": 0, "track_total_hits": true}),
+                            expected.len() as u64,
+                            Value::Null,
+                        ),
+                        (
+                            "from_gt_total",
+                            json!({"query": wrapped, "from": 9_000, "size": 10,
+                                   "track_total_hits": true}),
+                            expected.len() as u64,
+                            json!(expected_score),
+                        ),
+                    ] {
+                        take_exact_bool_topk_served_for_test();
+                        let fast = run(&body);
+                        assert_eq!(
+                            take_exact_bool_topk_served_for_test(),
+                            1,
+                            "{layout:?} fs/{name} boost={boost:?} {label}: exact_bool must serve"
+                        );
+                        let reference = run_general(&body);
+                        assert_eq!(
+                            fast["hits"], reference["hits"],
+                            "{layout:?} fs/{name} boost={boost:?} {label}: exact_bool parity"
+                        );
+                        assert_eq!(fast["hits"]["total"]["value"], expect_total);
+                        assert_eq!(fast["hits"]["max_score"], expect_max);
+                        for hit in fast["hits"]["hits"].as_array().expect("hits") {
+                            assert_eq!(hit["_score"], json!(expected_score));
+                        }
+                    }
+
+                    // 3b. `run_topk_field_sort` (numeric `AGE_DECES` sort).
+                    for body in [
+                        json!({"query": wrapped, "sort": [{"AGE_DECES": "asc"}], "size": 10,
+                               "track_total_hits": true}),
+                        json!({"query": wrapped, "sort": [{"AGE_DECES": "asc"}], "size": 10,
+                               "track_scores": true, "track_total_hits": true}),
+                        json!({"query": wrapped, "sort": [{"AGE_DECES": "asc"}, {"_score": "desc"}],
+                               "size": 10, "track_total_hits": true}),
+                        json!({"query": wrapped, "sort": [{"AGE_DECES": "asc"}], "size": 10,
+                               "min_score": keep_min, "track_scores": true, "track_total_hits": true}),
+                        json!({"query": wrapped, "sort": [{"AGE_DECES": "asc"}], "size": 10,
+                               "min_score": drop_min, "track_scores": true, "track_total_hits": true}),
+                        json!({"query": wrapped, "sort": [{"AGE_DECES": "asc"}], "size": 0,
+                               "track_scores": true, "track_total_hits": true}),
+                        json!({"query": wrapped, "sort": [{"AGE_DECES": "asc"}], "from": 9_000,
+                               "size": 10, "track_scores": true, "track_total_hits": true}),
+                    ] {
+                        take_field_sort_topk_served_for_test();
+                        let fast = run(&body);
+                        assert_eq!(
+                            take_field_sort_topk_served_for_test(),
+                            1,
+                            "{layout:?} fs/{name} boost={boost:?}: field_sort must serve {body}"
+                        );
+                        let reference = run_general(&body);
+                        assert_eq!(
+                            fast["hits"], reference["hits"],
+                            "{layout:?} fs/{name} boost={boost:?}: field_sort parity {body}"
+                        );
+                    }
+
+                    // 3c. `run_topk_keyword_sort` (stored `NOM.raw` column).
+                    for body in [
+                        json!({"query": wrapped, "sort": [{"NOM.raw": "asc"}], "size": 10,
+                               "track_scores": true, "track_total_hits": true}),
+                        json!({"query": wrapped, "sort": [{"NOM.raw": "asc"}, {"_score": "desc"}],
+                               "size": 10, "track_total_hits": true}),
+                        json!({"query": wrapped, "sort": [{"NOM.raw": "asc"}], "size": 10,
+                               "min_score": keep_min, "track_scores": true, "track_total_hits": true}),
+                        json!({"query": wrapped, "sort": [{"NOM.raw": "asc"}], "size": 10,
+                               "min_score": drop_min, "track_scores": true, "track_total_hits": true}),
+                        json!({"query": wrapped, "sort": [{"NOM.raw": "asc"}], "size": 0,
+                               "track_scores": true, "track_total_hits": true}),
+                        json!({"query": wrapped, "sort": [{"NOM.raw": "asc"}], "from": 9_000,
+                               "size": 10, "track_scores": true, "track_total_hits": true}),
+                    ] {
+                        take_keyword_sort_topk_served_for_test();
+                        let fast = run(&body);
+                        assert_eq!(
+                            take_keyword_sort_topk_served_for_test(),
+                            1,
+                            "{layout:?} fs/{name} boost={boost:?}: keyword_sort must serve {body}"
+                        );
+                        let reference = run_general(&body);
+                        assert_eq!(
+                            fast["hits"], reference["hits"],
+                            "{layout:?} fs/{name} boost={boost:?}: keyword_sort parity {body}"
+                        );
+                    }
+
+                    // 3d. `run_doc_values_aggregations` (`size: 0` + `min_score`).
+                    for (min_score, expect_total) in
+                        [(keep_min, expected.len() as u64), (drop_min, 0)]
+                    {
+                        let body = json!({
+                            "query": wrapped,
+                            "size": 0,
+                            "min_score": min_score,
+                            "track_total_hits": true,
+                            "aggs": {"sex": {"terms": {"field": "SEXE"}}}
+                        });
+                        super::doc_values_aggs::set_doc_values_aggs_override_for_test(Some(true));
+                        super::doc_values_aggs::take_doc_values_aggs_served_for_test();
+                        let fast = run(&body);
+                        let served = super::doc_values_aggs::take_doc_values_aggs_served_for_test();
+                        super::doc_values_aggs::set_doc_values_aggs_override_for_test(None);
+                        assert_eq!(
+                            served, 1,
+                            "{layout:?} fs/{name} boost={boost:?}: doc_values_aggs must serve {body}"
+                        );
+                        let reference = run_general(&body);
+                        assert_eq!(
+                            fast["hits"], reference["hits"],
+                            "{layout:?} fs/{name} boost={boost:?}: doc_values_aggs hits parity {body}"
+                        );
+                        assert_eq!(
+                            fast["aggregations"], reference["aggregations"],
+                            "{layout:?} fs/{name} boost={boost:?}: doc_values_aggs aggs parity {body}"
+                        );
+                        assert_eq!(fast["hits"]["total"]["value"], expect_total);
+                    }
+                }
             }
         });
     }
