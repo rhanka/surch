@@ -439,3 +439,72 @@ fn should_clauses_left_equal_to_msm_join_the_conjunction_sum() {
     let d2 = oracle_double_sum(&[dupont((2, 3), 1.0), raw, martin]);
     assert_eq!(hits, bits(&[("2", d2)]));
 }
+
+#[test]
+fn range_and_exists_root_and_bool_contexts_keep_es_scores() {
+    let state = AppState::default();
+    let mapping = IndexMapping::from_properties_value(&json!({
+        "NOM": {"type": "text"},
+        "AGE": {"type": "short"},
+        "TAG": {"type": "keyword"},
+    }))
+    .expect("valid mapping");
+    state.create_index(INDEX, Some(mapping), json!({}), Default::default());
+    let docs = [
+        json!({"NOM": "dupont jean", "AGE": 70, "TAG": "a"}),
+        json!({"NOM": "dupont", "AGE": 80}),
+        json!({"NOM": "martin dupont dupont", "AGE": 70, "TAG": "b"}),
+        json!({"NOM": "durand", "AGE": 90}),
+    ];
+    for (id, doc) in docs.into_iter().enumerate() {
+        state.index_document(INDEX, &id.to_string(), doc);
+    }
+    state.refresh_index(INDEX).unwrap();
+
+    let range = json!({"range": {"AGE": {"lte": 75}}});
+    let exists = json!({"exists": {"field": "TAG"}});
+
+    // Root `range` and `exists`: ES constant score 1.0.
+    for clause in [&range, &exists] {
+        let (hits, max) = search(&state, json!({"query": clause}));
+        assert_eq!(hits, bits(&[("0", 1.0), ("2", 1.0)]));
+        assert_eq!(max, Some(1.0_f32.to_bits()));
+    }
+
+    // `bool.must`: each constant-score clause contributes 1.0.
+    for clause in [&range, &exists] {
+        let (hits, max) = search(&state, json!({"query": {"bool": {"must": [clause]}}}));
+        assert_eq!(hits, bits(&[("0", 1.0), ("2", 1.0)]));
+        assert_eq!(max, Some(1.0_f32.to_bits()));
+    }
+    let (hits, max) = search(
+        &state,
+        json!({"query": {"bool": {"must": [range.clone(), exists.clone()]}}}),
+    );
+    assert_eq!(hits, bits(&[("0", 2.0), ("2", 2.0)]));
+    assert_eq!(max, Some(2.0_f32.to_bits()));
+
+    // `bool.filter`: filter-only scores 0.0.
+    for clause in [&range, &exists] {
+        let (hits, max) = search(&state, json!({"query": {"bool": {"filter": [clause]}}}));
+        assert_eq!(hits, bits(&[("0", 0.0), ("2", 0.0)]));
+        assert_eq!(max, Some(0.0_f32.to_bits()));
+    }
+
+    // `bool.should` beside `must`: adds 1.0 iff the clause matches (docs 0 and 2, not doc 1).
+    for clause in [&range, &exists] {
+        let (hits, _) = search(
+            &state,
+            json!({"query": {"bool": {
+                "must": [{"match": {"NOM": "dupont"}}],
+                "should": [clause]
+            }}}),
+        );
+        let d0 = dupont((1, 2), 1.0) + 1.0;
+        let d1 = dupont((1, 1), 1.0);
+        let d2 = dupont((2, 3), 1.0) + 1.0;
+        let mut expected = vec![("0", d0), ("1", d1), ("2", d2)];
+        expected.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(b.0)));
+        assert_eq!(hits, bits(&expected));
+    }
+}

@@ -462,12 +462,13 @@ async fn a_score_sort_clause_reports_the_score_without_track_scores() {
     }
 }
 
-/// CPU Lot 3a review (P1-2): a query Surch never scores (`range`, `exists`,
-/// `terms` are constant-score queries in ES) still has a score — its boost,
-/// `1.0` here. A request that reports it (`track_scores`, a `_score` clause)
-/// reports that constant on both sides: `_score: 1.0` on every hit and
-/// `max_score: 1.0`. `null` scores next to a numeric `max_score` is a shape
-/// ES 7 cannot render.
+/// CPU Lot 3a review (P1-2): a constant-score query (`range`, `exists`,
+/// `terms` in ES) still has a score — its boost, `1.0` here (`range` and
+/// `exists` now also carry it under the default score sort; `terms` remains
+/// outside `is_scoring_query`). A request that reports it (`track_scores`, a
+/// `_score` clause) reports that constant on both sides: `_score: 1.0` on
+/// every hit and `max_score: 1.0`. `null` scores next to a numeric `max_score`
+/// is a shape ES 7 cannot render.
 #[tokio::test]
 async fn track_scores_on_a_constant_score_query_reports_the_es_constant() {
     let state = deces().await;

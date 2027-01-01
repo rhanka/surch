@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 
 use serde_json::{json, Value};
 
-use super::l1c_tests::{build, serialized, INDEX, LAYOUTS};
+use super::l1c_tests::{build, serialized, Layout, INDEX, LAYOUTS};
 use super::{
     parse_search_request, query_matches, run_search, run_search_checked,
     take_full_scan_fallbacks_for_test, ROOT_RANGE_TOPK_DISABLED,
@@ -158,7 +158,42 @@ async fn root_range_window_is_the_general_path_page() {
                 ROOT_RANGE_TOPK_DISABLED.with(|cell| cell.set(false));
                 assert_eq!(fast.to_string(), reference.to_string(), "{layout:?} {body}");
                 if !sorted {
-                    assert_eq!(fast["hits"]["max_score"], Value::Null, "{body}");
+                    let size_zero = body.get("size") == Some(&json!(0));
+                    let filtered_out = body
+                        .get("min_score")
+                        .and_then(Value::as_f64)
+                        .is_some_and(|min| min > 1.0);
+                    if filtered_out {
+                        assert_eq!(fast["hits"]["max_score"], Value::Null, "{body}");
+                        assert_eq!(fast["hits"]["total"]["value"], json!(0), "{body}");
+                        assert!(
+                            fast["hits"]["hits"].as_array().is_some_and(Vec::is_empty),
+                            "{body}"
+                        );
+                    } else if size_zero {
+                        assert_eq!(fast["hits"]["max_score"], Value::Null, "{body}");
+                        assert!(
+                            fast["hits"]["hits"].as_array().is_some_and(Vec::is_empty),
+                            "{body}"
+                        );
+                    } else {
+                        assert!(
+                            fast["hits"]["total"]["value"]
+                                .as_u64()
+                                .is_some_and(|total| total > 0),
+                            "{body}"
+                        );
+                        assert_eq!(fast["hits"]["max_score"], json!(1.0), "{body}");
+                        let hits = fast["hits"]["hits"].as_array().expect("hits");
+                        if body.get("from") == Some(&json!(9_000)) {
+                            assert!(hits.is_empty(), "{body}");
+                        } else {
+                            assert!(!hits.is_empty(), "{body}");
+                            for hit in hits {
+                                assert_eq!(hit["_score"], json!(1.0), "{body}");
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -184,6 +219,164 @@ async fn mixed_date_kinds_keep_the_source_scan() {
     let response = run(&state, &json!({"query": query, "size": 1_000}));
     assert_eq!(take_full_scan_fallbacks_for_test(), 1);
     assert_eq!(hit_ids(&response), expected);
+}
+
+/// PR #131 (es-oracle pass 8): a root `range` on `short`, `date`, or `keyword`
+/// scores its ES constant `1.0` (`_score: 1.0`, `max_score: 1.0`, `null` on
+/// `size: 0` or empty result, `1.0` when `from > total` with `total > 0`) and
+/// honours `min_score` (`0.5` keeps all, `2.0` drops all), with byte-for-byte
+/// parity between `run_topk_root_range` / `run_topk_field_sort` and the
+/// general path.
+#[tokio::test]
+async fn root_range_scores_its_constant_and_honours_min_score() {
+    let docs: Vec<(String, Value)> = (0..180)
+        .map(|n| {
+            let mut source = json!({
+                "UID": format!("uid{n:05}"),
+                "SEXE": if n % 2 == 0 { "F" } else { "M" },
+                FIELD: format!("{}{:02}{:02}", 1930 + n % 50, 1 + n % 12, 1 + n % 28),
+            });
+            if n % 7 != 3 {
+                source["AGE_DECES"] = json!((n as i64 % 110) - 10);
+            }
+            (format!("d{n:05}"), source)
+        })
+        .collect();
+    let layouts = [
+        Layout::SingleRam,
+        Layout::MultiSegment,
+        Layout::DiskBackedWithDeletes,
+    ];
+    for layout in layouts {
+        let state = build(layout, &docs, &[]).await;
+        let run_both = |body: &Value| {
+            let fast = run(&state, body);
+            ROOT_RANGE_TOPK_DISABLED.with(|cell| cell.set(true));
+            super::set_field_sort_topk_disabled_for_test(true);
+            let reference = run(&state, body);
+            super::set_field_sort_topk_disabled_for_test(false);
+            ROOT_RANGE_TOPK_DISABLED.with(|cell| cell.set(false));
+            assert_eq!(fast.to_string(), reference.to_string(), "{layout:?} {body}");
+            fast
+        };
+
+        let cases = [
+            (
+                "short",
+                json!({"range": {"AGE_DECES": {"gte": 8, "lte": 87}}}),
+                json!({"range": {"AGE_DECES": {"gt": 200}}}),
+            ),
+            (
+                "date",
+                json!({"range": {FIELD: {"gte": "19400101", "lte": "19551231"}}}),
+                json!({"range": {FIELD: {"gte": "20990101"}}}),
+            ),
+            (
+                "keyword",
+                json!({"range": {"UID": {"gte": "uid00010", "lte": "uid00049"}}}),
+                json!({"range": {"UID": {"gte": "zzz"}}}),
+            ),
+        ];
+
+        for (kind, query, empty_query) in cases {
+            let expected = oracle(&state, &query);
+            assert!(!expected.is_empty(), "{layout:?} {kind}: range must match");
+
+            let plain = run_both(&json!({
+                "query": query,
+                "size": 10,
+                "track_total_hits": true
+            }));
+            assert_eq!(
+                plain["hits"]["total"]["value"],
+                json!(expected.len()),
+                "{layout:?} {kind}: total"
+            );
+            assert_eq!(
+                plain["hits"]["max_score"],
+                json!(1.0),
+                "{layout:?} {kind}: max_score"
+            );
+            let hits = plain["hits"]["hits"].as_array().expect("hits");
+            assert!(!hits.is_empty(), "{layout:?} {kind}: hits");
+            for hit in hits {
+                assert_eq!(hit["_score"], json!(1.0), "{layout:?} {kind}: _score");
+            }
+
+            let kept = run_both(&json!({
+                "query": query,
+                "size": 10,
+                "min_score": 0.5,
+                "track_total_hits": true
+            }));
+            assert_eq!(
+                kept["hits"]["total"]["value"],
+                json!(expected.len()),
+                "{layout:?} {kind}: min_score 0.5 keeps all"
+            );
+            assert_eq!(kept["hits"]["max_score"], json!(1.0));
+
+            let dropped = run_both(&json!({
+                "query": query,
+                "size": 10,
+                "min_score": 2.0,
+                "track_total_hits": true
+            }));
+            assert_eq!(
+                dropped["hits"]["total"]["value"],
+                json!(0),
+                "{layout:?} {kind}: min_score 2.0 drops all"
+            );
+            assert!(dropped["hits"]["hits"]
+                .as_array()
+                .is_some_and(Vec::is_empty));
+            assert_eq!(dropped["hits"]["max_score"], Value::Null);
+
+            let size_zero = run_both(&json!({
+                "query": query,
+                "size": 0,
+                "track_total_hits": true
+            }));
+            assert_eq!(size_zero["hits"]["total"]["value"], json!(expected.len()));
+            assert!(size_zero["hits"]["hits"]
+                .as_array()
+                .is_some_and(Vec::is_empty));
+            assert_eq!(size_zero["hits"]["max_score"], Value::Null);
+
+            let past_end = run_both(&json!({
+                "query": query,
+                "from": 9_000,
+                "size": 10,
+                "track_total_hits": true
+            }));
+            assert_eq!(past_end["hits"]["total"]["value"], json!(expected.len()));
+            assert!(past_end["hits"]["hits"]
+                .as_array()
+                .is_some_and(Vec::is_empty));
+            assert_eq!(past_end["hits"]["max_score"], json!(1.0));
+
+            let empty = run_both(&json!({
+                "query": empty_query,
+                "size": 10,
+                "track_total_hits": true
+            }));
+            assert_eq!(empty["hits"]["total"]["value"], json!(0));
+            assert!(empty["hits"]["hits"].as_array().is_some_and(Vec::is_empty));
+            assert_eq!(empty["hits"]["max_score"], Value::Null);
+
+            // Field-sorted range honours `min_score` identically on
+            // `run_topk_field_sort` and the general path.
+            let sorted_dropped = run_both(&json!({
+                "query": query,
+                "sort": [{FIELD: "asc"}],
+                "min_score": 2.0,
+                "size": 10,
+                "track_total_hits": true
+            }));
+            assert_eq!(sorted_dropped["hits"]["total"]["value"], json!(0));
+            assert_eq!(sorted_dropped["hits"]["max_score"], Value::Null);
+        }
+    }
 }
 
 /// A failed postings read is the 500, never a partial answer.
