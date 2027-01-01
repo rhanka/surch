@@ -101,6 +101,8 @@ export const NOT_COVERED = {
   'bulk-bench-peak-rss': 'Peak RSS of bulk_bench at 1x Lot C or less (M2): bulk_bench reports peak_rss_kib, no gate reads it. The gate peak-rss-lot-c reads the server over HTTP under jemalloc, not bulk_bench.',
   'es-throughput': 'Throughput of ES 8.6.1 at equal CPU (program gate at 28.9 M docs): ES is not run.',
   'm0-matrix': 'Full-scale M0 matrix of Lot C and its go/no-go on the spikes S1, S3 to S6 (M0): not run here.',
+  'l69-handoff-vm': 'VM before/after measurement of the generation handoff (Lot 4, L69): sequencer max and p99, publish hold and peak RSS on bulk_bench --mode throughput and --mode g2 --scale smoke --id-set 1000000 --docs 1500000 are not run here (no pre-L69 build, G2 default triggers no publish, and no gate reads sequencer max, publish hold or bulk_bench peak RSS).',
+  'l71-admission-vm': 'VM measurement of bounded bulk admission (Lot 4, L71): throughput and p99 at 1 / 8 / 30 writers against main, with 0 rejections and 0 lost sub-chunks in the dataprep shape, is not run here (no 1 / 8 / 30 writer scaling, no pre-L71 main baseline, and no gate checks item-level 429 rejections).',
 } as const;
 export type NotCovered = keyof typeof NOT_COVERED;
 
@@ -124,6 +126,15 @@ export const OPEN_ITEMS: OpenItem[] = [
   {
     starts: 'Program-level 28.9 M dataprep gate: 0 dropped sub-chunks, 0 timeouts at 10 s, exact `_count`, >= ES 8.6.1 throughput at equal CPU, peak RSS <= 7.5 GiB',
     gates: ['zero-loss-29m', 'peak-rss-29m'], notCovered: ['es-throughput'],
+  },
+  // Lot 4.
+  {
+    starts: 'VM: sequencer max and p99, publish hold and peak RSS of the item above, before and after, on `bulk_bench --mode throughput` and `--mode g2 --scale smoke --id-set 1000000 --docs 1500000`',
+    notCovered: ['l69-handoff-vm'],
+  },
+  {
+    starts: 'Measure bounded bulk admission on the target VM: throughput and p99 at 1 / 8 / 30 writers against `main`, 0 rejections and 0 lost sub-chunks',
+    notCovered: ['l71-admission-vm'],
   },
   // Owner-accepted open gates, and those open without an acceptance.
   { starts: 'Sequencer p99 <= 8 ms', gates: ['sequencer-p99'] },
