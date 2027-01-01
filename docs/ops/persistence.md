@@ -20,6 +20,8 @@ startup without re-analysing a single document.
 |---|---|
 | `SURCH_DATA_DIR=/path` | Persist under `/path`, reopen everything at start. Unset (default): historical in-memory engine, byte-for-byte unchanged. |
 | `SURCH_DATA_VERIFY=size` | At start, check data files by existence + length only (skip the blake3 re-hash of `.pst`, `.sub`, `source.dat`). Default: full blake3 verification. Framed metadata files are always hash-checked. |
+| `SURCH_INTEGER_MIGRATION_LIMIT=N` | Maximum live document count allowed for automatic v2 integer migration at server open or restore. Default: `1000000` (fail-closed above 1 M documents so production boots never trigger a long silent rebuild). Any empty, negative or unparseable value fails closed with an error. |
+| `SURCH_MIGRATION_FLUSH_BUDGET_BYTES=B` | Per-chunk `SlotBuilder::memory_bytes` threshold during streaming v1/v2 -> v3 migration. Default: `67108864` (64 MiB), capped by `SURCH_FLUSH_BUDGET_BYTES` when lower. |
 
 At start the server takes an exclusive lock (`LOCK`, `flock`) on the
 directory: a second process on the same directory refuses to start. It
@@ -32,6 +34,28 @@ Linux only (the target image is distroless glibc). The mount must
 support hard links and `rename(2)`; a local volume (PVC, hostPath, NVMe)
 is the expected backend. Network filesystems without POSIX rename
 semantics are not supported.
+
+## Offline migration (`surch-api migrate`)
+
+Indices above `1 000 000` live documents with unverified v2 integer terms are
+refused fail-closed at server startup so a production pod never stalls on a
+long rebuild behind a health probe. To convert a legacy data directory offline
+without starting the HTTP server or background refresh timers, run:
+
+```bash
+SURCH_POSTINGS_DISK=1 SURCH_IDMAP_DISK=1 SURCH_PREFIX_DISK=1 \
+  SURCH_MIGRATION_FLUSH_BUDGET_BYTES=67108864 \
+  surch-api migrate --data-dir /data
+```
+
+`--data-dir <path>` takes precedence over `SURCH_DATA_DIR` (used as fallback
+when `--data-dir` is omitted). The command takes the exclusive `LOCK` on the
+data directory, migrates every eligible v1/v2 index one at a time with no
+document-count cap (`u32::MAX`) while still enforcing `SURCH_POSTINGS_DISK=1`
+above `1 000 000` live documents, logs a per-index summary (`migrated`,
+`reindexed`, segment counts, manifest generations, duration), and exits `0`.
+Re-running `surch-api migrate` on an already migrated v3 directory is
+idempotent (`migrated=false`, `reindexed=0`, manifest generation unchanged).
 
 ## Planned shutdown
 
@@ -98,24 +122,33 @@ versions: `MANI`/`IDMP`/`ALIA` = 1, `META` = 5 (`surch-api::persist`;
 formats 2 through 6 open. Format 2 has no aggregation value kinds.
 Formats 2 and 3 have no field `ignore_above`. The next commit writes format 6
 if any field or subfield declares `index_options`, and format 5 otherwise),
-`SEGM` = 3 (`surch-index::document_index::SEGMENT_FORMAT_VERSION`; formats 1
-and 2 still open. Format 3 persists a per-segment `unpurged_dead` counter
-right after `live_docs` — validated against the segment's holes on open — and
-marks segments with coerced integer postings. Format 1 dictionaries may lack
-the synthesized `""` keyword term, so the first reopen migrates before
-serving: it strictly reindexes every live `_source` document (streamed
-in batches), verifies the reindexed count against `live_count`, and commits
-the format-3 generation in place, refusing the open if any document cannot
-be reindexed or the commit fails — no partially rebuilt index is served, and
-a restart never redoes a committed migration. Format 2 has no persisted
-`unpurged_dead` counter, so reopen derives it from the segment's holes; if
-an index with format-2 segments has unverified integer terms — an integer
-field whose `META` value kind is not `Integer`/`NoValue`, a `byte`/`short`
-field with non-canonical or out-of-range v2 terms, or an integer sub-field —
-reopen migrates it from `_source` into format 3 when `live_count` is at most
-1 000 000, and refuses to open above that limit. Otherwise format-2 segments
-open directly and their `.seg` files are rewritten as format 3 on the first
-commit while keeping their `.pst` and `.sub` files).
+`SEGM` = 3 (`surch-index::document_index::SEGMENT_FORMAT_VERSION`; format 3
+persists a per-segment `unpurged_dead` counter right after `live_docs` —
+validated against the segment's holes on open — and marks segments with
+coerced integer postings. Formats 1 and 2 still open: the reader first peeks
+only the 52-byte `.seg` headers without decoding segment payloads. Format 1
+dictionaries may lack the synthesized `""` keyword term, so the first reopen
+always migrates from `_source` before serving. Format 2 has no persisted
+`unpurged_dead` counter, so reopen derives it from the segment's holes; when
+metadata or narrow (`byte`/`short`) term checks detect unverified integer
+terms — an integer field whose `META` value kind is not `Integer`/`NoValue`,
+a `byte`/`short` field with non-canonical or out-of-range v2 terms, or an
+integer sub-field — reopen migrates from `_source` into format 3 when
+`live_count` is at most `SURCH_INTEGER_MIGRATION_LIMIT` (default `1 000 000`),
+and refuses to open above that limit. Otherwise format-2 segments open
+directly and their `.seg` files are rewritten as format 3 on the first commit
+while keeping their `.pst` and `.sub` files. Migration strictly reindexes
+every live `_source` document by streaming contiguous `doc_id` chunks bounded
+by `SURCH_MIGRATION_FLUSH_BUDGET_BYTES` (default 64 MiB), verifies the
+reindexed count against `live_count`, reuses `source.dat` and `ids-*.ids`
+without rewriting them, purges deleted documents (`docs.deleted = 0`),
+re-anchors on-disk prefix postings when `SURCH_PREFIX_DISK=1`, and commits
+the format-3 generation atomically in place — refusing the open before the
+manifest rename if any document cannot be reindexed, if the commit fails, if
+`live_count > SURCH_INTEGER_MIGRATION_LIMIT` (for unverified v2 integer
+terms), or if `live_count > 1_000_000` without `SURCH_POSTINGS_DISK=1`: no
+partially rebuilt index is served, and a restart never redoes a committed
+migration).
 
 ### What each file holds
 

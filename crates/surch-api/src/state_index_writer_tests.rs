@@ -104,6 +104,536 @@ fn legacy_integer_segments_migrate_or_upgrade_before_serving() {
     }
 }
 
+/// Build a v2 index whose `AGE_DECES` field is mapped as `short` while its
+/// `_source` and `value_kinds` hold `87.0` (unverified non-integer), then
+/// corrupt the `.seg` payload past its 52-byte framed header so any attempt to
+/// decode the segment body fails with a checksum/corrupt error.
+fn build_v2_unverified_integer_corrupt_body_fixture(
+    tag: &str,
+) -> (
+    crate::test_scratch::Scratch,
+    std::path::PathBuf,
+    IndexManifest,
+) {
+    let root = crate::test_scratch::Scratch::new(tag);
+    let dir = root
+        .join("indices")
+        .join(crate::persist::encode_index_dir_name(DOCS));
+    let mapping_with = |kind| {
+        let mut mapping = IndexMapping::new();
+        mapping.set_field_mapping("AGE_DECES", FieldMapping::new(kind, None));
+        mapping
+    };
+    let old_mapping = mapping_with(FieldType::Double);
+    {
+        let app = AppState::open_with_data_dir(&root).unwrap();
+        app.create_index(DOCS, Some(old_mapping.clone()), json!({}), BTreeMap::new());
+        app.apply_document_writes(vec![index_op("d0", json!({"AGE_DECES": 87.0}))]);
+        app.refresh_index(DOCS).unwrap();
+    }
+    let (_, mut index) = InMemoryIndex::open_persisted(&dir, true).unwrap();
+    index.mapping = Arc::new(mapping_with(FieldType::Short));
+    index.persist_opened(DOCS).unwrap();
+    drop(index);
+
+    let mut legacy = IndexManifest::read(&dir).unwrap();
+    legacy.segments[0] = surch_index::document_index::write_v2_segment_for_test(
+        &dir,
+        legacy.next_file_id,
+        &old_mapping,
+        &[(0, vec![("AGE_DECES".to_owned(), "87.0".to_owned())])],
+    )
+    .unwrap();
+    legacy.next_file_id += 1;
+    legacy.write(&dir).unwrap();
+
+    // Corrupt every payload byte after the 52-byte framed header while keeping
+    // the header (magic, kind, version=2, payload_len, expected_hash) and file
+    // length intact: peeking the header succeeds, decoding the body must fail.
+    let seg_path = dir.join(&legacy.segments[0].meta.name);
+    let mut bytes = std::fs::read(&seg_path).unwrap();
+    assert!(bytes.len() > 52, "segment file must carry a payload");
+    bytes[52..].fill(0xFF);
+    std::fs::write(&seg_path, &bytes).unwrap();
+
+    (root, dir, legacy)
+}
+
+#[test]
+fn open_refuses_v2_unverified_integer_without_decoding_segments() {
+    let (_root, dir, legacy) =
+        build_v2_unverified_integer_corrupt_body_fixture("m1-refuse-lazy-seg");
+    let before = DocumentIndex::thread_segment_decode_count();
+    let error = InMemoryIndex::open_persisted_with_integer_migration_limit(&dir, true, 0)
+        .expect_err("unverified v2 integer above limit must be refused");
+    let decoded = DocumentIndex::thread_segment_decode_count() - before;
+    assert!(
+        error
+            .to_string()
+            .contains("unverified v2 integer terms in field [AGE_DECES]"),
+        "expected unverified integer refusal, got: {error}"
+    );
+    assert_eq!(decoded, 0, "refusal must not decode any .seg payload");
+    assert_eq!(
+        IndexManifest::read(&dir).unwrap().generation,
+        legacy.generation
+    );
+}
+
+#[test]
+fn open_migrates_v2_unverified_integer_without_decoding_segments() {
+    let (_root, dir, legacy) =
+        build_v2_unverified_integer_corrupt_body_fixture("m1-migrate-lazy-seg");
+    let before = DocumentIndex::thread_segment_decode_count();
+    let (_, opened) = InMemoryIndex::open_persisted_with_integer_migration_limit(
+        &dir, true, 1_000_000,
+    )
+    .expect("v2 unverified integer under limit must migrate from _source without decoding .seg");
+    let decoded = DocumentIndex::thread_segment_decode_count() - before;
+    assert_eq!(
+        decoded, 0,
+        "migration must skip decoding legacy .seg payloads"
+    );
+    assert_eq!(opened.index.term_doc_ids("AGE_DECES", "87"), vec![0]);
+    assert!(!opened.index.has_v2_segments());
+    let migrated_manifest = IndexManifest::read(&dir).unwrap();
+    assert_eq!(migrated_manifest.generation, legacy.generation + 1);
+    drop(opened);
+
+    let (_, reopened) = InMemoryIndex::open_persisted_with_integer_migration_limit(&dir, true, 0)
+        .expect("migrated v3 index must reopen cleanly under limit 0");
+    assert_eq!(reopened.index.term_doc_ids("AGE_DECES", "87"), vec![0]);
+    assert_eq!(
+        IndexManifest::read(&dir).unwrap().generation,
+        migrated_manifest.generation
+    );
+}
+
+fn build_streaming_v2_fixture(
+    tag: &str,
+    total_docs: u32,
+    deleted: &BTreeSet<u32>,
+    poison_doc: Option<u32>,
+) -> (
+    crate::test_scratch::Scratch,
+    std::path::PathBuf,
+    IndexManifest,
+) {
+    let root = crate::test_scratch::Scratch::new(tag);
+    let dir = root
+        .join("indices")
+        .join(crate::persist::encode_index_dir_name(DOCS));
+    let mapping_with = |age_type| {
+        let mut mapping = IndexMapping::new();
+        mapping.set_field_mapping("AGE_DECES", FieldMapping::new(age_type, None));
+        mapping.set_field_mapping(
+            "DATE_DECES",
+            FieldMapping::new(FieldType::Text, None).with_index_prefixes(Some(
+                surch_index::mapping::FieldPrefixes {
+                    min_chars: 4,
+                    max_chars: 6,
+                },
+            )),
+        );
+        mapping.set_field_mapping("NOM", FieldMapping::new(FieldType::Text, None));
+        mapping
+    };
+    let old_mapping = mapping_with(FieldType::Keyword);
+    let new_mapping = mapping_with(FieldType::Short);
+    {
+        let app = AppState::open_with_data_dir(&root).unwrap();
+        app.create_index(DOCS, Some(old_mapping.clone()), json!({}), BTreeMap::new());
+        let mut writes = Vec::with_capacity(total_docs as usize);
+        for i in 0..total_docs {
+            let mut doc = serde_json::Map::new();
+            match i % 4 {
+                0 => {
+                    doc.insert("AGE_DECES".to_owned(), json!(87.0));
+                }
+                1 => {
+                    doc.insert("AGE_DECES".to_owned(), json!(87));
+                }
+                2 => {
+                    doc.insert("AGE_DECES".to_owned(), json!(""));
+                }
+                _ => {}
+            }
+            doc.insert(
+                "DATE_DECES".to_owned(),
+                json!(format!(
+                    "19{:02}{:02}{:02}",
+                    40 + (i % 60),
+                    1 + (i % 12),
+                    1 + (i % 28)
+                )),
+            );
+            doc.insert(
+                "NOM".to_owned(),
+                json!(format!(
+                    "famille_{i} quartier_{} commune_{}",
+                    i % 37,
+                    i % 53
+                )),
+            );
+            if poison_doc == Some(i) {
+                doc.insert(String::new(), json!("boom"));
+            }
+            writes.push(index_op(&format!("d{i}"), Value::Object(doc)));
+        }
+        app.apply_document_writes(writes);
+        if let Some(poison) = poison_doc {
+            assert!(
+                app.get_document(DOCS, &format!("d{poison}")).is_some(),
+                "poisoned doc {poison} must remain stored in _source"
+            );
+        }
+        if !deleted.is_empty() {
+            let deletes: Vec<_> = deleted
+                .iter()
+                .map(|i| delete_op(&format!("d{i}")))
+                .collect();
+            app.apply_document_writes(deletes);
+        }
+        app.refresh_index(DOCS).unwrap();
+    }
+    let (_, mut index) = InMemoryIndex::open_persisted(&dir, true).unwrap();
+    index.mapping = Arc::new(new_mapping);
+    index.persist_opened(DOCS).unwrap();
+    drop(index);
+
+    let mut legacy = IndexManifest::read(&dir).unwrap();
+    legacy.segments = vec![surch_index::document_index::write_v2_segment_for_test(
+        &dir,
+        legacy.next_file_id,
+        &old_mapping,
+        &[(0, vec![("AGE_DECES".to_owned(), "87.0".to_owned())])],
+    )
+    .unwrap()];
+    legacy.next_file_id += 1;
+    legacy.write(&dir).unwrap();
+    legacy.collect_garbage(&dir).unwrap();
+    (root, dir, legacy)
+}
+
+#[test]
+fn migrate_legacy_segments_streams_multiple_contiguous_v3_segments() {
+    use tower::ServiceExt;
+
+    let total_docs = 250u32;
+    let mut deleted = BTreeSet::new();
+    deleted.extend(0..5);
+    deleted.extend(120..128);
+    deleted.extend(245..250);
+    let live_ids: Vec<u32> = (0..total_docs).filter(|i| !deleted.contains(i)).collect();
+    let expected_live = live_ids.len();
+    let expected_age_87 = live_ids
+        .iter()
+        .filter(|&&i| i % 4 == 0 || i % 4 == 1)
+        .count() as u64;
+    let expected_age_absent = live_ids
+        .iter()
+        .filter(|&&i| i % 4 == 2 || i % 4 == 3)
+        .count() as u64;
+    let expected_prefix_1940 = live_ids.iter().filter(|&&i| i % 60 == 0).count() as u64;
+    assert!(expected_prefix_1940 > 0);
+
+    let (root, dir, legacy) =
+        build_streaming_v2_fixture("m2-stream-v3", total_docs, &deleted, None);
+    let ids_before = legacy.ids.clone();
+    let source_len_before = legacy.source_len;
+    let gen_before = legacy.generation;
+
+    let mut options = OpenPersistedOptions::new(true, DEFAULT_INTEGER_MIGRATION_LIMIT);
+    options.migration_flush_budget = Some(8 << 10);
+    options.force_postings_disk = Some(true);
+    options.force_idmap_disk = Some(true);
+    options.force_prefix_disk = Some(true);
+
+    let (_, migrated, stats) = InMemoryIndex::open_persisted_detailed(&dir, options)
+        .expect("streaming v2->v3 migration must succeed");
+    let stats = stats.expect("migration must run");
+    assert_eq!(stats.reindexed, expected_live);
+    assert!(
+        migrated.index.segment_count() > 2,
+        "expected > 2 segments (multiple sealed + empty active), got {}",
+        migrated.index.segment_count()
+    );
+    let bounds = migrated.index.segment_doc_bounds();
+    assert!(bounds.len() > 2, "bounds={bounds:?}");
+    assert_eq!(bounds.first().unwrap().0, 0);
+    assert_eq!(bounds.last().unwrap().1, total_docs);
+    for pair in bounds.windows(2) {
+        assert_eq!(
+            pair[0].1, pair[1].0,
+            "segments must tile [0, {total_docs}) contiguously: {bounds:?}"
+        );
+    }
+    assert_eq!(migrated.index.deleted_docs(), 0);
+    assert!(!migrated.index.has_unpurged_dead());
+    assert_eq!(
+        migrated
+            .index
+            .postings_p2_integrity_metrics()
+            .fallback_fields,
+        0
+    );
+    if cfg!(unix) {
+        assert!(
+            migrated.index.prefix_postings_on_disk(),
+            "prefix postings must be re-anchored on disk after migration"
+        );
+        assert!(migrated.dense.disk.is_some());
+    }
+    assert!(!migrated.index.has_v2_segments());
+
+    let manifest_after = IndexManifest::read(&dir).unwrap();
+    assert_eq!(manifest_after.generation, gen_before + 1);
+    assert!(manifest_after.segments.len() > 2);
+    assert_eq!(
+        manifest_after.ids, ids_before,
+        "ids-*.ids must not be rewritten by migration"
+    );
+    assert_eq!(
+        manifest_after.source_len, source_len_before,
+        "source.dat must not be rewritten by migration"
+    );
+    drop(migrated);
+
+    // Reopen through AppState and verify _search == _count parity + _forcemerge.
+    let app = AppState::open_with_data_dir(&root).expect("migrated v3 index reopens");
+    assert_eq!(app.count(DOCS), expected_live as u64);
+    assert_eq!(app.deleted_docs(DOCS), 0);
+    assert!(app.index_segment_count(DOCS) > 2);
+    assert_eq!(
+        app.index_p2_integrity_metrics(DOCS)
+            .unwrap()
+            .fallback_fields,
+        0
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let router = crate::app_router_with_state(crate::AppRouterState {
+        app: app.clone(),
+        ..Default::default()
+    });
+    let check_parity = |query: Value, expected: u64, label: &str| {
+        let router = router.clone();
+        runtime.block_on(async move {
+            let search_req = axum::http::Request::post("/docs/_search")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    json!({"size": 0, "track_total_hits": true, "query": query}).to_string(),
+                ))
+                .unwrap();
+            let search_resp = router.clone().oneshot(search_req).await.unwrap();
+            assert_eq!(search_resp.status(), axum::http::StatusCode::OK, "{label}");
+            let search_bytes = axum::body::to_bytes(search_resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let search_json: Value = serde_json::from_slice(&search_bytes).unwrap();
+            let search_total = search_json["hits"]["total"]["value"].as_u64().unwrap();
+
+            let count_req = axum::http::Request::post("/docs/_count")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(json!({"query": query}).to_string()))
+                .unwrap();
+            let count_resp = router.oneshot(count_req).await.unwrap();
+            assert_eq!(count_resp.status(), axum::http::StatusCode::OK, "{label}");
+            let count_bytes = axum::body::to_bytes(count_resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let count_json: Value = serde_json::from_slice(&count_bytes).unwrap();
+            let count_total = count_json["count"].as_u64().unwrap();
+
+            assert_eq!(search_total, expected, "{label}: _search");
+            assert_eq!(count_total, expected, "{label}: _count");
+        });
+    };
+    check_parity(
+        json!({"term": {"AGE_DECES": 87}}),
+        expected_age_87,
+        "age=87",
+    );
+    check_parity(
+        json!({"term": {"AGE_DECES": 87.0}}),
+        expected_age_87,
+        "age=87.0",
+    );
+    check_parity(
+        json!({"exists": {"field": "AGE_DECES"}}),
+        expected_age_87,
+        "age exists (excludes absent and empty string)",
+    );
+    // `_count` only supports `bool.must`, so verify absent/empty `AGE_DECES`
+    // through `_search` and cross-check its complement against `_count(exists)`.
+    runtime.block_on(async {
+        let absent_query = json!({"bool": {"must_not": [{"exists": {"field": "AGE_DECES"}}]}});
+        let search_req = axum::http::Request::post("/docs/_search")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                json!({"size": 0, "track_total_hits": true, "query": absent_query}).to_string(),
+            ))
+            .unwrap();
+        let search_resp = router.clone().oneshot(search_req).await.unwrap();
+        assert_eq!(search_resp.status(), axum::http::StatusCode::OK);
+        let search_bytes = axum::body::to_bytes(search_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let search_json: Value = serde_json::from_slice(&search_bytes).unwrap();
+        assert_eq!(
+            search_json["hits"]["total"]["value"].as_u64().unwrap(),
+            expected_age_absent,
+            "age absent/empty: _search"
+        );
+        assert_eq!(expected_age_87 + expected_age_absent, expected_live as u64);
+    });
+    check_parity(
+        json!({"prefix": {"DATE_DECES": "1940"}}),
+        expected_prefix_1940,
+        "prefix DATE_DECES 1940",
+    );
+
+    // Force-merge to 1 segment must succeed after streaming migration.
+    runtime.block_on(async {
+        let req = axum::http::Request::post("/docs/_forcemerge?max_num_segments=1")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    });
+    assert!(app.index_segment_count(DOCS) <= 2);
+    assert_eq!(app.deleted_docs(DOCS), 0);
+    check_parity(
+        json!({"term": {"AGE_DECES": 87}}),
+        expected_age_87,
+        "age=87 after forcemerge",
+    );
+    drop((router, app, runtime));
+
+    // Fail-closed: an analysis failure at doc #180 (after earlier chunks were
+    // already sealed to disk) must abort without bumping MANIFEST or leaving
+    // orphan v3 files in the index directory.
+    let (_root_fail, dir_fail, legacy_fail) =
+        build_streaming_v2_fixture("m2-stream-fail-closed", total_docs, &deleted, Some(180));
+    let files_before: BTreeSet<String> = std::fs::read_dir(&dir_fail)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    let error = InMemoryIndex::open_persisted_detailed(&dir_fail, options)
+        .expect_err("analysis failure at doc 180 must refuse migration fail-closed");
+    assert!(
+        error.to_string().contains("document 180"),
+        "expected failure on document 180, got: {error}"
+    );
+    assert_eq!(
+        IndexManifest::read(&dir_fail).unwrap().generation,
+        legacy_fail.generation,
+        "MANIFEST must stay at the legacy generation after a failed migration"
+    );
+    let files_after: BTreeSet<String> = std::fs::read_dir(&dir_fail)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(
+        files_after, files_before,
+        "failed migration must leave no orphan files in the index directory"
+    );
+}
+
+#[test]
+fn migrate_legacy_segments_peak_memory_is_bounded_by_chunk_budget() {
+    let total_docs = 20_000u32;
+    let deleted = BTreeSet::new();
+    let (_root, dir, legacy) =
+        build_streaming_v2_fixture("m2-peak-slot-mem", total_docs, &deleted, None);
+    let budget: u64 = 64 << 10;
+    let mut options = OpenPersistedOptions::new(true, DEFAULT_INTEGER_MIGRATION_LIMIT);
+    options.migration_flush_budget = Some(budget);
+    options.force_postings_disk = Some(true);
+
+    let (_, migrated, stats) = InMemoryIndex::open_persisted_detailed(&dir, options)
+        .expect("20k streaming migration must succeed");
+    let stats = stats.expect("migration must run");
+    assert_eq!(stats.reindexed, total_docs as usize);
+    assert!(
+        stats.chunks_sealed > 2,
+        "expected multiple chunks for 20k docs at 64 KiB budget, got {}",
+        stats.chunks_sealed
+    );
+    assert!(stats.max_slot_bytes > 0);
+    assert!(
+        stats.max_slot_bytes <= 2 * budget,
+        "SlotBuilder peak {} bytes exceeded 2 * budget ({} bytes)",
+        stats.max_slot_bytes,
+        2 * budget
+    );
+    assert_eq!(
+        IndexManifest::read(&dir).unwrap().generation,
+        legacy.generation + 1
+    );
+    assert_eq!(migrated.index.live_doc_count(), total_docs as usize);
+    assert_eq!(migrated.index.deleted_docs(), 0);
+}
+
+#[test]
+fn migrate_legacy_segments_refuses_ram_only_above_one_million_live_docs() {
+    let (_root, dir, _legacy) =
+        build_v2_unverified_integer_corrupt_body_fixture("m2-ram-guard-over-1m");
+    let (_, mut opened) = InMemoryIndex::open_persisted(&dir, true).unwrap();
+    opened.live_count = DEFAULT_INTEGER_MIGRATION_LIMIT + 1;
+    Arc::make_mut(&mut opened.index).set_postings_disk_enabled(false);
+    let error = opened
+        .migrate_legacy_segments()
+        .expect_err("RAM-only migration above 1_000_000 live docs must be refused");
+    assert!(
+        error.to_string().contains("SURCH_POSTINGS_DISK=1"),
+        "expected SURCH_POSTINGS_DISK=1 refusal, got: {error}"
+    );
+}
+
+#[test]
+fn integer_migration_limit_env_parses_and_fails_closed() {
+    assert_eq!(
+        integer_migration_limit_from(None).unwrap(),
+        DEFAULT_INTEGER_MIGRATION_LIMIT
+    );
+    assert_eq!(integer_migration_limit_from(Some("0")).unwrap(), 0);
+    assert_eq!(
+        integer_migration_limit_from(Some("50000000")).unwrap(),
+        50_000_000
+    );
+    assert_eq!(integer_migration_limit_from(Some(" 42 ")).unwrap(), 42);
+    for invalid in ["", "   ", "abc", "-1", "+10", "4294967296"] {
+        assert!(
+            integer_migration_limit_from(Some(invalid)).is_err(),
+            "invalid SURCH_INTEGER_MIGRATION_LIMIT={invalid:?} must fail closed"
+        );
+    }
+
+    assert_eq!(
+        migration_flush_budget_bytes_from(None, None),
+        DEFAULT_MIGRATION_FLUSH_BUDGET_BYTES
+    );
+    assert_eq!(
+        migration_flush_budget_bytes_from(None, Some(32 << 20)),
+        32 << 20
+    );
+    assert_eq!(
+        migration_flush_budget_bytes_from(Some("8192"), Some(256 << 20)),
+        8192
+    );
+    assert_eq!(
+        migration_flush_budget_bytes_from(Some("0"), None),
+        DEFAULT_MIGRATION_FLUSH_BUDGET_BYTES
+    );
+    assert_eq!(
+        migration_flush_budget_bytes_from(Some("invalid"), None),
+        DEFAULT_MIGRATION_FLUSH_BUDGET_BYTES
+    );
+}
+
 struct Rng(u64);
 
 impl Rng {

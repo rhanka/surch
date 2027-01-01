@@ -17,13 +17,25 @@ const DEFAULT_PORT: u16 = 7700;
 const HELP: &str = "\
 surch-api
 
-Run the local Surch HTTP API server.
+Run the local Surch HTTP API server, or migrate persisted legacy indices offline.
+
+Usage:
+  surch-api
+  surch-api migrate [--data-dir <path>]
 
 Environment:
   SURCH_HOST      Bind host, defaults to 127.0.0.1
   SURCH_PORT      Bind port, defaults to 7700
   SURCH_DATA_DIR  Persist indices under this directory and reopen them at
-                  start (unset: in-memory only). See docs/ops/persistence.md
+                  start (unset: in-memory only). Fallback for `migrate`.
+                  See docs/ops/persistence.md
+  SURCH_INTEGER_MIGRATION_LIMIT
+                  Max live documents allowed for automatic v2 integer migration
+                  at open (default: 1000000; invalid values fail closed).
+                  `surch-api migrate` overrides this limit.
+  SURCH_MIGRATION_FLUSH_BUDGET_BYTES
+                  Per-chunk SlotBuilder byte budget during streaming legacy
+                  migration (default: 67108864 = 64 MiB)
   SURCH_MEMORY_LIMIT_BYTES    Process memory budget for scroll sizing (bytes)
   SURCH_SEARCH_THREADS         Search workers (default: available CPU budget)
   SURCH_SEARCH_QUEUE_CAPACITY  Waiting HTTP requests (default: 1000)
@@ -40,6 +52,7 @@ Environment:
 enum RunMode {
     Serve,
     Help,
+    Migrate { data_dir: std::path::PathBuf },
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -88,20 +101,67 @@ where
         .map(std::path::PathBuf::from)
 }
 
-fn run_mode_from_args<I, S>(args: I) -> RunMode
+fn run_mode_from_args_and_env<I, S, E, K, V>(args: I, vars: E) -> Result<RunMode, String>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
+    E: IntoIterator<Item = (K, V)>,
+    K: AsRef<str>,
+    V: AsRef<str>,
 {
-    if args
+    let rest: Vec<String> = args
         .into_iter()
         .skip(1)
-        .any(|arg| matches!(arg.as_ref(), "-h" | "--help"))
+        .map(|arg| arg.as_ref().to_owned())
+        .collect();
+    if rest
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
     {
-        RunMode::Help
-    } else {
-        RunMode::Serve
+        return Ok(RunMode::Help);
     }
+    let Some(first) = rest.first() else {
+        return Ok(RunMode::Serve);
+    };
+    if first != "migrate" {
+        return Err(format!(
+            "unknown argument `{first}` (run with --help for usage)"
+        ));
+    }
+    let mut explicit_dir: Option<std::path::PathBuf> = None;
+    let mut idx = 1usize;
+    while idx < rest.len() {
+        let arg = &rest[idx];
+        if arg == "--data-dir" {
+            let Some(value) = rest.get(idx + 1) else {
+                return Err("--data-dir requires a path argument".to_owned());
+            };
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return Err("--data-dir path must not be empty".to_owned());
+            }
+            explicit_dir = Some(std::path::PathBuf::from(trimmed));
+            idx += 2;
+        } else if let Some(value) = arg.strip_prefix("--data-dir=") {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return Err("--data-dir path must not be empty".to_owned());
+            }
+            explicit_dir = Some(std::path::PathBuf::from(trimmed));
+            idx += 1;
+        } else {
+            return Err(format!("unknown argument `{arg}` for `migrate`"));
+        }
+    }
+    let data_dir = explicit_dir
+        .or_else(|| data_dir_from_env(vars))
+        .ok_or_else(|| {
+            format!(
+                "migrate requires --data-dir <path> or {}",
+                surch_api::persist::DATA_DIR_ENV
+            )
+        })?;
+    Ok(RunMode::Migrate { data_dir })
 }
 
 /// Default idle interval of the small-index auto-commit (ms).
@@ -220,9 +280,53 @@ fn commit_on_shutdown(app: &surch_api::state::AppState) -> std::io::Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    if run_mode_from_args(env::args()) == RunMode::Help {
-        print!("{HELP}");
-        return Ok(());
+    let mode = match run_mode_from_args_and_env(env::args(), env::vars()) {
+        Ok(mode) => mode,
+        Err(message) => {
+            eprintln!("surch-api: {message}");
+            return Err(message.into());
+        }
+    };
+    match mode {
+        RunMode::Help => {
+            print!("{HELP}");
+            return Ok(());
+        }
+        RunMode::Migrate { data_dir } => {
+            surch_api::telemetry::init_telemetry();
+            warn_of_a_low_file_limit();
+            surch_index::postings::set_spill_dir(Some(data_dir.join("tmp")));
+            let report =
+                surch_api::state::AppState::migrate_data_dir(&data_dir).map_err(|error| {
+                    eprintln!(
+                        "surch-api: migration failed for {}: {error}",
+                        data_dir.display()
+                    );
+                    error
+                })?;
+            for entry in &report.indices {
+                eprintln!(
+                    "surch-api: migrate index={} migrated={} live_count={} reindexed={} \
+                     segments={}->{} generation={}->{} elapsed_ms={}",
+                    entry.index,
+                    entry.migrated,
+                    entry.live_count,
+                    entry.reindexed,
+                    entry.segments_before,
+                    entry.segments_after,
+                    entry.generation_before,
+                    entry.generation_after,
+                    entry.elapsed_ms,
+                );
+            }
+            eprintln!(
+                "surch-api: migration complete for {} ({} indices)",
+                data_dir.display(),
+                report.indices.len()
+            );
+            return Ok(());
+        }
+        RunMode::Serve => {}
     }
 
     surch_api::telemetry::init_telemetry();
@@ -295,7 +399,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        data_dir_from_env, run_mode_from_args, server_config_from_env, soft_file_limit, RunMode,
+        data_dir_from_env, run_mode_from_args_and_env, server_config_from_env, soft_file_limit,
+        RunMode,
     };
 
     #[test]
@@ -344,8 +449,78 @@ mod tests {
 
     #[test]
     fn cli_help_request_is_detected_before_server_start() {
-        assert_eq!(run_mode_from_args(["surch-api", "--help"]), RunMode::Help);
-        assert_eq!(run_mode_from_args(["surch-api", "-h"]), RunMode::Help);
-        assert_eq!(run_mode_from_args(["surch-api"]), RunMode::Serve);
+        let empty = std::iter::empty::<(&str, &str)>();
+        assert_eq!(
+            run_mode_from_args_and_env(["surch-api", "--help"], empty.clone()),
+            Ok(RunMode::Help)
+        );
+        assert_eq!(
+            run_mode_from_args_and_env(["surch-api", "-h"], empty.clone()),
+            Ok(RunMode::Help)
+        );
+        assert_eq!(
+            run_mode_from_args_and_env(["surch-api", "migrate", "--help"], empty.clone()),
+            Ok(RunMode::Help)
+        );
+        assert_eq!(
+            run_mode_from_args_and_env(["surch-api"], empty),
+            Ok(RunMode::Serve)
+        );
+    }
+
+    #[test]
+    fn cli_migrate_mode_parses_flag_env_fallback_and_errors() {
+        let empty = std::iter::empty::<(&str, &str)>();
+        assert_eq!(
+            run_mode_from_args_and_env(
+                ["surch-api", "migrate", "--data-dir", "/tmp/d"],
+                empty.clone()
+            ),
+            Ok(RunMode::Migrate {
+                data_dir: std::path::PathBuf::from("/tmp/d"),
+            })
+        );
+        assert_eq!(
+            run_mode_from_args_and_env(
+                ["surch-api", "migrate", "--data-dir=/tmp/eq"],
+                empty.clone()
+            ),
+            Ok(RunMode::Migrate {
+                data_dir: std::path::PathBuf::from("/tmp/eq"),
+            })
+        );
+        assert_eq!(
+            run_mode_from_args_and_env(
+                ["surch-api", "migrate"],
+                [("SURCH_DATA_DIR", "/var/lib/surch")]
+            ),
+            Ok(RunMode::Migrate {
+                data_dir: std::path::PathBuf::from("/var/lib/surch"),
+            })
+        );
+        assert_eq!(
+            run_mode_from_args_and_env(
+                ["surch-api", "migrate", "--data-dir", "/explicit"],
+                [("SURCH_DATA_DIR", "/env")]
+            ),
+            Ok(RunMode::Migrate {
+                data_dir: std::path::PathBuf::from("/explicit"),
+            })
+        );
+        assert!(run_mode_from_args_and_env(["surch-api", "migrate"], empty.clone()).is_err());
+        assert!(
+            run_mode_from_args_and_env(["surch-api", "migrate", "--data-dir"], empty.clone())
+                .is_err()
+        );
+        assert!(run_mode_from_args_and_env(
+            ["surch-api", "migrate", "--data-dir", "  "],
+            empty.clone()
+        )
+        .is_err());
+        assert!(
+            run_mode_from_args_and_env(["surch-api", "migrate", "--unknown"], empty.clone())
+                .is_err()
+        );
+        assert!(run_mode_from_args_and_env(["surch-api", "unknown"], empty).is_err());
     }
 }
