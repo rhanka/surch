@@ -15,7 +15,7 @@ after(() => rmSync(root, { recursive: true, force: true }));
 const FAKE_SERVER = `#!/usr/bin/env node
 const { createServer } = require('node:http');
 const fault = process.env.FAKE_FAULT;
-if (process.env.SURCH_POSTINGS_DISK !== '1' || process.env.SURCH_STRAY || !process.env.MALLOC_CONF) process.exit(9);
+if (process.env.SURCH_POSTINGS_DISK !== '1' || process.env.SURCH_STRAY || !process.env._RJEM_MALLOC_CONF) process.exit(9);
 const indices = new Map();
 let bulks = 0;
 createServer((req, res) => {
