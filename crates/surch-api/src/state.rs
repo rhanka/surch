@@ -4700,47 +4700,79 @@ impl InMemoryIndex {
         );
     }
 
-    /// Strict streaming rebuild for the legacy-segment migration at
-    /// reopen (3rd cross-review P1-1). Unlike [`Self::rebuild_index`]
-    /// (the tolerant mapping-change path), this one is fail-closed and
-    /// bounded: documents are read from `_source`, analysed and
-    /// inserted in batches of 4 096 without ever materialising the
-    /// whole corpus (the collected-`documents` pass of
-    /// `rebuild_index` is exactly what this avoids); the published
-    /// index is only swapped once every live document has been
-    /// reindexed, and any analysis or insertion refusal aborts with
-    /// an error so the caller refuses the open instead of serving a
-    /// partially rebuilt index. Returns the number of documents
-    /// actually reindexed — the caller compares it against the loaded
-    /// `live_count`, so a silently skipped document (e.g. a missing
-    /// `_source` slot) also refuses the open. The caller commits the
-    /// result before serving, so a restart never redoes the migration.
-    fn migrate_legacy_segments(&mut self) -> Result<usize, PersistError> {
+    /// Strict streaming rebuild for the legacy-segment migration at reopen.
+    /// Streams live `_source` documents in bounded `doc_id` chunks using the
+    /// configured migration flush budget (`SURCH_MIGRATION_FLUSH_BUDGET_BYTES`,
+    /// default 64 MiB).
+    fn migrate_legacy_segments(&mut self) -> Result<MigrationStats, PersistError> {
+        let budget = migration_flush_budget_bytes(self.index.generation_flush_budget_bytes());
+        self.migrate_legacy_segments_with_budget(budget)
+    }
+
+    /// Strict streaming rebuild by contiguous `doc_id` chunks bounded by
+    /// `flush_budget_bytes` on [`SlotBuilder::memory_bytes`]. Unlike
+    /// [`Self::rebuild_index`] (the tolerant mapping-change path), this one is
+    /// fail-closed and RAM-bounded: previously decoded legacy segments are
+    /// released before the scan, every chunk `[chunk_base, chunk_end)` seals
+    /// and spills `.pst`/`.sub` immediately when `disk_enabled` is set, and
+    /// any analysis, insertion, or live-count mismatch aborts with an error so
+    /// the caller refuses the open before committing a new `MANIFEST`.
+    fn migrate_legacy_segments_with_budget(
+        &mut self,
+        flush_budget_bytes: u64,
+    ) -> Result<MigrationStats, PersistError> {
         let started = Instant::now();
         let dir = self
             .persist
             .as_ref()
             .map_or_else(std::path::PathBuf::new, |state| state.dir.clone());
         let corrupt = |reason: String| PersistError::corrupt(dir.clone(), reason);
+        let (disk_enabled, _) = self.index.generation_seal_params();
+        if self.live_count > DEFAULT_INTEGER_MIGRATION_LIMIT && !disk_enabled {
+            return Err(corrupt(format!(
+                "legacy migration of {} live documents requires SURCH_POSTINGS_DISK=1; \
+                 refusing RAM-only migration above {DEFAULT_INTEGER_MIGRATION_LIMIT} documents",
+                self.live_count
+            )));
+        }
+
+        let budget = flush_budget_bytes.max(1);
+        let batch_cap = (budget / 2048).clamp(1, 4096) as usize;
         let next_doc_id = self.next_doc_id;
-        // Same value-kinds re-recording as `rebuild_index`, computed
-        // off to the side and only published with the new segment.
+
+        let mut target = DocumentIndex::new();
+        target.set_postings_disk_enabled(disk_enabled);
+        // Drop any old segment tables before streaming chunks so peak RAM
+        // never holds both generations simultaneously.
+        self.scroll_generation = Arc::default();
+        self.index = Arc::new(DocumentIndex::new());
+
+        // Same value-kinds re-recording as `rebuild_index`, computed off to
+        // the side and only published with the new v3 segments.
         let tracker = doc_values::KindTracker::new(&self.mapping);
         let mut value_kinds = doc_values::FieldValueKinds::default();
         let mut slot = surch_index::document_index::generation::SlotBuilder::new();
         let mut analyzed: Vec<(u32, surch_index::document_index::AnalyzedDocument)> =
-            Vec::with_capacity(4096);
+            Vec::with_capacity(batch_cap);
+        let mut chunk_base: u32 = 0;
+        let mut batch_base: u32 = 0;
+        let mut inserted = 0usize;
+        let mut chunks_sealed = 0usize;
+        let mut max_slot_bytes = 0u64;
+
         fn flush_batch(
             slot: &mut surch_index::document_index::generation::SlotBuilder,
             analyzed: &mut Vec<(u32, surch_index::document_index::AnalyzedDocument)>,
+            batch_base: &mut u32,
             dir: &std::path::Path,
         ) -> Result<usize, PersistError> {
             if analyzed.is_empty() {
                 return Ok(0);
             }
-            let base = analyzed.first().expect("non-empty chunk").0;
-            let count = analyzed.last().expect("non-empty chunk").0 - base + 1;
-            let inserted = analyzed.len();
+            let base = *batch_base;
+            let end = analyzed.last().expect("non-empty chunk").0 + 1;
+            let count = end - base;
+            let docs_in_batch = analyzed.len();
             slot.insert_batch(base, count, std::mem::take(analyzed))
                 .map_err(|error| {
                     PersistError::corrupt(
@@ -4751,9 +4783,53 @@ impl InMemoryIndex {
                         ),
                     )
                 })?;
-            Ok(inserted)
+            *batch_base = end;
+            Ok(docs_in_batch)
         }
-        let mut inserted = 0usize;
+
+        fn seal_chunk(
+            target: &mut DocumentIndex,
+            slot: surch_index::document_index::generation::SlotBuilder,
+            doc_base: u32,
+            doc_end: u32,
+            dir: &std::path::Path,
+        ) -> Result<(), PersistError> {
+            if doc_end <= doc_base {
+                return Ok(());
+            }
+            let (disk_enabled, p2_integrity_max_bytes) = target.generation_seal_params();
+            let sealed = surch_index::document_index::generation::seal_generation(
+                surch_index::document_index::generation::FrozenGeneration {
+                    slots: vec![slot],
+                    doc_base,
+                    doc_end,
+                    intra_tombstones: Vec::new(),
+                    disk_enabled,
+                    p2_integrity_max_bytes,
+                },
+            )
+            .ok_or_else(|| {
+                PersistError::corrupt(
+                    dir,
+                    format!(
+                        "legacy migration chunk [{doc_base}, {doc_end}) sealed to nothing; \
+                         refusing to open a partially rebuilt index"
+                    ),
+                )
+            })?;
+            let mut join = target.plan_prefix_join(&sealed, 0);
+            join.build(&sealed);
+            target.install_joined_segment(&sealed, join);
+            target.push_empty_active_segment(sealed.doc_end());
+            let never = std::sync::atomic::AtomicBool::new(false);
+            while let Some(plan) = target.plan_prefix_merge() {
+                if let Some(merged) = plan.build(&never) {
+                    target.install_prefix_merge(&plan, merged);
+                }
+            }
+            Ok(())
+        }
+
         for doc_id in 0..next_doc_id {
             let Some(blob) = self.blob_for_doc_id(doc_id) else {
                 continue;
@@ -4771,16 +4847,39 @@ impl InMemoryIndex {
                     ))
                 })?;
             analyzed.push((doc_id, document));
-            if analyzed.len() == 4096 {
-                inserted += flush_batch(&mut slot, &mut analyzed, &dir)?;
+            if analyzed.len() >= batch_cap {
+                inserted += flush_batch(&mut slot, &mut analyzed, &mut batch_base, &dir)?;
+                let slot_bytes = slot.memory_bytes();
+                max_slot_bytes = max_slot_bytes.max(slot_bytes);
+                if slot_bytes >= budget {
+                    let chunk_end = doc_id + 1;
+                    let taken = std::mem::take(&mut slot);
+                    seal_chunk(&mut target, taken, chunk_base, chunk_end, &dir)?;
+                    chunks_sealed += 1;
+                    chunk_base = chunk_end;
+                    batch_base = chunk_end;
+                    tracing::info!(
+                        target: "surch_api",
+                        dir = %dir.display(),
+                        doc_id = chunk_end,
+                        next_doc_id,
+                        chunks_sealed,
+                        reindexed = inserted,
+                        slot_bytes,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        p2_fallback_fields = target.postings_p2_integrity_metrics().fallback_fields,
+                        "migrating legacy index chunk sealed"
+                    );
+                }
             }
         }
         drop(tracker);
-        inserted += flush_batch(&mut slot, &mut analyzed, &dir)?;
+        inserted += flush_batch(&mut slot, &mut analyzed, &mut batch_base, &dir)?;
+        max_slot_bytes = max_slot_bytes.max(slot.memory_bytes());
         // The count actually reindexed, checked before anything is
         // swapped in: a silently skipped live document (missing
-        // `_source` slot) refuses here, with the published index and
-        // the on-disk generation both untouched.
+        // `_source` slot) refuses here, with the on-disk generation
+        // untouched.
         if inserted != self.live_count as usize {
             return Err(corrupt(format!(
                 "legacy migration reindexed {inserted} document(s) but the loaded \
@@ -4788,39 +4887,11 @@ impl InMemoryIndex {
                 self.live_count
             )));
         }
-        let (disk_enabled, p2_integrity_max_bytes) = self.index.generation_seal_params();
-        let sealed = surch_index::document_index::generation::seal_generation(
-            surch_index::document_index::generation::FrozenGeneration {
-                slots: vec![slot],
-                doc_base: 0,
-                doc_end: next_doc_id,
-                intra_tombstones: Vec::new(),
-                disk_enabled,
-                p2_integrity_max_bytes,
-            },
-        );
-        match sealed {
-            Some(sealed) => {
-                self.scroll_generation = Arc::default();
-                Arc::make_mut(&mut self.index).clear();
-                let writer = Arc::make_mut(&mut self.index);
-                writer.install_sealed_segment(&sealed);
-                writer.push_empty_active_segment(next_doc_id);
-            }
-            None if inserted == 0 => {
-                // No live document to carry over (every loaded slot
-                // was dead): the empty index is the complete result.
-                self.scroll_generation = Arc::default();
-                Arc::make_mut(&mut self.index).clear();
-                Arc::make_mut(&mut self.index).push_empty_active_segment(next_doc_id);
-            }
-            None => {
-                return Err(corrupt(format!(
-                    "legacy migration reindexed {inserted} document(s) but sealed to \
-                     nothing; refusing to open a partially rebuilt index"
-                )));
-            }
+        if chunk_base < next_doc_id {
+            seal_chunk(&mut target, slot, chunk_base, next_doc_id, &dir)?;
+            chunks_sealed += 1;
         }
+        self.index = Arc::new(target);
         self.value_kinds = value_kinds.into();
         self.terms_finalized = false;
         REBUILD_INDEX_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4828,7 +4899,11 @@ impl InMemoryIndex {
             started.elapsed().as_nanos() as u64,
             std::sync::atomic::Ordering::Relaxed,
         );
-        Ok(inserted)
+        Ok(MigrationStats {
+            reindexed: inserted,
+            chunks_sealed,
+            max_slot_bytes,
+        })
     }
 
     /// Install a sealed generation: its segment, its id and prefix layers (each
@@ -12051,6 +12126,119 @@ impl AppState {
 // catalog in `crate::persist`).
 // ---------------------------------------------------------------------------
 
+/// Environment variable overriding [`DEFAULT_INTEGER_MIGRATION_LIMIT`] for a
+/// supervised migration run. Unset defaults to `1_000_000` (fail-closed); any
+/// empty or non-`u32` value fails closed with an error instead of falling back.
+pub const INTEGER_MIGRATION_LIMIT_ENV: &str = "SURCH_INTEGER_MIGRATION_LIMIT";
+/// Default fail-closed document limit above which legacy v2 unverified integer
+/// indices refuse automatic migration at startup unless explicitly overridden.
+pub const DEFAULT_INTEGER_MIGRATION_LIMIT: u32 = 1_000_000;
+/// Environment variable overriding the per-chunk `SlotBuilder::memory_bytes`
+/// threshold used by streaming legacy migrations (default: 64 MiB).
+pub const MIGRATION_FLUSH_BUDGET_ENV: &str = "SURCH_MIGRATION_FLUSH_BUDGET_BYTES";
+/// Default per-chunk `SlotBuilder` budget for streaming legacy migrations (64 MiB).
+pub const DEFAULT_MIGRATION_FLUSH_BUDGET_BYTES: u64 = 64 << 20;
+
+/// Pure fail-closed parser for [`INTEGER_MIGRATION_LIMIT_ENV`]:
+/// - `None` (unset) -> `Ok(DEFAULT_INTEGER_MIGRATION_LIMIT)` (`1_000_000`)
+/// - `Some(raw)` -> trimmed unsigned `u32`, or `Err` on empty, negative,
+///   non-digit, or overflowing values (never a silent fallback).
+pub fn integer_migration_limit_from(value: Option<&str>) -> Result<u32, PersistError> {
+    let Some(raw) = value else {
+        return Ok(DEFAULT_INTEGER_MIGRATION_LIMIT);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(PersistError::corrupt(
+            INTEGER_MIGRATION_LIMIT_ENV,
+            format!(
+                "{INTEGER_MIGRATION_LIMIT_ENV} must be a non-negative integer, got empty value"
+            ),
+        ));
+    }
+    if !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(PersistError::corrupt(
+            INTEGER_MIGRATION_LIMIT_ENV,
+            format!("invalid {INTEGER_MIGRATION_LIMIT_ENV}={raw:?}: expected unsigned integer"),
+        ));
+    }
+    trimmed.parse::<u32>().map_err(|error| {
+        PersistError::corrupt(
+            INTEGER_MIGRATION_LIMIT_ENV,
+            format!("invalid {INTEGER_MIGRATION_LIMIT_ENV}={raw:?}: {error}"),
+        )
+    })
+}
+
+fn integer_migration_limit_from_env() -> Result<u32, PersistError> {
+    match std::env::var(INTEGER_MIGRATION_LIMIT_ENV) {
+        Ok(value) => integer_migration_limit_from(Some(&value)),
+        Err(std::env::VarError::NotPresent) => Ok(DEFAULT_INTEGER_MIGRATION_LIMIT),
+        Err(std::env::VarError::NotUnicode(_)) => Err(PersistError::corrupt(
+            INTEGER_MIGRATION_LIMIT_ENV,
+            format!("{INTEGER_MIGRATION_LIMIT_ENV} is not valid UTF-8"),
+        )),
+    }
+}
+
+fn migration_flush_budget_bytes_from(raw: Option<&str>, flush_cap: Option<u64>) -> u64 {
+    let budget = match raw {
+        None => DEFAULT_MIGRATION_FLUSH_BUDGET_BYTES,
+        Some(value) => match value.trim().parse::<u64>() {
+            Ok(bytes) if bytes > 0 => bytes,
+            _ => {
+                tracing::warn!(
+                    target: "surch_api",
+                    env = MIGRATION_FLUSH_BUDGET_ENV,
+                    %value,
+                    default = DEFAULT_MIGRATION_FLUSH_BUDGET_BYTES,
+                    "invalid or zero migration flush budget; using default"
+                );
+                DEFAULT_MIGRATION_FLUSH_BUDGET_BYTES
+            }
+        },
+    };
+    match flush_cap {
+        Some(cap) if cap > 0 => budget.min(cap),
+        _ => budget,
+    }
+}
+
+fn migration_flush_budget_bytes(flush_cap: Option<u64>) -> u64 {
+    let raw = std::env::var(MIGRATION_FLUSH_BUDGET_ENV).ok();
+    migration_flush_budget_bytes_from(raw.as_deref(), flush_cap)
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct MigrationStats {
+    reindexed: usize,
+    chunks_sealed: usize,
+    max_slot_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OpenPersistedOptions {
+    full_verify: bool,
+    migration_limit: u32,
+    migration_flush_budget: Option<u64>,
+    force_postings_disk: Option<bool>,
+    force_idmap_disk: Option<bool>,
+    force_prefix_disk: Option<bool>,
+}
+
+impl OpenPersistedOptions {
+    fn new(full_verify: bool, migration_limit: u32) -> Self {
+        Self {
+            full_verify,
+            migration_limit,
+            migration_flush_budget: None,
+            force_postings_disk: None,
+            force_idmap_disk: None,
+            force_prefix_disk: None,
+        }
+    }
+}
+
 impl InMemoryIndex {
     /// MVP L6: reopen one committed index directory without re-analysing a
     /// single document. Fails closed on any missing/short/corrupt file or
@@ -12059,7 +12247,8 @@ impl InMemoryIndex {
         dir: &std::path::Path,
         full_verify: bool,
     ) -> Result<(String, Self), PersistError> {
-        Self::open_persisted_with_integer_migration_limit(dir, full_verify, 1_000_000)
+        let limit = integer_migration_limit_from_env()?;
+        Self::open_persisted_with_integer_migration_limit(dir, full_verify, limit)
     }
 
     fn open_persisted_with_integer_migration_limit(
@@ -12067,30 +12256,24 @@ impl InMemoryIndex {
         full_verify: bool,
         migration_limit: u32,
     ) -> Result<(String, Self), PersistError> {
+        let (name, index, _) = Self::open_persisted_detailed(
+            dir,
+            OpenPersistedOptions::new(full_verify, migration_limit),
+        )?;
+        Ok((name, index))
+    }
+
+    fn open_persisted_detailed(
+        dir: &std::path::Path,
+        options: OpenPersistedOptions,
+    ) -> Result<(String, Self, Option<MigrationStats>), PersistError> {
         let manifest = IndexManifest::read(dir)?;
-        manifest.verify_data_files(dir, full_verify)?;
+        manifest.verify_data_files(dir, options.full_verify)?;
 
         // MVP L1c: `META` format 3 appends the value kinds; a format-2
         // file still opens with unknown kinds. Format 4 adds the field
         // `ignore_above`. Format 5 adds the write sequence and versions.
-        let (mut meta, meta_version) =
-            match open_framed_file(dir, &manifest.meta, META_KIND, META_FORMAT_VERSION_V6) {
-                Err(PersistError::VersionMismatch { found, .. })
-                    if matches!(
-                        found,
-                        META_FORMAT_VERSION
-                            | META_FORMAT_VERSION_V4
-                            | META_FORMAT_VERSION_V3
-                            | META_FORMAT_VERSION_V2
-                    ) =>
-                {
-                    (
-                        open_framed_file(dir, &manifest.meta, META_KIND, found)?,
-                        found,
-                    )
-                }
-                other => (other?, META_FORMAT_VERSION_V6),
-            };
+        let (mut meta, meta_version) = open_meta_framed_file(dir, &manifest.meta)?;
         let has_kinds = meta_version >= META_FORMAT_VERSION_V3;
         let mapping = get_mapping(&mut meta, meta_version)?;
         let settings = get_json(&mut meta)?;
@@ -12100,9 +12283,12 @@ impl InMemoryIndex {
         // Memory lot M3: under `SURCH_PREFIX_DISK=1` the prefix postings stay
         // in this meta file, read per query.
         let meta_path = dir.join(&manifest.meta.name);
-        let prefix_file = prefix_disk_enabled(meta.remaining()).then_some(meta_path.as_path());
-        let (document_index, segment_cache) =
-            DocumentIndex::open_persisted_with(dir, &manifest.segments, &mut meta, prefix_file)?;
+        let use_prefix_disk = options.force_prefix_disk.map_or_else(
+            || prefix_disk_enabled(meta.remaining()),
+            |enabled| cfg!(unix) && enabled,
+        );
+        let prefix_file = use_prefix_disk.then_some(meta_path.as_path());
+        let mut document_index = DocumentIndex::read_persisted_index_state(&mut meta, prefix_file)?;
         let value_kinds = if has_kinds {
             let unknown = meta.get_u8()? != 0;
             let count = meta.get_u32()?;
@@ -12120,28 +12306,85 @@ impl InMemoryIndex {
         } else {
             doc_values::FieldValueKinds::unknown()
         };
-        let has_v1 = document_index.has_v1_segments();
-        let unverified_integer = if !has_v1 && document_index.has_v2_segments() {
-            legacy_integer_field(&mapping, &value_kinds, &segment_cache)
-        } else {
-            None
-        };
-        if let Some(field) = unverified_integer
-            .as_ref()
-            .filter(|_| live_count > migration_limit)
-        {
-            return Err(PersistError::corrupt(
-                &meta_path,
-                format!("index [{}] has unverified v2 integer terms in field [{field}]; rebuild the index from _source", manifest.name),
-            ));
-        }
-        let migrate = has_v1 || unverified_integer.is_some();
         let write_history = if meta_version >= META_FORMAT_VERSION {
             WriteHistory::decode(&mut meta, next_doc_id)?
         } else {
             WriteHistory::from_legacy(next_doc_id)
         };
         meta.finish()?;
+
+        // Peek only the 52-byte `.seg` headers before decoding any segment
+        // payload: when `has_v1` or metadata alone proves an unverified v2
+        // integer field, we can refuse above `migration_limit` or migrate from
+        // `_source` without ever decoding the legacy segments into RAM.
+        let (has_v1, has_v2) = DocumentIndex::peek_segment_versions(dir, &manifest.segments)?;
+        let unverified_integer_meta = if !has_v1 && has_v2 {
+            legacy_integer_field_from_metadata(&mapping, &value_kinds)
+        } else {
+            None
+        };
+        if let Some(field) = unverified_integer_meta
+            .as_ref()
+            .filter(|_| live_count > options.migration_limit)
+        {
+            return Err(PersistError::corrupt(
+                &meta_path,
+                format!(
+                    "index [{}] has unverified v2 integer terms in field [{field}]; \
+                     rebuild the index from _source",
+                    manifest.name
+                ),
+            ));
+        }
+        let (migrate, segment_cache) = if has_v1 || unverified_integer_meta.is_some() {
+            document_index.clear();
+            (true, SegmentPersistCache::default())
+        } else {
+            let cache = document_index.load_persisted_segments(dir, &manifest.segments)?;
+            let narrow_unverified = if has_v2 && has_narrow_integer_field(&mapping) {
+                legacy_narrow_integer_field_in_segments(&mapping, &cache)
+            } else {
+                None
+            };
+            if let Some(field) = narrow_unverified
+                .as_ref()
+                .filter(|_| live_count > options.migration_limit)
+            {
+                return Err(PersistError::corrupt(
+                    &meta_path,
+                    format!(
+                        "index [{}] has unverified v2 integer terms in field [{field}]; \
+                         rebuild the index from _source",
+                        manifest.name
+                    ),
+                ));
+            }
+            if narrow_unverified.is_some() {
+                // Release decoded v2 segments before `decode_id_maps_on_disk`
+                // so they never overlap the transient UID FST build.
+                document_index.clear();
+                (true, SegmentPersistCache::default())
+            } else {
+                (false, cache)
+            }
+        };
+        if let Some(enabled) = options.force_postings_disk {
+            document_index.set_postings_disk_enabled(enabled);
+        }
+        if migrate {
+            let (disk_enabled, _) = document_index.generation_seal_params();
+            if live_count > DEFAULT_INTEGER_MIGRATION_LIMIT && !disk_enabled {
+                return Err(PersistError::corrupt(
+                    &meta_path,
+                    format!(
+                        "index [{}] has {live_count} live documents and requires \
+                         SURCH_POSTINGS_DISK=1 for legacy migration above \
+                         {DEFAULT_INTEGER_MIGRATION_LIMIT} documents",
+                        manifest.name
+                    ),
+                ));
+            }
+        }
 
         let mut ids = open_framed_file(dir, &manifest.ids, IDMAP_KIND, FORMAT_VERSION)?;
         let ids_path = dir.join(&manifest.ids.name);
@@ -12155,7 +12398,11 @@ impl InMemoryIndex {
                 _ => offset.saturating_add(u64::from(length)) <= manifest.source_len,
             },
         };
-        let decoded = if idmap_disk_enabled(ids.remaining()) {
+        let use_idmap_disk = options.force_idmap_disk.map_or_else(
+            || idmap_disk_enabled(ids.remaining()),
+            |enabled| cfg!(unix) && enabled,
+        );
+        let decoded = if use_idmap_disk {
             decode_id_maps_on_disk(&mut ids, &ids_path, next_doc_id, &slot_in_bounds)?
         } else {
             decode_id_maps_in_heap(&mut ids, next_doc_id, &slot_in_bounds)?
@@ -12223,60 +12470,140 @@ impl InMemoryIndex {
         index.persist = Some(state);
         index.value_kinds = value_kinds.into();
         index.follow_refresh_settings();
-        // Postings completion: a format-v1 segment's dictionary may lack
-        // the synthesized `""` keyword term, which would leave `_search`
-        // (FST walk) and `_count` (`_source` predicate) disagreeing on
-        // the empty-keyword range — per segment, mixed indexes included.
-        // The segment alone cannot identify those documents (keyword
-        // fields record no per-doc lengths), so migrate here, before
-        // serving: strictly reindex every live `_source` document
-        // through the current analysis (streamed in batches, never the
-        // whole corpus in memory), verify the reindexed count against
-        // the loaded `live_count`, then commit the format-3 generation
-        // in place. Fail-closed (3rd cross-review P1-1): any refusal
-        // or a failed commit aborts the open — no partially rebuilt
-        // index is ever served, and a restart never redoes a migration
-        // that already committed. A crash before the manifest rename
-        // leaves the previous generation valid, so the next start
-        // simply retries the migration. Cost: one full re-analysis at
-        // the first open of a legacy snapshot only.
-        if migrate {
+        // Postings completion & integer coercion migration: stream every live
+        // `_source` document in bounded `doc_id` chunks, verify the exact
+        // reindexed count against `live_count`, commit the format-3 generation
+        // in place, then re-anchor `prefix_disk` onto the freshly committed
+        // `meta` file so `frozen_prefixes` are released from RAM. Fail-closed:
+        // any error aborts before the manifest rename, leaving the legacy
+        // generation intact on disk.
+        let migration_stats = if migrate {
             tracing::info!(
                 target: "surch_api",
                 index = %manifest.name,
-                "legacy segment format reopened; migrating postings from _source"
+                live_count,
+                next_doc_id,
+                "legacy segment format reopened; migrating postings from _source in bounded chunks"
             );
-            let reindexed = index.migrate_legacy_segments()?;
-            if reindexed != live_count as usize {
+            let stats = match options.migration_flush_budget {
+                Some(budget) => index.migrate_legacy_segments_with_budget(budget)?,
+                None => index.migrate_legacy_segments()?,
+            };
+            if stats.reindexed != live_count as usize {
                 return Err(PersistError::corrupt(
                     dir,
                     format!(
-                        "legacy migration reindexed {reindexed} document(s) but the \
+                        "legacy migration reindexed {} document(s) but the \
                          loaded live count is {live_count}; refusing to serve a \
-                         partially rebuilt index"
+                         partially rebuilt index",
+                        stats.reindexed
                     ),
                 ));
             }
             index.persist_opened(&manifest.name)?;
             index.terms_finalized = true;
+            index.reanchor_prefix_disk_if_enabled(options.force_prefix_disk)?;
+            tracing::info!(
+                target: "surch_api",
+                index = %manifest.name,
+                reindexed = stats.reindexed,
+                chunks_sealed = stats.chunks_sealed,
+                max_slot_bytes = stats.max_slot_bytes,
+                segments = index.index.segment_count(),
+                prefix_postings_on_disk = index.index.prefix_postings_on_disk(),
+                p2_fallback_fields = index.index.postings_p2_integrity_metrics().fallback_fields,
+                "legacy segment migration committed"
+            );
+            Some(stats)
+        } else {
+            None
+        };
+        Ok((manifest.name, index, migration_stats))
+    }
+
+    /// Re-anchor `prefix_disk` onto the freshly committed `meta-*.meta` file
+    /// after a migration commit so in-memory `frozen_prefixes` are freed
+    /// immediately without reopening segments or id maps.
+    fn reanchor_prefix_disk_if_enabled(
+        &mut self,
+        force_prefix_disk: Option<bool>,
+    ) -> Result<(), PersistError> {
+        if !cfg!(unix) {
+            return Ok(());
         }
-        Ok((manifest.name, index))
+        let Some(persist) = self.persist.as_ref() else {
+            return Ok(());
+        };
+        let dir = &persist.dir;
+        let manifest = IndexManifest::read(dir)?;
+        let maybe_enabled =
+            force_prefix_disk.unwrap_or_else(|| prefix_disk_enabled(manifest.meta.len));
+        if !maybe_enabled {
+            return Ok(());
+        }
+        let (mut meta, meta_version) = open_meta_framed_file(dir, &manifest.meta)?;
+        let has_kinds = meta_version >= META_FORMAT_VERSION_V3;
+        let _mapping = get_mapping(&mut meta, meta_version)?;
+        let _settings = get_json(&mut meta)?;
+        let next_doc_id = meta.get_u32()?;
+        let _live_count = meta.get_u32()?;
+        let _blocks = meta.get_u64s()?;
+        let use_prefix_disk =
+            force_prefix_disk.unwrap_or_else(|| prefix_disk_enabled(meta.remaining()));
+        if !use_prefix_disk {
+            return Ok(());
+        }
+        let meta_path = dir.join(&manifest.meta.name);
+        Arc::make_mut(&mut self.index)
+            .reanchor_prefix_postings(&mut meta, Some(meta_path.as_path()))?;
+        if has_kinds {
+            let _unknown = meta.get_u8()?;
+            let count = meta.get_u32()?;
+            for _ in 0..count {
+                let _field = meta.get_str()?;
+                let _bits = meta.get_u8()?;
+            }
+        }
+        if meta_version >= META_FORMAT_VERSION {
+            let _history = WriteHistory::decode(&mut meta, next_doc_id)?;
+        }
+        meta.finish()?;
+        Ok(())
     }
 }
 
-fn legacy_integer_field(
+fn open_meta_framed_file(
+    dir: &std::path::Path,
+    file: &surch_store::persist::PersistedFile,
+) -> Result<(FramedReader, u32), PersistError> {
+    match open_framed_file(dir, file, META_KIND, META_FORMAT_VERSION_V6) {
+        Err(PersistError::VersionMismatch { found, .. })
+            if matches!(
+                found,
+                META_FORMAT_VERSION
+                    | META_FORMAT_VERSION_V4
+                    | META_FORMAT_VERSION_V3
+                    | META_FORMAT_VERSION_V2
+            ) =>
+        {
+            Ok((open_framed_file(dir, file, META_KIND, found)?, found))
+        }
+        other => Ok((other?, META_FORMAT_VERSION_V6)),
+    }
+}
+
+/// Legacy v2 integer fields already known to be unverified from `mapping` and
+/// `value_kinds` alone (no `.seg` payload decode required).
+fn legacy_integer_field_from_metadata(
     mapping: &IndexMapping,
     kinds: &doc_values::FieldValueKinds,
-    segments: &SegmentPersistCache,
 ) -> Option<String> {
     for (name, field) in mapping.fields() {
-        let kind = field.field_type;
-        if kind.is_integer()
-            && (!matches!(
+        if field.field_type.is_integer()
+            && !matches!(
                 kinds.kind(name),
                 Some(DocValueKind::Integer | DocValueKind::NoValue)
-            ) || (matches!(kind, FieldType::Byte | FieldType::Short)
-                && !segments.v2_integer_terms_in_range(name, kind)))
+            )
         {
             return Some(name.to_owned());
         }
@@ -12285,6 +12612,27 @@ fn legacy_integer_field(
             .find(|(_, sub)| sub.field_type.is_integer())
         {
             return Some(format!("{name}.{sub}"));
+        }
+    }
+    None
+}
+
+fn has_narrow_integer_field(mapping: &IndexMapping) -> bool {
+    mapping
+        .fields()
+        .any(|(_, field)| matches!(field.field_type, FieldType::Byte | FieldType::Short))
+}
+
+fn legacy_narrow_integer_field_in_segments(
+    mapping: &IndexMapping,
+    segments: &SegmentPersistCache,
+) -> Option<String> {
+    for (name, field) in mapping.fields() {
+        let kind = field.field_type;
+        if matches!(kind, FieldType::Byte | FieldType::Short)
+            && !segments.v2_integer_terms_in_range(name, kind)
+        {
+            return Some(name.to_owned());
         }
     }
     None
@@ -12354,7 +12702,199 @@ impl MemoryStore {
     }
 }
 
+/// Migration outcome for one committed index directory processed by
+/// [`AppState::migrate_data_dir`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexMigrationReport {
+    pub index: String,
+    pub migrated: bool,
+    pub live_count: u32,
+    pub reindexed: usize,
+    pub segments_before: usize,
+    pub segments_after: usize,
+    pub generation_before: u64,
+    pub generation_after: u64,
+    pub elapsed_ms: u64,
+}
+
+/// Summary returned by [`AppState::migrate_data_dir`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct MigrationReport {
+    pub indices: Vec<IndexMigrationReport>,
+}
+
+/// Test hook for CLI integration tests: create a persisted v2 index under
+/// `root` whose `AGE_DECES` field is mapped as `short` while `_source` and
+/// `value_kinds` hold `87.0` (unverified non-integer). Returns the committed
+/// legacy manifest generation.
+#[doc(hidden)]
+pub fn write_v2_unverified_integer_fixture_for_test(
+    root: &std::path::Path,
+    index_name: &str,
+    docs: u32,
+) -> Result<u64, PersistError> {
+    let dir = root
+        .join("indices")
+        .join(crate::persist::encode_index_dir_name(index_name));
+    let mapping_with = |age_type| {
+        let mut mapping = IndexMapping::new();
+        mapping.set_field_mapping("AGE_DECES", FieldMapping::new(age_type, None));
+        mapping.set_field_mapping(
+            "DATE_DECES",
+            FieldMapping::new(FieldType::Text, None).with_index_prefixes(Some(
+                surch_index::mapping::FieldPrefixes {
+                    min_chars: 4,
+                    max_chars: 6,
+                },
+            )),
+        );
+        mapping
+    };
+    let old_mapping = mapping_with(FieldType::Keyword);
+    let new_mapping = mapping_with(FieldType::Short);
+    {
+        let app = AppState::open_with_data_dir(root)?;
+        app.create_index(
+            index_name,
+            Some(old_mapping.clone()),
+            serde_json::json!({}),
+            BTreeMap::new(),
+        );
+        let writes: Vec<_> = (0..docs)
+            .map(|i| DocumentWriteOperation::Index {
+                index: index_name.to_owned(),
+                id: format!("d{i}"),
+                source: serde_json::json!({
+                    "AGE_DECES": 87.0,
+                    "DATE_DECES": format!("19{:02}0101", 40 + (i % 60)),
+                }),
+            })
+            .collect();
+        app.apply_document_writes(writes);
+        app.refresh_index(index_name)
+            .map_err(|error| PersistError::corrupt(root, error.to_string()))?;
+    }
+    let (_, mut index) = InMemoryIndex::open_persisted_with_integer_migration_limit(
+        &dir,
+        true,
+        DEFAULT_INTEGER_MIGRATION_LIMIT,
+    )?;
+    index.mapping = Arc::new(new_mapping);
+    index.persist_opened(index_name)?;
+    drop(index);
+
+    let mut legacy = IndexManifest::read(&dir)?;
+    legacy.segments = vec![surch_index::document_index::write_v2_segment_for_test(
+        &dir,
+        legacy.next_file_id,
+        &old_mapping,
+        &[(0, vec![("AGE_DECES".to_owned(), "87.0".to_owned())])],
+    )?];
+    legacy.next_file_id += 1;
+    legacy.write(&dir)?;
+    legacy.collect_garbage(&dir)?;
+    Ok(legacy.generation)
+}
+
+/// Test hook for CLI integration tests: return `(manifest.generation, segment_versions)`
+/// for `index_name` under `root` by reading each `.seg` framed header.
+#[doc(hidden)]
+pub fn persisted_index_manifest_summary_for_test(
+    root: &std::path::Path,
+    index_name: &str,
+) -> Result<(u64, Vec<u32>), PersistError> {
+    let dir = root
+        .join("indices")
+        .join(crate::persist::encode_index_dir_name(index_name));
+    let manifest = IndexManifest::read(&dir)?;
+    let mut versions = Vec::with_capacity(manifest.segments.len());
+    for seg in &manifest.segments {
+        let seg_path = dir.join(&seg.meta.name);
+        let bytes = std::fs::read(&seg_path).map_err(|error| PersistError::io(&seg_path, error))?;
+        if bytes.len() < 12 {
+            return Err(PersistError::corrupt(
+                &seg_path,
+                "segment header shorter than 12 bytes",
+            ));
+        }
+        let version = u32::from_le_bytes(bytes[8..12].try_into().expect("4 version bytes"));
+        versions.push(version);
+    }
+    Ok((manifest.generation, versions))
+}
+
 impl AppState {
+    /// Offline migration of every committed legacy index (v1/v2) under `root`
+    /// to format v3. Takes the exclusive `LOCK` on `DataDir`, sweeps orphans,
+    /// migrates each index one at a time with `migration_limit = u32::MAX`
+    /// (still enforcing the `SURCH_POSTINGS_DISK=1` safety guard above
+    /// `1_000_000` live documents), upgrades verified v2 `.seg` headers in
+    /// place, and returns a structured [`MigrationReport`] without starting
+    /// any HTTP listener, refresh timer, or background scheduler.
+    pub fn migrate_data_dir(root: &std::path::Path) -> Result<MigrationReport, PersistError> {
+        let data_dir = DataDir::open(root)?;
+        data_dir.sweep_orphans()?;
+        let _aliases = data_dir.recover_catalog()?;
+        let full_verify = full_verification_enabled();
+        let mut report = MigrationReport::default();
+
+        for dir in data_dir.index_dirs()? {
+            if !dir.join(MANIFEST_NAME).exists() {
+                std::fs::remove_dir_all(&dir).map_err(|error| PersistError::io(&dir, error))?;
+                continue;
+            }
+            let started = Instant::now();
+            let before = IndexManifest::read(&dir)?;
+            let generation_before = before.generation;
+            let segments_before = before.segments.len();
+
+            let (name, mut index, stats) = InMemoryIndex::open_persisted_detailed(
+                &dir,
+                OpenPersistedOptions::new(full_verify, u32::MAX),
+            )?;
+            let live_count = index.live_count;
+            let mut migrated = stats.is_some();
+            let reindexed = stats.map_or(0, |stats| stats.reindexed);
+            if !migrated && index.index.has_v2_segments() {
+                // Verified v2 segments: rewrite `.seg` metadata headers to v3
+                // while keeping `.pst`, `.sub`, `ids-*.ids` and `source.dat`.
+                index.persist_opened(&name)?;
+                migrated = true;
+            }
+            drop(index);
+
+            let after = IndexManifest::read(&dir)?;
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            let entry = IndexMigrationReport {
+                index: name,
+                migrated,
+                live_count,
+                reindexed,
+                segments_before,
+                segments_after: after.segments.len(),
+                generation_before,
+                generation_after: after.generation,
+                elapsed_ms,
+            };
+            tracing::info!(
+                target: "surch_api",
+                index = %entry.index,
+                migrated = entry.migrated,
+                live_count = entry.live_count,
+                reindexed = entry.reindexed,
+                segments_before = entry.segments_before,
+                segments_after = entry.segments_after,
+                generation_before = entry.generation_before,
+                generation_after = entry.generation_after,
+                elapsed_ms = entry.elapsed_ms,
+                "offline data-dir index migration finished"
+            );
+            report.indices.push(entry);
+        }
+
+        Ok(report)
+    }
+
     /// MVP L6: open (or initialise) the data directory `root` and reopen
     /// every committed index from its manifest — no document is re-analysed,
     /// postings / `_source` / spilled sub-fields are read back through the

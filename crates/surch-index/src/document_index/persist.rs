@@ -374,19 +374,27 @@ fn reopened_doc_len_column(bytes: Vec<u8>) -> Vec<u8> {
 }
 
 /// Decode a segment and return the version of its framed file.
+fn open_segment_reader(dir: &Path, persisted: &PersistedSegment) -> Result<(FramedReader, u32)> {
+    match open_framed_file(dir, &persisted.meta, SEGMENT_KIND, SEGMENT_FORMAT_VERSION) {
+        Err(PersistError::VersionMismatch { found, .. })
+            if matches!(found, SEGMENT_FORMAT_VERSION_V1 | SEGMENT_FORMAT_VERSION_V2) =>
+        {
+            Ok((
+                open_framed_file(dir, &persisted.meta, SEGMENT_KIND, found)?,
+                found,
+            ))
+        }
+        result => Ok((result?, SEGMENT_FORMAT_VERSION)),
+    }
+}
+
+thread_local! {
+    static THREAD_SEGMENT_DECODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 fn decode_segment(dir: &Path, persisted: &PersistedSegment) -> Result<(Segment, u32)> {
-    let (mut input, version) =
-        match open_framed_file(dir, &persisted.meta, SEGMENT_KIND, SEGMENT_FORMAT_VERSION) {
-            Err(PersistError::VersionMismatch { found, .. })
-                if matches!(found, SEGMENT_FORMAT_VERSION_V1 | SEGMENT_FORMAT_VERSION_V2) =>
-            {
-                (
-                    open_framed_file(dir, &persisted.meta, SEGMENT_KIND, found)?,
-                    found,
-                )
-            }
-            result => (result?, SEGMENT_FORMAT_VERSION),
-        };
+    THREAD_SEGMENT_DECODES.with(|count| count.set(count.get() + 1));
+    let (mut input, version) = open_segment_reader(dir, persisted)?;
     let doc_base = input.get_u32()?;
     let doc_count = input.get_u32()?;
     let bits = input.get_u64s()?;
@@ -816,16 +824,64 @@ impl DocumentIndex {
         Self::open_persisted_with(dir, segments, state, None)
     }
 
-    /// [`Self::open_persisted`], with memory lot M3: given `prefix_file`
-    /// (the file `state` reads), the prefix postings are checked exactly
-    /// as before (hashed, strictly ascending) but left in that file; only
-    /// their offsets stay resident and each lookup reads its list back.
-    pub fn open_persisted_with(
-        dir: &Path,
-        segments: &[PersistedSegment],
+    /// Number of `.seg` files decoded on the current thread (test hook).
+    #[doc(hidden)]
+    pub fn thread_segment_decode_count() -> u64 {
+        THREAD_SEGMENT_DECODES.with(std::cell::Cell::get)
+    }
+
+    /// Contiguous `[doc_base, doc_end)` bounds of every segment (diagnostics / tests).
+    #[doc(hidden)]
+    pub fn segment_doc_bounds(&self) -> Vec<(u32, u32)> {
+        self.segment_bounds()
+    }
+
+    /// Re-anchor prefix postings onto a freshly committed `META` file and
+    /// drop in-memory `frozen_prefixes` / `prefix_postings` when `prefix_file`
+    /// is `Some` on Unix. Used after legacy migration commits v3 segments.
+    pub fn reanchor_prefix_postings(
+        &mut self,
         state: &mut FramedReader,
         prefix_file: Option<&Path>,
-    ) -> Result<(Self, SegmentPersistCache)> {
+    ) -> Result<()> {
+        let reopened = Self::read_persisted_index_state(state, prefix_file)?;
+        self.prefix_postings = reopened.prefix_postings;
+        self.prefix_disk = reopened.prefix_disk;
+        self.frozen_prefixes.clear();
+        Ok(())
+    }
+
+    /// Inspect only the 52-byte framed headers of `segments` (magic, kind,
+    /// version, length and header hash) without decoding any segment payload.
+    /// Returns `(has_v1_segments, has_v2_segments)`.
+    pub fn peek_segment_versions(
+        dir: &Path,
+        segments: &[PersistedSegment],
+    ) -> Result<(bool, bool)> {
+        if segments.is_empty() {
+            return Err(PersistError::corrupt(
+                dir,
+                "an index manifest must list at least one segment",
+            ));
+        }
+        let mut has_v1 = false;
+        let mut has_v2 = false;
+        for persisted in segments {
+            let (_reader, version) = open_segment_reader(dir, persisted)?;
+            has_v1 |= version == SEGMENT_FORMAT_VERSION_V1;
+            has_v2 |= version == SEGMENT_FORMAT_VERSION_V2;
+        }
+        Ok((has_v1, has_v2))
+    }
+
+    /// Read the index-wide state from `META` (`next_doc_id_hint` and
+    /// `prefix_postings` / `prefix_disk`) without decoding any `.seg` file.
+    /// Call [`Self::load_persisted_segments`] afterwards unless the caller
+    /// rebuilds every segment from `_source`.
+    pub fn read_persisted_index_state(
+        state: &mut FramedReader,
+        prefix_file: Option<&Path>,
+    ) -> Result<Self> {
         // The lists are read back with positional reads (`pread`): elsewhere
         // they are loaded into the heap as before.
         let prefix_file = prefix_file.filter(|_| cfg!(unix));
@@ -898,9 +954,26 @@ impl DocumentIndex {
                 hooks: ReadHooks::default(),
             })),
         };
+        Ok(DocumentIndex {
+            prefix_postings: prefix_postings.into(),
+            prefix_disk,
+            next_doc_id_hint,
+            ..DocumentIndex::default()
+        })
+    }
 
+    /// Decode `segments` into an index state read by
+    /// [`Self::read_persisted_index_state`] and return its persist cache.
+    pub fn load_persisted_segments(
+        &mut self,
+        dir: &Path,
+        segments: &[PersistedSegment],
+    ) -> Result<SegmentPersistCache> {
         if segments.is_empty() {
-            return Err(state.corrupt("an index manifest must list at least one segment"));
+            return Err(PersistError::corrupt(
+                dir,
+                "an index manifest must list at least one segment",
+            ));
         }
         let mut decoded: Vec<(Segment, u32)> = Vec::with_capacity(segments.len());
         for persisted in segments {
@@ -920,7 +993,7 @@ impl DocumentIndex {
             .iter()
             .skip(1)
             .map(|(segment, _)| segment.doc_base)
-            .chain(std::iter::once(next_doc_id_hint))
+            .chain(std::iter::once(self.next_doc_id_hint))
             .collect();
         let mut loaded = Vec::with_capacity(segments.len());
         let mut cache = SegmentPersistCache::default();
@@ -953,18 +1026,29 @@ impl DocumentIndex {
         // A pre-fork single segment has no stamped doc_count. Preserve
         // that boundary across reopen so each restart cannot add another
         // full set of deltas, or merge the unstamped base.
-        let scroll_base = (loaded.len() > 1 && loaded[0].doc_count == 0).then_some(1);
-        let mut index = DocumentIndex {
-            scroll_base,
-            segments: loaded.into(),
-            prefix_postings: prefix_postings.into(),
-            prefix_disk,
-            next_doc_id_hint,
-            has_v1_segments,
-            has_v2_segments,
-            ..DocumentIndex::default()
-        };
-        index.recompute_has_tombstones();
+        self.scroll_base = (loaded.len() > 1 && loaded[0].doc_count == 0).then_some(1);
+        self.segments = loaded.into();
+        self.has_v1_segments = has_v1_segments;
+        self.has_v2_segments = has_v2_segments;
+        self.recompute_has_tombstones();
+        Ok(cache)
+    }
+
+    /// [`Self::open_persisted`], with memory lot M3: given `prefix_file`
+    /// (the file `state` reads), the prefix postings are checked exactly
+    /// as before (hashed, strictly ascending) but left in that file; only
+    /// their offsets stay resident and each lookup reads its list back.
+    pub fn open_persisted_with(
+        dir: &Path,
+        segments: &[PersistedSegment],
+        state: &mut FramedReader,
+        prefix_file: Option<&Path>,
+    ) -> Result<(Self, SegmentPersistCache)> {
+        let mut index = Self::read_persisted_index_state(state, prefix_file)?;
+        if segments.is_empty() {
+            return Err(state.corrupt("an index manifest must list at least one segment"));
+        }
+        let cache = index.load_persisted_segments(dir, segments)?;
         Ok((index, cache))
     }
 }
