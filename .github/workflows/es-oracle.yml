@@ -7,14 +7,33 @@
 # variant must not be dispatched while its only cluster node is shared with
 # matchID production (decision relayed by the matchid session, 2026-11-16).
 #
-# All six passes are blocking. B1 and the real mapping compare every search
-# and msearch item. The backend, dynamic mapping, null sort and error passes
-# also check order and score tokens. See SHORT_PREFIX_AXES in b1_oracle.rs
-# for the ES 8.6.1 prefix rewrite failure on the real mapping.
+# All eight passes are blocking. B1 and the real mapping compare every
+# search and msearch item. The backend, dynamic mapping, null sort, error,
+# rewrites/force-merge (pass 7) and integer coercion (pass 8) passes also
+# check order and score tokens (plus _count on pass 8). See
+# SHORT_PREFIX_AXES in b1_oracle.rs for the ES 8.6.1 prefix rewrite failure
+# on the real mapping.
 
 name: es-oracle
 
 on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/surch-types/**'
+      - 'crates/surch-analysis/**'
+      - 'crates/surch-codec/**'
+      - 'crates/surch-store/**'
+      - 'crates/surch-index/**'
+      - 'crates/surch-search/**'
+      - 'crates/surch-api/**'
+      - 'crates/surch-demo/Cargo.toml'
+      - 'crates/surch-demo/src/bin/b1_oracle.rs'
+      - 'crates/matchid-replay/**'
+      - 'tests/matchid_compat/**'
+      - '.github/workflows/es-oracle.yml'
   workflow_dispatch:
     inputs:
       surch_env:
@@ -31,12 +50,13 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  RUSTUP_TOOLCHAIN: '1.91.1'
   CARGO_INCREMENTAL: 0
-  SURCH_EXTRA_ENV: ${{ inputs.surch_env }}
+  SURCH_EXTRA_ENV: ${{ inputs.surch_env || '' }}
 
 concurrency:
   group: es-oracle-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   b1-oracle:
@@ -60,7 +80,7 @@ jobs:
           --health-retries 30
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - name: Cargo cache
         uses: actions/cache@v4
         with:
@@ -68,7 +88,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-es-oracle-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-es-oracle-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('**/Cargo.lock') }}
       - name: Build surch-api and b1_oracle (release)
         run: cargo build --release --locked -p surch-api --bin surch-api -p surch-demo --bin b1_oracle
       - name: Elasticsearch version
@@ -225,6 +245,96 @@ jobs:
           kill "$(cat surch6.pid)" || true
           cat reports/b1-oracle-errors.json || echo '{"error":"report missing"}'
           exit "$rc"
+      - name: Reset Elasticsearch indices (pass 7)
+        if: always()
+        run: curl -fsS -XDELETE 'http://127.0.0.1:9200/_all?expand_wildcards=all' || true
+      - name: Oracle pass 7 — rewrites and force-merge score parity (blocking)
+        if: always()
+        run: |
+          set -u
+          mkdir -p reports
+          SURCH_HOST=127.0.0.1 SURCH_PORT=7706 SURCH_ELASTIC_PRODUCT_COMPAT=1 \
+            env $SURCH_EXTRA_ENV ./target/release/surch-api > reports/surch-pass7.log 2>&1 &
+          echo $! > surch7.pid
+          until curl -fsS http://127.0.0.1:7706/ >/dev/null 2>&1; do sleep 0.5; done
+          rc=0
+          ./target/release/b1_oracle --strict-hits --force-merge \
+            --url-surch http://127.0.0.1:7706 \
+            --url-es http://127.0.0.1:9200 \
+            --mapping tests/matchid_compat/deces/mapping_real.json \
+            --slice tests/matchid_compat/deces/slice-10000-backend.ndjson.gz \
+            --rewrites tests/matchid_compat/deces/slice-54-rewrites.ndjson.gz \
+            --replay tests/matchid_compat/replays/deces_backend.json \
+            --out reports/b1-oracle-rewrites.json || rc=$?
+          kill "$(cat surch7.pid)" || true
+          cat reports/b1-oracle-rewrites.json || echo '{"error":"report missing"}'
+          exit "$rc"
+      - name: Reset Elasticsearch indices (pass 8)
+        if: always()
+        run: curl -fsS -XDELETE 'http://127.0.0.1:9200/_all?expand_wildcards=all' || true
+      - name: Oracle pass 8 — AGE_DECES integer coercion parity (blocking)
+        if: always()
+        run: |
+          set -u
+          mkdir -p reports
+          cat <<'EOF' | gzip -9 -n > reports/slice-integers.ndjson.gz
+          {"index":{"_id":"int_1","_index":"deces"}}
+          {"UID":"int_1","NOM":"ALPHA","AGE_DECES":87.0}
+          {"index":{"_id":"int_2","_index":"deces"}}
+          {"UID":"int_2","NOM":"BETA","AGE_DECES":8.5}
+          {"index":{"_id":"int_3","_index":"deces"}}
+          {"UID":"int_3","NOM":"GAMMA","AGE_DECES":-8.5}
+          {"index":{"_id":"int_4","_index":"deces"}}
+          {"UID":"int_4","NOM":"DELTA","AGE_DECES":"87"}
+          {"index":{"_id":"int_5","_index":"deces"}}
+          {"UID":"int_5","NOM":"EPSILON","AGE_DECES":""}
+          {"index":{"_id":"int_6","_index":"deces"}}
+          {"UID":"int_6","NOM":"ZETA","AGE_DECES":[87.0,88.0]}
+          EOF
+          cat <<'EOF' > reports/replay-integers.json
+          {
+            "name": "integers_age_deces",
+            "dataset": "deces",
+            "requests": [
+              {"name":"term_age_87","request":{"method":"POST","path":"/deces/_search","body":{"query":{"term":{"AGE_DECES":87}},"size":10,"track_total_hits":true}}},
+              {"name":"term_age_87_float","request":{"method":"POST","path":"/deces/_search","body":{"query":{"term":{"AGE_DECES":87.0}},"size":10,"track_total_hits":true}}},
+              {"name":"term_age_8","request":{"method":"POST","path":"/deces/_search","body":{"query":{"term":{"AGE_DECES":8}},"size":10,"track_total_hits":true}}},
+              {"name":"term_age_neg8","request":{"method":"POST","path":"/deces/_search","body":{"query":{"term":{"AGE_DECES":-8}},"size":10,"track_total_hits":true}}},
+              {"name":"term_age_8_5_none","request":{"method":"POST","path":"/deces/_search","body":{"query":{"term":{"AGE_DECES":8.5}},"size":10,"track_total_hits":true}}},
+              {"name":"term_age_88","request":{"method":"POST","path":"/deces/_search","body":{"query":{"term":{"AGE_DECES":88}},"size":10,"track_total_hits":true}}},
+              {"name":"exists_age","request":{"method":"POST","path":"/deces/_search","body":{"query":{"exists":{"field":"AGE_DECES"}},"size":10,"track_total_hits":true}}},
+              {"name":"range_age_8_to_87","request":{"method":"POST","path":"/deces/_search","body":{"query":{"range":{"AGE_DECES":{"gte":8,"lte":87}}},"size":10,"track_total_hits":true}}},
+              {"name":"range_age_lt_0","request":{"method":"POST","path":"/deces/_search","body":{"query":{"range":{"AGE_DECES":{"lt":0}}},"size":10,"track_total_hits":true}}},
+              {"name":"range_age_gt_87","request":{"method":"POST","path":"/deces/_search","body":{"query":{"range":{"AGE_DECES":{"gt":87}}},"size":10,"track_total_hits":true}}},
+              {"name":"agg_terms_age","request":{"method":"POST","path":"/deces/_search","body":{"size":0,"track_total_hits":true,"aggs":{"age":{"terms":{"field":"AGE_DECES","size":10}}}}}},
+              {"name":"sort_age_asc","request":{"method":"POST","path":"/deces/_search","body":{"query":{"match_all":{}},"sort":[{"AGE_DECES":"asc"}],"size":10,"track_total_hits":true}}},
+              {"name":"sort_age_desc","request":{"method":"POST","path":"/deces/_search","body":{"query":{"match_all":{}},"sort":[{"AGE_DECES":"desc"}],"size":10,"track_total_hits":true}}},
+              {"name":"sort_age_desc_missing","request":{"method":"POST","path":"/deces/_search","body":{"query":{"match_all":{}},"sort":[{"AGE_DECES":{"order":"desc","missing":87.0}}],"size":10,"track_total_hits":true}}},
+              {"name":"count_term_age_87","request":{"method":"POST","path":"/deces/_count","body":{"query":{"term":{"AGE_DECES":87}}}}},
+              {"name":"count_term_age_87_float","request":{"method":"POST","path":"/deces/_count","body":{"query":{"term":{"AGE_DECES":87.0}}}}},
+              {"name":"count_term_age_8_5","request":{"method":"POST","path":"/deces/_count","body":{"query":{"term":{"AGE_DECES":8.5}}}}},
+              {"name":"count_terms_age_87","request":{"method":"POST","path":"/deces/_count","body":{"query":{"terms":{"AGE_DECES":["87.0"]}}}}},
+              {"name":"count_range_age_8_to_87","request":{"method":"POST","path":"/deces/_count","body":{"query":{"range":{"AGE_DECES":{"gte":8,"lte":87}}}}}},
+              {"name":"count_exists_age","request":{"method":"POST","path":"/deces/_count","body":{"query":{"exists":{"field":"AGE_DECES"}}}}},
+              {"name":"count_bool_must_term_range","request":{"method":"POST","path":"/deces/_count","body":{"query":{"bool":{"must":[{"term":{"AGE_DECES":87}},{"range":{"AGE_DECES":{"gte":88}}}]}}}}}
+            ]
+          }
+          EOF
+          SURCH_HOST=127.0.0.1 SURCH_PORT=7707 SURCH_ELASTIC_PRODUCT_COMPAT=1 \
+            env $SURCH_EXTRA_ENV ./target/release/surch-api > reports/surch-pass8.log 2>&1 &
+          echo $! > surch8.pid
+          until curl -fsS http://127.0.0.1:7707/ >/dev/null 2>&1; do sleep 0.5; done
+          rc=0
+          ./target/release/b1_oracle --strict-hits \
+            --url-surch http://127.0.0.1:7707 \
+            --url-es http://127.0.0.1:9200 \
+            --mapping tests/matchid_compat/deces/mapping_real.json \
+            --slice reports/slice-integers.ndjson.gz \
+            --replay reports/replay-integers.json \
+            --out reports/b1-oracle-integers.json || rc=$?
+          kill "$(cat surch8.pid)" || true
+          cat reports/b1-oracle-integers.json || echo '{"error":"report missing"}'
+          exit "$rc"
       - name: Step summary
         if: always()
         run: |
@@ -232,7 +342,7 @@ jobs:
             echo "## es-oracle (${GITHUB_SHA})"
             echo
             echo "Elasticsearch: $(jq -r '.version.number' es-version.json 2>/dev/null || echo unknown)"
-            for f in reports/b1-oracle-mapping.json reports/b1-oracle-mapping-real.json reports/b1-oracle-deces-backend.json reports/b1-oracle-dynamic-strings.json reports/b1-oracle-null-sort.json reports/b1-oracle-errors.json; do
+            for f in reports/b1-oracle-mapping.json reports/b1-oracle-mapping-real.json reports/b1-oracle-deces-backend.json reports/b1-oracle-dynamic-strings.json reports/b1-oracle-null-sort.json reports/b1-oracle-errors.json reports/b1-oracle-rewrites.json reports/b1-oracle-integers.json; do
               echo
               echo "### $(basename "$f")"
               echo '```json'
