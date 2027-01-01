@@ -7240,8 +7240,9 @@ fn run_topk_exact_prefix(
 /// A ROOT `range` at the default score sort, served off its exact id set: the
 /// general path hydrates EVERY matching `_source` before paginating (hundreds
 /// of thousands of documents for one birth year at 29 M). Same answer as that
-/// path: ascending internal ids, no score (`_score` / `max_score` null,
-/// `min_score` not applied to an unscored query), exact total.
+/// path: ascending internal ids, constant ES score `1.0` (`_score: 1.0`,
+/// `max_score` tracks it and the `size: 0` wrapper nulls it, `min_score`
+/// filters the whole set), exact total.
 fn run_topk_root_range(
     state: &AppState,
     indices: &[String],
@@ -7274,9 +7275,22 @@ fn run_topk_root_range(
     let from = usize::try_from(request.from.unwrap_or(0)).unwrap_or(usize::MAX);
     let size = usize::try_from(request.size.unwrap_or(10)).unwrap_or(usize::MAX);
     let ids = candidates.ids;
-    let window: Vec<u32> = ids.iter().copied().skip(from).take(size).collect();
+    let score = 1.0;
+    let below_min = request
+        .min_score
+        .is_some_and(|min| below_min_score(score, min));
+    let total = if below_min { 0 } else { ids.len() as u64 };
+    let window: Vec<u32> = if below_min {
+        Vec::new()
+    } else {
+        ids.iter().copied().skip(from).take(size).collect()
+    };
     let hydration = PhaseTimer::start(Phase::Hydration);
-    let documents = state.documents_with_internal_ids(index, &window);
+    let documents = if window.is_empty() {
+        Vec::new()
+    } else {
+        state.documents_with_internal_ids(index, &window)
+    };
     drop(hydration);
     // A document deleted since the ids were read: let the general path answer.
     if documents.len() != window.len() {
@@ -7284,14 +7298,16 @@ fn run_topk_root_range(
     }
     let hits = documents
         .iter()
-        .map(|(_, doc)| build_hit(doc, request.source.as_ref(), None, None, Some(query)))
+        .map(|(_, doc)| build_hit(doc, request.source.as_ref(), Some(score), None, Some(query)))
         .collect();
-    let total = resolve_total_hits(ids.len() as u64, request.track_total_hits.as_ref());
-    Ok(Some(build_search_response_with_total(
+    let total_summary = resolve_total_hits(total, request.track_total_hits.as_ref());
+    let mut response = build_search_response_with_total(
         hits,
-        total,
+        total_summary,
         started_at.elapsed().as_millis() as u64,
-    )))
+    );
+    response.hits.max_score = (total > 0).then_some(score);
+    Ok(Some(response))
 }
 
 fn eligible_span_first<'a>(
@@ -8209,27 +8225,22 @@ fn run_topk_field_sort(
     let Some(query) = request.query.as_ref() else {
         return Ok(refuse(FallbackReason::MissingQuery));
     };
-    // A root `range` is constant-score: served here only when nothing reads
-    // a score, so the page is the one the general path would sort.
-    let unscored_range = matches!(query, SearchQuery::Range { .. })
-        && request.min_score.is_none()
-        && score_demand(request) == ScoreDemand::None;
-    if !scoring_enabled && !unscored_range {
+    if !scoring_enabled {
         return Ok(refuse(FallbackReason::ScoringDisabled));
     }
     let ctx = CandidateCtx::new(state, &indices[0]);
-    // P1-2: a ROOT exact `prefix` takes this path too (its constant score
-    // comes from the scoring plan, its sort keys are read in bounded
-    // chunks) — the bool-wrapped prefix already passed this way, the bare
-    // one fell to the general path and hydrated every matching `_source`.
+    // P1-2: a ROOT exact `prefix` or `range` takes this path too (its
+    // constant score comes from the scoring plan, its sort keys are read in
+    // bounded chunks) — the bool-wrapped form already passed this way, the
+    // bare one fell to the general path and hydrated every matching `_source`.
     if !matches!(
         query,
         SearchQuery::Bool { .. }
             | SearchQuery::FunctionScore { .. }
             | SearchQuery::Fuzzy { .. }
             | SearchQuery::Prefix { .. }
-    ) && !unscored_range
-    {
+            | SearchQuery::Range { .. }
+    ) {
         return Ok(refuse(FallbackReason::UnsupportedShape));
     }
     if !candidate_set_is_exact(query, &ctx) {
@@ -8238,7 +8249,7 @@ fn run_topk_field_sort(
     if scoring_needs_source(query, &ctx) {
         return Ok(refuse(FallbackReason::ScoringNeedsSource));
     }
-    if !is_scoring_query(query) && !unscored_range {
+    if !is_scoring_query(query) {
         return Ok(refuse(FallbackReason::UnsupportedShape));
     }
     let index = &indices[0];
@@ -10046,13 +10057,14 @@ fn is_scoring_query(query: &SearchQuery) -> bool {
     match query {
         // ES 8.6.1 `TermQueryBuilder` builds a BM25-scored Lucene `TermQuery`
         // (es-oracle run 46537078858: root `term` on `NOM.keyword` scores
-        // 3.5867815); `terms` / `range` / `exists` / `wildcard` are
-        // constant-score in ES and stay out of this list.
-        // PR #29 re-review (P2-2): a root `prefix` is a constant-score
-        // query in ES (`PrefixQuery` rewritten to a constant score of its
-        // boost, 1.0 here) — its hits carry `_score: 1.0` under the score
-        // sort, `max_score` tracks it, and `min_score` filters on it, exactly
-        // as the bool-wrapped prefix already behaved.
+        // 3.5867815).
+        // PR #29 re-review (P2-2) and PR #131 (es-oracle pass 8): root
+        // `prefix`, `range`, and `exists` are constant-score queries in ES
+        // (`ConstantScoreQuery` of their boost, 1.0 here) — their hits carry
+        // `_score: 1.0` under the default score sort, `max_score` tracks it,
+        // and `min_score` filters on it, matching their bool-wrapped forms.
+        // `terms` / `wildcard` / `geo_*` remain outside this list (tracked
+        // separately).
         SearchQuery::Match { .. }
         | SearchQuery::MatchPhrase { .. }
         | SearchQuery::MultiMatch { .. }
@@ -10061,6 +10073,8 @@ fn is_scoring_query(query: &SearchQuery) -> bool {
         | SearchQuery::SpanTerm { .. }
         | SearchQuery::SpanFirst { .. }
         | SearchQuery::Prefix { .. }
+        | SearchQuery::Range { .. }
+        | SearchQuery::Exists { .. }
         | SearchQuery::Bool { .. } => true,
         // A filtered weight can vary even when the inner query is match_all.
         SearchQuery::FunctionScore {

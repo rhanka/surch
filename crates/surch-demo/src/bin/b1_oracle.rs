@@ -16,8 +16,9 @@
 //! CLI:
 //! ```text
 //! b1_oracle --url-surch <URL> --url-es <URL>
-//!           [--mapping <PATH>] [--slice <PATH>] [--replay <PATH>]
-//!           [--out <PATH>] [--skip-bootstrap] [--strict-hits]
+//!           [--mapping <PATH>] [--slice <PATH>] [--rewrites <PATH>]
+//!           [--replay <PATH>] [--out <PATH>] [--skip-bootstrap]
+//!           [--strict-hits] [--force-merge]
 //! ```
 //!
 //! The K8s manifest that actually wires up the two endpoints is a
@@ -31,7 +32,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     process::ExitCode,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use chrono::{SecondsFormat, Utc};
@@ -97,8 +98,15 @@ const DEFAULT_OUT: &str = "target/bench-reports/b1-oracle.json";
 /// engines on the same node, so 5s per search is plenty and 30s on
 /// the one-shot bulk covers a cold Elasticsearch 8.6.1 JVM warmup).
 const BULK_TIMEOUT: Duration = Duration::from_secs(30);
+const FORCEMERGE_TIMEOUT: Duration = Duration::from_secs(60);
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(5);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Section 3.7: Elasticsearch renews soft-delete retention leases every 30 s.
+/// Wait at least 30 s without writes after `_flush` before `_forcemerge`.
+const ES_FLUSH_WAIT: Duration = Duration::from_secs(31);
+/// Section 3.7: retry `_forcemerge` for at most 120 s until 1 segment and 0 deleted docs.
+const ES_CONVERGE_DEADLINE: Duration = Duration::from_secs(120);
+const ES_RETRY_SLEEP: Duration = Duration::from_secs(10);
 
 /// Parsed CLI arguments.
 struct Cli {
@@ -106,26 +114,40 @@ struct Cli {
     url_es: String,
     mapping: PathBuf,
     slice: PathBuf,
+    rewrites: Option<PathBuf>,
     replay: PathBuf,
     out: PathBuf,
     skip_bootstrap: bool,
     /// MVP L7: compare hit order, `_score` / `max_score` bits and text,
     /// and `_msearch` responses one by one.
     strict_hits: bool,
+    /// T3b / section 3.7: force-merge both engines to 1 segment and verify
+    /// `docs.deleted = 0` before running the replay.
+    force_merge: bool,
 }
 
 impl Cli {
     fn parse() -> Result<Self, String> {
+        Self::parse_from(env::args().skip(1))
+    }
+
+    fn parse_from<I, S>(args: I) -> Result<Self, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
         let mut url_surch: Option<String> = None;
         let mut url_es: Option<String> = None;
         let mut mapping = PathBuf::from(DEFAULT_MAPPING);
         let mut slice = PathBuf::from(DEFAULT_SLICE);
+        let mut rewrites: Option<PathBuf> = None;
         let mut replay = PathBuf::from(DEFAULT_REPLAY);
         let mut out = PathBuf::from(DEFAULT_OUT);
         let mut skip_bootstrap = false;
         let mut strict_hits = false;
+        let mut force_merge = false;
 
-        let mut args = env::args().skip(1);
+        let mut args = args.into_iter().map(Into::into);
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--url-surch" => {
@@ -140,6 +162,10 @@ impl Cli {
                 "--slice" => {
                     slice = PathBuf::from(args.next().ok_or("--slice expects a value")?);
                 }
+                "--rewrites" => {
+                    let path = args.next().ok_or("--rewrites expects a value")?;
+                    rewrites = Some(PathBuf::from(path));
+                }
                 "--replay" => {
                     replay = PathBuf::from(args.next().ok_or("--replay expects a value")?);
                 }
@@ -148,6 +174,7 @@ impl Cli {
                 }
                 "--skip-bootstrap" => skip_bootstrap = true,
                 "--strict-hits" => strict_hits = true,
+                "--force-merge" => force_merge = true,
                 "-h" | "--help" => {
                     print_usage();
                     std::process::exit(0);
@@ -161,10 +188,12 @@ impl Cli {
             url_es: url_es.ok_or("--url-es is required")?,
             mapping,
             slice,
+            rewrites,
             replay,
             out,
             skip_bootstrap,
             strict_hits,
+            force_merge,
         })
     }
 }
@@ -172,8 +201,9 @@ impl Cli {
 fn print_usage() {
     eprintln!(
         "usage: b1_oracle --url-surch <URL> --url-es <URL> \
-         [--mapping <PATH>] [--slice <PATH>] [--replay <PATH>] \
-         [--out <PATH>] [--skip-bootstrap] [--strict-hits]"
+         [--mapping <PATH>] [--slice <PATH>] [--rewrites <PATH>] \
+         [--replay <PATH>] [--out <PATH>] [--skip-bootstrap] \
+         [--strict-hits] [--force-merge]"
     );
 }
 
@@ -414,8 +444,8 @@ async fn run() -> Result<ExitCode, String> {
         .map_err(|e| format!("build bulk client: {e}"))?;
 
     if !cli.skip_bootstrap {
-        bootstrap(&bulk_client, &cli.url_surch, &cli.mapping, &cli.slice).await?;
-        bootstrap(&bulk_client, &cli.url_es, &cli.mapping, &cli.slice).await?;
+        bootstrap(&bulk_client, EngineKind::Surch, &cli.url_surch, &cli).await?;
+        bootstrap(&bulk_client, EngineKind::Es, &cli.url_es, &cli).await?;
     }
 
     let replay = load_replay(
@@ -460,31 +490,30 @@ async fn run() -> Result<ExitCode, String> {
     Ok(ExitCode::from(exit_code))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EngineKind {
+    Surch,
+    Es,
+}
+
 /// Bootstrap one engine: DELETE the index (best-effort), PUT the
 /// mapping, wait for cluster health, POST /_bulk with the gunzipped
-/// slice, then refresh.
+/// slice, refresh, optionally apply `--rewrites` in a second bulk +
+/// refresh, and optionally run the section 3.7 `--force-merge` procedure.
 async fn bootstrap(
     client: &Client,
+    kind: EngineKind,
     base_url: &str,
-    mapping_path: &Path,
-    slice_path: &Path,
+    cli: &Cli,
 ) -> Result<(), String> {
-    let mapping_body = fs::read_to_string(mapping_path)
-        .map_err(|e| format!("read mapping {:?}: {e}", mapping_path))?;
+    let mapping_body = fs::read_to_string(&cli.mapping)
+        .map_err(|e| format!("read mapping {:?}: {e}", cli.mapping))?;
     let mapping_json: Value = serde_json::from_str(&mapping_body)
-        .map_err(|e| format!("parse mapping {:?}: {e}", mapping_path))?;
+        .map_err(|e| format!("parse mapping {:?}: {e}", cli.mapping))?;
 
-    let index_url = format!("{}/{}", base_url.trim_end_matches('/'), DEFAULT_INDEX);
-    let health_url = format!(
-        "{}/_cluster/health?wait_for_status=yellow&timeout=30s",
-        base_url.trim_end_matches('/')
-    );
-    let bulk_url = format!("{}/_bulk", base_url.trim_end_matches('/'));
-    let refresh_url = format!(
-        "{}/{}/_refresh",
-        base_url.trim_end_matches('/'),
-        DEFAULT_INDEX
-    );
+    let base = base_url.trim_end_matches('/');
+    let index_url = format!("{base}/{DEFAULT_INDEX}");
+    let health_url = format!("{base}/_cluster/health?wait_for_status=yellow&timeout=30s");
 
     // DELETE — swallow 404 and "index_not_found" errors.
     let resp = client.delete(&index_url).send().await;
@@ -495,10 +524,7 @@ async fn bootstrap(
             // accepting the failure; otherwise surface it loudly.
             let body = resp.text().await.unwrap_or_default();
             if !body.contains("index_not_found_exception") {
-                return Err(format!(
-                    "DELETE {} returned {} ({})",
-                    index_url, status, body
-                ));
+                return Err(format!("DELETE {index_url} returned {status} ({body})"));
             }
         }
     }
@@ -509,11 +535,11 @@ async fn bootstrap(
         .json(&mapping_json)
         .send()
         .await
-        .map_err(|e| format!("PUT {}: {e}", index_url))?;
+        .map_err(|e| format!("PUT {index_url}: {e}"))?;
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        return Err(format!("PUT {} returned {} ({})", index_url, status, body));
+        return Err(format!("PUT {index_url} returned {status} ({body})"));
     }
 
     // Cluster health.
@@ -522,51 +548,322 @@ async fn bootstrap(
         .timeout(HEALTH_TIMEOUT)
         .send()
         .await
-        .map_err(|e| format!("GET {}: {e}", health_url))?;
+        .map_err(|e| format!("GET {health_url}: {e}"))?;
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        return Err(format!("GET {} returned {} ({})", health_url, status, body));
+        return Err(format!("GET {health_url} returned {status} ({body})"));
     }
 
-    // Bulk-load — gunzip in memory; the slice is ~2 MB so one shot is
-    // fine and avoids chunked-Transfer-Encoding gotchas in Elasticsearch.
-    let bulk_body = read_gzipped(slice_path)?;
+    // Primary bulk load + refresh.
+    post_bulk(client, base_url, &cli.slice).await?;
+    post_refresh(client, base_url).await?;
+
+    // Optional second bulk (rewrites of existing document IDs) + refresh.
+    if let Some(rewrites_path) = cli.rewrites.as_deref() {
+        post_bulk(client, base_url, rewrites_path).await?;
+        post_refresh(client, base_url).await?;
+    }
+
+    // Optional section 3.7 force-merge to 1 segment with docs.deleted = 0.
+    if cli.force_merge {
+        force_merge_and_verify(client, kind, base_url).await?;
+    }
+
+    Ok(())
+}
+
+async fn post_bulk(client: &Client, base_url: &str, bulk_path: &Path) -> Result<(), String> {
+    let base = base_url.trim_end_matches('/');
+    let bulk_url = format!("{base}/_bulk");
+    // Gunzip in memory; slices are a few MB so one shot avoids
+    // chunked-Transfer-Encoding gotchas in Elasticsearch.
+    let bulk_body = read_gzipped(bulk_path)?;
     let resp = client
         .post(&bulk_url)
         .header("Content-Type", "application/x-ndjson")
         .body(bulk_body)
         .send()
         .await
-        .map_err(|e| format!("POST {}: {e}", bulk_url))?;
+        .map_err(|e| format!("POST {bulk_url}: {e}"))?;
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        return Err(format!("POST {} returned {} ({})", bulk_url, status, body));
+        return Err(format!("POST {bulk_url} returned {status} ({body})"));
     }
     let bulk_json: Value = resp
         .json()
         .await
         .map_err(|e| format!("parse bulk response: {e}"))?;
-    if bulk_json.get("errors").and_then(|v| v.as_bool()) == Some(true) {
-        return Err(format!("bulk reported errors against {}", base_url));
+    if bulk_json.get("errors").and_then(Value::as_bool) == Some(true) {
+        let sample = bulk_json["items"]
+            .as_array()
+            .and_then(|items| {
+                items.iter().find(|item| {
+                    item.as_object()
+                        .and_then(|obj| obj.values().next())
+                        .and_then(|op| op.get("error"))
+                        .is_some()
+                })
+            })
+            .cloned()
+            .unwrap_or(Value::Null);
+        return Err(format!(
+            "bulk {bulk_path:?} reported errors against {base_url} (first error: {sample})"
+        ));
     }
+    Ok(())
+}
 
-    // Refresh.
+async fn post_refresh(client: &Client, base_url: &str) -> Result<(), String> {
+    let base = base_url.trim_end_matches('/');
+    let refresh_url = format!("{base}/{DEFAULT_INDEX}/_refresh");
     let resp = client
         .post(&refresh_url)
         .send()
         .await
-        .map_err(|e| format!("POST {}: {e}", refresh_url))?;
+        .map_err(|e| format!("POST {refresh_url}: {e}"))?;
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        return Err(format!(
-            "POST {} returned {} ({})",
-            refresh_url, status, body
-        ));
+        return Err(format!("POST {refresh_url} returned {status} ({body})"));
     }
+    Ok(())
+}
 
+async fn post_flush(client: &Client, base_url: &str) -> Result<(), String> {
+    let base = base_url.trim_end_matches('/');
+    let flush_url = format!("{base}/{DEFAULT_INDEX}/_flush");
+    let resp = client
+        .post(&flush_url)
+        .timeout(FORCEMERGE_TIMEOUT)
+        .send()
+        .await
+        .map_err(|e| format!("POST {flush_url}: {e}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("POST {flush_url} returned {status} ({body})"));
+    }
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("parse flush response: {e}"))?;
+    check_shards_ok("POST", &flush_url, &body)
+}
+
+async fn post_forcemerge(client: &Client, base_url: &str) -> Result<(), String> {
+    let base = base_url.trim_end_matches('/');
+    let url = format!("{base}/{DEFAULT_INDEX}/_forcemerge?max_num_segments=1");
+    let resp = client
+        .post(&url)
+        .timeout(FORCEMERGE_TIMEOUT)
+        .send()
+        .await
+        .map_err(|e| format!("POST {url}: {e}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("POST {url} returned {status} ({body})"));
+    }
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("parse forcemerge response: {e}"))?;
+    check_shards_ok("POST", &url, &body)
+}
+
+fn check_shards_ok(op: &str, url: &str, body: &Value) -> Result<(), String> {
+    match body["_shards"]["failed"].as_u64() {
+        Some(0) => Ok(()),
+        Some(failed) => Err(format!(
+            "{op} {url} reported {failed} failed shard(s): {body}"
+        )),
+        None => Err(format!("{op} {url} missing _shards.failed: {body}")),
+    }
+}
+
+async fn read_cat_deleted_docs(client: &Client, base_url: &str) -> Result<u64, String> {
+    let base = base_url.trim_end_matches('/');
+    let url = format!("{base}/_cat/indices/{DEFAULT_INDEX}?format=json&h=docs.deleted");
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("GET {url}: {e}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("GET {url} returned {status} ({body})"));
+    }
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("parse {url} response: {e}"))?;
+    parse_cat_deleted_docs(&body)
+}
+
+fn parse_cat_deleted_docs(body: &Value) -> Result<u64, String> {
+    let rows = body
+        .as_array()
+        .ok_or_else(|| format!("_cat/indices did not return an array: {body}"))?;
+    if rows.len() != 1 {
+        let count = rows.len();
+        return Err(format!("_cat/indices expected 1 row, got {count}: {body}"));
+    }
+    match &rows[0]["docs.deleted"] {
+        Value::String(s) => s
+            .trim()
+            .parse::<u64>()
+            .map_err(|e| format!("invalid docs.deleted {s:?}: {e}")),
+        Value::Number(n) => n
+            .as_u64()
+            .ok_or_else(|| format!("non-u64 docs.deleted: {n}")),
+        other => Err(format!("unexpected docs.deleted value: {other}")),
+    }
+}
+
+async fn read_surch_segment_count(client: &Client, base_url: &str) -> Result<u64, String> {
+    let base = base_url.trim_end_matches('/');
+    let url = format!("{base}/_prometheus_metrics");
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("GET {url}: {e}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("GET {url} returned {status} ({body})"));
+    }
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("read {url} response: {e}"))?;
+    let metric = "surch_index_segment_count";
+    parse_prometheus_gauge(&body, metric, DEFAULT_INDEX)
+        .ok_or_else(|| format!("missing {metric}{{index=\"{DEFAULT_INDEX}\"}} in {url}"))
+}
+
+fn parse_prometheus_gauge(body: &str, metric: &str, index: &str) -> Option<u64> {
+    let prefix = format!("{metric}{{");
+    let label = format!("index=\"{index}\"");
+    for line in body.lines() {
+        let line = line.trim();
+        if !line.starts_with(&prefix) || !line.contains(&label) {
+            continue;
+        }
+        let raw = line.split_whitespace().last()?;
+        let normalized = raw.strip_suffix(".0").unwrap_or(raw);
+        if let Ok(value) = normalized.parse::<u64>() {
+            return Some(value);
+        }
+    }
+    None
+}
+
+async fn read_es_segment_count(client: &Client, base_url: &str) -> Result<u64, String> {
+    let base = base_url.trim_end_matches('/');
+    let url = format!("{base}/{DEFAULT_INDEX}/_stats/segments");
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("GET {url}: {e}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("GET {url} returned {status} ({body})"));
+    }
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("parse {url} response: {e}"))?;
+    parse_es_segment_count(&body, DEFAULT_INDEX)
+}
+
+fn parse_es_segment_count(body: &Value, index: &str) -> Result<u64, String> {
+    body["indices"][index]["primaries"]["segments"]["count"]
+        .as_u64()
+        .or_else(|| body["_all"]["primaries"]["segments"]["count"].as_u64())
+        .ok_or_else(|| format!("missing primaries.segments.count in _stats/segments: {body}"))
+}
+
+async fn read_engine_merge_state(
+    client: &Client,
+    kind: EngineKind,
+    base_url: &str,
+) -> Result<(u64, u64), String> {
+    let segments = match kind {
+        EngineKind::Surch => read_surch_segment_count(client, base_url).await?,
+        EngineKind::Es => read_es_segment_count(client, base_url).await?,
+    };
+    let deleted = read_cat_deleted_docs(client, base_url).await?;
+    Ok((segments, deleted))
+}
+
+async fn force_merge_and_verify(
+    client: &Client,
+    kind: EngineKind,
+    base_url: &str,
+) -> Result<(), String> {
+    match kind {
+        EngineKind::Surch => {
+            post_refresh(client, base_url).await?;
+            let (pre_seg, pre_del) = read_engine_merge_state(client, kind, base_url).await?;
+            eprintln!(
+                "b1_oracle: [surch] pre-forcemerge: segments={pre_seg}, docs.deleted={pre_del}"
+            );
+            post_forcemerge(client, base_url).await?;
+            let (segments, deleted) = read_engine_merge_state(client, kind, base_url).await?;
+            eprintln!(
+                "b1_oracle: [surch] post-forcemerge: segments={segments}, docs.deleted={deleted}"
+            );
+            if segments != 1 || deleted != 0 {
+                return Err(format!(
+                    "surch post-forcemerge check failed: expected segments=1 and \
+                     docs.deleted=0, got segments={segments}, docs.deleted={deleted}"
+                ));
+            }
+            post_refresh(client, base_url).await?;
+        }
+        EngineKind::Es => {
+            post_flush(client, base_url).await?;
+            let (pre_seg, pre_del) = read_engine_merge_state(client, kind, base_url).await?;
+            let wait_secs = ES_FLUSH_WAIT.as_secs();
+            eprintln!(
+                "b1_oracle: [es] pre-forcemerge: segments={pre_seg}, \
+                 docs.deleted={pre_del}; waiting {wait_secs}s without writes"
+            );
+            tokio::time::sleep(ES_FLUSH_WAIT).await;
+            let started = Instant::now();
+            let mut attempt = 0u32;
+            loop {
+                attempt += 1;
+                post_forcemerge(client, base_url).await?;
+                post_refresh(client, base_url).await?;
+                let (segments, deleted) = read_engine_merge_state(client, kind, base_url).await?;
+                let elapsed = started.elapsed().as_secs();
+                eprintln!(
+                    "b1_oracle: [es] post-forcemerge (attempt {attempt}, elapsed {elapsed}s): \
+                     segments={segments}, docs.deleted={deleted}"
+                );
+                if segments == 1 && deleted == 0 {
+                    break;
+                }
+                if started.elapsed() >= ES_CONVERGE_DEADLINE {
+                    return Err(format!(
+                        "es post-forcemerge check failed after {elapsed}s ({attempt} \
+                         attempt(s)): expected segments=1 and docs.deleted=0, got \
+                         segments={segments}, docs.deleted={deleted}"
+                    ));
+                }
+                post_flush(client, base_url).await?;
+                let remaining = ES_CONVERGE_DEADLINE.saturating_sub(started.elapsed());
+                tokio::time::sleep(ES_RETRY_SLEEP.min(remaining)).await;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -655,6 +952,15 @@ fn diff_responses(
         return out;
     }
 
+    let path = entry.request.path.split('?').next().unwrap_or_default();
+    if path.trim_end_matches('/').ends_with("/_count") {
+        let (s, e) = (surch.body.get("count"), es.body.get("count"));
+        if !s.is_some_and(Value::is_u64) || s != e {
+            push("count", json!(s), json!(e));
+        }
+        return out;
+    }
+
     let scores = if strict {
         let s = serde_json::from_str::<ScoreResponse>(&surch.raw_text);
         let e = serde_json::from_str::<ScoreResponse>(&es.raw_text);
@@ -668,7 +974,6 @@ fn diff_responses(
     } else {
         None
     };
-    let path = entry.request.path.split('?').next().unwrap_or_default();
     if !path.trim_end_matches('/').ends_with("/_msearch") {
         out.extend(diff_projection(
             entry,
@@ -957,10 +1262,12 @@ mod tests {
             url_es: "http://es:9200".into(),
             mapping: PathBuf::from(DEFAULT_MAPPING),
             slice: PathBuf::from(DEFAULT_SLICE),
+            rewrites: None,
             replay: PathBuf::from(DEFAULT_REPLAY),
             out: PathBuf::from(DEFAULT_OUT),
             skip_bootstrap: true,
             strict_hits: false,
+            force_merge: false,
         };
         let divs = vec![Divergence {
             request_name: "adv_nom_prenoms_date".into(),
@@ -1238,10 +1545,12 @@ mod tests {
             url_es: "http://es:9200".into(),
             mapping: PathBuf::from(DEFAULT_MAPPING),
             slice: PathBuf::from(DEFAULT_SLICE),
+            rewrites: None,
             replay: PathBuf::from(DEFAULT_REPLAY),
             out: PathBuf::from(DEFAULT_OUT),
             skip_bootstrap: true,
             strict_hits: false,
+            force_merge: false,
         };
         let report = build_report(&cli, 30, 0, &divs);
         assert_eq!(report["divergence_count"], 2);
@@ -1375,5 +1684,129 @@ mod tests {
                 "responses[1].scores._score.count",
             ]
         );
+    }
+
+    #[test]
+    fn cli_parses_rewrites_and_force_merge() {
+        let cli = Cli::parse_from([
+            "--strict-hits",
+            "--force-merge",
+            "--url-surch",
+            "http://127.0.0.1:7706",
+            "--url-es",
+            "http://127.0.0.1:9200",
+            "--mapping",
+            "tests/matchid_compat/deces/mapping_real.json",
+            "--slice",
+            "tests/matchid_compat/deces/slice-10000-backend.ndjson.gz",
+            "--rewrites",
+            "tests/matchid_compat/deces/slice-54-rewrites.ndjson.gz",
+            "--replay",
+            "tests/matchid_compat/replays/deces_backend.json",
+            "--out",
+            "reports/b1-oracle-rewrites.json",
+        ])
+        .expect("target invocation must parse");
+        assert!(cli.strict_hits);
+        assert!(cli.force_merge);
+        assert_eq!(
+            cli.rewrites,
+            Some(PathBuf::from(
+                "tests/matchid_compat/deces/slice-54-rewrites.ndjson.gz"
+            ))
+        );
+        assert!(Cli::parse_from([
+            "--url-surch",
+            "http://a",
+            "--url-es",
+            "http://b",
+            "--rewrites"
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn merge_state_parsers_read_surch_and_es_payloads() {
+        assert_eq!(
+            parse_cat_deleted_docs(&json!([{"docs.deleted": "0"}])).unwrap(),
+            0
+        );
+        assert_eq!(
+            parse_cat_deleted_docs(&json!([{"docs.deleted": "54"}])).unwrap(),
+            54
+        );
+        assert_eq!(
+            parse_cat_deleted_docs(&json!([{"docs.deleted": 0}])).unwrap(),
+            0
+        );
+        assert!(parse_cat_deleted_docs(&json!([])).is_err());
+        assert!(parse_cat_deleted_docs(&json!([{"docs.deleted": "nope"}])).is_err());
+
+        let metrics = concat!(
+            "surch_index_segment_count{index=\"other\"} 3\n",
+            "surch_index_segment_count{index=\"deces\"} 1\n",
+        );
+        assert_eq!(
+            parse_prometheus_gauge(metrics, "surch_index_segment_count", "deces"),
+            Some(1)
+        );
+        assert_eq!(
+            parse_prometheus_gauge(
+                "surch_index_segment_count{index=\"deces\"} 2.0\n",
+                "surch_index_segment_count",
+                "deces",
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            parse_prometheus_gauge(metrics, "surch_index_segment_count", "missing"),
+            None
+        );
+
+        let es_stats = json!({
+            "_all": {"primaries": {"segments": {"count": 1}}},
+            "indices": {"deces": {"primaries": {"segments": {"count": 1}}}}
+        });
+        assert_eq!(parse_es_segment_count(&es_stats, "deces").unwrap(), 1);
+        assert!(parse_es_segment_count(&json!({}), "deces").is_err());
+        assert!(check_shards_ok(
+            "POST",
+            "/deces/_forcemerge",
+            &json!({"_shards": {"failed": 0}})
+        )
+        .is_ok());
+        assert!(check_shards_ok(
+            "POST",
+            "/deces/_forcemerge",
+            &json!({"_shards": {"failed": 1}})
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn count_endpoint_compares_numeric_count_in_both_modes() {
+        let entry: ReplayRequest = serde_json::from_str(
+            r#"{"name":"count_age","request":{"method":"POST","path":"/deces/_count","body":{"query":{"term":{"AGE_DECES":87}}}}}"#,
+        )
+        .expect("synthetic count entry must parse");
+        let c3 = ok_response(
+            r#"{"count":3,"_shards":{"total":1,"successful":1,"skipped":0,"failed":0}}"#,
+        );
+        let c2 = ok_response(
+            r#"{"count":2,"_shards":{"total":1,"successful":1,"skipped":0,"failed":0}}"#,
+        );
+        let missing =
+            ok_response(r#"{"_shards":{"total":1,"successful":1,"skipped":0,"failed":0}}"#);
+        for strict in [false, true] {
+            assert!(diff_responses(&entry, &c3, &c3, strict).is_empty());
+            let diffs = diff_responses(&entry, &c2, &c3, strict);
+            assert_eq!(diffs.len(), 1);
+            assert_eq!(diffs[0].axis, "count");
+            assert_eq!(diffs[0].surch_value, json!(2));
+            assert_eq!(diffs[0].es_value, json!(3));
+            let missing_diffs = diff_responses(&entry, &missing, &missing, strict);
+            assert_eq!(missing_diffs.len(), 1);
+            assert_eq!(missing_diffs[0].axis, "count");
+        }
     }
 }

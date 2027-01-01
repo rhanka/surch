@@ -2600,6 +2600,239 @@ fn root_prefix_scores_its_constant_and_honours_min_score() {
     }
 }
 
+/// PR #131 (es-oracle pass 8): root `exists` and bare `function_score`
+/// wrappers around `range`/`exists` score their ES constant (`1.0`, or the
+/// `function_score` boost) under the default score sort, honour `min_score`
+/// (including with `terms` aggs), null `max_score` on `size: 0` or empty
+/// results, and preserve parity between `run_topk_exact_bool` and the general
+/// path.
+#[test]
+fn root_exists_and_function_score_constant_queries_score_and_honour_min_score() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let docs: Vec<(String, Value)> = (0..120)
+        .map(|n| {
+            let uid = format!("uid{n:05}");
+            let mut source = json!({
+                "UID": uid,
+                "NOM": NOMS[n % NOMS.len()],
+                "SEXE": if n % 2 == 0 { "M" } else { "F" },
+                "DATE_NAISSANCE": format!("{}{:02}{:02}", 1920 + n % 60, 1 + n % 12, 1 + n % 28),
+                "DATE_NAISSANCE_NORM": format!("{}{:02}{:02}", 1920 + n % 60, 1 + n % 12, 1 + n % 28),
+            });
+            if n % 2 == 0 {
+                source["AGE_DECES"] = json!(20 + (n % 80));
+            }
+            (uid, source)
+        })
+        .collect();
+    let indices = [INDEX.to_owned()];
+    for layout in [Layout::SingleRam, Layout::MultiSegment, Layout::DiskBacked] {
+        runtime.block_on(async {
+            let (_router, state) = build(layout, &docs).await;
+            let run = |body: &Value| {
+                let request = parse_search_request(&body.to_string()).expect("parses");
+                serde_json::to_value(run_search(&state, &indices, &request)).expect("json")
+            };
+
+            // 1. Root `exists` (matching subset + empty field).
+            let exists_query = json!({"exists": {"field": "AGE_DECES"}});
+            let expected_exists = brute_force(&state, &exists_query);
+            assert!(!expected_exists.is_empty(), "{layout:?}: exists matches");
+            assert!(
+                expected_exists.len() < docs.len(),
+                "{layout:?}: exists matches a strict subset"
+            );
+
+            let plain = run(&json!({
+                "query": exists_query,
+                "size": 10,
+                "track_total_hits": true
+            }));
+            assert_eq!(
+                plain["hits"]["total"]["value"],
+                expected_exists.len() as u64,
+                "{layout:?}: exists total"
+            );
+            assert_eq!(
+                plain["hits"]["max_score"],
+                json!(1.0),
+                "{layout:?}: exists max_score"
+            );
+            for hit in plain["hits"]["hits"].as_array().expect("hits") {
+                assert_eq!(hit["_score"], json!(1.0), "{layout:?}: exists _score");
+            }
+
+            let kept = run(&json!({
+                "query": exists_query,
+                "size": 10,
+                "min_score": 0.5,
+                "track_total_hits": true
+            }));
+            assert_eq!(
+                kept["hits"]["total"]["value"],
+                expected_exists.len() as u64,
+                "{layout:?}: exists min_score 0.5 keeps all"
+            );
+            assert_eq!(kept["hits"]["max_score"], json!(1.0));
+
+            let dropped = run(&json!({
+                "query": exists_query,
+                "size": 10,
+                "min_score": 2.0,
+                "track_total_hits": true
+            }));
+            assert_eq!(
+                dropped["hits"]["total"]["value"], 0,
+                "{layout:?}: exists min_score 2.0 drops all"
+            );
+            assert!(dropped["hits"]["hits"]
+                .as_array()
+                .is_some_and(Vec::is_empty));
+            assert!(
+                dropped["hits"]["max_score"].is_null(),
+                "{layout:?}: exists dropped max_score"
+            );
+
+            let size_zero = run(&json!({
+                "query": exists_query,
+                "size": 0,
+                "track_total_hits": true
+            }));
+            assert_eq!(
+                size_zero["hits"]["total"]["value"],
+                expected_exists.len() as u64
+            );
+            assert!(size_zero["hits"]["hits"]
+                .as_array()
+                .is_some_and(Vec::is_empty));
+            assert!(size_zero["hits"]["max_score"].is_null());
+
+            let empty_exists = run(&json!({
+                "query": {"exists": {"field": "DATE_DECES"}},
+                "size": 10,
+                "track_total_hits": true
+            }));
+            assert_eq!(empty_exists["hits"]["total"]["value"], 0);
+            assert!(empty_exists["hits"]["hits"]
+                .as_array()
+                .is_some_and(Vec::is_empty));
+            assert!(empty_exists["hits"]["max_score"].is_null());
+
+            // 2. Bare `function_score` (no `functions`) over `range` and `exists`,
+            //    with default boost (1.0) and boost 2.0, fast vs general parity.
+            let range_query = json!({"range": {"AGE_DECES": {"gte": 40, "lte": 70}}});
+            for (name, inner, expect_exact_bool) in [
+                ("range", range_query.clone(), true),
+                ("exists", exists_query.clone(), false),
+            ] {
+                let expected = brute_force(&state, &inner);
+                assert!(!expected.is_empty(), "{layout:?} {name}: inner matches");
+                for (boost, expected_score, keep_min, drop_min) in
+                    [(None, 1.0, 0.5, 2.0), (Some(2.0), 2.0, 1.5, 2.5)]
+                {
+                    let mut fs = json!({"query": inner});
+                    if let Some(b) = boost {
+                        fs["boost"] = json!(b);
+                    }
+                    let wrapped = json!({"function_score": fs});
+                    let body = json!({
+                        "query": wrapped,
+                        "size": 10,
+                        "track_total_hits": true
+                    });
+
+                    take_exact_bool_topk_served_for_test();
+                    let fast = run(&body);
+                    let served = take_exact_bool_topk_served_for_test();
+                    if expect_exact_bool {
+                        assert_eq!(
+                            served, 1,
+                            "{layout:?} {name} boost={boost:?}: exact bool top-K serves function_score/range"
+                        );
+                    }
+                    set_exact_bool_topk_disabled_for_test(true);
+                    let reference = run(&body);
+                    set_exact_bool_topk_disabled_for_test(false);
+                    assert_eq!(
+                        fast["hits"], reference["hits"],
+                        "{layout:?} {name} boost={boost:?}: fast vs general parity"
+                    );
+                    assert_eq!(fast["hits"]["total"]["value"], expected.len() as u64);
+                    assert_eq!(fast["hits"]["max_score"], json!(expected_score));
+                    for hit in fast["hits"]["hits"].as_array().expect("hits") {
+                        assert_eq!(hit["_score"], json!(expected_score));
+                    }
+
+                    let kept = run(&json!({
+                        "query": wrapped,
+                        "size": 10,
+                        "min_score": keep_min,
+                        "track_total_hits": true
+                    }));
+                    assert_eq!(kept["hits"]["total"]["value"], expected.len() as u64);
+                    assert_eq!(kept["hits"]["max_score"], json!(expected_score));
+
+                    let dropped = run(&json!({
+                        "query": wrapped,
+                        "size": 10,
+                        "min_score": drop_min,
+                        "track_total_hits": true
+                    }));
+                    assert_eq!(dropped["hits"]["total"]["value"], 0);
+                    assert!(dropped["hits"]["hits"]
+                        .as_array()
+                        .is_some_and(Vec::is_empty));
+                    assert!(dropped["hits"]["max_score"].is_null());
+                }
+            }
+
+            // 3. `terms` aggregation with `min_score` on root `range` / `exists`.
+            for (name, query) in [("range", range_query), ("exists", exists_query)] {
+                let expected = brute_force(&state, &query);
+                let kept_agg = run(&json!({
+                    "query": query,
+                    "size": 0,
+                    "min_score": 0.5,
+                    "track_total_hits": true,
+                    "aggs": {"sex": {"terms": {"field": "SEXE"}}}
+                }));
+                assert_eq!(
+                    kept_agg["hits"]["total"]["value"],
+                    expected.len() as u64,
+                    "{layout:?} {name}: agg min_score 0.5 total"
+                );
+                assert!(kept_agg["hits"]["max_score"].is_null());
+                let bucket_sum: u64 = kept_agg["aggregations"]["sex"]["buckets"]
+                    .as_array()
+                    .expect("buckets")
+                    .iter()
+                    .map(|b| b["doc_count"].as_u64().expect("doc_count"))
+                    .sum();
+                assert_eq!(bucket_sum, expected.len() as u64);
+
+                let dropped_agg = run(&json!({
+                    "query": query,
+                    "size": 0,
+                    "min_score": 2.0,
+                    "track_total_hits": true,
+                    "aggs": {"sex": {"terms": {"field": "SEXE"}}}
+                }));
+                assert_eq!(
+                    dropped_agg["hits"]["total"]["value"], 0,
+                    "{layout:?} {name}: agg min_score 2.0 total"
+                );
+                assert!(dropped_agg["hits"]["max_score"].is_null());
+                assert!(dropped_agg["aggregations"]["sex"]["buckets"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty));
+            }
+        });
+    }
+}
+
 /// PR #29 re-review (P1-3), reduced in round 6 (review #14.19): only
 /// `/_count` on a single root exact prefix counts from the checked
 /// term/prefix set — proved by the construction counter (the term
