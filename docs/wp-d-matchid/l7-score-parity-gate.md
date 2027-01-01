@@ -9,7 +9,8 @@ Partial run: the deces-backend corpus (17 requests) was replayed against
 ES 8.6.1 with `b1_oracle --strict-hits` (es-oracle run 46487836465: totals,
 order and aggregations 17/17, `_score` bits 11/17) and explained (run
 46489311724). The six score gaps and their causes are in 2.1; five are
-closed locally by the rewrite model, one is an index statistics gap. The
+closed locally by the rewrite model, and the sixth (an index statistics
+gap on empty keyword values) is closed locally since `4965ae12`. The
 expectations taken from that run are marked `es-8.6.1-explain`. The request
 list of section 4 has not been run.
 
@@ -112,7 +113,7 @@ hit; totals first seen in run 46487836465), `mapping_real.json` +
 | `q_name_typo` | 63.54269 | 63.539127 | 63.54269 | rules 2 + 3 |
 | `q_last_name_only` | 24.206966 | 22.229494 | 24.206966 | rules 2 + 3 (`PRENOM_NOM:solques` boost 4.4 n=1) |
 | `bulk_link_chunk_50` search 9 | 25.860884 | 25.860886 | 25.860884 | `BooleanWeight.scorerSupplier`: `match NOM "CORUZET"` has no scorer, the remaining SHOULD equals `minimum_should_match: 1` and joins the conjunction sum |
-| `adv_name_birthcity_sex` | 123.237144 | 123.23574 | 123.23574 | not a rewrite gap: `weight(COMMUNE_NAISSANCE.raw:...)` has N=10000 in ES (the 14 empty-string keyword values count in the field's `docCount`), N=9986 in Surch. Its rewrite-dependent nodes match (99.80296, 15.43001) |
+| `adv_name_birthcity_sex` | 123.237144 | 123.23574 | 123.237144 | closed since `4965ae12` (not a rewrite gap): `weight(COMMUNE_NAISSANCE.raw:...)` now has N=10000 in Surch as in ES (the 14 empty-string keyword values count in the field's `docCount`, and postings completion also indexes the `""` term). Its rewrite-dependent nodes match (99.80296, 15.43001) |
 
 "Surch now" is a local run (dev build, same mapping, corpus and bodies);
 only the top hit of each request is ES-verified, through the explain run.
@@ -124,8 +125,8 @@ Regression test: `crates/surch-api/tests/l7_es_explain_parity.rs`
 - ES 8.6.1, single node, index `deces`, `number_of_shards: 1`,
   `number_of_replicas: 0`, mapping `tests/matchid_compat/deces/mapping_real.json`
   (the real `deces_index.yml`).
-- Same corpus, bulk-loaded once, no update and no delete (Lucene counts
-  deleted documents in `docFreq` / `docCount` until merged; Surch does not).
+- Same corpus, bulk-loaded once, no update and no delete (both Lucene and
+  Surch count deleted documents in `docFreq` / `docCount` until merged).
 - ES: `POST /deces/_forcemerge?max_num_segments=1` then `_refresh`, so
   the Lucene doc id order is one stable sequence.
 - Doc id alignment for ties: export the ES order with a `sort: ["_doc"]`
@@ -260,11 +261,14 @@ Outputs:
   assumed to have a scorer. ES skips e.g. a `prefix` without any matching
   term, which can turn the other SHOULD clauses into MUST. Term presence is
   index-wide, per segment in Lucene (the gate force-merges to one segment).
-- Keyword field `docCount`: ES counts a document whose keyword value is the
-  empty string (after the normalizer), Surch does not index the empty term
-  (`COMMUNE_NAISSANCE.raw`: N=10000 vs 9986 on the 10k slice). Explains
-  `adv_name_birthcity_sex` (123.237144 vs 123.23574). Index statistics, to
-  be fixed in the indexer (not a scoring-plan matter).
+- Keyword field `docCount` (closed since `4965ae12`): like ES/Lucene, Surch
+  counts a document whose keyword value (including `.raw` sub-fields) is
+  the empty string after normalization in the field's `docCount` /
+  `sumTotalTermFreq` (`keyword_value_count` in
+  `crates/surch-index/src/document_index.rs`) and indexes the `""` term
+  (`COMMUNE_NAISSANCE.raw`: N=10000 on the 10k slice, closing
+  `adv_name_birthcity_sex` at 123.237144 in
+  `crates/surch-api/tests/l7_es_explain_parity.rs`).
 - `match_phrase` is scored bag-of-words (not a Lucene `PhraseQuery`); not
   emitted by deces-backend.
 - A root `match_all` hit carries no `_score` in Surch (ES: `1.0`); the

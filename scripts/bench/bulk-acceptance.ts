@@ -44,7 +44,7 @@ const PRODUCTION = {
   SURCH_MERGE_FANIN: '8', SURCH_ELASTIC_PRODUCT_COMPAT: '1',
 };
 /** As the runtime image sets it (Dockerfile). */
-const SERVER_ENV = { RUST_LOG: 'warn', MALLOC_CONF: 'background_thread:true,dirty_decay_ms:0,muzzy_decay_ms:0' };
+const SERVER_ENV = { RUST_LOG: 'warn', _RJEM_MALLOC_CONF: 'background_thread:true,dirty_decay_ms:0,muzzy_decay_ms:0' };
 
 const log = (message: string) => process.stderr.write(`[${new Date().toISOString()}] ${message}\n`);
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));

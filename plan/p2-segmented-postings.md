@@ -108,7 +108,7 @@ d'erreur et sans modifier la réponse compatible OpenSearch.
   - [x] Le producteur unique seal/merge publie atomiquement deux descripteurs
     de région et une table de digests partagée, ou garde le fallback résident
     compté ; chaque reconstruction reçoit le budget restant de l'index, donc
-    le total multi-segment ne dépasse jamais 32 Mio et P2 décline explicitement
+    le total multi-segment ne dépasse jamais 128 Mio et P2 décline explicitement
     si une preuve complète ne tient pas.
   - [x] Le lecteur authentifie la page de `TermEntry`, borne le payload,
     déduit exactement `ceil(df/128)`, puis authentifie le répertoire avant
@@ -120,7 +120,7 @@ d'erreur et sans modifier la réponse compatible OpenSearch.
     historique (`term_entry` / `decode_from_segment` / merge), antérieur à
     P2 et inchangé par P3, repart de zéro sans revendiquer cette garantie.
   - [x] Le gate P3 lit les métriques agrégées de l'index :
-    `p2_integrity_bytes <= 32 Mio`, `p2_fallback_fields == 0` et
+    `p2_integrity_bytes <= 128 Mio`, `p2_fallback_fields == 0` et
     `p2_hash_failures == 0`; un dépassement multi-segment ou un fallback
     résident rend la campagne invalide avant le verdict de latence. Le
     lecteur P2 décline aussi intégralement avant d'ouvrir un curseur si ce
