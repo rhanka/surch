@@ -48,6 +48,10 @@ fn surch_bin() -> Command {
     cmd.env_remove("SURCH_DATA_DIR")
         .env_remove("SURCH_INTEGER_MIGRATION_LIMIT")
         .env_remove("SURCH_MIGRATION_FLUSH_BUDGET_BYTES")
+        .env_remove("SURCH_MIGRATION_MERGE_MAX_DOCS")
+        .env_remove("SURCH_MERGE_MAX_DOCS")
+        .env_remove("SURCH_MERGE_FANIN")
+        .env_remove("SURCH_MERGE_FLOOR_DOCS")
         .env_remove("SURCH_POSTINGS_DISK")
         .env_remove("SURCH_IDMAP_DISK")
         .env_remove("SURCH_PREFIX_DISK");
@@ -219,4 +223,125 @@ async fn cli_migrate_subcommand_converts_v2_index_without_serving() {
                 .unwrap();
         assert_eq!(count_body["count"].as_u64(), Some(u64::from(docs)));
     }
+}
+
+#[tokio::test]
+async fn cli_migrate_bounds_final_segments_with_defaults_and_env_caps() {
+    let docs = 600u32;
+
+    // 1. Multi-chunk migration with default merge env absent (and even with
+    //    ambient SURCH_MERGE_FANIN=0): target still uses fanin=8 and the
+    //    default 3.5M doc cap, compacting ~30+ chunks into 1 data segment (+ active).
+    let dir_default = TestDir::new("cli-migrate-merge-default");
+    let gen0 = write_v2_unverified_integer_fixture_for_test(dir_default.path(), "deces", docs)
+        .expect("v2 fixture writes");
+    let out_default = surch_bin()
+        .args(["migrate", "--data-dir"])
+        .arg(dir_default.path())
+        .env("SURCH_POSTINGS_DISK", "1")
+        .env("SURCH_IDMAP_DISK", "1")
+        .env("SURCH_PREFIX_DISK", "1")
+        .env("SURCH_MIGRATION_FLUSH_BUDGET_BYTES", "2048")
+        .env("SURCH_MERGE_FANIN", "0")
+        .output()
+        .expect("surch-api migrate runs");
+    let stderr_default = String::from_utf8_lossy(&out_default.stderr);
+    assert!(
+        out_default.status.success(),
+        "default multi-chunk migrate failed: {stderr_default}"
+    );
+    assert!(
+        stderr_default.contains(&format!("reindexed={docs}")),
+        "expected reindexed={docs}, got: {stderr_default}"
+    );
+    let (gen_default, versions_default) =
+        persisted_index_manifest_summary_for_test(dir_default.path(), "deces").unwrap();
+    assert_eq!(gen_default, gen0 + 1);
+    assert!(
+        versions_default.len() <= 2,
+        "expected <= 2 manifest segments (1 sealed + active) under default cap, got {:?}",
+        versions_default
+    );
+    assert!(versions_default.iter().all(|&v| v == 3));
+    let app_default = AppState::open_with_data_dir(dir_default.path()).expect("reopen default");
+    assert_eq!(app_default.count("deces"), u64::from(docs));
+    assert_eq!(app_default.index_segment_count("deces"), 1);
+
+    // 2. SURCH_MIGRATION_MERGE_MAX_DOCS respects a lower SURCH_MERGE_MAX_DOCS:
+    //    600 docs across ~30+ chunks capped at 150 docs/segment produces bounded
+    //    multi-segment v3 output without merging past 150.
+    let dir_capped = TestDir::new("cli-migrate-merge-capped");
+    let gen_cap0 = write_v2_unverified_integer_fixture_for_test(dir_capped.path(), "deces", docs)
+        .expect("v2 fixture writes");
+    let out_capped = surch_bin()
+        .args(["migrate", "--data-dir"])
+        .arg(dir_capped.path())
+        .env("SURCH_POSTINGS_DISK", "1")
+        .env("SURCH_IDMAP_DISK", "1")
+        .env("SURCH_PREFIX_DISK", "1")
+        .env("SURCH_MIGRATION_FLUSH_BUDGET_BYTES", "2048")
+        .env("SURCH_MIGRATION_MERGE_MAX_DOCS", "400")
+        .env("SURCH_MERGE_MAX_DOCS", "150")
+        .output()
+        .expect("surch-api migrate runs");
+    let stderr_capped = String::from_utf8_lossy(&out_capped.stderr);
+    assert!(
+        out_capped.status.success(),
+        "capped multi-chunk migrate failed: {stderr_capped}"
+    );
+    assert!(
+        stderr_capped.contains(&format!("reindexed={docs}")),
+        "expected reindexed={docs}, got: {stderr_capped}"
+    );
+    let (gen_cap1, versions_capped) =
+        persisted_index_manifest_summary_for_test(dir_capped.path(), "deces").unwrap();
+    assert_eq!(gen_cap1, gen_cap0 + 1);
+    assert!(
+        versions_capped.len() > 2 && versions_capped.len() <= 8,
+        "expected bounded multi-segment manifest (3..=8 segments) under SURCH_MERGE_MAX_DOCS=150, got {:?}",
+        versions_capped
+    );
+    assert!(versions_capped.iter().all(|&v| v == 3));
+    let app_capped = AppState::open_with_data_dir(dir_capped.path()).expect("reopen capped");
+    assert_eq!(app_capped.count("deces"), u64::from(docs));
+    assert_eq!(
+        app_capped.index_segment_count("deces"),
+        versions_capped.len() - 1
+    );
+
+    // 3. SURCH_MIGRATION_MERGE_MAX_DOCS alone (with SURCH_MERGE_MAX_DOCS unset)
+    //    bounds the merged segments to <= 250 docs.
+    let dir_mig_cap = TestDir::new("cli-migrate-merge-env-only");
+    let gen_mig0 = write_v2_unverified_integer_fixture_for_test(dir_mig_cap.path(), "deces", docs)
+        .expect("v2 fixture writes");
+    let out_mig_cap = surch_bin()
+        .args(["migrate", "--data-dir"])
+        .arg(dir_mig_cap.path())
+        .env("SURCH_POSTINGS_DISK", "1")
+        .env("SURCH_IDMAP_DISK", "1")
+        .env("SURCH_PREFIX_DISK", "1")
+        .env("SURCH_MIGRATION_FLUSH_BUDGET_BYTES", "2048")
+        .env("SURCH_MIGRATION_MERGE_MAX_DOCS", "250")
+        .output()
+        .expect("surch-api migrate runs");
+    let stderr_mig_cap = String::from_utf8_lossy(&out_mig_cap.stderr);
+    assert!(
+        out_mig_cap.status.success(),
+        "SURCH_MIGRATION_MERGE_MAX_DOCS migrate failed: {stderr_mig_cap}"
+    );
+    let (gen_mig1, versions_mig_cap) =
+        persisted_index_manifest_summary_for_test(dir_mig_cap.path(), "deces").unwrap();
+    assert_eq!(gen_mig1, gen_mig0 + 1);
+    assert!(
+        versions_mig_cap.len() > 2 && versions_mig_cap.len() <= 6,
+        "expected bounded multi-segment manifest (3..=6 segments) under SURCH_MIGRATION_MERGE_MAX_DOCS=250, got {:?}",
+        versions_mig_cap
+    );
+    assert!(versions_mig_cap.iter().all(|&v| v == 3));
+    let app_mig_cap = AppState::open_with_data_dir(dir_mig_cap.path()).expect("reopen mig cap");
+    assert_eq!(app_mig_cap.count("deces"), u64::from(docs));
+    assert_eq!(
+        app_mig_cap.index_segment_count("deces"),
+        versions_mig_cap.len() - 1
+    );
 }
