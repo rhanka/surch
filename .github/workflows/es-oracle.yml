@@ -7,12 +7,12 @@
 # variant must not be dispatched while its only cluster node is shared with
 # matchID production (decision relayed by the matchid session, 2026-11-16).
 #
-# All eight passes are blocking. B1 and the real mapping compare every
+# All nine passes are blocking. B1 and the real mapping compare every
 # search and msearch item. The backend, dynamic mapping, null sort, error,
-# rewrites/force-merge (pass 7) and integer coercion (pass 8) passes also
-# check order and score tokens (plus _count on pass 8). See
-# SHORT_PREFIX_AXES in b1_oracle.rs for the ES 8.6.1 prefix rewrite failure
-# on the real mapping.
+# rewrites/force-merge (pass 7), integer coercion (pass 8), and root
+# constant-score queries (pass 9) passes also check order and score tokens
+# (plus _count on pass 8). See SHORT_PREFIX_AXES in b1_oracle.rs for the
+# ES 8.6.1 prefix rewrite failure on the real mapping.
 
 name: es-oracle
 
@@ -335,6 +335,65 @@ jobs:
           kill "$(cat surch8.pid)" || true
           cat reports/b1-oracle-integers.json || echo '{"error":"report missing"}'
           exit "$rc"
+      - name: Reset Elasticsearch indices (pass 9)
+        if: always()
+        run: curl -fsS -XDELETE 'http://127.0.0.1:9200/_all?expand_wildcards=all' || true
+      - name: Oracle pass 9 — root constant-score queries parity (blocking)
+        if: always()
+        run: |
+          set -u
+          mkdir -p reports
+          cat <<'EOF' | gzip -9 -n > reports/slice-root-constant-scores.ndjson.gz
+          {"index":{"_id":"c2_1","_index":"deces"}}
+          {"UID":"c2_1","NOM":"DUPONT","SEXE":"M","DEPARTEMENT_NAISSANCE":"75","AGE_DECES":70,"GEOPOINT_NAISSANCE":{"lat":48.8566,"lon":2.3522}}
+          {"index":{"_id":"c2_2","_index":"deces"}}
+          {"UID":"c2_2","NOM":"DURAND","SEXE":"F","DEPARTEMENT_NAISSANCE":"78","AGE_DECES":80,"GEOPOINT_NAISSANCE":{"lat":48.8049,"lon":2.1204}}
+          {"index":{"_id":"c2_3","_index":"deces"}}
+          {"UID":"c2_3","NOM":"MARTIN","SEXE":"M","DEPARTEMENT_NAISSANCE":"69","AGE_DECES":65,"GEOPOINT_NAISSANCE":{"lat":45.7640,"lon":4.8357}}
+          {"index":{"_id":"c2_4","_index":"deces"}}
+          {"UID":"c2_4","NOM":"BERNARD","SEXE":"F","DEPARTEMENT_NAISSANCE":"13","AGE_DECES":90,"GEOPOINT_NAISSANCE":{"lat":43.2965,"lon":5.3698}}
+          EOF
+          cat <<'EOF' > reports/replay-root-constant-scores.json
+          {
+            "name": "root_constant_scores_c2",
+            "dataset": "deces",
+            "requests": [
+              {"name":"root_terms","request":{"method":"POST","path":"/deces/_search","body":{"query":{"terms":{"DEPARTEMENT_NAISSANCE":["75","69"]}},"size":10,"track_total_hits":true}}},
+              {"name":"root_terms_min_score_keep","request":{"method":"POST","path":"/deces/_search","body":{"query":{"terms":{"DEPARTEMENT_NAISSANCE":["75","69"]}},"min_score":0.5,"size":10,"track_total_hits":true}}},
+              {"name":"root_terms_min_score_drop","request":{"method":"POST","path":"/deces/_search","body":{"query":{"terms":{"DEPARTEMENT_NAISSANCE":["75","69"]}},"min_score":2.0,"size":10,"track_total_hits":true}}},
+              {"name":"root_terms_size_0","request":{"method":"POST","path":"/deces/_search","body":{"query":{"terms":{"DEPARTEMENT_NAISSANCE":["75","69"]}},"size":0,"track_total_hits":true}}},
+              {"name":"root_wildcard","request":{"method":"POST","path":"/deces/_search","body":{"query":{"wildcard":{"NOM":"du*"}},"size":10,"track_total_hits":true}}},
+              {"name":"root_wildcard_min_score_drop","request":{"method":"POST","path":"/deces/_search","body":{"query":{"wildcard":{"NOM":"du*"}},"min_score":2.0,"size":10,"track_total_hits":true}}},
+              {"name":"root_geo_distance","request":{"method":"POST","path":"/deces/_search","body":{"query":{"geo_distance":{"distance":"50km","GEOPOINT_NAISSANCE":{"lat":48.8566,"lon":2.3522}}},"size":10,"track_total_hits":true}}},
+              {"name":"root_geo_distance_min_score_drop","request":{"method":"POST","path":"/deces/_search","body":{"query":{"geo_distance":{"distance":"50km","GEOPOINT_NAISSANCE":{"lat":48.8566,"lon":2.3522}}},"min_score":2.0,"size":10,"track_total_hits":true}}},
+              {"name":"root_geo_distance_size_0","request":{"method":"POST","path":"/deces/_search","body":{"query":{"geo_distance":{"distance":"50km","GEOPOINT_NAISSANCE":{"lat":48.8566,"lon":2.3522}}},"size":0,"track_total_hits":true}}},
+              {"name":"root_geo_bounding_box","request":{"method":"POST","path":"/deces/_search","body":{"query":{"geo_bounding_box":{"GEOPOINT_NAISSANCE":{"top_left":{"lat":49.5,"lon":1.5},"bottom_right":{"lat":45.0,"lon":5.5}}}},"size":10,"track_total_hits":true}}},
+              {"name":"root_geo_bounding_box_min_score_drop","request":{"method":"POST","path":"/deces/_search","body":{"query":{"geo_bounding_box":{"GEOPOINT_NAISSANCE":{"top_left":{"lat":49.5,"lon":1.5},"bottom_right":{"lat":45.0,"lon":5.5}}}},"min_score":2.0,"size":10,"track_total_hits":true}}},
+              {"name":"root_geo_polygon","request":{"method":"POST","path":"/deces/_search","body":{"query":{"geo_polygon":{"GEOPOINT_NAISSANCE":{"points":[{"lat":48.0,"lon":1.0},{"lat":48.0,"lon":3.5},{"lat":49.5,"lon":3.5},{"lat":49.5,"lon":1.0}]}}},"size":10,"track_total_hits":true}}},
+              {"name":"root_geo_polygon_min_score_drop","request":{"method":"POST","path":"/deces/_search","body":{"query":{"geo_polygon":{"GEOPOINT_NAISSANCE":{"points":[{"lat":48.0,"lon":1.0},{"lat":48.0,"lon":3.5},{"lat":49.5,"lon":3.5},{"lat":49.5,"lon":1.0}]}}},"min_score":2.0,"size":10,"track_total_hits":true}}},
+              {"name":"root_function_score_terms","request":{"method":"POST","path":"/deces/_search","body":{"query":{"function_score":{"query":{"terms":{"DEPARTEMENT_NAISSANCE":["75","69"]}}}},"size":10,"track_total_hits":true}}},
+              {"name":"root_function_score_terms_boost_2","request":{"method":"POST","path":"/deces/_search","body":{"query":{"function_score":{"query":{"terms":{"DEPARTEMENT_NAISSANCE":["75","69"]}},"boost":2.0}},"size":10,"track_total_hits":true}}},
+              {"name":"root_function_score_geo_distance","request":{"method":"POST","path":"/deces/_search","body":{"query":{"function_score":{"query":{"geo_distance":{"distance":"50km","GEOPOINT_NAISSANCE":{"lat":48.8566,"lon":2.3522}}}}},"size":10,"track_total_hits":true}}},
+              {"name":"root_function_score_geo_distance_boost_2","request":{"method":"POST","path":"/deces/_search","body":{"query":{"function_score":{"query":{"geo_distance":{"distance":"50km","GEOPOINT_NAISSANCE":{"lat":48.8566,"lon":2.3522}}},"boost":2.0}},"size":10,"track_total_hits":true}}},
+              {"name":"root_function_score_geo_distance_boost_0","request":{"method":"POST","path":"/deces/_search","body":{"query":{"function_score":{"query":{"geo_distance":{"distance":"50km","GEOPOINT_NAISSANCE":{"lat":48.8566,"lon":2.3522}}},"boost":0.0}},"size":10,"track_total_hits":true}}}
+            ]
+          }
+          EOF
+          SURCH_HOST=127.0.0.1 SURCH_PORT=7708 SURCH_ELASTIC_PRODUCT_COMPAT=1 \
+            env $SURCH_EXTRA_ENV ./target/release/surch-api > reports/surch-pass9.log 2>&1 &
+          echo $! > surch9.pid
+          until curl -fsS http://127.0.0.1:7708/ >/dev/null 2>&1; do sleep 0.5; done
+          rc=0
+          ./target/release/b1_oracle --strict-hits \
+            --url-surch http://127.0.0.1:7708 \
+            --url-es http://127.0.0.1:9200 \
+            --mapping tests/matchid_compat/deces/mapping_real.json \
+            --slice reports/slice-root-constant-scores.ndjson.gz \
+            --replay reports/replay-root-constant-scores.json \
+            --out reports/b1-oracle-root-constant-scores.json || rc=$?
+          kill "$(cat surch9.pid)" || true
+          cat reports/b1-oracle-root-constant-scores.json || echo '{"error":"report missing"}'
+          exit "$rc"
       - name: Step summary
         if: always()
         run: |
@@ -342,7 +401,7 @@ jobs:
             echo "## es-oracle (${GITHUB_SHA})"
             echo
             echo "Elasticsearch: $(jq -r '.version.number' es-version.json 2>/dev/null || echo unknown)"
-            for f in reports/b1-oracle-mapping.json reports/b1-oracle-mapping-real.json reports/b1-oracle-deces-backend.json reports/b1-oracle-dynamic-strings.json reports/b1-oracle-null-sort.json reports/b1-oracle-errors.json reports/b1-oracle-rewrites.json reports/b1-oracle-integers.json; do
+            for f in reports/b1-oracle-mapping.json reports/b1-oracle-mapping-real.json reports/b1-oracle-deces-backend.json reports/b1-oracle-dynamic-strings.json reports/b1-oracle-null-sort.json reports/b1-oracle-errors.json reports/b1-oracle-rewrites.json reports/b1-oracle-integers.json reports/b1-oracle-root-constant-scores.json; do
               echo
               echo "### $(basename "$f")"
               echo '```json'
