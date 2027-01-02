@@ -308,8 +308,10 @@ mod subfield_extras;
 #[cfg(test)]
 mod subfield_extras_tests;
 pub use persist::{
-    set_prefix_cache_override, write_legacy_segment_for_test, write_v2_segment_for_test,
-    PersistedSegment, SegmentPersistCache, SegmentSync, SyncedSegments, SEGMENT_FORMAT_VERSION,
+    recompute_distinct_field_stats, set_prefix_cache_override, write_legacy_segment_for_test,
+    write_v2_segment_for_test, DistinctStatsError, DistinctStatsReport, FieldDistinctStatsReport,
+    PersistedSegment, SegmentDistinctStatsReport, SegmentPersistCache, SegmentSync, SyncedSegments,
+    SEGMENT_FORMAT_VERSION,
 };
 use range_ordinal::OrdinalSlot;
 pub use range_ordinal::{RangeOrdinalBounds, RangeOrdinalMap};

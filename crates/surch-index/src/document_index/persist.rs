@@ -1532,6 +1532,305 @@ fn read_exact_at(_file: &std::fs::File, _buf: &mut [u8], _at: u64) -> std::io::R
     ))
 }
 
+/// Why a distinct-values field-stats recompute refused to run, or failed
+/// midway. On `Err` the caller must NOT commit the returned descriptors
+/// (there are none): segment files already written under fresh ids are
+/// orphans the next open collects, and the previously committed manifest
+/// still names the untouched files — the index stays consistent.
+#[derive(Debug, thiserror::Error)]
+pub enum DistinctStatsError {
+    #[error("field {0:?} is not declared in the index mapping")]
+    UnknownField(String),
+    #[error("field {field:?} is outside the distinct-stats guard: {reason}")]
+    OutOfGuard { field: String, reason: String },
+    #[error("no target field given")]
+    NoTargetFields,
+    #[error("field {0:?} has no recorded field statistics in any segment")]
+    NoStatsRecorded(String),
+    #[error(
+        "field {field:?} in segment {segment:?} carries a norms column, \
+         contradicting the mapping guard"
+    )]
+    NormsColumnPresent { field: String, segment: String },
+    #[error(transparent)]
+    Persist(#[from] PersistError),
+}
+
+/// Per-segment outcome of a distinct-values recompute.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentDistinctStatsReport {
+    pub segment_file: String,
+    pub old_total_terms: u64,
+    pub new_total_terms: u64,
+    /// Persisted `doc_count` of this segment; carried through unchanged.
+    pub doc_count: u64,
+    pub distinct_terms: u64,
+    pub rewritten: bool,
+}
+
+/// Per-field outcome of a distinct-values recompute.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldDistinctStatsReport {
+    pub field: String,
+    pub old_total_terms: u64,
+    pub new_total_terms: u64,
+    /// Σ of the persisted per-segment `doc_count`s; never rewritten here.
+    pub doc_count: u64,
+    pub distinct_terms_scanned: u64,
+    pub segments: Vec<SegmentDistinctStatsReport>,
+}
+
+/// Whole-run outcome of [`recompute_distinct_field_stats`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DistinctStatsReport {
+    pub dry_run: bool,
+    pub fields: Vec<FieldDistinctStatsReport>,
+}
+
+fn guard_distinct_field(
+    mapping: &crate::mapping::IndexMapping,
+    field: &str,
+) -> Result<(), DistinctStatsError> {
+    let resolved = mapping
+        .resolve_field(field)
+        .ok_or_else(|| DistinctStatsError::UnknownField(field.to_owned()))?;
+    if resolved.field_type != crate::mapping::FieldType::Keyword {
+        return Err(DistinctStatsError::OutOfGuard {
+            field: field.to_owned(),
+            reason: format!("type is {:?}, not keyword", resolved.field_type.as_str()),
+        });
+    }
+    if resolved.norms_enabled() {
+        return Err(DistinctStatsError::OutOfGuard {
+            field: field.to_owned(),
+            reason: "norms are enabled".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Σdf over the LIVE documents of `segment` for `field`, plus the number
+/// of distinct terms scanned. Postings hold at most one entry per
+/// (term, document), so counting live entries is exactly
+/// `Σ_docs |distinct terms(doc)|` on the normalized forms — the C.2
+/// counter (`distinct_term_docs` in `merge_term_dictionaries_filtered`),
+/// minus the terms of tombstoned documents. The all-live fast path sums
+/// the metadata dfs without reading any postings payload.
+fn live_distinct_df(
+    segment: &Segment,
+    field: &str,
+    dir: &Path,
+) -> Result<(u64, u64), DistinctStatsError> {
+    let corrupt = |reason: String| DistinctStatsError::Persist(PersistError::corrupt(dir, reason));
+    let all_live =
+        segment.unpurged_dead == 0 && segment.live_docs.count() == segment.doc_count as usize;
+    if all_live {
+        let pairs = segment.terms.term_doc_freqs(field).ok_or_else(|| {
+            corrupt(format!(
+                "term doc-freq table for field {field:?} is unreadable"
+            ))
+        })?;
+        let sum = pairs
+            .iter()
+            .fold(0u64, |acc, (_, df)| acc.saturating_add(*df));
+        return Ok((sum, pairs.len() as u64));
+    }
+    let mut sum = 0u64;
+    let mut scanned = 0u64;
+    for term in segment.terms.terms(field) {
+        scanned = scanned.saturating_add(1);
+        let doc_ids: Vec<u32> = if segment.terms.disk_backed() {
+            segment
+                .terms
+                .decode_from_segment_checked(field, &term)
+                .map_err(|error| {
+                    corrupt(format!(
+                        "postings decode for {field:?}/{term:?} failed: {error:?}"
+                    ))
+                })?
+                .ok_or_else(|| {
+                    corrupt(format!(
+                        "term {term:?} missing from field {field:?} postings"
+                    ))
+                })?
+                .0
+        } else {
+            segment
+                .terms
+                .postings_with_block_metas_checked(field, &term)
+                .map_err(|error| {
+                    corrupt(format!(
+                        "postings decode for {field:?}/{term:?} failed: {error:?}"
+                    ))
+                })?
+                .ok_or_else(|| {
+                    corrupt(format!(
+                        "term {term:?} missing from field {field:?} postings"
+                    ))
+                })?
+                .doc_ids()
+                .to_vec()
+        };
+        for global in doc_ids {
+            let local = global.checked_sub(segment.doc_base).ok_or_else(|| {
+                corrupt(format!(
+                    "posting of {field:?}/{term:?} points outside its segment"
+                ))
+            })?;
+            if segment.live_docs.contains(local) {
+                sum = sum.saturating_add(1);
+            }
+        }
+    }
+    Ok((sum, scanned))
+}
+
+/// Recompute `total_terms` as Σdf (distinct terms per live document) for
+/// the given keyword no-norms fields in every segment of `dir`, and
+/// persist the corrected statistics.
+///
+/// Semantics (S3 correctif C.1/C.2): the new `total_terms` of a segment
+/// is the Σdf of its live postings, so intra-document normalized-form
+/// collisions count once. `doc_count` is carried through UNCHANGED: the
+/// persisted counter already matches the builder (one increment per
+/// present document, empty-keyword docs included — duplicates only ever
+/// inflated `total_terms`), and the postings-derived distinct-doc count
+/// would diverge on segments without the synthesized `""` posting
+/// (format v1, which the api rebuilds from `_source` at open anyway).
+/// For the same reason a v1 segment's recomputed total can undercount
+/// empty-only documents by their number — the report shows the exact
+/// per-segment values.
+///
+/// Persistence: a segment whose total changes is re-encoded under a
+/// FRESH `seg-<id>.seg` name (same `SEGM` serialization and format
+/// version it was read with; `.pst`/`.sub` descriptors reused verbatim),
+/// id drawn from `next_file_id`. The caller commits the returned
+/// descriptors (manifest) last; until then the new files are orphans and
+/// a failure leaves the previously committed index untouched. Running
+/// the recompute twice rewrites nothing the second time (Σdf of Σdf),
+/// and `dry_run` writes nothing and consumes no ids.
+pub fn recompute_distinct_field_stats(
+    dir: &Path,
+    segments: &[PersistedSegment],
+    mapping: &crate::mapping::IndexMapping,
+    fields: &[String],
+    next_file_id: &mut u64,
+    dry_run: bool,
+) -> Result<(Vec<PersistedSegment>, DistinctStatsReport), DistinctStatsError> {
+    if segments.is_empty() {
+        return Err(DistinctStatsError::Persist(PersistError::corrupt(
+            dir,
+            "an index manifest must list at least one segment",
+        )));
+    }
+    if fields.is_empty() {
+        return Err(DistinctStatsError::NoTargetFields);
+    }
+    for field in fields {
+        guard_distinct_field(mapping, field)?;
+    }
+
+    struct FieldAcc {
+        old_total: u64,
+        new_total: u64,
+        doc_count: u64,
+        scanned: u64,
+        has_stats: bool,
+        segments: Vec<SegmentDistinctStatsReport>,
+    }
+    let mut accs: Vec<FieldAcc> = fields
+        .iter()
+        .map(|_| FieldAcc {
+            old_total: 0,
+            new_total: 0,
+            doc_count: 0,
+            scanned: 0,
+            has_stats: false,
+            segments: Vec::new(),
+        })
+        .collect();
+
+    let mut updated: Vec<PersistedSegment> = segments.to_vec();
+    for (seg_idx, persisted) in segments.iter().enumerate() {
+        let (mut segment, version) = decode_segment(dir, persisted)?;
+        let mut seg_changed = false;
+        for (field_idx, field) in fields.iter().enumerate() {
+            let Some(stats) = segment.field_stats.get(field) else {
+                continue;
+            };
+            if !stats.doc_len_dense.is_empty() || stats.min_doc_len > 0 {
+                return Err(DistinctStatsError::NormsColumnPresent {
+                    field: field.clone(),
+                    segment: persisted.meta.name.clone(),
+                });
+            }
+            let (old_total, doc_count) = (stats.total_terms, stats.doc_count);
+            let (new_total, terms) = live_distinct_df(&segment, field, dir)?;
+            let rewritten = !dry_run && new_total != old_total;
+            if rewritten {
+                segment
+                    .field_stats
+                    .get_mut(field)
+                    .expect("stats just read")
+                    .total_terms = new_total;
+                seg_changed = true;
+            }
+            let acc = &mut accs[field_idx];
+            acc.old_total = acc.old_total.saturating_add(old_total);
+            acc.new_total = acc.new_total.saturating_add(new_total);
+            acc.doc_count = acc.doc_count.saturating_add(doc_count);
+            acc.scanned = acc.scanned.saturating_add(terms);
+            acc.has_stats = true;
+            acc.segments.push(SegmentDistinctStatsReport {
+                segment_file: persisted.meta.name.clone(),
+                old_total_terms: old_total,
+                new_total_terms: new_total,
+                doc_count,
+                distinct_terms: terms,
+                rewritten,
+            });
+        }
+        if seg_changed {
+            let id = *next_file_id;
+            *next_file_id += 1;
+            let meta = write_framed_file(
+                dir,
+                &format!("seg-{id:08}.seg"),
+                SEGMENT_KIND,
+                version,
+                |out| encode_segment(&segment, &segment.live_docs, version, out),
+            )?;
+            updated[seg_idx] = PersistedSegment {
+                meta,
+                postings: persisted.postings.clone(),
+                subfields: persisted.subfields.clone(),
+            };
+        }
+    }
+
+    let mut report_fields = Vec::with_capacity(fields.len());
+    for (field, acc) in fields.iter().zip(accs) {
+        if !acc.has_stats {
+            return Err(DistinctStatsError::NoStatsRecorded(field.clone()));
+        }
+        report_fields.push(FieldDistinctStatsReport {
+            field: field.clone(),
+            old_total_terms: acc.old_total,
+            new_total_terms: acc.new_total,
+            doc_count: acc.doc_count,
+            distinct_terms_scanned: acc.scanned,
+            segments: acc.segments,
+        });
+    }
+    Ok((
+        updated,
+        DistinctStatsReport {
+            dry_run,
+            fields: report_fields,
+        },
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2592,5 +2891,97 @@ mod tests {
         let error = reopen(&dir, &segments).unwrap_err();
         assert!(error.to_string().contains(&segments[0].meta.name));
         assert!(error.to_string().contains("unpurged dead count"));
+    }
+
+    #[test]
+    fn recompute_collapses_occurrence_totals_to_distinct_df() {
+        let dir = scratch("recompute-distinct");
+        let mut mapping = IndexMapping::new();
+        mapping.set_field_mapping("c_raw", FieldMapping::new(FieldType::Keyword, None));
+        let mut index = DocumentIndex::new();
+        index.set_postings_disk_enabled(false);
+        index.set_flush_budget_bytes_override(None);
+        index.set_merge_fanin_override(0);
+        let owned = |id: u32, values: &[&str]| -> (u32, Vec<(String, String)>) {
+            (
+                id,
+                values
+                    .iter()
+                    .map(|value| ("c_raw".to_owned(), (*value).to_owned()))
+                    .collect(),
+            )
+        };
+        index
+            .add_documents_with_mapping_deferred(
+                [
+                    owned(0, &["v1"]),
+                    owned(1, &["v1", "v1"]),
+                    owned(2, &["v1", "v2"]),
+                ],
+                &mapping,
+            )
+            .expect("synthetic corpus indexes");
+        index.materialize_terms_and_finalize_postings().unwrap();
+        let mut next = 1u64;
+        let (segments, _) = persist(&index, &dir, &SegmentPersistCache::default(), &mut next);
+        assert_eq!(segments.len(), 1);
+        // Simulate a pre-correctif segment file: occurrence total
+        // (1 + 2 + 2 = 5) instead of the distinct Σdf (1 + 1 + 2 = 4).
+        let (mut tampered_segment, version) =
+            decode_segment(&dir, &segments[0]).expect("decode persisted segment");
+        tampered_segment
+            .field_stats
+            .get_mut("c_raw")
+            .expect("c_raw stats")
+            .total_terms = 5;
+        let path = dir.join(&segments[0].meta.name);
+        let len =
+            atomic_replace_framed(&dir, &segments[0].meta.name, SEGMENT_KIND, version, |out| {
+                encode_segment(&tampered_segment, &tampered_segment.live_docs, version, out)
+            })
+            .expect("rewrite tampered segment");
+        let hash = hash_file_range(&path, surch_store::persist::FRAME_HEADER_LEN, len)
+            .expect("payload hash");
+        let tampered = PersistedSegment {
+            meta: PersistedFile {
+                name: segments[0].meta.name.clone(),
+                len,
+                hash,
+            },
+            postings: segments[0].postings.clone(),
+            subfields: segments[0].subfields.clone(),
+        };
+
+        let fields = vec!["c_raw".to_owned()];
+        let (updated, report) =
+            recompute_distinct_field_stats(&dir, &[tampered], &mapping, &fields, &mut next, false)
+                .expect("recompute runs");
+        let field = &report.fields[0];
+        assert_eq!(
+            (
+                field.old_total_terms,
+                field.new_total_terms,
+                field.doc_count
+            ),
+            (5, 4, 3),
+            "occurrence total collapses to Σdf, doc_count preserved"
+        );
+        assert_eq!(field.distinct_terms_scanned, 2, "v1 and v2");
+        assert!(field.segments[0].rewritten);
+        assert_eq!(updated[0].postings, segments[0].postings);
+        assert_eq!(updated[0].subfields, segments[0].subfields);
+        let (decoded, _) = decode_segment(&dir, &updated[0]).expect("decode recomputed");
+        assert_eq!(decoded.field_stats["c_raw"].total_terms, 4);
+        assert_eq!(decoded.field_stats["c_raw"].doc_count, 3);
+
+        // Idempotent: a second pass rewrites nothing and consumes no ids.
+        let before = next;
+        let (again, report2) =
+            recompute_distinct_field_stats(&dir, &updated, &mapping, &fields, &mut next, false)
+                .expect("second recompute runs");
+        assert_eq!(again, updated);
+        assert_eq!(next, before);
+        assert_eq!(report2.fields[0].old_total_terms, 4);
+        assert!(!report2.fields[0].segments[0].rewritten);
     }
 }
