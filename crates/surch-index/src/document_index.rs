@@ -5802,6 +5802,11 @@ fn merge_field_stats(
                 // No-norms (`DOCS`) field: `total_terms` is Σdf over the
                 // surviving terms, not Σfreq — occurrence counts would
                 // reintroduce intra-document collisions at merge time.
+                // Known perimeter gap: this branch still applies to
+                // every no-norms field, including `text` with
+                // `norms: false`, whose mono-segment stats now count
+                // occurrences (C.1 keyword restriction); no field-type
+                // signal reaches this merge context yet.
                 doc_count = term_stats.distinct_docs;
                 total_terms = term_stats.distinct_term_docs;
                 min_doc_len = 0;
@@ -6239,11 +6244,15 @@ pub fn analyze_document(
     let mut empty_keyword_values: Vec<String> = Vec::new();
     let mut prefixes: Vec<(String, String)> = Vec::new();
     let mut subfield_values: Vec<(String, String)> = Vec::new();
-    // No-norms (Lucene `DOCS`) fields count distinct terms per document
+    // No-norms KEYWORD fields (Lucene `DOCS`, top-level or `.raw`
+    // sub-field) count distinct terms per document
     // (`sumTotalTermFreq == Σdf`), not occurrences: normalized-form
-    // collisions between values of one document count once. One set per
-    // qualified field path; the empty keyword term `""` enters it once
-    // when a non-ignored keyword value analyzes to no token.
+    // collisions between values of one document count once. A `text`
+    // field with `norms: false` keeps occurrence counting even without
+    // norms (Lucene `DOCS_AND_FREQS…`): `sumTotalTermFreq` still feeds
+    // `avgFieldLength`. One set per qualified field path; the empty
+    // keyword term `""` enters it once when a non-ignored keyword value
+    // analyzes to no token.
     let mut distinct_field_terms = BTreeMap::<String, BTreeSet<String>>::new();
 
     for (field, value) in fields {
@@ -6280,7 +6289,12 @@ pub fn analyze_document(
                     .sum::<u64>(),
             )
         };
-        if norms_enabled {
+        // Distinct counting is keyword-only (Lucene `DOCS`); every other
+        // no-norms field keeps occurrence counting (the tuple keeps
+        // `norms_enabled == false`, so no per-doc norm is recorded).
+        let is_keyword =
+            field_mapping.is_some_and(|m| m.field_type == crate::mapping::FieldType::Keyword);
+        if norms_enabled || !is_keyword {
             if token_count > 0 {
                 let (doc_len, field_norms_enabled) = field_lengths
                     .entry(field.clone())
@@ -6289,22 +6303,20 @@ pub fn analyze_document(
                 *field_norms_enabled = *field_norms_enabled || norms_enabled;
             }
         } else if !ignored {
-            // Distinct-term counting (`DOCS`): accumulate the emitted
-            // terms; `doc_len` is materialized from the set size below.
-            // This branch also covers a `text` field with explicit
-            // `norms: false` (distinct counting there diverges from
-            // Lucene `DOCS_AND_FREQS` for that edge case, documented).
-            // A keyword value analyzing to no token contributes the
+            // Distinct-term counting (`DOCS`, keyword fields only):
+            // accumulate the emitted terms; `doc_len` is materialized
+            // from the set size below. A `text` field with explicit
+            // `norms: false` never reaches here: it stays on occurrence
+            // counting above (Lucene `DOCS_AND_FREQS…` semantics; the
+            // restriction is by field type, not by norms alone). A
+            // keyword value analyzing to no token contributes the
             // empty term once (the `keyword_value_count` role), instead
             // of +1 per value.
             if analyzed.is_empty() {
-                if field_mapping.is_some_and(|m| m.field_type == crate::mapping::FieldType::Keyword)
-                {
-                    distinct_field_terms
-                        .entry(field.clone())
-                        .or_default()
-                        .insert(String::new());
-                }
+                distinct_field_terms
+                    .entry(field.clone())
+                    .or_default()
+                    .insert(String::new());
             } else {
                 distinct_field_terms
                     .entry(field.clone())
@@ -6376,7 +6388,11 @@ pub fn analyze_document(
                             .sum::<u64>(),
                     );
                     let sub_norms = sub_mapping.norms_enabled();
-                    if sub_norms {
+                    // Same keyword-only restriction as the top-level
+                    // field above.
+                    let sub_is_keyword =
+                        sub_mapping.field_type == crate::mapping::FieldType::Keyword;
+                    if sub_norms || !sub_is_keyword {
                         if sub_token_count > 0 {
                             let (doc_len, field_norms_enabled) =
                                 field_lengths.entry(path.clone()).or_insert((0, sub_norms));
@@ -6386,13 +6402,12 @@ pub fn analyze_document(
                     } else if analyzed_sub.is_empty() {
                         // Same distinct-set empty-term rule as the
                         // top-level field above (`ignores_value` already
-                        // continued past ignored values).
-                        if sub_mapping.field_type == crate::mapping::FieldType::Keyword {
-                            distinct_field_terms
-                                .entry(path.clone())
-                                .or_default()
-                                .insert(String::new());
-                        }
+                        // continued past ignored values); keyword-only
+                        // by the guard above.
+                        distinct_field_terms
+                            .entry(path.clone())
+                            .or_default()
+                            .insert(String::new());
                     } else {
                         distinct_field_terms
                             .entry(path.clone())
@@ -6411,8 +6426,8 @@ pub fn analyze_document(
         }
     }
 
-    // Distinct sets are the sole source for their (no-norms) paths: the
-    // occurrence branch above is guarded by `norms_enabled`.
+    // Distinct sets are the sole source for their (keyword no-norms)
+    // paths: the occurrence branch above never carries those paths.
     for (field, terms) in distinct_field_terms {
         field_lengths.insert(field, (terms.len() as u64, false));
     }
