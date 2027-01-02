@@ -9561,7 +9561,7 @@ mod tests {
             let postings = index
                 .postings("COMMUNE.raw", evreux_term)
                 .expect("d1 collided term postings present");
-            let postings: Vec<_> = posttings.into_iter().collect();
+            let postings: Vec<_> = postings.into_iter().collect();
             assert_eq!(postings.len(), 1, "{label} d1 df");
             assert_eq!(postings[0].doc_id, 1, "{label} d1 posting doc");
             assert_eq!(postings[0].freq, 2, "{label} d1 posting freq");
