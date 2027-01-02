@@ -2247,9 +2247,10 @@ impl FieldLengthStats {
             // L7: no per-doc norm, but `sumTotalTermFreq` still feeds
             // Lucene's `avgFieldLength` (`LENGTH_TABLE[1] / avgdl` in the
             // norm cache). For keyword fields (`IndexOptions.DOCS`) Lucene
-            // reports `sumTotalTermFreq == sumDocFreq`; `doc_len` here is
-            // the number of indexed values, equal to the unique-term count
-            // unless one document repeats a value.
+            // reports `sumTotalTermFreq == sumDocFreq`; `analyze_document`
+            // emits `doc_len` as the distinct-term count per document, so
+            // repeated values (including normalized-form collisions)
+            // count once here.
             self.doc_count += 1;
             self.total_terms += doc_len;
             return;
@@ -5795,7 +5796,11 @@ fn merge_field_stats(
                 doc_count = live_doc_count;
                 min_doc_len = live_min_len;
             } else {
+                // No-norms (`DOCS`) field: `total_terms` is Σdf over the
+                // surviving terms, not Σfreq — occurrence counts would
+                // reintroduce intra-document collisions at merge time.
                 doc_count = term_stats.distinct_docs;
+                total_terms = term_stats.distinct_term_docs;
                 min_doc_len = 0;
             }
             if doc_count == 0 && total_terms == 0 {
@@ -6231,6 +6236,12 @@ pub fn analyze_document(
     let mut empty_keyword_values: Vec<String> = Vec::new();
     let mut prefixes: Vec<(String, String)> = Vec::new();
     let mut subfield_values: Vec<(String, String)> = Vec::new();
+    // No-norms (Lucene `DOCS`) fields count distinct terms per document
+    // (`sumTotalTermFreq == Σdf`), not occurrences: normalized-form
+    // collisions between values of one document count once. One set per
+    // qualified field path; the empty keyword term `""` enters it once
+    // when a non-ignored keyword value analyzes to no token.
+    let mut distinct_field_terms = BTreeMap::<String, BTreeSet<String>>::new();
 
     for (field, value) in fields {
         let field_mapping = mapping.field(field);
@@ -6266,12 +6277,34 @@ pub fn analyze_document(
                     .sum::<u64>(),
             )
         };
-        if token_count > 0 {
-            let (doc_len, field_norms_enabled) = field_lengths
-                .entry(field.clone())
-                .or_insert((0, norms_enabled));
-            *doc_len += token_count;
-            *field_norms_enabled = *field_norms_enabled || norms_enabled;
+        if norms_enabled {
+            if token_count > 0 {
+                let (doc_len, field_norms_enabled) = field_lengths
+                    .entry(field.clone())
+                    .or_insert((0, norms_enabled));
+                *doc_len += token_count;
+                *field_norms_enabled = *field_norms_enabled || norms_enabled;
+            }
+        } else if !ignored {
+            // Distinct-term counting (`DOCS`): accumulate the emitted
+            // terms; `doc_len` is materialized from the set size below.
+            // A keyword value analyzing to no token contributes the
+            // empty term once (the `keyword_value_count` role), instead
+            // of +1 per value.
+            if analyzed.is_empty() {
+                if field_mapping.is_some_and(|m| m.field_type == crate::mapping::FieldType::Keyword)
+                {
+                    distinct_field_terms
+                        .entry(field.clone())
+                        .or_default()
+                        .insert(String::new());
+                }
+            } else {
+                distinct_field_terms
+                    .entry(field.clone())
+                    .or_default()
+                    .extend(analyzed.keys().cloned());
+            }
         }
         // Postings completion, top-level twin of the sub-field synthesis
         // below: a `keyword` field whose value analyzed to no token
@@ -6336,12 +6369,29 @@ pub fn analyze_document(
                             .map(|positions| positions.len() as u64)
                             .sum::<u64>(),
                     );
-                    if sub_token_count > 0 {
-                        let sub_norms = sub_mapping.norms_enabled();
-                        let (doc_len, field_norms_enabled) =
-                            field_lengths.entry(path.clone()).or_insert((0, sub_norms));
-                        *doc_len += sub_token_count;
-                        *field_norms_enabled = *field_norms_enabled || sub_norms;
+                    let sub_norms = sub_mapping.norms_enabled();
+                    if sub_norms {
+                        if sub_token_count > 0 {
+                            let (doc_len, field_norms_enabled) =
+                                field_lengths.entry(path.clone()).or_insert((0, sub_norms));
+                            *doc_len += sub_token_count;
+                            *field_norms_enabled = *field_norms_enabled || sub_norms;
+                        }
+                    } else if analyzed_sub.is_empty() {
+                        // Same distinct-set empty-term rule as the
+                        // top-level field above (`ignores_value` already
+                        // continued past ignored values).
+                        if sub_mapping.field_type == crate::mapping::FieldType::Keyword {
+                            distinct_field_terms
+                                .entry(path.clone())
+                                .or_default()
+                                .insert(String::new());
+                        }
+                    } else {
+                        distinct_field_terms
+                            .entry(path.clone())
+                            .or_default()
+                            .extend(analyzed_sub.keys().cloned());
                     }
                     for (term, positions) in analyzed_sub {
                         postings.push((path.clone(), term, positions));
@@ -6353,6 +6403,12 @@ pub fn analyze_document(
         for (term, positions) in analyzed {
             postings.push((field.clone(), term, positions));
         }
+    }
+
+    // Distinct sets are the sole source for their (no-norms) paths: the
+    // occurrence branch above is guarded by `norms_enabled`.
+    for (field, terms) in distinct_field_terms {
+        field_lengths.insert(field, (terms.len() as u64, false));
     }
 
     let field_lengths = field_lengths
@@ -9351,6 +9407,265 @@ mod tests {
         assert_eq!(post.total_terms, 2);
         assert_eq!(index.term_doc_ids("kw", ""), vec![0]);
         assert_eq!(index.live_doc_count(), 2);
+    }
+
+    // --- T2b (distinct-values correctif, note section D): multi-field
+    // corpus discriminating occurrence / surface-distinct /
+    // normalized-distinct semantics on a `text` + `keyword .raw` pair,
+    // with a top-level keyword sibling (`CODE_HISTORIQUE`) pinning field
+    // isolation. Synthetic values only.
+
+    /// Variant A (legacy harness mapping): `COMMUNE` text `analyzer: Norm`
+    /// with a `raw` keyword sub-field `normalizer: Norm` (no settings: the
+    /// legacy lowercase + asciifold chain on the whole value), plus the
+    /// `CODE_HISTORIQUE` keyword sibling under the same normalizer.
+    fn commune_t2b_mapping_a() -> IndexMapping {
+        let mut subfields = BTreeMap::new();
+        subfields.insert(
+            "raw".to_owned(),
+            FieldMapping::new(FieldType::Keyword, None).with_normalizer(Some(AnalyzerName::Norm)),
+        );
+        let commune =
+            FieldMapping::new(FieldType::Text, Some(AnalyzerName::Norm)).with_subfields(subfields);
+        let mut mapping = IndexMapping::new();
+        mapping.set_field_mapping("COMMUNE", commune);
+        mapping.set_field_mapping(
+            "CODE_HISTORIQUE",
+            FieldMapping::new(FieldType::Keyword, None).with_normalizer(Some(AnalyzerName::Norm)),
+        );
+        mapping
+    }
+
+    /// Variant B (custom settings, reduced from the real matchID `norm`
+    /// definitions): the `alphanum` char_filter turns punctuation into a
+    /// space before tokenization, so `"SAINT-EXEMPLE"` and `"SAINT EXEMPLE"`
+    /// collide as one keyword term — the A/B discriminant.
+    fn commune_t2b_mapping_b() -> IndexMapping {
+        let properties = serde_json::json!({
+            "COMMUNE": {
+                "type": "text",
+                "analyzer": "norm",
+                "fields": {"raw": {"type": "keyword", "normalizer": "norm"}}
+            },
+            "CODE_HISTORIQUE": {"type": "keyword", "normalizer": "norm"}
+        });
+        let mut mapping =
+            IndexMapping::from_properties_value(&properties).expect("t2b properties parse");
+        let settings = serde_json::json!({
+            "analysis": {
+                "analyzer": {
+                    "norm": {
+                        "tokenizer": "standard",
+                        "char_filter": ["alphanum"],
+                        "filter": ["asciifolding", "lowercase"]
+                    }
+                },
+                "normalizer": {
+                    "norm": {
+                        "type": "custom",
+                        "char_filter": ["alphanum"],
+                        "filter": ["asciifolding", "lowercase"]
+                    }
+                },
+                "char_filter": {
+                    "alphanum": {
+                        "type": "pattern_replace",
+                        "pattern": "[^\\p{L}\\d]",
+                        "replacement": " "
+                    }
+                }
+            }
+        });
+        mapping.set_analysis(
+            IndexMapping::from_index_settings_value(&settings).expect("t2b analysis compiles"),
+        );
+        mapping
+    }
+
+    /// T2b corpus (note section D.2): d1 collides in A and B (case+accent),
+    /// d2 collides in B only (punctuation to space), d3 is a literal
+    /// duplicate, d5 is the empty value, d4/d8 carry only the sibling field.
+    fn commune_t2b_corpus() -> Vec<(u32, Vec<(&'static str, &'static str)>)> {
+        vec![
+            (0, vec![("COMMUNE", "Nordville")]),
+            (
+                1,
+                vec![("COMMUNE", "Évreux-Exemple"), ("COMMUNE", "Evreux-Exemple")],
+            ),
+            (
+                2,
+                vec![("COMMUNE", "SAINT-EXEMPLE"), ("COMMUNE", "SAINT EXEMPLE")],
+            ),
+            (
+                3,
+                vec![("COMMUNE", "Lille-Exemple"), ("COMMUNE", "Lille-Exemple")],
+            ),
+            (4, vec![("CODE_HISTORIQUE", "75000")]),
+            (5, vec![("COMMUNE", "")]),
+            (
+                6,
+                vec![("COMMUNE", "Lille-Exemple"), ("COMMUNE", "Roisel-Exemple")],
+            ),
+            (
+                7,
+                vec![
+                    ("COMMUNE", "Arras-Exemple"),
+                    ("CODE_HISTORIQUE", "62000"),
+                    ("CODE_HISTORIQUE", "62100"),
+                ],
+            ),
+            (8, vec![("CODE_HISTORIQUE", "13000")]),
+        ]
+    }
+
+    #[test]
+    fn t2b_mono_segment_distinct_norm_semantics() {
+        // (variant label, mapping, `COMMUNE.raw` total_terms, d1 raw term)
+        let variants: [(&str, IndexMapping, u64, &str); 2] = [
+            ("A legacy", commune_t2b_mapping_a(), 9, "evreux-exemple"),
+            ("B custom", commune_t2b_mapping_b(), 8, "evreux exemple"),
+        ];
+        for (label, mapping, raw_total_terms, evreux_term) in variants {
+            let mut index = DocumentIndex::new();
+            index.set_postings_disk_enabled(false);
+            index.set_flush_budget_bytes_override(None);
+            index.set_merge_fanin_override(0);
+            index
+                .add_documents_with_mapping(commune_t2b_corpus(), &mapping)
+                .expect("t2b corpus indexes");
+
+            let counts = |field: &str| {
+                index
+                    .field_stats_aggregated(field)
+                    .map(|s| (s.doc_count, s.total_terms))
+            };
+            // H-norm: distinct normalized forms per document (d5 `""` incl.).
+            assert_eq!(
+                counts("COMMUNE.raw"),
+                Some((7, raw_total_terms)),
+                "{label} COMMUNE.raw"
+            );
+            // Parent `text` (norms): occurrence semantics untouched —
+            // the standard tokenizer breaks hyphens, so each hyphenated
+            // value emits 2 tokens: d0:1 + d1:2+2 + d2:2+2 + d3:2+2 +
+            // d6:2+2 + d7:2 = 19 over 6 docs (d5 tokenless).
+            assert_eq!(counts("COMMUNE"), Some((6, 19)), "{label} COMMUNE parent");
+            // Sibling isolation: no leak between fields either way.
+            assert_eq!(
+                counts("CODE_HISTORIQUE"),
+                Some((2, 3)),
+                "{label} CODE_HISTORIQUE"
+            );
+            // Postings unchanged by C.1: the collided d1 term keeps its
+            // occurrence frequency (2) under a single posting (df 1).
+            let postings = index
+                .postings("COMMUNE.raw", evreux_term)
+                .expect("d1 collided term postings present");
+            let postings: Vec<_> = posttings.into_iter().collect();
+            assert_eq!(postings.len(), 1, "{label} d1 df");
+            assert_eq!(postings[0].doc_id, 1, "{label} d1 posting doc");
+            assert_eq!(postings[0].freq, 2, "{label} d1 posting freq");
+        }
+    }
+
+    #[test]
+    fn t2b_flush_invariance_and_filtered_merge() {
+        // (variant label, mapping, flush `COMMUNE.raw` total_terms,
+        // post-filtered-merge total_terms)
+        let variants: [(&str, IndexMapping, u64, u64); 2] = [
+            ("A legacy", commune_t2b_mapping_a(), 9, 7),
+            ("B custom", commune_t2b_mapping_b(), 8, 6),
+        ];
+        for (label, mapping, raw_total_terms, filtered_total_terms) in variants {
+            let mut index = DocumentIndex::new();
+            index.set_postings_disk_enabled(false);
+            index.set_flush_budget_bytes_override(Some(1));
+            index.set_merge_fanin_override(0);
+            for (doc_id, fields) in commune_t2b_corpus() {
+                index
+                    .add_documents_with_mapping_deferred([(doc_id, fields)], &mapping)
+                    .expect("t2b deferred add");
+                index.maybe_flush_by_budget().expect("t2b flush");
+            }
+            assert!(
+                index.segment_count() >= 8,
+                "{label}: budget=1 must seal many segments, got {}",
+                index.segment_count()
+            );
+            let counts = |index: &DocumentIndex, field: &str| {
+                index
+                    .field_stats_aggregated(field)
+                    .map(|s| (s.doc_count, s.total_terms))
+            };
+            assert_eq!(
+                counts(&index, "COMMUNE.raw"),
+                Some((7, raw_total_terms)),
+                "{label} flush invariance"
+            );
+
+            // Filtered merge after tombstoning d6: `total_terms` is Σdf of
+            // the survivors (C.2) — d0:1 + d1:1 + d2:2(A)/1(B) + d3:1 +
+            // d5 `"":1` + d7:1 — while `doc_count` recounts the 6 surviving
+            // posting carriers (d5 included via its `""` posting, cf.
+            // `merge_counts_the_empty_keyword_value_from_its_posting`).
+            // Without C.2 this would read Σfreq = 9 in both variants.
+            index.tombstone_docs(&[6]);
+            index.set_merge_fanin_override(2);
+            index.maybe_merge_after_seal().expect("filtered merge");
+            assert!(
+                index.pending_tombstones.is_empty(),
+                "{label}: overlay bits must clear after the filtered merge"
+            );
+            assert_eq!(
+                counts(&index, "COMMUNE.raw"),
+                Some((6, filtered_total_terms)),
+                "{label} filtered merge"
+            );
+        }
+    }
+
+    #[test]
+    fn t2b_large_leg_variant_b_distinct_counts() {
+        // Note section D.5: 10,000 present docs in variant B — 8,100
+        // single-valued, 1,600 two distinct normalized forms, 300
+        // surface-distinct collision pairs (d1 shape). H-norm (correctif):
+        // 11,600; H-occ and H-surf would both give 11,900 here.
+        let mapping = commune_t2b_mapping_b();
+        let mut index = DocumentIndex::new();
+        index.set_postings_disk_enabled(false);
+        index.set_flush_budget_bytes_override(None);
+        index.set_merge_fanin_override(0);
+
+        let mut docs: Vec<(u32, Vec<(&str, &str)>)> = Vec::with_capacity(10_000);
+        let mut doc_id = 0u32;
+        for _ in 0..8_100 {
+            docs.push((doc_id, vec![("COMMUNE", "Nordville")]));
+            doc_id += 1;
+        }
+        for _ in 0..1_600 {
+            docs.push((
+                doc_id,
+                vec![("COMMUNE", "Lille-Exemple"), ("COMMUNE", "Roisel-Exemple")],
+            ));
+            doc_id += 1;
+        }
+        for _ in 0..300 {
+            docs.push((
+                doc_id,
+                vec![("COMMUNE", "Évreux-Exemple"), ("COMMUNE", "Evreux-Exemple")],
+            ));
+            doc_id += 1;
+        }
+        index
+            .add_documents_with_mapping(docs, &mapping)
+            .expect("t2b large leg corpus indexes");
+
+        let stats = index
+            .field_stats_aggregated("COMMUNE.raw")
+            .expect("COMMUNE.raw stats recorded");
+        assert_eq!(stats.doc_count, 10_000);
+        assert_eq!(stats.total_terms, 11_600);
+        assert_eq!(stats.avg_doc_len(), Some(11_600.0 / 10_000.0));
     }
 
     /// Lot B review P2-1: `tombstone_docs` must be idempotent across the
