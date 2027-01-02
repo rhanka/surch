@@ -5035,8 +5035,11 @@ impl DocumentIndex {
             .any(|segment| segment.subfield_values.contains_key(field_path))
     }
 
-    /// Whether the statistics prove that no document holds two values of `path`.
-    /// `false` means "not proven".
+    /// Whether the statistics prove that no document holds two *distinct*
+    /// values of `path`. With distinct-term (no-norms) counting (C.1),
+    /// `total_terms == doc_count` means at most one distinct term per
+    /// document: a repeated identical value (e.g. `["A", "A"]`) remains
+    /// single-valued. `false` means "not proven".
     pub fn subfield_is_single_valued(&self, parent: &str, path: &str) -> bool {
         self.segments
             .iter()
@@ -6288,6 +6291,9 @@ pub fn analyze_document(
         } else if !ignored {
             // Distinct-term counting (`DOCS`): accumulate the emitted
             // terms; `doc_len` is materialized from the set size below.
+            // This branch also covers a `text` field with explicit
+            // `norms: false` (distinct counting there diverges from
+            // Lucene `DOCS_AND_FREQS` for that edge case, documented).
             // A keyword value analyzing to no token contributes the
             // empty term once (the `keyword_value_count` role), instead
             // of +1 per value.
@@ -9551,9 +9557,11 @@ mod tests {
             // d6:2+2 + d7:2 = 19 over 6 docs (d5 tokenless).
             assert_eq!(counts("COMMUNE"), Some((6, 19)), "{label} COMMUNE parent");
             // Sibling isolation: no leak between fields either way.
+            // CODE_HISTORIQUE is carried by d4 (1 value), d7 (2 values)
+            // and d8 (1 value): doc_count = 3, total_terms = 4.
             assert_eq!(
                 counts("CODE_HISTORIQUE"),
-                Some((2, 3)),
+                Some((3, 4)),
                 "{label} CODE_HISTORIQUE"
             );
             // Postings unchanged by C.1: the collided d1 term keeps its
@@ -9831,7 +9839,10 @@ mod subfield_aggregation_tests {
         for (values, expected) in [
             (&["A"][..], true),
             (&["A", "B"][..], false),
-            (&["A", "A"][..], false),
+            // C.1 distinct-term counting: ["A", "A"] is one distinct
+            // term for one document, hence single-valued (former
+            // occurrence semantics expected false here).
+            (&["A", "A"][..], true),
             (&["", "A"][..], false),
             (&["--"][..], false), // No parent statistics.
         ] {
