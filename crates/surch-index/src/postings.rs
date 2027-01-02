@@ -2512,11 +2512,14 @@ impl MergeReader {
 /// Per-field surviving term statistics emitted by
 /// [`merge_term_dictionaries_filtered`] so `merge_field_stats` can recompute
 /// exact `total_terms` (and `doc_count` for no-norms fields) after tombstones
-/// are stripped from postings.
+/// are stripped from postings. `distinct_term_docs` is Σdf over the surviving
+/// terms (one per retained posting entry; participant doc ranges are
+/// disjoint), the no-norms `total_terms` after a filtered merge.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct MergedFieldTermStats {
     pub(crate) total_terms: u64,
     pub(crate) distinct_docs: u64,
+    pub(crate) distinct_term_docs: u64,
 }
 
 #[cfg(test)]
@@ -2582,6 +2585,7 @@ pub(crate) fn merge_term_dictionaries_filtered(
         }
         let mut total_terms = 0u64;
         let mut distinct_docs = 0u64;
+        let mut distinct_term_docs = 0u64;
 
         let mut readers = Vec::with_capacity(participants.len());
         for (_, fp) in &participants {
@@ -2640,6 +2644,7 @@ pub(crate) fn merge_term_dictionaries_filtered(
                         merged_freqs[write] = freq;
                         write += 1;
                         total_terms = total_terms.saturating_add(u64::from(freq));
+                        distinct_term_docs = distinct_term_docs.saturating_add(1);
                         if let Some(slot) = id
                             .checked_sub(doc_base)
                             .and_then(|local| seen_epoch.get_mut(local as usize))
@@ -2677,6 +2682,7 @@ pub(crate) fn merge_term_dictionaries_filtered(
                 MergedFieldTermStats {
                     total_terms,
                     distinct_docs,
+                    distinct_term_docs,
                 },
             );
         }
